@@ -95,11 +95,20 @@ impl Rig {
     }
 }
 
+/// Whether `case` closes a path to a user whom no mode stops; it is said.
+fn not_run(case: &str) -> bool {
+    let not_run = no_mode_stops_us();
+    if not_run {
+        println!("source_matrix | {case} | NOT RUN: this user opens a file whatever its mode");
+    }
+    not_run
+}
+
 /// The path does not open at two starts in a row. Another file of the source
 /// is archived meanwhile, and the range once the path opens.
 #[tokio::test]
 async fn a_range_waits_while_its_file_or_directory_is_closed() {
-    if no_mode_stops_us() {
+    if not_run("a_range_waits_while_its_file_or_directory_is_closed") {
         return;
     }
     for source in STORED {
@@ -185,7 +194,7 @@ async fn nothing_is_committed_above(source: Source, stopped: bool) {
 
 #[tokio::test]
 async fn nothing_is_committed_above_a_range_that_waits_from_a_start() {
-    if no_mode_stops_us() {
+    if not_run("nothing_is_committed_above_a_range_that_waits_from_a_start") {
         return;
     }
     for source in STORED {
@@ -196,7 +205,7 @@ async fn nothing_is_committed_above_a_range_that_waits_from_a_start() {
 /// A file is held open while it runs, so only a spool can be closed to it.
 #[tokio::test]
 async fn nothing_is_committed_above_a_range_that_waits_in_a_running_engine() {
-    if no_mode_stops_us() {
+    if not_run("nothing_is_committed_above_a_range_that_waits_in_a_running_engine") {
         return;
     }
     nothing_is_committed_above(Source::SyslogSpool, false).await;
@@ -206,7 +215,7 @@ async fn nothing_is_committed_above_a_range_that_waits_in_a_running_engine() {
 /// the range is given up, counted once and named, and the new file is read.
 #[tokio::test]
 async fn a_range_whose_file_is_removed_while_it_waits_is_given_up() {
-    if no_mode_stops_us() {
+    if not_run("a_range_whose_file_is_removed_while_it_waits_is_given_up") {
         return;
     }
     for source in STORED {
@@ -267,6 +276,107 @@ async fn a_spool_given_up_is_archived_once_it_is_back() {
     assert_eq!(rig.missing_in_the_end().await, [""; 0]);
 }
 
+/// The files are out of reach for a moment when their batches fail, as with a
+/// mount that is away, and come back to an engine that runs on. The ranges were
+/// given up, but the engine must not read on above them: its commit would tell
+/// the next start that they are archived. Of the file source this concerns what
+/// is past the descriptors it keeps.
+#[tokio::test]
+async fn a_range_given_up_is_archived_when_its_file_comes_back_to_a_running_engine() {
+    for (source, files) in [
+        (Source::SyslogSpool, 1),
+        (Source::File, CROWD),
+        (Source::WholeFile, CROWD),
+    ] {
+        let mut rig = Rig::new(source, "away", &["a/app-*.log"], |_| {}).await;
+        std::fs::create_dir_all(rig.path("a")).unwrap();
+        let name = |n: usize| format!("a/app-{n:03}.log");
+        for n in 0..files {
+            rig.write(&name(n), "failed", 1).await;
+        }
+        let (here, away) = (rig.path("a"), rig.path("away"));
+        let leave = Box::new(|| std::fs::rename(&here, &away).unwrap());
+        rig.fail_batches(files, Some(leave)).await;
+        std::fs::rename(&away, &here).unwrap();
+        let given_up = rig.heard().refused;
+        assert!(given_up > 0, "{source:?}: no range was given up");
+        for n in 0..files {
+            rig.write(&name(n), "later", 1).await;
+        }
+        rig.passes(6).await;
+        rig.restart().await;
+        assert_eq!(rig.missing_in_the_end().await, [""; 0], "{source:?}");
+    }
+}
+
+/// The same with two batches of a spool on the wire: it is away when the lower
+/// one fails and back when the upper one ends, VERIFIED or failed as well. The
+/// upper one's own hand-back must not move the engine past the lower one.
+#[tokio::test]
+async fn a_range_given_up_is_not_passed_over_for_the_one_above_it() {
+    let source = Source::SyslogSpool;
+    for upper_fails in [false, true] {
+        let tag = format!("over-{upper_fails}");
+        let mut rig = Rig::on_two(source, &tag, |cfg| cfg.batching.max_records = 2).await;
+        rig.store.refuse_once("-b0-");
+        if upper_fails {
+            rig.store.refuse_once("-b40-");
+        }
+        let [lower, upper] = ["-b0-", "-b40-"].map(|start| rig.store.gate(start));
+        for (window, group) in ["first", "second"].into_iter().enumerate() {
+            rig.write(KEPT, group, 2).await;
+            rig.passes_until("a window is sealed", |rows| rows.len() == window + 1)
+                .await;
+        }
+        let (here, away) = (rig.path("a"), rig.path("away"));
+        std::fs::rename(&here, &away).unwrap();
+        lower.add_permits(1_000_000);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while rig.refused() == rig.seen.1 {
+            assert!(Instant::now() < deadline, "the lower range is not given up");
+            // Not forced: such a pass waits for the window held back.
+            let pass = rig.engine().run_source(source.source_type(), false);
+            let _ = Box::pin(pass).await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        std::fs::rename(&away, &here).unwrap();
+        upper.add_permits(1_000_000);
+        rig.passes(6).await;
+        rig.write(KEPT, "later", 2).await;
+        rig.passes(6).await;
+        rig.restart().await;
+        let missing = rig.missing_in_the_end().await;
+        assert_eq!(missing, [""; 0], "the upper one fails: {upper_fails}");
+    }
+}
+
+/// A range handed back is given up while `process-once` reads it again, because
+/// its renamed file was cut short since: that run fails for it.
+#[tokio::test]
+async fn process_once_fails_when_a_renamed_file_no_longer_has_the_range() {
+    for source in [Source::File, Source::WholeFile] {
+        let mut rig = Rig::on_two(source, "cut", |_| {}).await;
+        rig.write(KEPT, "failed", 2).await;
+        rig.fail_batches(1, None).await;
+        let path = rig.path(KEPT);
+        rotate(&path);
+        let renamed = std::fs::OpenOptions::new()
+            .write(true)
+            .open(format!("{}.1", path.display()))
+            .unwrap();
+        renamed.set_len(3).unwrap();
+        rig.write(KEPT, "new", 2).await;
+        let run = Box::pin(rig.engine().process_once(source.source_type())).await;
+        let heard = rig.heard();
+        assert_eq!(heard.refused, 1, "{source:?}: {heard:?}");
+        assert_eq!(rig.lines_lost().await, ["failed"], "{source:?}");
+        assert!(
+            matches!(run, Err(VtopError::RangeGone(_))),
+            "{source:?}: {run:?}"
+        );
+    }
+}
+
 /// An operator who does what the line about a renamed spool says archives the
 /// range: the name it gives is added to the source's paths, and the engine is
 /// started again.
@@ -301,7 +411,7 @@ async fn a_renamed_spool_is_archived_when_its_named_file_is_added() {
 /// one that cannot be read, which does not fail a run either.
 #[tokio::test]
 async fn process_once_reports_a_range_that_waits_since_the_start() {
-    if no_mode_stops_us() {
+    if not_run("process_once_reports_a_range_that_waits_since_the_start") {
         return;
     }
     for source in STORED {
@@ -335,7 +445,7 @@ async fn process_once_reports_a_range_that_waits_since_the_start() {
 /// re-read, as it did when it gave such a range up.
 #[tokio::test]
 async fn process_once_fails_when_a_range_of_its_own_has_to_wait() {
-    if no_mode_stops_us() {
+    if not_run("process_once_fails_when_a_range_of_its_own_has_to_wait") {
         return;
     }
     let source = Source::SyslogSpool;
@@ -370,7 +480,7 @@ async fn process_once_fails_when_a_range_of_its_own_has_to_wait() {
 /// by it, and the next start finds the range in the ledger.
 #[tokio::test]
 async fn a_stopping_engine_leaves_a_kept_range_to_the_next_start() {
-    if no_mode_stops_us() {
+    if not_run("a_stopping_engine_leaves_a_kept_range_to_the_next_start") {
         return;
     }
     for source in STORED {
@@ -383,7 +493,18 @@ async fn a_stopping_engine_leaves_a_kept_range_to_the_next_start() {
         rig.start().await;
         rig.passes(1).await;
         let_in(&closed);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // An engine that runs on would ask for it now, and read it.
+        let source_type = source.source_type();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !rig
+            .engine()
+            .kept
+            .of_type(&source_type)
+            .any(KeptRange::is_due)
+        {
+            assert!(Instant::now() < deadline, "{source:?}: it is never due");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         rig.engine().shutting_down = true;
         rig.passes(2).await;
         rig.is_kept(&format!("{source:?}")).await;

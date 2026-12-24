@@ -60,6 +60,11 @@ impl KeptRange {
         self.due = Instant::now() + wait;
     }
 
+    /// Whether it is time to ask its source again.
+    pub(crate) fn is_due(&self) -> bool {
+        self.due <= Instant::now()
+    }
+
     /// Whether `marker` is of the same unit, and not of content proven to be
     /// another file's.
     fn is_of(&self, marker: &ProgressMarker) -> bool {
@@ -152,10 +157,9 @@ impl KeptRanges {
     /// Take out the ranges of `source_type` to ask for now, the longest due
     /// first; with `all`, whatever their time.
     pub(crate) fn take_due(&mut self, source_type: &SourceType, all: bool) -> Vec<KeptRange> {
-        let now = Instant::now();
         let mut due: Vec<(Instant, ProgressMarker)> = self
             .of_type(source_type)
-            .filter(|kept| all || kept.due <= now)
+            .filter(|kept| all || kept.is_due())
             .map(|kept| (kept.due, kept.start.clone()))
             .collect();
         due.sort_by_key(|(at, _)| *at);
