@@ -15,18 +15,8 @@ name: cross-region cell (VTOP over TLS)
 # NOTHING IS COMMITTED. The run directories are uploaded as an artifact. The real
 # regions are run from an AWS host: benchmarks/region_compare/README.md.
 on:
-  workflow_dispatch:
-    inputs:
-      plan:
-        description: "lab, plants, or all"
-        required: false
-        default: "lab"
-      release:
-        description: "a release tag to run its published image; empty builds the engine from the branch"
-        required: false
-        default: ""
-  schedule:
-    - cron: "43 4 * * 3"
+  push:
+    branches: [scratch/k7-region]
 
 permissions:
   contents: read
@@ -39,12 +29,12 @@ concurrency:
 # workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   run:
-    name: cross-region cell (${{ inputs.plan || 'all' }})
+    name: cross-region cell (all)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      PLAN: ${{ inputs.plan || 'all' }}
-      RELEASE: ${{ inputs.release }}
+      PLAN: all
+      RELEASE: 
     steps:
       - name: The inputs name a plan and a release
         run: |
@@ -121,6 +111,38 @@ jobs:
               r.down()
           sys.exit(answers != [True, False, False])
           EOF
+
+      - name: Count the store's requests
+        run: |
+          cat > /tmp/count.py <<'X'
+          import re, ssl, sys, time, urllib.request
+          sys.path.insert(0, 'benchmarks')
+          from region_compare import cost, rig, run
+          real = rig.docker
+          def docker(*a, **k):
+              if a[:2] == ('run', '-d') and 'server' in a:
+                  a = (*a[:2], '-e', 'MINIO_PROMETHEUS_AUTH_TYPE=public', *a[2:])
+              return real(*a, **k)
+          rig.docker = docker
+          def seen():
+              time.sleep(25)
+              ctx = ssl._create_unverified_context()
+              text = urllib.request.urlopen(f'https://{rig.STORE}:9000/minio/v2/metrics/node', context=ctx).read().decode()
+              text += urllib.request.urlopen(f'https://{rig.STORE}:9000/minio/v2/metrics/cluster', context=ctx).read().decode()
+              return {m[1]: float(m[2]) for m in re.finditer(r'minio_s3_requests_total\{api="(\w+)"[^}]*\} (\S+)', text)}
+          transfer, upload = run.Harness.transfer, run.Harness.upload
+          def diff(a, b): return {k: int(v - a.get(k, 0)) for k, v in b.items() if v != a.get(k, 0)}
+          def counted_upload(self, item, *a):
+              before = seen(); out = upload(self, item, *a); print('ENGINE', run.slug(item), diff(before, seen()), cost.engine_requests(*run.workload(item)), flush=True); return out
+          def counted(self, item, *a):
+              before = seen(); transfer(self, item, *a); row = a[-1]
+              files, size = run.workload(item)
+              print('RUN', run.slug(item), diff(before, seen()), cost.run_traffic(files, size, item.params.get('scrub', True), item.cell == 'kill', item.cell == 'tamper'),
+                    'bytes', row.get('engine_sent_bytes'), row.get('engine_received_bytes'), 'expected', run.expected(item), flush=True)
+          run.Harness.transfer, run.Harness.upload = counted, counted_upload
+          sys.exit(run.main(['--plan', 'lab', '--no-disk-probe', '--run-id', 'count']))
+          X
+          python3 /tmp/count.py
 
       - name: Every cell and every link
         if: env.PLAN != 'plants'
