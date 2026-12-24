@@ -441,18 +441,25 @@ impl FileSource {
         let Some(follow) = rotated.follow.as_mut() else {
             return false;
         };
+        let first = follow.failing.is_none();
         let since = *follow.failing.get_or_insert_with(Instant::now);
         let (path, inode) = (rotated.path.as_str(), rotated.held.inode);
         if matches!(error, VtopError::Io(_)) && since.elapsed() < hold_for {
             follow.yields = true;
-            tracing::warn!(
-                path,
-                inode,
-                from = read_byte,
-                error = %error,
-                "{path}: could not read on in the file that was renamed or removed (inode \
-                 {inode}); its descriptor is kept and the read is tried again"
-            );
+            // Once until a read succeeds: every pass tries again.
+            if first {
+                tracing::warn!(
+                    path,
+                    inode,
+                    from = read_byte,
+                    error = %error,
+                    "{path}: could not read on in the file that was renamed or removed (inode \
+                     {inode}); its descriptor is kept and the read is tried again in every pass, \
+                     for up to {hold_for:?}"
+                );
+            } else {
+                tracing::debug!(path, inode, error = %error, "still could not read on in it");
+            }
             return true;
         }
         if rereading {
