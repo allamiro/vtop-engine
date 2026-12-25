@@ -7,13 +7,16 @@ pure function of (seed, run tag, sequence, line size), so the same seed gives
 the same bytes on every host (`line`).
 
 The generator is the ONLY writer of the spool, and it owns rotation, so a
-rotation never races a write (`Spool.rotate`). Both styles are the same
+rotation never races a write (`Spool.rotate`). Each style is the same
 function for every tool:
 
 - `rename`: `app.log` is renamed to `app.log.<k>` (k = 1, 2, ... never reused)
   and a new, empty `app.log` is created;
 - `copytruncate`: `app.log` is copied to `app.log.<k>`, then truncated to zero
-  in place (same inode).
+  in place (same inode);
+- `rename-unmatched`: `rename`, but only when the harness asks (`POST
+  /rotate`), never by size: the tools of its cells watch `app.log` alone, so
+  every rename takes a file out of their patterns.
 
 Rotated files are never deleted during a run: the spool is the source of truth
 the checker's expected set is drawn from.
@@ -47,7 +50,7 @@ from typing import Any
 from compare_common import capacity
 
 ACTIVE = "app.log"
-STYLES = ("rename", "copytruncate")
+STYLES = ("rename", "copytruncate", "rename-unmatched")
 SOURCES = ("file", "syslog-spool")
 APPS = ("sshd", "nginx", "kernel", "cron", "postfix", "sudo")
 HOSTS = ("edge-1", "edge-2", "core-1", "core-2")
@@ -103,6 +106,7 @@ class Spool:
         self.seed, self.tag, self.line_bytes, self.rotate_bytes = seed, tag, line_bytes, rotate_bytes
         self.clock = clock
         self.next_seq = 0
+        self.first_seq = 0  # of the active file
         self.rotations: list[dict[str, Any]] = []
         self.written: list[tuple[int, float]] = []
         self.lock = threading.Lock()
@@ -123,7 +127,8 @@ class Spool:
         target = os.path.join(self.directory, f"{ACTIVE}.{k}")
         if os.path.exists(target):
             raise FileExistsError(f"{target} exists: rotated files are never overwritten")
-        if self.rotation == "rename":
+        inode = os.stat(self.path).st_ino
+        if self.rotation != "copytruncate":
             os.rename(self.path, target)
             open(self.path, "a").close()
         else:
@@ -133,18 +138,22 @@ class Spool:
                 handle.flush()
                 os.fsync(handle.fileno())
         event = {"k": k, "style": self.rotation, "file": os.path.basename(target), "at": self.clock(),
-                 "next_seq": self.next_seq}
+                 "next_seq": self.next_seq, "first_seq": self.first_seq, "bytes": os.path.getsize(target),
+                 "inode": inode, "target_inode": os.stat(target).st_ino, "active_inode": os.stat(self.path).st_ino}
         self.rotations.append(event)
+        self.first_seq = self.next_seq
         return event
 
     def write(self, count: int, *, record_times: bool = False) -> int:
-        """Append `count` lines, rotating whenever the active file reaches `rotate_bytes`. Returns bytes written."""
+        """Append `count` lines, rotating whenever the active file reaches `rotate_bytes` (`rename-unmatched` leaves
+        every rename to the harness). Returns bytes written."""
+        by_size = self.rotation != "rename-unmatched"
         written = 0
         with self.lock:
             handle = open(self.path, "ab")  # noqa: SIM115 - reopened after each rotation
             try:
                 for _ in range(count):
-                    if handle.tell() >= self.rotate_bytes:
+                    if by_size and handle.tell() >= self.rotate_bytes:
                         handle.flush()
                         os.fsync(handle.fileno())
                         handle.close()

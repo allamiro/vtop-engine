@@ -331,7 +331,7 @@ def test_a_failed_row_says_how_the_tools_container_ended(monkeypatch, tmp_path):
             tool.exit_note = module.Lab.exit_note.__get__(tool)
             monkeypatch.setattr(module, "Lab", lambda *args, _tool=tool, **kw: _tool)
         else:
-            monkeypatch.setattr(module, "Lab", lambda *args, _tool=tool, **kw: _tool)
+            monkeypatch.setattr(module.Runner, "lab_class", lambda self, *args, _tool=tool, **kw: _tool)
         driver = module.Runner(type("Args", (), {"tool_cpus": "2", "tool_memory": "2g"})(),
                                FIXTURES[kind].environment("r"), str(tmp_path), "")
 
@@ -386,7 +386,7 @@ def test_the_lab_of_a_live_cell_is_given_the_live_file(monkeypatch, tmp_path):
         def __getattr__(self, name):
             return lambda *args, **kw: None
 
-    monkeypatch.setattr(spool_run, "Lab", Lab)
+    monkeypatch.setattr(spool_run.Runner, "lab_class", Lab)
     monkeypatch.setattr(spool_run.Runner, "_cell", lambda self, item, tool, logs: {"cell": item.cell})
     driver = spool_run.Runner(type("Args", (), {"tool_cpus": "2", "tool_memory": "2g"})(),
                               FIXTURES["spool"].environment("r"), str(tmp_path), "")
@@ -404,7 +404,7 @@ def test_a_run_records_the_file_each_cell_ran_with_and_a_row_is_held_to_it():
         assert sorted(recorded["fluent-bit"]["durable"].get("cells") or {}) == own, name
         assert "cells" not in recorded["vector"]["acks"]
         hashes = environment.config_hashes(recorded)["fluent-bit"]
-        assert sorted(hashes) == ["durable"] + [f"durable in {cell}" for cell in own]
+        assert sorted(hashes) == ["durable"] + [f"durable in {cell}" for cell in own] + ["durable-active"]
         assert spool_run.record_durability(recorded)["fluent-bit"]["durable"]["storage.checksum"] == "off"
     spec, env = kinds.get("spool"), FIXTURES["spool"].environment("r", plan_name="jan-live")
     env["configs"] = environment.record_configs(*spool_run.configs_of(env["plan"])[:1],

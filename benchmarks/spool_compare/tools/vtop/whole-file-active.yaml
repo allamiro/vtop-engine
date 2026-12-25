@@ -1,0 +1,68 @@
+# VTOP, profile `whole-file-active`, for the rename cells of the spool comparison (#748):
+# `strong-active` with the file source in whole-file mode (the spool source has none).
+# Every setting names the page it comes from: docs/configure/reference.md (the
+# reference for every config.yaml key) and examples/config.yaml at the commit
+# under test.
+#
+# telemetry: VTOP has no usage reporting; OpenTelemetry export runs only when an
+# OTEL_EXPORTER_OTLP_*ENDPOINT is set, and the compose file sets
+# OTEL_SDK_DISABLED=true (crates/vtop-observe/src/otel/settings.rs).
+
+engine:
+  name: spool-bench
+  tenant: bench
+  # docs/configure/reference.md "engine.state_store": SQLite on the tool's own data volume,
+  # the same volume class as every other tool's state.
+  state_store: "sqlite:///data/state/vtop-state.db"
+  work_dir: /data/work
+  work_retention_seconds: 86400
+  work_max_bytes: 10737418240
+  log_level: INFO
+
+batching:
+  # #744 rule 15: about 32 MiB or 60 s per object, whichever first; records unbounded.
+  # docs/configure/reference.md "batching.max_bytes", "batching.max_batch_age_seconds".
+  max_records: 100000000
+  max_bytes: 33554432
+  max_batch_age_seconds: 60
+  # The shipped default (examples/config.yaml "max_concurrent_batches").
+  max_concurrent_batches: 8
+
+compression:
+  # #744 rule 15: gzip at the tool's documented default level (examples/config.yaml
+  # "compression": the code default is gzip level 6).
+  type: gzip
+  level: 6
+
+sources:
+  # docs/configure/reference.md "sources.file.paths" and "sources.syslog_spool.paths":
+  # the active file alone, as every tool here is given it: app.log is renamed to
+  # app.log.1, which no pattern matches. VTOP has no setting for following such a
+  # file. Its documentation says to have a pattern match the rotated names
+  # (docs/configure/reference.md) and lists what is lost otherwise
+  # (docs/reference/limitations.md, "File or syslog spool renamed to a name no pattern matches").
+  file:
+    enabled: true
+    paths:
+      - /spool/file/app.log
+    # docs/configure/reference.md "sources.file.whole_file": each read archives the file as
+    # far as it is written; a file above batching.max_bytes is refused.
+    whole_file: true
+
+upload:
+  # docs/configure/reference.md "upload": the native S3 backend against the lab MinIO.
+  # In crash and fault cells `minio` resolves to the S3 tap, which forwards to the store.
+  backend: s3_native
+  bucket: bench
+  prefix: "vtop/"
+  endpoint_url: http://minio:9000
+  region: us-east-1
+  force_path_style: true
+  # The lab store is plaintext (examples/config.yaml "verify_tls": the explicit lab opt-out).
+  verify_tls: false
+  create_bucket: true
+  # The default: VERIFIED needs a digest derived from stored content.
+  require_strong_verification: true
+
+partitioning:
+  template: "source={source}/format={format}/"

@@ -13,7 +13,8 @@ import os
 
 from compare_common import plan as plans
 from compare_common import runner, schema
-from spool_compare.kind import KIND, LIVE_CELLS, REQUIRED
+from spool_compare import unmatched
+from spool_compare.kind import KIND, LIVE_CELLS, RENAME_CELLS, REQUIRED
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RATE = {"fluent-bit": 180000.0, "vtop": 60000.0, "vector": 150000.0, "otel-collector": 90000.0}
@@ -62,6 +63,11 @@ def metrics(item: plans.Planned) -> dict:
                     "duplicates": 0 if item.system == "vtop" else 25})
         if item.cell == "crash-K4-rotation":
             out["rotations"] = 3
+    elif item.cell in RENAME_CELLS:
+        third = records // 3
+        lost = 0 if item.system == "vector" and item.cell == "rename-while-running" else third
+        seen = unmatched.Seen(third, lost, 0)
+        out.update({"rotations": 1, "gaps": lost, "note": unmatched.note(item.system, item.cell, seen)})
     elif item.cell == "down-while-rotating":
         out.update({"rotations": 2})
     return out

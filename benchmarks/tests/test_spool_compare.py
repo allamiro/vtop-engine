@@ -244,7 +244,7 @@ def test_every_shipped_plan_is_one_the_kind_can_run(name):
 
 
 def test_hosted_plans_hold_correctness_cells_only():
-    for name in ("hosted-crash", "hosted-rotation", "hosted-spool", "hosted-live"):
+    for name in (name for name in PLANS if name.startswith("hosted-")):
         plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), name)
         assert plan["host_class"] == "hosted"
         assert {KIND.cells[c["cell"]] for c in plan["cells"]} == {"correctness"}
@@ -260,6 +260,7 @@ def test_every_cell_run_on_the_file_source_is_run_on_the_syslog_spool_source():
 
     for names in (
             ("hosted-crash", "hosted-rotation", "hosted-spool"), ("hosted-live",), ("full", "full-spool"),
+            ("hosted-unmatched",), ("jan-unmatched",),
             ("jan-drain-spool", "jan-live", "jan-spool-correct", "jan-files-correct-vtop")):
         assert held(names, "file") <= held(names, "syslog-spool"), names
 
