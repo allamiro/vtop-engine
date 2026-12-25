@@ -1,0 +1,38 @@
+name: cycle error (throwaway)
+on:
+  push:
+    branches: ["scratch/cycle-error"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-cycle-error
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  cli:
+    name: the engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - id: check
+        run: cargo clippy -p vtop-cli --no-default-features --features failpoints --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-cli --no-default-features --features failpoints --lib --locked --no-fail-fast
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-cli --no-default-features --features failpoints --locked --no-fail-fast --test process_once_messages --test unlistable_sources
+  without:
+    name: without each part, its test fails
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      CARGO_INCREMENTAL: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python3 .github/scratch/without.py
