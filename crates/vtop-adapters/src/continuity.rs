@@ -429,21 +429,76 @@ pub fn probe_with_tail(
     path: &std::path::Path,
     tail: Option<(u64, u64)>,
 ) -> Option<(std::fs::Metadata, Vec<u8>, Vec<u8>)> {
+    look(path, tail).ok()
+}
+
+/// [`probe_with_tail`], with the error that kept it from finding out.
+#[allow(clippy::type_complexity)]
+pub(crate) fn look(
+    path: &std::path::Path,
+    tail: Option<(u64, u64)>,
+) -> std::io::Result<(std::fs::Metadata, Vec<u8>, Vec<u8>)> {
     use std::io::{Seek, SeekFrom};
-    let mut file = open_regular(path).ok()?;
-    let metadata = file.metadata().ok()?;
+    let mut file = open_regular(path)?;
+    let metadata = file.metadata()?;
+    #[cfg(test)]
+    faults::check(inode_of(&metadata).unwrap_or_default())?;
     let mut head = Vec::with_capacity(ContentFingerprint::MAX_LEN);
     (&mut file)
         .take(ContentFingerprint::MAX_LEN as u64)
-        .read_to_end(&mut head)
-        .ok()?;
+        .read_to_end(&mut head)?;
     let mut bytes = Vec::new();
     if let Some((end, len)) = tail {
         let from = end.saturating_sub(len);
-        file.seek(SeekFrom::Start(from)).ok()?;
-        file.take(end - from).read_to_end(&mut bytes).ok()?;
+        file.seek(SeekFrom::Start(from))?;
+        file.take(end - from).read_to_end(&mut bytes)?;
     }
-    Some((metadata, head, bytes))
+    Ok((metadata, head, bytes))
+}
+
+/// Whether a failure to open the file at a path says what is there: nothing,
+/// or no regular file. Any other failure leaves it open (a closed directory,
+/// no descriptor left, a mount that is away), and can pass.
+pub(crate) fn settles(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidInput)
+}
+
+/// Makes the looks at a file fail as a mount that is away does.
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+
+    static INODES: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+
+    /// While it lives, no look at the file `inode` finds out anything, through
+    /// a path or a descriptor.
+    pub(crate) struct Away(u64);
+
+    impl Away {
+        pub(crate) fn new(inode: u64) -> Self {
+            let mut inodes = INODES.lock().unwrap();
+            inodes.get_or_insert_with(HashSet::new).insert(inode);
+            Self(inode)
+        }
+    }
+
+    impl Drop for Away {
+        fn drop(&mut self) {
+            let mut inodes = INODES.lock().unwrap();
+            inodes.get_or_insert_with(HashSet::new).remove(&self.0);
+        }
+    }
+
+    pub(super) fn check(inode: u64) -> std::io::Result<()> {
+        let inodes = INODES.lock().unwrap();
+        if inodes.as_ref().is_some_and(|away| away.contains(&inode)) {
+            // EIO: 5 on every Unix.
+            return Err(std::io::Error::from_raw_os_error(5));
+        }
+        Ok(())
+    }
 }
 
 /// What a file must be shown to be, for [`proves`]: the evidence a range's
@@ -476,30 +531,39 @@ pub struct Identity<'a> {
 /// towards, and the row a restart is seeded from (`seed_choice`, #621).
 /// Reads at offsets, so a descriptor's position is left alone.
 pub fn proves(file: &std::fs::File, identity: &Identity<'_>) -> bool {
-    let Ok(metadata) = file.metadata() else {
-        return false;
-    };
+    judge(file, identity).unwrap_or(false)
+}
+
+/// [`proves`], with the two noes told apart: `Ok(false)` is "it is another
+/// file, or its content is not what it was", which stays so; an error is
+/// "could not find out" (a mount that is away, a bad sector), which passes. A
+/// caller that gives a range up for good on the answer asks this one.
+pub(crate) fn judge(file: &std::fs::File, identity: &Identity<'_>) -> std::io::Result<bool> {
+    #[cfg(test)]
+    faults::check(identity.inode)?;
+    let metadata = file.metadata()?;
     if inode_of(&metadata) != Some(identity.inode) || metadata.len() < identity.min_len {
-        return false;
+        return Ok(false);
     }
     if identity.contents.is_empty() {
-        return false;
+        return Ok(false);
     }
-    let Ok(head) = read_at_most(file, 0, ContentFingerprint::MAX_LEN as u64) else {
-        return false;
-    };
+    let head = read_at_most(file, 0, ContentFingerprint::MAX_LEN as u64)?;
     if !identity
         .contents
         .iter()
         .all(|content| content.matches_head(&head))
     {
-        return false;
+        return Ok(false);
     }
-    identity.tails.iter().all(|tail| {
+    for tail in identity.tails {
         let from = tail.end.saturating_sub(tail.fingerprint.len);
-        read_at_most(file, from, tail.end - from)
-            .is_ok_and(|bytes| tail.fingerprint.matches_bytes(&bytes))
-    })
+        let bytes = read_at_most(file, from, tail.end - from)?;
+        if !tail.fingerprint.matches_bytes(&bytes) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// [`proves`] for the file now at `path`. A path that cannot be opened is
