@@ -86,6 +86,7 @@ impl Ledger {
             lease_expires_at: None,
             created_at: now.into(),
             updated_at: now.into(),
+            resume: None,
         };
         self.store.save_batch_state(&template).await.unwrap();
         let numbered = |column: &str| format!("replace({column}, '{NUMBER}', printf('%08d', i))");

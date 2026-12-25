@@ -182,6 +182,7 @@ async fn seed_version(
 
     let now = chrono::Utc::now().to_rfc3339();
     let rec = BatchRecord {
+        resume: None,
         batch_id: batch_id.into(),
         tenant: "default".into(),
         source_type: SourceType::File,

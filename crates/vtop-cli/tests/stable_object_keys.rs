@@ -570,6 +570,7 @@ async fn an_archive_with_per_attempt_keys_still_recovers_scrubs_and_audits() {
         lease_expires_at: None,
         created_at: now.clone(),
         updated_at: now,
+        resume: None,
     };
     engine.store.save_batch_state(&row).await.unwrap();
     for st in [
