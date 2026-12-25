@@ -3,17 +3,30 @@
 //! `ReplicaTlsMaterial` / `ServerTlsMaterial` are in-memory DER structs with
 //! no file loaders of their own; rather than duplicate PEM parsing, convert
 //! from [`vtop_meta::TlsMaterial`], whose field types match exactly.
+//!
+//! What a plane of a node loads here is reported to
+//! [`vtop_observe::certificates`], which knows when it ends.
 
 use crate::config::TlsPaths;
+use rustls::pki_types::CertificateDer;
 use std::path::Path;
 use std::sync::Arc;
 use vtop_broker::replication::ReplicaTlsMaterial;
 use vtop_broker::ServerTlsMaterial;
 use vtop_meta::TlsMaterial;
+use vtop_observe::certificates::{self, Part, Plane};
 
-pub fn meta_material(paths: &TlsPaths) -> Result<TlsMaterial, String> {
+/// The TLS material for one plane of this node.
+pub fn meta_material(plane: Plane, paths: &TlsPaths) -> Result<TlsMaterial, String> {
+    let (material, ca) = load(paths)?;
+    certificates::loaded(plane, Part::Cert, &paths.cert, &material.certificate_chain);
+    certificates::loaded(plane, Part::Ca, &paths.ca, &ca);
+    Ok(material)
+}
+
+fn load(paths: &TlsPaths) -> Result<(TlsMaterial, Vec<CertificateDer<'static>>), String> {
     check_private_key(&paths.key)?;
-    TlsMaterial::from_pem_files(&paths.cert, &paths.key, &paths.ca)
+    TlsMaterial::from_pem_files_with_ca(&paths.cert, &paths.key, &paths.ca)
         .map_err(|error| format!("load TLS material: {error}"))
 }
 
@@ -34,7 +47,7 @@ pub fn check_private_key(path: &Path) -> Result<(), String> {
 }
 
 pub fn replica_material(paths: &TlsPaths) -> Result<ReplicaTlsMaterial, String> {
-    let material = meta_material(paths)?;
+    let material = meta_material(Plane::Replica, paths)?;
     Ok(ReplicaTlsMaterial {
         certificate_chain: material.certificate_chain,
         private_key: material.private_key,
@@ -43,7 +56,7 @@ pub fn replica_material(paths: &TlsPaths) -> Result<ReplicaTlsMaterial, String> 
 }
 
 pub fn server_material(paths: &TlsPaths) -> Result<ServerTlsMaterial, String> {
-    let material = meta_material(paths)?;
+    let material = meta_material(Plane::Native, paths)?;
     Ok(ServerTlsMaterial {
         certificate_chain: material.certificate_chain,
         private_key: material.private_key,
@@ -51,9 +64,10 @@ pub fn server_material(paths: &TlsPaths) -> Result<ServerTlsMaterial, String> {
     })
 }
 
-/// TLS 1.3 mTLS client config for the produce/fetch and replica planes.
+/// TLS 1.3 mTLS client config for the produce/fetch and replica planes, for
+/// the commands that ask something and end.
 pub fn client_config(paths: &TlsPaths) -> Result<Arc<rustls::ClientConfig>, String> {
-    let material = meta_material(paths)?;
+    let (material, _) = load(paths)?;
     let config =
         rustls::ClientConfig::builder_with_provider(vtop_meta::transport::tls::crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -134,7 +148,9 @@ mod tests {
     fn a_tls_private_key_other_users_can_read_is_refused_before_it_is_read() {
         let dir = tempfile::tempdir().unwrap();
         let paths = key_with_mode(&dir, 0o644);
-        let refused = meta_material(&paths).err().expect("a 0644 key is refused");
+        let refused = meta_material(Plane::MetaPeer, &paths)
+            .err()
+            .expect("a 0644 key is refused");
         let path = paths.key.display().to_string();
         for needed in [
             format!("TLS private key: {path} has mode 0644"),
@@ -159,7 +175,9 @@ mod tests {
     fn a_tls_private_key_other_users_can_write_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let paths = key_with_mode(&dir, 0o660);
-        let refused = meta_material(&paths).err().expect("a 0660 key is refused");
+        let refused = meta_material(Plane::MetaPeer, &paths)
+            .err()
+            .expect("a 0660 key is refused");
         assert!(
             refused.contains("has mode 0660") && refused.contains("`chmod go-w"),
             "{refused}"
@@ -173,7 +191,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = key_with_mode(&dir, 0o600);
         assert!(check_private_key(&paths.key).is_ok());
-        let error = meta_material(&paths).err().expect("the files are not PEM");
+        let error = meta_material(Plane::MetaPeer, &paths)
+            .err()
+            .expect("the files are not PEM");
         assert!(error.starts_with("load TLS material"), "{error}");
     }
 }

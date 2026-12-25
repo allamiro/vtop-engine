@@ -1064,6 +1064,75 @@ log stream. Do not leave a metadata node like this for long:
 **When it is safe to ignore.** Never where the audit trail is required. The alert
 stays for an hour after the last failure.
 
+## VtopCertificateEndsSoon
+
+**What it means.** A TLS certificate that a process has loaded ends in less than
+14 days. `part` says which: `cert` is the certificate the process shows to
+others, `ca` is a CA certificate it accepts others by.
+
+**Which processes it covers.** Every metadata and data node, on every plane that
+uses TLS, and the engine's metrics endpoint. Not the certificates of clients
+(`vtopctl`, producers, consumers, scrapers) or those the engine uses towards its
+object store, Kafka and PostgreSQL.
+
+**What the process already did.** It goes on working with the certificate it has.
+It logs a WARN at its start and once a day. The line names the file and the date.
+
+**What to check.** Find the file in the WARN line, or by the `plane` label of
+`vtop_tls_certificate_not_after_timestamp_seconds`. Look at the file on disk with
+`openssl x509 -enddate -noout -in <file>`. If it has a later date, it was renewed
+and the process was not restarted. Look at the other nodes too: certificates made
+on one day end on one day.
+
+**What to do.** For `cert`, replace the certificate and its key, and restart one
+node at a time. For `ca`, add the next CA to the `ca` file on every node and
+client and restart them, before any certificate comes from it. If a CA in the file
+is no longer used, remove it.
+[Renew the certificates in time](../deploy/cluster-plane.md#renew-the-certificates-in-time)
+has the steps in order.
+
+**When it is safe to ignore.** If your certificates are made for less than 14
+days and something renews them and restarts the processes. Then lower the 14 days
+in the rule. A CA's own end does not stop connections between VTOP processes, but
+other programs may refuse what it issued.
+
+## VtopCertificateEnding
+
+**What it means.** The certificate that a process shows to others ends within two
+days, or has ended. A negative time in the summary is how long ago.
+
+**What the process already did.** It goes on running. Once the certificate has
+ended, others refuse it when they connect for the first time, and their message
+has `certificate expired`. A process that was connected before can go on, and
+connect again, until one of the two is restarted. So a range can look healthy for
+a long time.
+
+**What to check.** How many processes the alert names. If a majority of the
+metadata nodes has ended, no lease can be renewed and every range stops taking
+writes. A process whose metrics endpoint has the ended certificate can no longer
+be scraped: this alert then goes silent for it and `up` is 0. Do not take that as
+the end of the problem.
+
+**What to do.** Replace the certificate and its key, and restart the process. A new
+file alone changes nothing. Do not restart anything before its new files are in
+place: the restart ends the connections that still work.
+
+If certificates have ended already, the order matters. If a majority of the
+metadata nodes has ended, restart those first. If only data nodes have ended,
+restart them first and leave the metadata nodes alone: a restarted metadata node
+refuses the data nodes that still work. In a co-located cluster each restart
+renews both roles, so there is no such choice. The data nodes of a range cannot
+wait for each other then. The steps are at the end of
+[Renew the certificates in time](../deploy/cluster-plane.md#renew-the-certificates-in-time).
+
+If the certificate is good and the alert stays, look at the rest of its file. The
+gauge has the earliest end in the file, so an ended certificate that nobody needs
+any more, such as an old intermediate, keeps it firing. Remove it from the file
+and restart the process.
+
+**When it is safe to ignore.** Never. It clears when the process has been
+restarted with a file in which every certificate lasts longer.
+
 ## VtopMetaRaftStopped
 
 **What it means.** A metadata node hit an error its Raft core cannot continue
