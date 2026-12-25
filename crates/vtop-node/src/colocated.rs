@@ -32,6 +32,8 @@ use crate::config::{DataNodeConfig, MetaNodeConfig, ObservabilityConfig};
 use crate::observe::NodeObservability;
 use crate::{data_node, meta_node};
 use serde::Deserialize;
+use std::sync::Arc;
+use vtop_observe::ReadinessGate;
 
 /// A node that is both a metadata voter and a data-plane replica.
 #[derive(Debug, Deserialize)]
@@ -113,10 +115,10 @@ pub async fn run(
     // One registry, one gate, one endpoint. `node_info` carries the combined
     // role so a dashboard can tell a co-located node from a dedicated one
     // without inferring it from which metrics happen to be present.
-    let observability = NodeObservability::new(
+    let observability = Arc::new(NodeObservability::new(
         "colocated",
         &format!("meta-{}/data-{}", meta.node_id, data.node_uuid),
-    )?;
+    )?);
     // Readiness is the CONJUNCTION of the roles: each role flips the shared
     // gate once its listeners are bound, and the gate opens only on the
     // second flip. Without this, whichever role won startup would advertise
@@ -154,7 +156,10 @@ pub async fn run(
         .unwrap_or_default();
     let drain = std::time::Duration::from_secs(10).max(lease_bound);
     let (data_shutdown, data_shutdown_rx) = tokio::sync::watch::channel(false);
-    let meta_role = meta_node::serve(meta, &observability, metrics_addr, meta_shutdown_rx);
+    let meta_role = in_its_own_task(observability.gate.clone(), {
+        let observability = Arc::clone(&observability);
+        async move { meta_node::serve(meta, &observability, metrics_addr, meta_shutdown_rx).await }
+    });
     let data_role = data_node::serve(data, &observability, metrics_addr, data_shutdown_rx);
     share_fate(
         meta_role,
@@ -165,6 +170,33 @@ pub async fn run(
         drain,
     )
     .await
+}
+
+/// The metadata role, in a task of its own. Its accept loops run in the task
+/// that polls it, and the data role reads its whole range in the task that
+/// polls that: in one task the voter answered nobody meanwhile. With one of
+/// three nodes down the other two then had no quorum to renew a lease with, so
+/// the node that had just taken a range over lost it while it opened it.
+/// Started here and not at the first poll, which the data role can get first.
+/// Dropped, it stops, as a future does.
+fn in_its_own_task(
+    gate: ReadinessGate,
+    role: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+) -> impl std::future::Future<Output = Result<(), String>> {
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(role);
+    async move {
+        match task.join_next().await {
+            Some(Ok(ended)) => ended,
+            // A panic. The data role still drains: no traffic meanwhile.
+            Some(Err(error)) => {
+                let failed = format!("its task failed: {error}");
+                gate.close(format!("metadata role: {failed}"));
+                Err(failed)
+            }
+            None => unreachable!("one task was started"),
+        }
+    }
 }
 
 /// Run both roles until one stops, then stop the other in order and end with
@@ -321,6 +353,99 @@ mod tests {
         .await
         .unwrap();
         assert!(meta_stopped.load(Ordering::SeqCst));
+    }
+
+    /// The metadata role answers while the data role opens a large range, on
+    /// a node with one worker thread too, and also when the data role is the
+    /// first to be polled. It used to answer nobody until the range was open.
+    #[test]
+    fn the_metadata_role_answers_while_the_data_role_opens_its_range() {
+        const OPENING: Duration = Duration::from_secs(3);
+        for workers in [1, 4] {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let opening = Arc::new(std::sync::Barrier::new(2));
+            let client = std::thread::spawn({
+                let opening = Arc::clone(&opening);
+                move || {
+                    use std::io::Read;
+                    opening.wait();
+                    let asked = std::time::Instant::now();
+                    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+                    stream.set_read_timeout(Some(OPENING * 4)).unwrap();
+                    stream.read_exact(&mut [0]).unwrap();
+                    asked.elapsed()
+                }
+            });
+            let (_process, shutdown) = watch::channel(false);
+            let (data_stop, _data_stopping) = watch::channel(false);
+            let (meta_stop, mut meta_stopping) = watch::channel(false);
+            let ended = runtime.block_on(async {
+                let meta_role = in_its_own_task(ReadinessGate::ready(), async move {
+                    listener.set_nonblocking(true).unwrap();
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    loop {
+                        tokio::select! {
+                            Ok((mut stream, _)) = listener.accept() => {
+                                use tokio::io::AsyncWriteExt;
+                                stream.write_all(b"x").await.unwrap();
+                            }
+                            _ = async { meta_stopping.wait_for(|stop| *stop).await.map(drop) } => {
+                                return Ok(())
+                            }
+                        }
+                    }
+                });
+                let data_role = async {
+                    opening.wait();
+                    std::thread::sleep(OPENING);
+                    Ok(())
+                };
+                share_fate(meta_role, data_role, shutdown, data_stop, meta_stop, DRAIN).await
+            });
+            ended.unwrap();
+            let waited = client.join().unwrap();
+            assert!(
+                waited < OPENING / 2,
+                "{workers} workers: answered after {waited:?}"
+            );
+        }
+    }
+
+    /// A metadata role that panics ends the node like one that fails, and
+    /// closes the gate: the data role drains before the process is gone.
+    #[tokio::test]
+    async fn a_metadata_role_that_panics_is_an_error_and_not_ready() {
+        async fn role() -> Result<(), String> {
+            panic!("a bug")
+        }
+        let gate = ReadinessGate::ready();
+        let error = in_its_own_task(gate.clone(), role()).await.unwrap_err();
+        assert!(error.contains("its task failed"), "{error}");
+        assert!(!gate.is_ready());
+    }
+
+    /// Dropped, the metadata role stops: nothing goes on serving a port that
+    /// the process has given up.
+    #[tokio::test]
+    async fn a_metadata_role_that_is_dropped_stops() {
+        let held = Arc::new(());
+        let inside = Arc::clone(&held);
+        let role = in_its_own_task(ReadinessGate::ready(), async move {
+            let _inside = inside;
+            std::future::pending().await
+        });
+        assert!(tokio::time::timeout(Duration::from_millis(50), role)
+            .await
+            .is_err());
+        while Arc::strong_count(&held) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// Two roles in one process that each bound their own port would be two
