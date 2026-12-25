@@ -88,7 +88,10 @@ vtopctl list-batches --state failed,replay_required --since 24h --config /etc/vt
   included, and `p<partition>-<first>-<last>` in offsets for Kafka.
 - A running engine reads the range of a failed batch again, as a new batch. The row of
   the failed one stays until the next start or `vtopctl replay`. So a row in this list
-  is not a gap in the archive: `vtopctl audit-coverage` finds those.
+  is not by itself a gap in the archive: `vtopctl audit-coverage` finds those.
+- A batch that ended because the store did not answer a verification request is not
+  `failed`. Its row keeps the state it had reached, without an error, and the reason is
+  only in the log (`process cycle error`).
 - User names, passwords and query strings are cut out of a URL in an error.
 - With a filter or `--limit`, `list-batches` reads only the rows it lists. A row that
   cannot be read is then found by `vtopctl status`, or by a list without them.
