@@ -12728,6 +12728,42 @@ mod tests {
         assert_eq!(fs.archives_to_ask(9), asked, "it is asked again");
     }
 
+    /// The store has all the ledger names, and says so for an hour. A range of
+    /// the file that failed since is not among it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_does_not_stand_for_a_range_that_failed_since() {
+        for given_up in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.log").to_string_lossy().into_owned();
+            std::fs::write(&path, "one\ntwo\n").unwrap();
+            let row = archived_row(&path).await;
+            let mut fs = restarted_over(&path, &row);
+            the_store_has_all(&mut fs);
+            let marker = |end_byte| ProgressMarker::File {
+                path: path.clone(),
+                inode: row.inode,
+                start_byte: 0,
+                end_byte,
+                file_size: row.size,
+                mtime: row.mtime.clone(),
+                content_fingerprint: row.content.clone(),
+                tail_fingerprint: None,
+                ctime: None,
+                prefix_digest: None,
+            };
+            fs.keep_for_range(&marker(0), &marker(4), given_up);
+            read_and_commit(&mut fs, &path).await;
+            assert!(Path::new(&path).exists(), "given up: {given_up}");
+            assert_eq!(notice(&fs, "bytes 0..4 failed, were given up"), given_up);
+            if !given_up {
+                fs.release_for_range(&marker(0), &marker(4));
+                read_and_commit(&mut fs, &path).await;
+                assert!(!Path::new(&path).exists(), "all of it is archived");
+            }
+        }
+    }
+
     /// A store that never gives an answer is asked less and less.
     #[cfg(unix)]
     #[tokio::test]

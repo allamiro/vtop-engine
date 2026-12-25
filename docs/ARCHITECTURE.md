@@ -592,6 +592,24 @@ What follows from that, in the engine:
     store is asked again after `delete_quiet_seconds`, at most a minute. That
     pause doubles each time, up to an hour. After eight such files the round ends,
     and the files it left out wait half as long.
+  - A range of the file was read and is not archived: the file is kept, and looked
+    at again after the same pauses. A start leaves the batches of another engine
+    name alone while their claim runs, and reads on behind them, so the committed
+    position can be past a range that failed. The question is asked of every batch
+    of the file's inode that is not finished, whoever holds it: a committed batch
+    that was made after it has to hold its range. One that was made before it does
+    not count, because a file that is truncated in place keeps its inode. (If it
+    was only committed after it, the file is kept though nothing is missing.) For a
+    part of the file without any committed batch, a batch that was retired as
+    `SUPERSEDED` keeps the file too: that state can say no more than that the
+    source is past the range. A batch whose first page, or the page at its end, is
+    not that of the file is of other content and does not count, also when it was
+    committed under the same path and inode: a new file can get the inode of the one
+    that was deleted. One WARN (`archive_range_open`), at most once a minute, says
+    how many files are kept, and of the first one the range, the batch and who holds
+    it. At DEBUG every file is named each time it is looked at. These files are
+    counted as `archive_unknown`. They do not end the round, and neither does a file
+    that was removed or changed since: that says nothing about the store.
 
   The requests run beside the read passes, for four files at once with four
   requests each. There are two requests for a batch: 2,000 for a file of 1,000
