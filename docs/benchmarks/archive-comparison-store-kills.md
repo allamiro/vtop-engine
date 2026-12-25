@@ -15,7 +15,7 @@ Run `archive-store-kills-v0111`, host class `dedicated`, plan `hosted-store-kill
 
 This run's `seconds_to_first_object_after_restart` is not the time a restarted tool needs, and no figure on this page uses it. For each restart it took the next object of the run, even one written after a later kill and a later restart, and kept the median. A tool that wrote nothing between two kills was charged with the lives in between. Later runs measure each restart up to its own next kill, so the two are not comparable.
 
-Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Time to store-visible and time to source-committed, Objects written, A corrupted read-back.
+Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Time to store-visible and time to source-committed, Objects written at a steady rate, Objects written, Records lost to a fault outside the tool, A corrupted read-back.
 
 ## Where VTOP is behind, level and ahead
 
@@ -75,6 +75,8 @@ Three kill -9 per run, summed over the runs. K1: at the start of the Nth PUT; K2
 | crash-K2, 1 KiB | 18 | 0 | 0 | 0 |
 
 ## Reading this
+
+**Object counts, object sizes and PUTs per GiB are not on an equal footing.** Every tool closes an object at its own threshold, set to 32 MiB or 60 s for all, and the three count different bytes. VTOP counts the records' payload. Vector counts the size of its events in memory ([the option's text](https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/util/batch.rs#L100-L106), [the count](https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-common/src/byte_size_of.rs#L11-L21)), and Connect the staged file, which is compressed. In the drain run `archive-v0127-drain` (1,000,000 records of 1 KiB, 2,000,000 of 100 B) an object of Vector held about 17 MiB of payload at 1 KiB and 3 MiB at 100 B, one of VTOP 26 to 27 MiB and 21 to 24 MiB (the last one of a partition is short), and one of Connect about 163 MiB and 64 MiB. A run recorded before this was found says below, under "Deviations", that Vector's `batch.max_bytes` counts uncompressed payload. That is wrong; the measured figures are not affected.
 
 Not ranked: compression ratio (codec levels differ), JVM warm-up (excluded and recorded), each tool's exactly-once claim (the measured duplicates are the result). VTOP's `verify-off` profile is a deliberate weakening that isolates the cost of verification; it is in the CSV and the tables, never a second orange bar.
 

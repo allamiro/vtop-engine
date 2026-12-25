@@ -180,8 +180,10 @@ def probe(out: IO[bytes], log: IO[str], *, seed: int, tag: str, size: int, parti
 
 def live(out: IO[bytes], log: IO[str], *, seed: int, tag: str, start: int, rate: float, seconds: float,
          size: int, partitions: int = PARTITIONS, base_offsets: list[int] | None = None,
-         clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep) -> int:
-    """Write at `rate` records/s for `seconds`, open loop. Logs `seq,partition,offset,epoch_seconds` per record.
+         clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+         stopped: Callable[[], bool] = lambda: False) -> int:
+    """Write at `rate` records/s for `seconds`, or until `stopped` says so, open loop. Logs
+    `seq,partition,offset,epoch_seconds` per record.
 
     `base_offsets` is each partition's end offset when the run starts (0 for a fresh topic): a record's offset
     is its partition's count so far, since this producer is the topic's only writer. Returns the next sequence."""
@@ -190,7 +192,7 @@ def live(out: IO[bytes], log: IO[str], *, seed: int, tag: str, start: int, rate:
     seq = start
     while True:
         elapsed = clock() - began
-        if elapsed >= seconds:
+        if elapsed >= seconds or stopped():
             break
         due = int(elapsed * rate) - (seq - start)
         if due > 0:
@@ -220,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             cmd.add_argument("--rate", type=float, required=True)
             cmd.add_argument("--seconds", type=float, required=True)
             cmd.add_argument("--log", required=True)
+            cmd.add_argument("--stop-file", default="", help="stop as soon as this file is there")
             cmd.add_argument("--base-offsets", default="", help="comma-separated end offsets, one per partition")
     args = parser.parse_args(argv)
     out = sys.stdout.buffer
@@ -244,7 +247,8 @@ def main(argv: list[str] | None = None) -> int:
     # cell counted both attempts and waited for offsets the new topic never held (review finding on #925).
     with open(args.log, "w", encoding="utf-8") as log:
         live(out, log, seed=args.seed, tag=args.tag, start=args.start, rate=args.rate, seconds=args.seconds,
-             size=args.size, partitions=args.partitions, base_offsets=base)
+             size=args.size, partitions=args.partitions, base_offsets=base,
+             stopped=lambda: bool(args.stop_file) and os.path.exists(args.stop_file))
     return 0
 
 

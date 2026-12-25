@@ -21,7 +21,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from archive_compare.kind import KIND  # noqa: E402
+from archive_compare.kind import KIND, LOSS_CELLS  # noqa: E402
 from compare_common import report as creport  # noqa: E402
 from compare_common import schema  # noqa: E402
 
@@ -65,8 +65,14 @@ REPORT = creport.Report(
                       (M("visible", "store-visible p99, ms", "visible_p99_ms", "lower", ("live",), digits=0),
                        M("committed", "source-committed p99, ms", "committed_p99_ms", "lower", ("live",),
                          digits=0))),
+        creport.Chart("archive-live-objects", "Objects written at a steady rate",
+                      "The live cell's object count and median object size: what a shorter wait for an object costs.",
+                      (M("live_objects", "objects", "objects", "lower", ("live",), digits=0),
+                       M("live_size", "object size p50, bytes", "object_size_p50_bytes", "higher", ("live",),
+                         digits=0)), needs_value=True),
         creport.Chart("archive-objects", "Objects written",
-                      "Object count and median object size under the same size and age thresholds.",
+                      "Object count and median object size. Each tool's threshold is 32 MiB, and each counts other "
+                      "bytes: not an equal footing (see \"Reading this\").",
                       (M("objects", "objects", "objects", "lower", DRAIN, digits=0),
                        M("size", "object size p50, bytes", "object_size_p50_bytes", "higher", DRAIN, digits=0))),
         creport.Chart("archive-crash", "What a kill -9 costs",
@@ -77,6 +83,12 @@ REPORT = creport.Report(
                        M("torn", "torn objects", "torn_objects", "lower", CRASH, reduce="sum", digits=0),
                        M("orphans", "orphan objects", "orphan_objects", "lower", CRASH, reduce="sum",
                          digits=0))),
+        creport.Chart("archive-outside-fault", "Records lost to a fault outside the tool",
+                      "store-outage: the store goes away {stops} times for {outage_seconds} s while batches are in "
+                      "flight. recreated-topic: the topic is deleted and made again; the new topic's records count. "
+                      "Objects of 1,000 records. A run counts only if the tool met the fault and caught up.",
+                      (M("lost", "records lost (gaps)", "gaps", "lower", LOSS_CELLS, reduce="sum", digits=0),
+                       M("twice", "duplicate records", "duplicates", "lower", LOSS_CELLS, reduce="sum", digits=0))),
         creport.Chart("archive-verify-fault", "A corrupted read-back",
                       "The tap flips one bit in the body of a read-back of one object in {fault_one_in}. A tool that "
                       "never reads back cannot notice it: that is by design, and no speed ranking is drawn from it.",
@@ -85,6 +97,17 @@ REPORT = creport.Report(
     ),
     group_label=group_label,
     notes=("## Reading this\n\n"
+           "**Object counts, object sizes and PUTs per GiB are not on an equal footing.** Every tool closes an object "
+           "at its own threshold, set to 32 MiB or 60 s for all, and the three count different bytes. VTOP counts the "
+           "records' payload. Vector counts the size of its events in memory ([the option's text]("
+           "https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/util/batch.rs#L100-L106), [the count]("
+           "https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-common/src/byte_size_of.rs#L11-L21)), and "
+           "Connect the staged file, which is compressed. In the drain run `archive-v0127-drain` (1,000,000 records of "
+           "1 KiB, 2,000,000 of 100 B) an object of Vector held about 17 MiB of payload at 1 KiB and 3 MiB at 100 B, "
+           "one of VTOP 26 to 27 MiB and 21 to 24 MiB (the last one of a partition is short), and one of Connect "
+           "about 163 MiB and 64 MiB. A run recorded before this was found says below, under "
+           "\"Deviations\", that Vector's `batch.max_bytes` counts uncompressed payload. That is wrong; the measured "
+           "figures are not affected.\n\n"
            "Not ranked: compression ratio (codec levels differ), JVM warm-up (excluded and recorded), each tool's "
            "exactly-once claim (the measured duplicates are the result). VTOP's `verify-off` profile is a "
            "deliberate weakening that isolates the cost of verification; it is in the CSV and the tables, never a "

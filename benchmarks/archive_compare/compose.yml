@@ -166,7 +166,10 @@ services:
     image: timberio/vector:0.61.0-debian@sha256:f6c23b5a7e16fb2838d33619ef7acf4bad2289a7cf22bc90efc2371f520c4ea2
     profiles: ["vector"]
     command: ["--config", "/etc/vector/vector.yaml"]
-    environment: *tool-env
+    environment:
+      <<: *tool-env
+      # `info` is Vector's default; a kill run with the disk buffer adds the buffer's debug lines (evidence.py).
+      VECTOR_LOG: ${VECTOR_LOG:-info}
     volumes:
       - ${TOOL_CONFIG:-/dev/null}:/etc/vector/vector.yaml:ro
       - vector-data:/var/lib/vector
@@ -189,6 +192,21 @@ services:
       - ${TOOL_CONFIG:-/dev/null}:/etc/connect/connector.properties:ro
       - ${WORKER_CONFIG:-/dev/null}:/etc/connect/worker.properties:ro
       - connect-data:/data
+    cpus: ${TOOL_CPUS:-2}
+    mem_limit: ${TOOL_MEMORY:-2g}
+    memswap_limit: ${TOOL_MEMORY:-2g}
+    networks: [lab]
+
+  # The lossy control (compare_common/lossy_control.py): commits before it uploads, to show that a fault cell sees a
+  # loss. Not a product; in the same limit class as the tools.
+  lossy-control:
+    image: ${HARNESS_IMAGE:-python:3.12.16-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b}
+    profiles: ["lossy-control"]
+    working_dir: /bench
+    command: ["python", "-m", "compare_common.lossy_control", "--topic", "${TOPIC:-bench}", "--partitions", "${PARTITIONS:-3}"]
+    environment: *tool-env
+    volumes:
+      - ${BENCH_DIR:-..}:/bench:ro
     cpus: ${TOOL_CPUS:-2}
     mem_limit: ${TOOL_MEMORY:-2g}
     memswap_limit: ${TOOL_MEMORY:-2g}

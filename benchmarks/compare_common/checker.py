@@ -70,6 +70,7 @@ class Result(NamedTuple):
     # seq -> the earliest LastModified of an object holding it (for time to store-visible).
     first_visible: dict[int, float]
     object_sizes: list[int]
+    missing: frozenset[int] = frozenset()  # the gaps, all of them (`gap_sample` is for a message)
 
     def counts(self) -> dict[str, int]:
         return {name: getattr(self, name) for name in
@@ -172,6 +173,7 @@ def check(snapshot: Snapshot, expected: Iterable[int], run_tag: str, *,
         orphan_keys=orphan_keys,
         first_visible=first_visible,
         object_sizes=sizes,
+        missing=frozenset(gaps),
     )
 
 
