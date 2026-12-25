@@ -1,0 +1,28 @@
+name: scratch recovery names
+on:
+  push:
+    branches: [scratch/recovery-names]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  proof:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "lint", run: "lint" }
+          - { name: "tests of the ledger stores", run: "lib" }
+          - { name: "the new tests", run: "with" }
+          - { name: "without the change the same tests fail", run: "without" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: bash .github/rn.sh ${{ matrix.run }}
