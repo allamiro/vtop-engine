@@ -1,0 +1,53 @@
+name: scratch one bad file
+on:
+  push:
+    branches: [scratch/one-bad-file]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  adapters:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+          cargo fmt --all --check
+          scripts/check-naming.sh
+          cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-adapters --locked
+      - if: runner.os == 'Linux'
+        run: cargo test -p vtop-cli --locked --features failpoints
+  without:
+    name: without the change the tests fail
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          set -o pipefail
+          python3 - <<'P'
+          for f in ('file_source', 'syslog_spool_source'):
+              p = f'crates/vtop-adapters/src/{f}.rs'; s = open(p).read()
+              a = 'Err(_) if !records.is_empty() => break,'; assert s.count(a) == 1
+              s = s.replace(a, '')
+              if f == 'file_source':
+                  a = 'mtime: continuity::modified(md),'; b = 'mtime: md.modified().ok().map(DateTime::from),'
+              else:
+                  a = 'mtime: continuity::modified(md).map_or_else(String::new, |at| at.to_rfc3339()),'
+                  b = 'mtime: md.modified().ok().map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339()).unwrap_or_default(),'
+              assert s.count(a) == 1, f
+              open(p, 'w').write(s.replace(a, b))
+          P
+          if cargo test -p vtop-adapters --lib --locked -- the_lines_before_an_unreadable_place_are_read a_file_with_an_absurd_mtime_is_read 2>&1 | tee t.log; then exit 1; fi
+          grep -q '0 passed; 4 failed' t.log
