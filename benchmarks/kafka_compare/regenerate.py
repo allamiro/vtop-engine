@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import itertools
 import json
 import os
 import shlex
@@ -64,6 +65,7 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 # Run as a script, the package's parent is not on the path; run_outputs is the one reader of report.json.
 sys.path.insert(0, os.path.dirname(HERE))
+from compare_common import hostmeta  # noqa: E402
 from kafka_compare import run_outputs  # noqa: E402
 
 REPORT = os.path.join(HERE, "report.py")
@@ -161,12 +163,16 @@ def committed_runs(repo: str = REPO) -> list[str]:
     return sorted(runs)
 
 
-def _started_at(run_dir: str) -> str:
+def _environment(run_dir: str) -> dict:
     try:
         with open(os.path.join(run_dir, "environment.json"), encoding="utf-8") as handle:
-            started = json.load(handle).get("started_at")
+            return json.load(handle)
     except (OSError, ValueError) as exc:
         raise Refused(f"{run_dir}: no readable environment.json to order the run by: {exc}") from exc
+
+
+def _started_at(run_dir: str) -> str:
+    started = _environment(run_dir).get("started_at")
     if not isinstance(started, str) or not started:
         raise Refused(f"{run_dir}/environment.json records no started_at to order the run by")
     return started
@@ -175,8 +181,9 @@ def _started_at(run_dir: str) -> str:
 def superseded(runs: list[str], repo: str = REPO, *, results: str = RESULTS, images: str = IMAGES,
                allow_latency_run: bool = True) -> dict[str, str]:
     """{run id: the id of the run it supersedes}, after checking every `supersedes`: it names a committed run in
-    the same results directory, of the same kind, that started before the run that names it, and no chain of them
-    loops. `results` and `images` are the kind's directories (compare_common/regenerate.py passes its own)."""
+    the same results directory, of the same kind, that started before the run that names it, on no other instance
+    type (a result from one class of host does not replace another's, #737), and no chain of them loops. `results`
+    and `images` are the kind's directories (compare_common/regenerate.py passes its own)."""
     by_id = {os.path.basename(run): run for run in runs}
     names: dict[str, str] = {}
     for run in runs:
@@ -207,6 +214,10 @@ def superseded(runs: list[str], repo: str = REPO, *, results: str = RESULTS, ima
         if not _started_at(by_id[target]) < _started_at(by_id[run_id]):
             raise Refused(f"{results}/{run_id} supersedes {target!r}, which started {_started_at(by_id[target])}, "
                           f"not before it ({_started_at(by_id[run_id])}): a run replaces only an earlier one")
+        was, now = (hostmeta.recorded_type(_environment(by_id[run])) for run in (target, run_id))
+        if was and now and was != now:
+            raise Refused(f"{results}/{run_id} ran on {now} and supersedes {target!r}, which ran on {was}: two classes "
+                          "of host are shown side by side, so give the run its own doc and img_dir instead")
     return names
 
 
@@ -216,10 +227,24 @@ def current_runs(runs: list[str], repo: str = REPO) -> list[str]:
     return [run for run in runs if os.path.basename(run) not in replaced]
 
 
+def _same_measurement(one: str, two: str) -> bool:
+    """Whether two runs may have measured the same thing: one matrix and timeout profile, and hosts that cannot be
+    told apart. The later of such a pair has to say `supersedes`."""
+    a, b = _environment(one), _environment(two)
+    return (a.get("matrix") == b.get("matrix") and not hostmeta.different_hosts(a, b)
+            and (a.get("comparable") or {}).get("profile") == (b.get("comparable") or {}).get("profile"))
+
+
 def current_run(kind: str, repo: str = REPO) -> str:
     """The one current committed run of `kind` (throughput, failover, crash), relative to the repository, or
-    Refused naming what there is instead."""
+    Refused naming what there is instead. When no two of them measured the same matrix on the same class of host
+    (#737), it is the one that writes the kind's default page: the others have pages of their own."""
     mine = [run for run in current_runs(committed_runs(repo), repo) if run_outputs.run_kind(run) == kind]
+    if len(mine) > 1 and not any(_same_measurement(one, two) for one, two in itertools.combinations(mine, 2)):
+        own = {run: run_outputs.resolve(run, repo, IMAGES, allow_latency_run=True, allow_supersedes=True)
+               for run in mine}
+        default = [run for run in mine if own[run] is None or own[run].doc is None]
+        mine = default if len(default) == 1 else mine
     if len(mine) != 1:
         if not mine:
             raise Refused(f"no current {kind} run is committed under {RESULTS}/")

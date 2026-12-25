@@ -18,16 +18,16 @@ How does VTOP's actual job, archiving telemetry to object storage under the comm
 
 ## What is measured yet
 
-| comparison | use cases | run | host class | plan | date | page |
-|---|---|---|---|---|---|---|
-| archive | (a), (d), (e) | `archive-store-kills-v0111` | dedicated | hosted-store-kills | 2026-11-23 | [full report](archive-comparison-store-kills.md) |
-| archive | (a), (d), (e) | `archive-time-kills-fault-v0111` | dedicated | hosted-time-kills-fault | 2026-11-23 | [full report](archive-comparison-time-kills-fault.md) |
-| archive | (a), (d), (e) | `archive-v0127-drain` | dedicated | dec-drain | 2026-12-23 | [full report](archive-comparison-drain.md) |
-| archive | (a), (d), (e) | `archive-v0127-live` | dedicated | dec-live | 2026-12-23 | [full report](archive-comparison-live.md) |
-| spool | (b), (d) | `spool-v0127-crash` | dedicated | hosted-crash | 2026-12-23 | [full report](spool-comparison-crash.md) |
-| spool | (b), (d) | `spool-v0127-drain` | dedicated | dec-drain | 2026-12-23 | [full report](spool-comparison-drain.md) |
-| spool | (b), (d) | `spool-v0127-rotation` | dedicated | hosted-rotation | 2026-12-23 | [full report](spool-comparison-rotation.md) |
-| link | (c) | `link-hosted-v0111` | hosted | hosted | 2026-11-23 | [full report](link-comparison.md) |
+| comparison | use cases | run | host class | instance type | plan | date | page |
+|---|---|---|---|---|---|---|---|
+| archive | (a), (d), (e) | `archive-store-kills-v0111` | dedicated | c6i.4xlarge | hosted-store-kills | 2026-11-23 | [full report](archive-comparison-store-kills.md) |
+| archive | (a), (d), (e) | `archive-time-kills-fault-v0111` | dedicated | c6i.4xlarge | hosted-time-kills-fault | 2026-11-23 | [full report](archive-comparison-time-kills-fault.md) |
+| archive | (a), (d), (e) | `archive-v0127-drain` | dedicated | c6i.4xlarge | dec-drain | 2026-12-23 | [full report](archive-comparison-drain.md) |
+| archive | (a), (d), (e) | `archive-v0127-live` | dedicated | c6i.4xlarge | dec-live | 2026-12-23 | [full report](archive-comparison-live.md) |
+| spool | (b), (d) | `spool-v0127-crash` | dedicated | c6i.4xlarge | hosted-crash | 2026-12-23 | [full report](spool-comparison-crash.md) |
+| spool | (b), (d) | `spool-v0127-drain` | dedicated | c6i.4xlarge | dec-drain | 2026-12-23 | [full report](spool-comparison-drain.md) |
+| spool | (b), (d) | `spool-v0127-rotation` | dedicated | c6i.4xlarge | hosted-rotation | 2026-12-23 | [full report](spool-comparison-rotation.md) |
+| link | (c) | `link-hosted-v0111` | hosted | not recorded | hosted | 2026-11-23 | [full report](link-comparison.md) |
 
 Committed and not drawn on this page, because a chart here holds one profile per product:
 
@@ -62,6 +62,96 @@ Generated from the scoreboards below; "level" is within 5% of the best other sys
     - archive: VTOP is level on: GET per GiB, drain, 1 KiB (0.0 against Vector's 0.0); GET per GiB, drain, 100 B (0.0 against Vector's 0.0).
     - archive: VTOP is ahead on no metric.
     - archive: No comparison (a system had no usable value): corrupt objects committed past, verify-fault, 1 KiB.
+
+## Where VTOP is slower, and by how much
+
+One table per source, because a result for one source says nothing about another. A line is a performance metric in which VTOP's median is worse than the best other product's by more than 5%; the factor is between the two medians, and a factor of two is half the throughput or twice the time. Failed and refused repetitions are listed, never left out. Correctness results (lost and duplicate records) are in the sections below.
+
+### Kafka topic
+
+| case | measured | VTOP | best other | VTOP is worse by | host | run |
+|---|---|---|---|---|---|---|
+| drain, 100 B | records/s | 24,483 (24,280-24,488) | Vector 26,569 (26,564-26,569) | 1.09x | c6i.4xlarge | archive-v0127-drain |
+| drain, 100 B | MiB/s of source bytes | 2.3 (2.3-2.3) | Vector 2.5 | 1.09x | c6i.4xlarge | archive-v0127-drain |
+| drain, 1 KiB | CPU-seconds per GiB archived | 71.0 (69.9-71.8) | Vector 55.0 (54.7-55.1) | 1.29x | c6i.4xlarge | archive-v0127-drain |
+| drain, 1 KiB | PUT per GiB | 77.6 (75.5-77.6) | Kafka Connect S3 (Lenses) 44.0 | 1.76x | c6i.4xlarge | archive-v0127-drain |
+| drain, 1 KiB | HEAD per GiB | 116.4 (113.2-116.4) | Vector 1.1 | 110.85x | c6i.4xlarge | archive-v0127-drain |
+| drain, 100 B | HEAD per GiB | 145.0 (128.8-145.0) | Vector 5.4 | 26.99x | c6i.4xlarge | archive-v0127-drain |
+| live, 1 KiB | store-visible p99, ms | 56,148 (55,540-56,162) | Vector 5,170 (5,169-5,170) | 10.86x | c6i.4xlarge | archive-v0127-live |
+| live, 1 KiB | source-committed p99, ms | 56,361 (55,764-56,514) | Vector 9,582 (9,578-9,598) | 5.88x | c6i.4xlarge | archive-v0127-live |
+
+- Level, within 5%: records/s, drain, 1 KiB (10,220 (10,007-10,381) against Vector 10,495 (10,494-10,496); c6i.4xlarge); MiB/s of source bytes, drain, 1 KiB (10.0 (9.8-10.1) against Vector 10.2; c6i.4xlarge); GET per GiB, drain, 1 KiB (0.0 against Vector 0.0; c6i.4xlarge); GET per GiB, drain, 100 B (0.0 against Vector 0.0; c6i.4xlarge).
+- VTOP is ahead: CPU-seconds per GiB archived, drain, 100 B (57.4 (57.3-57.6) against Vector 136.8 (135.2-137.4); c6i.4xlarge); peak RSS (sampled), bytes, drain, 1 KiB (458,612,736 (435,609,600-473,542,656) against Vector 553,398,272 (550,768,640-574,873,600); c6i.4xlarge); peak RSS (sampled), bytes, drain, 100 B (235,728,896 (221,167,616-238,108,672) against Vector 297,930,752 (293,892,096-298,942,464); c6i.4xlarge); PUT per GiB, drain, 100 B (96.6 (85.9-96.6) against Kafka Connect S3 (Lenses) 128.8; c6i.4xlarge).
+
+### Plain files
+
+| case | measured | VTOP | best other | VTOP is worse by | host | run |
+|---|---|---|---|---|---|---|
+| drain, file, rename | peak RSS (sampled), bytes | 438,718,464 (435,449,856-439,029,760) | Fluent Bit 54,398,976 (53,837,824-55,279,616) | 8.06x | c6i.4xlarge | spool-v0127-drain |
+
+- VTOP is ahead: lines/s, drain, file, rename (190,725 (190,585-191,486) against Fluent Bit 32,985 (32,506-32,986); c6i.4xlarge); MiB/s of source bytes, drain, file, rename (36.6 (36.5-36.7) against Fluent Bit 6.3 (6.2-6.3); c6i.4xlarge); CPU-seconds per GiB, drain, file, rename (25.7 (25.6-25.8) against Fluent Bit 31.1 (31.1-31.3); c6i.4xlarge).
+
+Failed or refused, and so in no figure above:
+
+| product | case | status | repetitions | reason recorded | host | run |
+|---|---|---|---|---|---|---|
+| Vector (acks) | drain, file, rename | failed | 3 of 3 | the tool exited before the run reached quiescence | c6i.4xlarge | spool-v0127-drain |
+
+### Whole files, over a shaped link
+
+No performance cell is committed for this source, so VTOP's speed is neither better nor worse here: it is unknown.
+
+Failed or refused, and so in no figure above:
+
+| product | case | status | repetitions | reason recorded | host | run |
+|---|---|---|---|---|---|---|
+| rclone (size-and-checksum) | wan100-policed | failed | 1 of 1 | rclone exited timeout (34 of 48 files committed): | Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz, 16 CPUs | link-hosted-v0111 |
+
+Run `link-hosted-v0111` has no performance cell, so it ranks no product on speed. These are the times its correctness cell recorded, which are not a speed comparison:
+
+| product | case | repetition | status | seconds to complete | objects committed |
+|---|---|---|---|---|---|
+| aws-cli | wan100-policed | 1 | ok | 2618.70 | 48 of 48 |
+| VTOP | wan100-policed | 1 | ok | 1638.70 | 48 of 48 |
+| rclone | wan100-policed | 1 | failed | 3600.23 | 34 of 48 |
+| s5cmd | wan100-policed | 1 | ok | 1083.97 | 48 of 48 |
+
+### Syslog spool
+
+VTOP has no value to compare: how much slower it is here is unknown.
+
+- No comparison, since VTOP or every other product has no usable value: lines/s, drain, syslog-spool, rename (failed against Fluent Bit 32,495 (32,456-35,883); c6i.4xlarge); MiB/s of source bytes, drain, syslog-spool, rename (failed against Fluent Bit 6.2 (6.2-6.9); c6i.4xlarge); CPU-seconds per GiB, drain, syslog-spool, rename (failed against Fluent Bit 31.6 (31.5-31.9); c6i.4xlarge); peak RSS (sampled), bytes, drain, syslog-spool, rename (failed against Fluent Bit 54,939,648 (54,079,488-55,230,464); c6i.4xlarge).
+
+Failed or refused, and so in no figure above:
+
+| product | case | status | repetitions | reason recorded | host | run |
+|---|---|---|---|---|---|---|
+| VTOP (strong) | drain, syslog-spool, rename | failed | 3 of 3 | the tool exited before the run reached quiescence | c6i.4xlarge | spool-v0127-drain |
+| Vector (acks) | drain, syslog-spool, rename | failed | 3 of 3 | the tool exited before the run reached quiescence | c6i.4xlarge | spool-v0127-drain |
+
+### Cluster and Kafka gateway, against Apache Kafka
+
+These runs move no object to a store: VTOP is a replicated log here, driven through its Kafka gateway (throughput) or its own client (failover), and the comparison is with Kafka itself. VTOP acknowledges after two of three nodes have synced to disk, Kafka as shipped after replication; the [comparison](kafka-comparison.md) and [failover](kafka-failover.md) pages say what that means.
+
+| case | measured | VTOP | best other | VTOP is worse by | host | run |
+|---|---|---|---|---|---|---|
+| 100 B records | produced, records/s | 24,419 (24,181-25,107) | Apache Kafka 293,112 (221,750-402,145) | 12.00x | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 100 B records | consumed, records/s | 645,180 (422,488-718,412) | Apache Kafka 2,217,313 (2,083,350-4,894,003) | 3.44x | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 100 B records, offered 25% of Kafka's saturation | produce p99, ms | not sustained: 21,744 of 73,277 records/s, p99 19,914 (17,052-45,098) | Apache Kafka 10 (8-13) | no factor | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 100 B records, offered 50% of Kafka's saturation | produce p99, ms | not sustained: 21,829 of 146,555 records/s, p99 22,555 (19,705-53,136) | Apache Kafka 100 (97-105) | no factor | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 100 B records, offered 75% of Kafka's saturation | produce p99, ms | not sustained: 22,974 of 219,833 records/s, p99 20,582 (20,582-57,874) | Apache Kafka 1,178 (140-1,297) | no factor | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 1 KiB records | produced, records/s | 2,374 (2,243-3,164) | Apache Kafka 32,965 (31,829-35,871) | 13.89x | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 1 KiB records | consumed, records/s | 222,626 (210,489-223,922) | Apache Kafka 1,226,060 (787,768-1,764,489) | 5.51x | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 1 KiB records, offered 25% of Kafka's saturation | produce p99, ms | not sustained: 2,320 of 8,241 records/s, p99 16,906 (15,923-17,405) | Apache Kafka 9 (5-16) | no factor | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 1 KiB records, offered 50% of Kafka's saturation | produce p99, ms | not sustained: 2,518 of 16,482 records/s, p99 18,587 (17,487-18,781) | Apache Kafka 227 (19-320) | no factor | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| 1 KiB records, offered 75% of Kafka's saturation | produce p99, ms | not sustained: 2,331 of 24,723 records/s, p99 20,509 (17,848-71,495) | Apache Kafka 1,311 (549-1,630), not sustained in every repetition | no factor | Apple M5 Max, 18 CPUs | 20261109T232328Z |
+| kill -9 of the leader, default timeouts | writes stopped, s | 19.57 (19.08-19.58) | Apache Kafka 10.20 (8.38-15.24) | 1.92x | c6i.4xlarge | failover-v0111-c6i4x |
+| kill -9 of the leader, default timeouts | until a new leader, s | 13.79 (13.35-13.83) | Apache Kafka 9.33 (7.36-14.23) | 1.48x | c6i.4xlarge | failover-v0111-c6i4x |
+| orderly stop of the leader, default timeouts | writes stopped, s | 7.03 (6.91-7.58) | Apache Kafka 1.03 (0.06-1.04) | 6.81x | c6i.4xlarge | failover-v0111-c6i4x |
+| orderly stop of the leader, default timeouts | until a new leader, s | 1.28 (1.25-2.19) | Apache Kafka 0.09 (0.03-0.13) | 14.60x | c6i.4xlarge | failover-v0111-c6i4x |
+| network partition of the leader, default timeouts | until a new leader, s | 13.17 (13.12-13.73) | Apache Kafka 9.72 (9.40-16.15) | 1.36x | c6i.4xlarge | failover-v0111-c6i4x |
+
+- Level, within 5%: writes stopped, s, network partition of the leader, default timeouts (31.00 (30.14-33.40) against Apache Kafka 30.05 (30.04-30.05); c6i.4xlarge).
 
 ## (a) Kafka topic to object storage
 
@@ -486,7 +576,7 @@ Rules 1 to 10 are the Kafka comparison's (#595) with "Kafka" read as "every othe
 
 ## Limits of this evidence
 
-- **One host.** Every run is on a single machine (its CPU, disk and kernel are in each chart's footer), with every tool in its own container of 2 CPUs and 2 GiB. It is an indicative comparison of the tools as configured here, not a production benchmark and not a statement about any other hardware.
+- **One host per figure.** Every run is on a single machine (its CPU, disk and kernel are in each chart's footer), with every tool in its own container of 2 CPUs and 2 GiB. Runs on two classes of host are shown side by side and never averaged. It is an indicative comparison of the tools as configured here, not a production benchmark and not a statement about any other hardware.
 - **One object store: MinIO.** Every tool writes to the same lab MinIO. A different store, a real S3 region or a different network would change request latency, request counts and the link results; MinIO's upstream is archived, so the store build is recorded with each run.
 - **One plan per run.** A run's plan (cells, record sizes, repetitions, host class) is named beside its results; a smaller plan has fewer cells and fewer repetitions, and its host class decides which metrics are valid at all (a hosted runner's performance rows are refused).
 - **Defaults and documented best configurations only.** A tool configured differently, or tuned beyond the documented grid, may do better or worse.

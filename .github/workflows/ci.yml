@@ -289,6 +289,13 @@ jobs:
               # measurements they are drawn from, the output, and the README
               # whose prose quotes the same figures.
               - 'benchmarks/readme_charts.py'
+              # The command behind each chart and the page that lists them
+              # (#737), the generator of the TCP sweep's charts, and the node
+              # default that decides whether a crash run can be repeated.
+              - 'benchmarks/reproduce.py'
+              - 'benchmarks/egress_baseline.py'
+              - 'docs/assets/egress-483/**'
+              - 'crates/vtop-node/src/config.rs'
               # The README's cards (#714): their generator, the facts module
               # they draw from, and what it reads beyond the measurements:
               # the compose file (Kafka and MinIO versions), the Cargo files
@@ -305,6 +312,7 @@ jobs:
               - '.github/workflows/postgres-matrix.yml'
               # The tests this job runs: a change to a test alone must run
               # it (tests/test_benchmark_charts_job.py checks the list).
+              - 'benchmarks/tests/test_reproduce.py'
               - 'benchmarks/tests/test_readme_charts.py'
               - 'benchmarks/tests/test_readme_cards.py'
               - 'benchmarks/tests/test_site_facts.py'
@@ -2893,6 +2901,12 @@ jobs:
             echo "$drift"
             exit 1
           fi
+      # What the steps above leave open (#737): the TCP sweep's charts, a
+      # published chart that nothing says how to repeat, and a stale
+      # docs/benchmarks/reproduce.md. It redraws the rest once more, as a
+      # reader does with the same command.
+      - name: Every published chart is redrawn, and has its command or a reason
+        run: python3 benchmarks/reproduce.py --check
 
   # The SQLite ledger's backup and restore, drilled (#734): an engine archives a
   # growing file, the ledger is backed up with the online backup API while it
@@ -2983,7 +2997,8 @@ jobs:
       - name: Run the sizing rows' ci profile, and check that every point passed
         run: |
           python benchmarks/scale/rows.py --profile ci --vtopctl target/debug/vtopctl \
-            --results "$RUNNER_TEMP/scale-results" --run-id rows-ci --work-root "$RUNNER_TEMP"
+            --results "$RUNNER_TEMP/scale-results" --run-id rows-ci --work-root "$RUNNER_TEMP" \
+            --shared-host "a GitHub-hosted runner, neighbours unknown"
           python benchmarks/scale/rows.py --check "$RUNNER_TEMP/scale-results/rows-ci" --every-point ok
           python benchmarks/scale/report.py --check-run "$RUNNER_TEMP/scale-results/rows-ci"
       - name: Keep the run

@@ -114,8 +114,8 @@ correctness cells only, against the lab MinIO.
 - Vector duplicated records after kills.
 - Connect left its 18 staging and index objects per cell. These are a floor of its design.
 
-**The verify-fault cell does not test VTOP.** The page scores VTOP "behind", with 2 corrupt objects committed past,
-but the fault corrupts only the body of a GET. VTOP's shipped profile verifies with the store's SHA-256 checksum
+**The verify-fault cell does not test VTOP.** The page says `not exercised` for VTOP and compares nothing. The run
+counted 2 corrupt objects committed past, but the fault corrupts only the body of a GET. VTOP's shipped profile verifies with the store's SHA-256 checksum
 over HEAD and issues no GET: the tap saw 0 GETs from VTOP. So VTOP's verification was never exercised, and nothing
 in the bucket was corrupt. The cell needs a fault that the checksum path sees. Since this round, #1043 added one:
 the `verify-readback` cell runs VTOP with `checksum.algorithm: blake3`, which verifies by reading each object back,
@@ -259,6 +259,8 @@ after the round; the results above are unchanged, and a fix that changes a measu
 
 ## Reproducing
 
-The commands each run used are in its `environment.json` and in the measurements directory. The ingest steps
+Each run's `environment.json` holds the plan or matrix it ran, and no command: these runs were made before the harnesses
+recorded one. [Reproduce a chart](reproduce.md) gives the command that repeats each chart, checked against that record,
+and names the runs that no command repeats today. The ingest steps
 (copy a run under its kind's `results/`, add a `report.json`, commit, then run `regenerate.py`) are in the
 [benchmarks README](https://github.com/allamiro/vtop-engine/blob/main/benchmarks/README.md#ingesting-a-results-directory-the-v0110-aws-round).

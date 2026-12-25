@@ -1,0 +1,97 @@
+{
+  "name": "737-class2",
+  "issues": [
+    737,
+    596,
+    597
+  ],
+  "about": "Class 2 of the two host classes, half of class 1's CPUs and memory. The same stages run on both classes. Not in it: zstd and a second VTOP partition, which run.py does not run, 10 KiB records (4 more hours) and the faults F1c, F2 and F5 (5 more).",
+  "instance_type": "c6i.2xlarge",
+  "root_gib": 30,
+  "data_gib": 200,
+  "hours": 19,
+  "min_hours": 9,
+  "extras_usd": 0.6,
+  "kernel_modules": [
+    "ifb",
+    "sch_netem",
+    "sch_tbf",
+    "sch_ingress",
+    "cls_u32",
+    "act_mirred",
+    "act_police"
+  ],
+  "gate": {
+    "minutes": 60,
+    "stages": [
+      {
+        "kind": "throughput",
+        "plan": "smoke",
+        "tools": "kafka,vtop"
+      },
+      {
+        "kind": "failover",
+        "plan": "smoke",
+        "tools": "kafka,vtop"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "name": "matrix",
+      "kind": "throughput",
+      "plan": "matrix",
+      "minutes": 375,
+      "tools": "kafka,vtop",
+      "sources": [
+        "cluster"
+      ],
+      "report": {
+        "doc": "docs/benchmarks/kafka-comparison-c6i-2xlarge.md",
+        "img_dir": "docs/benchmarks/img/737-c6i-2xlarge"
+      }
+    },
+    {
+      "name": "defaults",
+      "kind": "failover",
+      "plan": "defaults",
+      "minutes": 225,
+      "tools": "kafka,vtop",
+      "sources": [
+        "cluster"
+      ],
+      "report": {
+        "doc": "docs/benchmarks/kafka-failover-c6i-2xlarge.md",
+        "img_dir": "docs/benchmarks/img/737-c6i-2xlarge-failover"
+      }
+    },
+    {
+      "name": "matched",
+      "kind": "failover",
+      "plan": "matched",
+      "minutes": 225,
+      "tools": "kafka,vtop",
+      "sources": [
+        "cluster"
+      ],
+      "report": {
+        "doc": "docs/benchmarks/kafka-failover-matched-c6i-2xlarge.md",
+        "img_dir": "docs/benchmarks/img/737-c6i-2xlarge-failover-matched"
+      }
+    },
+    {
+      "name": "egress",
+      "kind": "link",
+      "plan": "hosted",
+      "host_class": "dedicated",
+      "minutes": 170,
+      "sources": [
+        "whole-file"
+      ],
+      "report": {
+        "doc": "docs/benchmarks/link-comparison-c6i-2xlarge.md",
+        "img_dir": "docs/benchmarks/link/img/c6i-2xlarge"
+      }
+    }
+  ]
+}

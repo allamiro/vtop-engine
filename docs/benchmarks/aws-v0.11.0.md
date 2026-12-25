@@ -192,8 +192,8 @@ producers, compression, larger records, several hosts), or turn a single-host fi
 
 ## Reproducing a run
 
-Each command above was planned to run from a checkout at the `v0.11.0` tag; the round ran from `v0.11.1`, and the
-commands each run used are recorded with it (see [Reproducing](aws-v0.11.1.md#reproducing)). The harnesses build the
+Each command above was planned to run from a checkout at the `v0.11.0` tag; the round ran from `v0.11.1`, whose
+runs recorded their plan or matrix but not their command (see [Reproduce a chart](reproduce.md)). The harnesses build the
 engine image from the tree they are run in, and record its commit and engine tree in `environment.json`. The host set-up
 the harnesses need (Docker, the `dm-flakey` and `ifb`/`netem` kernel modules, passwordless `sudo` for the crash harness)
 is in each harness's README under `benchmarks/`. How the results directories were placed and the pages regenerated is in the

@@ -36,8 +36,9 @@ answers name the account's instances and buckets: do not paste them into an issu
 
 The times include plan cooldowns. The queue needs 20 minutes in reserve to start the final stage.
 The first round (`january-a1`) runs drain, spool crash and rotation, and the live measurements for both
-sources. The second (`january-a2`) pairs Kafka correctness with file crash and rotation. A slow stage can still
-cause the queue to skip a later one.
+sources. The second (`january-a2`) pairs Kafka correctness with file crash and rotation. The two
+host-class rounds allow 225 minutes per failover profile. With the full 60-minute gate that leaves
+25 minutes at the end of each round. A slow stage can still cause the queue to skip a later one.
 
 ## Seven-day cluster soak
 
@@ -235,7 +236,7 @@ A stage:
 | key | meaning |
 |---|---|
 | `name` | with the kind and the release it makes the run id: `spool` + `v0.12.13` + `drain` is `spool-v01213-drain` |
-| `kind` | `benchmarks/<kind>_compare/run.py`, or `soak` for `scripts/live-chaos/soak/cluster-soak.sh` |
+| `kind` | `benchmarks/<kind>_compare/run.py`; `throughput` or `failover` for the Kafka comparison (`kafka_compare/planned.py`); or `soak` for `scripts/live-chaos/soak/cluster-soak.sh` |
 | `plan` | a plan in that kind's `plans.json`, or a soak profile |
 | `minutes` | what it takes; a stage starts only with 20 minutes more than that left |
 | `sources` | what VTOP reads in it, from `file`, `whole-file`, `syslog-spool`, `kafka`, `cluster`: a result for one source says nothing about another |
@@ -259,6 +260,11 @@ A stage:
 
 `figures`, `verify` and the queue read `<kind>.csv` only. Other tables in the run directory, such as a `timeline.csv`, are
 uploaded, checked against their sums and ingested, and their figures are up to the kind.
+
+**The Kafka comparison** is two kinds, `throughput` and `failover`, whose plans are in `kafka_compare/plans.json` and
+whose runs all go to `kafka_compare/results/`. They compare both systems, so a gate stage sets `"tools": "kafka,vtop"`.
+An interrupted `failover` run cannot be resumed: what it finished is uploaded, and the queue goes on. Its attempts that
+the harness refused before the fault are rows too, so `must_pass` does not fit it.
 
 **A soak round** sets `release_binaries`, `"docker": false` and `"packages": ["gcc", "iptables", "iproute2"]`, puts the
 `smoke` profile in the gate and the long one in `stages`. Its run directory is uploaded every hour, without `work/`
@@ -295,7 +301,7 @@ days.
 - The operator must be able to create, list and delete buckets named `vtop-bench-*`, read and write their tags,
   set the expiry and put, get and delete objects. This includes the ledger and every region the round names in
   `bucket_regions`. Listing all buckets of the account is not needed.
-- Instance types. The account may refuse some of them by policy. The kit starts `t3.micro` (the rehearsal), `c6i.4xlarge` and `m6i.xlarge` (the rounds).
+- Instance types. The account may refuse some of them by policy. The kit starts `t3.micro` (the rehearsal), `c6i.4xlarge`, `c6i.2xlarge` and `m6i.xlarge` (the rounds).
 - A vCPU quota for the instance type. A dry run does not check it.
 
 The image is the newest Ubuntu 24.04 from `--image-owner`, by default AWS's alias `amazon`. If the script finds none

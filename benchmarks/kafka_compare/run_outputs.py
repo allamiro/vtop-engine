@@ -32,8 +32,10 @@ to the report: a superseded run's raw data stays committed, and nothing is drawn
 can write the pages and images the older one did. With `supersedes`, `doc` and `img_dir` are optional (both
 or neither): left out, the run writes its kind's default paths, which is how a newer run takes over the
 kind's page. `readme_charts.py` draws the one current run of each kind it charts (throughput, failover) and
-refuses when there is not exactly one. An archive, link or spool run must also have measured everything the run it
-replaces did (`compare_common/regenerate.py`).
+refuses when there is not exactly one. Runs of one kind that measured another matrix, or on another class of host
+(#737), are results of their own: each needs its own `doc`, and the README draws the one that writes the kind's
+default page. A run on one recorded instance type cannot supersede a run on another. An archive, link or spool
+run must also have measured everything the run it replaces did (`compare_common/regenerate.py`).
 
 The paths are checked, not trusted: the page is one `.md` file directly under
 `docs/benchmarks/` (never `index.md`), and the images are a directory UNDER the kind's

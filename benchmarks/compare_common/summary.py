@@ -22,7 +22,11 @@ plans run the store-kill cells, the time-kill and fault cells, the crash cells
 and the rotation cells as runs of their own) is drawn from all of them. Each
 chart takes its rows from every run that measured one of its cells, names each
 of those runs as a source, and refuses (exit 2) two runs that both measured
-the same cell, since their repetitions are not one sample. One run committed
+the same cell on the same class of host, since their repetitions are not one
+sample. Runs of one cell on two classes of host (#737: another instance type, or
+another CPU or CPU count where none is recorded) are two samples: the chart is
+drawn once per class, the larger first, with their values side by side in one
+table, and nothing is averaged over them. One run committed
 under two directories (the same run id) is one run, drawn once. A run that a
 newer one supersedes (`regenerate.py`) is not drawn.
 
@@ -47,6 +51,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
@@ -57,7 +62,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from compare_common import corrections, registry, schema  # noqa: E402
+from compare_common import corrections, hostmeta, registry, schema, slower  # noqa: E402
 from compare_common import report as creport  # noqa: E402
 from kafka_compare import reply_note  # noqa: E402
 
@@ -194,8 +199,9 @@ RULES: tuple[tuple[int, str], ...] = (
 )
 
 LIMITS: tuple[str, ...] = (
-    "**One host.** Every run is on a single machine (its CPU, disk and kernel are in each chart's footer), with "
-    "every tool in its own container of 2 CPUs and 2 GiB. It is an indicative comparison of the tools as "
+    "**One host per figure.** Every run is on a single machine (its CPU, disk and kernel are in each chart's footer), "
+    "with every tool in its own container of 2 CPUs and 2 GiB. Runs on two classes of host are shown side by side and "
+    "never averaged. It is an indicative comparison of the tools as "
     "configured here, not a production benchmark and not a statement about any other hardware.",
     "**One object store: MinIO.** Every tool writes to the same lab MinIO. A different store, a real S3 region or "
     "a different network would change request latency, request counts and the link results; MinIO's upstream is "
@@ -389,6 +395,43 @@ def combine(chart: SummaryChart, parts: Sequence[Measured]) -> Measured:
     return first._replace(rows=rows, footer="\n".join(footer))
 
 
+def by_host(runs: Sequence[Measured]) -> list[list[Measured]]:
+    """The runs, grouped by class of host, the host with the most CPUs first. A run whose host cannot be told apart
+    from a group's joins it, so that a second run of a cell on what may be the same host is still refused."""
+    out: list[list[Measured]] = []
+    for m in runs:
+        group = next((g for g in out if not any(hostmeta.different_hosts(m.env, other.env) for other in g)), None)
+        if group is None:
+            out.append([m])
+        else:
+            group.append(m)
+    return sorted(out, key=lambda group: (-int(group[0].env["comparable"].get("host_logical_cpus") or 0),
+                                          host_of(group)))
+
+
+def host_of(group: Sequence[Measured]) -> str:
+    """The group's class of host: its instance type where any of its runs recorded one."""
+    return next((name for m in group if (name := hostmeta.recorded_type(m.env))), hostmeta.host_name(group[0].env))
+
+
+def host_table(metric: creport.Metric, views: Sequence[tuple[str, Measured]]) -> str:
+    """One metric on every class of host, a column each, one line per cell and product. Nothing is averaged."""
+    kind = views[0][1].spec.kind
+    cells: list[tuple[str, tuple[str, ...]]] = []
+    for _, m in views:
+        cells += [group for group in creport.groups(m.rows, kind, metric) if group not in cells]
+    systems = {s: m.names[s] for _, m in views for s in m.systems}
+    body = []
+    for group in cells:
+        label = views[0][1].spec.group_label(group[0], dict(zip(kind.variant_columns, group[1])))
+        for system, name in systems.items():
+            body.append([label, name] + [
+                _fmt(creport.value(m.rows, kind, metric, group, system, m.profiles[system]), metric)
+                if system in m.profiles else NOT_MEASURED for _, m in views])
+    return f"**{creport.md_cell(metric.label)}**, by class of host\n\n" + creport.md_table(
+        ["cell", "product", *(host for host, _ in views)], body)
+
+
 def distinct_runs(kind: str, loaded: Sequence[Measured]) -> list[Measured]:
     """The runs of a kind, each once: a run committed under a second directory as well (the same run id, a copy
     given its own `report.json` to write a second page) is one run, so one sample, drawn from its first directory.
@@ -454,8 +497,11 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
                 if (drawn := [m for m in kind_runs if not other_profiles(m)])}
     sources = {chart.name: chart_runs(chart, measured[chart.kind])
                for case in USE_CASES for chart in case.charts if chart.kind in measured}
-    drawn_from = {chart.name: combine(chart, sources[chart.name])
-                  for case in USE_CASES for chart in case.charts if chart.name in sources}
+    # One view per class of host: [(host, the runs behind it, their rows together)], the first keeps the chart's name.
+    views = {chart.name: [(host_of(group), group, combine(chart, group)) for group in by_host(sources[chart.name])]
+             for case in USE_CASES for chart in case.charts if chart.name in sources}
+    several_hosts = {kind for kind, kind_runs in measured.items() if len(by_host(kind_runs)) > 1}
+    behind = slower.section(measured, repo)
 
     plt = None
     written: list[str] = []
@@ -463,35 +509,49 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
         os.makedirs(img_dir, exist_ok=True)
         plt = creport.setup_matplotlib("vtop-summary")
 
-    scores_by_case: dict[str, dict[str, list[creport.Score]]] = {}
+    scores_by_case: dict[str, dict[str, tuple[dict[str, str], list[creport.Score]]]] = {}
     case_sections: list[str] = []
     for case in USE_CASES:
         parts = [f"## ({case.id}) {case.title}", "", case.question, ""]
         for chart in case.charts:
-            m = drawn_from.get(chart.name)
-            if m is None:
+            if chart.name not in views:
                 parts += [f"### {chart.title}", "", creport.fill_params(chart.subtitle, []), "",
                           f"{NOT_MEASURED.capitalize()}: no committed `{chart.kind}` run yet. Every cell below is "
                           "empty until one is committed; nothing is drawn and no number is implied.", "",
                           unmeasured_table(chart.kind, chart.metrics, reg), ""]
                 continue
-            drawn = chart_spec(chart, m, sources[chart.name])
-            written += creport.draw_chart(plt, drawn, m.rows, m.spec.kind, m.systems, m.profiles, m.names,
-                                          m.spec.group_label, m.footer, img_dir)
-            image = os.path.relpath(os.path.join(img_dir, f"{chart.name}.png"), doc_dir)
-            parts += [f"### {chart.title}", "", drawn.subtitle, "", f"![{chart.title}]({image})", ""]
-            for part in sources[chart.name]:
-                parts += [source_line(part, doc_dir), ""]
-                if corrections.note(part.env["run_id"]):
-                    parts += [corrections.note(part.env["run_id"]), ""]
-            for metric in drawn.metrics:
-                parts += [metric_table(m, metric), ""]
-            scores = creport.scoreboard(m.rows, m.spec.kind, list(drawn.metrics), m.systems, m.profiles,
-                                        m.spec.group_label)
-            scores_by_case.setdefault(case.id, {}).setdefault(chart.kind, []).extend(scores)
-            parts += ["Scoreboard (each system in its primary profile; VTOP's row is always present):", "",
-                      creport.md_table(["metric", "cell", "best", "best value", "VTOP", "VTOP / best", "VTOP is"],
-                                       score_rows(scores, m.names)), ""]
+            shown = views[chart.name]
+            for index, (host, group, m) in enumerate(shown):
+                drawn = chart_spec(chart, m, group)
+                if index == 0:
+                    parts += [f"### {chart.title}", "", drawn.subtitle, ""]
+                    if len(shown) > 1:
+                        parts += ["Measured on more than one class of host. The values are side by side, and none is "
+                                  "averaged over them.", ""]
+                        for metric in drawn.metrics:
+                            parts += [host_table(metric, [(name, view) for name, _, view in shown]), ""]
+                else:
+                    drawn = drawn._replace(name=f"{chart.name}-{re.sub(r'[^a-z0-9]+', '-', host.lower()).strip('-')}")
+                if len(shown) > 1:
+                    drawn = drawn._replace(title=f"{chart.title}, {host}")
+                    parts += [f"#### On {host}", ""]
+                written += creport.draw_chart(plt, drawn, m.rows, m.spec.kind, m.systems, m.profiles, m.names,
+                                              m.spec.group_label, m.footer, img_dir)
+                image = os.path.relpath(os.path.join(img_dir, f"{drawn.name}.png"), doc_dir)
+                parts += [f"![{drawn.title}]({image})", ""]
+                for part in group:
+                    parts += [source_line(part, doc_dir), ""]
+                    if corrections.note(part.env["run_id"]):
+                        parts += [corrections.note(part.env["run_id"]), ""]
+                for metric in drawn.metrics:
+                    parts += [metric_table(m, metric), ""]
+                scores = creport.scoreboard(m.rows, m.spec.kind, list(drawn.metrics), m.systems, m.profiles,
+                                            m.spec.group_label)
+                label = f"{chart.kind} on {host}" if chart.kind in several_hosts else chart.kind
+                scores_by_case.setdefault(case.id, {}).setdefault(label, (m.names, []))[1].extend(scores)
+                parts += ["Scoreboard (each system in its primary profile; VTOP's row is always present):", "",
+                          creport.md_table(["metric", "cell", "best", "best value", "VTOP", "VTOP / best", "VTOP is"],
+                                           score_rows(scores, m.names)), ""]
         case_sections.append("\n".join(parts))
 
     text = [
@@ -521,6 +581,7 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
         "",
         *_standing_section(scores_by_case, measured),
         "",
+        *behind,
         *case_sections,
         "## Products, versions and licences",
         "",
@@ -562,14 +623,15 @@ def _status_table(measured: Mapping[str, Sequence[Measured]], doc_dir: str, reg:
         spec = report_spec(kind)
         cases = ", ".join(f"({c})" for c in spec.kind.use_cases)
         if not measured.get(kind):
-            body.append([kind, cases, NOT_MEASURED, "", "", "", ""])
+            body.append([kind, cases, NOT_MEASURED, "", "", "", "", ""])
             continue
         for m in measured[kind]:
             c = m.env["comparable"]
             body.append([kind, cases, f"`{m.env['run_id']}`", str(c.get("host_class")),
-                         str(m.env["plan"].get("name")), m.env["started_at"][:10],
+                         hostmeta.recorded_type(m.env) or "not recorded", str(m.env["plan"].get("name")),
+                         m.env["started_at"][:10],
                          f"[full report]({kind_page(kind, m.run_dir)})"])
-    return link_table(["comparison", "use cases", "run", "host class", "plan", "date", "page"], body)
+    return link_table(["comparison", "use cases", "run", "host class", "instance type", "plan", "date", "page"], body)
 
 
 def _aside_lines(aside: Sequence[Measured]) -> list[str]:
@@ -582,21 +644,20 @@ def _aside_lines(aside: Sequence[Measured]) -> list[str]:
     return [*lines, ""]
 
 
-def _standing_section(scores_by_case: Mapping[str, Mapping[str, list[creport.Score]]],
+def _standing_section(scores_by_case: Mapping[str, Mapping[str, tuple[dict[str, str], list[creport.Score]]]],
                       measured: Mapping[str, Sequence[Measured]]) -> list[str]:
     if not measured:
         return ["Nothing is measured yet, so this page makes no claim about VTOP. It is filled from the "
                 "scoreboard of each use case as soon as a run is committed."]
     out = ["Generated from the scoreboards below; \"level\" is within 5% of the best other system.", ""]
     for case in USE_CASES:
-        by_kind = scores_by_case.get(case.id)
-        if not by_kind:
+        by_label = scores_by_case.get(case.id)
+        if not by_label:
             out.append(f"- **({case.id}) {case.title}**: {NOT_MEASURED}.")
             continue
         out.append(f"- **({case.id}) {case.title}**")
-        for kind, scores in by_kind.items():
-            names = measured[kind][0].names
-            out += [f"    - {kind}: {line}" for line in creport.standing_sentences(scores, names)]
+        for label, (names, scores) in by_label.items():
+            out += [f"    - {label}: {line}" for line in creport.standing_sentences(scores, names)]
     return out
 
 

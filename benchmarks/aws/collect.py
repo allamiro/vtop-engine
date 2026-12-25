@@ -128,7 +128,7 @@ def against_the_round(directory: str, runs: list[str], raw: list[str]) -> list[s
 
 
 def table_of(directory: str, run: str) -> str:
-    return os.path.join(directory, "runs", run, f"{run.split('-')[0]}.csv")
+    return os.path.join(directory, "runs", run, kit.place(run.split("-")[0])[2])
 
 
 def read_run(directory: str, run: str) -> list[str]:
@@ -138,8 +138,10 @@ def read_run(directory: str, run: str) -> list[str]:
     if kind == "soak":
         with open(os.path.join(path, "verdict.txt"), encoding="utf-8") as handle:
             return [f"{run}: {handle.readline().strip()}"]
-    runner = os.path.join(kit.BENCH, f"{kind}_compare", "run.py")
-    checked = subprocess.run([sys.executable, runner, "--check", path], capture_output=True, text=True)
+    runner, _, _ = kit.place(kind)
+    script, *first = runner.split()
+    checked = subprocess.run([sys.executable, os.path.join(kit.BENCH, script), *first, "--check", path],
+                             capture_output=True, text=True)
     lines = [f"{run}: {(checked.stdout + checked.stderr).strip().splitlines()[0]}" + (
         "" if checked.returncode == 0 else " (NOT COMPLETE)")]
     rows = kit.read_rows(table_of(directory, run))
@@ -209,6 +211,8 @@ def figures(run_dir: str) -> int:
     named = os.path.join(run_dir, os.path.basename(os.path.realpath(run_dir)).split("-")[0] + ".csv")
     tables = [named] if os.path.isfile(named) else [
         path for path in glob.glob(os.path.join(run_dir, "*.csv")) if not path.endswith("kills.csv")]
+    if any(os.path.basename(path) in kit.KAFKA_KINDS.values() for path in tables):
+        raise Refused(f"{run_dir} is a Kafka comparison run. Use kafka_compare/report.py for its figures.")
     if len(tables) != 1:
         raise Refused(f"{run_dir} holds {len(tables)} result tables, not one")
     with open(tables[0], newline="", encoding="utf-8") as handle:

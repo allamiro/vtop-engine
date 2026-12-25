@@ -21,7 +21,7 @@ sha256 against the seed's manifest, never a tool's exit code.
 |---|---|
 | laptop (the Mac) | tests, `--dry-run`, `--plan smoke` (unshaped `lan`), chart generation. Docker Desktop's kernel has no `ifb` (#610), so no shaped run. |
 | hosted runner | [`link-compare.yml`](../../.github/workflows/link-compare.yml): `smoke` nightly and on dispatch; `hosted` on dispatch (objects committed of 48 on the policed link, the one cell where the link, not the runner's CPU, decides). |
-| dedicated Linux host with `ifb` | `--plan full`: defaults, equal connections, the tuned grid, the neighbour. About 40 hours, mostly waiting on a 10 Mbit/s link, run in pieces. |
+| dedicated Linux host with `ifb` | `--plan full`: defaults, equal connections, the tuned grid, the neighbour. 41.9 hours by the runner's projection, mostly waiting on a 10 Mbit/s link, run in pieces. |
 
 ## Lab notes
 

@@ -326,7 +326,7 @@
    ]
   },
   "full": {
-   "_comment": "The dedicated Linux host with ifb (#747 'Where it runs'): about 35 hours of mostly idle wall time; run it in pieces with --budget-minutes and --resume.",
+   "_comment": "The dedicated Linux host with ifb (#747 'Where it runs'): 41.9 hours by the runner's projection, mostly idle wall time; run it in pieces with --budget-minutes and --resume.",
    "host_class": "dedicated",
    "systems": [
     "aws-cli",

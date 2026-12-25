@@ -589,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="record the host's disk as not probed (GitHub-hosted runners); a resume of a run that "
                              "recorded no probe adds none")
     args = parser.parse_args(argv)
+    command = environment.command_line("benchmarks/link_compare/run.py", argv)
     if args.check:
         return check_run(args.check)
     if args.resume:
@@ -660,6 +661,7 @@ def main(argv: list[str] | None = None) -> int:
         env = schema.read_environment(run_dir)
         try:
             runner.check_resume(env, comparable)
+            env.setdefault("commands", []).append(command)
         except schema.RunRefused as exc:
             print(f"refused: {exc}", file=sys.stderr)
             return 2
@@ -670,7 +672,8 @@ def main(argv: list[str] | None = None) -> int:
         os.makedirs(run_dir)
         env = environment.new_environment("link", run_id, plan, comparable, configs, telemetry=telemetry_lines(),
                                           private=args.private,
-                                          extra={"projected_hours": round(hours, 2), "seed": SEED})
+                                          extra={"projected_hours": round(hours, 2), "seed": SEED,
+                                                 "commands": [command]})
     environment.save(run_dir, env)
     the_lab = Lab(args.lab_prefix, vtop_image, run_dir)
     counter = [0]

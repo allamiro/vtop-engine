@@ -37,15 +37,17 @@ for run in "$DIR"/runs/*/; do
   id="$(basename "$run")"
   kind="${id%%-*}"
   case "$id" in *-gate) echo "left out $id: the gate is a check, not a result"; continue ;; esac
-  if [ ! -f "$(dirname "$KIT")/${kind}_compare/run.py" ]; then
+  IFS='|' read -r runner results _ < <(python3 "$KIT/kit.py" place "$kind")
+  if [ ! -f "$(dirname "$KIT")/${runner%% *}" ]; then
     echo "left out $id: a $kind run is not a comparison run"
     continue
   fi
-  if ! python3 "$(dirname "$KIT")/${kind}_compare/run.py" --check "$run"; then
+  # shellcheck disable=SC2086 # a Kafka runner is two words: planned.py and the kind
+  if ! python3 "$(dirname "$KIT")"/$runner --check "$run"; then
     echo "left out $id: it is not complete"
     continue
   fi
-  target="$RESULTS/${kind}_compare/results/$id"
+  target="$RESULTS/$results/$id"
   # Made beside its place and moved there whole, so that what is in place was never cut short.
   rm -rf "$target.partial"
   mkdir -p "$target.partial"

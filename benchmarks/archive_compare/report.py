@@ -55,8 +55,8 @@ REPORT = creport.Report(
                       (M("cpu", "CPU-seconds per GiB archived", "cpu_seconds_per_gib", "lower", DRAIN),
                        M("rss", "peak RSS (sampled), bytes", "peak_rss_sampled_bytes", "lower", DRAIN, digits=0))),
         creport.Chart("archive-drain-requests", "Store requests per GiB archived",
-                      "From MinIO's own request counters, never the tap. VTOP reads objects back and writes a "
-                      "manifest by design.",
+                      "From MinIO's own request counters, never the tap. VTOP also writes a manifest for each "
+                      "batch, and checks what it stored with HEAD where the store gives a whole-object checksum.",
                       (M("put", "PUT per GiB", "put_per_gib", "lower", DRAIN),
                        M("get", "GET per GiB", "get_per_gib", "lower", DRAIN),
                        M("head", "HEAD per GiB", "head_per_gib", "lower", DRAIN))),

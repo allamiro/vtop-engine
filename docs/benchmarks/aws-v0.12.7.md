@@ -248,5 +248,6 @@ passed.
 
 ## Reproducing
 
-Each run's `environment.json` holds the plan, the configuration of every tool and the host. The ingest steps are in
-the [benchmarks README](https://github.com/allamiro/vtop-engine/blob/main/benchmarks/README.md#ingesting-a-results-directory-the-v0110-aws-round).
+Each run's `environment.json` holds the plan, the configuration of every tool and the host.
+[Reproduce a chart](reproduce.md) gives the command that repeats each chart. The ingest steps are in the
+[benchmarks README](https://github.com/allamiro/vtop-engine/blob/main/benchmarks/README.md#ingesting-a-results-directory-the-v0110-aws-round).

@@ -7,6 +7,7 @@ Standard library only. It also runs on the benchmark host, where `queue.sh` read
     python3 benchmarks/aws/kit.py rows RUN.csv           print each row's cell and status; exit 1 unless all are ok
     python3 benchmarks/aws/kit.py usable RUN.csv         exit 0 when at least one row is ok
     python3 benchmarks/aws/kit.py expected ROUND_FILE TAG    the runs the round should leave, as JSON
+    python3 benchmarks/aws/kit.py place KIND             a kind's runner, results directory and table, separated by "|"
     python3 benchmarks/aws/kit.py scan PATH...           print every AWS or personal identifier; exit 1 if there is one
 """
 from __future__ import annotations
@@ -55,6 +56,18 @@ _ROUND_OPTIONAL = {"docker": bool, "swap_gib": int, "packages": list, "kernel_mo
 _STAGE_KEYS = {"name": str, "kind": str, "plan": str, "minutes": int, "sources": list}
 _STAGE_OPTIONAL = {"host_class": str, "tools": str, "must_pass": bool, "assert": str, "report": dict, "pending": bool}
 _GATE_STAGE_KEYS = {"kind": str, "plan": str}
+
+
+# The Kafka comparison is one package with two runners the kit can drive, through planned.py: {kind: its table}.
+KAFKA_KINDS = {"throughput": "results.csv", "failover": "failover.csv"}
+
+
+def place(kind: str) -> tuple[str, str, str]:
+    """(runner with its first arguments, results directory, table) of a comparison kind, relative to benchmarks/.
+    queue.sh holds the same three in shell, since it asks after every row."""
+    if kind in KAFKA_KINDS:
+        return f"kafka_compare/planned.py {kind}", "kafka_compare/results", KAFKA_KINDS[kind]
+    return f"{kind}_compare/run.py", f"{kind}_compare/results", f"{kind}.csv"
 
 
 def _check_keys(entry: Any, needed: dict, optional: dict, where: str) -> list[str]:
@@ -180,7 +193,8 @@ def bad_rows(path: str) -> int:
     """Print every row's cell and status. The number of rows that are not ok, and 1 when there is no row."""
     rows = read_rows(path)
     for row in rows:
-        print(row.get("cell"), row.get("status"), row.get("note") or "")
+        print(row.get("cell") or f"{row.get('system')} {row.get('mode') or row.get('fault')}", row.get("status"),
+              row.get("note") or "")
     return sum(1 for row in rows if row.get("status") != "ok") if rows else 1
 
 
@@ -271,9 +285,10 @@ def check_plans(data: dict[str, Any], commit: str) -> None:
             path = f"scripts/live-chaos/soak/profiles/{stage['plan']}.json"
             found = git("cat-file", "-e", f"{commit}:{path}").returncode == 0
         else:
-            path = f"benchmarks/{stage['kind']}_compare/plans.json"
+            path = f"benchmarks/{os.path.dirname(place(stage['kind'])[1])}/plans.json"
             shown = git("show", f"{commit}:{path}")
-            found = shown.returncode == 0 and stage["plan"] in json.loads(shown.stdout)["plans"]
+            key = stage["kind"] if stage["kind"] in KAFKA_KINDS else "plans"
+            found = shown.returncode == 0 and stage["plan"] in json.loads(shown.stdout)[key]
         if not found:
             missing.append(f"{stage['plan']} ({path})")
     if missing:
@@ -453,7 +468,7 @@ def scan_paths(paths: list[str]) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 2 or argv[0] not in ("stages", "gate", "rows", "usable", "expected", "scan") or (
+    if len(argv) < 2 or argv[0] not in ("stages", "gate", "rows", "usable", "expected", "place", "scan") or (
             argv[0] == "expected" and len(argv) != 3):
         print(__doc__, file=sys.stderr)
         return 2
@@ -461,6 +476,9 @@ def main(argv: list[str]) -> int:
         return 1 if bad_rows(argv[1]) else 0
     if argv[0] == "usable":
         return 0 if any(row.get("status") == "ok" for row in read_rows(argv[1])) else 1
+    if argv[0] == "place":
+        print("|".join(place(argv[1])))
+        return 0
     if argv[0] == "scan":
         found = scan_paths(argv[1:])
         print("\n".join(found) or "no identifier found")

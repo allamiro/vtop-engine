@@ -82,6 +82,29 @@ def collect(opener: Opener = urllib.request.urlopen) -> dict[str, str]:
     return {"instance_type": instance_type(opener), "cpu_model": cpu_model(), "kernel": kernel()}
 
 
+def recorded_type(env: dict[str, Any]) -> str | None:
+    """The instance type a run recorded, or None when it recorded none (a laptop, another cloud, a run from before
+    `host_metadata`)."""
+    found = (env.get("host_metadata") or {}).get("instance_type")
+    return found if found and found != UNKNOWN else None
+
+
+def host_name(env: dict[str, Any]) -> str:
+    """What to call the run's class of host: its instance type, or the CPU and its count when it recorded none."""
+    c = env.get("comparable") or {}
+    return recorded_type(env) or f"{c.get('host_cpu') or 'an unrecorded CPU'}, {c.get('host_logical_cpus') or '?'} CPUs"
+
+
+def different_hosts(one: dict[str, Any], two: dict[str, Any]) -> bool:
+    """Whether two runs are known to be from two classes of host (#737): two recorded instance types, or, where one
+    is missing, another CPU or another number of them. What cannot be told apart is not taken for different."""
+    types = recorded_type(one), recorded_type(two)
+    if all(types):
+        return types[0] != types[1]
+    a, b = one.get("comparable") or {}, two.get("comparable") or {}
+    return any(a.get(key) and b.get(key) and str(a[key]) != str(b[key]) for key in ("host_cpu", "host_logical_cpus"))
+
+
 def _sysctl(name: str) -> str:
     try:
         return subprocess.run(["sysctl", "-n", name], capture_output=True, text=True, timeout=5).stdout.strip()

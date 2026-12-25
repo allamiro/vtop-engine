@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import importlib
+import json
 import os
 import re
 import shutil
@@ -15,7 +16,7 @@ import pytest
 
 pytest.importorskip("matplotlib")
 
-from compare_common import registry, summary  # noqa: E402
+from compare_common import registry, schema, summary  # noqa: E402
 from compare_common import report as creport  # noqa: E402
 
 
@@ -173,3 +174,62 @@ def test_one_run_committed_under_two_directories_is_drawn_once(tmp_path):
     summary.build({"spool": [one, two]}, str(tmp_path), doc_path=str(out / "p.md"), img_dir=str(out / "img"))
     page = (out / "p.md").read_text(encoding="utf-8")
     assert page.count("`spool-a`") >= 1 and "spool-a-again" not in page
+
+
+def _on_host(tmp_path, host, factor=1.0, cpus="8", tag=""):
+    """The archive fixture run as if from `host`, VTOP's drain rate times `factor`."""
+    name = re.sub(r"[^a-z0-9]", "-", (host or f"cpus-{cpus}") + tag)
+    run = importlib.import_module("archive_compare.fixture").write_run(str(tmp_path / name), f"archive-{name}")
+    path = os.path.join(run, "environment.json")
+    with open(path) as handle:
+        env = json.load(handle)
+    env["comparable"]["host_logical_cpus"] = cpus
+    if host:
+        env["host_metadata"] = {"instance_type": host}
+    with open(path, "w") as handle:
+        json.dump(env, handle)
+    path = os.path.join(run, "archive.csv")
+    with open(path, newline="") as handle:
+        reader = csv.DictReader(handle)
+        fields, rows = reader.fieldnames, list(reader)
+    for row in rows:
+        row["env_fingerprint"] = schema.fingerprint(env["comparable"])
+        if row["cell"] == "drain" and row["system"] == "vtop":
+            row["records_per_sec"] = str(float(row["records_per_sec"]) * factor)
+    with open(path, "w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    return run
+
+
+def test_two_classes_of_host_are_side_by_side_and_never_averaged(tmp_path):
+    big = _on_host(tmp_path, "c6i.4xlarge", cpus="16")
+    small = _on_host(tmp_path, "c6i.2xlarge", factor=0.5)
+    alone, _, _ = _build(tmp_path, (), "one", {"archive": big})
+    page, img, _ = _build(tmp_path, (), "two", {"archive": [small, big]})
+    block = page.split("### (a) Drain throughput", 1)[1].split("\n### ", 1)[0]
+    assert "none is averaged over them" in block
+    header = next(line for line in block.splitlines() if line.startswith("| cell | product |"))
+    assert header == "| cell | product | c6i.4xlarge | c6i.2xlarge |"     # the larger host first, whatever the order
+    row = next(line for line in block.splitlines() if line.startswith("| drain, 1 KiB | VTOP |"))
+    one, other = (float(cell.split()[0].replace(",", "")) for cell in row.split("|")[3:5])
+    assert other == pytest.approx(one / 2, abs=1)
+    # Each class has its own chart and tables, and the larger one's are what they are without the other.
+    assert (img / "summary-a-throughput.svg").exists() and (img / "summary-a-throughput-c6i-2xlarge.svg").exists()
+    tables = [line for line in alone.split("### (a) Drain throughput", 1)[1].split("\n### ", 1)[0].splitlines()
+              if line.startswith("| drain")]
+    assert tables and all(line in block.splitlines() for line in tables)
+    assert "#### On c6i.4xlarge" in block and "#### On c6i.2xlarge" in block
+
+
+def test_one_class_of_host_measured_twice_is_still_refused(tmp_path):
+    runs = [_on_host(tmp_path, "c6i.4xlarge", tag=tag) for tag in ("-a", "-b")]
+    with pytest.raises(schema.RunRefused, match="both measured"):
+        _build(tmp_path, (), runs={"archive": runs})
+
+
+def test_a_run_that_recorded_no_type_is_told_apart_by_its_cpus(tmp_path):
+    runs = [_on_host(tmp_path, None, cpus="16"), _on_host(tmp_path, "c6i.2xlarge", factor=0.5)]
+    page, _, _ = _build(tmp_path, (), runs={"archive": runs})
+    assert "| cell | product | fixture CPU, 16 CPUs | c6i.2xlarge |" in page

@@ -666,6 +666,8 @@ def capture_environment(run_id: str, matrix: dict[str, Any], vtop_image: str, li
         "run_id": run_id,
         "run_state": "running",
         "started_at": utc_now(),
+        # The command that started it, and one more for each resume; crash.py and failover.py record theirs here too.
+        "commands": [cenv.command_line(os.path.relpath(os.path.abspath(sys.argv[0]), REPO), None)],
         "label": cenv.host_label(comparable.get("docker_platform", "")),
         "comparable": comparable,
         # Which machine this was (#737): the instance type, the CPU model, the kernel. Beside `comparable`, not in
@@ -2069,6 +2071,7 @@ def _main(argv: list[str] | None = None) -> int:
     if resuming:
         check_resumable(run_id, before, env, matrix)
         env["started_at"] = before.get("started_at", env["started_at"])
+        env["commands"] = before.get("commands", []) + env["commands"]
         env["observed"] = before.get("observed", {})
         env["events"] = before.get("events", [])
         restore_harness_commit(before, env)

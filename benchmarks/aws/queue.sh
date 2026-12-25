@@ -58,15 +58,22 @@ minutes_left() { echo $((($(cat "$ETC/deadline") - $(date +%s)) / 60)); }
 since_boot() { echo $((($(date +%s) - $(cat "$ETC/boot")) / 60)); }
 
 run_dir() { # KIND ID
-  if [ "$1" = soak ]; then echo "$DATA/soak/$2"; else echo "$REPO/benchmarks/$1_compare/results/$2"; fi
+  case "$1" in
+    soak) echo "$DATA/soak/$2" ;;
+    throughput | failover) echo "$REPO/benchmarks/kafka_compare/results/$2" ;;
+    *) echo "$REPO/benchmarks/$1_compare/results/$2" ;;
+  esac
+}
+table() { # KIND DIR: the CSV a run writes a row to at a time
+  if [ "$1" = throughput ]; then echo "$2/results.csv"; else echo "$2/$1.csv"; fi
 }
 register() { grep -qxF "$1|$2" "$ROOT/runs" 2> /dev/null || echo "$1|$2" >> "$ROOT/runs"; }
 # Finished rows. A soak has no CSV: its verdict is its one row.
 rows() { # KIND DIR
   if [ "$1" = soak ]; then
     if [ -s "$2/verdict.txt" ]; then echo 1; else echo 0; fi
-  elif [ -s "$2/$1.csv" ]; then
-    echo $(($(wc -l < "$2/$1.csv") - 1))
+  elif [ -s "$(table "$1" "$2")" ]; then
+    echo $(($(wc -l < "$(table "$1" "$2")") - 1))
   else
     echo 0
   fi
@@ -104,14 +111,18 @@ run_one() {
   args=(--plan "$plan" --host-class "$class" --budget-minutes "$((minutes > 10 ? minutes - 5 : minutes))")
   [ -z "$tools" ] || args+=(--tools "$tools")
   if [ -d "$dir" ]; then args+=(--resume "$id"); else args+=(--run-id "$id"); fi
-  timeout -k 120 "${minutes}m" python3 "benchmarks/${kind}_compare/run.py" "${args[@]}" >> "$OUT/$id.log" 2>&1
+  case "$kind" in
+    throughput | failover) args=(benchmarks/kafka_compare/planned.py "$kind" "${args[@]}") ;;
+    *) args=("benchmarks/${kind}_compare/run.py" "${args[@]}") ;;
+  esac
+  timeout -k 120 "${minutes}m" python3 "${args[@]}" >> "$OUT/$id.log" 2>&1
 }
 passed() { # KIND DIR: every row is ok
-  [ "$1" = soak ] || python3 "$KIT/kit.py" rows "$2/$1.csv" >> "$OUT/status.txt"
+  [ "$1" = soak ] || python3 "$KIT/kit.py" rows "$(table "$1" "$2")" >> "$OUT/status.txt"
 }
 
 usable() { # KIND DIR: at least one row is ok. A soak's verdict is a result either way
-  [ "$1" = soak ] || python3 "$KIT/kit.py" usable "$2/$1.csv"
+  [ "$1" = soak ] || python3 "$KIT/kit.py" usable "$(table "$1" "$2")"
 }
 
 gate() {

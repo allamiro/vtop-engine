@@ -90,7 +90,7 @@ The tool container's cgroup counters over the drain window; RSS is the sampled p
 
 ## Store requests per GiB archived
 
-From MinIO's own request counters, never the tap. VTOP reads objects back and writes a manifest by design.
+From MinIO's own request counters, never the tap. VTOP also writes a manifest for each batch, and checks what it stored with HEAD where the store gives a whole-object checksum.
 
 ![Store requests per GiB archived](archive/img/drain/archive-drain-requests.png)
 

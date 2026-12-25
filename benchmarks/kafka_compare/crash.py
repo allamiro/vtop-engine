@@ -1034,6 +1034,7 @@ def _main(argv: list[str] | None = None) -> int:
         env["observed"] = before.get("observed", {})
         env["events"] = before.get("events", [])
         env["started_at"] = before.get("started_at", env["started_at"])
+        env["commands"] = before.get("commands", []) + env["commands"]
     else:
         cs.write_header(os.path.join(run_dir, "crash.csv"))
     env["run_state"] = "running"

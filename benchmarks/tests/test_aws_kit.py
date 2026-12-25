@@ -197,8 +197,10 @@ def test_a_committed_round_is_valid_and_its_plans_exist_or_are_marked_pending(na
             path = os.path.join(kit.REPO, "scripts/live-chaos/soak/profiles", stage["plan"] + ".json")
             exists = os.path.isfile(path)
         else:
-            with open(os.path.join(kit.BENCH, f"{stage['kind']}_compare", "plans.json"), encoding="utf-8") as handle:
-                plan = json.load(handle)["plans"].get(stage["plan"])
+            package = os.path.dirname(kit.place(stage["kind"])[1])
+            with open(os.path.join(kit.BENCH, package, "plans.json"), encoding="utf-8") as handle:
+                key = stage["kind"] if stage["kind"] in kit.KAFKA_KINDS else "plans"
+                plan = json.load(handle)[key].get(stage["plan"])
             exists = plan is not None
             if exists and "minutes" in stage:                           # a plan that says how long it takes
                 assert stage["minutes"] >= plan.get("projected_hours", 0) * 60, f"{name}: {stage['name']}"
@@ -315,6 +317,7 @@ def clone(tmp_path, monkeypatch):
     commit("release")
     commit("main", **{"benchmarks/aws/queue.sh": "", "benchmarks/aws/rounds/r.json": "{}",
                       "benchmarks/spool_compare/plans.json": '{"plans": {"p1": {}}}',
+                      "benchmarks/kafka_compare/plans.json": '{"throughput": {"p1": {}}, "failover": {}}',
                       "benchmarks/archive_compare/plans.json": '{"plans": {"smoke": {}}}'})
     git("update-ref", "refs/remotes/origin/main", "HEAD")
     commit("own work")
@@ -342,6 +345,9 @@ def test_a_plan_that_is_not_at_the_harness_commit_is_refused(clone):
         kit.check_plans(a_round(), commit)
     with pytest.raises(guard.Refused, match="not committed"):
         kit.check_plans(a_round(name="other"), commit)
+    kit.check_plans(a_round(stages=a_stage(kind="throughput")), commit)
+    with pytest.raises(guard.Refused, match=r"p1 \(benchmarks/kafka_compare/plans.json\)"):
+        kit.check_plans(a_round(stages=a_stage(kind="failover")), commit)
 
 
 # ---------------------------------------------------------------- the printed scripts
@@ -1236,6 +1242,14 @@ class Lab:
             (directory / "results/an-earlier-run").mkdir(parents=True)
             (directory / "results/an-earlier-run/x.csv").write_text("committed long ago")
             (directory / "run.py").write_text(RUN_PY)
+        # The Kafka comparison: one directory, two kinds, and a table that is not named after the first.
+        directory = self.repo / "benchmarks/kafka_compare"
+        (directory / "results/an-earlier-run").mkdir(parents=True)
+        (directory / "planned.py").write_text(RUN_PY.replace(
+            'kind = os.path.basename(here).split("_")[0]', "kind = args.kind").replace(
+            "args = parser.parse_args()", 'parser.add_argument("kind")\nargs = parser.parse_args()').replace(
+            "% (target, kind)", '% (target, {"throughput": "results"}.get(kind, kind))').replace(
+            '"cell,status,note\\n" + "smoke,%s,', '"system,mode,status,note\\n" + "vtop,saturation,%s,'))
         soak = self.repo / "scripts/live-chaos/soak/cluster-soak.sh"
         soak.parent.mkdir(parents=True)
         self.script(soak, SOAK)
@@ -1445,6 +1459,22 @@ def test_a_stage_that_must_pass_stops_the_queue_when_a_row_is_not_ok(lab):
     assert lab.run(a_round(stages=[{**first, "must_pass": True}, second])) != 0
     assert "had to pass" in lab.status and lab.stages() == ["spool-v01211-one"]
     assert "out/spool-v01211-one.tgz" in lab.uploaded()                  # what it did produce is kept
+
+
+def test_the_kafka_comparisons_two_kinds_run_through_planned_py_and_keep_their_rows(lab, tmp_path):
+    kinds = {"throughput": "results.csv", "failover": "failover.csv"}
+    lab.behave({"throughput-v01211-one": [{"exit": 143, "rows": 2}, {"rows": 3}]})
+    gate = {"minutes": 45, "stages": [{"kind": kind, "plan": "smoke", "tools": "kafka,vtop"} for kind in kinds]}
+    stages = [{**a_round()["stages"][0], "kind": kind, "must_pass": True} for kind in kinds]
+    assert lab.run(a_round(gate=gate, stages=stages)) == 0, lab.status
+    assert [(call["kind"], call["tools"]) for call in lab.calls()][:2] == [(kind, "kafka,vtop") for kind in kinds]
+    assert lab.stages() == ["throughput-v01211-one", "resume throughput-v01211-one", "failover-v01211-one"]
+    assert "END throughput-v01211-one status=143 rows=2" in lab.status and "vtop saturation ok" in lab.status
+    for kind, table in kinds.items():
+        assert f"{kind}/{kind}-v01211-one/{table}" in lab.uploaded()
+        # What the shell and the Python side of the kit say about a kind is the same.
+        assert kit.place(kind) == (f"kafka_compare/planned.py {kind}", "kafka_compare/results", table)
+        assert (lab.repo / "benchmarks" / kit.place(kind)[1] / f"{kind}-v01211-one" / table).is_file()
 
 
 def test_an_assert_module_judges_the_run(lab):
@@ -1746,6 +1776,25 @@ def test_the_listing_knows_the_cost_of_a_host_that_ec2_forgot(known_release, cap
     script = printed(capsys, collect.main, "list", "--round", record["round"], "--launch", record["launch"])
     host, = execute(script, aws, monkeypatch)["hosts"]
     assert host["state"] == "no longer listed" and host["cost_usd"] == pytest.approx(17.25 * 0.7102 + 1, abs=0.02)
+
+
+def test_a_kafka_comparison_run_is_verified_and_placed_in_its_own_results_directory(tmp_path, capsys):
+    """The committed throughput run, under the name the queue would have given it."""
+    committed = os.path.join(kit.BENCH, "kafka_compare/results/20261109T232328Z")
+    run = tmp_path / "home/runs/throughput-v01211-matrix"
+    shutil.copytree(committed, run)
+    (tmp_path / "home/verified.json").write_text("{}")
+    lines = collect.read_run(str(tmp_path / "home"), run.name)
+    assert "NOT COMPLETE" not in lines[0] and "ok" in lines[1]
+    done = ingest(tmp_path / "home", tmp_path / "in", name="737-class2")
+    placed = tmp_path / "in/kafka_compare/results/throughput-v01211-matrix"
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert json.loads((placed / "report.json").read_text())["doc"] == "docs/benchmarks/kafka-comparison-c6i-2xlarge.md"
+    with pytest.raises(guard.Refused, match="kafka_compare/report.py"):
+        collect.figures(str(run))
+    table = run / "results.csv"
+    table.write_text("\n".join(table.read_text().splitlines()[:-1]) + "\n")
+    assert "NOT COMPLETE" in collect.read_run(str(tmp_path / "home"), run.name)[0]
 
 
 def test_figures_count_failed_rows_and_leave_them_out_of_the_medians(tmp_path, capsys):

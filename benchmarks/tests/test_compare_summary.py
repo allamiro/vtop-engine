@@ -13,7 +13,7 @@ import re
 
 import pytest
 
-from compare_common import regenerate, registry, schema, summary
+from compare_common import regenerate, registry, schema, slower, summary
 from compare_common import report as creport
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -230,6 +230,87 @@ def test_two_runs_of_a_kind_that_measured_the_same_cell_are_refused(tmp_path):
     assert not out.exists()
 
 
+# ---------------------------------------------------------------- where VTOP is slower (#737)
+
+
+def _measured(kind, tmp_path, edit=None, run_id=None):
+    """A fixture run as the summary loads it, its rows changed by `edit(row)` first."""
+    m = summary.load(kind, _fixture_run(kind, tmp_path), registry.load())
+    rows = [dict(row) for row in m.rows]
+    for row in rows if edit else ():
+        edit(row)
+    return m._replace(rows=rows)
+
+
+def _part(lines, title):
+    return "\n".join(lines).split(f"### {title}\n", 1)[1].split("\n### ", 1)[0]
+
+
+def test_where_vtop_is_slower_has_a_table_per_source_with_the_factor_of_the_medians(tmp_path):
+    def edit(row):
+        if row["cell"] == "drain" and row["profile"] in ("strong", "acks", "durable", "disk-buffer"):
+            row["lines_per_sec"] = {"vtop": "100", "fluent-bit": "250", "vector": "50"}[row["system"]]
+
+    lines = slower.section({"spool": [_measured("spool", tmp_path, edit)]}, str(tmp_path))
+    assert [line[4:] for line in lines if line.startswith("### ")] == [
+        *(source.title for source in slower.SOURCES), slower.CLUSTER]
+    for title in ("Plain files", "Syslog spool"):
+        row = next(line for line in _part(lines, title).splitlines()
+                   if line.startswith("| drain") and "| lines/s |" in line)
+        assert "| 100 | Fluent Bit 250 | 2.50x |" in row
+    for title in ("Kafka topic", "Whole files, over a shaped link", slower.CLUSTER):
+        assert "No committed run." in _part(lines, title)
+
+
+def test_a_result_of_one_source_is_never_in_another_source_s_table(tmp_path):
+    def edit(row):
+        if row["source"] == "syslog-spool" and row["system"] == "vtop":
+            row.update(status="failed", note="stopped reading the spool")
+
+    lines = slower.section({"spool": [_measured("spool", tmp_path, edit)]}, str(tmp_path))
+    spool, files = _part(lines, "Syslog spool"), _part(lines, "Plain files")
+    assert "how much slower it is here is unknown" in spool and "stopped reading the spool" in spool
+    assert "stopped reading the spool" not in files and "unknown" not in files
+
+
+def test_failed_and_refused_repetitions_are_listed_with_their_count_and_reason(tmp_path):
+    def edit(row):
+        if row["cell"] == "drain" and row["system"] == "vector" and row["profile"] == "acks":
+            row.update(status="failed" if row["repetition"] == "1" else "refused", note=f"reason {row['repetition']}")
+
+    part = _part(slower.section({"archive": [_measured("archive", tmp_path, edit)]}, str(tmp_path)), "Kafka topic")
+    listed = [line for line in part.splitlines() if line.startswith("| Vector (acks) | drain")]
+    assert any("| failed | 1 of 3 | reason 1 |" in line for line in listed)
+    assert any("| refused | 1 of 3 | reason 2 |" in line for line in listed)
+
+
+def test_two_hosts_give_two_lines_and_never_one_figure(tmp_path):
+    def rate(value):
+        def edit(row):
+            if row["cell"] == "drain" and row["system"] == "vtop":
+                row["records_per_sec"] = value
+        return edit
+
+    runs = []
+    for host, value in (("c6i.4xlarge", "100"), ("c6i.2xlarge", "60")):
+        m = _measured("archive", tmp_path / host, rate(value))
+        runs.append(m._replace(env={**m.env, "host_metadata": {"instance_type": host}}))
+    part = _part(slower.section({"archive": runs}, str(tmp_path)), "Kafka topic")
+    rows = [line for line in part.splitlines() if line.startswith("| drain, 1 KiB | records/s |")]
+    assert len(rows) == 2 and "| 80 |" not in part
+    assert "| 100 |" in rows[0] and "| c6i.4xlarge |" in rows[0]
+    assert "| 60 |" in rows[1] and "| c6i.2xlarge |" in rows[1]
+
+
+def test_the_committed_table_holds_the_gateway_and_the_cluster_apart_from_the_object_store():
+    with open(os.path.join(REPO, summary.DOC_REL), encoding="utf-8") as handle:
+        page = handle.read()
+    part = page.split(slower.TITLE, 1)[1].split("\n## ", 1)[0]
+    cluster = _part([part], slower.CLUSTER)
+    assert "produced, records/s" in cluster and "writes stopped, s" in cluster and "Apache Kafka" in cluster
+    assert "Apache Kafka" not in part.split(f"### {slower.CLUSTER}")[0].split("### Plain files")[1]
+
+
 def test_a_run_in_another_profile_is_not_the_kind_s_comparison(tmp_path):
     fixture = importlib.import_module("archive_compare.fixture")
     reg = registry.load()
@@ -314,3 +395,11 @@ def test_the_chart_job_runs_the_summary_tests_and_regenerate_covers_them():
         ci = handle.read()
     assert "tests/test_compare_summary_charts.py" in ci  # the file that needs matplotlib
     assert "benchmarks/compare_common/regenerate.py" in ci
+
+
+def test_object_counts_and_sizes_do_not_rank_throughput_or_latency(tmp_path):
+    run = _measured("archive", tmp_path)
+    source = next(s for s in slower.SOURCES if s.title == "Kafka topic")
+    ranked = {line.metric for line in slower.compare(run, source)}
+    assert "records/s" in ranked
+    assert ranked.isdisjoint({"objects", "object size p50, bytes"})

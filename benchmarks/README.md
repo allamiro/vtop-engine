@@ -1255,8 +1255,15 @@ be committed in the same results directory, be of the same kind, and have starte
 `started_at`, since run ids are free text); a cycle is refused, and two current runs writing one file are still
 refused. The README's evidence charts and prose (`readme_charts.py`, `tests/test_readme_charts.py`) read the one
 current run of each kind they chart (throughput, failover) through the same rule, `regenerate.current_run`, and
-refuse when there is not exactly one, so a superseding run moves the README's figures with it: run
+refuse when there is not exactly one, so a superseding run moves the README's figures with it. Several current runs of
+a kind are allowed when no two of them measured the same matrix and profile on the same class of host: then the README
+draws the one on the kind's default page, and the others need a `doc` and `img_dir` of their own. After a change, run
 `readme_charts.py` and commit what it writes, and the README test names any sentence whose figure moved.
+
+**Two classes of host (#737)** are never merged. A run on one recorded instance type cannot supersede a run on
+another: give it its own `doc` and `img_dir`. The cross-product summary then shows both classes side by side, one chart
+and one column each, and averages nothing over them; two runs of one cell on one class are refused as before. Its
+section "Where VTOP is slower, and by how much" has a line per class too.
 
 A newer archive, link or spool run replaces an earlier one the same way, on its page and in the cross-product
 summary. It must have measured everything the earlier run did (each system, profile, cell and variant), or
@@ -1299,6 +1306,20 @@ What a refusal means on the day:
   run measured.
 - A comparison run whose plan did not run a chart's cells (the hosted plans run correctness cells only) draws the
   charts it has and names the others on the page ("Not run in this plan, so not drawn").
+
+### Repeating a published chart
+
+```bash
+python3 benchmarks/reproduce.py                       # every chart, its command, or why it has none
+python3 benchmarks/reproduce.py link-committed --run  # measure again on this host, and draw the chart from the new run
+python3 benchmarks/reproduce.py --check               # redraw every committed chart; what CI runs
+python3 benchmarks/reproduce.py --write               # after a new run or plan: docs/benchmarks/reproduce.md
+```
+
+A run records the command that started it (`commands` in `environment.json`, one more line per `--resume`). The script
+uses that command, or, for a run from before it was recorded, one rebuilt from the recorded plan or matrix. It accepts
+either only when the runner's own code turns it into exactly what the run recorded, and otherwise lists the chart as
+not repeatable today. So a plan that a published run names must stay in its `plans.json`, unchanged.
 
 ### What a run records about its host and its commits (after the v0.11.1 round)
 

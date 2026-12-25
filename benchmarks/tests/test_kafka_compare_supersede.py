@@ -175,6 +175,51 @@ def test_two_current_runs_of_a_kind_leave_no_current_one(repo):
         regenerate.current_run("crash", str(repo))
 
 
+OWN = {"doc": "docs/benchmarks/kafka-aws.md", "img_dir": "docs/benchmarks/img/aws"}
+
+
+def on_host(run, matrix, instance_type="unknown", cpus="8", profile="defaults"):
+    path = os.path.join(run, "environment.json")
+    with open(path) as handle:
+        env = json.load(handle)
+    env.update(matrix=matrix, host_metadata={"instance_type": instance_type},
+               comparable={"host_cpu": "one CPU", "host_logical_cpus": cpus, "profile": profile})
+    with open(path, "w") as handle:
+        json.dump(env, handle)
+
+
+@pytest.mark.parametrize("second, current", [
+    ({"matrix": {"n": 1}, "instance_type": "c6i.2xlarge"}, True),     # another class of host
+    ({"matrix": {"n": 1}, "cpus": "16"}, True),                       # the same, from a run that recorded no type
+    ({"matrix": {"n": 2}, "instance_type": "c6i.4xlarge"}, True),     # another matrix
+    ({"matrix": {"n": 1}, "instance_type": "c6i.4xlarge", "profile": "matched-timeouts"}, True),
+    ({"matrix": {"n": 1}, "instance_type": "c6i.4xlarge"}, False),    # the same measurement twice
+    ({"matrix": {"n": 1}}, False),                                    # nothing recorded tells the hosts apart
+])
+def test_runs_of_two_hosts_or_two_matrices_stand_side_by_side_and_the_default_page_is_the_readme_s(repo, second,
+                                                                                                   current):
+    on_host(add_run(repo, "first", "2026-11-09T23:23:30+00:00"), {"n": 1}, "c6i.4xlarge")
+    on_host(add_run(repo, "second", "2026-11-22T10:00:00+00:00", report=OWN), **second)
+    commit(repo)
+    if current:
+        assert regenerate.current_run("throughput", str(repo)) == f"{RESULTS}/first"
+        return
+    with pytest.raises(regenerate.Refused, match="2 current throughput runs"):
+        regenerate.current_run("throughput", str(repo))
+
+
+def test_a_run_on_one_class_of_host_cannot_replace_a_run_on_another(repo):
+    on_host(add_run(repo, "first", "2026-11-09T23:23:30+00:00"), {"n": 1}, "c6i.4xlarge")
+    second = add_run(repo, "second", "2026-11-22T10:00:00+00:00", report={"supersedes": "first"})
+    on_host(second, {"n": 1}, "c6i.2xlarge")
+    commit(repo)
+    with pytest.raises(regenerate.Refused, match="ran on c6i.2xlarge and supersedes 'first', which ran on c6i.4xlarge"):
+        regenerate.current_runs(regenerate.committed_runs(str(repo)), str(repo))
+    on_host(second, {"n": 1}, "unknown")
+    commit(repo)
+    assert names(regenerate.current_runs(regenerate.committed_runs(str(repo)), str(repo))) == ["second"]
+
+
 def test_supersedes_alone_is_a_complete_report_json(tmp_path):
     (tmp_path / "report.json").write_text(json.dumps({"supersedes": "20261109T232328Z"}))
     own = run_outputs.resolve(str(tmp_path), "/repo", "docs/benchmarks/img", allow_supersedes=True)

@@ -1,0 +1,33 @@
+{
+  "_comment": "Named argument lists of run.py (throughput) and failover.py (failover), for the AWS launch kit (planned.py). `hours` is run.py's own projection (plan.py): the bound, which nothing may pass, and the figure if every fixed-rate leg is on time; tests/test_reproduce.py holds them to it. failover.py has no projection: the 30 attempts of failover-v0111-c6i4x took 82 minutes, so 60 take about 2.7 hours, and more when attempts are refused. Its rate is written out: 5,000 records/s, that run's rate.",
+  "throughput": {
+    "smoke": {
+      "_comment": "The kit's gate: both systems, one size, one repetition, with the end-to-end stage.",
+      "args": ["--sizes", "1024", "--reps", "1", "--sat-records", "1024:200000", "--fixed-seconds", "5", "--no-consume", "--no-fsync-parity"],
+      "hours": {"bound": 0.3, "on_time": 0.18}
+    },
+    "matrix": {
+      "_comment": "#596 as run.py can run it: 100 B and 1 KiB, one partition, one producer, group commit off and on, end-to-end latency with Kafka also under fsync-parity, CPU and bytes written.",
+      "args": ["--sat-records", "100:2000000,1024:600000", "--group-commit", "off,on"],
+      "hours": {"bound": 6.24, "on_time": 4.44}
+    }
+  },
+  "failover": {
+    "smoke": {
+      "_comment": "The kit's gate: one stopped leader per system, which the selector never refuses.",
+      "args": ["--faults", "stop_leader", "--min-ok", "1", "--max-attempts", "2", "--rate", "5000"]
+    },
+    "defaults": {
+      "_comment": "Kill, stop and partition of the partition leader, each system under its own default timeouts, 10 good attempts per case.",
+      "args": ["--faults", "kill9_leader,stop_leader,partition_leader", "--rate", "5000"]
+    },
+    "matched": {
+      "_comment": "The same faults with both systems' timeouts set alike (profiles.py).",
+      "args": ["--profile", "matched-timeouts", "--faults", "kill9_leader,stop_leader,partition_leader", "--rate", "5000"]
+    },
+    "more-faults": {
+      "_comment": "The faults that need a role the leader may not have (F1c, F2, F5). Most F1c attempts are refused before the fault, so it may try up to 60 times.",
+      "args": ["--faults", "kill9_leader_controller,kill9_controller,kill9_follower", "--max-attempts", "60", "--rate", "5000"]
+    }
+  }
+}
