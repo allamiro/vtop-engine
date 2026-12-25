@@ -26,6 +26,10 @@ vtopctl discover
 vtopctl discover --config value=<CONFIG> required
 vtopctl list-batches
 vtopctl list-batches --config value=<CONFIG> required
+vtopctl list-batches --limit value=<LIMIT>
+vtopctl list-batches --since value=<TIME>
+vtopctl list-batches --source value=<TEXT>
+vtopctl list-batches --state value=<STATE> multiple values=discovered,batching,sealed,compressed,checksummed,object_uploaded,manifest_uploaded,verified,source_committed,failed,replay_required,superseded
 vtopctl meta
 vtopctl meta add-learner
 vtopctl meta add-learner --config value=<CONFIG> required
@@ -330,6 +334,10 @@ vtopctl segment verify-chunk --proof-file value=<PATH> required
 vtopctl segment verify-chunk --root value=<HEX> required
 vtopctl status
 vtopctl status --config value=<CONFIG> required
+vtopctl status --limit value=<LIMIT> default=10
+vtopctl status --since value=<TIME>
+vtopctl status --source value=<TEXT>
+vtopctl status --state value=<STATE> multiple values=discovered,batching,sealed,compressed,checksummed,object_uploaded,manifest_uploaded,verified,source_committed,failed,replay_required,superseded
 vtopctl tier
 vtopctl tier cleanup-abandoned
 vtopctl tier cleanup-abandoned --multipart-state-dir value=<MULTIPART_STATE_DIR> required

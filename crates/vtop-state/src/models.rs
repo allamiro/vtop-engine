@@ -275,6 +275,42 @@ where
     Ok(VerificationClass::from_stored(stored.as_deref()))
 }
 
+/// Which rows [`crate::StateStore::batch_ids_matching`] gives. The default is
+/// every row.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchFilter {
+    /// Rows in one of these states; none means any state.
+    pub states: Vec<BatchState>,
+    /// Rows whose source name contains this text, upper and lower case apart.
+    pub source: Option<String>,
+    /// Rows created in this second or later.
+    pub created_since: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl BatchFilter {
+    /// The least `created_at` that passes, to compare as text.
+    ///
+    /// Cut to the second and without an offset, because the ledger holds more
+    /// than one spelling (see `canonical_created_at`): this is a prefix of
+    /// every one of them, and sorts below them all.
+    pub(crate) fn least_created_at(&self) -> Option<String> {
+        self.created_since
+            .map(|at| at.format("%Y-%m-%dT%H:%M:%S").to_string())
+    }
+
+    /// Whether `row` passes, by the rules the SQL stores apply.
+    pub fn matches(&self, row: &BatchRecord) -> bool {
+        (self.states.is_empty() || self.states.contains(&row.state))
+            && self
+                .source
+                .as_ref()
+                .is_none_or(|part| row.source_name.contains(part.as_str()))
+            && self
+                .least_created_at()
+                .is_none_or(|least| row.created_at >= least)
+    }
+}
+
 impl BatchRecord {
     /// Whether this record still holds uncommitted source progress: it is in
     /// neither terminal state (SOURCE_COMMITTED, or SUPERSEDED, #567).
@@ -518,6 +554,27 @@ pub struct HeldByAnother {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Rows from before #564 have a fraction of any length, or none.
+    #[test]
+    fn a_row_begun_in_the_second_asked_for_passes_however_it_is_spelled() {
+        let mut row = crate::test_battery::sample_record("since");
+        let filter = BatchFilter {
+            created_since: Some("2026-05-01T12:00:01.7+02:00".parse().unwrap()),
+            ..Default::default()
+        };
+        for (created_at, passes) in [
+            ("2026-05-01T10:00:00.999999999+00:00", false),
+            ("2026-05-01T10:00:00+00:00", false),
+            ("2026-05-01T10:00:01+00:00", true),
+            ("2026-05-01T10:00:01.5+00:00", true),
+            ("2026-05-01T10:00:01.000000000+00:00", true),
+            ("2026-05-01T10:00:02+00:00", true),
+        ] {
+            row.created_at = created_at.into();
+            assert_eq!(filter.matches(&row), passes, "{created_at}");
+        }
+    }
 
     /// #664: a serialized record (a prune digest row) carries the class only
     /// when it is known, so a legacy row serializes as an older release wrote

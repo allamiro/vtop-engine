@@ -28,8 +28,8 @@
 
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
-    unreadable_row, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
-    VerificationClass,
+    unreadable_row, BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
+    HeldByAnother, VerificationClass,
 };
 use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore, ABOVE_EVERY_TIME};
 use async_trait::async_trait;
@@ -860,6 +860,37 @@ impl StateStore for PgStateStore {
             ids.push(row.get("batch_id"));
         }
         Ok(ids)
+    }
+
+    async fn batch_ids_matching(
+        &self,
+        filter: &BatchFilter,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>, VtopError> {
+        let mut sql = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT batch_id FROM batches");
+        let mut and = " WHERE ";
+        if !filter.states.is_empty() {
+            let states: Vec<&str> = filter.states.iter().map(BatchState::as_str).collect();
+            sql.push(and).push("state = ANY(");
+            sql.push_bind(states).push(")");
+            and = " AND ";
+        }
+        if let Some(part) = &filter.source {
+            sql.push(and).push("strpos(source_name, ");
+            sql.push_bind(part.as_str()).push(") > 0");
+            and = " AND ";
+        }
+        if let Some(least) = filter.least_created_at() {
+            // By bytes, as the text is written to be compared.
+            sql.push(and).push("created_at COLLATE \"C\" >= ");
+            sql.push_bind(least);
+        }
+        sql.push(" ORDER BY created_at COLLATE \"C\" DESC, batch_id DESC");
+        if let Some(limit) = limit {
+            sql.push(" LIMIT ").push_bind(i64::from(limit));
+        }
+        let rows = sql.build().fetch_all(&self.pool).await.map_err(map_sqlx)?;
+        Ok(rows.iter().map(|row| row.get("batch_id")).collect())
     }
 
     async fn batches_held_by_others(

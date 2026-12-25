@@ -5,7 +5,8 @@
 //! the real `vtopctl` on a SQLite ledger (`ledger_read_memory.rs` measures the
 //! memory it takes) and pin:
 //!
-//! - what `status` and `list-batches` print is what the whole list gives;
+//! - what `status` and `list-batches` print is what the whole list gives, with
+//!   the range and the error of a batch that failed, and their filters;
 //! - a row this release cannot read fails each command as it did when the
 //!   rows were loaded together, whichever column it is;
 //! - a `list-batches` that fails after its first page leaves no JSON that
@@ -28,6 +29,8 @@ use std::time::{Duration, Instant};
 
 use support::Ledger;
 use vtop_cli::coverage::write_digest;
+use vtop_core::state_machine::BatchState;
+use vtop_core::types::ProgressMarker;
 use vtop_state::{BatchRecord, SqliteStateStore, StateStore};
 
 fn text(bytes: &[u8]) -> String {
@@ -39,8 +42,43 @@ fn passed(out: Output) -> String {
     text(&out.stdout)
 }
 
-/// What `status` printed when it held every row.
-fn whole_status(rows: &[BatchRecord], json: bool) -> String {
+/// An error with a signed URL in it, over two lines, and how it is printed.
+const ERROR: (&str, &str) = (
+    "object upload failed: PUT https://u:p@s3.example/b/k?X-Amz-Signature=abc\nhttp 503",
+    "object upload failed: PUT https://s3.example/b/k http 503",
+);
+
+const TABLE: &str =
+    "STATE              RECORDS    TYPE           AGE   RANGE                    SOURCE\n";
+
+/// A row of [`Ledger::committed`] as the table has it. Its age is in days.
+fn table_row(b: &BatchRecord, now: chrono::DateTime<chrono::Utc>) -> String {
+    let created: chrono::DateTime<chrono::Utc> = b.created_at.parse().unwrap();
+    let mut row = format!(
+        "{:<18} {:<10} {:<14} {:<5} {:<24} {}\n",
+        b.state,
+        b.record_count.unwrap_or(0),
+        b.source_type,
+        format!("{}d", (now - created).num_days()),
+        "b0-4000",
+        b.source_name.replace('\n', " "),
+    );
+    if b.state == BatchState::Failed {
+        let error = b
+            .error_message
+            .as_ref()
+            .map_or("none recorded", |_| ERROR.1);
+        row += &format!("    batch: {}\n    error: {error}\n", b.batch_id);
+        row += &format!("    manifest: {}\n", b.manifest_uri.as_ref().unwrap());
+    }
+    row
+}
+
+/// What a command prints of the whole list, as JSON or text, at a time.
+type Whole = fn(&[BatchRecord], bool, chrono::DateTime<chrono::Utc>) -> String;
+
+/// What `status` prints of the whole list.
+fn whole_status(rows: &[BatchRecord], json: bool, now: chrono::DateTime<chrono::Utc>) -> String {
     let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
     for b in rows {
         *counts.entry(b.state.to_string()).or_default() += 1;
@@ -52,11 +90,23 @@ fn whole_status(rows: &[BatchRecord], json: bool) -> String {
     for (state, n) in counts {
         out += &format!("  {state:<18} {n}\n");
     }
-    out
+    let failed: Vec<_> = rows
+        .iter()
+        .filter(|b| b.state == BatchState::Failed)
+        .collect();
+    if failed.is_empty() {
+        return out;
+    }
+    let all = failed.len();
+    out += &format!("\nbatches that failed, newest first ({all} of {all}):\n{TABLE}");
+    out.extend(failed.into_iter().map(|b| table_row(b, now)));
+    out + "\nA running engine reads these ranges again, as new batches. The rows above stay until\n\
+           the next start or `vtopctl replay`, also when their ranges are archived by then.\n\
+           `vtopctl audit-coverage` says which are not.\n"
 }
 
-/// What `list-batches` printed when it held every row.
-fn whole_list(rows: &[BatchRecord], json: bool) -> String {
+/// What `list-batches` prints of the whole list.
+fn whole_list(rows: &[BatchRecord], json: bool, now: chrono::DateTime<chrono::Utc>) -> String {
     if json {
         let v: Vec<_> = rows
             .iter()
@@ -66,29 +116,34 @@ fn whole_list(rows: &[BatchRecord], json: bool) -> String {
                     "state": b.state.as_str(),
                     "source_type": b.source_type.as_str(),
                     "source_name": b.source_name,
+                    "range": {
+                        "path": path_of(b), "inode": 7, "start_byte": 0, "end_byte": 4_000,
+                    },
+                    "created_at": b.created_at,
+                    "updated_at": b.updated_at,
                     "object_uri": b.object_uri,
+                    "manifest_uri": b.manifest_uri,
                     "record_count": b.record_count,
+                    "error_message": b.error_message.as_ref().map(|_| ERROR.1.replace(" http 503", "\nhttp 503")),
                 })
             })
             .collect();
         return serde_json::to_string_pretty(&v).unwrap() + "\n";
     }
-    let mut out = format!("{:<18} {:<10} {:<14} SOURCE\n", "STATE", "RECORDS", "TYPE");
-    for b in rows {
-        out += &format!(
-            "{:<18} {:<10} {:<14} {}\n",
-            b.state,
-            b.record_count.unwrap_or(0),
-            b.source_type,
-            b.source_name
-        );
+    rows.iter()
+        .fold(TABLE.to_owned(), |out, b| out + &table_row(b, now))
+}
+
+fn path_of(b: &BatchRecord) -> &str {
+    match &b.progress_end {
+        ProgressMarker::File { path, .. } => path,
+        other => panic!("{other:?}"),
     }
-    out
 }
 
 /// Byte for byte, on an empty ledger, one row, exactly one page of rows, and
-/// more than two pages with several states, a missing object and a name that
-/// JSON has to escape.
+/// more than two pages with several states, a missing object, an error and a
+/// name that JSON has to escape.
 #[tokio::test]
 async fn status_and_list_batches_print_what_the_whole_list_gives() {
     let ledger = Ledger::new().await;
@@ -100,29 +155,200 @@ async fn status_and_list_batches_print_what_the_whole_list_gives() {
         }
         if rows == 1_203 {
             ledger
-                .sql(
+                .sql(format!(
                     "UPDATE batches SET state = 'failed', object_uri = NULL, record_count = NULL \
                      WHERE batch_id IN ('row-00000003', 'row-00000777'); \
+                     UPDATE batches SET error_message = '{}' WHERE batch_id = 'row-00000777'; \
                      UPDATE batches SET state = 'superseded', source_name = 'a \"b\"' || char(10) || 'c' \
-                     WHERE batch_id = 'row-00000501'"
-                        .into(),
-                )
+                     WHERE batch_id = 'row-00000501'",
+                    ERROR.0
+                ))
                 .await;
         }
         let list = ledger.store.list_batches().await.unwrap();
         assert_eq!(list.len(), rows as usize);
         for (args, json) in [(&[][..], false), (&["--json"][..], true)] {
-            let run = |command: &str| passed(ledger.run(&[args, &[command]].concat()));
-            // Not `assert_eq!`: a failure would print both ledgers.
-            assert!(
-                run("status") == whole_status(&list, json),
-                "status, {rows} rows, json {json}"
-            );
-            assert!(
-                run("list-batches") == whole_list(&list, json),
-                "list-batches, {rows} rows, json {json}"
-            );
+            let commands: [(&str, Whole); 2] =
+                [("status", whole_status), ("list-batches", whole_list)];
+            for (command, whole) in commands {
+                // The ages in days change at midnight.
+                let before = chrono::Utc::now();
+                let out = passed(ledger.run(&[args, &[command]].concat()));
+                // Not `assert_eq!`: a failure would print both ledgers.
+                assert!(
+                    out == whole(&list, json, before)
+                        || out == whole(&list, json, chrono::Utc::now()),
+                    "{command}, {rows} rows, json {json}"
+                );
+            }
         }
+    }
+}
+
+/// The failed batch of each source, found among committed ones: which part of
+/// which source it is, and why it failed.
+#[tokio::test]
+async fn a_failed_batch_is_found_by_state_source_and_time() {
+    let ledger = Ledger::new().await;
+    ledger.committed(0, 40).await;
+    let kafka = |start_offset, end_offset| ProgressMarker::Kafka {
+        topic: "orders".into(),
+        partition: 3,
+        start_offset,
+        end_offset,
+        consumer_group: "vtop".into(),
+        topic_id: None,
+    };
+    let file = |start_byte, end_byte| ProgressMarker::File {
+        path: "/var/log/app.log".into(),
+        inode: Some(12),
+        start_byte,
+        end_byte,
+        file_size: 900,
+        mtime: String::new(),
+        content_fingerprint: None,
+        tail_fingerprint: None,
+        ctime: None,
+        prefix_digest: None,
+    };
+    let spool = |start_byte, end_byte| ProgressMarker::SyslogSpool {
+        spool_id: "s".into(),
+        path: "/spool/a.log".into(),
+        inode: None,
+        start_byte,
+        end_byte,
+        received_time_start: None,
+        received_time_end: None,
+        file_size: None,
+        content_fingerprint: None,
+    };
+    // A batch of several reads: the end marker has the last read's start.
+    for (id, name, start, end, begun) in [
+        (
+            "b-kafka",
+            "orders",
+            kafka(100, 109),
+            kafka(200, 219),
+            "10:00:00",
+        ),
+        (
+            "b-file",
+            "/var/log/app.log",
+            file(0, 90),
+            file(90, 500),
+            "11:00:00",
+        ),
+        (
+            "b-spool",
+            "/spool/a.log",
+            spool(8, 16),
+            spool(16, 64),
+            "12:00:00",
+        ),
+    ] {
+        let row = BatchRecord {
+            source_type: start.source_type(),
+            source_name: name.into(),
+            progress_start: start,
+            progress_end: end,
+            created_at: format!("2026-02-01T{begun}+00:00"),
+            manifest_uri: None,
+            error_message: None,
+            state: BatchState::Batching,
+            batch_id: id.into(),
+            ..ledger
+                .store
+                .get_batch("row-00000000")
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        ledger.store.save_batch_state(&row).await.unwrap();
+        ledger.store.mark_failed(id, ERROR.0).await.unwrap();
+    }
+    // As the engine leaves a batch that failed.
+    ledger
+        .store
+        .update_batch_state(
+            "b-file",
+            BatchState::ReplayRequired,
+            &vtop_state::BatchPatch::default(),
+        )
+        .await
+        .unwrap();
+
+    let list = |args: &[&str]| -> Vec<serde_json::Value> {
+        let args = [&["--json", "list-batches"][..], args].concat();
+        serde_json::from_str(&passed(ledger.run(&args))).unwrap()
+    };
+    let ids = |args: &[&str]| -> Vec<String> {
+        list(args)
+            .iter()
+            .map(|row| row["batch_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let failed = "--state=failed,REPLAY_REQUIRED";
+    assert_eq!(ids(&[failed]), ["b-spool", "b-file", "b-kafka"]);
+    assert_eq!(ids(&["--state", "failed"]), ["b-spool", "b-kafka"]);
+    assert_eq!(ids(&[failed, "--limit", "1"]), ["b-spool"]);
+    assert_eq!(ids(&["--limit", "2"]), ["b-spool", "b-file"]);
+    assert_eq!(ids(&["--source", "app.log"]), ["b-file"]);
+    assert_eq!(
+        ids(&["--since", "2026-02-01T12:00:00+01:00"]),
+        ["b-spool", "b-file"]
+    );
+    assert_eq!(ids(&["--since", "0s"]), [""; 0]);
+    assert_eq!(
+        ids(&[failed, "--source=orders", "--since=2026-02-01T00:00:00Z"]),
+        ["b-kafka"]
+    );
+
+    let rows = list(&[failed]);
+    for (row, range) in rows.iter().zip([
+        serde_json::json!({
+            "path": "/spool/a.log", "inode": null, "start_byte": 8, "end_byte": 64,
+        }),
+        serde_json::json!({
+            "path": "/var/log/app.log", "inode": 12, "start_byte": 0, "end_byte": 500,
+        }),
+        serde_json::json!({
+            "topic": "orders", "partition": 3, "start_offset": 100, "end_offset": 219,
+            "consumer_group": "vtop",
+        }),
+    ]) {
+        assert_eq!(row["range"], range);
+        let error = row["error_message"].as_str().unwrap();
+        assert_eq!(error.replace('\n', " "), ERROR.1);
+    }
+
+    let text = passed(ledger.run(&["status", "--source", "o", "--limit", "2"]));
+    for part in [
+        "total batches: 43\n",
+        "\nbatches that failed, newest first (2 of 3):\n",
+        " b8-64 ",
+        " b0-500 ",
+        "    batch: b-file\n",
+        "    error: object upload failed: PUT https://s3.example/b/k http 503\n",
+    ] {
+        assert!(text.contains(part), "{part:?} in {text}");
+    }
+    assert!(!text.contains("b-kafka"), "over the limit: {text}");
+    let text = passed(ledger.run(&["status", "--source", "orders"]));
+    assert!(text.starts_with("total batches: 1\n  failed             1\n"));
+    assert!(text.contains(" p3-100-219 "), "{text}");
+    // The counts alone, and still a map from state to count.
+    assert_eq!(
+        passed(ledger.run(&["--json", "status", "--since", "2026-02-01T11:00:00Z"])),
+        "{\n  \"failed\": 1,\n  \"replay_required\": 1\n}\n"
+    );
+
+    for args in [
+        ["--state", "lost"],
+        ["--since", "yesterday"],
+        ["--limit", "0"],
+    ] {
+        let out = ledger.run(&[&["list-batches"][..], &args].concat());
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
     }
 }
 

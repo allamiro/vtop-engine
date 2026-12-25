@@ -1316,7 +1316,14 @@ impl<'a> Pipeline<'a> {
                             .inc();
                     }
                 }
-                tracing::error!(batch_id, error = %m, "batch failed");
+                tracing::error!(
+                    batch_id,
+                    source = %source.source_name,
+                    source_type = source.source_type.as_str(),
+                    range = %window.range_token(),
+                    error = %multipart::redact_urls(&m),
+                    "batch failed"
+                );
                 return Ok(VerifyStep::Finished(BatchOutcome {
                     batch_id: batch_id.clone(),
                     final_state: BatchState::Failed,
@@ -21069,6 +21076,34 @@ mod tests {
                 range.split(' ').next().unwrap_or_default().to_owned()
             })
             .collect()
+    }
+
+    /// Whoever reads the line has to find the data: which file, spool or
+    /// partition, and which part of it.
+    #[tokio::test]
+    async fn the_line_of_a_failed_batch_names_its_source_and_range() {
+        for (source_type, name, range) in [
+            (SourceType::Kafka, "kafka", "p0-0-9"),
+            (SourceType::File, "file", "b0-10"),
+            (SourceType::SyslogSpool, "syslog_spool", "b0-10"),
+        ] {
+            let (logs, _guard) = CapturedLogs::start();
+            let dir = tempfile::tempdir().unwrap();
+            let mut scripted =
+                ScriptedEngine::new(dir.path(), "failed-line", source_type, false, 1).await;
+            scripted.next_pass_reads(&[(0, 9)]);
+            scripted.pass_until(BatchState::Failed, 1).await;
+            let line = logs.line("batch failed");
+            for part in [
+                "ERROR",
+                "source=t ",
+                &format!("source_type=\"{name}\""),
+                &format!("range={range} "),
+                "error=manifest upload failed",
+            ] {
+                assert!(line.contains(part), "{part:?} in {line}");
+            }
+        }
     }
 
     const TOPIC_GONE: &str = "was to be read again, and its topic was deleted and recreated";

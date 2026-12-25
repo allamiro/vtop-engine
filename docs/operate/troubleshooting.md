@@ -73,6 +73,26 @@ entrypoint or the chart prints. Build and library-loading errors are on
 `vtopctl status` and `vtopctl list-batches --json` show where each batch is in
 its lifecycle. `vtopctl replay --batch-id <id>` runs recovery for one batch.
 
+**Why a batch failed** is in the ledger too. `vtopctl status` names the 10 newest that
+failed (`--limit` changes that), with the source, the range, the age and the error.
+`vtopctl list-batches` lists them all:
+
+```bash
+vtopctl list-batches --state failed,replay_required --since 24h --config /etc/vtop/config.yaml
+```
+
+- `--state`, `--source` (a part of the path or topic), `--since` (when the batch was
+  begun: a time, or an age such as `90m` or `7d`) and `--limit` go together. In
+  `status` the first three also choose what is counted.
+- `RANGE` is `b<first>-<end>` in bytes for a file or spool, with the end not
+  included, and `p<partition>-<first>-<last>` in offsets for Kafka.
+- A running engine reads the range of a failed batch again, as a new batch. The row of
+  the failed one stays until the next start or `vtopctl replay`. So a row in this list
+  is not a gap in the archive: `vtopctl audit-coverage` finds those.
+- User names, passwords and query strings are cut out of a URL in an error.
+- With a filter or `--limit`, `list-batches` reads only the rows it lists. A row that
+  cannot be read is then found by `vtopctl status`, or by a list without them.
+
 `status` counts the ledger at one instant. `list-batches` prints a large ledger
 as it reads it, 500 rows at a time, newest first: the batches are those of the
 moment it started, each in the state it had when its page was read, and one

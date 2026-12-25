@@ -43,11 +43,12 @@ Object Lock failure is also an `object_lock_check_failed` event.
 
 **What to check.**
 
-- The engine's log lines for the batch id (the ERROR line `batch failed`
-  carries it). `vtopctl list-batches --config <file>` lists every batch's
-  state, record count and source but not its id; `vtopctl --json list-batches
-  --config <file>` adds each batch's `batch_id` and `object_uri`. On a large
-  ledger, filter it (`| jq '.[] | select(.state == "failed")'`).
+- `vtopctl status --config <file>` names the newest batches that failed, each with
+  its source, range, age, id and error. `vtopctl list-batches --state
+  failed,replay_required --since 24h --config <file>` lists all of the last day.
+  With `--json` it also has the object and the manifest.
+- The engine's log lines for the batch id. The ERROR line `batch failed` carries it,
+  with the `source`, its `range` and the `error`.
 - The object store: is it healthy, is something else writing to the bucket,
   does it return the bytes it was given?
 - Whether the failure repeats for the same stream (the alert's labels) or
@@ -403,8 +404,8 @@ audit-coverage` with the same path and inode. If it is not marked `skip`, its
 `committed range(s) over [a, b)` covers the whole range, and no `hole` below it
 touches the range, the range is in the archive. If there is no such line, or
 several for that inode, treat the range as lost. `vtopctl list-batches` does not
-decide it: only its `--json` output has the range, inside `batch_id` (for example
-`b0-8192`), and it does not have the inode.
+decide it. `vtopctl --json list-batches --source <path>` has the `range` of each
+batch, with the inode, but only the audit puts the ranges together.
 
 What the audit reports for a range that is lost:
 

@@ -12,7 +12,7 @@
 //! Cargo feature and implements the exact same trait.
 
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
     VerificationClass,
 };
 use crate::sqlite_store::SqliteStateStore;
@@ -433,6 +433,30 @@ pub trait StateStore: Send + Sync {
     async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
         let rows = self.list_batches().await?;
         Ok(rows.into_iter().map(|row| row.batch_id).collect())
+    }
+
+    /// The ids of the rows `filter` passes, newest first, and no more than
+    /// `limit` of them. Rows created at the same instant come in no particular
+    /// order.
+    ///
+    /// Both SQL stores let the database choose, so one failed row of a large
+    /// ledger is found without the others being read. A row this release
+    /// cannot read is therefore no error here unless it passes.
+    async fn batch_ids_matching(
+        &self,
+        filter: &BatchFilter,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>, VtopError> {
+        let limit = limit.map_or(usize::MAX, |limit| limit as usize);
+        let mut ids = Vec::new();
+        self.for_each_batch(&mut |row| {
+            if ids.len() < limit && filter.matches(&row) {
+                ids.push(row.batch_id);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(ids)
     }
 
     /// What [`StateStore::claim_incomplete_batches`] leaves to other engine
