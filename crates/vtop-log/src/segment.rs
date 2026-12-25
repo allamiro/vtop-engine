@@ -430,6 +430,49 @@ impl ActiveSegment {
         let inherited = read_producer_snapshot(env, &paths)?;
         let inspection =
             inspect_active_file(env.storage.as_ref(), file.as_mut(), &path, &inherited)?;
+        Self::recover_inspected(env, path, file, inherited, inspection)
+    }
+
+    /// [`Self::recover_in`] for a tail that discovery has just read, without
+    /// reading its records again: the tail of a range can be as large as all
+    /// the rest of it.
+    ///
+    /// Recovery cuts the file at the end that was inspected. So it goes by an
+    /// earlier look only while the length and the commit boundary are still
+    /// the ones of that look, and reads the file again otherwise: something
+    /// that committed in between would lose what it committed.
+    pub(crate) fn recover_checked(env: &Env, tail: CheckedTail) -> VtopLogResult<Self> {
+        let CheckedTail {
+            path,
+            inherited,
+            inspection,
+        } = tail;
+        let file = env
+            .storage
+            .open(&path, OpenMode::ReadWrite)
+            .map_err(|source| io_error(&path, source))?;
+        let len = file.len().map_err(|source| io_error(&path, source))?;
+        let paths = SegmentPaths::from_active(&path)?;
+        let boundary = read_commit_boundary(env.storage.as_ref(), &paths.commit)?;
+        let inspected = CommitBoundary {
+            segment_id: inspection.header.segment_id(),
+            committed_offset: inspection.scan.next_offset,
+            content_bytes: inspection.scan.valid_end - inspection.header_len,
+        };
+        if len != inspection.actual_len || boundary != inspected {
+            drop(file);
+            return Self::recover_in(env, path);
+        }
+        Self::recover_inspected(env, path, file, inherited, inspection)
+    }
+
+    fn recover_inspected(
+        env: &Env,
+        path: PathBuf,
+        mut file: Box<dyn StorageFile>,
+        inherited: crate::producer_snapshot::ProducerSnapshot,
+        inspection: ActiveFileInspection,
+    ) -> VtopLogResult<Self> {
         let header = inspection.header;
         let header_len = inspection.header_len;
         let mut scan = inspection.scan;
@@ -1170,47 +1213,9 @@ impl SegmentReader {
     }
 
     pub fn open_in(env: &Env, path: impl AsRef<Path>) -> VtopLogResult<Self> {
-        let path = path.as_ref().to_path_buf();
-        let paths = SegmentPaths::from_segment(&path)?;
-        let mut file = env
-            .storage
-            .open(&path, OpenMode::Read)
-            .map_err(|source| io_error(&path, source))?;
-        let inherited = read_producer_snapshot(env, &SegmentPaths::from_segment(&path)?)?;
-        let inspection =
-            inspect_sealed_file(env.storage.as_ref(), file.as_mut(), &path, &inherited)?;
-        let header = inspection.header;
-        let header_len = inspection.header_len;
-        let scan = inspection.scan;
-        let manifest = inspection.manifest;
-
-        // The `.chunks` sidecar is a rebuildable cache, exactly like the
-        // sparse index: the manifest root is the authority and the scan above
-        // already proved the segment folds to it.
-        if let (AnyManifest::V2(manifest), Some(leaves)) = (&manifest, &inspection.chunk_leaves) {
-            match read_chunk_sidecar(env.storage.as_ref(), &paths.chunks) {
-                Ok((chunk_size, stored))
-                    if chunk_size == manifest.chunk_size && &stored == leaves => {}
-                Ok(_) | Err(_) => {
-                    write_chunk_sidecar_atomic(env, &paths.chunks, manifest.chunk_size, leaves)?;
-                }
-            }
-        }
-        let index = match read_index(env.storage.as_ref(), &paths.index) {
-            Ok(index) if index == scan.index => index,
-            Ok(_) | Err(_) => {
-                write_index_atomic(env, &paths.index, &scan.index)?;
-                scan.index
-            }
-        };
-        Ok(Self {
-            path,
-            file,
-            header,
-            header_len,
-            manifest,
-            index,
-        })
+        check_sealed_segment(env, path.as_ref())?
+            .into_unmended(env.storage.as_ref())
+            .into_reader(env)
     }
 
     /// The v1 manifest.
@@ -1485,7 +1490,29 @@ pub(crate) fn validate_sealed_and_rebuild_sidecars_at(
     write_index_atomic(env, &paths.index, &inspection.scan.index)
 }
 
-pub(crate) fn inspect_active_segment(env: &Env, path: &Path) -> VtopLogResult<SegmentInspection> {
+/// An active segment that was read up to its commit boundary and found valid.
+/// Nothing was changed: what lies past the boundary is still there.
+pub(crate) struct CheckedTail {
+    path: PathBuf,
+    inherited: crate::producer_snapshot::ProducerSnapshot,
+    inspection: ActiveFileInspection,
+}
+
+impl CheckedTail {
+    pub(crate) fn summary(&self) -> SegmentInspection {
+        let inspection = &self.inspection;
+        SegmentInspection {
+            descriptor: inspection.header.v1_descriptor_view(),
+            format_version: inspection.header.format_version(),
+            record_count: inspection.scan.records,
+            next_offset: inspection.scan.next_offset,
+            content_bytes: inspection.scan.valid_end - inspection.header_len,
+            sealed_content_root: None,
+        }
+    }
+}
+
+pub(crate) fn check_active_segment(env: &Env, path: &Path) -> VtopLogResult<CheckedTail> {
     let paths = SegmentPaths::from_active(path)?;
     let inherited = read_producer_snapshot(env, &paths)?;
     let mut file = env
@@ -1493,35 +1520,124 @@ pub(crate) fn inspect_active_segment(env: &Env, path: &Path) -> VtopLogResult<Se
         .open(path, OpenMode::Read)
         .map_err(|source| io_error(path, source))?;
     let inspection = inspect_active_file(env.storage.as_ref(), file.as_mut(), path, &inherited)?;
-    Ok(SegmentInspection {
-        descriptor: inspection.header.v1_descriptor_view(),
-        format_version: inspection.header.format_version(),
-        record_count: inspection.scan.records,
-        next_offset: inspection.scan.next_offset,
-        content_bytes: inspection.scan.valid_end - inspection.header_len,
-        sealed_content_root: None,
+    Ok(CheckedTail {
+        path: path.to_path_buf(),
+        inherited,
+        inspection,
     })
 }
 
-pub(crate) fn inspect_sealed_segment(env: &Env, path: &Path) -> VtopLogResult<SegmentInspection> {
-    SegmentPaths::from_segment(path)?;
+/// A sealed segment whose whole file was read and found valid. The file stays
+/// open, so the one served later is the one that was checked. Nothing was
+/// changed.
+pub(crate) struct CheckedSegment {
+    paths: SegmentPaths,
+    file: Box<dyn StorageFile>,
+    inspection: SealedFileInspection,
+}
+
+pub(crate) fn check_sealed_segment(env: &Env, path: &Path) -> VtopLogResult<CheckedSegment> {
+    let paths = SegmentPaths::from_segment(path)?;
     let mut file = env
         .storage
         .open(path, OpenMode::Read)
         .map_err(|source| io_error(path, source))?;
-    let inherited = read_producer_snapshot(env, &SegmentPaths::from_segment(path)?)?;
+    let inherited = read_producer_snapshot(env, &paths)?;
     let inspection = inspect_sealed_file(env.storage.as_ref(), file.as_mut(), path, &inherited)?;
-    Ok(SegmentInspection {
-        descriptor: inspection.header.v1_descriptor_view(),
-        format_version: inspection.header.format_version(),
-        record_count: inspection.scan.records,
-        next_offset: inspection.scan.next_offset,
-        content_bytes: inspection.scan.valid_end - inspection.header_len,
-        sealed_content_root: Some(match inspection.manifest {
-            AnyManifest::V1(manifest) => manifest.blake3_root,
-            AnyManifest::V2(manifest) => manifest.chunk_tree_root,
-        }),
+    Ok(CheckedSegment {
+        paths,
+        file,
+        inspection,
     })
+}
+
+impl CheckedSegment {
+    pub(crate) fn summary(&self) -> SegmentInspection {
+        let inspection = &self.inspection;
+        SegmentInspection {
+            descriptor: inspection.header.v1_descriptor_view(),
+            format_version: inspection.header.format_version(),
+            record_count: inspection.scan.records,
+            next_offset: inspection.scan.next_offset,
+            content_bytes: inspection.scan.valid_end - inspection.header_len,
+            sealed_content_root: Some(match &inspection.manifest {
+                AnyManifest::V1(manifest) => manifest.blake3_root.clone(),
+                AnyManifest::V2(manifest) => manifest.chunk_tree_root.clone(),
+            }),
+        }
+    }
+
+    /// Compare the rebuildable sidecars with what the scan derived, and keep
+    /// of the scan only what a reader needs. An opener holds one of these for
+    /// each segment until the last one is read, so the producer states, and
+    /// the chunk leaves of a sidecar that is as it should be, go here.
+    ///
+    /// The `.chunks` sidecar is a rebuildable cache, exactly like the sparse
+    /// index: the manifest root is the authority and the scan already proved
+    /// the segment folds to it.
+    pub(crate) fn into_unmended(self, storage: &dyn Storage) -> UnmendedReader {
+        let Self {
+            paths,
+            file,
+            inspection,
+        } = self;
+        let chunks = match (&inspection.manifest, inspection.chunk_leaves) {
+            (AnyManifest::V2(manifest), Some(leaves)) => {
+                match read_chunk_sidecar(storage, &paths.chunks) {
+                    Ok((chunk_size, stored))
+                        if chunk_size == manifest.chunk_size && stored == leaves =>
+                    {
+                        None
+                    }
+                    Ok(_) | Err(_) => Some((manifest.chunk_size, leaves)),
+                }
+            }
+            _ => None,
+        };
+        let index = inspection.scan.index;
+        let index_is_stale =
+            !matches!(read_index(storage, &paths.index), Ok(stored) if stored == index);
+        UnmendedReader {
+            reader: SegmentReader {
+                path: paths.segment.clone(),
+                file,
+                header: inspection.header,
+                header_len: inspection.header_len,
+                manifest: inspection.manifest,
+                index,
+            },
+            paths,
+            chunks,
+            index_is_stale,
+        }
+    }
+}
+
+/// A checked sealed segment that is ready to serve but for its sidecars, which
+/// may have to be written again. Discovery writes nothing, so that is left to
+/// the one who opens the range, once the whole range is known to be good.
+pub(crate) struct UnmendedReader {
+    reader: SegmentReader,
+    paths: SegmentPaths,
+    /// The `.chunks` sidecar to write, if the stored one is missing or wrong.
+    chunks: Option<(u32, Vec<blake3::Hash>)>,
+    index_is_stale: bool,
+}
+
+impl UnmendedReader {
+    pub(crate) fn base_offset(&self) -> u64 {
+        self.reader.base_offset()
+    }
+
+    pub(crate) fn into_reader(self, env: &Env) -> VtopLogResult<SegmentReader> {
+        if let Some((chunk_size, leaves)) = &self.chunks {
+            write_chunk_sidecar_atomic(env, &self.paths.chunks, *chunk_size, leaves)?;
+        }
+        if self.index_is_stale {
+            write_index_atomic(env, &self.paths.index, &self.reader.index)?;
+        }
+        Ok(self.reader)
+    }
 }
 
 fn inspect_active_file(
