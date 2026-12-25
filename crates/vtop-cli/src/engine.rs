@@ -20651,6 +20651,150 @@ mod tests {
         }
     }
 
+    /// What a start names of ranges that failed and were archived at a second
+    /// attempt, with the real file and spool sources, when the file is gone by
+    /// then or another one is at its path. Only what is not archived is lost,
+    /// at that start and at the next one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_does_not_name_an_archived_range_of_a_file_that_is_gone() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            /// `[0, 4)` failed, and is VERIFIED but not committed.
+            Verified,
+            /// `[0, 4)` and `[4, 8)` failed, and `[4, 8)` is VERIFIED.
+            AboveALostOne,
+            /// `[0, 4)` failed, and is committed.
+            Committed,
+            /// `[0, 4)` is VERIFIED, and failed as it was written again, at
+            /// the same inode.
+            WrittenAgain,
+        }
+        use Case::{AboveALostOne, Committed, Verified, WrittenAgain};
+        const REFUSED: &str = "it will not be re-read";
+        let mut wrong = Vec::new();
+        for source in ["file", "whole", "spool"] {
+            for case in [Verified, AboveALostOne, Committed, WrittenAgain] {
+                for replaced in [false, true] {
+                    let at = format!("{source}, {case:?}, replaced: {replaced}");
+                    let tenant = format!("gone-{source}-{case:?}-{replaced}").to_lowercase();
+                    let dir = tempfile::tempdir().unwrap();
+                    let input = dir.path().join("app.log");
+                    let paths = vec![input.to_string_lossy().into_owned()];
+                    let ledger = format!("sqlite://{}", dir.path().join("state.db").display());
+                    let work = dir.path().join("work");
+                    let mut cfg = file_config(work.to_str().unwrap(), &ledger, paths, "mock");
+                    cfg.engine.tenant = tenant.clone();
+                    cfg.batching.max_records = if source == "whole" { 1 } else { 2 };
+                    cfg.batching.max_batch_age_seconds = 3_600;
+                    cfg.batching.idle_poll_interval_ms = 20;
+                    let mut kind = SourceType::File;
+                    if source == "spool" {
+                        kind = SourceType::SyslogSpool;
+                        let paths = cfg.sources.file.take().unwrap().paths;
+                        cfg.sources.syslog_spool = Some(vtop_core::config::SyslogSpoolConfig {
+                            enabled: true,
+                            paths,
+                        });
+                    } else {
+                        cfg.sources.file.as_mut().unwrap().whole_file = source == "whole";
+                    }
+                    let streams = || StreamsConfig { streams: vec![] };
+                    let write = |text: &str, append: bool| {
+                        let mut options = std::fs::OpenOptions::new();
+                        options.create(true).write(true);
+                        options.append(append).truncate(!append);
+                        let mut file = options.open(&input).unwrap();
+                        file.write_all(text.as_bytes()).unwrap();
+                    };
+                    async fn until(engine: &mut Engine, kind: &SourceType, start: i128, to: BatchState) {
+                        for _ in 0..400 {
+                            let rows = engine.store.list_batches().await.unwrap();
+                            let mut rows = rows.iter();
+                            if rows.any(|r| start_position(&r.progress_start) == start && r.state == to) {
+                                return;
+                            }
+                            let _ = engine.run_source(kind.clone(), false).await;
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        let rows = engine.store.list_batches().await.unwrap();
+                        panic!("the batch at {start} was never {to:?}: {rows:?}");
+                    }
+                    let store = GatedObjects::new();
+                    {
+                        let mut first = Engine::new(cfg.clone(), streams()).await.unwrap();
+                        first.backend = store.clone();
+                        if case != Committed {
+                            let to = LedgerWrite::To(BatchState::SourceCommitted);
+                            FaultyLedger::install(&mut first, &[to]).await;
+                        }
+                        write("1\n2\n", false);
+                        match case {
+                            Verified | Committed => {
+                                store.refuse_once("b0-4");
+                                let to = if case == Verified {
+                                    BatchState::Verified
+                                } else {
+                                    BatchState::SourceCommitted
+                                };
+                                until(&mut first, &kind, 0, BatchState::ReplayRequired).await;
+                                until(&mut first, &kind, 0, to).await;
+                            }
+                            AboveALostOne => {
+                                (0..400).for_each(|_| store.refuse_once("b0-4"));
+                                store.refuse_once("b4-8");
+                                until(&mut first, &kind, 0, BatchState::ReplayRequired).await;
+                                write("3\n4\n", true);
+                                until(&mut first, &kind, 4, BatchState::ReplayRequired).await;
+                                until(&mut first, &kind, 4, BatchState::Verified).await;
+                            }
+                            WrittenAgain => {
+                                until(&mut first, &kind, 0, BatchState::Verified).await;
+                                (0..400).for_each(|_| store.refuse_once("b0-4"));
+                                write("", false);
+                                let _ = first.run_source(kind.clone(), false).await;
+                                write("3\n4\n", true);
+                                until(&mut first, &kind, 0, BatchState::ReplayRequired).await;
+                            }
+                        }
+                        let rows = first.store.list_batches().await.unwrap();
+                        let rows = rows.iter().map(|r| (r.progress_end.range_token(), r.state));
+                        println!("{at}: {:?}", rows.collect::<Vec<_>>());
+                    }
+                    store.refused.lock().unwrap().clear();
+                    let next = dir.path().join("next");
+                    std::fs::write(&next, "7\n8\n").unwrap();
+                    std::fs::remove_file(&input).unwrap();
+                    if replaced {
+                        std::fs::rename(&next, &input).unwrap();
+                    }
+                    let lost: &[&str] = match case {
+                        Verified | Committed => &[],
+                        AboveALostOne | WrittenAgain => &["b0-4"],
+                    };
+                    for start in 1..=2 {
+                        let (logs, _guard) = CapturedLogs::start();
+                        let before = refused_replays(&tenant, kind.as_str());
+                        let mut engine = Engine::new(cfg.clone(), streams()).await.unwrap();
+                        engine.backend = store.clone();
+                        let summary = engine.recover().await.unwrap();
+                        let named = ranges_named(&logs, REFUSED);
+                        let counted = refused_replays(&tenant, kind.as_str()) - before;
+                        for _ in 0..5 {
+                            let _ = engine.run_source(kind.clone(), true).await;
+                        }
+                        let got = (counted, summary.not_handed_back.len(), engine.files_left_behind());
+                        println!("{at}, start {start}: {named:?}, {got:?}, {summary:?}");
+                        if named != lost || got != (lost.len() as u64, lost.len(), 0) {
+                            wrong.push(format!("{at}, start {start}: {named:?}, {got:?}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    }
+
     /// #782: a rewind that starts above a HELD start of the same unit is
     /// applied at the held start instead, whichever of the two the scan met
     /// first. Applied at its own start, it moved the read head past the held
