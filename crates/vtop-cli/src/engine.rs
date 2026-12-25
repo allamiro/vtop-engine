@@ -3886,7 +3886,10 @@ struct InstanceLock {
 /// Strip a case-insensitive `sqlite:`/`sqlite://` scheme prefix.
 fn strip_sqlite_scheme(s: &str) -> &str {
     for p in ["sqlite://", "sqlite:"] {
-        if s.len() >= p.len() && s[..p.len()].eq_ignore_ascii_case(p) {
+        // `None` too when the cut would fall inside a character: no scheme then.
+        if s.get(..p.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(p))
+        {
             return &s[p.len()..];
         }
     }
@@ -10117,6 +10120,45 @@ mod tests {
         let p3 = state_store_lock_path("postgres://u@h/other");
         assert_eq!(p1, p2);
         assert_ne!(p1, p3);
+    }
+
+    /// A path is taken as it is, whatever its characters are: one of more than
+    /// one byte can stand where a scheme would end.
+    #[test]
+    fn the_sqlite_scheme_is_cut_off_any_path_without_a_panic() {
+        for (given, path) in [
+            ("", ""),
+            ("s", "s"),
+            ("sqlite", "sqlite"),
+            ("sqlite:", ""),
+            ("sqlite:/", "/"),
+            ("sqlite://", ""),
+            ("sqlite::memory:", ":memory:"),
+            ("sqlite:state.db", "state.db"),
+            ("sqlite:/var/state.db", "/var/state.db"),
+            ("sqlite://state.db", "state.db"),
+            ("sqlite:///var/state.db", "/var/state.db"),
+            ("SQLITE:state.db", "state.db"),
+            ("SQLite:///var/state.db", "/var/state.db"),
+            ("/var/state.db", "/var/state.db"),
+            ("sqlite.db", "sqlite.db"),
+            ("sqlite3://state.db", "sqlite3://state.db"),
+            ("/opt/aé/state.db", "/opt/aé/state.db"),
+        ] {
+            assert_eq!(strip_sqlite_scheme(given), path, "{given:?}");
+        }
+        for wide in ["é", "€", "😀"] {
+            for before in 0..=10 {
+                let path = format!("{}{wide}/state.db", "a".repeat(before));
+                assert_eq!(strip_sqlite_scheme(&path), path);
+                for scheme in ["sqlite:", "sqlite://", "SQLITE:", "SqLite://"] {
+                    let given = format!("{scheme}{path}");
+                    assert_eq!(strip_sqlite_scheme(&given), path, "{given:?}");
+                }
+                let lock = state_store_lock_path(&path).unwrap();
+                assert!(lock.ends_with("state.db.vtop.lock"), "{lock:?}");
+            }
+        }
     }
 
     #[test]
