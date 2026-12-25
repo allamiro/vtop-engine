@@ -1162,8 +1162,10 @@ impl SegmentSet {
     /// histories under one epoch.
     ///
     /// That is also why a tail holding records it has not committed is not
-    /// rebuilt at all: recovery would cut them. Production appends commit
-    /// every group, so that only arises under the fault harness's fsync hold.
+    /// rebuilt here: recovery would cut them, and the append that called this
+    /// would land below the offset its caller checked. A follower gets there
+    /// when the one commit of a whole group fails. It gives those records up
+    /// with [`Self::truncate_to`], which rebuilds such a tail.
     fn heal_tail(&mut self) -> VtopLogResult<()> {
         let Some(tail) = self.active.as_ref() else {
             // A cut across segments or a header rewrite failed, and so did
@@ -1195,12 +1197,18 @@ impl SegmentSet {
         if !tail.is_poisoned() && !tail.is_sealed() {
             return Ok(());
         }
-        let stranded = tail.is_sealed();
-        let base = self.base_offset();
         let next = tail.next_offset();
         if tail.committed_offset() != next {
             return Err(LogError::WriterPoisoned);
         }
+        self.rebuild_tail(next)
+    }
+
+    /// Reopen the range from disk so that it ends at `next`, the offset its
+    /// tail is committed through. On an error the range stays as it is.
+    fn rebuild_tail(&mut self, next: u64) -> VtopLogResult<()> {
+        let stranded = self.tail().is_sealed();
+        let base = self.base_offset();
         let mut rebuilt = match Self::open_in(&self.env, &self.directory) {
             Ok(Some(rebuilt)) => rebuilt,
             Ok(None) => {
@@ -1777,8 +1785,17 @@ impl SegmentSet {
     /// below the tail deletes whole segments and replaces the tail, which is
     /// only crash-safe under a durable intent marker; see
     /// [`Self::truncate_across_segments`] for the protocol.
+    ///
+    /// A tail whose commit failed holds records it never committed, and no
+    /// write rebuilds it (see [`Self::heal_tail`]). A cut at or below the
+    /// committed offset takes those records in any case, so it does.
     pub fn truncate_to(&mut self, offset: u64) -> VtopLogResult<crate::TruncateOutcome> {
-        self.heal_tail()?;
+        match self.active.as_ref() {
+            Some(tail) if tail.is_poisoned() && offset <= tail.committed_offset() => {
+                self.rebuild_tail(tail.committed_offset())?;
+            }
+            _ => self.heal_tail()?,
+        }
         if offset > self.next_offset() {
             return Err(LogError::TruncateBeyondTail {
                 requested: offset,
