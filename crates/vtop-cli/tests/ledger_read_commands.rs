@@ -54,12 +54,13 @@ const TABLE: &str =
 /// A row of [`Ledger::committed`] as the table has it. Its age is in days.
 fn table_row(b: &BatchRecord, now: chrono::DateTime<chrono::Utc>) -> String {
     let created: chrono::DateTime<chrono::Utc> = b.created_at.parse().unwrap();
+    let age = format!("{}d", (now - created).num_days());
     let mut row = format!(
         "{:<18} {:<10} {:<14} {:<5} {:<24} {}\n",
         b.state,
         b.record_count.unwrap_or(0),
         b.source_type,
-        format!("{}d", (now - created).num_days()),
+        age,
         "b0-4000",
         b.source_name.replace('\n', " "),
     );
