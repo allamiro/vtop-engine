@@ -1,0 +1,30 @@
+name: scratch journal limits
+on:
+  push:
+    branches: [scratch/journal-limits]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+  PROMETHEUS_IMAGE: prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2 # v3.15.1
+jobs:
+  proof:
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: alert rules, fmt and clippy
+            run: bash .github/rules.sh; code=$?; cargo fmt --all --check || code=1; cargo clippy -p vtop-broker -p vtop-node --all-targets --locked -- -D warnings || code=1; exit $code
+          - name: tests, and without one part of the change
+            run: code=0; cargo test -p vtop-broker -p vtop-node --locked --no-fail-fast || code=1; bash .github/without.sh || code=1; exit $code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - shell: bash {0}
+        run: ${{ matrix.part.run }}
