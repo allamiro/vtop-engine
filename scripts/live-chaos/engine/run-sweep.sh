@@ -105,6 +105,7 @@
 #                             one recovers; needs the PostgreSQL ledger and
 #                             the Kafka source) or `ordered_outage` (above;
 #                             needs a free local port)
+#   ENGINE_SWEEP_COMPRESSION  of the objects: `gzip` (default) or `zstd`
 #   ENGINE_SWEEP_FAULT_SECONDS how long the fault holds (default 12; a
 #                             point reached sooner is killed with the fault
 #                             still on)
@@ -149,6 +150,7 @@ BACKEND="${ENGINE_SWEEP_BACKEND:-sqlite}"
 SOURCE="${ENGINE_SWEEP_SOURCE:-kafka}"
 FAULT="${ENGINE_SWEEP_FAULT:-none}"
 FAULT_SECONDS="${ENGINE_SWEEP_FAULT_SECONDS:-12}"
+COMPRESSION="${ENGINE_SWEEP_COMPRESSION:-gzip}"
 RECORDS="${ENGINE_SWEEP_RECORDS:-50}"
 BATCH_RECORDS="${ENGINE_SWEEP_BATCH_RECORDS:-20}"
 POINT_TIMEOUT="${ENGINE_SWEEP_POINT_TIMEOUT_SECONDS:-90}"
@@ -177,6 +179,10 @@ require_integer_in_range ENGINE_SWEEP_FAULT_SECONDS "$FAULT_SECONDS" 3 600
 [[ "$FAULT" == "none" || "$FAULT" == "store_outage" || "$FAULT" == "enospc" || "$FAULT" == "host_loss" \
   || "$FAULT" == "ordered_outage" ]] \
   || fail "ENGINE_SWEEP_FAULT must be none, store_outage, enospc, host_loss or ordered_outage, got '$FAULT'"
+[[ "$COMPRESSION" == "gzip" || "$COMPRESSION" == "zstd" ]] \
+  || fail "ENGINE_SWEEP_COMPRESSION must be gzip or zstd, got '$COMPRESSION'"
+[[ "$COMPRESSION" != "zstd" ]] || command -v zstd > /dev/null \
+  || fail "ENGINE_SWEEP_COMPRESSION=zstd needs the zstd program, to read the objects back"
 # The source as the ledger and the markers name it: reading files whole is a
 # mode of the file source.
 SOURCE_TYPE="$SOURCE"
@@ -446,7 +452,7 @@ batching:
   idle_poll_interval_ms: 500
 $width_block
 compression:
-  type: gzip
+  type: $COMPRESSION
   level: 1
 checksum:
   algorithm: sha256

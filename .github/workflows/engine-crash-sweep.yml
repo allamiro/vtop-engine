@@ -150,8 +150,8 @@ jobs:
           set -euo pipefail
           all='[
             {"name":"sqlite-kafka","backend":"sqlite","source":"kafka","fault":"none","features":"failpoints","primary":true},
-            {"name":"postgres-kafka","backend":"postgres","source":"kafka","fault":"none","features":"failpoints,postgres","primary":false},
-            {"name":"sqlite-file","backend":"sqlite","source":"file","fault":"none","features":"failpoints","primary":false},
+            {"name":"postgres-kafka","backend":"postgres","source":"kafka","fault":"none","features":"failpoints,postgres","primary":false,"compression":"zstd"},
+            {"name":"sqlite-file","backend":"sqlite","source":"file","fault":"none","features":"failpoints","primary":false,"compression":"zstd"},
             {"name":"sqlite-spool","backend":"sqlite","source":"syslog_spool","fault":"none","features":"failpoints","primary":false},
             {"name":"sqlite-kafka-store-outage","backend":"sqlite","source":"kafka","fault":"store_outage","features":"failpoints","primary":false},
             {"name":"sqlite-kafka-enospc","backend":"sqlite","source":"kafka","fault":"enospc","features":"failpoints","primary":false},
@@ -392,6 +392,7 @@ jobs:
           ENGINE_SWEEP_BACKEND: ${{ matrix.backend }}
           ENGINE_SWEEP_SOURCE: ${{ matrix.source }}
           ENGINE_SWEEP_FAULT: ${{ matrix.fault }}
+          ENGINE_SWEEP_COMPRESSION: ${{ matrix.compression || 'gzip' }}
           ENGINE_SWEEP_PG_CONTAINER: sweep-postgres
           ENGINE_SWEEP_KAFKA_BOOTSTRAP: localhost:9092
           ENGINE_SWEEP_S3_ENDPOINT: http://127.0.0.1:9000

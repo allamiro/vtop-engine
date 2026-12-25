@@ -978,7 +978,9 @@ upload path, the adapters or the harness (and every leg, with those five
 points, on a pull request that changes the workflow itself, since the nightly
 runs only from `main`; an `ordered_outage` leg always runs its fourteen rounds,
 unless a dispatch names some). The job is a matrix over the legs;
-its check names are `engine crash sweep (real Kafka, MinIO) (<leg>)`. The
+its check names are `engine crash sweep (real Kafka, MinIO) (<leg>)`. The objects
+of the `sqlite-file` and `postgres-kafka` legs are compressed with zstd, those of the
+others with gzip. The
 PostgreSQL image is the one `postgres-matrix.yml` pins for major 18.
 
 **Measured.** Local runs, all 21 points, 50 records each, batches of 20, a

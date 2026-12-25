@@ -6,6 +6,7 @@ Run: python3 -m unittest discover -s scripts/live-chaos/engine -p 'test_*.py'
 import gzip
 import json
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -462,6 +463,18 @@ class ReadbackTest(unittest.TestCase):
             self.assertEqual(out["missing"], ["r000002"])
             self.assertEqual(out["duplicated_ids"], 1)
             self.assertEqual(out["extra_copies"], 1)
+
+    @unittest.skipUnless(shutil.which("zstd"), "needs the zstd program")
+    def test_an_object_compressed_with_zstd_is_read_and_a_damaged_one_is_not_passed_over(self):
+        with tempfile.TemporaryDirectory() as d:
+            data = subprocess.run(["zstd", "-cq"], input=b"r000000 x\nr000001 y\n",
+                                  capture_output=True, check=True).stdout
+            (Path(d) / "a.raw.zst").write_bytes(data)
+            out = sc.readback(d, 2, "r")
+            self.assertEqual((out["objects"], out["missing"]), (1, []))
+            (Path(d) / "b.raw.zst").write_bytes(data[:-3])
+            with self.assertRaisesRegex(SystemExit, "b.raw.zst"):
+                sc.readback(d, 2, "r")
 
     def test_an_object_whose_source_path_says_manifest_is_still_counted(self):
         # A file source's path is in the object's name: the sweep's own point
