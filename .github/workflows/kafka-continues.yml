@@ -1,0 +1,44 @@
+name: "scratch: a Kafka read from below a buffered window"
+on:
+  push:
+    branches: [scratch/kafka-continues]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [with the change, without the change the test fails]
+    name: ${{ matrix.code }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - if: matrix.code == 'with the change'
+        run: |
+          cargo fmt --all --check
+          cargo test --locked -p vtop-cli --features kafka --lib | tee t.txt
+          grep -E '^test .*a_kafka_window_is_not_continued_by_a_read_from_below_it \.\.\. ok$' t.txt
+          cargo clippy --locked -p vtop-cli --features kafka --all-targets -- -D warnings
+      - if: matrix.code != 'with the change'
+        run: |
+          grep -c '!other_topic && start_offset > end_offset' crates/vtop-cli/src/engine.rs | grep -x 1
+          sed -i 's/!other_topic && start_offset > end_offset/!other_topic \&\& (end_id == start_id || start_offset > end_offset)/' crates/vtop-cli/src/engine.rs
+          cargo test --locked -p vtop-cli --features kafka --lib a_kafka_window_is_not_continued | tee t.txt || true
+          grep -F 'the topic read from its beginning again' t.txt
+          grep -E '^test .*a_kafka_window_is_not_continued_by_a_read_from_below_it \.\.\. FAILED$' t.txt
+          grep -E '^test .*a_kafka_window_is_not_continued_across_a_change_of_topic_id \.\.\. ok$' t.txt
