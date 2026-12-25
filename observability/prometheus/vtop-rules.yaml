@@ -49,6 +49,7 @@
 #   state_write_hold             15m      VtopStateStoreWritesSlow (...held this long)
 #   read_errors_window           5m       VtopSourceReadErrors (an error in this window...)
 #   read_errors_hold             20m      VtopSourceReadErrors (...at every check for this long: 15 min from first to last)
+#   pattern_empty_hold           30m      VtopSourcePatternEmpty (a rotation or a short unmount fits in it)
 #   topic_recreated_window       15m      VtopKafkaTopicRecreated
 #   object_rejected_window       1h       VtopRecordedObjectRejected
 #   opened_at_delete_window      15m      VtopFileOpenedAtDelete
@@ -435,6 +436,25 @@ groups:
           summary: "Reads of {{ $labels.source_type }} sources of tenant {{ $labels.tenant }} have kept failing on {{ $labels.instance }} for over 15 minutes"
           description: "Reads failed in every 5 minutes, of one source or of several in turn. What a source holds is not archived while its reads fail. The engine reads its other sources and tries again on every pass. Find the source and the reason in the WARN lines \"source read failed; skipping this cycle\" or \"adapter read pass failed; skipping this cycle\", or in the ERROR line \"process cycle error\", and fix it before the source's own rotation or retention removes the data."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcereaderrors"
+
+      # A pattern that matches no file (file, whole-file mode included, and
+      # syslog_spool). No read fails, so VtopSourceReadErrors stays quiet, and
+      # VtopNoCommits only sees an engine that commits nothing at all. The usual
+      # case that matters is a log disk that is not mounted. An application that
+      # writes no log yet looks the same, hence a ticket. Under
+      # delete_after_commit an empty directory is normal and not counted, only
+      # one that is gone. The hold is longer than a rotation or an unmount for
+      # maintenance. Kafka topics are not counted here.
+      - alert: VtopSourcePatternEmpty
+        expr: |
+          vtop_source_patterns_empty > 0
+        for: 30m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $value }} pattern(s) of the {{ $labels.source_type }} source on {{ $labels.instance }} have matched no file for 30 minutes"
+          description: "No file matches them, so nothing is archived for them, and no read fails: there is nothing to read. A log disk that is not mounted looks like this, and so do a renamed directory, a misspelled path and an application that has not written yet. The WARN line \"source pattern matches no file\" or \"source pattern no longer matches any file\" names each pattern and says whether its directory exists. Bring the files back or correct the pattern. The engine looks again on every pass and needs no restart when files appear."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcepatternempty"
 
       # A Kafka topic deleted and recreated, or a log cut short, under a
       # running engine (#675). Kafka only. A topic whose id changed is read

@@ -172,6 +172,19 @@ fn before_wildcards(pattern: &str) -> PathBuf {
         .fold(start, |path, name| below(&path, name))
 }
 
+/// The directory `pattern` looks in: the last one it names before a wildcard.
+pub(crate) fn directory_of(pattern: &str) -> PathBuf {
+    let named = before_wildcards(pattern);
+    if pattern.split('/').any(is_wildcard) {
+        return named;
+    }
+    match named.parent() {
+        Some(above) if above != Path::new("") => above.to_owned(),
+        Some(_) => PathBuf::from("."),
+        None => named,
+    }
+}
+
 /// For each component with a wildcard that is not the last one: the pattern
 /// up to it, and the run of components without a wildcard behind it, which
 /// can be empty. None from `**` on.
@@ -217,6 +230,20 @@ mod tests {
             ("/var/./log/*.log", "/var/./log"),
         ] {
             assert_eq!(before_wildcards(pattern).to_str(), Some(named), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_looks_in_the_last_directory_it_names() {
+        for (pattern, directory) in [
+            ("/var/log/app.log", "/var/log"),
+            ("/var/log/*.log", "/var/log"),
+            ("/var/log/**/x/*.log", "/var/log"),
+            ("/app.log", "/"),
+            ("app.log", "."),
+            ("*.log", "."),
+        ] {
+            assert_eq!(directory_of(pattern).to_str(), Some(directory), "{pattern}");
         }
     }
 

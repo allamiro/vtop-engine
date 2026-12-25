@@ -12,6 +12,7 @@ use crate::base::{
 };
 use crate::continuity::{self, Discontinuity, Observed};
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::patterns::{self, Patterns};
 use crate::rotated::{self, HeldFile, Replay, RotatedFile};
 use crate::write_lease;
 use async_trait::async_trait;
@@ -1023,6 +1024,8 @@ pub struct FileSource {
     /// What the last discovery could not look up. A Mutex for the reason
     /// `warned_aliases` is one.
     unseen: std::sync::Mutex<Unseen>,
+    /// Which patterns matched no file. A Mutex for the same reason.
+    patterns: std::sync::Mutex<Patterns>,
     /// How long a fully archived file must stay unwritten before
     /// `delete_after_commit` removes it (#619, see [`DeleteCandidate`]).
     delete_quiet: Duration,
@@ -1690,6 +1693,9 @@ struct MatchedFiles {
     files: Vec<Matched>,
     unseen: Vec<(PathBuf, String)>,
     seen: std::collections::HashSet<PathBuf>,
+    /// What each pattern matched, in their order, before the files that two
+    /// of them match were made one.
+    by_pattern: Vec<patterns::Matched>,
 }
 
 /// What a test looks at once every read of a pass is done.
@@ -1722,6 +1728,7 @@ impl FileSource {
             cursors: HashMap::new(),
             warned_aliases: std::sync::Mutex::new(HashMap::new()),
             unseen: Default::default(),
+            patterns: Default::default(),
             held: HashMap::new(),
             rotated: Vec::new(),
             max_held: rotated::MAX_HELD_FILES,
@@ -1818,12 +1825,15 @@ impl FileSource {
         let mut files = Vec::new();
         let mut unseen = Vec::new();
         let mut seen = std::collections::HashSet::<std::path::PathBuf>::new();
+        let mut by_pattern = Vec::with_capacity(self.paths.len());
         for pattern in &self.paths {
+            let mut of_this = patterns::Matched::default();
             // ONE metadata call answers both questions: the is-a-file test
             // and the identity the alias check needs. A second stat per file
             // per cycle would tax back part of what #363 reclaimed.
             each_match(pattern, |found| match found {
                 Match::File(p, md) => {
+                    of_this.files += 1;
                     if seen.insert(without_dot_components(&p)) {
                         files.push(Matched {
                             path: p.to_string_lossy().into_owned(),
@@ -1833,16 +1843,19 @@ impl FileSource {
                     }
                 }
                 Match::Unseen(p, why) => {
+                    of_this.unseen += 1;
                     if seen.insert(without_dot_components(&p)) {
                         unseen.push((p, why));
                     }
                 }
             })?;
+            by_pattern.push(of_this);
         }
         Ok(MatchedFiles {
             files,
             unseen,
             seen,
+            by_pattern,
         })
     }
 
@@ -6121,7 +6134,12 @@ impl SourceAdapter for FileSource {
             files: matched,
             unseen,
             mut seen,
+            by_pattern,
         } = self.matched_files()?;
+        if let Ok(mut patterns) = self.patterns.lock() {
+            let deletes = self.delete_after_commit;
+            patterns.listed(&SourceType::File, &self.paths, &by_pattern, deletes);
+        }
         // Two surviving entries for ONE inode are archived as two sources,
         // by ruling (#378, above) — and never silently. Warned once per
         // alias-group COMPOSITION per process (#388): the duplication is

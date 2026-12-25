@@ -414,6 +414,17 @@ pub struct Metrics {
     /// operator is living with the opt-in's two windows.
     pub file_delete_decisions_total: IntCounterVec,
 
+    /// Files the patterns of a source type match at the last listing, by
+    /// `source_type` (`file`, `syslog_spool`). A file that two patterns match
+    /// counts for each.
+    pub source_files_matched: IntGaugeVec,
+
+    /// Patterns of a source type that match no file at the last listing. The
+    /// WARN line names the pattern, never a label. Under
+    /// `delete_after_commit` an empty pattern is normal, and counts only when
+    /// its directory is gone too.
+    pub source_patterns_empty: IntGaugeVec,
+
     /// Changes to a Kafka topic's partition list seen while reading, and what
     /// the source did about them (#675), by `event`: `no_partitions` (a topic
     /// listed without partitions), `lookup_failed`, `grew`,
@@ -651,6 +662,22 @@ impl Metrics {
             "delete_after_commit decisions about fully archived files, by outcome (deleted, or why kept); the path is in the log line",
             vec!["outcome"],
         )?;
+        let source_files_matched = IntGaugeVec::new(
+            Opts::new(
+                "source_files_matched",
+                "Files the patterns of the file or syslog_spool source match at the last listing; one that two patterns match counts for each",
+            ),
+            &["source_type"],
+        )?;
+        registry.register(Box::new(source_files_matched.clone()))?;
+        let source_patterns_empty = IntGaugeVec::new(
+            Opts::new(
+                "source_patterns_empty",
+                "Patterns of the file or syslog_spool source that match no file at the last listing, so nothing is archived for them; with delete_after_commit only those whose directory is gone (the WARN line names the pattern)",
+            ),
+            &["source_type"],
+        )?;
+        registry.register(Box::new(source_patterns_empty.clone()))?;
         let retention_lost_records_total = cv(
             "retention_lost_records_total",
             "Records source-side retention removed before the engine read them; any increase is data loss upstream of the archive (see logs for topic/partition)",
@@ -807,6 +834,8 @@ impl Metrics {
             upload_throttled_total,
             upload_egress_bytes_total,
             file_delete_decisions_total,
+            source_files_matched,
+            source_patterns_empty,
             object_key_decisions_total,
             replay_rebuilds_total,
             kafka_partition_events_total,
