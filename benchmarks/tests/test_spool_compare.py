@@ -465,7 +465,8 @@ def _kill_run(tmp_path, before, *, log="", source="syslog-spool", **changes):
     item = plans.Planned("vtop", "strong", "crash-K1", 1, {"source": source, "rotation": "rename"}, {}, "correctness")
     row = runner.base_row(env, item, system_version="x", image_digest="x", config_sha256="x")
     row.update({"status": "ok", "started_at": "t", "wall_seconds": "1", "records_expected": "1000", "gaps": "0",
-                "torn_objects": "0", "unexpected": "0", "unnamed_only": "0", **changes})
+                "torn_objects": "0", "unexpected": "0", "unnamed_only": "0",
+                "altered_lines": "0", **changes})
     schema.append_row(os.path.join(str(tmp_path), "spool.csv"), KIND, row)
     base = checker.parse_time("2026-12-25T12:00:00Z")
     for index, point in enumerate(kills.schedule(748, "K1", 1, len(before))):
@@ -513,7 +514,9 @@ def test_one_kind_of_kill_does_not_answer_for_another(tmp_path, capsys, archived
     ({"gaps": "2"}, 1, "LOSS: vtop/strong/crash-K1/1/syslog-spool/rename: gaps 2 of 1000 lines"),
     ({"torn_objects": "1"}, 1, "torn_objects 1 of"), ({"unexpected": "7"}, 1, "unexpected 7 of"),
     ({"unnamed_only": "3"}, 1, "unnamed_only 3 of"),                     # `gaps` is 0, and the lines are not archived
+    ({"altered_lines": "4"}, 1, "altered_lines 4 of"),
     ({"unnamed_only": ""}, 3, "unnamed_only was not counted"),           # a table from before the column
+    ({"altered_lines": ""}, 3, "altered_lines was not counted"),
     ({"status": "failed", "note": "it exited"}, 3, "failed: it exited"), ({"duplicates": "9"}, 0, "0 did")])
 def test_good_kill_points_do_not_read_like_a_pass_on_loss(tmp_path, capsys, changes, code, says):
     assert assert_kill_points.main([_kill_run(tmp_path, [0, 500, 600], **changes)]) == code

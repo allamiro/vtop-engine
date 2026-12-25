@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import functools
 import json
 import os
 import re
@@ -63,6 +64,7 @@ from compare_common import (  # noqa: E402
 )
 from compare_common import plan as plans  # noqa: E402
 from kafka_compare import stats  # noqa: E402
+from spool_compare import generator  # noqa: E402
 from spool_compare.kind import KIND, LIVE_CELLS  # noqa: E402
 
 COMPOSE = os.path.join(HERE, "compose.yml")
@@ -576,9 +578,13 @@ class Runner:
         expected = range(0, int(state["next_seq"]))
         snap = tool.snapshot(prefix, tempfile.mkdtemp(prefix="snap-", dir=logs))
         result = checker.check(snap, expected, self.tag, is_metadata=is_metadata)
+        line_bytes = int(p.get("line_bytes", 200))
+        # Only VTOP stores the line as it came. The cells that are timed have too many lines to compare each.
+        as_sent = functools.partial(_written, int(p.get("seed", 748)), line_bytes) \
+            if item.system == "vtop" and item.metric_class == "correctness" else None
         kept = row_evidence.write_ids(
             logs, snap, result, tag=self.tag, is_metadata=is_metadata, manifests=item.system == "vtop", prefix=prefix,
-            moments=self.kill_log.moments)
+            moments=self.kill_log.moments, written=as_sent)
         self.kill_log.before("records_archived_before", kept.archived)
         cut = row_evidence.write_lists(logs, self.tag, result)
         out.update({"records_expected": result.expected, "records_present": result.present_unique,
@@ -591,16 +597,16 @@ class Runner:
         if self.kill_log.lives:
             out["seconds_to_first_object_after_restart"] = self.kill_log.first_object(entries)
         if item.cell == "smoke" and (result.gaps or result.duplicates or result.torn_objects or result.unexpected
-                                     or kept.unnamed_only):
+                                     or kept.unnamed_only or kept.altered_lines):
             raise runner.ToolFailed(f"smoke: {result.gaps} gaps, {result.duplicates} duplicates, "
                                     f"{result.torn_objects} torn, {result.unexpected} unexpected, "
-                                    f"{kept.unnamed_only or 0} only in unnamed objects; the tool is not "
+                                    f"{kept.unnamed_only or 0} only in unnamed objects, "
+                                    f"{kept.altered_lines or 0} altered; the tool is not "
                                     "timed (sample gaps: " + ",".join(map(str, result.gap_sample[:5])) + ")")
-        line_bytes = int(p.get("line_bytes", 200)) + 1
         if item.cell == "drain":
             last = max(checker.parse_time(e["lastModified"]) for e in entries)
             window = max(last - started, 1e-3)
-            source_bytes = result.present_unique * line_bytes
+            source_bytes = result.present_unique * (line_bytes + 1)
             # CPU and RSS over the window throughput is reported for (to the last object's LastModified), not
             # to `ended`, which also holds the quiescence wait: a tool's idle polling after the last object
             # would otherwise be ranked as drain cost (review of #908).
@@ -637,6 +643,11 @@ class Runner:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))
         return out
+
+
+def _written(seed: int, line_bytes: int, tag: str, seq: int) -> bytes:
+    """The line that the generator wrote for this id: VTOP stores it as it read it."""
+    return generator.line(seed, tag, seq, line_bytes).encode()
 
 
 def is_metadata(key: str) -> bool:

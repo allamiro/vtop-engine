@@ -98,7 +98,8 @@ def test_a_row_counted_again_from_its_evidence_gives_the_harnesss_own_counts(tmp
             unnamed = check_bucket.only_in(loose, check_bucket.check(named, expected, TAG).missing, TAG)
             some_unnamed += unnamed
         assert kept.unnamed_only == unnamed
-        assert row_evidence.recount(str(path)) == {**_columns(result), "unnamed_only": unnamed}, turn
+        assert row_evidence.recount(str(path)) == {**_columns(result), "unnamed_only": unnamed,
+                                                           "altered_lines": None}, turn
         for name, value in _columns(result).items():
             seen[name] += value
     assert all(seen.values()) and bool(some_unnamed) == manifests, seen  # each kind of finding was there
@@ -376,7 +377,7 @@ class _NoSampler:
 class _KilledTool(lab.ToolLives):
     """The lab of a K3 run: one object before the second kill, one after it, and a life that memory ended."""
 
-    polls = 0
+    polls, spoiled = 0, False
 
     def __init__(self, tag, spool):
         self.tag, self.spool, self.killed = tag, spool, []
@@ -428,8 +429,13 @@ class _KilledTool(lab.ToolLives):
             return b"".join(producer.record(746, self.tag, n, 100) + b"\n" for n in numbers)
         return "".join(generator.line(748, self.tag, n) + "\n" for n in numbers).encode()
 
+    def stored(self, numbers):
+        """One byte of the last line is another one, when the store is to have changed it."""
+        whole = self.text(numbers)
+        return gzip.compress(whole[:-5] + b"~" + whole[-4:] if self.spoiled else whole)
+
     def snapshot(self, *args):
-        objects = {"a.gz": gzip.compress(self.text(range(20))), "b.gz": gzip.compress(self.text(range(10, 55)))}
+        objects = {"a.gz": self.stored(range(20)), "b.gz": self.stored(range(10, 55))}
         between = (self.killed[0] + self.killed[1]) / 2
         stamps = {"a.gz": between, "b.gz": self.killed[-1] + 5}
         for key, name in (("a.gz", "vtop/a.gz" if self.spool else "a.gz"),
@@ -485,7 +491,7 @@ class _UnnamedTool(_KilledTool):
         objects = {**snapshot.objects, "c.gz": gzip.compress(self.text(range(50, 60)))}
         if self.once:
             name, loose = "a.gz.manifest.json", range(len(self.once), 60)
-            objects = {"a.gz": gzip.compress(self.text(self.once)), name: snapshot.objects[name],
+            objects = {"a.gz": self.stored(self.once), name: snapshot.objects[name],
                        **({"b.gz": gzip.compress(self.text(loose))} if loose else {})}
         return snapshot._replace(objects=objects,
                                  last_modified={**snapshot.last_modified, "c.gz": self.killed[-1] + 6})
@@ -510,10 +516,16 @@ def test_a_record_that_only_an_unnamed_object_holds_is_counted_and_fails_the_smo
     monkeypatch.setattr(_UnnamedTool, "once", range(55))
     with pytest.raises(runner.ToolFailed, match="0 gaps, 0 duplicates, 0 torn, 0 unexpected, 5 only in unnamed"):
         driver.execute(item._replace(cell="smoke"))
+    monkeypatch.setattr(_UnnamedTool, "once", range(60))
+    monkeypatch.setattr(_UnnamedTool, "spoiled", True)
+    with pytest.raises(runner.ToolFailed, match="0 gaps, 0 duplicates, 0 torn, 0 unexpected, 0 only in unnamed "
+                       "objects, 1 altered"):
+        driver.execute(item._replace(cell="smoke"))
     fault = {"cell": "smoke", "status": "ok", **dict.fromkeys(kinds.get(kind).columns, "0"), **variant}
     fault.update(cell="smoke", status="ok")
     assert kinds.get(kind).check_row(fault) == []
-    assert "'unnamed_only': '5'" in kinds.get(kind).check_row({**fault, "unnamed_only": "5"})[0]
+    for column in ("unnamed_only", "altered_lines"):
+        assert f"'{column}': '5'" in kinds.get(kind).check_row({**fault, column: "5"})[0]
 
 
 @pytest.mark.parametrize("module, kind, variant, source", [
@@ -521,11 +533,20 @@ def test_a_record_that_only_an_unnamed_object_holds_is_counted_and_fails_the_smo
     (spool_run, "spool", {"source": "file", "rotation": "rename"}, "file"),
     (spool_run, "spool", {"source": "syslog-spool", "rotation": "copytruncate"}, "syslog-spool"),
 ])
+@pytest.mark.parametrize("how", ["whole", "spoiled", "timed"])
 def test_a_kill_cell_keeps_what_it_was_counted_from_and_says_what_each_kill_came_after(
-        module, kind, variant, source, tmp_path, monkeypatch):
+        module, kind, variant, source, how, tmp_path, monkeypatch):
+    monkeypatch.setattr(_KilledTool, "spoiled", how != "whole")
     driver, spec = _driver(module, kind, tmp_path, monkeypatch), kinds.get(kind)
-    item = plans.Planned("vtop", "strong", "crash-K3", 1, variant, {"records": 60}, "correctness")
+    item = plans.Planned("vtop", "strong", "crash-K3", 1, variant, {"records": 60},
+                         "performance" if how == "timed" else "correctness")
     row = driver.execute(item)
+    path = os.path.join(row_evidence.folder(str(tmp_path), item.key(spec.variant_columns)), row_evidence.STORED)
+    counted = [line["altered"] for line in row_evidence.read(path) if line.get("what") == "data"]
+    assert counted == {"whole": [0, 0], "spoiled": [1, 1], "timed": [None, None]}[how]
+    says = f"2 stored lines are not byte for byte what was written, the first vtb-{driver.tag}-0000000019 in "
+    assert (says in row["note"]) == (how == "spoiled")
+    assert row["altered_lines"] == {"whole": 0, "spoiled": 2, "timed": ""}[how]
     assert (row["gaps"], row["duplicates"], row["kills"], row["kills_planned"]) == (5, 10, 3, 3)
     assert row["memory_kills"] == 1
     assert "tool at the end: running, killed for memory 1x" in row["note"]
@@ -579,6 +600,69 @@ def test_a_kill_of_a_tool_that_is_gone_already_is_a_failed_row_and_the_next_row_
                and "78" in row["note"] for row in rows)
 
 
+def _spool_line(tag, number):
+    return generator.line(748, tag, number).encode()
+
+
+def _kafka_value(tag, number):
+    return producer.record(746, tag, number, 100)
+
+
+@pytest.mark.parametrize("written", [_spool_line, _kafka_value])
+def test_a_changed_byte_in_a_stored_line_is_counted_and_named(tmp_path, written):
+    lines = [written(TAG, number) for number in range(6)]
+
+    def altered(lines, end=b"\n"):
+        return row_evidence.altered_lines(b"\n".join(lines) + end, written, (TAG, OLD))
+
+    assert altered(lines) == altered(lines, b"") == altered(lines + [written(OLD, 3)]) == (0, "")
+    assert altered([]) == (1, "line 1") and row_evidence.altered_lines(b"", written, (TAG,)) == (0, "")
+    for at in range(len(lines[3])):  # any byte of it, the id included
+        spoiled = lines[3][:at] + bytes([lines[3][at] ^ 1]) + lines[3][at + 1:]
+        count, first = altered(lines[:3] + [spoiled] + lines[4:])
+        assert count == 1 and (first == "line 4" or first.startswith("vtb-")), at
+    assert altered(lines[:2] + [lines[2][:-1], lines[3] + b" ", b"", *lines[4:]]) == (3, f"vtb-{TAG}-0000000002")
+    assert altered(lines + [written("eeee0000", 1)])[0] == 1
+
+    objects = {"a.gz": gzip.compress(b"\n".join(lines) + b"\n"),
+               "b.gz": gzip.compress(b"\n".join([*lines[:5], lines[5][:-1] + b"~"]) + b"\n")}
+    snapshot = checker.Snapshot(objects, {"a.gz": 1.0, "b.gz": 2.0}, [])
+    result = check_bucket.check(snapshot, 6, TAG)
+    kept = _keep(tmp_path / "logs" / "k", snapshot, result, written=written)
+    path = tmp_path / "logs" / "k" / row_evidence.STORED
+    assert [line["altered"] for line in list(row_evidence.read(str(path)))[1:]] == [0, 1]
+    assert kept.altered_lines == 1 == kept.columns["altered_lines"]
+    assert kept.note.startswith("1 stored lines are not byte for byte what was written, the first vtb-")
+    assert kept.note.endswith(" in b.gz")
+    row = {**_columns(result), **kept.columns, "note": ""}
+    assert row_evidence.why_not(str(tmp_path), ["k"], row) is None
+    assert "altered_lines 0, and the evidence gives 1" in row_evidence.why_not(str(tmp_path), ["k"],
+                                                                               {**row, "altered_lines": 0})
+    del row["altered_lines"]  # a table from before the column: its note has to name them
+    assert "nothing of the 1 altered lines" in row_evidence.why_not(str(tmp_path), ["k"], row)
+    assert row_evidence.why_not(str(tmp_path), ["k"], {**row, "note": f"kills: 3; {kept.note}"}) is None
+    # a topic that was made again still holds the lines of the first one: they are no finding when `ignore` names them
+    again = checker.Snapshot({"c.gz": gzip.compress(written(OLD, 1) + b"\n")}, {"c.gz": 1.0}, [])
+    for ignore, count in (((OLD,), 0), ((), 1)):
+        kept = _keep(tmp_path / str(count), again, check_bucket.check(again, 6, TAG), written=written, ignore=ignore)
+        counted = row_evidence.recount(str(tmp_path / str(count) / row_evidence.STORED))
+        assert kept.altered_lines == count == counted["altered_lines"]
+
+
+def test_evidence_from_before_altered_lines_were_counted_is_still_read(tmp_path):
+    snapshot = checker.Snapshot({"a.gz": _body(range(4))}, {"a.gz": 1.0}, [])
+    result = check_bucket.check(snapshot, 4, TAG)
+    kept = _keep(tmp_path / "logs" / "k", snapshot, result)
+    path = str(tmp_path / "logs" / "k" / row_evidence.STORED)
+    lines = list(row_evidence.read(path))
+    assert (kept.note, kept.altered_lines, kept.columns["altered_lines"]) == ("", None, "")  # not compared is not 0
+    assert row_evidence.recount(path)["altered_lines"] is None
+    assert lines[1].pop("altered") is None and lines[0].pop("compared") is False
+    row = {**_columns(result), "evidence_sha256": row_evidence._write(path, lines), "note": ""}
+    assert row_evidence.recount(path)["altered_lines"] is None
+    assert row_evidence.why_not(str(tmp_path), ["k"], row) is None
+
+
 def test_kills_are_never_added_to_a_table_with_other_columns(tmp_path):
     path = tmp_path / "kills.csv"
     path.write_text("run_id,system\n")
@@ -601,7 +685,8 @@ def test_a_table_from_before_a_column_is_read_and_any_other_header_is_refused(tm
         return schema.read_rows(str(path), spec)[0]
 
     added = (*spec.added_columns, *schema.ADDED)
-    assert set(added) == {"kills_planned", "memory_kills", "unnamed_only", "vtop_release", "evidence_sha256"}
+    assert set(added) == {"kills_planned", "memory_kills", "unnamed_only", "altered_lines", "vtop_release",
+                          "evidence_sha256"}
     old = [column for column in spec.columns if column not in added]
     row = write(old)
     assert set(row) == set(spec.columns) and {row[column] for column in added} == {""}

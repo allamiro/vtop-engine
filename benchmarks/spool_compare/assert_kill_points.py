@@ -5,8 +5,9 @@
 `run.py` exits 0 on a complete run whatever its rows say, so a job or a round's stage asks this.
 
 **The lines.** Every VTOP row of the run's plan has to be there, to be `ok`, and to have 0 in each column of `HARM`. A
-gap, a torn object, a line that nobody wrote, or a line whose only copy lies in an object that no manifest names
-(`unnamed_only`, which `gaps` does not count) is a failure. What another tool lost is what was measured and is printed.
+gap, a torn object, a line that nobody wrote, a line whose only copy lies in an object that no manifest names
+(`unnamed_only`, which `gaps` does not count), or one that is not byte for byte what was written (`altered_lines`) is a
+failure. What another tool lost is what was measured and is printed.
 
 **The kills.** A kill before the first archived object shows that a tool reads again what it had never handed on. It
 says nothing about lines that the tool already holds for done, and a loss there would be the worse one. The hosted run
@@ -43,7 +44,8 @@ from spool_compare.kind import KIND  # noqa: E402
 
 JUDGED = ("K1", "K2", "K3")
 FOUND, LOST, UNREADABLE, NONE = 0, 1, 2, 3
-HARM = ("gaps", "unnamed_only", "torn_objects", "unexpected")
+HARM = ("gaps", "unnamed_only", "torn_objects", "unexpected", "altered_lines")
+TIMED = ("altered_lines",)  # not counted in a cell that is timed
 COMMITTED = re.compile(r"^(\S+Z)\s.*\bsource_committed\b", re.M)
 
 
@@ -97,7 +99,8 @@ def lines(rows: dict[tuple[str, ...], dict[str, str]], expected: Iterable[tuple[
             print(f"{'LOSS' if own else 'measured'}: {'/'.join(key)}: {', '.join(wrong)} of {row['records_expected']} "
                   f"lines; {row['note'] or 'no note'}")
         if own:
-            blank = [name for name in HARM if row[name] == ""]
+            blank = [name for name in HARM if row[name] == "" and not (
+                name in TIMED and KIND.cells[row["cell"]] == "performance")]
             if blank and not wrong:
                 print(f"NO RESULT: {'/'.join(key)}: {', '.join(blank)} was not counted")
             codes[LOST if wrong else NONE if blank else FOUND] += 1

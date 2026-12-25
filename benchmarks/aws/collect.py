@@ -223,7 +223,8 @@ def verify(listing_path: str, directory: str) -> int:
 
 
 SUMS = ("kills_planned", "kills", "memory_kills", "gaps", "duplicates", "torn_objects", "orphan_objects", "unexpected",
-        "unnamed_only", "corrupted_objects", "corrupted_read_back", "corrupted_noticed", "corrupted_committed_past")
+        "unnamed_only", "altered_lines", "corrupted_objects", "corrupted_read_back", "corrupted_noticed",
+        "corrupted_committed_past")
 MEDIANS = ("window_seconds", "lines_per_sec", "records_per_sec", "mib_per_sec", "cpu_seconds_per_gib",
            "peak_rss_sampled_bytes", "put_per_gib", "get_per_gib", "head_per_gib", "objects",
            "seconds_to_first_object_after_restart", "visible_p50_ms", "visible_p99_ms")

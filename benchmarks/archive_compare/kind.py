@@ -86,7 +86,8 @@ LIVE_COLUMNS = ("offered_rate", "achieved_rate", "sustained", "visible_p50_ms", 
                 "committed_p50_ms", "committed_p99_ms")
 CRASH_COLUMNS = ("kills", "seconds_to_first_object_after_restart")
 FAULT_COLUMNS = ("corrupted_objects", "corrupted_read_back", "corrupted_noticed", "corrupted_committed_past")
-ADDED_COLUMNS = ("kills_planned", "memory_kills", "unnamed_only")  # not in the tables published before January 2027
+# Not in the tables published before January 2027.
+ADDED_COLUMNS = ("kills_planned", "memory_kills", "unnamed_only", "altered_lines")
 METRIC_COLUMNS = CHECK_COLUMNS + PERF_COLUMNS + LIVE_COLUMNS + CRASH_COLUMNS + FAULT_COLUMNS
 
 # The metric columns an `ok` row of each cell must carry.
@@ -119,7 +120,8 @@ def check_row(row: dict[str, str]) -> list[str]:
     if missing:
         problems.append(f"an ok {row['cell']} row lacks {', '.join(missing)}")
     if row["cell"] == "smoke" and not missing:
-        bad = {c: row[c] for c in ("gaps", "duplicates", "torn_objects", "unexpected", "unnamed_only")
+        bad = {c: row[c] for c in ("gaps", "duplicates", "torn_objects", "unexpected", "unnamed_only",
+                                     "altered_lines")
                if row.get(c, "") not in ("", "0", "0.0")}
         if bad:
             problems.append(f"a smoke row with {bad} is not ok: a smoke that does not read back every record "

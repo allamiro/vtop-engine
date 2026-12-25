@@ -7,8 +7,9 @@
 
 - a row with `NO RESULT` (the fault was not reached, or the tool did not catch up), or refused or failed for any other
   reason, is neither a pass nor a loss;
-- an `ok` row with `gaps` above 0 is a loss. A loss of VTOP is a failure. A loss of another tool is what was measured
-  and is printed;
+- an `ok` row with `gaps` above 0 is a loss. A loss of VTOP is a failure, and so is a torn object, a record that nobody
+  sent, or one that is not byte for byte what was sent (`altered_lines`). A VTOP row in which that was not counted has
+  no result. A loss of another tool is what was measured and is printed;
 - a control (`tools.json`) has to lose records: a cell in which it lost none cannot see a loss;
 - a variant that says what it must come to (`expect` in plans.json: `not reached` or `not caught up`) is judged by that:
   it is there to show that a run without a fault, or one cut short, is not a pass.
@@ -46,14 +47,18 @@ def judge(system: str, expect: str | None, row: dict[str, str] | None) -> tuple[
         said = note if note.startswith(outage.NO_RESULT) else f"{outage.NO_RESULT}: {row['status']}: {note}"
         return NONE, said
     gaps = int(row["gaps"])
+    altered = row["altered_lines"]
     counts = (f"{gaps} of {row['records_expected']} records lost, {row['duplicates']} duplicates, "
-              f"{row['torn_objects']} torn, {row['unexpected']} unexpected; {note}")
+              f"{row['torn_objects']} torn, {row['unexpected']} unexpected, "
+              f"{altered or 'not counted how many'} altered; {note}")
     if system in CONTROLS:
         return (OK, f"LOSS, as it must be: {counts}") if gaps else (WRONG, f"the control lost nothing: {counts}")
-    broken = gaps or int(row["torn_objects"]) or int(row["unexpected"])
-    if system == "vtop" and broken:
-        return WRONG, f"LOSS: {counts}"
-    return OK, f"{'LOSS (measured)' if gaps else 'no loss'}: {counts}"
+    broken = int(row["torn_objects"]) or int(row["unexpected"]) or int(altered or 0)
+    if system == "vtop" and (gaps or broken):
+        return WRONG, f"{'LOSS' if gaps else 'NOT WHOLE'}: {counts}"
+    if system == "vtop" and altered == "":
+        return NONE, f"{outage.NO_RESULT}: {counts}"
+    return OK, f"{'LOSS (measured)' if gaps else 'NOT WHOLE (measured)' if broken else 'no loss'}: {counts}"
 
 
 def check(run_dir: str, out=None) -> int:

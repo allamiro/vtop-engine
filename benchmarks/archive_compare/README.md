@@ -338,8 +338,9 @@ offset commits, the producer's log, the bucket snapshot the checker read, what i
 with a disk buffer). The hosted workflow uploads separate snapshots only after a failed job.
 
 `archive.csv` also has `kills_planned` (the kills the cell asked for; a row with fewer is not scored), `memory_kills` (how
-often the kernel killed the tool for memory), `unnamed_only`, `vtop_release` and `evidence_sha256`. `unnamed_only` is for
-VTOP: the records whose only copies lie in objects that no manifest names. VTOP does not hold those for archived, so more
+often the kernel killed the tool for memory), `unnamed_only`, `altered_lines`, `vtop_release` and `evidence_sha256`.
+`unnamed_only` is for VTOP: the
+records whose only copies lie in objects that no manifest names. VTOP does not hold those for archived, so more
 than 0 is a loss even where `gaps` is 0. Outside `store-outage` and `recreated-topic`, `gaps` and `duplicates` take every
 object, as for the other tools and as in every table before. `kills.csv` has, per kill, the
 `source` (`kafka`), the `record_size`, and how many of the run's records were by then archived
@@ -361,6 +362,13 @@ again. By hand, from `benchmarks/`:
 python3 -c 'import sys; from compare_common.row_evidence import recount; print(recount(sys.argv[1]))' \
   archive_compare/results/<run-id>/logs/<key>/stored.jsonl.gz
 ```
+
+The ids say which records are there, not whether their bytes are right. So in the correctness cells each stored line is
+also compared with the one that the generator or the producer wrote for its id: `altered` in an object's entry is the
+number of lines that differ, `altered_lines` in the row is their sum, and the `note` names the first one. More than 0
+fails a smoke cell, and for VTOP `assert_no_loss`. This holds for VTOP on files, a syslog spool and
+Kafka, and for Vector on Kafka. The other tools write a record their own way, and the timed cells have too many lines:
+there `altered` is null and the column is blank. Whole files are compared by their SHA-256.
 
 `missing-repeated.json.gz` beside it lists the ids that no object holds and those stored more than once, as ranges, at
 most 100,000 of each. A list that was cut says so in the file and in the row's note. The format is in

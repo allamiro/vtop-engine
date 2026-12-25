@@ -3,13 +3,17 @@
 A row's counts come from the stored objects, and those are deleted: a full-size run would keep hundreds of gigabytes.
 So every row writes `logs/<row>/stored.jsonl.gz` before that, enough to count the row again without the harness:
 
-- line 1: `{"format": 1, "of": "ids", "tag", "expected", "ignore", "named_only", "manifests", "objects"}`. The run sent
-  the sequence numbers 0 to `expected` - 1 under `tag`. `ignore` holds tags whose ids are no finding (a topic that was
-  made again). With `named_only` an object counts only when a manifest names it;
+- line 1: `{"format": 1, "of": "ids", "tag", "expected", "ignore", "named_only", "manifests", "compared", "objects"}`.
+  The run sent the sequence numbers 0 to `expected` - 1 under `tag`. `ignore` holds tags whose ids are no finding (a
+  topic that was made again). With `named_only` an object counts only when a manifest names it. `compared` says whether
+  its lines were compared with what was written; it is absent in a file from before that;
 - then one line per object: `key`, `what` (`data`, `metadata`, `orphan`, `incomplete`), `bytes`, `sha256`, `modified`
   (the store's LastModified, epoch seconds), and for data `named` (whether a manifest names it, null for a tool that
   writes none), `torn`, and `ids`: per tag the sequence numbers in the order they are stored, as the first one and then
-  the difference to the one before (`numbers`). A manifest has `names` and `source_type`.
+  the difference to the one before (`numbers`). `altered` is the number of its lines that are not byte for byte what
+  the generator or the producer wrote for the id in them, or that have no such id; null for a tool that writes records
+  its own way and in a cell that is timed, absent in a file from before it was counted. A manifest has `names` and
+  `source_type`.
 
 For whole files (`"of": "files"`) line 1 holds `files` ({name: [bytes, SHA-256]}), and a data object `file`, the name
 of the file whose content it has, or null. With `by_key` an object of other content is a damaged copy only when its key
@@ -21,7 +25,8 @@ expected records whose only copies are in objects that no manifest names. For th
 `gaps` says. It is null for a tool without manifests.
 
 The row holds the file's SHA-256 (`evidence_sha256`). `recount` reads a file back and counts; `why_not` says why a row
-has no good evidence, and `runner.run_plan` makes such a row `failed`: a count that nobody can check is no result.
+has no good evidence, and `runner.run_plan` makes such a row `failed`: a count that nobody can check is no result. The
+same goes for a table from before the column `altered_lines` whose note does not name the altered lines.
 
 `missing-repeated.json.gz` beside it lists the ids that are in no object and those that are there more than once, as
 ranges. Each list holds `LIST_LIMIT` ranges at most; `cut` says whether it was cut, and the row's note does too.
@@ -66,14 +71,19 @@ class Kept(NamedTuple):
     sha256: str
     archived: list[int]  # for each of `moments`, how many of the expected records were archived by then
     unnamed_only: int | None
+    altered_lines: int | None
+    first_altered: str
 
     @property
     def columns(self) -> dict[str, Any]:
-        return {"evidence_sha256": self.sha256, "unnamed_only": "" if self.unnamed_only is None else self.unnamed_only}
+        return {"evidence_sha256": self.sha256, "unnamed_only": "" if self.unnamed_only is None else self.unnamed_only,
+                "altered_lines": "" if self.altered_lines is None else self.altered_lines}
 
     @property
     def note(self) -> str:
-        return (f"{self.unnamed_only} records are only in objects that no manifest names" if self.unnamed_only else "")
+        return "; ".join(filter(None, (
+            self.unnamed_only and f"{self.unnamed_only} records are only in objects that no manifest names",
+            self.altered_lines and f"{said_altered(self.altered_lines)}, the first {self.first_altered}")))
 
 
 # The same counts of a run of whole files.
@@ -132,11 +142,32 @@ def read_manifest(body: bytes, prefix: str) -> dict[str, Any]:
         return {"unreadable": True}
 
 
+def altered_lines(text: bytes, written: Callable[[str, int], bytes], tags: Iterable[str]) -> tuple[int, str]:
+    """How many lines of an object's text are not what `written` gives for the tag and the number in them, and what the
+    first of those is: its id, or its number in the text when it has none of `tags`."""
+    lines = text.split(b"\n")
+    if not lines[-1]:
+        lines.pop()
+    count, first, known = 0, "", {tag.encode(): tag for tag in tags}
+    for at, line in enumerate(lines, 1):
+        found = checker.ID_TOKEN.search(line)
+        if found is None or found[1] not in known or line != written(known[found[1]], int(found[2])):
+            count += 1
+            first = first or (found[0].decode() if found else f"line {at}")
+    return count, first
+
+
+def said_altered(count: int) -> str:
+    """How a row's note names its altered lines; `why_not` looks for it in a table from before `altered_lines`."""
+    return f"{count} stored lines are not byte for byte what was written"
+
+
 def write_ids(where: str, snapshot: checker.Snapshot, result: checker.Result, *, tag: str,
               is_metadata: Callable[[str], bool], is_orphan: Callable[[str], bool] = lambda key: False,
               manifests: bool = False, prefix: str = "", named_only: bool = False, ignore: Sequence[str] = (),
-              moments: Sequence[float] = ()) -> Kept:
-    """Write `stored.jsonl.gz` of a run that archived records.
+              moments: Sequence[float] = (), written: Callable[[str, int], bytes] | None = None) -> Kept:
+    """Write `stored.jsonl.gz` of a run that archived records. `written` gives the line that was written for a tag and a
+    number, for a tool that stores it as it came.
 
     Archived means in an object that the store had finished, and for a tool with `manifests` in one that a manifest
     names, from the time of that manifest. An object that was written again counts from its last write, the only one a
@@ -147,10 +178,11 @@ def write_ids(where: str, snapshot: checker.Snapshot, result: checker.Result, *,
     torn, expected = set(result.torn_keys), result.expected
     since = array.array("d", [NEVER]) * (expected if moments else 0)
     loose: set[int] = set()
+    altered: list[tuple[int, str]] = []
 
     def lines() -> Iterator[Any]:
         yield {"format": FORMAT, "of": "ids", "tag": tag, "expected": expected, "ignore": list(ignore),
-               "named_only": named_only, "manifests": manifests,
+               "named_only": named_only, "manifests": manifests, "compared": written is not None,
                "objects": len(snapshot.objects) + len(snapshot.incomplete_uploads)}
         for key in sorted(snapshot.objects):
             body = snapshot.objects[key]
@@ -164,8 +196,14 @@ def write_ids(where: str, snapshot: checker.Snapshot, result: checker.Result, *,
             else:
                 line["named"] = key in named if manifests else None
                 line["torn"] = key in torn
+                text = checker.decode(body) or b""
+                line["altered"] = None
+                if written is not None:
+                    line["altered"], first = altered_lines(text, written, (tag, *ignore))
+                    if line["altered"]:
+                        altered.append((line["altered"], f"{first} in {key}"))
                 ids: dict[str, list[int]] = {}
-                for found, number in checker.ID_TOKEN.findall(checker.decode(body) or b""):
+                for found, number in checker.ID_TOKEN.findall(text):
                     ids.setdefault(found.decode(), []).append(int(number))
                 line["ids"] = {found: differences(those) for found, those in ids.items()}
                 if line["named"] is False:
@@ -185,7 +223,8 @@ def write_ids(where: str, snapshot: checker.Snapshot, result: checker.Result, *,
         loose.difference_update(int(number) for found, number in checker.ID_TOKEN.findall(checker.decode(body) or b"")
                                 if found.decode() == tag)
     return Kept(digest, [sum(1 for at in since if at <= moment) for moment in moments],
-                len(loose) if manifests else None)
+                len(loose) if manifests else None, None if written is None else sum(count for count, _ in altered),
+                altered[0][1] if altered else "")
 
 
 def write_files(where: str, sent: Mapping[str, tuple[int, str]], objects: Iterable[tuple[str, int, str, bytes]],
@@ -276,10 +315,12 @@ def recount(path: str) -> dict[str, int | None]:
     else:
         seen = array.array("I", [0]) * head["expected"]
         loose: dict[int, int] = {}  # copies in objects that no manifest names
-        found = torn = orphans = unexpected = 0
+        found = torn = orphans = unexpected = altered = 0
         for line in lines:
             found += 1
             orphans += line["what"] in ("orphan", "incomplete")
+            if line["what"] == "data":
+                altered += line.get("altered") or 0
             if line["what"] == "data" and line["named"] is False:
                 for number in numbers(line["ids"].get(head["tag"], ())):
                     if number < head["expected"]:
@@ -296,6 +337,7 @@ def recount(path: str) -> dict[str, int | None]:
         present = sum(1 for count in seen if count)
         counts = Counts(head["expected"], present, head["expected"] - present, sum(seen) - present, torn, orphans,
                         unexpected)._asdict()
+        counts["altered_lines"] = altered if head.get("compared", altered) else None
         counts["unnamed_only"] = None if not head["manifests"] else sum(
             1 for number, copies in loose.items() if seen[number] == (0 if head["named_only"] else copies))
     if found != head["objects"]:
@@ -305,7 +347,7 @@ def recount(path: str) -> dict[str, int | None]:
 
 def why_not(run_dir: str, key: Sequence[str], row: Mapping[str, Any], *, count: bool = True) -> str | None:
     """Why a row has no good evidence, or None: the file is there, has the row's SHA-256 and, with `count`, gives the
-    row's counts."""
+    row's counts. A column that the table does not have yet is not compared, but its note must name altered lines."""
     path = os.path.join(folder(run_dir, key), STORED)
     if not row.get("evidence_sha256"):
         return "the row names no evidence"
@@ -321,6 +363,9 @@ def why_not(run_dir: str, key: Sequence[str], row: Mapping[str, Any], *, count: 
         return f"its evidence cannot be read: {problem}"
     differ = [f"{name} {row[name]}, and the evidence gives {value}" for name, value in counted.items()
               if str(row.get(name, "")) not in ("", str(value))]  # "": a table from before the column
+    changed = counted.get("altered_lines")
+    if changed and row.get("altered_lines", "") == "" and said_altered(changed) not in row.get("note", ""):
+        differ.append(f"nothing of the {changed} altered lines in its evidence")
     return f"the row says {'; '.join(differ)}" if differ else None
 
 

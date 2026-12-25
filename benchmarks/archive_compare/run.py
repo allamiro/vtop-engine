@@ -422,6 +422,11 @@ def _wait(predicate: Callable[[], bool], seconds: float, what: str, interval: fl
     raise RuntimeError(f"{what} was not ready within {seconds:.0f} s")
 
 
+def _written(seed: int, size: int, partitions: int, tag: str, seq: int) -> bytes:
+    """The value that the producer sent for this id."""
+    return producer.record(seed, tag, seq, size, partitions)
+
+
 def _with(note: str | None, more: str) -> str:
     return "; ".join(part for part in (note, more) if part)
 
@@ -768,7 +773,11 @@ class Runner:
             unit = store.requests_by_method(idle_before, tool.request_counts())
             harness_requests = {method: unit[method] * tool.polls for method in unit}
         snap = tool.snapshot(tempfile.mkdtemp(prefix="snap-", dir=logs))
-        kept = functools.partial(self._keep, logs, out, manifests=item.system == "vtop")
+        # VTOP and Vector store the value as it came; the others write the record their own way. The timed cells have
+        # too many records to compare each: about 30 us a record.
+        as_sent = functools.partial(_written, seed, size, partitions) \
+            if item.system in ("vtop", "vector") and item.metric_class == "correctness" else None
+        kept = functools.partial(self._keep, logs, out, manifests=item.system == "vtop", written=as_sent)
         if item.cell == "store-outage":
             named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
             result = check_bucket.check(named, total, self.tag)
@@ -811,12 +820,13 @@ class Runner:
             for at in self.kill_log.moments])
         if item.cell == "smoke":
             exact, same_json, wrong = check_bucket.verify_records(snap, seed, self.tag, size, partitions)
-            out["note"] = f"{exact} records byte-exact, {same_json} equal as JSON only"
+            out["note"] = _with(out.get("note"), f"{exact} records byte-exact, {same_json} equal as JSON only")
             if (wrong or result.gaps or result.duplicates or result.torn_objects or result.unexpected
-                    or out["unnamed_only"]):
+                    or out["unnamed_only"] or out["altered_lines"]):
                 raise runner.ToolFailed(
                     f"smoke: {result.gaps} gaps, {result.duplicates} duplicates, {result.torn_objects} torn, "
                     f"{result.unexpected} unexpected, {out['unnamed_only'] or 0} only in unnamed objects, "
+                    f"{out['altered_lines'] or 0} altered, "
                     f"{len(wrong)} records that differ from the seeded one; the "
                     "tool is not timed (sample gaps: " + ",".join(map(str, result.gap_sample[:5])) + ")")
         if item.cell == "drain" or live_cell:
@@ -881,12 +891,15 @@ class Runner:
         return out
 
     def _keep(self, logs: str, out: dict[str, Any], snap: checker.Snapshot, result: checker.Result, tag: str, *,
-              manifests: bool, named_only: bool = False, ignore: tuple[str, ...] = ()) -> str:
+              manifests: bool, named_only: bool = False, ignore: tuple[str, ...] = (),
+              written: Callable[[str, int], bytes] | None = None) -> str:
         """Write what the row can be counted again from (`compare_common.row_evidence`), before anything can refuse
-        the row; returns what the note has to say of a list that was cut and of records that nothing names."""
+        the row; returns what the note has to say of a list that was cut, of records that nothing names and of altered
+        lines."""
         kept = row_evidence.write_ids(
             logs, snap, result, tag=tag, is_metadata=check_bucket.is_metadata, is_orphan=check_bucket.is_orphan,
-            manifests=manifests, named_only=named_only, ignore=ignore, moments=self.kill_log.moments)
+            manifests=manifests, named_only=named_only, ignore=ignore, moments=self.kill_log.moments,
+            written=written)
         out.update(kept.columns)
         self.kill_log.before("records_archived_before", kept.archived)
         return "; ".join(filter(None, (row_evidence.write_lists(logs, tag, result), kept.note)))

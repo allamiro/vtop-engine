@@ -203,7 +203,8 @@ Every row's `note` ends with how the tool's container was at the end, and says w
 `memory_kills` holds how often. A tool killed for memory did not get a fair run at that limit, and the row says so.
 `unnamed_only` counts VTOP's lines whose only copies lie in objects that no manifest names. VTOP does not hold those for
 archived, so more than 0 is a loss even where `gaps` is 0. `gaps` and `duplicates` take every object, as for the other
-tools and as in every table before.
+tools and as in every table before. `altered_lines` counts VTOP's stored lines that are not byte for byte what the
+generator wrote for the id in them; it is blank for the other tools, which wrap a line, and in timed cells.
 
 ## Deviations (rule 15), recorded in every run's `environment.json`
 

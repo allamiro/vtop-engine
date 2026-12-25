@@ -1375,6 +1375,27 @@ def test_assert_no_loss_fails_on_vtops_loss_and_on_no_result_and_prints_another_
     assert "FAIL: vtop/strong-small/store-outage/2/1024: LOSS: 1 of" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("column", ["altered_lines", "torn_objects", "unexpected"])
+def test_assert_no_loss_never_calls_a_spoilt_record_no_loss(tmp_path, capsys, column):
+    run_dir = _loss_run(tmp_path, "hosted-store-outage", "r1")
+    fixture.update_rows(run_dir, "vector", "store-outage", **{column: "7"})
+    assert assert_no_loss.main([run_dir]) == 0
+    out = capsys.readouterr().out
+    assert "vector/acks-small/store-outage/1/1024: NOT WHOLE (measured): 0 of" in out
+    fixture.update_rows(run_dir, "vtop", "store-outage", **{column: "3"})
+    assert assert_no_loss.main([run_dir]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL: vtop/strong-small/store-outage/1/1024: NOT WHOLE: 0 of" in out
+    assert not [line for line in out.splitlines() if ": no loss:" in line and "/vtop" in line]
+
+
+def test_a_vtop_row_whose_lines_were_not_compared_has_no_result(tmp_path, capsys):
+    run_dir = _loss_run(tmp_path, "hosted-store-outage", "r1")
+    fixture.update_rows(run_dir, "vtop", "store-outage", altered_lines="")
+    assert assert_no_loss.main([run_dir]) == 3
+    assert "NO RESULT: 0 of" in (said := capsys.readouterr().out) and "not counted how many altered" in said
+
+
 @pytest.mark.parametrize("status, note", [("failed", "the tool died"), ("refused", "did not pass its smoke")])
 def test_assert_no_loss_takes_no_failed_or_refused_row_for_a_pass(tmp_path, capsys, status, note):
     run_dir = _loss_run(tmp_path, "hosted-store-outage", "r1")
