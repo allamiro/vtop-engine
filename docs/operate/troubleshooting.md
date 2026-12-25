@@ -16,6 +16,7 @@ entrypoint or the chart prints. Build and library-loading errors are on
 | `kafka.enable_auto_commit MUST be false` | Remove the key or set it to `false`. The engine commits offsets itself, after verification. |
 | `kafka.bootstrap_servers must not be empty when kafka is enabled` | List at least one broker. |
 | `upload.command_binary must be an explicit absolute path for the ... backend` | The `awscli`, `s3cmd` and `minio` backends never search PATH. Give the client's absolute path. |
+| `state store ... did not complete within ...` | The ledger's database does not answer: check it. Or the ledger is so long that a start cannot read it in time, which in releases before v0.13.0 happens with some millions of Kafka rows and then at every start: raise `engine.state_store_timeout_seconds`, for example to `300`, start the engine, and prune the ledger so that it stays short: `engine.ledger_retention_days` for SQLite, a scheduled `vtopctl prune-ledger` for PostgreSQL, where the engine refuses that key. |
 | `localfs backend requires upload.local_path` | Set `upload.local_path`. |
 | `stream "...": checksum.algorithm is none but upload.require_strong_verification is true` | A stream cannot lower the global verification floor. Use `sha256` or `blake3` for that stream. |
 | `vtop-engine: /data/work is not writable by uid 10001; fix the volume ownership` | Container image only. The data volume is owned by root; see [Container image](../install/container.md#run-the-engine). |

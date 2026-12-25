@@ -2635,6 +2635,11 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **Nothing to configure.** With more than 64 new files, or one that changes
     during the start, every row is held as before. The engine says so at INFO
     (`recognition_reads_every_row`).
+- **A long ledger no longer stops the start.** Reading the Kafka positions of
+  some millions of rows took longer than the fixed limit (300 s by default), and
+  then every start failed. Such a read now goes on while the state store answers
+  other requests, each for up to 30 minutes by default, and says so in the log.
+  A stop request is acted on when the start is over; a kill is safe before that.
 
 ---
 
