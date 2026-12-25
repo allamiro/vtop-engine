@@ -2968,7 +2968,7 @@ impl FileSource {
         FileIdentity {
             inode: inode_of(md),
             file_size: md.len(),
-            mtime: md.modified().ok().map(DateTime::from),
+            mtime: continuity::modified(md),
             ctime: ctime_at(md),
             pages: continuity::Pages::default(),
         }
@@ -5091,10 +5091,18 @@ impl FileSource {
                 .unwrap_or(u64::MAX)
                 .saturating_add(1);
             let mut line = Vec::new();
-            let n = (&mut reader)
-                .take(limit)
-                .read_until(b'\n', &mut line)
-                .await?;
+            let read = (&mut reader).take(limit).read_until(b'\n', &mut line).await;
+            #[cfg(test)]
+            let read = continuity::or_unreadable(path, pos, read);
+            let n = match read {
+                Ok(n) => n,
+                // The lines before a place that cannot be read are good: they
+                // are returned, and the next read starts at that place and
+                // reports it. Without this a bad sector would keep back up
+                // to `max_bytes` of them, at every pass.
+                Err(_) if !records.is_empty() => break,
+                Err(e) => return Err(e.into()),
+            };
             if n == 0 {
                 no_more_lines = true;
                 break; // EOF
@@ -8871,6 +8879,75 @@ mod tests {
             source.cursors[&path].read_byte, 0,
             "oversized data is not skipped"
         );
+    }
+
+    /// A place that cannot be read (a bad sector) does not keep back the lines
+    /// before it: they are returned, the next read reports the error, and once
+    /// the place reads again nothing is missing or read twice.
+    #[tokio::test]
+    async fn the_lines_before_an_unreadable_place_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut source = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+        continuity::UNREADABLE_FROM
+            .lock()
+            .unwrap()
+            .push((path.clone(), 8));
+        let lines = |reads: Vec<ReadResult>| -> Vec<Vec<u8>> {
+            reads.into_iter().flat_map(|read| read.records).collect()
+        };
+        let good = source
+            .read_batch_candidates(&src(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(lines(good), [b"one".to_vec(), b"two".to_vec()]);
+        for _ in 0..2 {
+            let error = source
+                .read_batch_candidates(&src(&path), 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Input/output error"), "{error}");
+        }
+        continuity::UNREADABLE_FROM
+            .lock()
+            .unwrap()
+            .retain(|(p, _)| *p != path);
+        let rest = source
+            .read_batch_candidates(&src(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(lines(rest), [b"three".to_vec()]);
+    }
+
+    /// A file whose mtime no date can hold is read like any other. It used to
+    /// panic the engine. On tmpfs, which keeps such a time; ext4 does not.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_with_an_absurd_mtime_is_read() {
+        let absurd = Duration::from_secs(1_770_000_000_000_000);
+        let at = std::time::SystemTime::UNIX_EPOCH + absurd;
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), at);
+        for (whole_file, expected) in [(false, "one"), (true, "one\n")] {
+            let mut source =
+                FileSource::with_mode(vec![path.clone()], TelemetryFormat::Raw, false, whole_file);
+            let read = source
+                .read_batch_candidates(&src(&path), 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            assert_eq!(read[0].records, [expected.as_bytes().to_vec()]);
+            source.commit_progress(&read[0].progress_end).await.unwrap();
+            let again = source
+                .read_batch_candidates(&src(&path), 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(again.iter().all(|read| read.records.is_empty()));
+        }
     }
 
     #[tokio::test]
