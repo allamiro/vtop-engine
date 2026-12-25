@@ -20,6 +20,101 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.13 to v0.12.14
+
+> **With a file source whose logs are rotated with `copytruncate`:** search the engine's log
+> for `it will not be re-read` ([below](#a-range-that-an-earlier-release-skipped)).
+>
+> **With Kafka topics compressed with zstd:** they are read from now on. If you excluded them
+> with `topic_exclude_regex`, take that out.
+
+A patch release with three fixes for the archive engine (PRs #1205, #1208 and #1213). The
+cluster plane is unchanged. There is no config, format, schema, frame, default or feature-level
+step, no marker, and no one-way change. Engines and nodes can be upgraded in any order. The
+image's `latest` tag moves to 0.12.14. The Helm chart is 0.7.21: nothing in it changed but the
+versions.
+
+> **Coming from v0.12.12 or earlier,** follow the steps for every release in between. With a
+> Kafka source, [v0.12.13](#upgrading-from-v01212-to-v01213) asks for an audit before the
+> upgrade.
+
+1. **Replace the binaries or the image, and restart.** Stop an engine with SIGTERM.
+2. **Watch the log of the first start for `does not prove that bytes`.** The line names a copy
+   of a file and the byte where the engine goes on in it. There is nothing to do: some lines
+   above that byte are archived twice.
+3. **With zstd topics, check that the consumer group moves.** The engine reads such a topic from
+   where it had committed it. What the topic's own retention has removed by then is not in the
+   archive.
+
+**What changed**
+
+- **A copy left by `copytruncate`** is resumed at the first byte that is not proven to be archived
+  of the original, and not at the end of its newest archived batch. In rare cases a copy with
+  nothing missing is now read from a lower byte, or from its beginning, and archived twice: the
+  ledger no longer has the rows of the file's first ranges (`engine.ledger_retention_days`,
+  `vtopctl prune-ledger`), has them under another path, or has more than 262,144 rows of the files
+  that were copied.
+- **A file with a modification time that no calendar has** no longer ends the engine. It is read, and
+  `delete_after_commit` keeps it.
+- **The lines before a disk sector that cannot be read** are archived. The read after them reports
+  the error, as before.
+- **zstd** is built into the Kafka client of the released binaries and the image.
+
+### A range that an earlier release skipped
+
+v0.12.0 to v0.12.13 are affected. The engine said that a range would not be read again, but not that
+a copy it was about to read still had it.
+
+**Who is affected**
+
+Only a file source, line by line or with `whole_file`, and only when all of this came together:
+
+1. A batch of a file failed, for example because the store could not be reached.
+2. The range could not be read again. Nearly always, the file had been copied and truncated in place first (logrotate's `copytruncate`). Rarely, the path could not be opened at that moment, for example because of its mode, and the engine held no descriptor of the file either; the file was then copied and truncated later.
+3. A later batch of the same content was committed.
+4. The engine was started again with a pattern that matches the copy (such as `app.log*`), before anything of the copy was archived and before anything new of the file was.
+
+The start then took the copy for archived up to the end of the later batch, and went on from there. Rotation by rename is not affected, and neither are the syslog spool and Kafka sources.
+
+**What to do**
+
+1. **Search the engine's log for `it will not be re-read`.** The file is in `start`. If no such line names a file of a file source, there is nothing to do.
+
+    Then get the ranges with `vtopctl audit-coverage --config /etc/vtop/config.yaml`. The line `hole [40, 80): failed and never re-archived` under a file means that byte 40 up to, but not including, byte 80 is missing. A range without a row in the ledger is printed as `gap [40, 80)` and is missing too. So is a range printed as `pending` that was read before the truncation: it lies above a failed one and was never committed. Go by the audit also if the log is gone. The log alone is not enough: before v0.12.13 it named only the lowest failed range of a file, without its end, and a line at a start can name a range that was archived in the meantime.
+2. **For each such file, look for an INFO line `it is a copy of the file archived under` with that file's name.** It gives the copy and the byte where the copy was resumed. If that byte is above the range, the range was skipped in the copy too.
+3. **While the copy still exists, take the range out of it and have it archived as a file of its own.** The upgrade does not do this by itself once a batch of the copy was committed.
+
+    ```bash
+    FROM=40 TO=80
+    tail -c +$((FROM + 1)) /var/log/app/app.log.1 | head -c $((TO - FROM)) > /var/log/app/part.tmp
+    mv /var/log/app/part.tmp /var/log/app/app.log.recovered-1
+    ```
+
+    The first name must not match a pattern of the source. The second must match one, and no file may have had it before. Decompress a compressed copy first. Later rotations can have renumbered it, so look at the bytes before you archive them.
+
+    `audit-coverage` goes on to report the hole, because it judges each file by itself. Keep a note of it.
+
+The ERROR line for the lost range comes again at every start, and counts again, also after the copy was
+archived. That is as before.
+
+**Going back.** v0.12.13 reads everything this release leaves behind. The faults are then back, and
+zstd topics have to be excluded again.
+
+**Known open in v0.12.14.**
+
+- **With the `localfs` backend, an archive disk that is not mounted is not noticed.** The engine
+  creates its directory in the empty mount point and archives there. With `delete_after_commit` the
+  sources are then deleted. Have the service depend on the mount (`RequiresMountsFor=` in systemd). A
+  fix is planned for the next patch release (PR #1212).
+- **A follower whose cut of its log fails, for example on an I/O error, can acknowledge records that
+  it does not hold** (data nodes only). Restart a data node after an error of its log's disk. A fix is
+  planned for the next patch release.
+- **A copy of a file that began again with the same bytes can still be resumed too high.** [Known
+  limitations](../reference/limitations.md#known-limitations) has the details.
+- **One Kafka partition whose records cannot be decoded ends the pass for every topic,** and the error
+  does not name it.
+- What [v0.12.13](#upgrading-from-v01212-to-v01213) lists as open is still open.
+
 ## Upgrading from v0.12.12 to v0.12.13
 
 > **With a Kafka source, three things to do before the upgrade:**
