@@ -1,0 +1,360 @@
+//! A failed range whose file does not answer when it is handed back, and what
+//! is done with the file until the range is archived ([`crate::lost_range`],
+//! [`super::missing`]), line by line and as whole files.
+
+use super::follow_tests::{append, inode_at, Run, MODES};
+use super::tests::Events;
+use super::*;
+use crate::continuity::faults::Away;
+use crate::lost_range::{RangeFile, Reached};
+
+/// The markers of the one window that was read.
+fn window(run: &Run) -> (ProgressMarker, ProgressMarker) {
+    let [read] = run.reads.as_slice() else {
+        panic!("one read: {:?}", run.reads);
+    };
+    (read.progress_start.clone(), read.progress_end.clone())
+}
+
+async fn same(fs: &FileSource, (start, end): &(ProgressMarker, ProgressMarker)) -> RangeFile {
+    match fs.reach_range(start, end).await {
+        Some(Reached::Same(file)) => file,
+        other => panic!("not reached: {other:?}"),
+    }
+}
+
+/// An I/O error while a range is handed back says nothing of the file: it is
+/// not called truncated, and the descriptor on it stays, which is the only way
+/// to the range once the file is renamed.
+#[tokio::test]
+async fn an_io_error_at_the_hand_back_does_not_give_the_range_up() {
+    for (mode, whole) in MODES {
+        for held in [true, false] {
+            let case = format!("{mode}, held: {held}");
+            let mut run = Run::new(whole, &["app.log"]);
+            let at = run.at("app.log");
+            std::fs::write(&at, "one\ntwo\n").unwrap();
+            run.pass().await;
+            let range = window(&run);
+            if !held {
+                run.fs.hold_at_most(0);
+            }
+            let away = Away::new(inode_at(&at));
+            for _ in 0..2 {
+                let refused = run.fs.replay_from_marker(&range.0).await;
+                let said = refused.expect_err(&case).to_string();
+                assert!(!said.contains("truncated"), "{case}: {said}");
+                assert!(said.contains("read now"), "{case}: {said}");
+                let reached = run.fs.reach_range(&range.0, &range.1).await;
+                assert!(matches!(reached, Some(Reached::Unopenable(_))), "{case}");
+            }
+            assert_eq!(run.fs.held.contains_key(&at), held, "{case}");
+            drop(away);
+            if held {
+                std::fs::rename(&at, run.at("elsewhere")).unwrap();
+                std::fs::remove_file(run.at("elsewhere")).unwrap();
+            }
+            same(&run.fs, &range).await;
+            run.fs.replay_from_marker(&range.0).await.unwrap();
+            assert_eq!(run.pass().await, ["one", "two"], "{case}");
+        }
+    }
+}
+
+/// The same for the descriptor of a file whose range is being read again.
+#[tokio::test]
+async fn an_io_error_keeps_the_descriptor_a_range_is_read_again_from() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        run.pass().await;
+        let range = window(&run);
+        let inode = inode_at(&at);
+        std::fs::rename(&at, run.at("elsewhere")).unwrap();
+        std::fs::remove_file(run.at("elsewhere")).unwrap();
+        run.fs.replay_from_marker(&range.0).await.unwrap();
+        assert_eq!(run.fs.rotated.len(), 1, "{mode}");
+        let away = Away::new(inode);
+        run.fs.replay_from_marker(&range.0).await.unwrap_err();
+        assert_eq!(run.fs.rotated.len(), 1, "{mode}: at a second hand-back");
+        drop(away);
+        // The file has no name any more: the descriptor is the way to it.
+        same(&run.fs, &range).await;
+        // And when the read itself fails.
+        run.fs.replay_from_marker(&range.0).await.unwrap();
+        run.fs.rotated[0].follow = None;
+        run.fs.fail_rereads(1, crate::rotated::HOLD_FOR);
+        run.reads.clear();
+        assert!(run.pass().await.is_empty(), "{mode}: one read fails");
+        assert_eq!(
+            run.fs.take_refused_rereads(),
+            std::slice::from_ref(&at),
+            "{mode}"
+        );
+        assert_eq!(run.fs.rotated.len(), 1, "{mode}: at a read");
+        run.fs.replay_from_marker(&range.0).await.unwrap();
+        run.reads.clear();
+        assert_eq!(run.pass().await, ["one", "two"], "{mode}");
+        // A file that is not the one is let go.
+        run.fs.replay_from_marker(&range.0).await.unwrap();
+        run.fs.rotated[0].follow = None;
+        let other = VtopError::Source("not the file".into());
+        run.fs.rotated_read_failed(&at, other);
+        assert!(run.fs.rotated.is_empty(), "{mode}");
+    }
+}
+
+/// A re-read that fails and is tried again is named once, and known to fail
+/// until the range is read: for the file the range is of, and for no other.
+#[tokio::test]
+async fn a_re_read_that_fails_is_named_once_and_known_until_the_range_is_read() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        run.pass().await;
+        let (start, end) = window(&run);
+        let old = inode_at(&at);
+        std::fs::rename(&at, run.at("elsewhere")).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        let of = |path: &str, inode: u64| {
+            let mut marker = start.clone();
+            if let ProgressMarker::File {
+                path: p, inode: i, ..
+            } = &mut marker
+            {
+                (*p, *i) = (path.to_owned(), Some(inode));
+            }
+            marker
+        };
+        run.fs.replay_from_marker(&start).await.unwrap();
+        assert!(!run.fs.reread_fails(&start), "{mode}: not read yet");
+
+        run.fs.fail_rereads(2, crate::rotated::HOLD_FOR);
+        run.lines.clear();
+        let mut named = Vec::new();
+        for _ in 0..4 {
+            run.pass().await;
+            named.extend(run.fs.take_failing_rereads());
+            if run.fs.rereads_to_fail == 0 {
+                break;
+            }
+        }
+        assert_eq!(run.fs.rereads_to_fail, 0, "{mode}: it is tried again");
+        assert_eq!(named, std::slice::from_ref(&at), "{mode}: once");
+        assert!(run.fs.reread_fails(&start), "{mode}");
+        assert!(run.fs.reread_fails(&end), "{mode}: either marker");
+        let new = inode_at(&at);
+        let another = run.at("other.log");
+        assert!(!run.fs.reread_fails(&of(&at, new)), "{mode}: the new file");
+        assert!(!run.fs.reread_fails(&of(&another, old)), "{mode}: no such");
+        assert!(run.fs.take_refused_rereads().is_empty(), "{mode}: not lost");
+
+        for _ in 0..3 {
+            run.pass().await;
+        }
+        run.lines.sort();
+        assert_eq!(run.lines, ["fresh", "one", "two"], "{mode}: each once");
+        assert!(!run.fs.reread_fails(&start), "{mode}: it was read");
+        assert!(run.fs.take_failing_rereads().is_empty(), "{mode}");
+    }
+}
+
+/// Each answer about the file of a range.
+#[tokio::test]
+async fn a_range_is_reached_only_in_the_file_it_was_read_from() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        let page = "x".repeat(4_999) + "\n";
+        std::fs::write(&at, format!("{page}one\ntwo\n")).unwrap();
+        run.pass().await;
+        run.fs.hold_at_most(0);
+        let range = window(&run);
+        let reach = || async { run.fs.reach_range(&range.0, &range.1).await.unwrap() };
+
+        append(&at, "three\n");
+        same(&run.fs, &range).await;
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        same(&run.fs, &range).await;
+        std::fs::write(&at, "fresh\n").unwrap();
+        same(&run.fs, &range).await;
+        std::fs::remove_file(run.at("app.log.1")).unwrap();
+        let other = reach().await;
+        let told = matches!(other, Reached::Other { same_start: false });
+        assert!(told, "{mode}: another file: {other:?}");
+        std::fs::remove_file(&at).unwrap();
+        let gone = reach().await;
+        assert!(matches!(gone, Reached::Gone), "{mode}: {gone:?}");
+    }
+}
+
+/// Names that are kept for many ranges are listed again when asked for: a file
+/// renamed since is not found by the old ones.
+#[tokio::test]
+async fn names_are_listed_once_and_again_when_asked_for() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        run.pass().await;
+        run.fs.hold_at_most(0);
+        let range = window(&run);
+        run.fs.list_names_once(true);
+        assert!(!run.fs.list_names_again(), "{mode}: none listed yet");
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        same(&run.fs, &range).await;
+        std::fs::rename(run.at("app.log.1"), run.at("app.log.2")).unwrap();
+        let old = run.fs.reach_range(&range.0, &range.1).await;
+        assert!(matches!(old, Some(Reached::Gone)), "{mode}: {old:?}");
+        assert!(run.fs.list_names_again(), "{mode}");
+        same(&run.fs, &range).await;
+        std::fs::rename(run.at("app.log.2"), run.at("app.log.3")).unwrap();
+        run.fs.list_names_once(false);
+        assert!(!run.fs.list_names_again(), "{mode}: none are kept");
+        same(&run.fs, &range).await;
+        std::fs::rename(run.at("app.log.3"), run.at("app.log.4")).unwrap();
+        same(&run.fs, &range).await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_cut_inside_a_range_is_told_from_another_file() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        let page = "x".repeat(4_999) + "\n";
+        std::fs::write(&at, format!("{page}one\ntwo\n")).unwrap();
+        run.pass().await;
+        let (start, end) = window(&run);
+        std::fs::write(&at, &page).unwrap();
+        let cut = run.fs.reach_range(&start, &end).await.unwrap();
+        let told = matches!(cut, Reached::Other { same_start: true });
+        assert!(told, "{mode}: {cut:?}");
+        // As long again, with other bytes above the first page.
+        append(&at, "ONE\nTWO\n");
+        let rewritten = run.fs.reach_range(&start, &end).await.unwrap();
+        let told = matches!(rewritten, Reached::Other { same_start: true });
+        assert!(told, "{mode}: {rewritten:?}");
+    }
+}
+
+/// A part of a file is read as the source reads it, with markers that say as
+/// much as its own, and the cursor stays.
+#[tokio::test]
+async fn a_part_of_a_reached_file_is_read_on_its_own() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\ntwo\nthree\nfour\n").unwrap();
+        run.pass().await;
+        let range = window(&run);
+        run.commit().await;
+        let file = same(&run.fs, &range).await;
+        assert_eq!(file.source().source_name, at);
+
+        let part = file.read(4, 14, 100, 1 << 20).await.unwrap().unwrap();
+        assert_eq!(
+            part.records.concat(),
+            if whole {
+                &b"two\nthree\n"[..]
+            } else {
+                b"twothree"
+            },
+            "{mode}"
+        );
+        assert_eq!(part.verbatim, whole, "{mode}");
+        let (from, to) = (&part.progress_start, &part.progress_end);
+        let ProgressMarker::File {
+            start_byte,
+            end_byte,
+            ..
+        } = to
+        else {
+            panic!("a file marker");
+        };
+        assert_eq!((*start_byte, *end_byte), (4, 14), "{mode}");
+        assert!(to.content_fingerprint().is_some(), "{mode}");
+        assert_eq!(
+            to.tail_fingerprint().cloned(),
+            ContentFingerprint::of_tail(b"one\ntwo\nthree\n"),
+            "{mode}"
+        );
+        assert!(file.holds(from, to).unwrap(), "{mode}: its own row");
+
+        if whole {
+            let some = file.read(4, 14, 100, 4).await.unwrap().unwrap();
+            assert_eq!(some.records, [b"two\n"], "as much as asked for");
+        } else {
+            let some = file.read(4, 14, 1, 1 << 20).await.unwrap().unwrap();
+            assert_eq!(some.records, [b"two"], "as much as asked for");
+            // A line that crosses the end is not how the range ended.
+            let inside = file.read(4, 12, 100, 1 << 20).await.unwrap();
+            assert!(inside.is_none(), "{inside:?}");
+        }
+        let last = file.read(14, 19, 100, 1 << 20).await.unwrap().unwrap();
+        let four = if whole { &b"four\n"[..] } else { b"four" };
+        assert_eq!(last.records, [four], "{mode}: to the end of the file");
+        let beyond = file.read(14, 99, 100, 1 << 20).await.unwrap();
+        assert!(beyond.is_none(), "{mode}: the file ends before");
+        assert!(run.pass().await.is_empty(), "{mode}: the cursor stays");
+
+        // A row of what was at the inode before does not hold here.
+        std::fs::write(&at, "ONE\nTWO\nTHREE\nFOUR\nFIVE\n").unwrap();
+        assert!(!file.holds(from, to).unwrap(), "{mode}");
+        let away = Away::new(inode_at(&at));
+        file.holds(from, to).expect_err("could not find out");
+        drop(away);
+    }
+}
+
+/// `delete_after_commit` waits for a range that is not archived, though the
+/// position is at the end of the file, and for that range only.
+#[tokio::test]
+async fn a_delete_waits_for_a_range_that_is_not_archived() {
+    for (mode, whole) in MODES {
+        let mut run = Run::with(whole, &["app.log"], true);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        run.pass().await;
+        let (start, end) = window(&run);
+        run.fs.keep_for_range(&start, &end, false);
+        // Another range with the same start.
+        run.fs.keep_for_range(&start, &start, false);
+        run.fs.release_for_range(&start, &start);
+        run.settle().await;
+        assert!(Path::new(&at).exists(), "{mode}: kept");
+        run.fs.release_for_range(&start, &end);
+        run.settle().await;
+        assert!(!Path::new(&at).exists(), "{mode}: {:?}", run.fs.notices);
+    }
+}
+
+/// One that was given up keeps the file for good, and a line says so once.
+#[tokio::test]
+async fn a_file_with_a_range_that_was_given_up_is_kept_and_named_once() {
+    for (mode, whole) in MODES {
+        let (events, _guard) = Events::capture();
+        let mut run = Run::with(whole, &["app.log"], true);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        run.pass().await;
+        let (start, end) = window(&run);
+        run.fs.keep_for_range(&start, &end, false);
+        run.fs.keep_for_range(&start, &end, true);
+        run.settle().await;
+        run.settle().await;
+        assert!(Path::new(&at).exists(), "{mode}: kept");
+        let said = events.levels("were given up and are not in the archive");
+        assert_eq!(said, [tracing::Level::WARN], "{mode}");
+        append(&at, "three\n");
+        run.settle().await;
+        assert!(Path::new(&at).exists(), "{mode}: longer, and the same file");
+        // Written over: a file of other content is not kept for it, though its
+        // first page is of another length.
+        std::fs::write(&at, "six\nten\neleven\ntwelve\n").unwrap();
+        run.settle().await;
+        assert!(!Path::new(&at).exists(), "{mode}: {:?}", run.fs.notices);
+    }
+}

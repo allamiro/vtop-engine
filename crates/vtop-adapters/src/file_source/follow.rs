@@ -881,6 +881,9 @@ impl FileSource {
         let (path, inode) = (rotated.path.as_str(), rotated.held.inode);
         if matches!(error, VtopError::Io(_)) && since.elapsed() < hold_for {
             follow.yields = true;
+            if first && rereading {
+                self.failing_rereads.push(path.to_string());
+            }
             // Once until a read succeeds: every pass tries again.
             if first {
                 tracing::warn!(
