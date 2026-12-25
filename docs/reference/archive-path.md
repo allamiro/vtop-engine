@@ -183,6 +183,9 @@ exits 0:
 - From v0.12.10, how many sources hold more than one run reads of each: a file
   or spool larger than `batching.max_bytes`, or with more lines than
   `batching.max_records`, takes several runs.
+- How many files were renamed to a name no pattern matches, or removed, while
+  they held or may have held data that is not archived. The log names them at
+  WARN, and says how to archive the rest.
 - How many batches were not committed, each also printed with
   `committed=false`. The next run reads their ranges again if the source still
   has them.
@@ -194,7 +197,7 @@ and prints the batches that settled and these lines before the error; with
 `--json` all of that goes to stderr and stdout is empty.
 
 An empty array does not mean that nothing is left. When something is, the log
-has one WARN event with the counts in `sources_not_read`,
+has one WARN event with the counts in `sources_not_read`, `files_left_behind`,
 `ranges_not_handed_back`, `ranges_unfinished`, `files_left`,
 `sources_read_in_part` and `batches_not_committed`.
 
