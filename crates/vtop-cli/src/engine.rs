@@ -4623,6 +4623,16 @@ impl Engine {
             .map_or(0, |files| files.read_in_part())
     }
 
+    /// The files or spools that end in a line without a newline, after
+    /// [`Self::process_once`], each with the bytes that are not archived for
+    /// it. Another run does not archive them. Empty for Kafka.
+    pub fn open_lines(&mut self, source_type: &SourceType) -> Vec<String> {
+        self.adapters
+            .get_mut(source_type)
+            .and_then(|adapter| bounded_pass(adapter.as_mut()))
+            .map_or_else(Vec::new, |files| files.open_lines())
+    }
+
     /// How many files with new data the last file pass left for a later one
     /// (#736). [`Self::process_once`] goes on until none is left, so after it
     /// this is non-zero only if it could not, or if files were renamed before
@@ -9342,6 +9352,7 @@ trait BoundedPass {
     fn take_at_end(&mut self) -> std::collections::HashSet<String>;
     fn take_lost_while_left(&mut self) -> LostWhileLeft;
     fn read_in_part(&self) -> usize;
+    fn open_lines(&self) -> Vec<String>;
 }
 
 macro_rules! bounded_pass_source {
@@ -9371,6 +9382,9 @@ macro_rules! bounded_pass_source {
             }
             fn read_in_part(&self) -> usize {
                 <$source>::read_in_part(self)
+            }
+            fn open_lines(&self) -> Vec<String> {
+                <$source>::open_lines(self)
             }
         }
     };
@@ -9412,6 +9426,18 @@ pub(crate) fn sources_read_in_part_note(sources: usize) -> String {
         "{sources} source(s) hold more than one run reads of each (`max_records`, `max_bytes`), \
          and the rest is not archived yet. Run process-once again until a run finds nothing to \
          archive, or use `run`"
+    )
+}
+
+/// What `process-once` says when files end in a line without a newline. A
+/// further run does not archive those lines, so this stands beside the line
+/// that ends a drain, and not in its place.
+pub(crate) fn open_lines_note(files: &[String]) -> String {
+    format!(
+        "the last line of {} file(s) has no newline and is not archived: {}. It is archived when \
+         its newline is written. If nothing writes the file any more, add the newline",
+        files.len(),
+        vtop_adapters::open_lines::name(files)
     )
 }
 

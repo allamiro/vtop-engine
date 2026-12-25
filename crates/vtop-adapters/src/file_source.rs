@@ -12,6 +12,7 @@ use crate::base::{
 };
 use crate::continuity::{self, Discontinuity, Observed};
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::open_lines::OpenLines;
 use crate::patterns::{self, Patterns};
 use crate::rotated::{self, HeldFile, Replay, RotatedFile};
 use crate::write_lease;
@@ -1026,6 +1027,9 @@ pub struct FileSource {
     unseen: std::sync::Mutex<Unseen>,
     /// Which patterns matched no file. A Mutex for the same reason.
     patterns: std::sync::Mutex<Patterns>,
+    /// Which files end in a line without a newline. A Mutex for the same
+    /// reason.
+    open_lines: std::sync::Mutex<OpenLines>,
     /// How long a fully archived file must stay unwritten before
     /// `delete_after_commit` removes it (#619, see [`DeleteCandidate`]).
     delete_quiet: Duration,
@@ -1729,6 +1733,7 @@ impl FileSource {
             warned_aliases: std::sync::Mutex::new(HashMap::new()),
             unseen: Default::default(),
             patterns: Default::default(),
+            open_lines: Default::default(),
             held: HashMap::new(),
             rotated: Vec::new(),
             max_held: rotated::MAX_HELD_FILES,
@@ -3134,6 +3139,10 @@ impl FileSource {
         } else {
             self.read_in_part.insert(path.to_string());
         }
+        // A whole file has no last line.
+        if let Ok(lines) = self.open_lines.get_mut() {
+            lines.read(path, at_end && !self.whole_file, end, identity.file_size);
+        }
         cursor.generations.issue(start, end);
         cursor.read_byte = end;
         // The digest of every byte below the read's end, when the cursor
@@ -4087,6 +4096,14 @@ impl FileSource {
     /// tells whether it can be read.
     pub fn take_unfinished(&mut self) -> std::collections::HashSet<String> {
         std::mem::take(&mut self.unfinished)
+    }
+
+    /// The files whose last read stopped before a line without a newline, each
+    /// with the bytes that are not archived for it. One that is gone since is
+    /// not among them after the next listing.
+    pub fn open_lines(&self) -> Vec<String> {
+        let lines = self.open_lines.lock();
+        lines.map_or_else(|_| Vec::new(), |lines| lines.all())
     }
 
     /// How many files held more than the last read of them took in.
@@ -6284,6 +6301,10 @@ impl SourceAdapter for FileSource {
         // Kept for the whole cycle, and it may sit in the room of the larger
         // list it was made from.
         out.shrink_to_fit();
+        if let Ok(mut lines) = self.open_lines.lock() {
+            let there = out.iter().map(|source| source.source_name.as_str());
+            lines.listed(&SourceType::File, there);
+        }
         Ok(out)
     }
 

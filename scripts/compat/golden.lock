@@ -340,7 +340,7 @@ aa15df0a32b8f9fa095c2971791aa07bdeda1728504be91781d4abb2bdbd3788  crates/vtop-me
 9653b8b877575266817bb1f532821a7aacff7592cafb762c3c4461fe864a5fcc  crates/vtop-meta/tests/fixtures/v0.9.0-meta/data/meta.hardstate
 485d4290af140a9a6c283c1536e2c5778345a466547612c1093d61aeca7d0445  crates/vtop-meta/tests/fixtures/v0.9.0-meta/data/meta.membership_log_id
 bb478aa0a60c2994202cef006faff1f68e3d55aeec43ee3c79df07b14cde3e3a  crates/vtop-upload/tests/fixtures/multipart-session-v0.8.0.json
-f3ea8f108e1e1862d2d273c503acf6508faeca56e54d710149a6a8634b2ba9e8  docs/surface/metrics-engine.txt
+e3ffd7aeaa9da0aae4bb526b575aa0467f719988dffe9c4d3063b10f37186001  docs/surface/metrics-engine.txt
 ee853315d0e1daa68bb633f0a92eaa49ce14fcec51447100fefedf31bad254d3  docs/surface/metrics-node.txt
 78be6fdc9a8a8aad5f813cddeef6bd99027328c148a0e154430e79c637ba7af1  docs/surface/vtop-node.txt
 4e2ccd6fbbf3b0da82b30c10d7088bc69681776def9ed9eea9ece26bcc562cd1  docs/surface/vtopctl.txt
