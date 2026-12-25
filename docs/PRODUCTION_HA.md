@@ -175,7 +175,7 @@ section calls out the consequence.
 |---|---|---|
 | Object key | `vtop-<engine>-<source>-<range>[-i<inode>]-<digest>` for files and spools, `vtop-<source>-<range>-<digest>` for Kafka — **deterministic for the same bytes** (#626); falls back to the per-attempt `vtop-<UTCstamp>-<source>-<range>-<uuid8>` without a checksum, on a command backend (which adopts the recorded object of a failed attempt of the same window when its stored bytes verify, #773), or when the derived key holds bytes that do not verify | **Deterministic or content-addressed** so retries are idempotent |
 | Replay outcome | Same bytes → **the stored object is reused** after strong verification; other boundaries, a later seal-time hour for a row from before v0.10.0, or other bytes → **second object, no overwrite, no loss** | Retry resolves to the **same** object/version; duplicates impossible **[PROPOSED]** |
-| File/syslog cursor | Lives **only in the state store** (rebuilt from `SOURCE_COMMITTED` rows) | Same, but **migrate/drain on backend switch** (§6.4) |
+| File/syslog cursor | Lives **only in the state store** (rebuilt from `SOURCE_COMMITTED` rows) | Same. A switch of the backend starts at byte 0 again (§6.4) |
 | Kafka offset | Committed to the **broker** after VERIFIED (resumes broker-side) | Same; consumer-group mode for multi-instance **[PROPOSED]** |
 | Concurrency | Single process, **single-instance lock enforced at startup** (#66) | N replicas via Kafka consumer groups **[PROPOSED]** |
 | State backend | **SQLite and PostgreSQL** (feature-gated) behind the `StateStore` trait **[IMPLEMENTED]** | Same; Postgres-compatible store is the production path |
@@ -437,16 +437,48 @@ Backend switching policy:
                            (a fresh store resumes from the group's committed
                            offset, so verify it equals the old ledger's
                            position for every partition before switching).
-- Production, file/syslog:  REQUIRES cursor migration OR a controlled drain,
-                           else files reprocess from byte 0 (duplicates) and
-                           spool position is lost.
-- Any production switch:    MUST include drain → checkpoint → validate → rollback.
+- Production, file/syslog:  every file and spool that a pattern still matches is
+                           read again from byte 0. A drain does not change that:
+                           the positions are in the old ledger only.
+- Any production switch:    drain, check, switch, check again, and keep the old
+                           ledger.
 ```
 
-**Safe switch procedure:** drain (stop sources; let in-flight batches reach
-`SOURCE_COMMITTED`) → confirm zero `incomplete` rows → export file/syslog cursors →
-import into the new store (or accept Kafka reprocessing for Kafka-only) → validate →
-keep the old store until validation passes (rollback path).
+**No command moves a ledger.** `vtopctl` has no export or import of cursors, and
+none of a whole ledger from SQLite to PostgreSQL. A new ledger is an empty one, and
+the switch costs this:
+
+| Source | What the engine does on the new ledger |
+|---|---|
+| File, line by line | Reads each file that a pattern matches from byte 0 and archives it a second time. |
+| File, `whole_file` | The same, a whole file at a time. |
+| `syslog_spool` | The same as for files. |
+| Kafka | Goes on at the consumer group's committed offset. A partition the group has no offset for starts by `sources.kafka.auto_offset_reset`. |
+
+A batch that is cut as before and sealed in the same hour finds its object and reuses
+it; any other is a second copy ([a rebuild an hour
+later](operate/disaster-recovery.md#what-the-drill-measured)). So for files and
+spools, count on storing once more what is still at the source. The history stays
+behind for every source: `audit-coverage` and `scrub` on the new ledger do not know the
+batches of the old one.
+
+**To switch** (the steps were not drilled as a whole; a start on an empty ledger was,
+under [The ledger is lost](operate/disaster-recovery.md#the-ledger-is-lost-with-no-backup)):
+
+1. Let the engine catch up, and stop it with SIGTERM.
+2. Run `vtopctl replay` on the old ledger. It ends with `recovery complete: ...`. With
+   `replay_required` or `still_pending` above 0, some ranges are not archived: start the
+   engine again, and repeat from step 1. A range whose source is gone stays in the
+   count, and the log names it.
+3. Run `vtopctl audit-coverage --check-storage` on the old ledger.
+4. Keep the old ledger, its prune digests and a config that names both. With that
+   config the audit and the scrub go on covering the old batches.
+5. Set `engine.state_store` to the new ledger, and `engine.ledger_digest_dir` to an
+   empty directory. Run `vtopctl migrate` for PostgreSQL. Start the engine.
+
+**To go back**, stop the engine and set both keys back. It goes on where the old ledger
+ends, so what was archived in between is archived again, as after [restoring a
+backup](operate/backup-and-recovery.md#recovery-targets).
 
 **Why no row migration for the *Kafka* path:** a store with no committed
 batch for a partition resumes it from the broker-side committed offset, so a
@@ -1408,15 +1440,20 @@ Short procedures now; expand into a full ops runbook before go-live.
 - **Engine restart:** `docker compose restart vtop-engine` (Tier 0) or
   `kubectl rollout restart deploy/vtop-engine` (Tier 2). On start, the recovery scan
   reconciles incomplete batches; no manual step needed.
-- **Replay a failed batch:** locate the row (`state IN ('FAILED','REPLAY_REQUIRED')`),
-  confirm source data is still retained, set it to `REPLAY_REQUIRED`; the engine
-  re-reads from the last committed source position on the next cycle.
-- **Force-mark a poison batch FAILED:** if a batch cannot progress (bad data),
-  set `state='FAILED'`, populate `last_error`; it is then excluded from the hot path
-  and surfaced on the failed-batches dashboard for investigation.
-- **Drain before a backend switch (§6.4):** stop sources → wait until no `incomplete`
-  rows remain → export file/syslog cursors → switch `engine.state_store` → import
-  cursors → validate → keep the old store until validation passes.
+- **A failed batch:** nothing to do in the ledger, and never change a row of it by
+  hand. The running engine hands the range back to its source by itself, reads it
+  again and archives it as a new batch. The old row stays, as `REPLAY_REQUIRED` (or
+  `FAILED`, if that second write did not land), until the next start or `vtopctl
+  replay`. Recovery then retires it as `SUPERSEDED` if its source has committed past
+  the range, or else hands the range back once more. This holds for `FAILED` rows
+  too: the state does not take a batch out of the way.
+- **A batch that fails again and again:** its ERROR line `batch failed` says why.
+  Remove that cause. There is no way to skip a batch: nothing above its range is
+  committed for the same file, spool or Kafka partition, and the source has to keep
+  the range. If the source cannot give it back, the log says `it will not be re-read`
+  and `vtopctl audit-coverage` reports the range.
+- **Another ledger backend:** a new ledger is empty, and files and spools are read
+  again from byte 0. What it costs and the steps are in §6.4.
 - **Prune the PostgreSQL ledger:** run `vtopctl prune-ledger --older-than-days N`
   on a schedule under the maintenance identity (§6.6). It writes a digest of
   what it deletes first; keep `--digest-dir` on durable, backed-up storage.
@@ -2214,7 +2251,7 @@ deployment identity; the live battery proves the runtime role cannot run DDL,
 | State database unavailable | Engine cannot commit | Fails safe (stops committing); HA store; alerts | 3,6 | mitigated |
 | Object uploaded but manifest upload failed | Batch stuck pre-VERIFIED | Retry manifest; verify existing object; bounded `retry_count` → FAILED | 0,3 | mitigated |
 | Manifest uploaded but source-commit failed | Possible replay | Recovery retries commit; deterministic keys make replay idempotent | 4 | partially mitigated (duplicates until 4) |
-| File cursor lost during backend switch | File reprocessing / duplicates | Drain + cursor migration + validation + rollback (§6.4) | — | procedural |
+| File cursor lost during backend switch | File reprocessing / duplicates | No tool moves the cursors: what is still at the source is archived again (§6.4) | — | open |
 | Syslog UDP packet loss | Silent data loss | Ingest only from durable spool; document UDP limits (§9) | 9 | documented |
 | KEDA scales beyond useful partition count | Wasted replicas, no throughput gain | Bound max replicas to partition count (§8.4) | 7 | open |
 | State-store growth without retention | Ledger bloat, slow scans | Retention/pruning (#128); scheduled `vtopctl prune-ledger` on Postgres | 8 | **closed** |

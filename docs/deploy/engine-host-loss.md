@@ -131,7 +131,9 @@ Two examples that keep to one engine and restart it on failure:
   work directory as an `emptyDir`, so a replacement pod is the standby above.
   Its image tag is a placeholder: the engine needs a `vtopctl` built with the
   `postgres` feature, which release images before v0.11.0 do
-  not have ([Container image](../install/container.md)).
+  not have ([Container image](../install/container.md)). What the pod's identity
+  has to allow on S3 is in
+  [Policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy).
 
 Neither is deployed by CI; they are documented starting points, and the
 Helm chart deploys the cluster plane, not the engine.

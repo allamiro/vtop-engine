@@ -56,7 +56,8 @@ when it is archived.
 
 ## 3. Archive one pass
 
-The bucket credentials come from the environment:
+The bucket credentials come from the environment. What they have to allow is in
+[Policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy):
 
 ```bash
 export AWS_ACCESS_KEY_ID=...

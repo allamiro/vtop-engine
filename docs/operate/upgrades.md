@@ -92,6 +92,25 @@ The engine's principal needs no new permission: it already reads and commits off
 group. Tools that show the group's lag now show these partitions too, from the start on. The
 offset's metadata says `vtop: started here, nothing archived yet`.
 
+### Check the S3 permissions before you stop the old release
+
+This is not a change of v0.13.0. The documentation of earlier releases left
+`s3:GetObjectVersion` out of the permissions the engine needs on S3. **If the bucket has
+versioning, look at the policy of the engine's identity**, whatever release it runs:
+
+- Without the action, and with a manifest MAC key, nothing is archived. The log says
+  `stored manifest download failed: get_object ... (version ...)`.
+- Without the action and without a MAC key, the engine runs as usual. But a start after
+  a crash cannot check the batches that were verified and not yet committed. The log says
+  `recovery re-check: the stored batch does not check out` with `result="unreadable"`,
+  and up to v0.12.15 their ranges are read again, or given up if the source no
+  longer has them. `vtopctl scrub` reports every batch as `unreadable`.
+
+Add the action before you restart the engine. [How to check a
+policy](../SECURITY_MODEL.md#check-a-policy-that-is-in-use), and [policies to
+copy](../SECURITY_MODEL.md#s3-policies-to-copy). If a range was given up this way, its object
+and manifest are still in the bucket, and a [restore](restore.md) finds them.
+
 ## Upgrading from v0.12.13 to v0.12.14
 
 > **With a file source whose logs are rotated with `copytruncate`:** search the engine's log

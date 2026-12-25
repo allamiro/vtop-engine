@@ -28,7 +28,6 @@ cargo run -p vtop-cli -- process-once \
   --config examples/config.yaml
 
 cargo run -p vtop-cli -- replay \
-  --batch-id <batch_id> \
   --config examples/config.yaml
 
 cargo run -p vtop-cli -- status \

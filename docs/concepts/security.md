@@ -61,8 +61,9 @@ show the mode. Details and the permissions the identity needs:
 
 ## Least privilege
 
-- **Object storage:** put, get and head, and list within the prefix. No
-  delete unless a lifecycle policy needs it. `CreateBucket` only if you turn
+- **Object storage:** put and get under the prefix, on a versioned bucket also
+  get by version, and list the bucket. No delete: the engine never deletes an
+  object. [Policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy). `CreateBucket` only if you turn
   on `upload.create_bucket`. With `sse-kms`, `kms:GenerateDataKey` and
   `kms:Decrypt` on the key.
 - **PostgreSQL:** a migration identity owns the schema and runs

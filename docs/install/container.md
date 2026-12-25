@@ -57,7 +57,8 @@ docker run -d --name vtop-engine \
 ```
 
 Credentials come from the environment or mounted secrets, never from the
-config file. The variables the engine reads are listed in
+config file. What they have to allow on S3 is in
+[Policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy). The variables the engine reads are listed in
 [Config basics](../configure/basics.md#environment-variables).
 
 `docker stop` sends SIGTERM, which is an orderly stop: the engine finishes the

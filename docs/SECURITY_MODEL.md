@@ -541,7 +541,7 @@ Additional guidance:
 
 ## 5. Object storage permissions and least privilege
 
-- Object storage credentials **SHOULD** follow **least privilege**: the minimum permissions required to put, get/head (for verification), and list within the configured prefix.
+- Object storage credentials **SHOULD** follow **least privilege**: the minimum permissions required to put, get and head (for verification, on a versioned bucket also by version), and to list the bucket, without which S3 does not say that an object is missing ([§5.1](#51-per-backend-least-privilege)).
 - Delete permissions **SHOULD NOT** be granted unless an operational lifecycle policy explicitly requires them.
 - Separate read-only credentials **SHOULD** be used for downstream consumers.
 
@@ -551,11 +551,226 @@ The PostgreSQL state store follows the same rule (#694): the engine's runtime ro
 
 | Backend | Minimum permissions | Notes |
 |---------|---------------------|-------|
-| `s3_native` | `PutObject`, `GetObject`/`HeadObject` (verify), `ListBucket` within prefix | SHA-256 uses a service-computed checksum; BLAKE3 requires read-back. |
-| `awscli` / `s3cmd` / `minio mc` | Same as above | Strong verification downloads and hashes the stored body. |
+| `s3_native` | `s3:PutObject`, `s3:GetObject`, `s3:ListBucket`, `s3:AbortMultipartUpload`. **On a bucket with versioning also `s3:GetObjectVersion`**, and with `upload.require_object_versioning` also `s3:GetBucketVersioning` | What each one is for, and what its absence looks like, is [below](#s3-actions-call-by-call), with [policies to copy](#s3-policies-to-copy). SHA-256 of a single-part object uses a checksum the service computed; a multipart object and BLAKE3 are read back. |
+| `awscli` / `s3cmd` / `minio mc` | `s3:PutObject` and `s3:GetObject`, for what the engine asks the tool to do: copy a file up, copy it down, and read an object's size | Strong verification downloads and hashes the stored body. These backends read an object by its key and never by version, so they need no `s3:GetObjectVersion`. A tool can make more requests of its own (the AWS CLI uploads a large file in parts, and aborts them when it fails); which ones `s3cmd` and `mc` make was not examined. |
 | LocalFS | Filesystem write/read on the object tree only | The object tree directory **SHOULD** have restrictive permissions; the engine **SHOULD NOT** require broader filesystem access. |
 | `s3_native` with `upload.server_side_encryption` | The `s3_native` row. With `mode: sse-kms` the runtime identity also needs `kms:GenerateDataKey` and `kms:Decrypt` on the key (the AWS-managed `aws/s3` key when `kms_key_id` is unset), and the `s3:PutObject` that sends the encryption header | A read-back (BLAKE3, or the SHA-256 of a multipart object) decrypts the object, so without `kms:Decrypt` those batches fail. A bucket policy that denies `PutObject` without the header makes a misconfigured engine fail loudly instead of writing plaintext. |
 | `s3_native` with `upload.object_lock` (#684) | The `s3_native` row, plus `s3:PutObjectRetention`, `s3:GetObjectRetention`, `s3:GetBucketObjectLockConfiguration`, `s3:GetObjectVersion`, `s3:GetBucketVersioning`; with `legal_hold: true` also `s3:PutObjectLegalHold` and `s3:GetObjectLegalHold` | S3 returns the lock headers on `HeadObject` only to a caller holding `s3:GetObjectRetention` (`s3:GetObjectLegalHold` for the legal hold), so without it every batch fails its retention check. The runtime identity **SHOULD NOT** hold `s3:BypassGovernanceRetention`. See [OBJECT_LOCK_DEPLOYMENT.md](OBJECT_LOCK_DEPLOYMENT.md). |
+
+#### S3 actions, call by call
+
+What the engine and `vtopctl` ask of an S3 store with `s3_native`, and the IAM
+action AWS documents for it. `BUCKET` is the bucket, `KEYS` is every key under
+`upload.prefix`. The actions are from the AWS pages
+[Required permissions for Amazon S3 API operations](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-with-s3-policy-actions.html),
+[GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html),
+[HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html) and
+[multipart upload](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpuoverview.html).
+The last column is read from the code. No run against AWS with one action taken
+away was made. Another store can name its permissions differently.
+
+| Action | On | Needed for | Without it |
+|---|---|---|---|
+| `s3:PutObject` | `KEYS` | Every object, manifest and receipt, and the create, the parts and the completion of a multipart upload (objects from `upload.multipart_threshold_bytes`, 8 MiB by default) | Nothing is archived. ERROR `batch failed` with `object upload failed: put_object ...` or `create_multipart_upload ...` and `http 403`. |
+| `s3:GetObject` | `KEYS` | The `HeadObject` that verifies each object and manifest, the read-back of a multipart or BLAKE3 object, recovery, `scrub`, `audit-coverage --check-storage`, `verify-manifest` | Nothing is committed. ERROR `process cycle error` with `head_object ... (http 403)`. Each try stores one more object. |
+| `s3:GetObjectVersion` | `KEYS` | Reading a manifest at the version the ledger pinned. **The engine pins a version whenever the bucket has versioning**, also without `upload.require_object_versioning`. `s3:GetObject` does not cover a read that names a version | **With a manifest MAC key**, every batch fails: `batch failed` with `stored manifest download failed: get_object ... (version ...)` and `http 403`. **Without one, archiving works and nothing shows**, until a start after a crash or a scrub: see [below](#a-policy-without-s3getobjectversion). |
+| `s3:ListBucket` | `BUCKET` | No listing is made. It is what makes S3 answer 404, and not 403, for a key that holds nothing | Archiving goes on, with more copies: WARN `object_key_fallback` (`could not be checked: the store refused the request`), and a replay stores its object again. `scrub` reports a missing object as `unreadable`. `delete_after_commit` keeps a file whose archive is gone without being able to say why. |
+| `s3:AbortMultipartUpload` | `KEYS` | Multipart uploads that no replay went on with: aborted at the start and then at most every 15 minutes, once they are older than `upload.multipart_abandon_after_secs` | On AWS the identity that began an upload may abort it by default, unless a policy denies it or a VPC endpoint's policy does not allow it. If it is refused: WARN `multipart_abort_failed`, and the parts are stored and billed until a lifecycle rule (`AbortIncompleteMultipartUpload`) removes them. |
+| `s3:GetBucketVersioning` | `BUCKET` | `upload.require_object_versioning` | WARN at the start (`the versioning of bucket X could not be read`), then every batch fails before anything is written (`bucket_versioning_refused`). |
+| `s3:CreateBucket` | `BUCKET` | Only `upload.create_bucket: true` ([§5.2](#52-on-demand-bucket-creation-createbucket-implications)) | `ensure_bucket X failed`; nothing is archived. |
+| `s3:PutObjectRetention`, `s3:GetObjectRetention` | `KEYS` | `upload.object_lock`. The second also for `scrub --check-retention` | Nothing is committed ([the messages](OBJECT_LOCK_DEPLOYMENT.md#what-the-engine-says)). |
+| `s3:GetBucketObjectLockConfiguration` | `BUCKET` | `upload.object_lock` | WARN at the start, then every batch fails before anything is written (`object_lock_bucket_refused`). |
+| `s3:PutObjectLegalHold`, `s3:GetObjectLegalHold` | `KEYS` | `upload.object_lock.legal_hold: true` | Nothing is committed. |
+| `kms:GenerateDataKey`, `kms:Decrypt` | the KMS key | Objects under a KMS key, by `upload.server_side_encryption` or by the bucket's default. AWS asks for both on a write, on a multipart upload, and on a `HeadObject` that returns the checksum | Writes or the verification are refused, and nothing is committed. |
+
+**No delete action.** The engine and `vtopctl` never delete an object, so
+`s3:DeleteObject` and `s3:DeleteObjectVersion` **SHOULD NOT** be granted. Give
+expiry to a lifecycle rule of the bucket. `s3:BypassGovernanceRetention` is never
+used either.
+
+`vtopctl tier copy` (cluster plane) needs `s3:PutObject`, `s3:GetObject` and
+`s3:GetObjectVersion` on the keys of its `--object-uri`, `s3:GetBucketVersioning`
+unless it runs with `--require-versioning false`, and the Object Lock and KMS actions
+above if its `--upload-config` sets them. `tier rehydrate` needs
+`s3:GetObjectVersion`, and `tier cleanup-abandoned` `s3:AbortMultipartUpload`.
+
+#### A policy without `s3:GetObjectVersion`
+
+Earlier versions of this page left the action out of the `s3_native` row. With a
+bucket that has versioning and no manifest MAC key, the engine archives and commits
+as usual, because a new batch is verified without naming a version. What fails is
+every later read of the pinned manifest:
+
+- **At a start after a crash**, recovery cannot read the manifest of a batch that
+  was `VERIFIED` and not yet committed. WARN `recovery re-check: the stored batch
+  does not check out` with `result="unreadable"`. Releases up to v0.12.15 take that
+  for a failed check and read the range again from its source. If the source no
+  longer has it, the range is given up (ERROR `it will not be re-read`), although its
+  object and manifest are in the bucket.
+- **`vtopctl scrub`** reports every batch as `unreadable`: `manifest version V of
+  s3://... could not be read: get_object ... (http 403, AccessDenied)`.
+
+When a range is given up this way:
+
+| Source | The source no longer has the range when |
+|---|---|
+| File, line by line | the file was deleted or cut short, or was renamed and cannot be found |
+| File, `whole_file` | the same, or the file was written again |
+| `syslog_spool` | the spool was deleted or cut short, or was renamed to a name that no pattern matches |
+| Kafka | the topic's retention removed the records |
+
+**Add the action before the next restart.** It takes effect without one.
+
+#### S3 policies to copy
+
+Identity policies for AWS. Replace `BUCKET`, `PREFIX` (the value of
+`upload.prefix`; without one, use `BUCKET/*`) and the key's ARN. With a
+[templated bucket name](configure/reference.md#bucket-names), list each bucket.
+They were put together from the table above and checked for syntax only; no engine
+has run under them on AWS yet.
+
+**Plain**: a bucket without versioning, or one whose versions you do not rely on.
+It contains `s3:GetObjectVersion`, because someone may turn versioning on later:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "VtopBucket",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::BUCKET"
+    },
+    {
+      "Sid": "VtopObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": "arn:aws:s3:::BUCKET/PREFIX/*"
+    }
+  ]
+}
+```
+
+AWS's pages do not say whether `s3:ListBucket` with a condition on `s3:prefix` still
+gives a 404 for a missing key, and it was not tried. So the policies set no
+condition: the identity can list the names in the whole bucket. If that is too
+much, give the archive a bucket of its own.
+
+**Versioned** (`upload.require_object_versioning: true`): the plain policy with this
+`VtopBucket` statement:
+
+```json
+{
+  "Sid": "VtopBucket",
+  "Effect": "Allow",
+  "Action": ["s3:ListBucket", "s3:GetBucketVersioning"],
+  "Resource": "arn:aws:s3:::BUCKET"
+}
+```
+
+**SSE-KMS** (`upload.server_side_encryption.mode: sse-kms`, or a bucket whose default
+is a KMS key): add this statement to the plain, versioned or Object Lock policy. The
+key's own policy has to allow the identity too:
+
+```json
+{
+  "Sid": "VtopKey",
+  "Effect": "Allow",
+  "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+  "Resource": "arn:aws:kms:REGION:ACCOUNT:key/KEY-ID"
+}
+```
+
+**Object Lock** (`upload.object_lock`, which requires versioning). Leave the two
+`LegalHold` actions out unless `legal_hold: true` is set:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "VtopBucket",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket",
+        "s3:GetBucketVersioning",
+        "s3:GetBucketObjectLockConfiguration"
+      ],
+      "Resource": "arn:aws:s3:::BUCKET"
+    },
+    {
+      "Sid": "VtopObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:AbortMultipartUpload",
+        "s3:PutObjectRetention",
+        "s3:GetObjectRetention",
+        "s3:PutObjectLegalHold",
+        "s3:GetObjectLegalHold"
+      ],
+      "Resource": "arn:aws:s3:::BUCKET/PREFIX/*"
+    }
+  ]
+}
+```
+
+**Read only**, for an identity that runs `vtopctl scrub`, `audit-coverage
+--check-storage` and `verify-manifest`, or copies the archive out for a
+[restore](operate/restore.md). `s3:GetObjectRetention` is for `scrub
+--check-retention` only. For objects under a KMS key, add the `VtopKey` statement:
+AWS lists both of its actions for a `HeadObject` that returns the checksum:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "VtopBucket",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::BUCKET"
+    },
+    {
+      "Sid": "VtopObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:GetObjectVersion",
+        "s3:GetObjectRetention"
+      ],
+      "Resource": "arn:aws:s3:::BUCKET/PREFIX/*"
+    }
+  ]
+}
+```
+
+#### Check a policy that is in use
+
+With the engine's own credentials, read one archived object by its version. `KEY` is
+the part after the bucket of an `object_uri` from `vtopctl --json list-batches`:
+
+```bash
+V=$(aws s3api head-object --bucket BUCKET --key KEY --query VersionId --output text)
+echo "$V"
+aws s3api get-object --bucket BUCKET --key KEY --version-id "$V" /dev/null
+```
+
+- `None` or `null`: the object has no version, so the engine pinned none for its batch.
+- A version, and the second command prints the object's metadata: the action is there.
+- A version, and `AccessDenied`: add `s3:GetObjectVersion`.
+
+The commands were not run for this page.
+
+#### Command backends
 
 Command compatibility backends (`awscli`, `s3cmd`, `minio mc`) **MUST** use an
 explicit absolute executable path; PATH lookup is forbidden. VTOP resolves the

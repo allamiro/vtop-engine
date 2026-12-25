@@ -180,7 +180,56 @@ recipes for each manager are on
 
 ## Upgrade notes
 
-Upgrade every node first, by `helm upgrade` with the new release's chart (or
-`image.tag`), then raise the cluster feature level with
-`vtopctl meta enable-features`. Raising is permanent; see
-[Upgrades](../operate/upgrades.md#2-then-raise-the-cluster-feature-level).
+**Do not let a plain `helm upgrade` replace the pods by itself.** The StatefulSet waits
+only until a new pod is ready, and a metadata pod is ready once its listeners are
+open, not once it has caught up. The next pod can then go down too early. So hold
+the pods back and let them go one by one
+([Production HA §18](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
+The same goes for a change of the config, which also replaces every pod.
+
+The commands are for `deployment.mode: colocated`, three replicas and a release named
+`vtop`. In `separated` mode there are two sets, `<fullname>-meta` and
+`<fullname>-data`: hold both back before the upgrade, then step the metadata set and
+after it the data set.
+
+1. **Hold every pod back.** The partition is the number of replicas:
+
+    ```bash
+    kubectl -n vtop patch statefulset vtop \
+      -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":3}}}}'
+    ```
+
+2. **Upgrade the release**, with the new release's chart (or `image.tag`). No pod is
+   replaced yet. Check that the partition is still there:
+
+    ```bash
+    helm upgrade vtop helm/vtop --namespace vtop -f my-values.yaml
+    kubectl -n vtop get statefulset vtop \
+      -o jsonpath='{.spec.updateStrategy.rollingUpdate.partition}{"\n"}'
+    ```
+
+3. **Let one pod go**, the one with the highest number, by lowering the partition by
+   one (`2` replaces `vtop-2`). Before you lower it again, check the replaced pod:
+    - `/readyz` answers 200;
+    - `vtopctl meta status`, asked of that pod, shows a `last_applied` that has reached
+      the leader's. Use a client config without `peers`, or compare the `node_id`:
+      another voter can answer for one that does not;
+    - with `data.topology: replicated`, `vtopctl node status` shows that its replica
+      has caught up.
+
+    Go on until the partition is `0`.
+4. **Raise the cluster feature level** once every pod runs the new release: `vtopctl
+   meta enable-features`. Raising is permanent; see
+   [Upgrades](../operate/upgrades.md#2-then-raise-the-cluster-feature-level).
+
+Go from one release to the next, never back. Read the
+[upgrade notes](../operate/upgrades.md) of the release first.
+
+**What the chart cannot do** is choose the order: a StatefulSet replaces the highest
+number first, whoever leads. Where an upgrade note asks for the leader to be last, the
+range can change its leader once more than needed. On a `segment_format: v1` range
+that nobody writes to, readers can then wait at an older position until one new
+record is written, or until the pod that is restarting is back.
+
+[`scripts/k8s-smoke.sh`](../../scripts/k8s-smoke.sh) does not cover an upgrade, and
+no CI job runs these steps.

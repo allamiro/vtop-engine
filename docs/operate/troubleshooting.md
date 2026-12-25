@@ -40,6 +40,8 @@ entrypoint or the chart prints. Build and library-loading errors are on
 | Signal | Meaning |
 |---|---|
 | `vtop_verification_failures_total` rising | Stored copies fail verification, so nothing commits and the data stays in the source. Check the object store and the batch's WARN lines. |
+| `batch failed` with `stored manifest download failed: get_object ... (version ...)` and `http 403`, or `vtopctl scrub` reports every batch as `unreadable` with `manifest version ... could not be read` | The bucket has versioning, and the engine's identity may not read an object by version. Grant `s3:GetObjectVersion`, before the next restart ([why, and policies to copy](../SECURITY_MODEL.md#a-policy-without-s3getobjectversion)). |
+| The log says `could not be checked: the store refused the request` (`object_key_fallback`), and nothing else fails | The identity has no `s3:ListBucket`, so S3 answers 403 for a key that holds nothing. Batches are archived, and a replay stores a second copy. Grant it on the bucket itself, not on its keys ([policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy)). |
 | The log says `source commits keep failing or do not answer` | The batches are archived and verified, but the source does not take the commit. Kafka: the group coordinator is gone, or the principal may not commit for the group. They stay `VERIFIED` and are tried again after each pass. While they fail, a pass waits for one or two of them, about 45 s each, and then reads on. |
 | `vtop_source_read_errors_total` rising, or `process-once` prints `source(s) could not be read` | A source cannot be read. The WARN line `source read failed; skipping this cycle` names it and the reason. It is tried again on every pass, and the line repeats once a minute. If the line names a directory, the engine cannot list it: let the engine's user read it, or narrow the pattern. [VtopSourceReadErrors](runbooks.md#vtopsourcereaderrors) fires when it lasts 15 minutes. |
 | The log says `source pattern matches no file` or `source pattern no longer matches any file`, or `vtop_source_patterns_empty` is above zero | Nothing is archived for that pattern, and no read fails. The line names the directory: check that it is mounted and spelled right. The engine reads the files when they appear ([runbook](runbooks.md#vtopsourcepatternempty)). |
@@ -71,7 +73,9 @@ entrypoint or the chart prints. Build and library-loading errors are on
 | `vtopctl audit-coverage` exits non-zero | A hole in the archive. See [Scrub and coverage audit](scrub-and-audit.md). For a Kafka partition, [a second engine can bring the records back](#kafka-records-that-are-missing-from-the-archive) while the topic still has them. |
 
 `vtopctl status` and `vtopctl list-batches --json` show where each batch is in
-its lifecycle. `vtopctl replay --batch-id <id>` runs recovery for one batch.
+its lifecycle. `vtopctl replay` runs recovery once, for every batch that is not
+finished, and needs the engine stopped. With `--batch-id <id>` it first prints the
+state of that batch, and then does the same for all of them.
 
 `status` counts the ledger at one instant. `list-batches` prints a large ledger
 as it reads it, 500 rows at a time, newest first: the batches are those of the
