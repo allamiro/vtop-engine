@@ -242,7 +242,9 @@ impl EpochHistoryHealth {
     /// history now, and a break already noted in memory is persisted. A
     /// directory without a mark changes nothing.
     pub(crate) fn attach(&self, marker: BreakMarker, replica: &ReplicaName<'_>) {
-        let persisted = marker.read();
+        // Read again, for a mark set since the journal was opened. If that
+        // fails, the open's answer stands: it could read the mark.
+        let persisted = marker.read().unwrap_or_else(|_| marker.at_open.clone());
         *self
             .marker
             .lock()
@@ -553,6 +555,8 @@ impl EpochHistoryHealth {
 pub struct BreakMarker {
     env: Env,
     path: PathBuf,
+    /// What the mark said when the journal was opened.
+    at_open: Option<String>,
 }
 
 impl std::fmt::Debug for BreakMarker {
@@ -570,6 +574,7 @@ impl BreakMarker {
         Self {
             env: env.clone(),
             path: break_path(journal_path.as_ref()),
+            at_open: None,
         }
     }
 
@@ -577,23 +582,18 @@ impl BreakMarker {
         &self.path
     }
 
-    /// The persisted message, if a mark is on disk. A mark that exists but
-    /// cannot be read still counts - the safe reading of a mark is "broken".
-    pub fn read(&self) -> Option<String> {
-        match self.env.storage.exists(&self.path) {
-            Ok(false) => None,
-            Ok(true) => Some(match self.env.storage.read(&self.path) {
-                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(error) => format!(
-                    "(the mark at {} exists but could not be read: {error})",
-                    self.path.display()
-                ),
-            }),
-            Err(error) => Some(format!(
-                "(whether a mark exists at {} could not be read: {error})",
-                self.path.display()
-            )),
+    /// The persisted message, if a mark is on disk.
+    ///
+    /// A read that FAILS is an error (#727): it says neither that the history
+    /// is broken nor that it is whole. A leader that took it for broken would
+    /// have no history to hold against its followers.
+    pub fn read(&self) -> BrokerResult<Option<String>> {
+        let failed = |source| FencingEpochJournal::io(&self.path, source);
+        if !self.env.storage.exists(&self.path).map_err(failed)? {
+            return Ok(None);
         }
+        let bytes = self.env.storage.read(&self.path).map_err(failed)?;
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
     }
 
     fn write(&self, reason: &str) -> BrokerResult<()> {
@@ -900,6 +900,8 @@ pub struct FencingEpochJournal {
     dispute_gate: bool,
     /// The kept-dispute record beside this journal (#635).
     kept_dispute: KeptDisputeFile,
+    /// The mark of a broken history beside this journal (#881).
+    break_marker: BreakMarker,
 }
 
 impl FencingEpochJournal {
@@ -944,6 +946,8 @@ impl FencingEpochJournal {
 
     fn open_over(env: &Env, path: impl AsRef<Path>, left: LeftWhole) -> BrokerResult<Self> {
         let path = path.as_ref().to_path_buf();
+        let mut break_marker = BreakMarker::beside(env, &path);
+        break_marker.at_open = break_marker.read()?;
         let mut file = env
             .storage
             .open(&path, OpenMode::CreateAppend)
@@ -1003,7 +1007,7 @@ impl FencingEpochJournal {
             }
             // Two sidecars, each with its own name and magic: the leader
             // lineage (#640) and the kept dispute (#635).
-            let lineage = read_lineage(env, &lineage_path(&path));
+            let lineage = read_lineage(env, &lineage_path(&path))?;
             let kept_dispute = KeptDisputeFile::open_in(
                 env,
                 crate::kept_dispute::sidecar_path(&path),
@@ -1023,6 +1027,7 @@ impl FencingEpochJournal {
                 confirmed: created.is_ok(),
                 dispute_gate: false,
                 kept_dispute,
+                break_marker,
             });
         }
         // Bounded BEFORE allocating. The length comes off a file this process
@@ -1116,7 +1121,7 @@ impl FencingEpochJournal {
         }
         file.seek(SeekFrom::End(0))
             .map_err(|source| Self::io(&path, source))?;
-        let lineage = read_lineage(env, &lineage_path(&path));
+        let lineage = read_lineage(env, &lineage_path(&path))?;
         let kept_dispute =
             KeptDisputeFile::open_in(env, crate::kept_dispute::sidecar_path(&path), left.dispute)?;
         let mut journal = Self {
@@ -1133,6 +1138,7 @@ impl FencingEpochJournal {
             confirmed: left.journal,
             dispute_gate,
             kept_dispute,
+            break_marker,
         };
         // A raised gate with no record is a crash between clearing the record
         // and lowering the gate (#643 review). Lowered here, by every open,
@@ -2071,7 +2077,7 @@ impl FencingEpochJournal {
 
     /// The broken-history mark beside this journal (#881).
     pub fn break_marker(&self) -> BreakMarker {
-        BreakMarker::beside(&self.env, &self.path)
+        self.break_marker.clone()
     }
 
     /// The kept dispute recorded beside this journal, if any (#635). Read
@@ -2283,17 +2289,14 @@ fn encode_lineage(lineage: &LeaderLineage) -> Vec<u8> {
 /// That is the attribution this replica used before #640: losing the sidecar
 /// can cost a later election an Unknown answer, and misreading it is the only
 /// direction that could do worse.
-fn read_lineage(env: &Env, path: &Path) -> Option<LeaderLineage> {
-    match env.storage.exists(path) {
-        Ok(true) => {}
-        Ok(false) => return None,
-        Err(error) => {
-            eprintln!(
-                "leader-lineage sidecar {} could not be probed ({error}); following without it",
-                path.display()
-            );
-            return None;
-        }
+///
+/// A read that FAILS is an error (#727), as it is for the journal this belongs
+/// to. The lineage is still on the disk then, and what is filed without it
+/// stays mislabelled until the replica is repaired.
+fn read_lineage(env: &Env, path: &Path) -> BrokerResult<Option<LeaderLineage>> {
+    let failed = |source| FencingEpochJournal::io(path, source);
+    if !env.storage.exists(path).map_err(failed)? {
+        return Ok(None);
     }
     // Bounded BEFORE it is read (#648 review), as the journal is: the length
     // comes off a file a crash or a damaged disk may have left any size, and
@@ -2308,26 +2311,19 @@ fn read_lineage(env: &Env, path: &Path) -> Option<LeaderLineage> {
         file.read_exact(&mut bytes)?;
         Ok(Ok(bytes))
     });
-    let bytes = match read {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(len)) => {
+    let bytes = match read.map_err(failed)? {
+        Ok(bytes) => bytes,
+        Err(len) => {
             eprintln!(
                 "leader-lineage sidecar {} is {len} bytes, past the {MAX_LINEAGE_BYTES} of the \
                  largest lineage; following without it, as before #640",
                 path.display()
             );
-            return None;
-        }
-        Err(error) => {
-            eprintln!(
-                "leader-lineage sidecar {} could not be read ({error}); following without it",
-                path.display()
-            );
-            return None;
+            return Ok(None);
         }
     };
     if bytes.is_empty() {
-        return None;
+        return Ok(None);
     }
     let decoded = decode_lineage(&bytes);
     if let Err(reason) = &decoded {
@@ -2336,7 +2332,7 @@ fn read_lineage(env: &Env, path: &Path) -> Option<LeaderLineage> {
             path.display()
         );
     }
-    decoded.ok()
+    Ok(decoded.ok())
 }
 
 fn decode_lineage(bytes: &[u8]) -> Result<LeaderLineage, String> {
@@ -2805,7 +2801,7 @@ mod tests {
         let journal = journal(&dir);
         let marker = journal.break_marker();
         assert_eq!(marker.path(), dir.path().join("fencing-epochs.broken"));
-        assert_eq!(marker.read(), None);
+        assert_eq!(marker.read().unwrap(), None);
 
         let healthy = EpochHistoryHealth::new();
         healthy.attach(marker.clone(), &name);
@@ -2818,7 +2814,7 @@ mod tests {
 
         healthy.mark(&name, "a test", None);
         assert!(healthy.mark_is_durable());
-        let written = marker.read().expect("the mark is on disk");
+        let written = marker.read().unwrap().expect("the mark is on disk");
         assert_eq!(Some(written.clone()), healthy.reason());
 
         let restarted = EpochHistoryHealth::new();
@@ -2827,10 +2823,58 @@ mod tests {
         assert_eq!(restarted.reason(), Some(written));
 
         marker.clear().unwrap();
-        assert_eq!(marker.read(), None);
+        assert_eq!(marker.read().unwrap(), None);
         let repaired = EpochHistoryHealth::new();
         repaired.attach(journal.break_marker(), &name);
         assert!(!repaired.is_broken());
+    }
+
+    /// Any operation of an open and an attach fails once: the journal does
+    /// not open, or the history is broken exactly if the mark on the disk says
+    /// so, and for the reason it gives.
+    #[test]
+    fn a_break_mark_that_cannot_be_read_is_not_a_reason() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        let name = ReplicaName {
+            node_id: uuid::Uuid::from_u128(0xA1),
+            topic: "events.v1",
+            range_id: uuid::Uuid::from_u128(0xC1),
+        };
+        for mark in [None, Some("why")] {
+            let sim = SimStorage::new();
+            sim.create_dir_all(Path::new("/node"));
+            let attached = |env: &Env| {
+                let journal = FencingEpochJournal::open_in(env, "/node/fencing-epochs")?;
+                let health = EpochHistoryHealth::new();
+                health.attach(journal.break_marker(), &name);
+                BrokerResult::Ok(health.reason())
+            };
+            attached(&sim.env(1)).unwrap();
+            if let Some(reason) = mark {
+                let marker = BreakMarker::beside(&sim.env(1), "/node/fencing-epochs");
+                marker.write(reason).unwrap();
+            }
+            let disk = sim.snapshot();
+            sim.restore(&disk);
+            assert_eq!(attached(&sim.env(1)).unwrap().as_deref(), mark);
+            let mut refused = 0;
+            for entry in sim.trace() {
+                sim.restore(&disk);
+                sim.set_fault(FaultPlan::FailOp {
+                    op: entry.index,
+                    kind: std::io::ErrorKind::Other,
+                });
+                match attached(&sim.env(1)) {
+                    Ok(reason) => assert_eq!(reason.as_deref(), mark, "failed: {entry:?}"),
+                    Err(error) => {
+                        let named = entry.path.to_string_lossy().into_owned();
+                        assert!(error.to_string().contains(&named), "{entry:?}: {error}");
+                        refused += usize::from(named.ends_with(".broken"));
+                    }
+                }
+            }
+            assert_eq!(refused, 1 + usize::from(mark.is_some()), "{mark:?}");
+        }
     }
 
     /// #881: only the first break is reported, with what to do, and the
@@ -3350,14 +3394,18 @@ mod tests {
             install_transferred_history(&Env::real(), &path, &starts(&[(1, 0), (2, 300)]), 500);
         assert!(refused.is_err());
         assert_eq!(
-            marker.read().as_deref(),
+            marker.read().unwrap().as_deref(),
             Some("a test break"),
             "a refused source does not repair the directory"
         );
 
         install_transferred_history(&Env::real(), &path, &starts(&[(1, 0), (2, 250)]), 500)
             .expect("the same history installs");
-        assert_eq!(marker.read(), None, "a complete install clears the mark");
+        assert_eq!(
+            marker.read().unwrap(),
+            None,
+            "a complete install clears the mark"
+        );
     }
 
     /// A conflicting prior install — same epoch, different start — must fail
@@ -4030,6 +4078,46 @@ mod tests {
                 "{what}: the journal itself is untouched"
             );
         }
+    }
+
+    /// Any operation of an open fails once: the journal does not open, or it
+    /// opens with all it had. A lineage taken for absent would leave what is
+    /// filed next mislabelled.
+    #[test]
+    fn an_open_whose_read_fails_does_not_lose_the_lineage() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new("/node"));
+        let open = |env: &Env| FencingEpochJournal::open_in(env, "/node/fencing-epochs");
+        let mut j = open(&sim.env(1)).unwrap();
+        j.record(18, 0).unwrap();
+        assert!(j
+            .take_leader_lineage(20, &starts(&[(18, 0), (20, 10)]), 5, 0)
+            .unwrap());
+        drop(j);
+        let disk = sim.snapshot();
+        sim.restore(&disk);
+        drop(open(&sim.env(1)).unwrap());
+        let mut refused = 0;
+        for entry in sim.trace() {
+            sim.restore(&disk);
+            sim.set_fault(FaultPlan::FailOp {
+                op: entry.index,
+                kind: std::io::ErrorKind::Other,
+            });
+            match open(&sim.env(1)) {
+                Ok(j) => {
+                    assert_eq!(j.leader_lineage_epoch(), Some(20), "failed: {entry:?}");
+                    assert_eq!(j.entries(), starts(&[(18, 0)]).as_slice(), "{entry:?}");
+                }
+                Err(error) => {
+                    refused += 1;
+                    let named = entry.path.to_string_lossy().into_owned();
+                    assert!(error.to_string().contains(&named), "{entry:?}: {error}");
+                }
+            }
+        }
+        assert!(refused > 0);
     }
 
     /// A journal written while following is the same v1 file an older

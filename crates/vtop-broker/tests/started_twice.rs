@@ -345,7 +345,7 @@ fn follower_on(
     range: &RangeIdentity,
     meta: &MetaFencingEpoch,
 ) -> Arc<InProcessFollower> {
-    let mark = CommittedFloorFile::open(dir.join("committed-floor"));
+    let mark = CommittedFloorFile::open(dir.join("committed-floor")).unwrap();
     let follower = InProcessFollower::new(
         node,
         log,

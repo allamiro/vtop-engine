@@ -589,7 +589,8 @@ fn follower_over(
     set: SegmentSet,
     meta: &MetaFencingEpoch,
 ) -> Result<InProcessFollower, String> {
-    let floor = CommittedFloorFile::open_in(env, format!("{DIR}/committed-floor"));
+    let floor = CommittedFloorFile::open_in(env, format!("{DIR}/committed-floor"))
+        .map_err(|e| e.to_string())?;
     let node = InProcessFollower::new(
         FOLLOWER,
         set,

@@ -210,7 +210,7 @@ impl Node {
     }
 
     fn floor(&self) -> CommittedFloorFile {
-        CommittedFloorFile::open(self.dir.path().join("committed-floor"))
+        CommittedFloorFile::open(self.dir.path().join("committed-floor")).unwrap()
     }
 
     fn follower(&self) -> Arc<InProcessFollower> {
@@ -1034,6 +1034,11 @@ fn a_leader_that_stops_stores_its_mark() {
         } else {
             assert_eq!(leader.broker.quiesce().unwrap(), 1, "a leader that {case}");
             drop(leader);
+        }
+        if case == "cannot store" {
+            // A mark that cannot be read is an error, not an absent one.
+            assert!(CommittedFloorFile::open(&floor).is_err());
+            std::fs::remove_dir(&floor).unwrap();
         }
         assert_eq!(
             cluster.nodes[A].floor().floor(),

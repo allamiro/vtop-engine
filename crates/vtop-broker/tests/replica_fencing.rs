@@ -145,7 +145,7 @@ fn follower_via_the_real_open_path(
     meta: &MetaFencingEpoch,
     segment: impl Into<SegmentSet>,
 ) -> Arc<InProcessFollower> {
-    let committed_floor = CommittedFloorFile::open(dir.path().join("committed-floor"));
+    let committed_floor = CommittedFloorFile::open(dir.path().join("committed-floor")).unwrap();
     let node = Arc::new(
         InProcessFollower::new(
             FOLLOWER,
@@ -1002,6 +1002,7 @@ fn a_dispute_record_below_the_committed_mark_is_discarded_at_open() {
     // The mark this replica learned moved to 7 after the record was
     // written: the record from 5 now starts below it.
     CommittedFloorFile::open(dir.path().join("committed-floor"))
+        .unwrap()
         .save(7)
         .unwrap();
 
@@ -1851,7 +1852,9 @@ fn a_restarted_follower_still_refuses_to_discard_what_it_acknowledged() {
         node.set_fencing_epoch_journal(
             FencingEpochJournal::open(dir.path().join("fencing-epochs")).unwrap(),
         );
-        node.set_committed_floor(CommittedFloorFile::open(dir.path().join("committed-floor")));
+        node.set_committed_floor(
+            CommittedFloorFile::open(dir.path().join("committed-floor")).unwrap(),
+        );
         for offset in 0..10 {
             node.apply_append(&append_request(&range, OLD_EPOCH, OLD_LEADER, offset))
                 .unwrap();
@@ -2046,7 +2049,9 @@ fn a_reopened_followers_retention_floor_starts_at_the_persisted_value_not_zero()
         node.set_fencing_epoch_journal(
             FencingEpochJournal::open(dir.path().join("fencing-epochs")).unwrap(),
         );
-        node.set_committed_floor(CommittedFloorFile::open(dir.path().join("committed-floor")));
+        node.set_committed_floor(
+            CommittedFloorFile::open(dir.path().join("committed-floor")).unwrap(),
+        );
         for offset in 0..40 {
             node.apply_append(&append_request(&range, OLD_EPOCH, OLD_LEADER, offset))
                 .unwrap();
@@ -2167,7 +2172,7 @@ fn the_first_hwm_arms_the_floor_and_later_frames_wait_for_the_barrier() {
     node.set_fencing_epoch_journal(
         FencingEpochJournal::open(dir.path().join("fencing-epochs")).unwrap(),
     );
-    node.set_committed_floor(CommittedFloorFile::open(&floor_path));
+    node.set_committed_floor(CommittedFloorFile::open(&floor_path).unwrap());
     let batch = |base: u64| {
         [
             append_request(&range, OLD_EPOCH, OLD_LEADER, base),
@@ -2177,7 +2182,7 @@ fn the_first_hwm_arms_the_floor_and_later_frames_wait_for_the_barrier() {
 
     node.apply_append_batch(&batch(0)).expect("first batch");
     assert_eq!(
-        CommittedFloorFile::open(&floor_path).floor(),
+        CommittedFloorFile::open(&floor_path).unwrap().floor(),
         0,
         "no HWM has been observed yet; a barrier with nothing to protect saves nothing"
     );
@@ -2188,7 +2193,7 @@ fn the_first_hwm_arms_the_floor_and_later_frames_wait_for_the_barrier() {
     })
     .unwrap();
     assert_eq!(
-        CommittedFloorFile::open(&floor_path).floor(),
+        CommittedFloorFile::open(&floor_path).unwrap().floor(),
         2,
         "the FIRST observed HWM must arm the floor immediately: unarmed plus a crash \
          before the next barrier would recover nothing, the exact window the file \
@@ -2203,7 +2208,7 @@ fn the_first_hwm_arms_the_floor_and_later_frames_wait_for_the_barrier() {
     })
     .unwrap();
     assert_eq!(
-        CommittedFloorFile::open(&floor_path).floor(),
+        CommittedFloorFile::open(&floor_path).unwrap().floor(),
         2,
         "a LATER frame must not do floor I/O — the guard is already armed, and the \
          dispatch loop carrying the frame also carries append frames"
@@ -2211,7 +2216,7 @@ fn the_first_hwm_arms_the_floor_and_later_frames_wait_for_the_barrier() {
 
     node.apply_append_batch(&batch(4)).expect("third batch");
     assert_eq!(
-        CommittedFloorFile::open(&floor_path).floor(),
+        CommittedFloorFile::open(&floor_path).unwrap().floor(),
         4,
         "the commit barrier is where a sharpened floor becomes durable — one write per \
          batch, and only when it advanced"
@@ -2225,7 +2230,7 @@ fn the_first_hwm_arms_the_floor_and_later_frames_wait_for_the_barrier() {
     .unwrap();
     node.quiesce().expect("orderly shutdown");
     assert_eq!(
-        CommittedFloorFile::open(&floor_path).floor(),
+        CommittedFloorFile::open(&floor_path).unwrap().floor(),
         6,
         "quiesce persists the quiet tail the last commit barrier could not see"
     );
