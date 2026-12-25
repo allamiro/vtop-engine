@@ -424,7 +424,8 @@ pub struct Metrics {
     /// Patterns of a source type that match no file at the last listing. The
     /// WARN line names the pattern, never a label. Under
     /// `delete_after_commit` an empty pattern is normal, and counts only when
-    /// its directory is gone too.
+    /// its directory is gone too. For `kafka` it is 1 while no topic is there
+    /// to read.
     pub source_patterns_empty: IntGaugeVec,
 
     /// Files of a source type whose last line has no newline and has not
@@ -436,8 +437,9 @@ pub struct Metrics {
     /// the source did about them (#675), by `event`: `no_partitions` (a topic
     /// listed without partitions), `lookup_failed`, `grew`,
     /// `new_partition_from_beginning`, `start_deferred` (where a partition
-    /// starts could not be established; asked again), `pinned_before_renewal`
-    /// and `recreated_or_truncated`. The last one is the one to alert on: the
+    /// starts could not be established; asked again), `pinned_before_renewal`,
+    /// `not_listed` (a topic the brokers no longer list) and
+    /// `recreated_or_truncated`. The last one is the one to alert on: the
     /// ledger cannot tell a recreated topic from the old one. And, once per
     /// topic, what its records have that the archive does not keep:
     /// `not_kept_null`, `not_kept_newline`, `not_kept_key` and
@@ -682,7 +684,7 @@ impl Metrics {
         let source_patterns_empty = IntGaugeVec::new(
             Opts::new(
                 "source_patterns_empty",
-                "Patterns of the file or syslog_spool source that match no file at the last listing, so nothing is archived for them; with delete_after_commit only those whose directory is gone (the WARN line names the pattern)",
+                "Patterns of the file or syslog_spool source that match no file at the last listing, so nothing is archived for them; with delete_after_commit only those whose directory is gone (the WARN line names the pattern). For kafka 1 while no topic is there to read",
             ),
             &["source_type"],
         )?;
@@ -702,7 +704,7 @@ impl Metrics {
         )?;
         let kafka_partition_events_total = cv(
             "kafka_partition_events_total",
-            "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, pinned_before_renewal, recreated_or_truncated; and, once per topic, what its records have that the archive does not keep: not_kept_null, not_kept_newline, not_kept_key, not_kept_headers",
+            "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, pinned_before_renewal, not_listed, recreated_or_truncated; and, once per topic, what its records have that the archive does not keep: not_kept_null, not_kept_newline, not_kept_key, not_kept_headers",
             vec!["event"],
         )?;
         let audit_events_total = cv(

@@ -27,7 +27,7 @@ pub(crate) struct Matched {
 
 /// A line to log about one pattern.
 #[derive(Debug, PartialEq, Eq)]
-enum Line {
+pub(crate) enum Line {
     NeverMatched,
     NoLongerMatches,
     MatchesAgain,
@@ -78,7 +78,7 @@ impl Patterns {
         }
     }
 
-    fn next_line(
+    pub(crate) fn next_line(
         &mut self,
         pattern: &str,
         has_files: bool,

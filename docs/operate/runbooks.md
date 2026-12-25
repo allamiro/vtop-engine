@@ -633,12 +633,17 @@ is back.
 
 ## VtopSourcePatternEmpty
 
-**What it means.** A pattern under `paths` has matched no file for 30 minutes.
+**What it means.** A pattern under `paths` has matched no file for 30 minutes, or no
+Kafka topic is there to read.
 Nothing is archived for it. No read fails, because there is nothing to read, so
 no other alert has to fire.
 
 **Which sources it covers.** `file` (whole-file mode too) and `syslog_spool`.
-Kafka topics are not counted here.
+For `kafka` the value is 1 while the brokers list no topic that
+`topic_include_regex` and `topic_exclude_regex` allow. The WARN line is then `no kafka
+topic to read`: check the two patterns, and that the engine's principal may describe
+the topics. One topic of several that goes missing is
+[VtopKafkaTopicNotListed](#vtopkafkatopicnotlisted).
 
 **What the engine already did.** It looks again on every pass and reads what
 appears. It goes on with the other patterns.
@@ -667,6 +672,42 @@ instance, or leave the pattern out until it is needed.
 **What it does not see.** With `delete_after_commit` an empty directory is the
 normal state, so only a directory that is gone counts. An empty mount point is
 then not noticed. Two patterns that match the same files both count as matched.
+
+## VtopKafkaTopicNotListed
+
+**What it means.** A topic this engine reads has been missing from the brokers'
+list for a minute. It was deleted, or the engine's principal may no longer describe
+it. For a listing of all topics the brokers do not tell the two apart: they leave
+the topic out.
+
+**Which sources it covers.** `kafka` only. For files and spools see
+[VtopSourcePatternEmpty](#vtopsourcepatternempty).
+
+**What the engine already did.** It goes on with the other topics. The WARN line `the
+brokers no longer list kafka topic(s) this engine reads` names what is missing, ten
+at most. It asks again on every pass, and an INFO line says when a topic is back.
+
+**What to check.** Ask with a principal that may see everything:
+
+```bash
+kafka-topics.sh --bootstrap-server BROKER --describe --topic TOPIC
+kafka-acls.sh --bootstrap-server BROKER --list --topic TOPIC
+```
+
+**What to do.**
+
+- **The topic exists.** Give the engine's principal `Describe` and `Read` on it again.
+  The engine goes on where it was, without a restart. Do it before the topic's
+  retention removes the records that were not read.
+- **The topic was deleted on purpose.** Nothing. What the engine had not read by then
+  is not in the archive.
+
+**When it is safe to ignore.** Where topics are created and deleted all the time.
+Exclude those topics with `topic_exclude_regex`, or silence the alert.
+
+**After a restart** the engine compares the first list with its ledger, and names the
+topics that the ledger has and the brokers do not list. That line comes at every
+start and does not raise this alert. It ends when the topic is excluded.
 
 ## VtopKafkaTopicRecreated
 
