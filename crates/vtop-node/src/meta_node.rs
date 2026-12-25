@@ -13,6 +13,7 @@ use vtop_meta::{
     start_meta_node, AdminHandler, AdminServer, MetaNodeId, MetaNodeTimers, PeerDirectory,
     PeerRpcHandler, PeerServer,
 };
+use vtop_observe::certificates::Plane;
 
 /// Run a metadata node that owns its own observability endpoint.
 pub async fn run(
@@ -125,11 +126,17 @@ pub(crate) async fn serve_on(
     // not after it has sent peer RPCs it can never expose an admin endpoint
     // for.
     let peer_material = match config.peer_transport {
-        PlaneTransport::Tls => Some(tls::meta_material(config.tls_for("peer")?)?),
+        PlaneTransport::Tls => Some(tls::meta_material(
+            Plane::MetaPeer,
+            config.tls_for("peer")?,
+        )?),
         PlaneTransport::Plaintext | PlaneTransport::PlaintextOnAnyInterface => None,
     };
     let admin_material = match config.admin_transport {
-        PlaneTransport::Tls => Some(tls::meta_material(config.tls_for("admin")?)?),
+        PlaneTransport::Tls => Some(tls::meta_material(
+            Plane::MetaAdmin,
+            config.tls_for("admin")?,
+        )?),
         PlaneTransport::Plaintext | PlaneTransport::PlaintextOnAnyInterface => None,
     };
     // And a policy the admin plane could never enforce (review): refused
@@ -203,7 +210,7 @@ pub(crate) async fn serve_on(
     let peer_handler = Arc::clone(&node.peer_handler) as Arc<dyn PeerRpcHandler>;
     let peer_server = match config.peer_transport {
         PlaneTransport::Tls => PeerServer::new(
-            tls::meta_material(config.tls_for("peer")?)?,
+            tls::meta_material(Plane::MetaPeer, config.tls_for("peer")?)?,
             MetaNodeId(config.node_id),
             peer_handler,
         )

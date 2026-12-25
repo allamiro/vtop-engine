@@ -39,6 +39,7 @@ use vtop_log::{
     ActiveSegment, KeyRange, RangeLineage, RecoveryReport, SegmentConfig, SegmentDescriptor,
     SegmentSet, UnprovenRoll,
 };
+use vtop_observe::certificates::Plane;
 use vtop_protocol::RangeIdentity;
 
 pub const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
@@ -263,7 +264,10 @@ fn lease_admin_client(
     // when ANY of them needs it (review) — a tier migrated one node at a time
     // is mixed for the duration, and the leader may be on either side.
     if lease.needs_tls() {
-        vtop_meta::AdminClient::with_candidates(tls::meta_material(lease.tls_paths()?)?, candidates)
+        vtop_meta::AdminClient::with_candidates(
+            tls::meta_material(Plane::LeaseAdmin, lease.tls_paths()?)?,
+            candidates,
+        )
     } else {
         vtop_meta::AdminClient::plaintext(candidates)
     }
@@ -4829,6 +4833,8 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
     }
 }
 
+#[cfg(test)]
+mod certificate_tests;
 #[cfg(test)]
 mod inherited_report_tests;
 #[cfg(test)]

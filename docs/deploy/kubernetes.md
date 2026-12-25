@@ -61,6 +61,40 @@ holding:
 [`scripts/live-chaos/gen-certs.sh`](../../scripts/live-chaos/gen-certs.sh)
 shows how to mint them (ECDSA P-256).
 
+#### Renew the TLS Secrets
+
+A pod reads its certificates when it starts. After you change a Secret, restart
+the pods. With `deployment.mode: colocated`, the default, there is one StatefulSet,
+and each restart renews both roles:
+
+```bash
+kubectl -n vtop rollout restart statefulset/<fullname>
+kubectl -n vtop rollout status statefulset/<fullname>
+```
+
+With `deployment.mode: separated` there are two. While no certificate has ended,
+the metadata tier goes first:
+
+```bash
+kubectl -n vtop rollout restart statefulset/<fullname>-meta
+kubectl -n vtop rollout status statefulset/<fullname>-meta
+kubectl -n vtop rollout restart statefulset/<fullname>-data
+```
+
+The rollout waits for `/readyz`, not for a replaced node to catch up. To check
+each one, step it with `rollingUpdate.partition`
+([Upgrade the metadata tier](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
+If certificates have ended already, do not use these commands: they can stop ranges
+that still work, or wait for a pod that cannot catch up. Follow the last steps of
+[Renew the certificates in time](cluster-plane.md#renew-the-certificates-in-time)
+instead, for `colocated` its three steps for the data nodes, and restart the pods
+one by one with `kubectl -n vtop delete pod <name>`.
+
+For a new CA, put both CAs into `ca.pem` and restart everything before any
+certificate comes from the new one:
+[Renew the certificates in time](cluster-plane.md#renew-the-certificates-in-time)
+has the order and the reasons.
+
 ## Steps
 
 1. **Create the Secrets**, for example:

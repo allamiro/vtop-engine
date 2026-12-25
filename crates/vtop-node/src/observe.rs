@@ -156,6 +156,10 @@ impl NodeObservability {
         // The audit trail's counters (#694), at 0 from the first scrape.
         vtop_observe::audit::register_counters(&registry)
             .map_err(|error| format!("register audit counters: {error}"))?;
+        // When each loaded certificate ends (#727). For the process, like the
+        // two above: the roles load them where they need them.
+        vtop_observe::certificates::register(&registry)
+            .map_err(|error| format!("register certificate end dates: {error}"))?;
         let connection_limits = ConnectionLimits::default();
         registry
             .register(Box::new(ConnectionLimitCollector::new(Arc::clone(
@@ -4720,8 +4724,9 @@ mod tests {
         // "signal" (traces, metrics) labels the OpenTelemetry exporter's
         // own counters (#683); its "reason" is already here. "phase" has
         // three values, the produce path's (#752), and "operation" three, what
-        // a replica's storage can refuse (#727).
-        const BOUNDED: [&str; 11] = [
+        // a replica's storage can refuse (#727). "plane" and "part" name a
+        // node's TLS files, six planes with two files each (#727).
+        const BOUNDED: [&str; 13] = [
             "role",
             "node_id",
             "state",
@@ -4733,6 +4738,8 @@ mod tests {
             "signal",
             "phase",
             "operation",
+            "plane",
+            "part",
         ];
         let observability = NodeObservability::new("data", "abc").unwrap();
         let report = RecoveryReport {

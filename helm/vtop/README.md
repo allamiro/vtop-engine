@@ -226,6 +226,11 @@ kubectl create secret generic vtop-meta-tls \
 chart deliberately does not depend on it — it consumes plain Secrets from
 wherever you issue them.
 
+A renewed Secret takes effect when the pods restart, and the chart does not
+restart them: use `kubectl rollout restart` on both StatefulSets. The alerts
+`VtopCertificateEndsSoon` (14 days) and `VtopCertificateEnding` (2 days) follow
+the certificate each pod has loaded.
+
 ### Secrets from an external manager
 
 The chart mounts its TLS Secrets with `defaultMode: 0440`, and
