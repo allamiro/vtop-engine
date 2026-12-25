@@ -378,7 +378,9 @@ Points marked (not tested) were not part of our runs. Example names: topic
    `kafka-consumer-groups.sh --bootstrap-server kafka:9092 --describe --group vtop-repair`.
    Everything up to there is then archived. In our runs we went on until the lag was
    0, with nothing being written to the topic. With a producer running, or with
-   transactions, the lag may never be 0 (not tested). One run reads at most
+   transactions, the lag may never be 0 (not tested). A partition with a transaction that
+   is still open is named: nothing from its first record on is read before it ends
+   ([VtopKafkaTransactionOpen](runbooks.md#vtopkafkatransactionopen)). One run reads at most
    `batching.max_records` records of the topic (default 10,000), so a large topic
    needs a loop; ours took 9 to 17 runs with 20,000. If it exits with an error, stop
    and look at the error first.
