@@ -61,6 +61,25 @@ holding:
 [`scripts/live-chaos/gen-certs.sh`](../../scripts/live-chaos/gen-certs.sh)
 shows how to mint them (ECDSA P-256).
 
+#### Renew the TLS Secrets
+
+A pod reads its certificates when it starts. After you change a Secret, restart
+the pods, the metadata tier first:
+
+```bash
+kubectl -n vtop rollout restart statefulset/<fullname>-meta
+kubectl -n vtop rollout status statefulset/<fullname>-meta
+kubectl -n vtop rollout restart statefulset/<fullname>-data
+```
+
+The rollout waits for `/readyz`, not for a replaced node to catch up. To check
+each one, step it with `rollingUpdate.partition`
+([Upgrade the metadata tier](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
+For a new CA, put both CAs into `ca.pem` and restart everything before any
+certificate comes from the new one:
+[Renew the certificates in time](cluster-plane.md#renew-the-certificates-in-time)
+has the order and the reasons.
+
 ## Steps
 
 1. **Create the Secrets**, for example:

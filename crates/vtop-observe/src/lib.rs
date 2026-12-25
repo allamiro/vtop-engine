@@ -21,6 +21,8 @@
 //! * [`audit`] — the audit trail (#694): one versioned record of every
 //!   command that changes state, on the `vtop::audit` target and an optional
 //!   append-only file.
+//! * [`certificates`] — when the TLS certificates a process has loaded end:
+//!   the gauge and the daily warning (#727).
 //! * [`otel`] — OpenTelemetry export (traces and metrics over OTLP/HTTP, log
 //!   correlation), compiled in and idle until an OTLP endpoint is set (#683).
 //!
@@ -30,6 +32,7 @@
 //! what stops it from growing a dependency on every crate in the workspace.
 
 pub mod audit;
+pub mod certificates;
 pub mod logging;
 pub mod otel;
 pub mod readiness;

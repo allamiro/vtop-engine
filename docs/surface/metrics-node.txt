@@ -90,3 +90,4 @@ vtop_otel_metric_points_dropped_total counter
 vtop_otel_metric_points_exported_total counter
 vtop_otel_spans_dropped_total counter reason
 vtop_otel_spans_exported_total counter
+vtop_tls_certificate_not_after_timestamp_seconds gauge part,plane

@@ -55,6 +55,10 @@
 #   opened_at_delete_window      15m      VtopFileOpenedAtDelete
 #   manifest_auth_window         15m      VtopManifestAuthenticationFailed
 #   audit_failure_window         1h       VtopAuditWriteFailed
+#   certificate_soon             14d      VtopCertificateEndsSoon (the log warns from the same day)
+#   certificate_soon_hold        15m      VtopCertificateEndsSoon
+#   certificate_ending           2d       VtopCertificateEnding (less than this left, or none)
+#   certificate_ending_hold      5m       VtopCertificateEnding
 #   raft_stopped_window          10m      VtopMetaRaftStopped (one scrape in this window is enough)
 #   meta_voter_missing_hold      10m      VtopMetaVoterMissing (a rolling restart of the group fits in it)
 #   log_failing_hold             1m       VtopRangeLogFailing
@@ -568,6 +572,38 @@ groups:
           summary: "{{ $labels.instance }} could not write audit records (sink {{ $labels.sink }})"
           description: "At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed"
+
+      # A TLS certificate that a process has loaded, near its end (#727). A
+      # process goes on with the files it read at its start, so a file that was
+      # renewed on disk does not clear this and a restart does. One alert for
+      # each process and part (its own certificate or a CA it trusts), whatever
+      # the number of planes: they usually share the files, and the WARN in the
+      # log names the file. Certificates that are made for less than 14 days
+      # need a smaller number here.
+      - alert: VtopCertificateEndsSoon
+        expr: |
+          min by (job, namespace, instance, part) (vtop_tls_certificate_not_after_timestamp_seconds) - time() < 14 * 86400
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A TLS certificate loaded by {{ $labels.instance }} ({{ $labels.part }}) has {{ $value | humanizeDuration }} left"
+          description: "Certificates that were made on one day end on one day, and then the whole cluster stops. cert is the certificate this process shows to others: once it has ended, they refuse new connections with it. ca is a CA certificate it accepts others by: VTOP goes on accepting what an ended CA issued, but other programs may not. The process's log names the file and the date. Replace the file and restart one node at a time; a new file alone changes nothing. If the CA changes, every node needs the new CA in its ca file first."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopcertificateendssoon"
+
+      # The same with two days left, or none, and only for the certificate a
+      # process shows: that end stops connections. A CA's own end does not
+      # stop one between VTOP processes.
+      - alert: VtopCertificateEnding
+        expr: |
+          min by (job, namespace, instance) (vtop_tls_certificate_not_after_timestamp_seconds{part="cert"}) - time() < 2 * 86400
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "The TLS certificate of {{ $labels.instance }} ends within 2 days or has ended ({{ $value | humanizeDuration }} left)"
+          description: "Once it has ended, nodes and clients refuse this process when they connect to it, or it to them, for the first time. Metadata nodes do that for every message, so when a majority of them is affected, no lease can be renewed and every range stops taking writes. Who was connected before can go on until one side is restarted, which makes a range look healthy: do not restart anything before its certificate is replaced. Replace the certificate and restart this process now. If many have ended, begin with the metadata nodes."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopcertificateending"
 
       # A metadata voter whose Raft core stopped (#727): any failed write to
       # its log or state, a full disk above all. The node exits on it at once
