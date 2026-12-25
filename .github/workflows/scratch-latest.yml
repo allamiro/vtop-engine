@@ -1,0 +1,131 @@
+name: kafka latest (throwaway)
+on:
+  push:
+    branches: [scratch/kafka-latest-1]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt && rustup default stable
+      - run: cargo fmt --all && git --no-pager diff --exit-code
+      - if: ${{ !cancelled() }}
+        run: bash scripts/check-naming.sh
+  unit:
+    name: vtop-adapters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-adapters --features kafka --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-adapters --features kafka --locked --no-fail-fast
+      - name: two of the new tests on the source before the review
+        if: ${{ !cancelled() }}
+        run: |
+          git fetch --depth 1 origin 3f4f7d2fb4d0245b809718e00bc55e04fe27330e
+          python3 .github/scratch/old_source_new_tests.py 3f4f7d2fb4d0245b809718e00bc55e04fe27330e
+          cargo test -p vtop-adapters --features kafka --locked --no-fail-fast -- under_latest a_start_ 2>&1 | tee old.log || true
+          git checkout HEAD -- crates/vtop-adapters/src/kafka_source.rs
+          grep -E '^test .* FAILED$' old.log | sort > failed.txt
+          cat failed.txt
+          test "$(wc -l < failed.txt)" -eq 2
+          grep -q a_start_the_log_does_not_reach_is_not_used failed.txt
+          grep -q under_latest_a_leader_that_is_away_holds_up_only_its_own_partitions failed.txt
+  kafka:
+    needs: unit
+    name: Kafka source regression suite (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo clippy -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - name: the commands of the upgrade note
+        run: |
+          k() { docker exec "$KAFKA_BROKER_NAME" "/opt/kafka/bin/$1" --bootstrap-server localhost:9092 "${@:2}"; }
+          k kafka-topics.sh --create --topic note --partitions 2 --replication-factor 1
+          printf 'a\nb\nc\nd\n' | docker exec -i "$KAFKA_BROKER_NAME" /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic note
+          k kafka-consumer-groups.sh --group g --topic note:0 --reset-offsets --to-latest --execute
+          k kafka-topics.sh --describe --topic note | tee topic.txt
+          k kafka-consumer-groups.sh --group g --describe | tee group.txt
+          test "$(grep -c 'Partition: ' topic.txt)" -eq 2
+          test "$(grep -cE '^g +note ' group.txt)" -eq 1
+          k kafka-consumer-groups.sh --group g --topic note:1 --reset-offsets --to-latest --execute
+          k kafka-consumer-groups.sh --group g --describe | tee group.txt
+          test "$(grep -cE '^g +note ' group.txt)" -eq 2
+          k kafka-consumer-groups.sh --group g --topic note:1 --reset-offsets --to-earliest --execute
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored
+      - name: the new tests on the source without the change
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout HEAD^^ -- crates/vtop-adapters/src/kafka_source.rs
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-fail-fast -- --ignored under_ 2>&1 | tee without.log || true
+          git checkout HEAD -- crates/vtop-adapters/src/kafka_source.rs
+          grep -E '^test under_latest.* FAILED$' without.log | sort > failed.txt
+          cat failed.txt
+          test "$(wc -l < failed.txt)" -eq 3
+          grep -q 'under_latest_a_partition_added_while_stopped_is_read_from_its_beginning' failed.txt
+          grep -q 'under_latest_a_restart_before_the_first_record_skips_nothing' failed.txt
+          grep -q 'under_latest_records_read_and_not_archived_before_a_kill_are_read_again' failed.txt
+      - name: the Kafka column of the every-source table on SQLite
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --lib --locked -- source_matrix --ignored --nocapture 2>&1 | tee column.log
+          grep -q '^test result: ok. 1 passed' column.log
+      - name: the Kafka column on PostgreSQL
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+          VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+        run: |
+          set -o pipefail
+          python3 .github/scratch/table_on_postgres.py
+          cargo test -p vtop-cli --features postgres --lib --locked -- source_matrix --ignored --nocapture 2>&1 | tee column.log
+          grep -q '^test result: ok. 1 passed' column.log
+          grep -c 'matrix ledger: PostgreSQL' column.log
