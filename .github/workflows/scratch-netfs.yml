@@ -1,0 +1,54 @@
+name: network file systems (throwaway)
+on:
+  push:
+    branches: [scratch/netfs]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  fs:
+    name: ${{ matrix.fs }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [nfs, smb]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: the file system's own packages
+        run: |
+          if [ "${{ matrix.fs }}" = nfs ]; then sudo apt-get install -y nfs-kernel-server nfs-common; else sudo apt-get install -y samba cifs-utils; fi
+          sudo modprobe ${{ matrix.fs == 'nfs' && 'nfsd' || 'cifs' }} || {
+            apt-cache search linux-modules-extra | grep azure | tail -n 5
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe ${{ matrix.fs == 'nfs' && 'nfsd' || 'cifs' }}
+          }
+      - name: mount
+        id: mount
+        run: |
+          sudo mkdir -p /srv/share /mnt/share && sudo chmod 1777 /srv/share
+          if [ "${{ matrix.fs }}" = nfs ]; then
+            echo '/srv/share 127.0.0.1(rw,sync,no_subtree_check,no_root_squash,insecure)' | sudo tee /etc/exports
+            sudo systemctl restart nfs-kernel-server && sudo exportfs -ra
+            sudo mount -t nfs4 -o vers=4.2 127.0.0.1:/srv/share /mnt/share
+          else
+            printf '[global]\nmap to guest = Bad User\nunix extensions = no\n[share]\npath = /srv/share\nread only = no\nguest ok = yes\nforce user = root\n' | sudo tee /etc/samba/smb.conf
+            sudo systemctl restart smbd
+            sudo mount -t cifs -o "guest,vers=3.1.1,uid=$(id -u),gid=$(id -g),file_mode=0777,dir_mode=0777,mfsymlinks" //127.0.0.1/share /mnt/share
+          fi
+          findmnt -t nfs4,cifs /mnt/share; touch /mnt/share/x && rm /mnt/share/x
+      - run: cargo test --locked -p vtop-adapters -p vtop-cli --lib --no-run
+      - name: every source, every fault
+        run: TMPDIR=/mnt/share cargo test --locked -p vtop-cli --lib --no-fail-fast -- source_matrix 2>&1 | tee matrix.log
+      - name: the adapters' tests
+        if: ${{ !cancelled() && steps.mount.outcome == 'success' }}
+        run: TMPDIR=/mnt/share cargo test --locked -p vtop-adapters --lib --no-fail-fast -- file_source syslog_spool 2>&1 | tee adapters.log
+      - name: summary
+        if: ${{ !cancelled() && steps.mount.outcome == 'success' }}
+        run: grep -hE 'FAILED$|^test result' matrix.log adapters.log || true
