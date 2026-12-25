@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::inherited::{FencedHistory, Rival};
+use vtop_broker::replication::beside_the_runtime;
 use vtop_broker::LocalBroker;
 use vtop_meta::command::CommandEnvelope;
 use vtop_meta::transport::{
@@ -776,12 +777,14 @@ impl ReplicaPlaneProbe {
         // next grant or retry re-probes.
         self.lock_histories().clear();
         let mut own_holds = None;
-        let local_committed_offset = match self.view.fence_for_probe(fencing_epoch) {
+        let fenced = beside_the_runtime(|| self.view.fence_for_probe(fencing_epoch));
+        let local_committed_offset = match fenced {
             // The vote arrives FROM the fence — measured inside the same
             // critical section that stopped the log, because a rival
             // adoption right after the fence reopens it (review). Blocking
             // is fine here: promotion is a request handler, not a scrape,
-            // and it is allowed to queue behind an append.
+            // and it is allowed to queue behind an append. It waits beside the
+            // runtime, so that the other tasks go on.
             Ok(offset) => Some(offset),
             Err(reason) => {
                 own_holds = vtop_broker::replication::held_epoch_in(&reason);

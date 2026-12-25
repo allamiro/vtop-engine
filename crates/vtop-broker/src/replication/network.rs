@@ -15,7 +15,7 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
@@ -75,6 +75,19 @@ impl Default for FlowControlConfig {
             max_retransmission_bytes: 8 * 1024 * 1024,
             version: super::version::ReplicaVersionPolicy::default(),
         }
+    }
+}
+
+impl FlowControlConfig {
+    /// How long a session with `unanswered` bytes on the way may be silent,
+    /// or one write may take, before the session is closed and opened again.
+    /// A follower that hangs, or a path that drops packets without a reset,
+    /// never ends the stream by itself, and the kernel takes about 15 minutes
+    /// to give it up. Not a verdict on a slow follower: every answer starts the
+    /// time again, and a slow link gets the time its bytes need.
+    fn silence_allowed(&self, unanswered: usize) -> Duration {
+        const SLOWEST_BYTES_PER_SECOND: f64 = 128.0 * 1024.0;
+        self.ack_timeout * 5 + Duration::from_secs_f64(unanswered as f64 / SLOWEST_BYTES_PER_SECOND)
     }
 }
 
@@ -793,6 +806,60 @@ pub struct ReplicaPeerServer {
     /// How many connections are served at once (#732, R7), as the native
     /// plane caps its sessions.
     limit: Arc<ConnectionLimit>,
+    /// Whose turn it is on this replica's log. Requests that use the log wait
+    /// here, off the runtime's threads: they wait for one lock in the handler
+    /// anyway, and there each would hold a thread. While a disk hangs, the
+    /// leader closes the silent session and opens the next every few seconds,
+    /// and soon no thread was left to answer anything in this process.
+    turn: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// How long a request waits for its turn before its session is closed. The
+/// leader has long given such a session up; without a limit each would keep
+/// its connection slot for as long as the disk hangs.
+const LONGEST_WAIT_FOR_A_TURN: Duration = Duration::from_secs(30);
+
+/// Whether a request takes the replica's log or its fencing state.
+fn uses_the_log(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::ReplicaAppendRequest(_)
+            | Message::ReplicaAppendBatchRequest(_)
+            | Message::CommittedHwmUpdate(_)
+            | Message::ReplicaFenceRequest(_)
+            | Message::ReplicaStatusRequest(_)
+            | Message::ReplicaEpochHistoryRequest(_)
+            | Message::ListSealedSegmentsRequest(_)
+            | Message::FetchSegmentChunkRequest(_)
+            | Message::SealTailRequest(_)
+    )
+}
+
+/// Run `work`, which waits for a disk or for a lock held over a disk's work,
+/// so that the runtime's other tasks go on. A worker thread that hangs in it
+/// takes everything else on it along, and a node with two CPUs has two.
+pub fn beside_the_runtime<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|runtime| runtime.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        // Nobody else's thread, or one that cannot be given up.
+        _ => work(),
+    }
+}
+
+/// Let the kernel find out that the other end of a quiet connection is gone.
+/// A quiet range sends nothing, so a limit on silence would be wrong here, and
+/// a firewall that drops the connection tells neither side.
+fn keep_alive(tcp: &TcpStream) {
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10));
+    if let Err(error) = socket2::SockRef::from(tcp).set_tcp_keepalive(&probes) {
+        warn_rate_limited(
+            "replica-keepalive",
+            &format!("a replica connection goes without TCP keepalive: {error}"),
+        );
+    }
 }
 
 impl ReplicaPeerServer {
@@ -808,6 +875,7 @@ impl ReplicaPeerServer {
             exposure: PlaintextExposure::LoopbackOnly,
             cluster_level: super::version::ClusterFeatureLevel::unknown(),
             limit: Arc::new(ConnectionLimit::replica(DEFAULT_MAX_REPLICA_CONNECTIONS)),
+            turn: Arc::default(),
         })
     }
 
@@ -899,6 +967,7 @@ impl ReplicaPeerServer {
             exposure: PlaintextExposure::LoopbackOnly,
             cluster_level: super::version::ClusterFeatureLevel::unknown(),
             limit: Arc::new(ConnectionLimit::replica(DEFAULT_MAX_REPLICA_CONNECTIONS)),
+            turn: Arc::default(),
         }
     }
 
@@ -978,6 +1047,7 @@ impl ReplicaPeerServer {
                 ) => {
                     let (tcp, peer) = accepted;
                     vtop_meta::transport::no_delay("replica listener", tcp.set_nodelay(true));
+                    keep_alive(&tcp);
                     // Over the cap: closed now, before the handshake, and
                     // counted (#732, R7).
                     let Some(slot) = self.limit.admit(peer) else {
@@ -991,6 +1061,7 @@ impl ReplicaPeerServer {
                         self.cluster_level.clone(),
                     );
                     let limit = Arc::clone(&self.limit);
+                    let turn = Arc::clone(&self.turn);
                     connections.spawn(async move {
                         let _slot = slot;
                         // A session that ends on a protocol refusal is SAID
@@ -998,7 +1069,7 @@ impl ReplicaPeerServer {
                         // missing ack, and without this line nobody sees why.
                         // Ordinary ends — a leader gone, a reset — stay quiet,
                         // as before.
-                        match serve_follower_connection(acceptor, tcp, handler, version, &limit, peer)
+                        match serve_follower_connection(acceptor, tcp, handler, version, &limit, &turn, peer)
                             .await
                         {
                             // A leader gone, a reset: an ordinary end, quiet.
@@ -1049,6 +1120,7 @@ async fn serve_follower_connection(
     handler: Arc<dyn ReplicaPeerHandler>,
     version: super::version::ReplicaVersionPolicy,
     limit: &ConnectionLimit,
+    turn: &tokio::sync::Mutex<()>,
     peer: SocketAddr,
 ) -> BrokerResult<()> {
     // One deadline from accept to the first frame (#732): the connection
@@ -1141,7 +1213,17 @@ async fn serve_follower_connection(
             .map_err(crate::BrokerError::from)?;
             return Err(crate::BrokerError::ReplicaVersion(why));
         }
-        let response = dispatch_replica_frame(handler.as_ref(), peer_id, frame);
+        let my_turn = if uses_the_log(&frame.message) {
+            match timeout(LONGEST_WAIT_FOR_A_TURN, turn.lock()).await {
+                Ok(my_turn) => Some(my_turn),
+                Err(_) => return Ok(()),
+            }
+        } else {
+            None
+        };
+        let response =
+            beside_the_runtime(|| dispatch_replica_frame(handler.as_ref(), peer_id, frame));
+        drop(my_turn);
         if let Some(response) = response {
             write_frame(&mut stream, &response, REPLICA_LIMITS)
                 .await
@@ -1636,6 +1718,7 @@ impl NetworkedReplicaSet {
                 stop_rx,
                 lineage: Arc::clone(&lineage),
                 tenure_start: Arc::clone(&tenure_start),
+                fences_unanswered: AtomicU32::new(0),
             };
             handle.spawn(driver.run());
             channels.push(channel);
@@ -2045,6 +2128,8 @@ struct FollowerDriver {
     lineage: LineageCell,
     /// The replica set's `tenure_start`, for this follower's mark cap.
     tenure_start: Arc<AtomicU64>,
+    /// Fences in a row that this follower took and did not answer: it hangs.
+    fences_unanswered: AtomicU32,
 }
 
 /// A follower driver's view of the published committed mark: the watch
@@ -2138,9 +2223,32 @@ impl FollowerDriver {
                 }
                 SessionOutcome::Disconnected => {
                     self.channel.connected.store(false, Ordering::SeqCst);
-                    sleep(self.flow.reconnect_backoff).await;
+                    let pause = self.pause_before_the_next();
+                    // The stop too: a session that is never established does
+                    // not come to the place that reads it.
+                    tokio::select! {
+                        _ = self.stop_rx.recv() => {
+                            release_pending_catch_up(&mut pending, &self.budget);
+                            return;
+                        }
+                        _ = sleep(pause) => {}
+                    }
                 }
             }
+        }
+    }
+
+    /// The pause before the next session. It grows while the follower takes
+    /// fences and answers none: each holds a thread of a follower from before
+    /// v0.13.0 for as long as its disk hangs.
+    fn pause_before_the_next(&self) -> Duration {
+        const FIRST: Duration = Duration::from_millis(500);
+        const LONGEST: Duration = Duration::from_secs(10);
+        match self.fences_unanswered.load(Ordering::Relaxed) {
+            0 => self.flow.reconnect_backoff,
+            n => (FIRST * (1 << n.min(6)))
+                .min(LONGEST)
+                .max(self.flow.reconnect_backoff),
         }
     }
 
@@ -2299,7 +2407,7 @@ impl FollowerDriver {
                     .collect(),
             }),
         };
-        if write_frame(stream, &frame, REPLICA_LIMITS).await.is_err() {
+        if self.send(stream, &frame, 0).await.is_err() {
             return Err(SessionOutcome::Disconnected);
         }
         let reply = match timeout(
@@ -2309,8 +2417,13 @@ impl FollowerDriver {
         .await
         {
             Ok(Ok(Some(frame))) => frame,
+            Err(_) => {
+                self.fences_unanswered.fetch_add(1, Ordering::Relaxed);
+                return Err(SessionOutcome::Disconnected);
+            }
             _ => return Err(SessionOutcome::Disconnected),
         };
+        self.fences_unanswered.store(0, Ordering::Relaxed);
         if reply.request_id != request_id {
             return Err(SessionOutcome::Disconnected);
         }
@@ -2428,6 +2541,7 @@ impl FollowerDriver {
             Ok(Ok(tcp)) => tcp,
             _ => return SessionOutcome::Disconnected,
         };
+        keep_alive(&tcp);
         let mut stream = match self.connector.as_ref() {
             Some(connector) => {
                 let server_name = match ServerName::try_from(self.config.server_name.clone()) {
@@ -2539,14 +2653,12 @@ impl FollowerDriver {
                 stream_id: 0,
                 message: Message::ReplicaStatusRequest(ReplicaStatusRequest { range }),
             };
-            if write_frame(&mut stream, &status_frame, REPLICA_LIMITS)
-                .await
-                .is_err()
-            {
+            if self.send(&mut stream, &status_frame, 0).await.is_err() {
                 return SessionOutcome::Disconnected;
             }
-            let reply = match read_frame(&mut stream, REPLICA_LIMITS).await {
-                Ok(Some(frame)) => frame,
+            let reply = read_frame(&mut stream, REPLICA_LIMITS);
+            let reply = match timeout(self.flow.silence_allowed(0), reply).await {
+                Ok(Ok(Some(frame))) => frame,
                 _ => return SessionOutcome::Disconnected,
             };
             if reply.request_id != request_id {
@@ -2636,6 +2748,9 @@ impl FollowerDriver {
         let mut mark_sent: Option<(u64, u64)> = None;
         // When an announced mark is next looked after; see `IDLE_MARK_REPEAT`.
         let mut idle_due = tokio::time::Instant::now() + IDLE_MARK_REPEAT;
+        // Since when an answer is due: the last one, or the first frame that
+        // was sent when none was. See `silence_allowed`.
+        let mut answer_due_since: Option<tokio::time::Instant> = None;
 
         loop {
             // Two reasons an open session ends before it writes anything,
@@ -2677,7 +2792,8 @@ impl FollowerDriver {
                     stream_id: 0,
                     message: Message::CommittedHwmUpdate(update),
                 };
-                if write_frame(&mut stream, &frame, REPLICA_LIMITS)
+                if self
+                    .send(&mut stream, &frame, inflight_bytes)
                     .await
                     .is_err()
                 {
@@ -2738,7 +2854,19 @@ impl FollowerDriver {
                 }
             }
 
+            let silent_since = match inflight.is_empty() {
+                true => {
+                    answer_due_since = None;
+                    tokio::time::Instant::now()
+                }
+                false => *answer_due_since.get_or_insert_with(tokio::time::Instant::now),
+            };
+            let silence_allowed = self.flow.silence_allowed(inflight_bytes);
             tokio::select! {
+                // In this order: after a pause of this process an answer and
+                // the end of the wait for it are both there, and the answer
+                // counts. At most a window of answers comes before the rest.
+                biased;
                 _ = self.stop_rx.recv() => {
                     fail_inflight(&mut inflight);
                     return SessionOutcome::Shutdown;
@@ -2753,6 +2881,7 @@ impl FollowerDriver {
                             return SessionOutcome::Disconnected;
                         }
                         Ok(Some(frame)) => {
+                            answer_due_since = None;
                             if handle_response(
                                 frame,
                                 &mut inflight,
@@ -2769,6 +2898,11 @@ impl FollowerDriver {
                             return SessionOutcome::Disconnected;
                         }
                     }
+                }
+                _ = tokio::time::sleep_until(silent_since + silence_allowed), if !inflight.is_empty() => {
+                    self.say_silent(silence_allowed);
+                    requeue_inflight(pending, &mut inflight, retransmission);
+                    return SessionOutcome::Disconnected;
                 }
                 // A new high-water mark. `changed()` yields once per update and
                 // always exposes the newest value, so a burst collapses to a
@@ -3057,6 +3191,7 @@ impl FollowerDriver {
             .first()
             .map(|append| refusal_key(&append.range, self.channel.node_id))
             .unwrap_or_default();
+        let bytes = approx_batch_bytes(&appends);
         let message = if appends.len() == 1 {
             Message::ReplicaAppendRequest(appends.into_iter().next().expect("one append"))
         } else {
@@ -3067,7 +3202,7 @@ impl FollowerDriver {
             stream_id: 0,
             message,
         };
-        if write_frame(stream, &frame, REPLICA_LIMITS).await.is_err() {
+        if self.send(stream, &frame, bytes).await.is_err() {
             return Err(SessionOutcome::Disconnected);
         }
         let reply = match timeout(self.flow.ack_timeout, read_frame(stream, REPLICA_LIMITS)).await {
@@ -3094,6 +3229,37 @@ impl FollowerDriver {
             }
             _ => Err(SessionOutcome::Disconnected),
         }
+    }
+
+    /// Write one frame, for as long as [`FlowControlConfig::silence_allowed`]:
+    /// a peer that no longer reads lets the socket fill, and then the write
+    /// itself never ends. The stream is unusable after an error.
+    async fn send(
+        &self,
+        stream: &mut MaybeTls<TcpStream>,
+        frame: &WireFrame,
+        unanswered: usize,
+    ) -> Result<(), ProtocolError> {
+        let allowed = self.flow.silence_allowed(unanswered);
+        match timeout(allowed, write_frame(stream, frame, REPLICA_LIMITS)).await {
+            Ok(written) => written,
+            Err(_) => {
+                self.say_silent(allowed);
+                Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into())
+            }
+        }
+    }
+
+    fn say_silent(&self, waited: Duration) {
+        warn_rate_limited(
+            &format!("replica-driver-silent {}", self.config.node_id),
+            &format!(
+                "replica {} at {}: nothing came back for {waited:?}, so its stream is closed and \
+                 opened again. The follower hangs (its process or its disk), or the network \
+                 between the nodes drops the connection without closing it",
+                self.config.node_id, self.config.addr
+            ),
+        );
     }
 
     async fn send_replicate(
@@ -3132,7 +3298,8 @@ impl FollowerDriver {
             stream_id: 0,
             message,
         };
-        if let Err(problem) = write_frame(stream, &frame, REPLICA_LIMITS).await {
+        let unanswered = state.inflight_bytes.saturating_add(bytes);
+        if let Err(problem) = self.send(stream, &frame, unanswered).await {
             if catch_up_charged {
                 // The batch never re-entered the buffer; its transferred
                 // charge dies with this session.
@@ -4155,6 +4322,158 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    /// Audit C3, review: a leader closes a session its follower leaves
+    /// without an answer and opens the next. While the follower's disk hangs
+    /// each of them sends a request that needs the log, and each held one of
+    /// the runtime's threads until none was left for anything else. The first
+    /// alone is enough on a node with one CPU.
+    #[test]
+    fn requests_behind_a_hanging_disk_leave_the_threads_to_other_work() {
+        struct Hanging {
+            log: Arc<Mutex<()>>,
+            entered: Arc<AtomicU16>,
+        }
+        impl ReplicaPeerHandler for Hanging {
+            fn node_id(&self) -> Uuid {
+                Uuid::from_u128(1)
+            }
+            fn apply_append(
+                &self,
+                _peer: Option<Uuid>,
+                _: &ReplicaAppendRequest,
+            ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+                unreachable!("no append is sent")
+            }
+            fn apply_append_batch(
+                &self,
+                _peer: Option<Uuid>,
+                _: &[ReplicaAppendRequest],
+            ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+                unreachable!("no append is sent")
+            }
+            fn observe_hwm(
+                &self,
+                _peer: Option<Uuid>,
+                _: &CommittedHwmUpdate,
+            ) -> Result<(), (ErrorCode, String)> {
+                unreachable!("no mark is sent")
+            }
+            fn status(
+                &self,
+                _: &RangeIdentity,
+            ) -> Result<ReplicaStatusResponse, (ErrorCode, String)> {
+                self.entered.fetch_add(1, Ordering::SeqCst);
+                let _log = self.log.lock();
+                Err((ErrorCode::Storage, "the disk is back".to_owned()))
+            }
+        }
+        let log = Arc::new(Mutex::new(()));
+        let entered = Arc::new(AtomicU16::new(0));
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Declared after the runtime, so a failing assertion lets its threads
+        // go before it waits for them.
+        let hangs = log.lock().unwrap();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Hanging {
+            log: Arc::clone(&log),
+            entered: Arc::clone(&entered),
+        };
+        let server = ReplicaPeerServer::plaintext(Uuid::from_u128(1), Arc::new(handler));
+        let (_stop, stopped) = oneshot::channel();
+        runtime.spawn(server.serve(listener, stopped));
+
+        // Sent from outside the runtime, whose threads may all be taken.
+        let client = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut sessions: Vec<TcpStream> = client.block_on(async {
+            let mut sessions = Vec::new();
+            for request_id in 1..=6 {
+                let mut session = TcpStream::connect(addr).await.unwrap();
+                let status = WireFrame {
+                    request_id,
+                    stream_id: 1,
+                    message: Message::ReplicaStatusRequest(vtop_protocol::ReplicaStatusRequest {
+                        range: catch_up_range(),
+                    }),
+                };
+                write_frame(&mut session, &status, REPLICA_LIMITS)
+                    .await
+                    .unwrap();
+                sessions.push(session);
+            }
+            sleep(Duration::from_millis(500)).await;
+            sessions
+        });
+        assert_eq!(entered.load(Ordering::SeqCst), 1, "one at a time");
+        let (done, other_work) = std::sync::mpsc::channel();
+        runtime.spawn(async move { done.send(()) });
+        other_work
+            .recv_timeout(Duration::from_secs(5))
+            .expect("no thread is left for other work");
+
+        // The disk comes back: every one of them is answered.
+        drop(hangs);
+        client.block_on(async {
+            for session in &mut sessions {
+                let answer =
+                    timeout(Duration::from_secs(10), read_frame(session, REPLICA_LIMITS)).await;
+                assert!(matches!(answer, Ok(Ok(Some(_)))), "{answer:?}");
+            }
+        });
+        assert_eq!(entered.load(Ordering::SeqCst), 6);
+    }
+
+    /// A leader that gives its range up ends its streams, also one that waits
+    /// to dial a follower again. That used to be read only in an open session,
+    /// so a stream whose follower was away went on dialing.
+    #[test]
+    fn a_stream_that_waits_to_reconnect_ends_with_its_leader() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        // Nobody listens there once the listener is gone.
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = nobody.local_addr().unwrap();
+        drop(nobody);
+        let follower = NetworkFollowerConfig {
+            node_id: Uuid::from_u128(2),
+            addr,
+            host: None,
+            server_name: "localhost".to_owned(),
+        };
+        let flow = FlowControlConfig {
+            reconnect_backoff: Duration::from_secs(600),
+            ..FlowControlConfig::default()
+        };
+        let set = NetworkedReplicaSet::start_plaintext_on_handle(
+            runtime.handle().clone(),
+            vec![follower],
+            flow,
+            None,
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let alive = || runtime.metrics().num_alive_tasks();
+        assert!(alive() > 0, "the stream waits");
+        drop(set);
+        for _ in 0..500 {
+            if alive() == 0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the stream outlives its leader by more than 5 s");
+    }
+
     /// #294 slice 6: a TLS hello on a plaintext replica plane is refused by
     /// name before the handler is asked anything.
     #[tokio::test]
@@ -4207,6 +4526,7 @@ mod tests {
             Arc::new(Unreached),
             super::super::version::ReplicaVersionPolicy::default(),
             &ConnectionLimit::replica(1),
+            &tokio::sync::Mutex::new(()),
             client.local_addr().unwrap(),
         )
         .await

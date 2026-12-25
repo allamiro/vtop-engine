@@ -27,8 +27,9 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 use vtop_broker::inherited::{InheritedNews, InheritedWait, Rival};
 use vtop_broker::replication::{
-    ClusterCommittedOffset, FlowControlConfig, InProcessFollower, LeaderSegmentTransferHandler,
-    NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler, ReplicaPeerServer, ReplicaSet,
+    beside_the_runtime, ClusterCommittedOffset, FlowControlConfig, InProcessFollower,
+    LeaderSegmentTransferHandler, NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler,
+    ReplicaPeerServer, ReplicaSet,
 };
 use vtop_broker::{
     LocalBroker, MetaFencingEpoch, NativeServer, ProducerEpochJournal, ServerConfig,
@@ -4733,7 +4734,11 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
         // `complete_promotion`, and the ceiling must rise inside the same
         // critical section that forwards — otherwise a completion could
         // slip between the two and serve at an epoch already finished.
-        {
+        //
+        // Beside the runtime, here and in the two below: they wait for the
+        // view's lock, which an append holds over its fsync, and the agent
+        // that calls them on every poll is a task among others.
+        beside_the_runtime(|| {
             let guard = self
                 .target
                 .write()
@@ -4743,7 +4748,7 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
             if let Some(target) = guard.as_ref() {
                 target.demote(fencing_epoch);
             }
-        }
+        });
         let _ = self.verdicts.send(RoleVerdict::Follow);
     }
 
@@ -4756,20 +4761,21 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if *last != Some((fencing_epoch, holder)) {
-            self.view.observe_holder(fencing_epoch, holder);
+            beside_the_runtime(|| self.view.observe_holder(fencing_epoch, holder));
             *last = Some((fencing_epoch, holder));
         }
     }
 
     fn suspend(&self, fencing_epoch: u64) {
-        if let Some(target) = self
-            .target
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .as_ref()
-        {
-            target.suspend(fencing_epoch);
-        }
+        beside_the_runtime(|| {
+            let guard = self
+                .target
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(target) = guard.as_ref() {
+                target.suspend(fencing_epoch);
+            }
+        });
         // Suspension is not a role change and does not raise the finished
         // ceiling: the epoch is still this node's live grant and the agent
         // will retry. The broker is already refusing (the forward above);

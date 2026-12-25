@@ -198,6 +198,16 @@ impl ReplicaPeerHandler for SlowFollower {
     }
 }
 
+/// A follower that stores nothing: `Fenced` is its answer to every append.
+#[derive(Default)]
+struct Fencing {
+    on: AtomicBool,
+    /// Appends that have come in.
+    appends: AtomicU64,
+    /// The answer waits for as long as this is set.
+    no_answer: AtomicBool,
+}
+
 /// Follower 1 behind a gate: while `down`, it refuses appends and
 /// high-water marks as an overloaded replica would, but still answers the
 /// reconnect status probe (#616 review). That pins the order a real
@@ -217,7 +227,7 @@ struct GatedFollower {
     inner: Arc<InProcessFollower>,
     down: Arc<AtomicBool>,
     lose_ack: Arc<AtomicBool>,
-    fencing: Arc<(AtomicBool, AtomicU64)>,
+    fencing: Arc<Fencing>,
 }
 
 impl GatedFollower {
@@ -230,8 +240,11 @@ impl GatedFollower {
 
     fn refuse_append(&self) -> Result<(), (ErrorCode, String)> {
         self.refuse()?;
-        if self.fencing.0.load(Ordering::SeqCst) {
-            self.fencing.1.fetch_add(1, Ordering::SeqCst);
+        if self.fencing.on.load(Ordering::SeqCst) {
+            self.fencing.appends.fetch_add(1, Ordering::SeqCst);
+            while self.fencing.no_answer.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             return Err((ErrorCode::Fenced, "fenced by the test".to_owned()));
         }
         Ok(())
@@ -335,7 +348,7 @@ struct NetworkHarness {
     /// Follower 1's [`GatedFollower::lose_ack`]; only a gated harness reads it.
     follower1_lose_ack: Arc<AtomicBool>,
     /// Follower 1's [`GatedFollower::fencing`]; only a gated harness reads it.
-    follower1_fencing: Arc<(AtomicBool, AtomicU64)>,
+    follower1_fencing: Arc<Fencing>,
 }
 
 fn spawn_follower_server(
@@ -500,7 +513,7 @@ fn harness_below(
     let mut server_abort = Vec::new();
     let mut follower_configs = Vec::new();
     let follower1_lose_ack = Arc::new(AtomicBool::new(false));
-    let follower1_fencing = Arc::new((AtomicBool::new(false), AtomicU64::new(0)));
+    let follower1_fencing = Arc::new(Fencing::default());
 
     for (index, (node_id, cert)) in [(FOLLOWER_1, &f1_cert), (FOLLOWER_2, &f2_cert)]
         .into_iter()
@@ -910,6 +923,47 @@ fn slow_non_quorum_follower_does_not_block_producer() {
     hold.store(false, Ordering::SeqCst);
 }
 
+/// A follower that hangs with its stream open is not counted as connected for
+/// ever: the session is closed after a silence, and the next one brings the
+/// follower what it missed once it answers again.
+#[test]
+fn a_stream_that_no_longer_answers_is_closed_and_opened_again() {
+    let hold = Arc::new(AtomicBool::new(true));
+    let flow = FlowControlConfig {
+        ack_timeout: Duration::from_millis(500),
+        reconnect_backoff: Duration::from_millis(500),
+        ..FlowControlConfig::default()
+    };
+    let hangs = Duration::from_secs(8);
+    let h = harness_with(
+        flow,
+        None,
+        Some((hangs, Arc::clone(&hold))),
+        None,
+        FollowerAddressing::Resolved,
+    );
+    let connected = || h.replica_set.follower_connected(FOLLOWER_2) == Some(true);
+    assert!(await_within(Duration::from_secs(10), connected));
+    let first = produce_ok(&h.leader, h.range.clone(), 0);
+    assert_eq!(first.committed_next_offset, 1);
+    assert!(
+        await_within(hangs * 3 / 4, || {
+            h.replica_set.follower_connected(FOLLOWER_2) == Some(false)
+        }),
+        "a follower that has answered nothing still counts as connected"
+    );
+    // The healthy one kept its stream, and the range its quorum.
+    assert_eq!(h.replica_set.follower_connected(FOLLOWER_1), Some(true));
+    hold.store(false, Ordering::SeqCst);
+    let second = produce_ok(&h.leader, h.range.clone(), 1);
+    assert_eq!(second.committed_next_offset, 2);
+    assert!(
+        await_within(hangs * 2, || h.followers[1].local_committed_offset() == 2),
+        "the follower has {} of 2 records",
+        h.followers[1].local_committed_offset()
+    );
+}
+
 #[test]
 fn quorum_loss_stops_durable_acknowledgements() {
     let h = harness();
@@ -1153,40 +1207,59 @@ fn catch_up_charges_return_to_zero_after_replica_set_shutdown() {
 #[test]
 fn reconnect_catch_up_charges_each_byte_once() {
     let pool = MemoryBudgetPool::new(MemoryBudgetConfig::default()).unwrap();
-    let hold = Arc::new(AtomicBool::new(true));
     let flow = FlowControlConfig {
         reconnect_backoff: Duration::from_millis(20),
         ack_timeout: Duration::from_millis(500),
         ..FlowControlConfig::default()
     };
-    let h = harness_with(
+    let h = harness_with_gate(
         flow,
         None,
-        Some((Duration::from_secs(5), Arc::clone(&hold))),
+        None,
         Some(Arc::clone(&pool)),
         FollowerAddressing::Resolved,
+        Some(Arc::new(AtomicBool::new(false))),
     );
+    // Follower1 takes the batch and does not answer, so that it is on its way
+    // when the stream is closed. When it does answer, it has stored nothing.
+    let follower1 = Arc::clone(&h.follower1_fencing);
+    follower1.no_answer.store(true, Ordering::SeqCst);
+    follower1.on.store(true, Ordering::SeqCst);
     let _ = produce_ok(&h.leader, h.range.clone(), 0);
 
-    // Follower1 committed the batch, so reconnecting it drains its covered
+    // Follower2 committed the batch, so reconnecting it drains its covered
     // buffer entry and releases that charge.
-    assert!(h.replica_set.force_reconnect(FOLLOWER_1));
-    wait_reconnect(&h.replica_set, FOLLOWER_1);
-
-    // What remains charged is follower2's single buffered batch: its apply is
-    // held, so it has not committed and the entry is not covered.
-    let deadline = std::time::Instant::now() + Duration::from_secs(3);
-    while pool.metrics().replica_used_bytes() == 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let baseline = pool.metrics().replica_used_bytes();
-    assert!(baseline > 0, "follower2 must hold one buffered batch");
-
-    // Reconnect follower2: the un-covered batch is re-queued and re-sent. It
-    // must be charged exactly once — the same total as before the reconnect,
-    // not once per buffered copy.
     assert!(h.replica_set.force_reconnect(FOLLOWER_2));
     wait_reconnect(&h.replica_set, FOLLOWER_2);
+
+    // What remains charged is follower1's single buffered batch: it has not
+    // committed it, so the entry is not covered.
+    assert!(
+        await_within(Duration::from_secs(3), || {
+            follower1.appends.load(Ordering::SeqCst) == 1 && pool.metrics().replica_used_bytes() > 0
+        }),
+        "follower1 must leave one buffered batch"
+    );
+    let baseline = pool.metrics().replica_used_bytes();
+
+    // Reconnect follower1: the un-covered batch is re-queued and re-sent. It
+    // must be charged exactly once — the same total as before the reconnect,
+    // not once per buffered copy.
+    assert!(h.replica_set.force_reconnect(FOLLOWER_1));
+    // The next session's fence waits for the append that has no answer yet.
+    assert!(
+        await_within(Duration::from_secs(5), || {
+            h.replica_set.follower_connected(FOLLOWER_1) == Some(false)
+        }),
+        "the stream is closed with the batch on its way"
+    );
+    follower1.no_answer.store(false, Ordering::SeqCst);
+    assert!(
+        await_within(Duration::from_secs(5), || {
+            follower1.appends.load(Ordering::SeqCst) > 1
+        }),
+        "the batch is sent again"
+    );
     // Give the driver room to complete the catch-up re-send.
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
@@ -1194,7 +1267,6 @@ fn reconnect_catch_up_charges_each_byte_once() {
         baseline,
         "reconnect catch-up must not charge the same bytes twice"
     );
-    hold.store(false, Ordering::SeqCst);
 }
 
 /// A leader finds a follower through its NAME, not through the address that
@@ -2257,14 +2329,14 @@ fn a_follower_missing_records_its_new_leader_received_as_a_follower_catches_up_f
     // missing: however often the session is retried, it is never reported
     // connected, not even between two attempts, so the alert on
     // `vtop_broker_follower_connected` can hold (#727).
-    fencing.0.store(true, Ordering::SeqCst);
+    fencing.on.store(true, Ordering::SeqCst);
     returning.adopt_fencing_epoch(epoch);
     down.store(false, Ordering::SeqCst);
     let mut seen_connected = false;
     assert!(
         await_within(Duration::from_secs(10), || {
             seen_connected |= new_set.follower_connected(FOLLOWER_1) != Some(false);
-            fencing.1.load(Ordering::SeqCst) >= 5
+            fencing.appends.load(Ordering::SeqCst) >= 5
         }),
         "the leader must keep retrying the catch-up"
     );
@@ -2273,7 +2345,7 @@ fn a_follower_missing_records_its_new_leader_received_as_a_follower_catches_up_f
         "a follower that refuses its catch-up must not be reported connected"
     );
     assert_eq!(returning.local_committed_offset(), 5);
-    fencing.0.store(false, Ordering::SeqCst);
+    fencing.on.store(false, Ordering::SeqCst);
 
     produce_at(&new_leader, range.clone(), epoch, 10);
     let expected: Vec<String> = (0..11).map(|sequence| format!("v{sequence}")).collect();

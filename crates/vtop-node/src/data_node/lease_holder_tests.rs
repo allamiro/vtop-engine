@@ -365,3 +365,56 @@ fn a_certificate_that_names_another_node_is_reported_at_start() {
     let unnamed = paths("unnamed", "replica".to_owned());
     assert!(foreign_replica_certificate(&unnamed, node_id(ME)).is_some());
 }
+
+/// An append on a disk that hangs holds the lease view's lock. A candidate's
+/// lease agent takes the same lock on every poll. On a node with one CPU that
+/// was the only worker thread, and with it went everything else the process
+/// answers, its metadata member included.
+#[test]
+fn a_candidate_that_waits_for_the_lease_view_leaves_the_threads_to_other_work() {
+    use std::sync::mpsc::channel;
+    type Call = fn(&CandidateLeasePublisher);
+    let calls: [(&str, Call); 3] = [
+        ("demote", |publisher| publisher.demote(2)),
+        ("suspend", |publisher| publisher.suspend(2)),
+        ("observe_holder", |publisher| {
+            publisher.observe_holder(3, node_id(RIVAL))
+        }),
+    ];
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (node, _agent) = Candidate::new(1);
+    for (name, call) in calls {
+        let (held, is_held) = channel();
+        let (release, released) = channel::<()>();
+        let view = node.meta.clone();
+        let append = std::thread::spawn(move || {
+            let _lock = view.hold_for_test();
+            held.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        });
+        is_held.recv().unwrap();
+        let (asks, asked) = channel();
+        let publisher = Arc::clone(&node.publisher);
+        let agent = runtime.spawn(async move {
+            asks.send(()).unwrap();
+            call(&publisher);
+        });
+        asked.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!agent.is_finished(), "{name} waits for the append");
+        let (works, worked) = channel();
+        let other = runtime.spawn(async move { works.send(()).unwrap() });
+        let answered = worked.recv_timeout(Duration::from_secs(10));
+        release.send(()).unwrap();
+        append.join().unwrap();
+        runtime.block_on(async {
+            agent.await.unwrap();
+            other.await.unwrap();
+        });
+        assert!(answered.is_ok(), "{name} held the only worker thread");
+    }
+}
