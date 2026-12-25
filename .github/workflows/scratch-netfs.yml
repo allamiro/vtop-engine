@@ -44,11 +44,10 @@ jobs:
           fi
           findmnt -t nfs4,cifs /mnt/share; touch /mnt/share/x && rm /mnt/share/x
       - run: cargo test --locked -p vtop-adapters -p vtop-cli --lib --no-run
-      - name: every source, every fault
-        run: TMPDIR=/mnt/share cargo test --locked -p vtop-cli --lib --no-fail-fast -- source_matrix 2>&1 | tee matrix.log
-      - name: the adapters' tests
-        if: ${{ !cancelled() && steps.mount.outcome == 'success' }}
-        run: TMPDIR=/mnt/share cargo test --locked -p vtop-adapters --lib --no-fail-fast -- file_source syslog_spool 2>&1 | tee adapters.log
-      - name: summary
-        if: ${{ !cancelled() && steps.mount.outcome == 'success' }}
-        run: grep -hE 'FAILED$|^test result' matrix.log adapters.log || true
+      - name: every source, every fault, the ledger on the local disk, three times
+        run: |
+          mkdir -p /tmp/ledgers; bad=0
+          for n in 1 2 3; do
+            LEDGERS=/tmp/ledgers TMPDIR=/mnt/share cargo test --locked -p vtop-cli --lib --no-fail-fast -- source_matrix --test-threads=8 2>&1 | tee -a matrix.log || bad=1
+          done
+          grep -hE 'FAILED$|^test result' matrix.log

@@ -901,7 +901,18 @@ impl Rig {
             .collect();
         let mut cfg = file_config(
             dir.path().join("work").to_str().unwrap(),
-            &format!("sqlite://{}", dir.path().join("state.db").display()),
+            &format!(
+                "sqlite://{}",
+                match std::env::var("LEDGERS") {
+                    Ok(at) => {
+                        let own = std::path::Path::new(&at).join(dir.path().file_name().unwrap());
+                        std::fs::create_dir_all(&own).unwrap();
+                        own.join("state.db")
+                    }
+                    Err(_) => dir.path().join("state.db"),
+                }
+                .display()
+            ),
             paths.clone(),
             "mock",
         );
