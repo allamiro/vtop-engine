@@ -163,7 +163,7 @@ class OutageProxyTest(unittest.TestCase):
         self.addCleanup(self.dir.cleanup)
         self.control = Path(self.dir.name) / "control"
         self.events = Path(self.dir.name) / "events"
-        self.control.write_text("pass\n")
+        self.say("pass\n")
         self.events.write_text("")
         self.stored = stored = {}
 
@@ -183,6 +183,13 @@ class OutageProxyTest(unittest.TestCase):
         self.port = self.serve(
             proxy.make_handler(("127.0.0.1", store), str(self.control), str(self.events))
         )
+
+    def say(self, line):
+        """Replace the control line whole, as the sweep does: the proxy reads it all the time, and must not find a file
+        that is emptied and not yet written."""
+        new = self.control.with_suffix(".new")
+        new.write_text(line)
+        new.replace(self.control)
 
     def serve(self, handler):
         server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -205,32 +212,32 @@ class OutageProxyTest(unittest.TestCase):
             time.sleep(0.01)
 
     def test_the_harness_chooses_which_upload_fails(self):
-        self.control.write_text("hold\n")
+        self.say("hold\n")
         lower, upper = self.put(LOWER), None
         self.until(["held 20-39"])
         upper = self.put(UPPER)
         self.until(["held 20-39", "held 40-59"])
-        self.control.write_text("hold refuse=40-59\n")
+        self.say("hold refuse=40-59\n")
         with self.assertRaises((http.client.HTTPException, OSError)):
             upper.getresponse()
         self.until(["held 20-39", "held 40-59", "refused 40-59"])
         self.assertEqual(self.stored, {})
-        self.control.write_text("pass\n")
+        self.say("pass\n")
         self.assertEqual(lower.getresponse().status, 200)
         self.assertEqual(self.stored, {LOWER: b"x" * 2000})
 
     def test_a_manifest_and_a_bucket_pass_during_the_outage(self):
-        self.control.write_text("hold\n")
+        self.say("hold\n")
         for path in ("/b", "/b/p/vtop-t-p0-20-39-0a1b2c3d.manifest.json"):
             self.assertEqual(self.put(path).getresponse().status, 200)
         self.assertEqual(self.events.read_text(), "")
 
     def test_the_upload_of_a_killed_engine_is_not_sent_later(self):
-        self.control.write_text("hold\n")
+        self.say("hold\n")
         self.put(LOWER).close()
         self.until(["held 20-39"])
         time.sleep(0.3)
-        self.control.write_text("pass\n")
+        self.say("pass\n")
         time.sleep(0.3)
         self.assertEqual(self.stored, {})
 
