@@ -246,6 +246,8 @@ enum Told {
     TwoNames,
     /// A topic was made again. Nothing about records that are missing.
     TopicMadeAgain,
+    /// Every file of a pattern was renamed away, and none has come after it.
+    NoFile,
 }
 
 impl Told {
@@ -258,6 +260,7 @@ impl Told {
         Told::LetGo,
         Told::TwoNames,
         Told::TopicMadeAgain,
+        Told::NoFile,
     ];
 
     /// Words its lines have and no others.
@@ -290,6 +293,7 @@ impl Told {
                 "was deleted and recreated (its id changed)",
                 "was deleted and recreated since the engine last committed",
             ],
+            Told::NoFile => &["source pattern matches no file"],
         }
     }
 
@@ -301,7 +305,8 @@ impl Told {
             | Told::NotAsCut
             | Told::LetGo
             | Told::TwoNames
-            | Told::TopicMadeAgain => false,
+            | Told::TopicMadeAgain
+            | Told::NoFile => false,
         }
     }
 }
@@ -693,7 +698,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             ),
         },
         ManyRotatedReReads => match source {
-            File | WholeFile => Runs(Outcome::once()),
+            File | WholeFile => Runs(Outcome::once().then_told(Told::NoFile)),
             // A spool is not read under another name yet.
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
