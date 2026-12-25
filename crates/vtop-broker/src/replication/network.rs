@@ -179,6 +179,15 @@ pub trait LeaderLineage: Send + Sync {
         let _ = (from, max_bytes);
         CatchUpRead::Unavailable("this leader cannot read its log for catch-up".to_owned())
     }
+
+    /// [`Self::read_catch_up`] for a request that only compares
+    /// ([`ReplicaPeerHandler::compare`]): the records as they are stored. In a
+    /// v1 range that is a hash in place of the producer and its epoch, so the
+    /// leader need not know the producer.
+    fn read_to_compare(&self, from: u64, max_bytes: usize) -> CatchUpRead {
+        let _ = (from, max_bytes);
+        CatchUpRead::Unavailable("this leader cannot read its log to compare it".to_owned())
+    }
 }
 
 /// What a leader's log holds for a follower behind it (#881). See
@@ -188,9 +197,9 @@ pub enum CatchUpRead {
     /// The next appends, contiguous from the offset asked for, at the
     /// leader's current epoch.
     Appends(Vec<ReplicaAppendRequest>),
-    /// The leader holds nothing at or above the offset asked for that is
-    /// not already durable on the follower.
-    UpToDate,
+    /// The leader holds nothing at or above the offset asked for: its own log
+    /// ends at `log_end`, which can be below that offset.
+    UpToDate { log_end: u64 },
     /// Retention reclaimed the offset asked for: the log starts at
     /// `log_start`, so no append can close the gap. The follower needs a
     /// rebuild (`vtopctl node repair`) — the catch-up horizon is this
@@ -251,6 +260,17 @@ impl LeaderLineage for crate::LocalBroker {
     }
 
     fn read_catch_up(&self, from: u64, max_bytes: usize) -> CatchUpRead {
+        self.read_for_a_follower(from, max_bytes, true)
+    }
+
+    fn read_to_compare(&self, from: u64, max_bytes: usize) -> CatchUpRead {
+        self.read_for_a_follower(from, max_bytes, false)
+    }
+}
+
+impl crate::LocalBroker {
+    /// `to_append`: with the producers' identities, which an append needs.
+    fn read_for_a_follower(&self, from: u64, max_bytes: usize, to_append: bool) -> CatchUpRead {
         // Lock order: the lease view, then the state, as on the produce
         // path. Held through the read, so every record goes out under an
         // epoch this broker served it under and no grant can move between
@@ -274,7 +294,7 @@ impl LeaderLineage for crate::LocalBroker {
         // record its leader could still lose to a crash.
         let committed = state.segment.committed_offset();
         if from >= committed {
-            return CatchUpRead::UpToDate;
+            return CatchUpRead::UpToDate { log_end: committed };
         }
         // A record larger than one read's target still goes, alone (review):
         // the produce path admits any record one replica frame can carry,
@@ -343,7 +363,7 @@ impl LeaderLineage for crate::LocalBroker {
         // the merge is a hash, so the identity a replica append carries is
         // not in the log: it is recovered below from the producers this
         // leader has admitted (#599). Taken under the lock; the search is not.
-        let known_producers = (self.segment_format() == crate::SegmentFormat::V1)
+        let known_producers = (to_append && self.segment_format() == crate::SegmentFormat::V1)
             .then(|| state.producer_epochs.producers());
         drop(state);
         drop(meta);
@@ -534,6 +554,19 @@ pub(crate) fn appends_from_log(
     appends
 }
 
+/// What a follower tells a leader that opens a session: see
+/// [`InProcessFollower::session_status`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionStatus {
+    /// Where the leader begins to compare.
+    pub compare_from: u64,
+    /// Where the records that are durable here end, and the comparison.
+    pub durable: u64,
+    /// Whether the record at `compare_from` was acknowledged, so that a leader
+    /// without one there has lost it.
+    pub acknowledged_there: bool,
+}
+
 /// Apply surface hosted by a follower peer server.
 pub trait ReplicaPeerHandler: Send + Sync {
     fn node_id(&self) -> Uuid;
@@ -565,6 +598,37 @@ pub trait ReplicaPeerHandler: Send + Sync {
         &self,
         range: &vtop_protocol::RangeIdentity,
     ) -> Result<ReplicaStatusResponse, (ErrorCode, String)>;
+
+    /// The answer to the status request a leader opens a session with
+    /// ([`vtop_protocol::REPLICA_COMPARE_STREAM`]): see
+    /// [`InProcessFollower::session_status`]. The default is [`Self::status`],
+    /// which leaves nothing to compare. A handler that passes requests on to a
+    /// follower has to pass this one on, and [`Self::compare`].
+    fn session_status(
+        &self,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<SessionStatus, (ErrorCode, String)> {
+        let status = self.status(range)?;
+        Ok(SessionStatus {
+            compare_from: status.local_committed_offset,
+            durable: status.next_offset,
+            acknowledged_there: false,
+        })
+    }
+
+    /// Compare the leader's records with this replica's own, and append nothing
+    /// ([`vtop_protocol::REPLICA_COMPARE_STREAM`]): see
+    /// [`InProcessFollower::compare_sent_by`].
+    fn compare(
+        &self,
+        _peer: Option<Uuid>,
+        _requests: &[ReplicaAppendRequest],
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        Err((
+            ErrorCode::InvalidRequest,
+            "this replica has no log to compare".to_owned(),
+        ))
+    }
 
     /// Whether the connection's peer may drive this replica's WRITE path: an
     /// append, a high-water-mark update or a fence.
@@ -737,6 +801,23 @@ impl ReplicaPeerHandler for InProcessFollower {
             local_committed_offset,
             next_offset,
         })
+    }
+
+    fn session_status(
+        &self,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<SessionStatus, (ErrorCode, String)> {
+        // For what it refuses.
+        ReplicaPeerHandler::status(self, range)?;
+        Ok(InProcessFollower::session_status(self))
+    }
+
+    fn compare(
+        &self,
+        peer: Option<Uuid>,
+        requests: &[ReplicaAppendRequest],
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        self.compare_sent_by(peer, requests)
     }
 
     fn epoch_history(
@@ -1294,20 +1375,30 @@ fn dispatch_replica_frame(
         stream_id,
         message,
     } = frame;
+    let compare = stream_id == vtop_protocol::REPLICA_COMPARE_STREAM;
+    let mut answer_stream = stream_id;
     let message =
         match message {
-            Message::ReplicaAppendRequest(request) => match handler
-                .authorize_writer(peer)
-                .and_then(|()| handler.apply_append(peer, &request))
-            {
-                Ok(response) => Message::ReplicaAppendResponse(response),
-                Err((code, message)) => error_message(code, message),
-            },
+            Message::ReplicaAppendRequest(request) => {
+                match handler.authorize_writer(peer).and_then(|()| {
+                    if compare {
+                        handler.compare(peer, std::slice::from_ref(&request))
+                    } else {
+                        handler.apply_append(peer, &request)
+                    }
+                }) {
+                    Ok(response) => Message::ReplicaAppendResponse(response),
+                    Err((code, message)) => error_message(code, message),
+                }
+            }
             Message::ReplicaAppendBatchRequest(batch) => {
-                match handler
-                    .authorize_writer(peer)
-                    .and_then(|()| handler.apply_append_batch(peer, &batch.requests))
-                {
+                match handler.authorize_writer(peer).and_then(|()| {
+                    if compare {
+                        handler.compare(peer, &batch.requests)
+                    } else {
+                        handler.apply_append_batch(peer, &batch.requests)
+                    }
+                }) {
                     Ok(response) => Message::ReplicaAppendResponse(response),
                     Err((code, message)) => error_message(code, message),
                 }
@@ -1327,10 +1418,24 @@ fn dispatch_replica_frame(
                     Err((code, message)) => error_message(code, message),
                 }
             }
-            Message::ReplicaStatusRequest(request) => match handler.status(&request.range) {
-                Ok(response) => Message::ReplicaStatusResponse(response),
-                Err((code, message)) => error_message(code, message),
-            },
+            Message::ReplicaStatusRequest(request) => {
+                let status = if compare {
+                    handler.session_status(&request.range).map(|status| {
+                        // Says that this replica can compare.
+                        answer_stream = u64::from(status.acknowledged_there);
+                        ReplicaStatusResponse {
+                            local_committed_offset: status.compare_from,
+                            next_offset: status.durable,
+                        }
+                    })
+                } else {
+                    handler.status(&request.range)
+                };
+                match status {
+                    Ok(response) => Message::ReplicaStatusResponse(response),
+                    Err((code, message)) => error_message(code, message),
+                }
+            }
             Message::ListSealedSegmentsRequest(request) => {
                 let Some(peer) = peer else {
                     return Some(WireFrame {
@@ -1407,7 +1512,7 @@ fn dispatch_replica_frame(
         };
     Some(WireFrame {
         request_id,
-        stream_id,
+        stream_id: answer_stream,
         message,
     })
 }
@@ -2286,11 +2391,12 @@ impl FollowerDriver {
         }
     }
 
-    /// True when this session opened without a fence but a leader has been
-    /// attached since (#641). It must end before it writes a record or a
-    /// mark, so the next session opens fenced.
-    fn session_predates_lineage(&self, fence: SessionFence) -> bool {
-        fence == SessionFence::NotRequired && self.connector.is_some() && self.lineage.attached()
+    /// True when this session opened before there was a leader (`alone`) and one
+    /// has been attached since (#641). It must end before it writes a record or
+    /// a mark, so the next session opens fenced, and its follower is compared.
+    /// The second goes for a plaintext plane too, which sends no fence.
+    fn session_predates_lineage(&self, alone: bool) -> bool {
+        alone && self.lineage.attached()
     }
 
     /// The current mark, capped for this follower (#599, see [`mark_cap`]),
@@ -2301,11 +2407,13 @@ impl FollowerDriver {
     /// gets another chance.
     ///
     /// The mark announced without a round (#727) counts too, if this session
-    /// was compared at its epoch; the newer of the two goes out.
+    /// was compared at its epoch; the newer of the two goes out. Neither goes
+    /// above `compared`, while the follower holds records that were not.
     fn mark_due(
         &mut self,
         fence: SessionFence,
         sent: Option<(u64, u64)>,
+        compared: Option<u64>,
     ) -> Option<CommittedHwmUpdate> {
         let (published, current) = self.hwm_rx.take_published();
         let round =
@@ -2322,6 +2430,7 @@ impl FollowerDriver {
             .into_iter()
             .chain(idle)
             .max_by_key(|mark| (mark.fencing_epoch, mark.committed_high_watermark))?;
+        let update = capped_mark(update, compared);
         if !published && sent == Some((update.fencing_epoch, update.committed_high_watermark)) {
             None
         } else {
@@ -2378,6 +2487,10 @@ impl FollowerDriver {
                 .read(leader, self.flow.connect_timeout)
                 .await
                 .map(|lineage| lineage.range);
+            // Without a probe nothing would be compared either.
+            if range.is_none() {
+                return Err(SessionOutcome::Disconnected);
+            }
             return Ok((SessionFence::NotRequired, range));
         }
         // The leader is gone: this replica set is being torn down.
@@ -2625,6 +2738,7 @@ impl FollowerDriver {
                 Ok(fenced) => fenced,
                 Err(outcome) => return outcome,
             };
+        let alone = fenced_range.is_none();
         // Catch-up probe + bounded retransmission. Mark connected only after the
         // optional status exchange succeeds so tests do not observe a false ready.
         let range = fenced_range.or_else(|| {
@@ -2642,15 +2756,37 @@ impl FollowerDriver {
         });
         // A leader attached while this session was opening unfenced: it ends
         // before its status read can prune the buffer (#649 review).
-        if self.session_predates_lineage(session_fence) {
+        if self.session_predates_lineage(alone) {
             return SessionOutcome::Disconnected;
         }
+        // What the buffer cannot cover, the log can (#881) - to a follower this
+        // session fenced: the fence is what reconciled its log against this
+        // leader's (#641) and gave it the history the records are filed under
+        // (#640).
+        //
+        // A plaintext plane has no fence to send and no failover to reconcile
+        // after (`reconcile_followers_against`): its leader is the only writer
+        // its followers have ever had. Without the catch-up a restarted leader,
+        // whose buffer is empty, could never reach a follower behind the records
+        // it fsynced but never got acknowledged (#599).
+        let from_log =
+            matches!(session_fence, SessionFence::Reconciled { .. }) || self.connector.is_none();
+        // A fence compares epochs. A leader that served one epoch twice, as one
+        // with a configured epoch does, can have written two records at one
+        // offset in it, and no fence sees that. Neither does the fence of a
+        // leader that got its epoch from a lease later. The records show it.
+        let mut compare = from_log && self.lineage.attached();
+        let mut comparison = Comparison::default();
         if let Some(range) = range {
             let request_id = *next_request_id;
             *next_request_id = next_request_id.wrapping_add(1);
             let status_frame = WireFrame {
                 request_id,
-                stream_id: 0,
+                stream_id: if compare {
+                    vtop_protocol::REPLICA_COMPARE_STREAM
+                } else {
+                    0
+                },
                 message: Message::ReplicaStatusRequest(ReplicaStatusRequest { range }),
             };
             if self.send(&mut stream, &status_frame, 0).await.is_err() {
@@ -2665,7 +2801,21 @@ impl FollowerDriver {
                 return SessionOutcome::Disconnected;
             }
             match reply.message {
-                Message::ReplicaStatusResponse(status) => {
+                Message::ReplicaStatusResponse(mut status) => {
+                    // An older replica repeats the stream id, and cannot compare.
+                    compare &= reply.stream_id != vtop_protocol::REPLICA_COMPARE_STREAM;
+                    // Where the acknowledged records end, as far as it says.
+                    let acknowledged = status
+                        .local_committed_offset
+                        .saturating_add(u64::from(reply.stream_id == 1));
+                    if compare {
+                        // What it acked to this leader since this leader
+                        // started needs no second look.
+                        let agreed = self.channel.agreed_through.load(Ordering::SeqCst);
+                        status.local_committed_offset = status
+                            .local_committed_offset
+                            .max(agreed.min(status.next_offset));
+                    }
                     self.channel
                         .durable_offset
                         .store(status.local_committed_offset, Ordering::SeqCst);
@@ -2699,28 +2849,21 @@ impl FollowerDriver {
                     // actually re-sent, so every byte is charged exactly once
                     // while it occupies the retransmission buffer.
                     drain_retransmission_to_pending(pending, retransmission, retransmission_bytes);
-                    // What the buffer cannot cover, the log can (#881) -
-                    // to a follower this session fenced: the fence is what
-                    // reconciled its log against this leader's (#641) and
-                    // gave it the history the records are filed under (#640).
-                    //
-                    // A plaintext plane has no fence to send and no
-                    // failover to reconcile after (`reconcile_followers_against`):
-                    // its leader is the only writer its followers have ever
-                    // had, so a follower's log is a prefix of the leader's and
-                    // the append path's base-offset check is all the
-                    // agreement there is to establish. Without the catch-up a
-                    // restarted leader, whose buffer is empty, could never
-                    // reach a follower behind the records it fsynced but never
-                    // got acknowledged (#599).
-                    if matches!(session_fence, SessionFence::Reconciled { .. })
-                        || self.connector.is_none()
-                    {
+                    if from_log {
+                        comparison = Comparison {
+                            through: status.local_committed_offset,
+                            to: if compare {
+                                status.next_offset
+                            } else {
+                                status.local_committed_offset
+                            },
+                            acknowledged,
+                        };
                         if let Err(outcome) = self
                             .catch_up_from_log(
                                 &mut stream,
                                 next_request_id,
-                                status.local_committed_offset,
+                                &mut comparison,
                                 pending,
                             )
                             .await
@@ -2732,7 +2875,7 @@ impl FollowerDriver {
                 _ => return SessionOutcome::Disconnected,
             }
         }
-        if self.session_predates_lineage(session_fence) {
+        if self.session_predates_lineage(alone) {
             return SessionOutcome::Disconnected;
         }
         self.channel.connected.store(true, Ordering::SeqCst);
@@ -2752,14 +2895,14 @@ impl FollowerDriver {
         // was sent when none was. See `silence_allowed`.
         let mut answer_due_since: Option<tokio::time::Instant> = None;
 
-        loop {
+        'session: loop {
             // Two reasons an open session ends before it writes anything,
             // judged in this order so a session closes once, for the reason
             // that outlasts the other: a peer the finalized level no longer
             // admits (#634; refused, and said, until it is upgraded), then a
             // leader attached after this session opened unfenced (#641; the
             // next session is fenced and proceeds).
-            if !self.still_admitted(peer) || self.session_predates_lineage(session_fence) {
+            if !self.still_admitted(peer) || self.session_predates_lineage(alone) {
                 requeue_inflight(pending, &mut inflight, retransmission);
                 return SessionOutcome::Disconnected;
             }
@@ -2785,7 +2928,8 @@ impl FollowerDriver {
             // published (#599): it is capped at what this follower has acked
             // of this leader's records, so a mark held back by the cap goes
             // out on the pass after the ack that lifts it.
-            if let Some(update) = self.mark_due(session_fence, mark_sent) {
+            let compared = comparison.unfinished().then_some(comparison.through);
+            if let Some(update) = self.mark_due(session_fence, mark_sent, compared) {
                 let sent = (update.fencing_epoch, update.committed_high_watermark);
                 let frame = WireFrame {
                     request_id: 0,
@@ -2804,6 +2948,24 @@ impl FollowerDriver {
             }
             // Drain pending catch-up / deferred replicates while the window allows.
             while can_send(&inflight, inflight_bytes, &self.flow) {
+                if comparison.awaits(pending.front()) {
+                    // It is the only one that speaks on the stream.
+                    if !inflight.is_empty() {
+                        break;
+                    }
+                    if let Err(outcome) = self
+                        .catch_up_from_log(&mut stream, next_request_id, &mut comparison, pending)
+                        .await
+                    {
+                        return outcome;
+                    }
+                    if comparison.awaits(pending.front()) {
+                        // This leader's log does not hold its own round yet.
+                        return SessionOutcome::Disconnected;
+                    }
+                    // The mark may go further now.
+                    continue 'session;
+                }
                 let Some(FollowerCmd::Replicate {
                     requests,
                     leader_committed_offset,
@@ -2955,7 +3117,7 @@ impl FollowerDriver {
                                 return SessionOutcome::Disconnected;
                             }
                             // Kept for the next, fenced session (#641).
-                            if self.session_predates_lineage(session_fence) {
+                            if self.session_predates_lineage(alone) {
                                 pending.push_front(FollowerCmd::Replicate {
                                     requests,
                                     leader_committed_offset,
@@ -2965,6 +3127,17 @@ impl FollowerDriver {
                                 });
                                 requeue_inflight(pending, &mut inflight, retransmission);
                                 return SessionOutcome::Disconnected;
+                            }
+                            // The top of the loop compares first.
+                            if comparison.unfinished() {
+                                pending.push_back(FollowerCmd::Replicate {
+                                    requests,
+                                    leader_committed_offset,
+                                    bytes,
+                                    response_tx,
+                                    catch_up_charged,
+                                });
+                                continue;
                             }
                             if !window_allows(inflight.len(), inflight_bytes, bytes, &self.flow) {
                                 // Slow follower: miss this ack rather than stall.
@@ -3053,47 +3226,44 @@ impl FollowerDriver {
     ///
     /// A follower below this leader's log start cannot be caught up by any
     /// append; it is flagged (`below_catch_up_horizon`) and needs a rebuild.
+    ///
+    /// `comparison` comes first: see [`Self::compare_logs`]. If this log ends
+    /// below the follower's, nothing is carried from it: the rest is compared
+    /// when this leader has written there ([`Comparison::awaits`]). A queued
+    /// round that begins in what was compared is answered here and not sent. It
+    /// could begin below the follower's tail and end above it, and the follower
+    /// refuses that.
     async fn catch_up_from_log(
         &self,
         stream: &mut MaybeTls<TcpStream>,
         next_request_id: &mut u64,
-        follower_committed: u64,
-        pending: &VecDeque<FollowerCmd>,
+        comparison: &mut Comparison,
+        pending: &mut VecDeque<FollowerCmd>,
     ) -> Result<(), SessionOutcome> {
-        let Some(leader) = self.lineage.leader.get().and_then(std::sync::Weak::upgrade) else {
+        if !self.lineage.attached() {
             return Ok(());
-        };
+        }
         // Where the queued stream resumes; everything below it is this
-        // read's to send, and nothing at or above it.
+        // read's to send, and nothing at or above it. Not where a round begins
+        // that belongs to what is compared.
         let resume_at = pending
             .iter()
-            .filter_map(|cmd| match cmd {
-                FollowerCmd::Replicate { requests, .. } => {
-                    requests.first().map(|request| request.expected_base_offset)
-                }
-                FollowerCmd::DropConnection => None,
-            })
+            .filter_map(round_base)
+            .filter(|base| *base >= comparison.to)
             .min()
             .unwrap_or(u64::MAX);
-        let mut from = follower_committed;
-        while from < resume_at {
-            let read = {
-                let leader = Arc::clone(&leader);
-                match timeout(
-                    self.flow.ack_timeout,
-                    tokio::task::spawn_blocking(move || {
-                        leader.read_catch_up(from, CATCH_UP_MAX_BYTES)
-                    }),
-                )
-                .await
-                {
-                    Ok(Ok(read)) => read,
-                    _ => return Ok(()),
-                }
-            };
-            let appends = match read {
+        let sent_from = self
+            .compare_logs(stream, next_request_id, comparison)
+            .await?;
+        let mut from = comparison.through;
+        // Whether this leader's log reaches down to where the follower is.
+        let mut reaches = true;
+        while !comparison.unfinished() && from < resume_at {
+            let read =
+                move |leader: &dyn LeaderLineage| leader.read_catch_up(from, CATCH_UP_MAX_BYTES);
+            let appends = match self.read_leader(read).await? {
                 CatchUpRead::Appends(appends) => appends,
-                CatchUpRead::UpToDate => break,
+                CatchUpRead::UpToDate { .. } => break,
                 CatchUpRead::BelowLogStart { log_start } => {
                     self.channel
                         .below_catch_up_horizon
@@ -3109,7 +3279,8 @@ impl FollowerDriver {
                             self.channel.node_id, self.config.addr
                         ),
                     );
-                    return Ok(());
+                    reaches = false;
+                    break;
                 }
                 CatchUpRead::Unavailable(reason) => {
                     warn_rate_limited(
@@ -3121,37 +3292,23 @@ impl FollowerDriver {
                             self.channel.node_id, self.config.addr
                         ),
                     );
-                    return Ok(());
+                    reaches = false;
+                    break;
                 }
             };
             let mut appends = appends_below(appends, resume_at);
             if appends.is_empty() {
                 break;
             }
-            // Within the catch-up budget, shared with the retransmission
-            // buffer (review): a frame that does not fit sheds its last
-            // appends until it does, so a small budget means smaller steps,
-            // not a follower that can never be caught up. Only a single
-            // append larger than the whole budget waits for the next session.
-            let mut bytes = approx_batch_bytes(&appends);
-            while self.budget.try_charge_catch_up(bytes as u64).is_err() {
-                if appends.len() <= 1 {
-                    return Ok(());
-                }
-                appends.truncate(appends.len().div_ceil(2));
-                bytes = approx_batch_bytes(&appends);
-            }
-            let end = appends.last().map_or(from, |last| {
-                last.expected_base_offset + last.records.len() as u64
-            });
+            let charged = self.charge_what_fits(&mut appends);
+            let end = appends_end(from, &appends);
             // Judged before the frame goes: whether the follower's log below
             // `from` is already agreed with this leader's (#599).
-            let agreed_below = self
-                .channel
-                .mark_cap(&self.tenure_start)
-                .is_none_or(|cap| from <= cap);
-            let outcome = self.send_catch_up(stream, next_request_id, appends).await;
-            self.budget.release_catch_up(bytes as u64);
+            let agreed_below = self.agreed_below(from);
+            let outcome = self
+                .send_from_log(stream, next_request_id, 0, appends)
+                .await;
+            self.budget.release_catch_up(charged);
             let durable = outcome?;
             self.channel
                 .durable_offset
@@ -3172,17 +3329,214 @@ impl FollowerDriver {
             }
             from = durable;
         }
-        self.channel
-            .below_catch_up_horizon
-            .store(false, Ordering::SeqCst);
+        if reaches {
+            self.channel
+                .below_catch_up_horizon
+                .store(false, Ordering::SeqCst);
+        }
+        self.answer_from_log(pending, sent_from, from);
         Ok(())
     }
 
-    /// One catch-up frame, awaited: the follower's durable offset after it.
-    async fn send_catch_up(
+    /// Send the follower this leader's records from its committed mark to its
+    /// tail, to compare only ([`InProcessFollower::compare_sent_by`]). It keeps
+    /// what is the same and cuts its log at the first record that differs.
+    ///
+    /// Without all of that there is no session, so no write, no mark and no
+    /// majority counts the follower. If this log ends below the follower's, the
+    /// comparison stops there, unfinished. Returns where it began.
+    async fn compare_logs(
         &self,
         stream: &mut MaybeTls<TcpStream>,
         next_request_id: &mut u64,
+        comparison: &mut Comparison,
+    ) -> Result<u64, SessionOutcome> {
+        let mut began = comparison.through;
+        while comparison.unfinished() {
+            let from = comparison.through;
+            let read =
+                move |leader: &dyn LeaderLineage| leader.read_to_compare(from, CATCH_UP_MAX_BYTES);
+            let appends = match self.read_leader(read).await? {
+                CatchUpRead::Appends(appends) => appends,
+                // The mark says that a majority had the records up to there, and
+                // this leader was one of it.
+                CatchUpRead::UpToDate { log_end }
+                    if log_end < from.max(comparison.acknowledged) =>
+                {
+                    warn_rate_limited(
+                        "replica-compare",
+                        &format!(
+                            "replica {} at {}: it holds acknowledged records from offset {log_end} \
+                             on, and this leader's log ends there. This leader is missing \
+                             acknowledged records: a replica that holds them has to lead, and \
+                             this one is then rebuilt from it. Until then the replica counts \
+                             for no majority",
+                            self.channel.node_id, self.config.addr
+                        ),
+                    );
+                    return Err(SessionOutcome::Disconnected);
+                }
+                CatchUpRead::UpToDate { .. } => break,
+                // Those below were acknowledged before retention took them here,
+                // and there is nothing left to compare them with.
+                CatchUpRead::BelowLogStart { log_start } => {
+                    warn_rate_limited(
+                        "replica-compare",
+                        &format!(
+                            "replica {} at {}: its records from offset {from} to {log_start} \
+                             cannot be compared, because this leader's retention has removed \
+                             its own",
+                            self.channel.node_id, self.config.addr
+                        ),
+                    );
+                    comparison.through = log_start.min(comparison.to);
+                    began = comparison.through;
+                    continue;
+                }
+                CatchUpRead::Unavailable(reason) => {
+                    warn_rate_limited(
+                        "replica-compare",
+                        &format!(
+                            "replica {} at {}: it holds records from offset {from} to {} that \
+                             this leader has to compare with its own, and this leader could not \
+                             read them ({reason}). It counts for no majority until that is \
+                             done. This is tried again",
+                            self.channel.node_id, self.config.addr, comparison.to
+                        ),
+                    );
+                    return Err(SessionOutcome::Disconnected);
+                }
+            };
+            let mut appends = appends_below(appends, comparison.to);
+            let charged = self.charge_what_fits(&mut appends);
+            let end = appends_end(from, &appends);
+            let agreed_below = self.agreed_below(from);
+            let outcome = self
+                .send_from_log(
+                    stream,
+                    next_request_id,
+                    vtop_protocol::REPLICA_COMPARE_STREAM,
+                    appends,
+                )
+                .await;
+            self.budget.release_catch_up(charged);
+            let same = outcome?;
+            if same < from || same > end || end <= from {
+                return Err(SessionOutcome::Disconnected);
+            }
+            if same < end {
+                // It cut its log there.
+                comparison.to = same;
+            }
+            comparison.through = same;
+            self.channel
+                .durable_offset
+                .fetch_max(same, Ordering::SeqCst);
+            if agreed_below {
+                self.channel
+                    .agreed_through
+                    .fetch_max(same, Ordering::SeqCst);
+            }
+        }
+        Ok(began)
+    }
+
+    /// Read this leader's log, off the runtime. The leader is held for the read
+    /// only: the answer of a follower can take a while, and a leader that steps
+    /// down meanwhile has to be gone.
+    async fn read_leader(
+        &self,
+        read: impl FnOnce(&dyn LeaderLineage) -> CatchUpRead + Send + 'static,
+    ) -> Result<CatchUpRead, SessionOutcome> {
+        let leader = self.lineage.leader.get().and_then(std::sync::Weak::upgrade);
+        let Some(leader) = leader else {
+            return Err(SessionOutcome::Disconnected);
+        };
+        let allowed = self.flow.silence_allowed(0);
+        let read = tokio::task::spawn_blocking(move || read(leader.as_ref()));
+        Ok(match timeout(allowed, read).await {
+            Ok(Ok(read)) => read,
+            Ok(Err(_)) => return Err(SessionOutcome::Disconnected),
+            Err(_) => CatchUpRead::Unavailable(format!("its disk did not answer for {allowed:?}")),
+        })
+    }
+
+    /// Whether this follower's log below `from` is agreed with this leader's.
+    fn agreed_below(&self, from: u64) -> bool {
+        self.channel
+            .mark_cap(&self.tenure_start)
+            .is_none_or(|cap| from <= cap)
+    }
+
+    /// Charge `appends` to the catch-up budget, which the retransmission buffer
+    /// shares (review): a frame that does not fit sheds its last appends until
+    /// it does, so a small budget means smaller steps, not a follower that can
+    /// never be caught up. Returns what was charged.
+    ///
+    /// A single append that does not fit goes uncharged. It cannot wait for
+    /// room: the rounds that hold the budget are sent after it, and one record
+    /// can be larger than the whole budget. A session awaits each before it reads
+    /// the next, and one is no larger than a frame, 8 MiB. It is in memory twice
+    /// while it is sent, as records and as the encoded frame, so this holds about
+    /// 16 MiB for each follower. A data node has one range, so for the process it
+    /// is that times the followers.
+    fn charge_what_fits(&self, appends: &mut Vec<ReplicaAppendRequest>) -> u64 {
+        let mut bytes = approx_batch_bytes(appends) as u64;
+        while let Err(full) = self.budget.try_charge_catch_up(bytes) {
+            if appends.len() <= 1 {
+                warn_rate_limited(
+                    &format!("replica-uncharged {}", self.config.node_id),
+                    &format!(
+                        "replica {} at {}: {bytes} bytes of this leader's log are sent to it \
+                         beside the memory budget, which has no room for them ({}). One frame \
+                         at a time, so nothing to do",
+                        self.config.node_id,
+                        self.config.addr,
+                        full.as_str()
+                    ),
+                );
+                return 0;
+            }
+            appends.truncate(appends.len().div_ceil(2));
+            bytes = approx_batch_bytes(appends) as u64;
+        }
+        bytes
+    }
+
+    /// Answer the queued rounds whose records the follower just took from this
+    /// leader's log, which began at `from` and is agreed through `through`.
+    fn answer_from_log(&self, pending: &mut VecDeque<FollowerCmd>, from: u64, through: u64) {
+        for cmd in std::mem::take(pending) {
+            let base = round_base(&cmd);
+            match cmd {
+                FollowerCmd::Replicate {
+                    leader_committed_offset,
+                    bytes,
+                    response_tx,
+                    catch_up_charged,
+                    ..
+                } if base.is_some_and(|base| base >= from)
+                    && leader_committed_offset <= through =>
+                {
+                    if catch_up_charged {
+                        self.budget.release_catch_up(bytes as u64);
+                    }
+                    let _ = response_tx.send(FollowerReplicateResult::Acked {
+                        local_committed_offset: through,
+                    });
+                }
+                kept => pending.push_back(kept),
+            }
+        }
+    }
+
+    /// One frame of this leader's log, awaited: the offset the follower answers
+    /// with. `stream_id` says whether it appends or only compares.
+    async fn send_from_log(
+        &self,
+        stream: &mut MaybeTls<TcpStream>,
+        next_request_id: &mut u64,
+        stream_id: u64,
         appends: Vec<ReplicaAppendRequest>,
     ) -> Result<u64, SessionOutcome> {
         let request_id = *next_request_id;
@@ -3192,6 +3546,11 @@ impl FollowerDriver {
             .map(|append| refusal_key(&append.range, self.channel.node_id))
             .unwrap_or_default();
         let bytes = approx_batch_bytes(&appends);
+        let what = if stream_id == vtop_protocol::REPLICA_COMPARE_STREAM {
+            "a comparison"
+        } else {
+            "a catch-up append"
+        };
         let message = if appends.len() == 1 {
             Message::ReplicaAppendRequest(appends.into_iter().next().expect("one append"))
         } else {
@@ -3199,15 +3558,20 @@ impl FollowerDriver {
         };
         let frame = WireFrame {
             request_id,
-            stream_id: 0,
+            stream_id,
             message,
         };
         if self.send(stream, &frame, bytes).await.is_err() {
             return Err(SessionOutcome::Disconnected);
         }
-        let reply = match timeout(self.flow.ack_timeout, read_frame(stream, REPLICA_LIMITS)).await {
+        let allowed = self.flow.silence_allowed(bytes);
+        let reply = match timeout(allowed, read_frame(stream, REPLICA_LIMITS)).await {
             Ok(Ok(Some(reply))) => reply,
-            _ => return Err(SessionOutcome::Disconnected),
+            Ok(_) => return Err(SessionOutcome::Disconnected),
+            Err(_) => {
+                self.say_silent(allowed);
+                return Err(SessionOutcome::Disconnected);
+            }
         };
         if reply.request_id != request_id {
             return Err(SessionOutcome::Disconnected);
@@ -3220,7 +3584,7 @@ impl FollowerDriver {
                 warn_rate_limited(
                     &key,
                     &format!(
-                        "replica {} at {}: it refused a catch-up append from this leader's \
+                        "replica {} at {}: it refused {what} from this leader's \
                          log ({code:?}: {message}); the session is retried (#881)",
                         self.channel.node_id, self.config.addr
                     ),
@@ -3348,6 +3712,50 @@ impl FollowerDriver {
             },
         );
         Ok(())
+    }
+}
+
+/// How far a session compared the follower's log with this leader's own.
+#[derive(Debug, Default)]
+struct Comparison {
+    /// The two agree up to here.
+    through: u64,
+    /// Where the follower's log ends, or at most did.
+    to: u64,
+    /// A leader whose log ends below this has lost acknowledged records.
+    acknowledged: u64,
+}
+
+impl Comparison {
+    /// Whether the follower still holds records that were not compared. This
+    /// leader's log ends below them, so there was nothing to compare them with.
+    fn unfinished(&self) -> bool {
+        self.through < self.to
+    }
+
+    /// Whether `next` has records for offsets the follower holds something
+    /// else at, for all this leader knows.
+    fn awaits(&self, next: Option<&FollowerCmd>) -> bool {
+        self.unfinished()
+            && matches!(next, Some(FollowerCmd::Replicate { leader_committed_offset, .. })
+                if *leader_committed_offset > self.through)
+    }
+}
+
+/// Where `appends`, read from offset `from`, end.
+fn appends_end(from: u64, appends: &[ReplicaAppendRequest]) -> u64 {
+    appends.last().map_or(from, |last| {
+        last.expected_base_offset + last.records.len() as u64
+    })
+}
+
+/// Where the records of a queued round begin.
+fn round_base(cmd: &FollowerCmd) -> Option<u64> {
+    match cmd {
+        FollowerCmd::Replicate { requests, .. } => {
+            requests.first().map(|request| request.expected_base_offset)
+        }
+        FollowerCmd::DropConnection => None,
     }
 }
 
@@ -5797,7 +6205,7 @@ mod tests {
         ));
         assert_eq!(
             broker.read_catch_up(3, CATCH_UP_MAX_BYTES),
-            CatchUpRead::UpToDate
+            CatchUpRead::UpToDate { log_end: 3 }
         );
     }
 

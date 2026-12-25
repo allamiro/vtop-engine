@@ -52,7 +52,7 @@ pub use fault::{
 pub use network::{
     address_now, beside_the_runtime, certificate_names_node, CatchUpRead, FlowControlConfig,
     LeaderLineage, LeaderLineageSnapshot, NetworkFollowerConfig, NetworkedReplicaSet,
-    ReplicaPeerHandler, ReplicaPeerServer, ReplicaStatusClient, ReplicaTlsMaterial,
+    ReplicaPeerHandler, ReplicaPeerServer, ReplicaStatusClient, ReplicaTlsMaterial, SessionStatus,
 };
 pub use transfer::{LeaderSegmentTransferHandler, SegmentTransferClient, TransferredPrefix};
 pub use version::{ClusterFeatureLevel, PeerVersion, ReplicaVersionPolicy};
@@ -333,6 +333,79 @@ fn unreadable(base: u64, error: &LogError) -> (ErrorCode, String) {
              it holds the records sent; it does not acknowledge them: {error}"
         ),
     )
+}
+
+/// The first offset at which `segment` holds another record than `sent` has
+/// there; `None` when all are the same. What retention has taken here was
+/// acknowledged, and counts as the same.
+fn first_difference(
+    segment: &mut SegmentSet,
+    sent: &ReplicaAppendRequest,
+) -> Result<Option<u64>, (ErrorCode, String)> {
+    let base = sent.expected_base_offset;
+    let committed = segment.committed_offset();
+    let end = base
+        .checked_add(sent.records.len() as u64)
+        .filter(|end| *end <= committed)
+        .ok_or_else(|| {
+            (
+                ErrorCode::InvalidRequest,
+                format!(
+                    "{} record(s) from offset {base} cannot be compared: this replica's log is \
+                     durable through {committed}",
+                    sent.records.len()
+                ),
+            )
+        })?;
+    let expected = records_from_wire(
+        &sent.records,
+        sent.producer_id,
+        sent.producer_epoch,
+        sent.first_sequence,
+    )
+    .map_err(|message| (ErrorCode::InvalidRequest, message.to_owned()))?;
+    let mut cursor = base;
+    while cursor < end {
+        let count = (end - cursor) as usize;
+        let held = match segment.fetch_through(cursor, usize::MAX, count, committed) {
+            Ok(held) => held.records,
+            Err(LogError::OffsetBelowRange { earliest, .. }) if earliest > cursor => {
+                cursor = earliest;
+                continue;
+            }
+            Err(error) => return Err(unreadable(cursor, &error)),
+        };
+        if held.is_empty() {
+            return Ok(Some(cursor));
+        }
+        for held in held {
+            if held.offset != cursor
+                || !same_record(&held.record, &expected[(cursor - base) as usize])
+            {
+                return Ok(Some(cursor));
+            }
+            cursor += 1;
+        }
+    }
+    Ok(None)
+}
+
+/// Whether two replicas store the same record. One of them can be in the v1
+/// format, which stores a hash of the producer and its epoch.
+fn same_record(held: &LogRecord, sent: &LogRecord) -> bool {
+    let writer = |record: &LogRecord| (record.producer_id, record.producer_epoch);
+    let in_v1 = |record: &LogRecord| {
+        let hash = storage_producer_id(record.producer_id, record.producer_epoch);
+        (hash, 0)
+    };
+    held.sequence == sent.sequence
+        && held.timestamp_millis == sent.timestamp_millis
+        && held.attributes == sent.attributes
+        && held.key == sent.key
+        && held.value == sent.value
+        && (writer(held) == writer(sent)
+            || writer(held) == in_v1(sent)
+            || in_v1(held) == writer(sent))
 }
 
 /// How far above a request's epoch [`newer_epoch_in_v1_log`] looks for epochs
@@ -1520,22 +1593,9 @@ impl InProcessFollower {
         if offset == NO_CUT_OWED {
             return Ok(());
         }
-        let kept = || {
-            *self
-                .kept_dispute
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-        };
-        let before = kept();
-        match self.truncate_to(offset) {
-            Ok(_) => {
-                // The settlement of a dispute can be what was interrupted: the
-                // history its fence carried is taken with it, as there.
-                if let (Some(settled), None) = (before, kept()) {
-                    self.take_waiting_leader_lineage_locked(settled.epoch);
-                }
-                Ok(())
-            }
+        // The settlement of a dispute can be what was interrupted.
+        match self.cut_and_take_history(offset) {
+            Ok(_) => Ok(()),
             Err(problem) => Err((
                 ErrorCode::Storage,
                 format!(
@@ -1543,6 +1603,37 @@ impl InProcessFollower {
                 ),
             )),
         }
+    }
+
+    /// [`Self::truncate_to`], for a cut that can reach below a kept dispute. The
+    /// dispute goes with its records, and every record from here on comes from
+    /// its epoch's leader. So the history that its fence carried is taken with
+    /// it, as when it is settled ([`Self::settle_kept_dispute`]). Left waiting,
+    /// the leader's records of older epochs would be filed under its own.
+    /// Called with the meta lock held, and the state lock not held.
+    fn cut_and_take_history(&self, offset: u64) -> BrokerResult<vtop_log::TruncateOutcome> {
+        let kept = || {
+            *self
+                .kept_dispute
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        let before = kept();
+        let outcome = self.truncate_to(offset)?;
+        match (before, kept()) {
+            (Some(settled), None) => self.take_waiting_leader_lineage_locked(settled.epoch),
+            // The records are gone and the disk still names the dispute, so the
+            // history still waits. The next append or mark retires it first.
+            (_, Some(held)) if held.from >= offset => {
+                return Err(BrokerError::KeptDispute(format!(
+                    "the log is cut at offset {offset}, and the dispute that epoch {} kept from \
+                     offset {} could not be cleared",
+                    held.epoch, held.from
+                )));
+            }
+            _ => {}
+        }
+        Ok(outcome)
     }
 
     /// [`Self::finish_owed_cut`] for a caller without the meta lock.
@@ -1581,9 +1672,13 @@ impl InProcessFollower {
         let Some(dispute) = kept else {
             return Ok(());
         };
-        if dispute.epoch != epoch || reaches <= dispute.from {
+        if dispute.epoch != epoch {
             return Ok(());
         }
+        // A log that ends at or below the dispute's start holds none of its
+        // records: a cut took them, and the dispute could not be cleared. Then
+        // it is retired whatever the request reaches. Left there, the history
+        // would go on waiting while records are appended below that start.
         {
             // Under the state lock, like every change to the dispute.
             let state = self
@@ -1604,6 +1699,9 @@ impl InProcessFollower {
                 self.take_waiting_leader_lineage_locked(epoch);
                 return Ok(());
             }
+        }
+        if reaches <= dispute.from {
+            return Ok(());
         }
         match self.truncate_to(dispute.from) {
             Ok(outcome) => {
@@ -1822,11 +1920,17 @@ impl InProcessFollower {
         let Some(from) = conflict else {
             return Ok(());
         };
-        match self.truncate_to(from) {
+        self.cut_what_the_leader_lacks(from)
+    }
+
+    /// Cut this replica's log at `from`, where the leader of this epoch has
+    /// another record.
+    fn cut_what_the_leader_lacks(&self, from: u64) -> Result<(), (ErrorCode, String)> {
+        match self.cut_and_take_history(from) {
             Ok(outcome) => {
                 eprintln!(
                     "replica {}: discarded {} record(s) from offset {from} that this epoch's \
-                     leader is appending other records over; a leader holds every record its \
+                     leader has other records for; a leader holds every record its \
                      epoch acknowledged, so they were never acknowledged (#599)",
                     self.node_id, outcome.records_removed
                 );
@@ -1838,11 +1942,11 @@ impl InProcessFollower {
             }) => Err((
                 ErrorCode::InvalidRequest,
                 format!(
-                    "the leader is appending other records over offset {requested}, below this \
+                    "the leader has other records from offset {requested} on, below this \
                      replica's high-water mark {high_watermark}; those records were \
                      acknowledged, so this replica keeps them and does not acknowledge the \
-                     leader's. The leader is missing acknowledged records: repair it from a \
-                     replica that holds them"
+                     leader's. The leader is missing acknowledged records: a replica that holds \
+                     them has to lead, and this leader is then rebuilt from it"
                 ),
             )),
             Err(problem) => Err((ErrorCode::Storage, problem.to_string())),
@@ -1890,6 +1994,44 @@ impl InProcessFollower {
         let next = self.ack_through(state.segment.next_offset());
         drop(state);
         (committed, next)
+    }
+
+    /// [`Self::replication_status`] for a leader that opens a session. The
+    /// comparison begins where the last acknowledged record does, and ends where
+    /// the durable records end.
+    ///
+    /// A leader with a configured epoch starts again at the same epoch. If its
+    /// disk lost records that this replica kept, and it wrote others at their
+    /// offsets, the two histories are equal and a fence finds nothing, also not
+    /// the fence of a later leader that has a lease. Reported as held, those
+    /// records were never compared, and the next append landed on top of them
+    /// and counted for the majority. So all above the mark is compared
+    /// ([`Self::compare_sent_by`]).
+    ///
+    /// What the mark covers was acknowledged, so the leader has it, unless its
+    /// disk lost that too. The last record under the mark is compared for that:
+    /// if the leader has another one there, or none, this replica keeps its own
+    /// and gets no session.
+    ///
+    /// The mark is on disk with the appends ([`Self::persist_committed_floor`]),
+    /// so after a restart it is behind by what was last written. A replica that
+    /// `vtopctl node repair` just made has none, and all of it is compared: the
+    /// segments it copied can hold records that were never acknowledged.
+    pub fn session_status(&self) -> SessionStatus {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mark = self.cluster_committed.get();
+        let known = mark.saturating_sub(1).max(state.segment.base_offset());
+        let durable = self.ack_through(state.segment.committed_offset());
+        drop(state);
+        let compare_from = durable.min(known);
+        SessionStatus {
+            compare_from,
+            durable,
+            acknowledged_there: compare_from < mark,
+        }
     }
 
     /// `offset`, capped at the start of a kept dispute (#616 review): every
@@ -2904,6 +3046,64 @@ impl InProcessFollower {
             self.show_last_mark();
         }
         applied
+    }
+
+    /// Compare the records of `requests` with what this replica holds at the
+    /// same offsets, and append nothing. Where the first one differs, this log
+    /// is cut, as an append over it would do ([`Self::discard_conflicting_tail`]).
+    /// Returns where the two logs first differ, or where the records end.
+    ///
+    /// An append cannot stand in for this. It looks a record up by its producer
+    /// and sequence, wherever it is, because a leader may repeat an old one. And
+    /// a leader of a v1 range may not know the producers of its own records:
+    /// here they come as its log stores them.
+    pub fn compare_sent_by(
+        &self,
+        sender: Option<Uuid>,
+        requests: &[ReplicaAppendRequest],
+    ) -> Result<ReplicaAppendResponse, (ErrorCode, String)> {
+        if !self.is_online() {
+            return Err((
+                ErrorCode::Overloaded,
+                format!("follower {} is offline", self.node_id),
+            ));
+        }
+        let meta = self.meta_fencing_epoch.lock();
+        for request in requests {
+            if request.range != self.range {
+                return Err((
+                    ErrorCode::WrongRange,
+                    "replica comparison range identity does not match this follower".to_owned(),
+                ));
+            }
+            let writer = Some(sender.unwrap_or(request.leader_node_id));
+            self.check_write_fencing(&meta, request.fencing_epoch, writer, "replica comparison")?;
+            self.check_lease_holder(&meta, request.fencing_epoch, writer, "replica comparison")?;
+        }
+        self.finish_owed_cut(&meta)?;
+        self.history_ready()?;
+        let mut same_through = 0;
+        let mut differs_at = None;
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for request in requests {
+                let base = request.expected_base_offset;
+                differs_at = first_difference(&mut state.segment, request)?;
+                same_through = differs_at.unwrap_or(base + request.records.len() as u64);
+                if differs_at.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some(offset) = differs_at {
+            self.cut_what_the_leader_lacks(offset)?;
+        }
+        Ok(ReplicaAppendResponse {
+            local_committed_offset: same_through,
+        })
     }
 
     /// Show the last mark a leader sent over records appended since it

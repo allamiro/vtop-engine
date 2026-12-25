@@ -1007,11 +1007,16 @@ fn a_refused_resend_is_reported_until_the_mark_is_past_it() {
 }
 
 /// A leader that stops leaves its mark for the role that opens the directory
-/// next. One that is killed cannot, and one whose disk refuses it stops all the
-/// same.
+/// next. One that is killed cannot, unless it did so while it led, and one whose
+/// disk refuses it stops all the same.
 #[test]
 fn a_leader_that_stops_stores_its_mark() {
-    for (case, stored) in [("stops", 1), ("is killed", 0), ("cannot store", 0)] {
+    for (case, stored) in [
+        ("stops", 1),
+        ("is killed", 0),
+        ("stored it and is killed", 1),
+        ("cannot store", 0),
+    ] {
         let cluster = Cluster::new(false);
         let floor = cluster.nodes[A].dir.path().join("committed-floor");
         let leader = cluster.elect(A, C, 1);
@@ -1021,7 +1026,10 @@ fn a_leader_that_stops_stores_its_mark() {
         }
         leader.produce(0, "first").unwrap();
         assert_eq!(leader.mark(), 1);
-        if case == "is killed" {
+        if case.ends_with("is killed") {
+            if stored == 1 {
+                leader.broker.store_mark_now();
+            }
             drop(leader);
         } else {
             assert_eq!(leader.broker.quiesce().unwrap(), 1, "a leader that {case}");

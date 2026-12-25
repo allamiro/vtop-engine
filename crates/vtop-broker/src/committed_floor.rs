@@ -73,12 +73,14 @@
 //! shutdown; a lagging floor only weakens the guard toward yesterday's
 //! behaviour, never blocks legitimate work.
 //!
-//! A leader stores its mark once, when it stops in order (its broker's
-//! `quiesce`, #727), so that the role that opens the directory next starts
-//! from it: a leader that may not vouch yet for what it inherited serves
-//! reads up to the mark it has (`crate::inherited`). Not while it leads,
-//! which would add a sync to the produce path: a leader that is killed leaves
-//! what it had stored as a follower, and that is only too low.
+//! A leader stores its mark when it stops in order (its broker's `quiesce`,
+//! #727), so that the role that opens the directory next starts from it: a
+//! leader that may not vouch yet for what it inherited serves reads up to the
+//! mark it has (`crate::inherited`). One with a lease also stores it about once
+//! a second, away from the produce path. If it is killed, it comes back as a
+//! follower, and all it holds above the stored mark is compared with the new
+//! leader's log. A leader with a configured epoch that is killed leaves what it
+//! had stored before, and that is only too low.
 //!
 //! # Layout (104 bytes exactly: two 52-byte frames)
 //!
