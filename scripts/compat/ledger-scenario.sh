@@ -5,8 +5,8 @@
 # in the order a real engine meets them:
 #
 #   1. three lines, a good store: a batch commits (a digest candidate);
-#   2. two lines, a store path through a regular file (every upload fails,
-#      ENOTDIR): a REPLAY_REQUIRED row;
+#   2. two lines, a store with a regular file where the keys need a directory
+#      (every upload fails, ENOTDIR): a REPLAY_REQUIRED row;
 #   3. two more, still failing: a second REPLAY_REQUIRED row, read to the end
 #      of the grown file;
 #   4. two more, a good store: the replay and the new bytes commit;
@@ -36,7 +36,6 @@ D="$2"
 [[ ! -e "$D" ]] || { echo "$D exists" >&2; exit 2; }
 mkdir -p "$D/store" "$D/work"
 D="$(cd "$D" && pwd)"
-: > "$D/notadir"
 : > "$D/app.log"
 
 if [[ -n "${LEDGER_SCENARIO_POSTGRES:-}" ]]; then
@@ -69,7 +68,21 @@ partitioning: {}
 YAML
 }
 write_cfg good.yaml "$D/store"
-write_cfg bad.yaml "$D/notadir/store"
+write_cfg bad.yaml "$D/blocked"
+
+# The bad store: the archive as far as the engine can tell, or it would not
+# start, with a file in the place of each directory the good one has. An older
+# release does not look for the marker.
+block() {
+  local dir
+  mkdir -p "$D/blocked/telemetry-data"
+  : > "$D/blocked/telemetry-data/.vtop-archive"
+  for dir in "$D"/store/telemetry-data/*/; do
+    # Nothing archived: the cell says so.
+    [[ -d "$dir" ]] || continue
+    : > "$D/blocked/telemetry-data/$(basename "$dir")"
+  done
+}
 
 lines() { # <label> <count>
   local i
@@ -91,6 +104,7 @@ if [[ -n "${LEDGER_SCENARIO_POSTGRES:-}" ]]; then
 fi
 lines first 3
 run good.yaml ok
+block
 lines second 2
 run bad.yaml fail
 lines third 2

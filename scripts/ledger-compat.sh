@@ -67,14 +67,13 @@ if ! command -v sqlite3 > /dev/null && [[ -z "${LEDGER_COMPAT_NO_SQLITE3:-}" ]];
   fail "sqlite3 is not on the PATH; install it, or set LEDGER_COMPAT_NO_SQLITE3=1 to skip the column checks"
 fi
 
-# Only keys every replayed release knows. $3, when set, names the file the
-# store path runs through: every upload fails (ENOTDIR).
+# Only keys every replayed release knows. $3, when set, names a config whose
+# store is the one `block` makes: every upload fails (ENOTDIR).
 write_config() {
   local dir="$1" store="$2" name="${3:-config.yaml}" local_path="$1/store"
   mkdir -p "$dir"
   if [[ "$name" != config.yaml ]]; then
-    : > "$dir/notadir"
-    local_path="$dir/notadir/store"
+    local_path="$dir/blocked"
   fi
   cat > "$dir/$name" <<YAML
 engine:
@@ -96,6 +95,18 @@ partitioning: {}
 YAML
 }
 
+# The store of broken.yaml: the archive as far as the engine can tell, or it
+# would not start, with a file in the place of each directory the good one has.
+block() {
+  local dir="$1" key
+  mkdir -p "$dir/blocked/telemetry-data"
+  : > "$dir/blocked/telemetry-data/.vtop-archive"
+  for key in "$dir"/store/telemetry-data/*/; do
+    [[ -d "$key" ]] || fail "$dir/store holds no archived object"
+    : > "$dir/blocked/telemetry-data/$(basename "$key")"
+  done
+}
+
 append() { printf '%s\n' "$2" >> "$1/input.log"; }
 
 # The steps both backends share. $1: the directory, $2: a log-name prefix.
@@ -114,6 +125,7 @@ exercise() {
 
   # An incomplete row of this build's, for the old release's recovery.
   append "$dir" "$p third"
+  block "$dir"
   "$NEW_BIN" process-once --source file --config "$dir/broken.yaml" \
     > "$WORKDIR/logs/$p-new-broken.log" 2>&1 || true
   grep -q 'state=failed' "$WORKDIR/logs/$p-new-broken.log" \
