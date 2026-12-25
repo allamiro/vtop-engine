@@ -232,7 +232,7 @@ The Kafka releases the source is tested against are listed in
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Read files. |
-| `paths` | **Required** in the block | Glob patterns of files to read. |
+| `paths` | **Required** in the block | Glob patterns of files to read. Match the names your logs are rotated to as well. A file renamed to a name that no pattern matches is read to its end by the engine that was reading it, up to 128 files; what is written to one while no engine runs, or between two `process-once` runs, is not archived, and the next start names it at WARN, with [exceptions](../reference/limitations.md). |
 | `whole_file` | `false` | Read each file as one record instead of line by line. Needed for binary or already-compressed files. There is no "file is finished" check: each read archives the file as far as it has been written, and bytes added later go into further objects for the later byte ranges; readers put a file back together from its manifests by path, inode and range. Drop files atomically: write each one under a name the `paths` patterns do not match, on the same filesystem, then rename it into place. A file changed in place is archived again in full only when its first 4 KiB or the 4 KiB below the archived end changes; other changes are not seen. A file larger than `batching.max_bytes` is refused on every pass and never archived, and each file is read into memory whole. With `compression.type: none` the object is the file byte for byte, so its manifest's SHA-256 is the file's `sha256sum`. See [Verified migration](../operate/verified-migration.md) and [Science archive](../operate/science-archive.md). |
 | `delete_after_commit` | `false` | Delete a file once a committed batch covers it to its end and it has stayed unwritten for `delete_quiet_seconds`. On Linux the engine first takes a write lease, so a file any process still holds open is kept. Where no lease can be taken (macOS, NFS or FUSE, another user's file, a container without `CAP_LEASE`) the file is kept, unless `delete_without_open_check` is set. For finished files only, never a live log. In releases to v0.12.6, leave it off where the host's clock can be set back: a file can then be deleted with lines that were never archived ([known limitations](../reference/limitations.md)). |
 | `delete_quiet_seconds` | `3600` | How long a fully archived file must stay unwritten before it is deleted. |
@@ -243,7 +243,7 @@ The Kafka releases the source is tested against are listed in
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `false` | Read syslog spool files written by rsyslog or syslog-ng. |
-| `paths` | **Required** in the block | Glob patterns of spool files. Each batch's marker records the earliest and latest time its lines start with, when they start with an RFC 3339 or RFC 5424 timestamp ([limitations](../reference/limitations.md)). |
+| `paths` | **Required** in the block | Glob patterns of spool files. Match the names your spools are rotated to as well: a spool renamed to a name that no pattern matches loses what was not read yet, and one that a pattern matches is archived again from its start ([limitations](../reference/limitations.md)). Each batch's marker records the earliest and latest time its lines start with, when they start with an RFC 3339 or RFC 5424 timestamp ([limitations](../reference/limitations.md)). |
 
 ## `upload`
 

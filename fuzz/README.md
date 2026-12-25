@@ -162,6 +162,7 @@ source and gate.
 | `vtop-state` (recovery: claims, fences, the ledger) | `store.rs`, `fence.rs`, `sqlite_store.rs` | 0.786, 0.763, 0.831, then 0.929, 0.947, 0.944 | **gated** at 0.87, 0.89, 0.89 |
 | `vtop-upload` (verify) | `base.rs`, `multipart.rs` | 0.641, 0.708, then 0.982, 1.000 | **gated** at 0.93, 0.95 |
 | `vtop-adapters` (file continuity) | `continuity.rs`, `rotated.rs`, `file_source.rs` | 0.759, 0.765, 0.741, then 0.963, 0.971, 0.975 | **gated** at 0.91, 0.92, 0.92 |
+| `vtop-adapters-follow-0` to `-2` (renamed files) | `file_source/follow.rs`, shared by three jobs | not yet | report only |
 | `vtop-adapters-spool` (syslog spools) | `syslog_spool_source.rs` | not yet | report only |
 | `vtop-adapters-kafka-0` to `-3` (Kafka, with its feature) | `kafka_source.rs`, shared by four jobs | not yet; what the source does against a broker is tested in `ci.yml`, not by these mutants | report only |
 
