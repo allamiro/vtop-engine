@@ -37,9 +37,9 @@ use crate::{
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use uuid::Uuid;
-use vtop_log::{Durability, FetchBatch, LogRecord, SegmentSet};
+use vtop_log::{Durability, FetchBatch, LogError, LogRecord, SegmentSet};
 use vtop_protocol::{
     CommittedHwmUpdate, ErrorCode, ProduceRecord, RangeIdentity, ReplicaAppendRequest,
     ReplicaAppendResponse,
@@ -270,15 +270,16 @@ fn cut_from(base: u64, offset: u64, mark: u64) -> u64 {
 /// from its base on, which is as many records as were sent unless it was
 /// interleaved, and the walk ends at the first record that contradicts it.
 ///
-/// A log that cannot be read says nothing, and a request of retries is then
-/// left to the duplicate path, as in the follower's other comparison. A record
+/// A log that cannot be read is an error: the duplicate path would acknowledge
+/// the request on the offsets alone. Records below the first offset are not one:
+/// retention took them, and they were acknowledged before it could. A record
 /// the retry window rules out is not held whatever the log says.
 fn disputed_in_log(
     segment: &mut SegmentSet,
     base: u64,
     sent: &[LogRecord],
     committed: u64,
-) -> Option<u64> {
+) -> Result<Option<u64>, LogError> {
     let absent = sent
         .iter()
         .any(|record| !segment.below_retry_window(record) && segment.held_offset(record).is_none());
@@ -286,11 +287,13 @@ fn disputed_in_log(
     let mut next = None;
     let mut cursor = base;
     while cursor < committed {
-        let Ok(batch) = segment.fetch_through(cursor, usize::MAX, sent.len(), committed) else {
-            return unproven;
+        let batch = match segment.fetch_through(cursor, usize::MAX, sent.len(), committed) {
+            Ok(batch) => batch,
+            Err(LogError::OffsetBelowRange { .. }) => return Ok(unproven),
+            Err(error) => return Err(error),
         };
         if batch.records.is_empty() {
-            return unproven;
+            return Ok(unproven);
         }
         cursor = batch.next_offset;
         for held in batch.records {
@@ -298,13 +301,13 @@ fn disputed_in_log(
                 Some(index) => index,
                 None => match sent.iter().position(|record| *record == held.record) {
                     Some(index) => index,
-                    None => return Some(held.offset),
+                    None => return Ok(Some(held.offset)),
                 },
             };
             let expected = &sent[at];
             if held.record == *expected {
                 if at + 1 == sent.len() {
-                    return unproven;
+                    return Ok(unproven);
                 }
                 next = Some(at + 1);
                 continue;
@@ -313,11 +316,22 @@ fn disputed_in_log(
                 && held.record.producer_epoch == expected.producer_epoch
                 && held.record.sequence == expected.sequence;
             if absent || same_place {
-                return Some(held.offset);
+                return Ok(Some(held.offset));
             }
         }
     }
-    unproven
+    Ok(unproven)
+}
+
+/// The refusal of an append over records this replica cannot read back.
+fn unreadable(base: u64, error: &LogError) -> (ErrorCode, String) {
+    (
+        ErrorCode::Storage,
+        format!(
+            "this replica cannot read its own log from offset {base}, so it cannot say whether \
+             it holds the records sent; it does not acknowledge them: {error}"
+        ),
+    )
 }
 
 /// How far above a request's epoch [`newer_epoch_in_v1_log`] looks for epochs
@@ -429,6 +443,9 @@ pub struct InProcessFollower {
     /// What retention has been doing, for the exporter (#561).
     retention_stats: crate::retention_stats::RetentionStats,
     state: Mutex<FollowerState>,
+    /// The offset of a cut that failed and left the range closed, or
+    /// [`NO_CUT_OWED`]: see [`Self::finish_owed_cut`].
+    owed_cut: AtomicU64,
     online: AtomicBool,
     /// When set, appends land with [`Durability::Buffered`] and are not
     /// committed until [`Self::flush_held_fsync`]. Used by the data-plane
@@ -513,6 +530,9 @@ impl KeptDispute {
     }
 }
 
+/// No cut is owed ([`InProcessFollower::finish_owed_cut`]).
+const NO_CUT_OWED: u64 = u64::MAX;
+
 impl InProcessFollower {
     pub fn new(
         node_id: Uuid,
@@ -583,6 +603,7 @@ impl InProcessFollower {
                 producer_epochs,
                 followed: HashMap::new(),
             }),
+            owed_cut: AtomicU64::new(NO_CUT_OWED),
             online: AtomicBool::new(true),
             hold_fsync: AtomicBool::new(false),
             kept_dispute: Mutex::new(None),
@@ -644,7 +665,13 @@ impl InProcessFollower {
         // synchronizes with. Every caller reaches adoption without holding
         // that lock; the fence, which does hold it, uses the locked
         // variant below.
-        let _meta = self.meta_fencing_epoch.lock();
+        let meta = self.meta_fencing_epoch.lock();
+        // Not over a cut that is owed: the history still names what is cut.
+        // The epoch stays unseen, so nothing is taken under it meanwhile, and
+        // the lease watcher comes again.
+        if self.finish_owed_cut(&meta).is_err() {
+            return false;
+        }
         self.adopt_fencing_epoch_locked(epoch)
     }
 
@@ -1405,10 +1432,16 @@ impl InProcessFollower {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let outcome = state
-                .segment
-                .truncate_to(offset)
-                .map_err(|source| BrokerError::InvalidConfig(source.to_string()))?;
+            let outcome = match state.segment.truncate_to(offset) {
+                Ok(outcome) => outcome,
+                Err(source) => {
+                    if state.segment.is_closed() {
+                        self.owed_cut.store(offset, Ordering::SeqCst);
+                    }
+                    return Err(BrokerError::InvalidConfig(source.to_string()));
+                }
+            };
+            self.owed_cut.store(NO_CUT_OWED, Ordering::SeqCst);
             // A kept dispute that started at or above the new tail is gone
             // with the records it described (#611). Retired under the state
             // lock, so a status snapshot sees the truncation and the
@@ -1467,6 +1500,53 @@ impl InProcessFollower {
         }
         drop(guard);
         Ok(outcome)
+    }
+
+    /// Finish a cut that failed on a disk that did not answer and left the
+    /// range closed. Reopening the range alone can finish the cut of the log,
+    /// and the epoch history would go on naming what is gone, so this does the
+    /// whole of [`Self::truncate_to`] again. Under the meta lock, which every
+    /// write holds, and before anything is appended: what is at or above the
+    /// offset is still what the cut was decided over.
+    fn finish_owed_cut(
+        &self,
+        _meta: &MutexGuard<'_, MetaLeaseState>,
+    ) -> Result<(), (ErrorCode, String)> {
+        let offset = self.owed_cut.load(Ordering::SeqCst);
+        if offset == NO_CUT_OWED {
+            return Ok(());
+        }
+        let kept = || {
+            *self
+                .kept_dispute
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        let before = kept();
+        match self.truncate_to(offset) {
+            Ok(_) => {
+                // The settlement of a dispute can be what was interrupted: the
+                // history its fence carried is taken with it, as there.
+                if let (Some(settled), None) = (before, kept()) {
+                    self.take_waiting_leader_lineage_locked(settled.epoch);
+                }
+                Ok(())
+            }
+            Err(problem) => Err((
+                ErrorCode::Storage,
+                format!(
+                    "a cut of this replica's log at offset {offset} is not finished: {problem}"
+                ),
+            )),
+        }
+    }
+
+    /// [`Self::finish_owed_cut`] for a caller without the meta lock.
+    fn reopen_if_closed(&self) -> Result<(), (ErrorCode, String)> {
+        if self.owed_cut.load(Ordering::SeqCst) == NO_CUT_OWED {
+            return Ok(());
+        }
+        self.finish_owed_cut(&self.meta_fencing_epoch.lock())
     }
 
     /// Discard a suffix an earlier fence kept in dispute, once an append or
@@ -1651,6 +1731,12 @@ impl InProcessFollower {
                 // compared, in order, with what this replica holds from the
                 // base.
                 //
+                // One of them is at the base on the leader. A request whose
+                // records are all held here and none of them there is held at
+                // other offsets than the leader's: two records that the leader
+                // lost, sent again in another order. It was acknowledged, and
+                // the leader's next record then replaced it here.
+                //
                 // A record older than this replica's retry window cannot be
                 // looked up. The log still holds it, so such a request is
                 // judged by reading that (#727).
@@ -1659,36 +1745,49 @@ impl InProcessFollower {
                     .any(|record| state.segment.below_retry_window(record))
                 {
                     let base = request.expected_base_offset;
-                    let disputed = disputed_in_log(&mut state.segment, base, &sent, committed);
+                    let disputed = disputed_in_log(&mut state.segment, base, &sent, committed)
+                        .map_err(|error| unreadable(base, &error))?;
                     if let Some(offset) = disputed {
                         conflict = Some(cut_from(base, offset, self.cluster_committed.get()));
                         break;
                     }
                     continue;
                 }
-                let mut fresh = false;
+                let base = request.expected_base_offset;
+                let (mut fresh, mut at_base) = (false, false);
                 let mut placed = Vec::with_capacity(sent.len());
                 for record in &sent {
                     match state.segment.held_offset(record) {
-                        Some(offset) if offset < request.expected_base_offset => continue,
-                        Some(_) => {}
+                        Some(offset) if offset < base => continue,
+                        Some(offset) => at_base |= offset == base,
                         None => fresh = true,
                     }
                     placed.push(record);
                 }
-                if !fresh {
+                if !fresh && at_base {
                     continue;
                 }
-                // A read that fails or stops short says nothing about the
-                // bytes: left to the duplicate path, as before.
-                let Ok(held_here) = state.segment.fetch_through(
-                    request.expected_base_offset,
-                    usize::MAX,
-                    placed.len(),
-                    committed,
-                ) else {
-                    continue;
-                };
+                if !fresh {
+                    conflict = Some(base);
+                    break;
+                }
+                // Without the bytes nobody can say whether these records are
+                // held, and the duplicate path below would acknowledge them on
+                // the offsets alone. Where retention has taken what was here,
+                // it was acknowledged, and one of these is not it: the leader
+                // writes below its own acknowledged records.
+                let held_here =
+                    match state
+                        .segment
+                        .fetch_through(base, usize::MAX, placed.len(), committed)
+                    {
+                        Ok(held) => held,
+                        Err(LogError::OffsetBelowRange { .. }) => {
+                            conflict = Some(base);
+                            break;
+                        }
+                        Err(error) => return Err(unreadable(base, &error)),
+                    };
                 let differs_at = held_here
                     .records
                     .iter()
@@ -1710,11 +1809,7 @@ impl InProcessFollower {
                     // request is still refused (it begins below the new tail,
                     // and a follower does not append part of a request), but
                     // what this replica holds is now a prefix of the leader's.
-                    conflict = Some(cut_from(
-                        request.expected_base_offset,
-                        offset,
-                        self.cluster_committed.get(),
-                    ));
+                    conflict = Some(cut_from(base, offset, self.cluster_committed.get()));
                     break;
                 }
             }
@@ -1817,7 +1912,9 @@ impl InProcessFollower {
     /// this replica made under an attestation naming it. Nothing here can
     /// check that; written earlier, the seed is lineage nobody authorized.
     pub fn adopt_attested_history(&self, epoch: u64) -> crate::BrokerResult<bool> {
-        let _meta = self.meta_fencing_epoch.lock();
+        let meta = self.meta_fencing_epoch.lock();
+        self.finish_owed_cut(&meta)
+            .map_err(|(_, problem)| BrokerError::InvalidConfig(problem))?;
         let log = self.log_view();
         crate::fencing_epochs::FencingEpochJournal::seed_attested_history_in(
             &self.fencing_epoch_journal,
@@ -1863,6 +1960,10 @@ impl InProcessFollower {
     /// again: a candidate that waits for its own history to be provable asks
     /// for nothing else.
     pub fn epoch_starts(&self) -> Vec<crate::fencing_epochs::EpochStart> {
+        // It names what is cut until the cut is finished.
+        if self.reopen_if_closed().is_err() {
+            return Vec::new();
+        }
         if self.fencing_epoch_history_broken.write_pending() {
             let _meta = self.meta_fencing_epoch.lock();
             let _ = self.history_ready();
@@ -1944,7 +2045,8 @@ impl InProcessFollower {
     /// IS the vote: the committed offset read inside the same critical
     /// section that stopped the log.
     pub fn fence_locally(&self, epoch: u64) -> Result<u64, (ErrorCode, String)> {
-        let _meta = self.meta_fencing_epoch.lock();
+        let meta = self.meta_fencing_epoch.lock();
+        self.finish_owed_cut(&meta)?;
         self.adopt_fencing_epoch_locked(epoch);
         // RE-READ AFTER ADOPTING, and DECISIVE for the whole critical
         // section (review, twice): adoption everywhere else now takes the
@@ -2191,6 +2293,7 @@ impl InProcessFollower {
         }
         // Before the adoption below, which writes the journal (R8).
         self.check_lease_holder(&meta, epoch, sender, "fence")?;
+        self.finish_owed_cut(&meta)?;
         // Records the start durably before the epoch becomes visible, exactly
         // as the append path does. A replica holding records with NO history
         // stays that way: `record_adoption` refuses to fabricate a first
@@ -2650,6 +2753,7 @@ impl InProcessFollower {
         let old_segment = std::mem::replace(&mut state.segment, segment);
         let old_epochs = std::mem::replace(&mut state.producer_epochs, producer_epochs);
         state.followed.clear();
+        self.owed_cut.store(NO_CUT_OWED, Ordering::SeqCst);
         Ok((old_segment, old_epochs))
     }
 
@@ -2834,6 +2938,7 @@ impl InProcessFollower {
         let writer = Some(sender.unwrap_or(request.leader_node_id));
         self.check_write_fencing(&meta, request.fencing_epoch, writer, "replica append")?;
         self.check_lease_holder(&meta, request.fencing_epoch, writer, "replica append")?;
+        self.finish_owed_cut(&meta)?;
         // Nothing lands that the epoch history cannot describe (#727).
         self.history_ready()?;
         // Before the duplicate check below can ack a record this replica
@@ -3044,6 +3149,7 @@ impl InProcessFollower {
                 )?;
             }
         }
+        self.finish_owed_cut(&meta)?;
         // The same guard as the single-request path (#611), once for the
         // whole group and before the state lock `truncate_to` needs. Only
         // for this range under an epoch the fencing check admits: a group
@@ -3263,6 +3369,7 @@ impl InProcessFollower {
         let meta = self.meta_fencing_epoch.lock();
         self.check_write_fencing(&meta, update.fencing_epoch, sender, "high-water mark")?;
         self.check_lease_holder(&meta, update.fencing_epoch, sender, "high-water mark")?;
+        self.finish_owed_cut(&meta)?;
         // A mark past a kept dispute's start discards the suffix first
         // (#611, #616 review). Applied over it, the mark would expose the
         // kept records as committed and put them below a mark no truncation

@@ -984,6 +984,254 @@ fn sweep_cross_segment_truncation(build: &dyn Fn(&Env) -> SegmentSet) {
     }
 }
 
+/// Storage errors at every operation of a cut across segments, and of one
+/// inside the tail, in a process that goes on: one error, and a disk that fails
+/// from there on and comes back later.
+/// The cut is done or the whole range is there, the set still answers, the cut
+/// asked for again is done, the set takes records, and a restart later finds
+/// what it wrote. The set used to be left without a tail, and every later call
+/// panicked. A marker that was written although its write failed used to
+/// stay, and the restart then cut the records written since. A cut inside the
+/// tail went on claiming records whose bytes were gone.
+#[test]
+fn sim_a_truncation_goes_on_after_an_error_at_every_operation() {
+    let kind = std::io::ErrorKind::Other;
+    let builds: [&dyn Fn(&Env) -> SegmentSet; 2] = [&build_rolled_range, &build_rolled_range_v2];
+    let cases = builds.into_iter().enumerate();
+    for (format, build, in_tail) in cases.flat_map(|(n, b)| [(n, b, false), (n, b, true)]) {
+        let started = |fault: Option<FaultPlan>| {
+            let sim = SimStorage::new();
+            sim.create_dir_all(Path::new(ROOT));
+            let env = sim.env(SEED);
+            let mut set = build(&env);
+            let end = set.next_offset();
+            let cut = if in_tail {
+                set.active().base_offset() + 1
+            } else {
+                set.sealed()[1].base_offset()
+            };
+            assert!(cut < end, "the tail holds two records or more");
+            let first = sim.op_count();
+            sim.set_fault(fault.unwrap_or(FaultPlan::None));
+            let outcome = set.truncate_to(cut);
+            (sim, env, set, cut, end, first, outcome)
+        };
+        let (sim, _, _, _, _, first, clean) = started(None);
+        clean.unwrap();
+        let (mut done, mut undone, mut closed) = (0, 0, 0);
+        for op in first..sim.op_count() {
+            for lasts in [false, true] {
+                let fault = || {
+                    Some(if lasts {
+                        FaultPlan::FailOpsFrom { op, kind }
+                    } else {
+                        FaultPlan::FailOp { op, kind }
+                    })
+                };
+                let context = format!(
+                    "format={format} in_tail={in_tail} op={op} lasts={lasts} seed={SEED:#x}"
+                );
+                let (sim, env, mut set, cut, end, _, outcome) = started(fault());
+                match &outcome {
+                    Ok(outcome) => {
+                        assert_eq!((set.next_offset(), outcome.next_offset), (cut, cut));
+                        done += 1;
+                    }
+                    Err(_) if set.is_closed() => {
+                        assert!(lasts, "one error leaves the range open ({context})");
+                        // What it refuses, and what it still answers.
+                        assert_eq!(set.next_offset(), cut, "{context}");
+                        set.commit().unwrap_err();
+                        sim.set_fault(FaultPlan::None);
+                        // Up to the cut, or up to the tail that was given up.
+                        let there = if in_tail { cut - 1 } else { cut };
+                        let read = set.fetch_through(0, usize::MAX, usize::MAX, end);
+                        assert_eq!(read.unwrap().next_offset, there, "{context}");
+                        let rest = set.fetch_through(there, usize::MAX, usize::MAX, end);
+                        assert_eq!(rest.is_err(), in_tail, "{context}");
+                        assert!(set.is_closed(), "{context}");
+                        closed += 1;
+                    }
+                    Err(_) => {
+                        assert_eq!(set.next_offset(), end, "it cut nothing ({context})");
+                        undone += 1;
+                    }
+                }
+                sim.set_fault(FaultPlan::None);
+                set.truncate_to(cut)
+                    .unwrap_or_else(|error| panic!("the cut must go on ({context}): {error}"));
+                assert_eq!(set.next_offset(), cut, "{context}");
+                set.append_group(
+                    &[range_record(cut)],
+                    Durability::Fsync,
+                    Uuid::from_u128(90_000),
+                )
+                .unwrap_or_else(|error| panic!("it must take records ({context}): {error}"));
+                drop(set);
+                let mut reopened = SegmentSet::open_in(&env, Path::new(ROOT)).unwrap().unwrap();
+                assert_eq!(reopened.next_offset(), cut + 1, "{context}");
+                let batch = reopened
+                    .fetch_through(0, usize::MAX, usize::MAX, cut + 1)
+                    .unwrap();
+                assert_eq!(batch.records.len() as u64, cut + 1, "{context}");
+
+                // Nobody asks for the cut again. What the set takes from here
+                // on stays, also over a restart.
+                let (sim, env, mut set, ..) = started(fault());
+                sim.set_fault(FaultPlan::None);
+                let next = set.next_offset();
+                set.append_group(
+                    &[range_record(next)],
+                    Durability::Fsync,
+                    Uuid::from_u128(90_001),
+                )
+                .unwrap_or_else(|error| panic!("it must take records ({context}): {error}"));
+                drop(set);
+                let mut reopened = SegmentSet::open_in(&env, Path::new(ROOT)).unwrap().unwrap();
+                assert_eq!(reopened.next_offset(), next + 1, "{context}");
+                let batch = reopened
+                    .fetch_through(0, usize::MAX, usize::MAX, next + 1)
+                    .unwrap();
+                assert_eq!(batch.records.len() as u64, next + 1, "{context}");
+
+                // The power fails instead, right after the error.
+                let (sim, env, set, cut, end, _, _) = started(fault());
+                drop(set);
+                sim.crash();
+                sim.reboot();
+                sim.set_fault(FaultPlan::None);
+                let reopened = SegmentSet::open_in(&env, Path::new(ROOT))
+                    .unwrap_or_else(|error| panic!("a power loss then ({context}): {error}"))
+                    .unwrap();
+                let next = reopened.next_offset();
+                assert!(next == cut || next == end, "next={next} ({context})");
+            }
+        }
+        assert!(
+            done > 0 && undone > 0 && closed > 0,
+            "in_tail={in_tail} done={done} undone={undone} closed={closed}"
+        );
+    }
+}
+
+/// A disk that starts to fail in the middle of a retention pass, and then fails
+/// an append or a cut, and comes back later. The retention may be promised on
+/// disk while the process knows nothing of it. Reopening the range finishes it,
+/// so the range begins later than the one it replaces. That was refused as
+/// another range, and the range stayed closed until a restart.
+#[test]
+fn sim_a_retention_that_fails_does_not_keep_the_range_closed() {
+    let kind = std::io::ErrorKind::Other;
+    let policy = vtop_log::RetentionPolicy {
+        max_total_bytes: 600,
+    };
+    let started = |fault: Option<u64>| {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new(ROOT));
+        let env = sim.env(SEED);
+        let mut set = build_rolled_range(&env);
+        let (first, end) = (sim.op_count(), set.next_offset());
+        if let Some(op) = fault {
+            sim.set_fault(FaultPlan::FailOpsFrom { op, kind });
+        }
+        let outcome = set.retain(&policy, end);
+        (sim, env, set, first, outcome)
+    };
+    let (sim, _, _, first, clean) = started(None);
+    assert!(clean.unwrap().segments_removed > 0);
+    // The append or the cut fails at one of its steps. The first ones, a seek
+    // or a read, change nothing, and only a write that fails has the range
+    // reopened. A cut can have fewer steps than are tried here.
+    for (cuts, steps) in [(false, 0..4_u64), (true, 0..12)] {
+        let mut moved = 0;
+        let ops = first..sim.op_count();
+        for (op, step) in ops.flat_map(|op| steps.clone().map(move |step| (op, step))) {
+            let context = format!("cuts={cuts} op={op} step={step} seed={SEED:#x}");
+            let (sim, env, mut set, ..) = started(Some(op));
+            let base = set.base_offset();
+            let op = sim.op_count() + step;
+            sim.set_fault(FaultPlan::FailOpsFrom { op, kind });
+            let append = |set: &mut SegmentSet| {
+                let record = range_record(set.next_offset());
+                set.append_group(&[record], Durability::Fsync, Uuid::from_u128(90_002))
+            };
+            if cuts {
+                let cut = set.active().base_offset() + 1;
+                if set.truncate_to(cut).is_ok() {
+                    continue;
+                }
+            } else {
+                append(&mut set).unwrap_err();
+            }
+            sim.set_fault(FaultPlan::None);
+            append(&mut set)
+                .unwrap_or_else(|error| panic!("it must take records ({context}): {error}"));
+            moved += u32::from(base == 0 && set.base_offset() > 0);
+            let end = set.next_offset();
+            drop(set);
+            let mut reopened = SegmentSet::open_in(&env, Path::new(ROOT)).unwrap().unwrap();
+            let start = reopened.base_offset();
+            assert_eq!(reopened.next_offset(), end, "{context}");
+            let batch = reopened
+                .fetch_through(start, usize::MAX, usize::MAX, end)
+                .unwrap();
+            let offsets: Vec<u64> = batch.records.iter().map(|record| record.offset).collect();
+            assert_eq!(offsets, (start..end).collect::<Vec<_>>(), "{context}");
+        }
+        assert!(moved > 0, "cuts={cuts}: no retention was left half done");
+    }
+}
+
+/// The same for the header rewrite of an empty tail, which also gives the
+/// tail up while it works.
+#[test]
+fn sim_a_header_rewrite_that_fails_leaves_a_range_that_goes_on() {
+    let kind = std::io::ErrorKind::Other;
+    let started = |fault: FaultPlan| {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new(ROOT));
+        let env = sim.env(SEED);
+        let mut set =
+            SegmentSet::create_in(&env, Path::new(ROOT), range_descriptor(), range_config())
+                .unwrap();
+        let first = sim.op_count();
+        sim.set_fault(fault);
+        let limits = vtop_log::RollThresholds {
+            max_segment_bytes: Some(range_config().max_segment_bytes * 2),
+            ..Default::default()
+        };
+        let outcome = set.reconfigure(limits, Uuid::from_u128(80_000));
+        (sim, env, set, limits, first, outcome)
+    };
+    let (sim, _, _, _, first, clean) = started(FaultPlan::None);
+    clean.unwrap();
+    let mut closed = 0;
+    for op in first..sim.op_count() {
+        for fault in [
+            FaultPlan::FailOp { op, kind },
+            FaultPlan::FailOpsFrom { op, kind },
+        ] {
+            let context = format!("fault={fault:?} seed={SEED:#x}");
+            let (sim, env, mut set, limits, _, _) = started(fault);
+            assert_eq!(set.next_offset(), 0, "{context}");
+            closed += u64::from(set.is_closed());
+            sim.set_fault(FaultPlan::None);
+            set.append_group(
+                &[range_record(0)],
+                Durability::Fsync,
+                Uuid::from_u128(90_000),
+            )
+            .unwrap_or_else(|error| panic!("it must take records ({context}): {error}"));
+            set.reconfigure(limits, Uuid::from_u128(80_001))
+                .unwrap_or_else(|error| panic!("and new limits ({context}): {error}"));
+            drop(set);
+            let reopened = SegmentSet::open_in(&env, Path::new(ROOT)).unwrap().unwrap();
+            assert_eq!(reopened.next_offset(), 1, "{context}");
+        }
+    }
+    assert!(closed > 0, "a disk that goes on failing closes the range");
+}
+
 /// Inject one storage error at every operation of a durable append workload:
 /// the error must surface with its kind intact, poisoned writers must refuse
 /// further appends, and recovery must always restore a consistent state.

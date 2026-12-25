@@ -435,6 +435,15 @@ impl ActiveSegment {
         let mut scan = inspection.scan;
         scan.truncated_bytes = inspection.actual_len.saturating_sub(scan.valid_end);
         if scan.truncated_bytes > 0 {
+            // The commit boundary read here can be one whose write failed at
+            // its last step, the sync of the directory. A power loss could
+            // then bring back the older one, which names more than the file
+            // holds once it is cut, and no open accepts that.
+            if let Some(parent) = path.parent() {
+                env.storage
+                    .sync_dir(parent)
+                    .map_err(|source| io_error(parent, source))?;
+            }
             file.set_len(scan.valid_end)
                 .map_err(|source| io_error(&path, source))?;
         }
