@@ -15,16 +15,8 @@ name: TLS cost cell (VTOP over hybrid TLS, classical TLS and plain HTTP)
 # NOTHING IS COMMITTED, AND NO CACHE IS WRITTEN. The run directories are uploaded
 # as an artifact.
 on:
-  workflow_dispatch:
-    inputs:
-      plan:
-        description: "smoke (minutes) or hosted (about two hours)"
-        required: false
-        default: "smoke"
-      release:
-        description: "a release tag to run its published image; empty builds the engine from the branch"
-        required: false
-        default: ""
+  push:
+    branches: [scratch/pj-tls-cost]
 
 permissions:
   contents: read
@@ -37,12 +29,12 @@ concurrency:
 # workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
 jobs:
   run:
-    name: TLS cost cell (${{ inputs.plan }})
+    name: TLS cost cell (smoke)
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
-      PLAN: ${{ inputs.plan }}
-      RELEASE: ${{ inputs.release }}
+      PLAN: smoke
+      RELEASE: v0.12.13
     steps:
       - name: The inputs name a plan and a release
         run: |
