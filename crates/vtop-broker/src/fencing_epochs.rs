@@ -31,6 +31,16 @@
 //! at precisely the moment the answer matters, so entries are appended and
 //! fsynced before the epoch they describe is used.
 //!
+//! A range without a lease has its epoch from the configuration, and a replica
+//! that starts at it adopts nothing. A leader files it at its tail when it
+//! attaches its history. A follower files it when the leader's fence names it,
+//! or before its first record on a plane without fences. While the leader is of
+//! a release that does not file it, a follower that holds records does not
+//! either, and what it takes stays filed under the older epoch, as on the
+//! leader. The same goes for a leader whose history is empty: it names nothing.
+//! A follower with an empty log is the exception. It has no older epoch to file
+//! under, and names the one it starts at from offset 0.
+//!
 //! # Whose epoch a follower's records carry (#640)
 //!
 //! An entry names the epoch that WROTE the records from its start, which on
@@ -346,16 +356,24 @@ impl EpochHistoryHealth {
     /// extends it: cut what a crash left claiming records past the tail, file
     /// what a crash left unfiled, and record `first` as the epoch of an empty
     /// log with no history. What the disk refuses stays owed.
+    ///
+    /// `served` is an epoch that a leader serves from here on without adopting
+    /// it, because it starts at it: one raised in the configuration. It is
+    /// recorded at the tail, as an adoption is, and before the replica takes a
+    /// record. A history that already names it, or a later one, stays as it
+    /// is, and so does an empty one over records and a broken one.
     pub(crate) fn open_journal(
         &self,
         journal: &mut FencingEpochJournal,
         replica: &ReplicaName<'_>,
         log: LogView,
         first: Option<u64>,
+        served: Option<u64>,
     ) {
         journal.attach(Arc::clone(&self.behind));
         journal.owe(Owed {
             first,
+            adopt: served.filter(|_| !self.broken.load(Ordering::SeqCst)),
             ..Owed::at(log.tail)
         });
         if let Err(error) = journal.catch_up(log) {
@@ -1311,6 +1329,13 @@ impl FencingEpochJournal {
         Ok(false)
     }
 
+    /// Whether the newest epoch this history names is older than `epoch`: what
+    /// is written under `epoch` would be filed under that older one. `false`
+    /// for an empty history, which is unknown and stays so.
+    pub(crate) fn ends_before(&self, epoch: u64) -> bool {
+        self.entries.last().is_some_and(|last| last.epoch < epoch)
+    }
+
     /// Record an epoch adoption, honoring what the journal already knows.
     ///
     /// The append path's [`Self::record`] is the right tool when this replica
@@ -1625,9 +1650,7 @@ impl FencingEpochJournal {
         // its place, filing the new leader's records under an older epoch. A
         // caller that fences before adopting (a lease-driven broker adopts
         // its grant after the probe) sends exactly that.
-        let names_the_epoch = canonicalize_lineage(leader)
-            .last()
-            .is_some_and(|last| last.epoch == epoch);
+        let names_the_epoch = ends_with(leader, epoch);
         let vouches_for_anchor = leader.iter().any(|entry| entry.start_offset <= anchor);
         let agrees_below = anchor <= base || {
             let mine = clamp_lineage(&self.entries, base, anchor);
@@ -1670,9 +1693,7 @@ impl FencingEpochJournal {
             && leader.windows(2).all(|pair| {
                 pair[1].epoch > pair[0].epoch && pair[1].start_offset >= pair[0].start_offset
             })
-            && canonicalize_lineage(leader)
-                .last()
-                .is_some_and(|last| last.epoch == epoch);
+            && ends_with(leader, epoch);
         if !usable {
             self.drop_leader_lineage(epoch)?;
             return Ok(false);
@@ -2435,6 +2456,13 @@ pub fn canonicalize_lineage(entries: &[EpochStart]) -> Vec<EpochStart> {
         }
     }
     canonical
+}
+
+/// Whether the newest epoch a history names is `epoch`.
+pub(crate) fn ends_with(entries: &[EpochStart], epoch: u64) -> bool {
+    canonicalize_lineage(entries)
+        .last()
+        .is_some_and(|last| last.epoch == epoch)
 }
 
 /// Whether a fence caller's history proves that NONE of this replica's
