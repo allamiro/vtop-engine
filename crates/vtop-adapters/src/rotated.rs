@@ -33,6 +33,10 @@
 //! The descriptors are bounded: at most [`MAX_HELD_FILES`] in all, and one on
 //! a file that has left its path is closed [`HOLD_FOR`] after it was last used
 //! unless a re-read through it is in progress.
+//!
+//! The same descriptors finish a file that was renamed to a name no source
+//! pattern matches, with what had not been read of it: they are kept after
+//! their ranges are committed too. See `file_source::follow`.
 
 use crate::continuity::{self, Identity, Tail};
 use std::path::PathBuf;
@@ -52,6 +56,11 @@ pub(crate) const MAX_HELD_FILES: usize = 128;
 /// not kept for ever on the chance that a range read from it fails later.
 pub(crate) const HOLD_FOR: Duration = Duration::from_secs(60 * 60);
 
+/// How long a file that was renamed to a name no source pattern matches is
+/// still looked at after it last grew: its writer goes on writing to it until
+/// it opens the path again.
+pub(crate) const LINGER: Duration = Duration::from_secs(60);
+
 /// How many entries of the path's directory a search looks at, at most.
 const MAX_SCAN: usize = 10_000;
 
@@ -61,7 +70,8 @@ pub(crate) struct HeldFile {
     pub file: std::fs::File,
     pub inode: u64,
     /// The fingerprint of its first bytes, taken through this descriptor.
-    pub content: ContentFingerprint,
+    /// `None` while the file was empty: nothing of it has been read.
+    pub content: Option<ContentFingerprint>,
     /// The highest byte handed out from it.
     pub read_end: u64,
     /// The highest byte committed from it.
@@ -75,13 +85,17 @@ pub(crate) struct HeldFile {
     /// changes it.
     pub tail: Option<Tail>,
     pub touched: Instant,
+    /// When a read of it last returned records; `None` if none has. Of the
+    /// descriptors kept only in case their file is renamed, the one with the
+    /// oldest gives way first.
+    pub fed: Option<Instant>,
 }
 
 impl HeldFile {
     pub fn new(
         file: std::fs::File,
         inode: u64,
-        content: ContentFingerprint,
+        content: impl Into<Option<ContentFingerprint>>,
         read_end: u64,
         committed: u64,
         min_len: u64,
@@ -89,13 +103,19 @@ impl HeldFile {
         Self {
             file,
             inode,
-            content,
+            content: content.into(),
             read_end,
             committed,
             min_len: min_len.max(read_end),
             tail: None,
             touched: Instant::now(),
+            fed: None,
         }
+    }
+
+    /// How long the file is now; `None` when that could not be looked up.
+    pub fn len(&self) -> Option<u64> {
+        self.file.metadata().ok().map(|md| md.len())
     }
 
     /// Whether a range whose marker recorded `content` (its first page) and
@@ -156,18 +176,85 @@ pub(crate) struct Replay {
     pub drained: bool,
 }
 
+/// How far a file that left its path is followed to its end, when no source
+/// pattern matches the name it has now.
+#[derive(Debug)]
+pub(crate) struct Follow {
+    /// The first byte not read of it when it left the path.
+    pub from: u64,
+    /// No source pattern was found to match its new name since it left. Until
+    /// then nothing is read from it: under a listed name it is a source, and
+    /// would be archived twice.
+    pub unlisted: bool,
+    /// A read has reached its end once: from then on it takes turns with the
+    /// file at the path.
+    pub ended: bool,
+    /// The file at the path is read next, not this one.
+    pub yields: bool,
+    /// Its length when it was last looked at.
+    pub looked: u64,
+    /// When it left the path, or was last found longer.
+    pub grew: Instant,
+    /// Since when reading it has failed for a reason that can pass.
+    pub failing: Option<Instant>,
+}
+
+impl Follow {
+    pub fn new(from: u64) -> Self {
+        Self {
+            from,
+            unlisted: false,
+            ended: false,
+            yields: false,
+            looked: from,
+            grew: Instant::now(),
+            failing: None,
+        }
+    }
+}
+
 /// A file that has left the path its ranges were read under, kept so a range
-/// read from it can be read again.
+/// read from it can be read again, or so that it can be read to its end.
 #[derive(Debug)]
 pub(crate) struct RotatedFile {
     /// The source path the ranges were read under; re-read ranges carry it.
     pub path: String,
     pub held: HeldFile,
-    /// `None` until a range is handed back.
+    /// `None` until a range is handed back, or the file is followed.
     pub replay: Option<Replay>,
+    /// Set while it is read on to its end.
+    pub follow: Option<Follow>,
 }
 
 impl RotatedFile {
+    pub fn new(path: impl Into<String>, held: HeldFile, replay: Option<Replay>) -> Self {
+        Self {
+            path: path.into(),
+            held,
+            replay,
+            follow: None,
+        }
+    }
+
+    /// The same file, to be read on to its end from `from` unless a source
+    /// pattern matches its new name.
+    pub fn followed(mut self, from: u64) -> Self {
+        self.follow = Some(Follow::new(from));
+        self
+    }
+
+    /// Whether its descriptor is needed for bytes not read yet.
+    pub fn needed(&self) -> bool {
+        self.replaying() || self.follow.as_ref().is_some_and(|follow| !follow.unlisted)
+    }
+
+    /// The next read of it is of bytes handed out before, a range that
+    /// failed, and not of bytes never read.
+    pub fn rereading(&self) -> bool {
+        self.replay
+            .is_some_and(|replay| replay.read_byte < self.held.read_end)
+    }
+
     /// A range of it is being re-read and the read has not reached its end.
     pub fn replaying(&self) -> bool {
         self.replay.is_some_and(|replay| !replay.drained)
@@ -192,6 +279,13 @@ impl RotatedFile {
             .replay
             .map_or(start, |replay| replay.read_byte.min(start))
             .max(self.held.committed);
+        // A handed-back range precedes the replacement file even if the
+        // previous read reached EOF and yielded its next turn.
+        if let Some(follow) = self.follow.as_mut() {
+            follow.yields = false;
+            follow.ended = false;
+            follow.failing = None;
+        }
         self.replay = Some(Replay {
             read_byte,
             drained: false,
