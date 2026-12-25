@@ -7,11 +7,12 @@ use crate::errors::VtopError;
 use crate::manifest::{
     KeySourceKind, KeyringKey, ManifestKeyring, ManifestMacKey, ManifestWriteVersion,
 };
+use crate::partitioning::sanitize_bucket;
 use crate::secret_file::{SecretFile, SecretFileKind, SecretPolicy};
 use crate::types::{ChecksumAlgorithm, CompressionType, SourceType, TelemetryFormat};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -1484,6 +1485,66 @@ pub fn resolve_effective_transport(config_value: &str, override_value: Option<&s
 }
 
 impl UploadConfig {
+    /// The name the engine writes to in place of `bucket` as it is written;
+    /// `None` when they are the same. Of a template, its literal parts are
+    /// compared: a placeholder stands for a name that needs no change.
+    pub fn rewritten_bucket(&self) -> Option<String> {
+        const NAME: &str = "x";
+        let (mut plain, mut shown) = (String::new(), Vec::new());
+        let mut rest = self.bucket.as_str();
+        while let Some((literal, tail)) = rest.split_once('{') {
+            let (key, after) = tail.split_once('}').unwrap_or((tail, ""));
+            plain.push_str(literal);
+            plain.push_str(NAME);
+            shown.push((literal, format!("{{{key}}}")));
+            rest = after;
+        }
+        plain.push_str(rest);
+        if sanitize_bucket(&plain) == plain {
+            return None;
+        }
+        if shown.is_empty() {
+            return Some(sanitize_bucket(&self.bucket));
+        }
+        // The same rewrite, with the placeholders kept: each is swapped for
+        // a name of its own that the rewrite leaves alone, and put back.
+        let token = |i: usize| format!("vtopplaceholder{i}x");
+        let mut marked = String::new();
+        for (i, (literal, _)) in shown.iter().enumerate() {
+            marked.push_str(literal);
+            marked.push_str(&token(i));
+        }
+        marked.push_str(rest);
+        let mut used = sanitize_bucket(&marked);
+        for (i, (_, placeholder)) in shown.iter().enumerate() {
+            used = used.replace(&token(i), placeholder);
+        }
+        Some(used)
+    }
+
+    /// Refuse a bucket name that can be another bucket than the one the
+    /// engine would write to. The engine writes to names of `[a-z0-9-]`
+    /// only, and used to rewrite any other silently: `logs.example.com`, a
+    /// valid name, was archived to `logs-example-com`, a different bucket
+    /// with its own policy and retention. A new bucket cannot
+    /// have a name with upper case or `_`, and a local directory has no such
+    /// rule: both are a warning ([`VtopConfig::warnings`]).
+    pub fn validate_bucket_name(&self) -> Result<(), VtopError> {
+        let store = !(self.backend == "localfs" || self.backend.starts_with("mock"));
+        let names_another = self.bucket.contains(['.', ':', '/']) || self.bucket.contains("--");
+        match self.rewritten_bucket() {
+            Some(used) if store && names_another => Err(VtopError::Config(format!(
+                "upload.bucket {:?} cannot be used: the engine writes only to bucket names of \
+                 lower case letters, digits and single dashes. Releases before v0.13.0 wrote to \
+                 {used:?} instead, without saying so. If your archive is in {used:?}, set \
+                 upload.bucket to that; otherwise name another bucket of that form (for an \
+                 access point, its alias)",
+                self.bucket
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// The EFFECTIVE active transport: a non-empty `VTOP_S3_TRANSPORT` override
     /// wins over the config value, matching the precedence `config_from_upload`
     /// and `validate` apply (#479). Tuning must be selected by THIS name, not
@@ -2036,6 +2097,20 @@ impl VtopConfig {
         if self.manifest.write_version == ManifestWriteVersion::V0_3 {
             warnings.push(MANIFEST_03_DEPRECATION_WARNING.to_string());
         }
+        for unknown in crate::partitioning::unknown_placeholders(&self.upload.bucket) {
+            warnings.push(format!(
+                "upload.bucket {:?} has the unknown placeholder {{{unknown}}}, which stands for \
+                 nothing: what it should keep apart goes into one bucket",
+                self.upload.bucket
+            ));
+        }
+        if let Some(used) = self.upload.rewritten_bucket() {
+            warnings.push(format!(
+                "upload.bucket {:?} is not a name the engine can write to; it writes to {used:?}. \
+                 Set upload.bucket to {used:?}: nothing else changes",
+                self.upload.bucket
+            ));
+        }
         warnings
     }
 
@@ -2168,6 +2243,7 @@ impl VtopConfig {
         if self.upload.bucket.trim().is_empty() {
             return Err(VtopError::Config("upload.bucket must not be empty".into()));
         }
+        self.upload.validate_bucket_name()?;
         // An unknown transport is refused HERE, at config load, not at first
         // upload (#479): the operator learns of a typo before a byte moves. The
         // valid set is named from BUILTIN_TRANSPORTS — the same list the
@@ -2591,7 +2667,33 @@ impl StreamsConfig {
                     )
                 }),
         );
+        warnings.extend(self.tenants_in_one_bucket(config));
         warnings
+    }
+
+    /// Configured tenants whose names differ and whose bucket is the same,
+    /// where `{tenant}` in `upload.bucket` is there to keep them apart.
+    fn tenants_in_one_bucket(&self, config: &VtopConfig) -> Vec<String> {
+        if !config.upload.bucket.contains("{tenant}") {
+            return Vec::new();
+        }
+        let mut by_bucket: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+        let streams = self.applied().map(|stream| stream.tenant.as_str());
+        for tenant in streams.chain([config.engine.tenant.as_str()]) {
+            let bucket = sanitize_bucket(&config.upload.bucket.replace("{tenant}", tenant));
+            by_bucket.entry(bucket).or_default().insert(tenant);
+        }
+        by_bucket
+            .into_values()
+            .filter(|tenants| tenants.len() > 1)
+            .map(|tenants| {
+                format!(
+                    "tenants {tenants:?} can be archived into the same bucket: a bucket name has only \
+                     lower case letters, digits and single dashes, and these names differ in \
+                     nothing else. Rename a tenant if upload.bucket is to keep them apart"
+                )
+            })
+            .collect()
     }
 
     pub fn from_path(path: &Path) -> Result<Self, VtopError> {
@@ -2674,6 +2776,95 @@ upload:
             "with checksums off every batch is size-only: {:?}",
             weak.warnings()
         );
+    }
+
+    /// A bucket name the engine does not write to as it is written is
+    /// refused where it can name another bucket, and warned about otherwise.
+    #[test]
+    fn a_bucket_name_is_not_rewritten_in_silence() {
+        let with = |backend: &str, bucket: &str| {
+            let mut config: VtopConfig = serde_yaml::from_str(
+                "engine: {name: e, state_store: \"sqlite::memory:\", work_dir: /tmp/w}\n\
+                 batching: {}\ncompression: {}\nsources: {}\nupload: {bucket: b}\n",
+            )
+            .unwrap();
+            config.upload.backend = backend.into();
+            config.upload.bucket = bucket.into();
+            config
+        };
+        for (written, used) in [
+            ("logs.example.com", "logs-example-com"),
+            ("acme--logs", "acme-logs"),
+            ("logs.{format}", "logs-{format}"),
+            ("a--{tenant}.{format}", "a-{tenant}-{format}"),
+            (
+                "arn:aws:s3:eu-west-1:111122223333:accesspoint/logs",
+                "arn-aws-s3-eu-west-1-111122223333-accesspoint-logs",
+            ),
+        ] {
+            let refused = with("s3_native", written).validate().unwrap_err();
+            let refused = refused.to_string();
+            assert!(
+                refused.contains(&format!("{written:?}")) && refused.contains(&format!("{used:?}")),
+                "names both: {refused}"
+            );
+            // A directory of a local archive: said, not refused.
+            let local = with("localfs", written);
+            local.validate().unwrap();
+            assert!(local.warnings()[0].contains(&format!("{used:?}")));
+        }
+        // A new bucket cannot have such a name.
+        for (written, used) in [
+            ("Telemetry_CEF", "telemetry-cef"),
+            ("T_{format}", "t-{format}"),
+        ] {
+            let config = with("s3_native", written);
+            config.validate().unwrap();
+            let warnings = config.warnings();
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(warnings[0].contains(&format!("{used:?}")), "{warnings:?}");
+        }
+        // A misspelled placeholder puts every tenant into one bucket.
+        let warnings = with("s3_native", "logs-{Tenant}").warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("{Tenant}"), "{warnings:?}");
+        for name in [
+            "{source}-{yyyy}{mm}{dd}{hh}-{retention_class}",
+            "telemetry-data",
+            "telemetry-{format}",
+            "{tenant}",
+            "{tenant}-{format}-1",
+        ] {
+            let config = with("s3_native", name);
+            config.validate().unwrap();
+            assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+        }
+    }
+
+    /// Tenants that `{tenant}` in the bucket's name cannot keep apart.
+    #[test]
+    fn tenants_that_share_a_bucket_are_named() {
+        let mut config: VtopConfig = serde_yaml::from_str(
+            "engine: {name: e, tenant: acme_eu, state_store: \"sqlite::memory:\", work_dir: /tmp/w}\n\
+             batching: {}\ncompression: {}\nsources: {}\nupload: {bucket: \"logs-{tenant}\"}\n",
+        )
+        .unwrap();
+        let streams: StreamsConfig = serde_yaml::from_str(
+            "streams:\n\
+             - {source_name: a, source_type: file, tenant: acme.eu, format: jsonl}\n\
+             - {source_name: b, source_type: file, tenant: other, format: jsonl}\n\
+             - {source_name: c, source_type: file, tenant: other, format: jsonl}\n",
+        )
+        .unwrap();
+        let warnings = streams.warnings(&config);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("acme.eu") && warnings[0].contains("acme_eu"),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("other"), "{warnings:?}");
+        config.upload.bucket = "logs".into();
+        assert!(streams.warnings(&config).is_empty());
     }
 
     /// #619: deleting on the quiet period alone, where no open-file check is

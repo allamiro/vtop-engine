@@ -2635,6 +2635,16 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **Nothing to configure.** With more than 64 new files, or one that changes
     during the start, every row is held as before. The engine says so at INFO
     (`recognition_reads_every_row`).
+- **A bucket name is no longer rewritten without a word.** The engine writes
+  only to names of lower case letters, digits and single dashes, and archived
+  `logs.example.com` to `logs-example-com`.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **An engine whose `upload.bucket` has a dot, a double dash, `/` or `:` does
+    not start** on an S3 backend, and no command accepts that configuration. The error names the bucket it has written to
+    so far: put that name into `upload.bucket` and nothing else changes.
+    `vtopctl validate` with the new release tells you before the upgrade.
+  - **Upper case and `_`** still work, with a warning.
 
 ---
 

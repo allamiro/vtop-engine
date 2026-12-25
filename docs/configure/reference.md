@@ -250,7 +250,7 @@ The Kafka releases the source is tested against are listed in
 | Key | Default | Meaning |
 |---|---|---|
 | `backend` | `s3_native` | `s3_native`, `localfs`, `awscli`, `s3cmd` or `minio` (the last three run an external client). `mock`, `mock_fail` and `mock_limited` are for tests. |
-| `bucket` | **Required** | Target bucket. May use [placeholders](#partitioning), for example `telemetry-{format}`. |
+| `bucket` | **Required** | Target bucket. May use [placeholders](#partitioning), for example `telemetry-{format}`. The engine writes only to names of lower case letters, digits and single dashes, see [bucket names](#bucket-names). |
 | `prefix` | `""` | Key prefix. |
 | `endpoint_url` | - | S3-compatible endpoint. `VTOP_S3_ENDPOINT_URL` overrides it. |
 | `region` | `us-east-1` | Region. |
@@ -343,7 +343,26 @@ upload:
 Placeholders, in `template` and in `upload.bucket`: `{tenant}`, `{source}`,
 `{format}` (the format's extension, such as `cef` or `jsonl`), `{yyyy}`,
 `{mm}`, `{dd}`, `{hh}`, and `{retention_class}` for a stream that sets one. An
-unknown placeholder resolves to nothing.
+unknown placeholder resolves to nothing; in `upload.bucket` the engine warns
+about it.
+
+### Bucket names
+
+The engine writes only to bucket names of lower case letters, digits and single
+dashes.
+
+- **A name with a dot, a double dash, `/` or `:` (such as an ARN) is refused**
+  at the start, and by every command that reads the configuration. It can name
+  another bucket than the one the engine would write to. For an access point,
+  use its alias. Releases before v0.13.0 rewrote such a name without a
+  word: `logs.example.com` was archived to `logs-example-com`.
+- **Any other name is rewritten, with a warning at the start:** upper case to
+  lower case, and every other character to a dash. A new S3 bucket cannot be
+  named `Telemetry_CEF`, so the engine takes `telemetry-cef`. With
+  `backend: localfs` a name with dots is treated the same way.
+- **A placeholder's value is always rewritten like that.** With
+  `logs-{tenant}`, the tenants `acme_eu` and `acme.eu` share one bucket. The
+  engine warns at the start when two configured tenants can.
 
 ## Environment variables
 

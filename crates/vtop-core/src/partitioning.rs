@@ -66,6 +66,25 @@ impl PartitionContext {
     }
 }
 
+/// The placeholders of `template` that no batch has a value for: not one that
+/// `PartitionContext::lookup` knows, nor the one the engine adds.
+pub fn unknown_placeholders(template: &str) -> Vec<&str> {
+    const KNOWN: [&str; 8] = [
+        "tenant",
+        "source",
+        "format",
+        "yyyy",
+        "mm",
+        "dd",
+        "hh",
+        "retention_class",
+    ];
+    let keys = template.split('{').skip(1);
+    keys.map(|rest| rest.split('}').next().unwrap_or(rest))
+        .filter(|key| !KNOWN.contains(key))
+        .collect()
+}
+
 /// The instant that picks a batch's time partition under `policy` (#559):
 /// its seal time, or the earliest record time it carries when the policy asks
 /// for event time and the source reported one.
