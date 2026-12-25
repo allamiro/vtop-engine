@@ -73,16 +73,21 @@ plan sleeps between runs (its `cooldown_seconds`; `--cooldown-seconds` overrides
 | plan | what | rows | projected |
 |---|---|---|---|
 | `jan-drain-spool` | the 4 GiB drain on both sources, the three tools, Vector in both profiles | 32 | 4.5 hours |
+| `jan-drain-spool-vtop` | the same drain on the syslog spool alone, VTOP | 4 | 0.6 hours |
 | `jan-live` | the live cell on both sources, the three tools (Vector `acks`), at half the slowest tool's December drain rate for the source | 24 | 5.8 hours |
 | `jan-spool-correct` | the full-size kill and rotation cells on the syslog spool, VTOP | 22 | 3.2 hours |
 | `jan-files-correct-vtop` | the same on files, VTOP | 22 | 3.2 hours |
 | `jan-files-correct-others` | the same on files, Fluent Bit and Vector in both profiles | 66 | 9.7 hours |
 
+**No drain of a syslog spool by VTOP has passed on the dedicated host yet.** All three of the December round (v0.12.7) were
+killed for memory. `jan-drain-spool-vtop` repeats them on a later release at the same size and limits: 21,474,836 lines in
+files of 64 MiB, 2 CPUs, 2 GiB and no swap. It is a stage of `january-a1`; `jan-drain-spool` keeps the comparison of the tools.
+
 | VTOP source | covered by | not covered in this round |
 |---|---|---|
 | `file` | `jan-drain-spool`, `jan-live`, `jan-files-correct-vtop` | live with `copytruncate` |
 | `file` in whole-file mode | no plan here or in `archive_compare` | everything: [`link_compare`](../link_compare/) is its harness |
-| `syslog_spool` | `jan-drain-spool`, `jan-live`, `jan-spool-correct` | live with `copytruncate`; Vector and Fluent Bit under kills (they read both directories with one input, so `jan-files-correct-others` is their result) |
+| `syslog_spool` | `jan-drain-spool-vtop`, `jan-drain-spool`, `jan-live`, `jan-spool-correct` | live with `copytruncate`; Vector and Fluent Bit under kills (they read both directories with one input, so `jan-files-correct-others` is their result) |
 | `kafka` | `jan-kafka-correct` in [`archive_compare`](../archive_compare/README.md) | drain and live (December's `dec-drain` and `dec-live`, on v0.12.7, are the latest) |
 
 `dec-drain` is the December 2026 run `spool-v0127-drain` as it was run; a test compares it with the plan that run

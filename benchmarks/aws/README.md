@@ -34,10 +34,27 @@ answers name the account's instances and buckets: do not paste them into an issu
 
 ## January comparison schedule
 
-The times include plan cooldowns. The queue needs 20 minutes in reserve to start the final stage.
-The first round (`january-a1`) runs drain, spool crash and rotation, and the live measurements for both
-sources. The second (`january-a2`) pairs Kafka correctness with file crash and rotation. A slow stage can still
-cause the queue to skip a later one.
+Launch in this order. A stage that a round has no time for is skipped, so each round has its most important stage first.
+
+| round | hours | at worst, USD | stages, in order | what VTOP reads |
+|---|---|---|---|---|
+| `january-a1` | 18 | 14.17 | kills and rotation; store outage; VTOP's spool drain; Kafka kills with read-back; the topic made again | syslog spool; then Kafka |
+| `january-a2` | 16 | 12.73 | kills and rotation: Fluent Bit and Vector, then VTOP | file |
+| `january-a3` | 16 | 13.04 | drain; live; live at a 5 s batch age | file and syslog spool; the batch age on Kafka |
+
+**The short form of `january-a1`** runs its first three stages: `--hours 8 --stop-after 3`, 7.07 at worst. The gate (45
+minutes), the stages (192, 74 and 36) and the queue's reserve (20) take 367 of the 420 minutes to the host's own
+deadline. The drain comes last and starts only with 56 minutes left, so it is skipped when the first two end more than
+53 minutes late.
+
+Give `--stop-after` at the launch. Without it the queue goes on after stage 3 with whatever still fits: Kafka under kills
+(438 minutes) does not, but the topic made again (138) does when the first three end about 85 minutes early, and it then
+runs to the end of the 8 hours. After the download, `verify` lists the stages that did not run as `MISSING`, and
+teardown wants them named: `--without archive-v01214-correct,archive-v01214-recreated-topic`, with
+`spool-v01214-drain-vtop` added when the drain was skipped.
+
+The times include the plans' cooldowns. The queue needs 20 minutes in reserve to start the last stage. A slow stage can
+still cause the queue to skip a later one.
 
 ## Seven-day cluster soak
 
@@ -95,7 +112,7 @@ It asks EC2 with a dry run first, with the exact type, image, instance profile a
 python3 benchmarks/aws/launch.py "${ROUND[@]}" "${MONEY[@]}" --print-script
 ```
 
-`--stop-after 2` ends the queue after stage 2. The script writes that number before the host may start, so nothing has
+`--stop-after 3` ends the queue after stage 3. The script writes that number before the host may start, so nothing has
 to be done in time after the launch. `watch.py --stop-after` changes it later. A host that cannot read it goes by the
 last number it read.
 
@@ -107,7 +124,7 @@ launch that failed, too: until then its record counts the round's `extras_usd`.
 ```bash
 LAUNCH=(--round january-a1 --launch 20270105t1200z)
 python3 benchmarks/aws/watch.py "${LAUNCH[@]}"                   # read only; look at `alerts` first
-python3 benchmarks/aws/watch.py "${LAUNCH[@]}" --stop-after 2    # end the queue after stage 2
+python3 benchmarks/aws/watch.py "${LAUNCH[@]}" --stop-after 3    # end the queue after stage 3
 python3 benchmarks/aws/watch.py "${LAUNCH[@]}" --stop-now        # terminate; what was uploaded stays
 ```
 
@@ -285,7 +302,8 @@ A round is tested as it is committed: `python3 -m pytest benchmarks/tests/test_a
 The queue checks both failsafes and the bucket, runs the gate, then the stages. A tool that fails is a result, so it goes
 on. A run that ended early, or gave no row, gets one more try, with the same arguments. After that a stage without a row
 that is `ok` has a line with `NO RESULT`, and the next stage runs. An `assert` that does not pass does not stop the queue
-either. It stops at a gate that is not `ok`, a stage that had to pass, the deadline, or a stop you asked for. It says
+either. A gate that ends before its first row, as after a failed download, also gets one more try, within the gate's
+minutes. The queue stops at a gate that is not `ok`, a stage that had to pass, the deadline, or a stop you asked for. It says
 `queue complete` only when every stage ran and gave a result, and else names the ones that did not.
 
 The last stage has all the time that is left, except 15 minutes for the upload. An earlier one, both tries together, has
@@ -319,9 +337,11 @@ days.
   tagged `project=vtop-bench`.
 - An operator that may pass both roles, run, describe, tag and terminate instances, create, read, list and delete
   schedules named `vtop-kill-*`, and read Cost Explorer.
-- The operator must be able to create, list and delete buckets named `vtop-bench-*`, read and write their tags,
+- The operator must be able to create, list and delete buckets named `vtop-bench-*`, write and read their tags,
   set the expiry and put, get and delete objects. This includes the ledger and every region the round names in
   `bucket_regions`. Listing all buckets of the account is not needed.
+  Without the right to read tags (`s3:GetBucketTagging`), teardown knows the bucket of results by the object the launch
+  wrote for its host, and refuses a bucket in another region.
 - Instance types. The account may refuse some of them by policy. The kit starts `t3.micro` (the rehearsal), `c6i.4xlarge` and `m6i.xlarge` (the rounds).
 - A vCPU quota for the instance type. A dry run does not check it.
 

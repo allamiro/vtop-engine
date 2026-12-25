@@ -869,6 +869,21 @@ def empty_and_delete(P, account, region, bucket, keys):
     s3.delete_bucket(Bucket=bucket, ExpectedBucketOwner=account)
 
 
+def is_of(P, account, region, bucket, record, keys):
+    """Whether the bucket is the one that this record's launch made: by its unique run tag, or, for an operator that may
+    not read tags, by the object that only the launch writes, whose name is the id of the record's host."""
+    try:
+        tags = client(P, "s3", region).get_bucket_tagging(Bucket=bucket, ExpectedBucketOwner=account)
+    except ClientError as error:
+        if error_code(error) != "AccessDenied":
+            raise
+        if record["instance"] and any(key == f"control/armed-{record['instance']}" for key, _ in keys):
+            return True
+        raise Refused(f"this operator may not read the tags of the bucket in {region} (s3:GetBucketTagging), and the "
+                      "bucket does not hold the launch's own object; nothing was deleted") from error
+    return {"Key": "run", "Value": record["run"]} in tags["TagSet"]
+
+
 def teardown(P):
     """Delete the launch's buckets, once the host is gone and the bucket of results holds exactly what was checked.
 
@@ -901,8 +916,7 @@ def teardown(P):
             region = where.split()[0]
             keys = objects(P, name, region, ExpectedBucketOwner=account)
             if keys is not None:
-                tags = client(P, "s3", region).get_bucket_tagging(Bucket=name, ExpectedBucketOwner=account)
-                if {"Key": "run", "Value": record["run"]} not in tags["TagSet"]:
+                if not is_of(P, account, region, name, record, keys):
                     raise Refused(f"the bucket in {region} is not this launch's; nothing was deleted")
                 now_holds = [len(keys), sum(size for _, size in keys)]
                 if where == results and now_holds != P["checked"]:

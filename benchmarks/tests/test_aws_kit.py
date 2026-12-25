@@ -212,6 +212,74 @@ def test_a_committed_round_is_valid_and_its_plans_exist_or_are_marked_pending(na
         assert exists or stage.get("pending"), f"{name}: no plan {stage['plan']}"
 
 
+JANUARY = ("january-a1", "january-a2", "january-a3")
+
+
+def worst(name):
+    data = kit.committed_round(name)
+    hourly = guard.hourly_usd("us-east-1", data["instance_type"], data["root_gib"] + data["data_gib"])
+    return guard.worst_usd(data["hours"], hourly, data["extras_usd"] + guard.evidence_usd(kit.evidence_rows(data)))
+
+
+def plans_of(kind):
+    with open(os.path.join(kit.BENCH, f"{kind}_compare", "plans.json"), encoding="utf-8") as handle:
+        return json.load(handle)["plans"]
+
+
+def test_every_january_plan_is_in_exactly_one_round():
+    """A plan that is in no round is never run, and nobody notices before the month is over."""
+    asked = [(stage["kind"], stage["plan"]) for name in JANUARY for stage in kit.committed_round(name)["stages"]]
+    wanted = [(kind, plan) for kind in ("archive", "spool") for plan in plans_of(kind)
+              if plan.startswith("jan-")]
+    assert len(wanted) == 10 and sorted(one for one in asked if one[1].startswith("jan-")) == sorted(wanted)
+
+
+def test_the_readme_says_what_the_january_rounds_cost_and_they_fit_in_a_month():
+    with open(os.path.join(KIT, "README.md"), encoding="utf-8") as handle:
+        text = handle.read()
+    assert sum(worst(name) for name in JANUARY) <= guard.LIMITS["month"]
+    for name in JANUARY:
+        assert f"`{name}`" in text and re.search(rf"\b{worst(name):.2f}\b", text), f"{name}: {worst(name):.2f}"
+
+
+def test_the_short_form_of_a1_holds_its_three_most_important_stages():
+    """Eight hours with `--stop-after 3`: the gate, the stages and the queue's reserve fit before the deadline. The
+    drain comes last: a stage without the time left is skipped, so it cannot take the place of the two before it."""
+    data = kit.committed_round("january-a1")
+    short = data["stages"][:3]
+    assert [stage["plan"] for stage in short] == ["jan-spool-correct", "jan-store-outage", "jan-drain-spool-vtop"]
+    assert data["min_hours"] == 8
+    for stages, hours in ((short, 8), (data["stages"], data["hours"])):
+        assert data["gate"]["minutes"] + sum(stage["minutes"] for stage in stages) + 20 <= (hours - 1) * 60
+    # A drain that hangs has to end by itself and leave its row, twice at least, before the queue cuts the stage.
+    drain, = [cell for cell in plans_of("spool")["jan-drain-spool-vtop"]["cells"] if cell["cell"] == "drain"]
+    assert drain["minutes_per_run"] < drain["params"]["timeout_minutes"] <= short[2]["minutes"] / 3
+    assert cost("january-a1", hours=8) < 7.075          # what was approved, with the third stage's evidence in it
+
+
+@pytest.mark.parametrize("name", JANUARY)
+def test_a_stage_names_the_sources_that_its_plan_reads(name):
+    """The rows of a file say nothing about a syslog spool: a round names each source, and `verify` holds it to that."""
+    for stage in kit.committed_round(name)["stages"]:
+        if stage["kind"] == "archive":
+            assert stage["sources"] == ["kafka"]
+        elif stage["kind"] == "spool":
+            read = {variant["source"] for cell in plans_of("spool")[stage["plan"]]["cells"]
+                    for variant in cell["variants"]}
+            assert set(stage["sources"]) == read, stage["name"]
+
+
+@pytest.mark.parametrize("cells, judge", [
+    ({"store-outage", "recreated-topic"}, "archive_compare.assert_no_loss"),
+    ({"verify-fault"}, "archive_compare.assert_readback")])
+def test_a_stage_whose_cells_have_a_judge_is_judged(cells, judge):
+    """`run.py` exits 0 on any complete run, so a loss or a NO RESULT shows only in the judge's answer."""
+    judged = [stage for name in JANUARY for stage in kit.committed_round(name)["stages"]
+              if stage["kind"] in ("archive", "spool")
+              and cells & {cell["cell"] for cell in plans_of(stage["kind"])[stage["plan"]]["cells"]}]
+    assert judged and all(stage.get("assert") == judge for stage in judged)
+
+
 def a_round(**changes):
     data = {"name": "r", "issues": [1], "about": "a test", "instance_type": "c6i.4xlarge", "root_gib": 30,
             "data_gib": 200, "hours": 18, "min_hours": 7, "extras_usd": 1.35,
@@ -1477,6 +1545,23 @@ def test_a_failing_gate_ends_the_queue(lab, behaviour):
     assert "GATE FAILED" in (lab.bucket / "out/status.txt").read_text()
 
 
+@pytest.mark.parametrize("behaviour", [{"rows": 0, "exit": 1}, {"refuse": True, "exit": 2}])
+def test_a_gate_whose_set_up_failed_once_is_tried_again(lab, behaviour):
+    """A download that failed during the builds would otherwise end a launch that can be made only once."""
+    lab.behave({"archive-v01211-gate": [behaviour, {}]})
+    assert lab.run() == 0
+    assert "GATE archive-v01211-gate ended before its first row: once more" in lab.status and "GATE PASS" in lab.status
+    assert [call["run_id"] for call in lab.calls()].count("archive-v01211-gate") == 2
+
+
+@pytest.mark.parametrize("behaviour", [{"status": "failed"}, {"rows": 1, "exit": 1}])
+def test_a_gate_with_a_row_is_not_tried_again(lab, behaviour):
+    lab.behave({"archive-v01211-gate": [behaviour, {}]})
+    assert lab.run() != 0
+    assert "once more" not in lab.status and "GATE FAILED" in lab.status
+    assert [call["run_id"] for call in lab.calls()].count("archive-v01211-gate") == 1
+
+
 def test_a_gate_that_is_not_reached_in_time_ends_the_queue(lab):
     lab.clock(boot=46, left=600)
     assert lab.run() != 0
@@ -1527,7 +1612,7 @@ def test_a_stop_that_was_asked_for_does_not_hide_a_stage_without_a_result(lab):
     assert lab.status.rstrip().endswith("as asked: stop-after=1, without a row that is ok: spool-v01211-one")
 
 
-SHORT, LONG = (192, 114, 36), (192, 114, 36, 438, 138)                   # the stages of january-a1, in minutes
+SHORT, LONG = (192, 114, 36), (192, 114, 36, 438, 138)                   # stages, in minutes
 
 
 @pytest.mark.parametrize("planned, ran, left, stop, limit", [
@@ -2257,6 +2342,34 @@ def test_teardown_deletes_exactly_what_was_verified(known_release, capsys, monke
     assert told["left"]["volumes"] == "NOT CHECKED: UnauthorizedOperation"
     with pytest.raises(guard.Refused, match="is the download of"):
         teardown.main(["--round", "january-a2", "--launch", launch_id(script), "--from", str(tmp_path)])
+
+
+def test_teardown_without_the_right_to_read_tags_knows_the_bucket_by_the_launchs_own_object(
+        known_release, capsys, monkeypatch, tmp_path):
+    """The operator of December 2026 had every other right. The refusal would have come after the round was paid."""
+    aws = Aws()
+    script = launch_script(capsys)
+    execute(script, aws, monkeypatch)
+    bucket, = aws.results().values()
+    armed, = [key for key in bucket if key.startswith("control/armed-")]
+    aws.end(aws.hosts[0], "Client.InstanceInitiatedShutdown")
+    aws.fail["get_bucket_tagging"] = "AccessDenied"
+
+    def remove():
+        size = sum(len(body) for body in bucket.values())
+        (tmp_path / "verified.json").write_text(json.dumps(
+            {"round": "january-a1", "launch": launch_id(script), "objects": len(bucket), "bytes": size, "lacking": []}))
+        return printed(capsys, teardown.main, "--round", "january-a1", "--launch", launch_id(script), "--from",
+                       tmp_path)
+
+    bucket["control/armed-i-other"] = bucket.pop(armed)
+    assert "s3:GetBucketTagging" in execute(remove(), aws, monkeypatch)["refused"] and aws.results()
+    bucket[armed] = bucket.pop("control/armed-i-other")
+    aws.fail["get_bucket_tagging"] = "InternalError"
+    with pytest.raises(Exception, match="InternalError"):
+        execute(remove(), aws, monkeypatch)
+    aws.fail["get_bucket_tagging"] = "AccessDenied"
+    assert execute(remove(), aws, monkeypatch)["bucket"] == "deleted" and not aws.results()
 
 
 def ingest(home, results, name="january-a1"):

@@ -376,7 +376,7 @@ def test_assert_live_fails_a_run_that_showed_only_one_side_and_says_when_it_cann
 JANUARY = {
     ("archive", "jan-kafka-correct"): 44, ("archive", "jan-store-outage"): 8, ("archive", "jan-recreated-topic"): 21,
     ("archive", "jan-live-age"): 12,
-    ("spool", "jan-drain-spool"): 32, ("spool", "jan-spool-correct"): 22,
+    ("spool", "jan-drain-spool"): 32, ("spool", "jan-drain-spool-vtop"): 4, ("spool", "jan-spool-correct"): 22,
     ("spool", "jan-files-correct-vtop"): 22, ("spool", "jan-files-correct-others"): 66, ("spool", "jan-live"): 24,
 }
 
@@ -429,6 +429,7 @@ WHO = {
     ("archive", "jan-recreated-topic"): "connect-lenses/exactly-once-small vector/acks-small vtop/strong-small",
     ("archive", "jan-live-age"): "vector/acks vtop/age5 vtop/strong",
     ("spool", "jan-drain-spool"): "fluent-bit/durable vector/acks vector/disk-buffer vtop/strong",
+    ("spool", "jan-drain-spool-vtop"): "vtop/strong",
     ("spool", "jan-spool-correct"): "vtop/strong",
     ("spool", "jan-files-correct-vtop"): "vtop/strong",
     ("spool", "jan-files-correct-others"): "fluent-bit/durable vector/acks vector/disk-buffer",
@@ -467,6 +468,15 @@ def test_the_january_cells_are_the_full_plans_at_the_full_plans_sizes():
         assert _cells(_plan("spool", name), *correct) == _cells(full, *correct)
     drain, = _cells(_plan("spool", "jan-drain-spool"), "drain")
     assert _shape(drain) == _shape(_cells(full, "drain")[0])
+    for name in ("jan-drain-spool", "dec-drain"):  # the drain that VTOP did not finish in December, as it was
+        spools = [{**_shape(cell), "variants": [one for one in cell["variants"] if one["source"] == "syslog-spool"]}
+                  for cell in _plan("spool", name)["cells"]]
+        alone = copy.deepcopy([_shape(cell) for cell in _plan("spool", "jan-drain-spool-vtop")["cells"]])
+        # Only the time after which a drain that hangs is given up is shorter: the stage has 36 minutes for three.
+        assert [cell["params"].pop("timeout_minutes", None) for cell in alone] == [None, 12]
+        spools = copy.deepcopy(spools)
+        assert [cell["params"].pop("timeout_minutes", None) for cell in spools] == [None, 90]
+        assert alone == spools, name
     archive = _plan("archive", "full")
     kills = ("crash-K1", "crash-K2", "crash-K3")
     assert _cells(_plan("archive", "jan-kafka-correct"), *kills) == _cells(archive, *kills)

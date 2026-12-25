@@ -135,17 +135,24 @@ usable() { # KIND DIR: at least one row is ok. A soak's verdict is a result eith
 }
 
 gate() {
-  local name kind plan minutes class tools must assert id left
+  local name kind plan minutes class tools must assert id left try
   while IFS='|' read -r name kind plan minutes class tools must assert <&3; do
     id="$kind-$VERSION-gate"
     [ ! -f "$DONE/$id" ] || continue
-    left=$((GATE_MINUTES - $(since_boot)))
-    [ "$left" -ge 1 ] || finish 1 "GATE FAILED: over $GATE_MINUTES minutes since the first boot, before $id"
-    rm -rf "$(run_dir "$kind" "$id")"
-    register "$kind" "$(run_dir "$kind" "$id")"
-    if ! run_one "$kind" "$plan" "$class" "${tools:-$([ "$kind" = soak ] || echo vtop)}" "$id" "$left"; then
-      finish 1 "GATE FAILED: $id did not end well"
-    fi
+    for try in 1 2; do
+      left=$((GATE_MINUTES - $(since_boot)))
+      [ "$left" -ge 1 ] || finish 1 "GATE FAILED: over $GATE_MINUTES minutes since the first boot, before $id"
+      rm -rf "$(run_dir "$kind" "$id")"
+      register "$kind" "$(run_dir "$kind" "$id")"
+      ! run_one "$kind" "$plan" "$class" "${tools:-$([ "$kind" = soak ] || echo vtop)}" "$id" "$left" || break
+      # Without a row it was the set-up that failed, and that may have been one download. A row is an answer.
+      if [ "$try" = 2 ] || [ "$kind" = soak ] || [ "$(rows "$kind" "$(run_dir "$kind" "$id")")" -gt 0 ]; then
+        finish 1 "GATE FAILED: $id did not end well"
+      fi
+      say "GATE $id ended before its first row: once more"
+      clean "$kind" "$(run_dir "$kind" "$id")"
+      sleep "$TICK"
+    done
     passed "$kind" "$(run_dir "$kind" "$id")" || finish 1 "GATE FAILED: $id has a row that is not ok"
     clean "$kind" "$(run_dir "$kind" "$id")"
     pack "$kind" "$id"

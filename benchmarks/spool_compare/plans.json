@@ -897,6 +897,56 @@
         }
       ]
     },
+    "jan-drain-spool-vtop": {
+      "_comment": "December 2026 or January 2027, the dedicated host: jan-drain-spool's drain of a syslog spool, for VTOP alone. The December round lost all three of these drains to the memory limit (v0.12.7). The times are those of VTOP's file drains there, 5.4 minutes, with a margin. A drain that hangs ends after 12, so that it leaves a row before the round's time is up.",
+      "host_class": "dedicated",
+      "expected_rows": 4,
+      "cooldown_seconds": 60,
+      "projected_hours": 0.6,
+      "systems": [
+        "vtop"
+      ],
+      "profiles": {
+        "vtop": [
+          "strong"
+        ]
+      },
+      "cells": [
+        {
+          "cell": "smoke",
+          "repetitions": 1,
+          "minutes_per_run": 3,
+          "variants": [
+            {
+              "source": "syslog-spool",
+              "rotation": "copytruncate"
+            }
+          ],
+          "params": {
+            "records": 10000,
+            "rotate_bytes": 524288,
+            "seed": 748
+          }
+        },
+        {
+          "cell": "drain",
+          "repetitions": 3,
+          "minutes_per_run": 9,
+          "variants": [
+            {
+              "source": "syslog-spool",
+              "rotation": "rename"
+            }
+          ],
+          "params": {
+            "records": 21474836,
+            "rotate_bytes": 67108864,
+            "seed": 748,
+            "timeout_minutes": 12
+          }
+        }
+      ]
+    },
     "jan-spool-correct": {
       "_comment": "January 2027, the dedicated host: full-spool's kills and rotations at full size on VTOP's Syslog-spool source.",
       "host_class": "dedicated",
