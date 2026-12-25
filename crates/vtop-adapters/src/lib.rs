@@ -15,6 +15,8 @@ mod listing;
 pub mod open_lines;
 mod patterns;
 mod rotated;
+#[cfg(feature = "kafka")]
+mod stepped_over;
 pub mod syslog_spool_source;
 #[cfg(test)]
 mod test_logs;

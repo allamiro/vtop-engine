@@ -305,7 +305,7 @@ There are two ways. They set `auto_offset_reset` differently, so do not mix them
 |---|---|---|
 | Use it for | holes that `audit-coverage` names, one or many, in any number of partitions | one stretch of one partition, as the clock query names it, or when you need few duplicates and accept that it was not tested on this fault |
 | The second engine | starts at the lowest hole of each partition and reads on to the end | starts at the hole and is stopped just after it |
-| `auto_offset_reset` | `earliest`: every partition gets an offset first, so it only matters if retention removes one, and `latest` would then jump to the end | `latest`: a partition that gets no offset by mistake is not read from its start by a release before v0.13.0 |
+| `auto_offset_reset` | `earliest`: every partition gets an offset first, so it only matters if retention removes one, and `latest` would then jump to the end in releases before v0.13.0 | `latest`: a partition that gets no offset by mistake is not read from its start by a release before v0.13.0 |
 | Duplicates | everything from the lowest hole to the end of the partition | what is read after the hole until the engine is stopped |
 | Tested on | 13 runs in which v0.12.10's Kafka source had left holes | one hole of 120 offsets that was made by hand, not on this fault |
 

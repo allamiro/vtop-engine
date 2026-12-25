@@ -92,6 +92,15 @@ The engine's principal needs no new permission: it already reads and commits off
 group. Tools that show the group's lag now show these partitions too, from the start on. The
 offset's metadata says `vtop: started here, nothing archived yet`.
 
+**When retention, or a log that was cut short, has passed the engine's position,** the
+partition is now read on from the oldest record that is left, under `latest` too. Older
+releases went on at the end of the log there and skipped what was still in it. After an
+unclean leader election that cut the log, this can read much of a partition again, and
+archive it a second time.
+
+`vtop_retention_lost_records_total` can rise where it stayed at 0 before: records that were
+removed between two checks were not counted.
+
 ## Upgrading from v0.12.13 to v0.12.14
 
 > **With a file source whose logs are rotated with `copytruncate`:** search the engine's log

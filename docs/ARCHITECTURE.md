@@ -335,7 +335,8 @@ is a real and silent condition.
   Under `latest` both would start at the end of the log and skip what was
   written while the engine was down, so the ledger is used. That holds while the
   log still reaches back to the ledger's position: if retention has removed it,
-  Kafka answers out of range, and `latest` goes on at the end of the log.
+  the engine goes on at the oldest record that is left, and counts the ones that
+  are gone.
 
   Where the ledger is used without an offset of the group to compare it with, or
   the group only has a start, the
