@@ -1,0 +1,32 @@
+name: failing commits (throwaway)
+on:
+  push:
+    branches: [scratch/failing-commits]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  engine:
+    name: fmt, clippy and the engine's tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-cli --lib --locked --no-fail-fast
+      - name: the new tests with each part taken out
+        run: |
+          f=crates/vtop-cli/src/engine.rs
+          fails() { # <test> <sed expression>
+            sed -i "$2" $f; git --no-pager diff $f; test "$(git diff --numstat $f | wc -l)" = 1
+            cargo test -p vtop-cli --lib --locked "$1" 2>&1 | tee without.log || true
+            grep -E "$1.* FAILED\$" without.log; git checkout $f
+          }
+          fails commits_that_wait '/fn commits_have_waited/,/^    }/s/waited\.is_some_and.*/false/'
+          fails commits_that_wait '/async fn settle_verified/,/^    }/{/self\.commit_waits\.remove(source_type);/d}'
+          fails at_a_start_commits '/fn commits_have_waited/,/^    }/s/adapter\.commit_asks_a_server() && //'
