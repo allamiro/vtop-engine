@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use vtop_adapters::base::SourceAdapter;
 use vtop_core::types::ProgressMarker;
 
 use crate::engine::{end_position, other_topic_incarnation, start_position, unit_key};
@@ -133,6 +134,22 @@ impl FailedRanges {
         if known.is_empty() {
             self.by_partition.remove(&key);
         }
+    }
+
+    /// The source accepted the commit of a VERIFIED row that ends at `end`.
+    /// Whether that moved it is asked of the source: a commit in a topic that
+    /// is gone moves nothing, and says nothing of what is below.
+    pub(crate) fn committed_row(&mut self, source: &dyn SourceAdapter, end: &ProgressMarker) {
+        let position = end_position(end);
+        let through = source.committed_through(end);
+        if through.is_some_and(|through| through >= position) {
+            self.committed(end, position);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_partition.is_empty()
     }
 
     /// The hand-back of this partition and topic was refused, and its ranges
