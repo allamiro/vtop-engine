@@ -35,6 +35,7 @@ from region_compare import capture
 from region_compare import kind as region
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+CAPTURE_SETTLES = 1.5  # seconds: longer than the kernel keeps a packet before tcpdump gets it
 TOOLS_IMAGE = "nicolaka/netshoot:v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70"
 ENGINE_CPUS, ENGINE_MEMORY = "2", "2g"
 INNER = ipaddress.ip_network(os.environ.get("REGION_LAB_SUBNET", "192.168.248.0/24"))
@@ -263,6 +264,17 @@ def forwarding(outward: str, ports: list[int]) -> str:
         *(f"iptables -A FORWARD -s {INNER} -p tcp --dport {port} -j ACCEPT" for port in ports)])
 
 
+def packets_lost(said: str) -> int | None:
+    """How many packets tcpdump saw and did not write, from what it says when it ends: those the kernel dropped, and
+    those that passed the filter and were still in the kernel's buffer. None when it did not say."""
+    counts = [re.search(rf"(\d+) packets? {what}", said)
+              for what in ("captured", "received by filter", "dropped by kernel")]
+    if not all(counts):
+        return None
+    captured, received, dropped = (int(count[1]) for count in counts if count)
+    return max(dropped, received - captured)
+
+
 class Rig:
     def __init__(self, prefix: str, image: str, work: str, with_store: bool, delay_ms: int):
         self.prefix, self.image, self.work = prefix, image, work
@@ -389,13 +401,13 @@ class Rig:
         raise RuntimeError("the engine's network namespace has no eth0")
 
     @contextlib.contextmanager
-    def captured(self, port: int, into: dict[str, Any]):
-        """Capture the handshakes for the length of the block; then into["data"] and into["dropped"], which is None
-        when tcpdump did not say."""
+    def captured(self, port: int, into: dict[str, Any], expression: str | None = None):
+        """Capture the handshakes, or what `expression` names, for the length of the block; then into["data"] and
+        into["dropped"], which is None when tcpdump did not say."""
         self._sh("wire", "rm -f /tmp/wire.pcap /tmp/wire.log")
         docker("exec", "-d", self.name("wire"), "sh", "-c",
                "exec tcpdump -i eth0 -n -U -Z root -B 16384 -s 0 -w /tmp/wire.pcap \"$0\" 2> /tmp/wire.log",
-               capture.packet_filter(port))
+               expression or capture.packet_filter(port))
         for _ in range(100):
             if "listening on" in self._sh("wire", "cat /tmp/wire.log 2> /dev/null", check=False):
                 break
@@ -405,12 +417,14 @@ class Rig:
         try:
             yield
         finally:
+            # The kernel hands packets over in blocks, a block that is not full after up to a second, and tcpdump
+            # leaves without the block it has not been given.
+            time.sleep(CAPTURE_SETTLES)
             said = self._sh("wire", "pkill -INT tcpdump\nfor i in $(seq 100); do pgrep tcpdump > /dev/null || break\n"
                                     "sleep 0.1\ndone\ncat /tmp/wire.log")
-        dropped = re.search(r"(\d+) packets? dropped by kernel", said)
         docker("cp", f"{self.name('wire')}:/tmp/wire.pcap", self.path("copy", "wire.pcap"))
         with open(self.path("copy", "wire.pcap"), "rb") as handle:
-            into.update(data=handle.read(), dropped=int(dropped[1]) if dropped else None)
+            into.update(data=handle.read(), dropped=packets_lost(said))
 
     # ------------------------------------------------------------ the engine
 

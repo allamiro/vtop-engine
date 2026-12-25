@@ -1,0 +1,42 @@
+# The endpoint of the TLS cost cell (#747), in front of the lab's plain MinIO in every arm. rig.py fills in the
+# lines that make its TLS the arm's, or `listen` alone for plain HTTP. Nothing else differs between the arms.
+worker_processes 2;
+pid /tmp/nginx.pid;
+error_log stderr warn;
+events { worker_connections 1024; }
+http {
+  client_body_temp_path /tmp/client;
+  proxy_temp_path /tmp/proxy;
+  fastcgi_temp_path /tmp/fastcgi;
+  uwsgi_temp_path /tmp/uwsgi;
+  scgi_temp_path /tmp/scgi;
+
+  # The second witness of what each request came over (proof.py).
+  log_format witness escape=json '{"connection":$connection,"scheme":"$scheme","tls":"$ssl_protocol",'
+    '"group":"$ssl_curve","cipher":"$ssl_cipher","resumed":"$ssl_session_reused","http":"$server_protocol",'
+    '"method":"$request_method","status":"$status","signing":"$http_x_amz_content_sha256"}';
+  access_log /tmp/requests.log witness;
+
+  upstream store { server 127.0.0.1:9000; keepalive 64; }
+
+  server {
+@LISTEN@
+    # The endpoint never closes a connection first: the number of handshakes is the engine's own.
+    keepalive_requests 10000000;
+    keepalive_timeout 600s;
+    client_max_body_size 0;
+    client_body_buffer_size 256k;
+    proxy_request_buffering off;
+    # Large enough that TLS records are full on the way back too, and nothing goes through a file.
+    proxy_buffer_size 64k;
+    proxy_buffers 16 64k;
+    proxy_busy_buffers_size 128k;
+    proxy_max_temp_file_size 0;
+    location / {
+      proxy_pass http://store;
+      proxy_http_version 1.1;
+      proxy_set_header Host $http_host;
+      proxy_set_header Connection "";
+    }
+  }
+}

@@ -1,0 +1,35 @@
+# VTOP for the TLS cost cell (#747). run.py fills the @...@ fields; config_sha256 is the hash of this text.
+# Every key is in docs/configure/reference.md. The arms differ in `endpoint_url` and `verify_tls`, and in nothing else.
+# telemetry: none to turn off. VTOP sends no usage reporting; OpenTelemetry export is off unless configured.
+engine:
+  name: tls-compare
+  tenant: default
+  state_store: "sqlite:///state/vtop.db"
+  work_dir: /state/work
+  # run.py counts committed batches and reads their times from the log.
+  log_level: info
+batching:
+  # Whole files: one file, one batch, one object. Lines: as many as fit max_bytes.
+  max_records: @MAX_RECORDS@
+  max_bytes: 33554432
+  max_batch_age_seconds: 5
+compression:
+  # The object is then the source's bytes, so its SHA-256 can be compared with theirs.
+  type: none
+checksum:
+  algorithm: sha256
+manifest:
+  write_version: "0.4"
+sources:
+@SOURCE@
+upload:
+  backend: s3_native
+  bucket: "@BUCKET@"
+  prefix: "@PREFIX@"
+  region: "us-east-1"
+  endpoint_url: @ENDPOINT@
+  force_path_style: true
+  # true in the TLS arms. The engine takes an http:// endpoint only when this is false.
+  verify_tls: @VERIFY_TLS@
+  create_bucket: false
+  require_strong_verification: true

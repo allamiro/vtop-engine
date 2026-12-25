@@ -428,6 +428,15 @@ def test_what_a_capture_does_not_show_is_said_and_not_guessed():
 WHOLE = HEADER + handshake(5000, [server_hello()])
 
 
+@pytest.mark.parametrize("captured, received, dropped, lost", [
+    (12, 12, 0, 0), (0, 31, 0, 31), (30, 31, 0, 1), (9, 12, 3, 3), (12, 12, 2, 2)])
+def test_a_packet_that_tcpdump_saw_and_did_not_write_is_lost(captured, received, dropped, lost):
+    said = (f"tcpdump: listening on eth0\n{captured} packets captured\n{received} packets received by filter\n"
+            f"{dropped} packets dropped by kernel\n")
+    assert rig.packets_lost(said) == lost
+    assert rig.packets_lost(said.partition("received")[0]) is None
+
+
 @pytest.mark.parametrize("data, dropped, words", [
     (HEADER, 0, "read no handshake"), (HEADER + handshake(5000, []), 0, "read no handshake (1 connections"),
     (WHOLE, 3, "lost 3 packets"), (WHOLE, None, "did not say"), (WHOLE[:-5], 0, "ends inside a packet"),

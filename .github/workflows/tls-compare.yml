@@ -1,0 +1,138 @@
+name: TLS cost cell (VTOP over hybrid TLS, classical TLS and plain HTTP)
+
+# What TLS costs an archive upload (#747), on a GitHub-hosted runner against the
+# lab's MinIO behind one TLS endpoint. No AWS, no secret, on demand only.
+#
+# `smoke`: every source, workload, delay and arm once, small, and then three
+# planted faults that must be caught: an X25519 arm that is served the hybrid
+# group, a plain arm that is served TLS, and a stored object that is altered.
+# `hosted`: 144 runs in six rounds, and the report in the job's summary.
+#
+# A run in which an arm did not get its protocol is refused, and the job fails.
+# The figures are those of a shared runner: benchmarks/tls_compare/README.md says
+# what they can show.
+#
+# NOTHING IS COMMITTED, AND NO CACHE IS WRITTEN. The run directories are uploaded
+# as an artifact.
+on:
+  workflow_dispatch:
+    inputs:
+      plan:
+        description: "smoke (minutes) or hosted (about two hours)"
+        required: false
+        default: "smoke"
+      release:
+        description: "a release tag to run its published image; empty builds the engine from the branch"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tls-compare-${{ github.ref }}
+  cancel-in-progress: false
+
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
+jobs:
+  run:
+    name: TLS cost cell (${{ inputs.plan }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      PLAN: ${{ inputs.plan }}
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - name: The inputs name a plan and a release
+        run: |
+          case "${PLAN}" in
+            smoke|hosted) echo "plan: ${PLAN}" ;;
+            *) echo "::error::plan must be smoke or hosted, got '${PLAN}'"; exit 1 ;;
+          esac
+          if [ -n "${RELEASE}" ] && ! [[ "${RELEASE}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::'${RELEASE}' is not a release tag"; exit 1
+          fi
+
+      - name: The kernel provides the delay and the frame counters
+        run: |
+          set -euo pipefail
+          mods=(sch_netem sch_ingress cls_matchall act_gact)
+          if ! sudo modprobe -a "${mods[@]}"; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a "${mods[@]}"
+          fi
+
+      # The harness reads the store back with its own client.
+      - name: Install boto3 for the system's Python
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q python3-boto3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: env.RELEASE == ''
+
+      - name: Fetch the release's tag
+        if: env.RELEASE != ''
+        run: git fetch --depth 1 origin "refs/tags/${RELEASE}:refs/tags/${RELEASE}"
+
+      - name: Name the engine image by what it is built from
+        if: env.RELEASE == ''
+        id: tree
+        working-directory: benchmarks
+        run: echo "tag=vtop-compare:$(python3 -c 'from compare_common import lab; print(lab.engine_tree())')" >> "$GITHUB_OUTPUT"
+
+      # Read-only use of the image job's cache entry: no cache of this
+      # workflow's own is written.
+      - name: Build the engine image
+        if: env.RELEASE == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          tags: ${{ steps.tree.outputs.tag }}
+          load: true
+          cache-from: type=gha,scope=ci-image
+
+      - name: Build the lab's MinIO image
+        run: docker build -q -t vtop-minio:RELEASE.2025-09-07T16-13-09Z docker/minio
+
+      - name: Run the plan
+        run: |
+          python3 benchmarks/tls_compare/run.py --plan "${PLAN}" --run-id "${PLAN}" ${RELEASE:+--release "${RELEASE}"}
+          python3 benchmarks/tls_compare/run.py --check "benchmarks/tls_compare/results/${PLAN}"
+
+      - name: The planted faults are caught
+        if: env.PLAN == 'smoke' && !cancelled()
+        run: |
+          failed=0
+          for plant in wrong-group tls-in-plain altered-object; do
+            code=0
+            python3 benchmarks/tls_compare/run.py --plan "plant-${plant}" --run-id "plant-${plant}" \
+              ${RELEASE:+--release "${RELEASE}"} || code=$?
+            echo "plant-${plant} ended with ${code}"
+            if [ "${code}" = 0 ]; then echo "::error::plant-${plant} passed"; failed=1; fi
+            python3 benchmarks/tls_compare/run.py --assert-planted "benchmarks/tls_compare/results/plant-${plant}" || failed=1
+          done
+          exit "${failed}"
+
+      # Also after a run that was refused or failed: the report leaves those
+      # rounds out and names them.
+      - name: Report
+        if: always()
+        run: |
+          dir="benchmarks/tls_compare/results/${PLAN}"
+          if [ -f "${dir}/tls.csv" ]; then
+            python3 benchmarks/tls_compare/figures.py "${dir}" | tee "${dir}/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload the run directories
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tls-compare-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmarks/tls_compare/results/
+          if-no-files-found: warn
+          retention-days: 90
