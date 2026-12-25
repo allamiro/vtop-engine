@@ -519,8 +519,9 @@ pub struct InProcessFollower {
     /// Whether the log can be written.
     log_health: LogHealth,
     state: Mutex<FollowerState>,
-    /// The offset of a cut that failed and left the range closed, or
-    /// [`NO_CUT_OWED`]: see [`Self::finish_owed_cut`].
+    /// The offset of a cut that is not finished, or [`NO_CUT_OWED`]: one that
+    /// failed and left the range closed, or that of a group whose commit
+    /// failed. See [`Self::finish_owed_cut`].
     owed_cut: AtomicU64,
     online: AtomicBool,
     /// When set, appends land with [`Durability::Buffered`] and are not
@@ -1489,6 +1490,15 @@ impl InProcessFollower {
     /// See [`crate::LocalBroker::truncate_to`] for the acknowledged-records
     /// bound and why the log is truncated before the vector.
     pub fn truncate_to(&self, offset: u64) -> BrokerResult<vtop_log::TruncateOutcome> {
+        self.cut_to(offset).map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::truncate_to`], with why the record of a kept dispute whose records
+    /// it cut could not be cleared, if so. The dispute is then still held.
+    fn cut_to(
+        &self,
+        offset: u64,
+    ) -> BrokerResult<(vtop_log::TruncateOutcome, Option<BrokerError>)> {
         let high_watermark = self.cluster_committed.get();
         if offset < high_watermark {
             return Err(BrokerError::TruncationBelowAcknowledged {
@@ -1504,6 +1514,7 @@ impl InProcessFollower {
             ));
         }
 
+        let mut unretired = None;
         let outcome = {
             let mut state = self
                 .state
@@ -1536,6 +1547,7 @@ impl InProcessFollower {
                          dispute (#635): {problem}",
                         self.node_id
                     );
+                    unretired = Some(problem);
                 }
             }
             outcome
@@ -1576,7 +1588,7 @@ impl InProcessFollower {
             }
         }
         drop(guard);
-        Ok(outcome)
+        Ok((outcome, unretired))
     }
 
     /// Finish a cut that failed on a disk that did not answer and left the
@@ -1619,21 +1631,38 @@ impl InProcessFollower {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         };
         let before = kept();
-        let outcome = self.truncate_to(offset)?;
-        match (before, kept()) {
-            (Some(settled), None) => self.take_waiting_leader_lineage_locked(settled.epoch),
+        let (outcome, unretired) = self.cut_to(offset)?;
+        if let Some(problem) = unretired {
             // The records are gone and the disk still names the dispute, so the
             // history still waits. The next append or mark retires it first.
-            (_, Some(held)) if held.from >= offset => {
-                return Err(BrokerError::KeptDispute(format!(
-                    "the log is cut at offset {offset}, and the dispute that epoch {} kept from \
-                     offset {} could not be cleared",
-                    held.epoch, held.from
-                )));
-            }
-            _ => {}
+            return Err(BrokerError::KeptDispute(format!(
+                "the log is cut at offset {offset}, and the dispute that a fence kept above it \
+                 could not be cleared: {problem}"
+            )));
+        }
+        if let (Some(settled), None) = (before, kept()) {
+            self.take_waiting_leader_lineage_locked(settled.epoch);
         }
         Ok(outcome)
+    }
+
+    /// Give up what a group left in the log when its commit failed. The group
+    /// was answered with an error and no fetch goes past the committed offset,
+    /// so nobody counts on these records, and the leader sends them again.
+    ///
+    /// Left there, they stranded this replica until its process restarted: the
+    /// log cannot commit them after a failed write, and every later append was
+    /// refused as "ahead but not durable". A disk that still fails leaves the
+    /// cut owed, and the next request tries it again before anything else.
+    fn give_up_uncommitted(
+        &self,
+        meta: &MutexGuard<'_, MetaLeaseState>,
+        state: MutexGuard<'_, FollowerState>,
+    ) {
+        self.owed_cut
+            .store(state.segment.committed_offset(), Ordering::SeqCst);
+        drop(state);
+        let _ = self.finish_owed_cut(meta);
     }
 
     /// [`Self::finish_owed_cut`] for a caller without the meta lock.
@@ -1703,8 +1732,8 @@ impl InProcessFollower {
         if reaches <= dispute.from {
             return Ok(());
         }
-        match self.truncate_to(dispute.from) {
-            Ok(outcome) => {
+        match self.cut_to(dispute.from) {
+            Ok((outcome, unretired)) => {
                 eprintln!(
                     "replica {}: discarded {} record(s) from offset {} that the epoch {epoch} \
                      fence kept in dispute; that epoch's leader is appending over them, so \
@@ -1712,25 +1741,11 @@ impl InProcessFollower {
                      never acknowledged (#611)",
                     self.node_id, outcome.records_removed, dispute.from
                 );
-                // `truncate_to` retires it; a dispute still held here is one
-                // whose durable clear failed. Acking over it now would leave
-                // a record a restart restores over the leader's own records.
-                let still_held = {
-                    let _state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *self
-                        .kept_dispute
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        == Some(dispute)
-                };
-                if still_held {
-                    return Err(Self::unretired(
-                        dispute,
-                        &BrokerError::KeptDispute("the durable clear failed".to_owned()),
-                    ));
+                // The cut retires it, unless its durable clear failed. Acking
+                // over it now would leave a record a restart restores over the
+                // leader's own records.
+                if let Some(problem) = unretired {
+                    return Err(Self::unretired(dispute, &problem));
                 }
                 // Every record from the dispute's start on now comes from
                 // this epoch's leader, so the history its fence carried is
@@ -3530,9 +3545,11 @@ impl InProcessFollower {
                         drop(state);
                         self.follow_leader_lineage_after_append(requests[0].fencing_epoch, tail);
                     }
-                    Err(problem) => self
-                        .log_health
-                        .append_failed(&self.replica_name(), &problem),
+                    Err(problem) => {
+                        self.log_health
+                            .append_failed(&self.replica_name(), &problem);
+                        self.give_up_uncommitted(&meta, state);
+                    }
                 }
             }
             return Err(refusal);
@@ -3577,6 +3594,7 @@ impl InProcessFollower {
             Err(problem) => {
                 self.log_health
                     .append_failed(&self.replica_name(), &problem);
+                self.give_up_uncommitted(&meta, state);
                 Err((ErrorCode::Storage, problem.to_string()))
             }
         }
