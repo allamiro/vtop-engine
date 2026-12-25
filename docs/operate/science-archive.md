@@ -360,7 +360,7 @@ Adapt this to what you actually deploy, and keep the claims to what you run:
 | Files larger than `batching.max_bytes` (100 MiB by default) are refused; each file is held in memory whole. | Size as in [Size and memory](verified-migration.md#size-and-memory). Streaming whole files is planned for v0.13. |
 | No "file is finished" check. | Write, then rename into the watched directory. A settled-file gate is planned. |
 | No check against an instrument-supplied checksum. | Compare yourself; an expected-checksum check is planned. |
-| No BagIt or RO-Crate export, no restore by original path. | Build them from the manifests; `vtopctl export`, `bag-verify` and `restore --path` are planned. |
+| No BagIt or RO-Crate export. | Build them from the manifests; `vtopctl export` and `bag-verify` are planned. Files come back under their original paths with [a script](restore.md). |
 | Retention at most 3650 days per write; the scrub does not check legal holds. | Legal hold or extending retention with the store; audit holds with S3 Inventory. |
 | No audit of a replica under another bucket name (every AWS replica). | Store tools, against the manifests' digests. |
 | No repair. | Keep a second copy; restore from it ([Disaster recovery](disaster-recovery.md)). |

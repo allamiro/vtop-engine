@@ -110,6 +110,8 @@ jobs:
               # still apply to the tree.
               - 'scripts/live-chaos/history/check_history.py'
               - 'scripts/live-chaos/history/reintroduce/**'
+              # Run by vtop-cli's restore test on what the engine archived.
+              - 'scripts/restore-from-bucket.py'
             # Narrow filters for the jobs that spin up external services or a
             # nightly toolchain. Each lists the crates its command actually
             # compiles, taken from `cargo tree`, rather than all of `crates/**`.
@@ -1803,6 +1805,10 @@ jobs:
         run: python -m unittest discover -s scripts/tests -p 'test_check_threat_map.py' -v
       - name: threat map (every named control and test exists)
         run: python scripts/check-threat-map.py
+      # The restore script reads an archive with nothing else at hand. The
+      # engine's part is in crates/vtop-cli/tests/restore_from_bucket.rs.
+      - name: the restore script on archives with gaps, repetitions and damage
+        run: python -m unittest discover -s scripts/tests -p 'test_restore_from_bucket.py' -v
       # Every workflow action is pinned to a commit (#730): a tag or a branch
       # is a name the action's owner can move, and the next run would execute
       # whatever it points at with this repository's token. Here, not in a
