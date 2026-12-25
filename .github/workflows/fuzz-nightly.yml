@@ -388,6 +388,22 @@ jobs:
             shard: 4/5
             gated_by: mutants-file-source
             files: crates/vtop-adapters/src/file_source.rs
+          # What the file source does with a renamed file. Report only until a
+          # night has measured it. A mutant takes about 29 s, and one that hangs
+          # 300 s: some 330 of them take about four and a half hours, so three
+          # jobs share them.
+          - package: vtop-adapters
+            leg: vtop-adapters-follow-0
+            shard: 0/3
+            files: crates/vtop-adapters/src/file_source/follow.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-follow-1
+            shard: 1/3
+            files: crates/vtop-adapters/src/file_source/follow.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-follow-2
+            shard: 2/3
+            files: crates/vtop-adapters/src/file_source/follow.rs
           # The other two sources. Report only: neither has a gate yet, and
           # what the Kafka source does against a broker is tested in ci.yml's
           # kafka-integration job, not here. Without its feature the Kafka

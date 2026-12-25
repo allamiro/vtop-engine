@@ -229,12 +229,19 @@ enum Told {
     GivenUp,
     /// Records were gone before they were read.
     Removed,
+    /// A file was renamed, and what is written to it from a byte on is not
+    /// archived. The line names the file and the byte.
+    LeftBehind,
     /// A file is not what it was, and is read from its start. Nothing about
     /// lines that are missing.
     ReadFromStart,
     /// A range cannot be read again as it was. The line adds that nothing is
     /// lost, which is not so when the range never was archived.
     NotAsCut,
+    /// Renamed files are let go to keep the descriptors within their limit.
+    /// Nothing about lines that are missing: at most, that what a writer still
+    /// adds will be.
+    LetGo,
     /// Two names of one file are archived twice.
     TwoNames,
     /// A topic was made again. Nothing about records that are missing.
@@ -245,8 +252,10 @@ impl Told {
     const ALL: &'static [Told] = &[
         Told::GivenUp,
         Told::Removed,
+        Told::LeftBehind,
         Told::ReadFromStart,
         Told::NotAsCut,
+        Told::LetGo,
         Told::TwoNames,
         Told::TopicMadeAgain,
     ];
@@ -260,6 +269,11 @@ impl Told {
                 "and its topic was deleted and recreated",
             ],
             Told::Removed => &["retention removed records this source had not read"],
+            Told::LeftBehind => &[
+                "descriptor was kept on it, and no source pattern matches the name it has now",
+                "are not archived: it is the file last archived as",
+                "are not archived: it is the file read here to byte",
+            ],
             Told::ReadFromStart => &[
                 "file replaced (inode",
                 "file content replaced at the same inode",
@@ -267,6 +281,10 @@ impl Told {
                 "file truncated (length",
             ],
             Told::NotAsCut => &["cannot be rebuilt as first cut"],
+            Told::LetGo => &[
+                "closed the descriptor on a rotated file to stay within the limit",
+                "file(s) were let go before they had not grown for",
+            ],
             Told::TwoNames => &["two directory entries name one file"],
             Told::TopicMadeAgain => &[
                 "was deleted and recreated (its id changed)",
@@ -278,8 +296,12 @@ impl Told {
     /// Whether it tells the operator that records are missing.
     fn names_a_loss(self) -> bool {
         match self {
-            Told::GivenUp | Told::Removed => true,
-            Told::ReadFromStart | Told::NotAsCut | Told::TwoNames | Told::TopicMadeAgain => false,
+            Told::GivenUp | Told::Removed | Told::LeftBehind => true,
+            Told::ReadFromStart
+            | Told::NotAsCut
+            | Told::LetGo
+            | Told::TwoNames
+            | Told::TopicMadeAgain => false,
         }
     }
 }
@@ -433,7 +455,10 @@ const PAGE_IN_BOTH: &str = "the first page is in the old content and in the new,
 const NOTHING_THERE: &str = "process-once found nothing, with records waiting";
 
 const FILE_DROPPED: &str = "a range handed back to a file not held is dropped when the file is \
-                            renamed first, and no line names the loss";
+                            renamed first: a line names the file and the byte, and the range is \
+                            not counted as refused";
+const NO_ROOM: &str =
+    "a failed range whose file is found is given up when 128 others are read again";
 const SPOOL_DROPPED: &str = "a spool range handed back is dropped when its file is renamed or \
                              replaced first, and the engine says that nothing is lost until it \
                              is started again";
@@ -486,26 +511,32 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                 FILE_DROPPED,
                 Outcome::once()
                     .lost(&["failed (2 of 130)"])
+                    .told(Told::LeftBehind)
                     .told(Told::ReadFromStart)
                     .told(Told::NotAsCut)
+                    .told(Told::LetGo)
                     .note(ONE_RUN),
             ),
             WholeFile => gap(
                 FILE_DROPPED,
                 Outcome::once()
                     .lost(&["failed (2 of 130)"])
+                    .told(Told::LeftBehind)
                     .told(Told::ReadFromStart)
+                    .told(Told::LetGo)
                     .note(ONE_RUN),
             ),
             SyslogSpool => gap(SPOOL_DROPPED, dropped(130)),
             Kafka => NotApplicable(NO_PATHS),
         },
         CrowdRenamedWhileStopped => match source {
+            // The 128 are read to their ends: none of them is left behind.
             File | WholeFile => gap(
-                "a failed range whose file is found is given up when 128 others are read again",
+                NO_ROOM,
                 Outcome::once()
                     .lost(&["failed (2 of 130)"])
                     .refused(2)
+                    .told(Told::LetGo)
                     .note(ONE_RUN),
             ),
             SyslogSpool => gap(
@@ -534,8 +565,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
         },
         // The file has grown by the time it is read again.
         UnreadableAtHandBack | DirectoryClosedAtHandBack => match source {
-            File => Runs(Outcome::once().told(Told::NotAsCut)),
-            WholeFile => Runs(Outcome::once()),
+            File | WholeFile => Runs(Outcome::once()),
             SyslogSpool => gap(
                 "a spool that cannot be opened once is taken for one that is gone",
                 Outcome::once().lost_for_good(&["failed"]).refused(1),
@@ -543,14 +573,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             Kafka => NotShown(BROKER_AWAY),
         },
         CrowdUnreadableAtHandBack => match source {
-            File => gap(
-                "a file not held that cannot be opened once is taken for one that is gone",
-                Outcome::once()
-                    .lost_for_good(&["failed (2 of 130)"])
-                    .refused(2)
-                    .told(Told::NotAsCut),
-            ),
-            WholeFile => gap(
+            File | WholeFile => gap(
                 "a file not held that cannot be opened once is taken for one that is gone",
                 Outcome::once()
                     .lost_for_good(&["failed (2 of 130)"])
@@ -572,8 +595,9 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
         },
         ReadErrorOnReRead => match source {
             File | WholeFile => NotShown(
-                "one failed read of a rotated file gives the range up; no file system here can be \
-                 made to fail a read",
+                "a failed read of a file renamed to a name no pattern matches is tried again for \
+                 an hour; under a name a pattern matches, one gives the range up. No file system \
+                 here can be made to fail a read",
             ),
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
@@ -669,10 +693,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             ),
         },
         ManyRotatedReReads => match source {
-            File | WholeFile => gap(
-                "re-reads of rotated files take nothing from a pass's bound",
-                Outcome::once().held(BACKLOG),
-            ),
+            File | WholeFile => Runs(Outcome::once()),
             // A spool is not read under another name yet.
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
@@ -743,8 +764,11 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             SyslogSpool => Behind(RenamedAfterHandBack),
             Kafka => NotApplicable(NO_PATHS),
         },
+        // Of the files the source keeps a descriptor on. One past the limit is
+        // read no further, and named (`CrowdRenamedAfterHandBack`).
         RenamedBeforeItWasRead => match source {
-            File | WholeFile | SyslogSpool => gap(NEVER_READ, never_read()),
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
+            SyslogSpool => gap(NEVER_READ, never_read()),
             Kafka => NotShown(
                 "retention is looked for once a minute, so records removed and passed between two \
                  looks may go unsaid: read in the code. A running consumer fetches new records \
@@ -752,7 +776,12 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             ),
         },
         RemovedWhileStopped => match source {
-            File | WholeFile | SyslogSpool => gap(NEVER_READ, never_read()),
+            File | WholeFile => gap(
+                "a file renamed while the engine was stopped is found and named at the start, and \
+                 the lines never read of it are not read",
+                never_read().told(Told::LeftBehind),
+            ),
+            SyslogSpool => gap(NEVER_READ, never_read()),
             Kafka => AcceptedLoss(
                 "the broker removed the records before they were read (#361)",
                 Outcome::once()

@@ -3611,6 +3611,8 @@ pub struct Engine {
     /// What the same passes found of files that had changed before their
     /// turn (#736). The lost ones are among the sources not read.
     lost_while_left: LostWhileLeft,
+    /// See [`Self::files_left_behind`].
+    files_left_behind: usize,
     /// The batches a [`Engine::process_once`] settled that ended in an error.
     settled_before_error: Vec<BatchOutcome>,
     /// Set for each pass of [`Engine::process_once`], to be filled with the
@@ -4235,6 +4237,7 @@ impl Engine {
             sources_not_read: 0,
             read_warnings: HashMap::new(),
             lost_while_left: LostWhileLeft::default(),
+            files_left_behind: 0,
             settled_before_error: Vec::new(),
             left: None,
             only: None,
@@ -4612,6 +4615,14 @@ impl Engine {
     /// their turn to names that were not in its list.
     pub fn files_left_for_next_run(&self) -> usize {
         self.files_left
+    }
+
+    /// How many files were renamed or removed while they held bytes that are,
+    /// or may be, not archived, since this engine started: found by the
+    /// recovery at the start, or by a pass. No source pattern matches the
+    /// names they have now. Each is logged with its path and inode.
+    pub fn files_left_behind(&self) -> usize {
+        self.files_left_behind
     }
 
     /// How many sources the last pass could not read, or every pass of the
@@ -5335,6 +5346,7 @@ impl Engine {
         // buffers to seal at once below.
         let mut admitted: Option<std::collections::HashSet<String>> = None;
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
+            self.files_left_behind += files.take_left_behind();
             for path in files.take_refused_rereads() {
                 self.count_refused_replay_of(source_type, &path);
             }
@@ -7132,6 +7144,7 @@ impl Engine {
         // Second pass: the commits above moved committed points up, and the
         // first pass's rewinds are not clamped to them. Rewind again so no
         // range that was just committed is read a second time.
+        let mut refused: Vec<(ProgressMarker, ProgressMarker)> = Vec::new();
         for (source_type, markers) in by_source {
             let Some(adapter) = self.adapters.get_mut(&source_type) else {
                 // The decision to replay is durable, but there is nothing to
@@ -7160,6 +7173,7 @@ impl Engine {
                         .filter(|w| !w.above_replay && same_content(marker, &w.start))
                     {
                         self.recorded.forget(&window.start);
+                        refused.push((window.start.clone(), window.end.clone()));
                         let range = window.range();
                         if !ranges.contains(&range) {
                             ranges.push(range);
@@ -7201,6 +7215,22 @@ impl Engine {
                 .collect();
             self.bound_windows(adapter.as_mut(), windows);
             self.adapters.insert(source_type, adapter);
+        }
+        // After the rewinds: a file with a range that is read again is read to
+        // its end with it.
+        if let Some(files) = self
+            .adapters
+            .get_mut(&SourceType::File)
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<FileSource>())
+        {
+            for (start, end) in &refused {
+                files.range_refused(start, end);
+            }
+            for window in scanned.iter().filter(|w| w.above_replay) {
+                files.range_held_back(&window.start, &window.end);
+            }
+            files.report_left_behind();
+            self.files_left_behind += files.take_left_behind();
         }
         recovery_span.record("committed", summary.committed);
         recovery_span.record("replay_required", summary.replay_required);
@@ -7605,7 +7635,15 @@ impl Engine {
         };
         if let Some(adapter) = self.adapters.get_mut(&rec.source_type) {
             failpoints::hit(failpoints::BEFORE_SOURCE_COMMIT);
-            match (adapter.commit_progress(&rec.progress_end).await, &copy) {
+            // The end marker is of the batch's last read. The whole range
+            // tells the file source that it joins the one before it.
+            let range = match rec.source_type {
+                SourceType::File => {
+                    ProgressMarker::spanning(&rec.progress_start, &rec.progress_end)
+                }
+                _ => rec.progress_end.clone(),
+            };
+            match (adapter.commit_progress(&range).await, &copy) {
                 (Ok(()), Some(copy)) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     match self.retire_committed_copy(rec, copy).await {
@@ -7719,9 +7757,10 @@ impl Engine {
             .get_mut(&SourceType::File)
             .and_then(|adapter| adapter.as_any_mut().downcast_mut::<FileSource>())
         {
+            let batching = &self.config.batching;
             self.store
                 .for_each_committed_path(SourceType::File, &mut |files| {
-                    disagreements.extend(seed_path(fs, files));
+                    disagreements.extend(seed_path(fs, files, batching));
                     Ok(())
                 })
                 .await?;
@@ -9181,10 +9220,12 @@ fn recreated_topics(
 fn seed_path(
     fs: &mut FileSource,
     mut files: Vec<vtop_state::CommittedCursor>,
+    batching: &vtop_core::config::BatchingConfig,
 ) -> Option<Disagreement> {
     let archived: Vec<ArchivedEnd> = files.iter().map(archived_end).collect();
     let c = files.swap_remove(FileSource::seed_choice(&files[0].path, &archived));
     let disagreement = Disagreement::of_file(&c);
+    let to_the_end = read_to_the_end(&c, batching);
     fs.seed_committed_from(
         &c.path,
         c.end_byte,
@@ -9205,7 +9246,31 @@ fn seed_path(
         c.observed_mtime.as_deref(),
         c.observed_ctime.as_deref(),
     );
+    if !to_the_end {
+        fs.seed_stopped_short(&c.path);
+    }
     disagreement
+}
+
+/// Whether the last read of `c`'s batch stopped at the end of the file, and
+/// not at a limit: what is above the batch is then no whole line. Judged by the
+/// limits set now. Under lower ones than the batch was read with the answer is
+/// no more often, which costs a warning; under higher ones a full batch can
+/// pass for one that was not. So can one whose read stopped at the end of a
+/// window that failed before the ledger had a row for it, and one where a line
+/// was written between the end of the read and the look at the file's length.
+fn read_to_the_end(
+    c: &vtop_state::CommittedCursor,
+    batching: &vtop_core::config::BatchingConfig,
+) -> bool {
+    let (Some(records), Some(from), Some(size)) = (c.batch_records, c.read_from, c.observed_size)
+    else {
+        return false;
+    };
+    if c.beside_failed {
+        return false;
+    }
+    records < batching.max_records as u64 && size.saturating_sub(from) <= batching.max_bytes as u64
 }
 
 /// What the file source looks for a renamed or copied file in (#748).
@@ -9351,6 +9416,17 @@ pub(crate) fn partitions_waiting_note(waiting: &[String]) -> String {
          {names}. The log says why, at WARN. Do not delete their topics. Run process-once again \
          until a run finds nothing to archive, or use `run`",
         waiting.len()
+    )
+}
+
+/// What `process-once` says when files were renamed or removed while they held
+/// bytes that are, or may be, not archived. Like [`files_left_note`], it does
+/// not quote the line that ends a drain.
+pub(crate) fn files_left_behind_note(files: usize) -> String {
+    format!(
+        "{files} file(s) were renamed or removed since they were last read, and hold or may hold \
+         data that is not archived. The log says which, and what to do: look for \"archive\" at \
+         WARN. Have a source pattern match the names files are rotated to"
     )
 }
 
@@ -13656,6 +13732,147 @@ mod tests {
         );
     }
 
+    /// A batch of several reads is VERIFIED and not committed when the engine
+    /// stops, and its file is renamed. The batch's end marker names its last
+    /// read alone; from that the start took the batch not to join the one
+    /// before it, and said of all its bytes that they are not archived.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recovered_batch_of_several_reads_is_counted_from_its_first_byte() {
+        let _serial = THROTTLE_TESTS.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("app.log");
+        let config = || {
+            let mut cfg = file_config(
+                dir.path().join("work").to_str().unwrap(),
+                &format!("sqlite://{}", dir.path().join("state.db").display()),
+                vec![input.to_string_lossy().into_owned()],
+                "mock",
+            );
+            cfg.batching.max_batch_age_seconds = 3_600;
+            cfg
+        };
+        let streams = || StreamsConfig { streams: vec![] };
+        let backend: Arc<dyn UploadBackend> = Arc::new(vtop_upload::MockBackend::new());
+        {
+            let mut first = Engine::new(config(), streams()).await.unwrap();
+            first.backend = Arc::clone(&backend);
+            std::fs::write(&input, "one\n").unwrap();
+            first.run_source(SourceType::File, true).await.unwrap();
+            append_line(&input, "two");
+            first.run_source(SourceType::File, false).await.unwrap();
+            append_line(&input, "three");
+            let to = LedgerWrite::To(BatchState::SourceCommitted);
+            FaultyLedger::install(&mut first, &[to]).await;
+            let refused = first.run_source(SourceType::File, true).await;
+            assert!(refused.is_err(), "the control: not committed");
+            let rows = first.store.list_batches().await.unwrap();
+            let held: Vec<_> = rows
+                .iter()
+                .filter(|row| row.state == BatchState::Verified)
+                .collect();
+            assert_eq!(held.len(), 1, "{rows:?}");
+            assert_eq!(file_range(held[0]), (4, 14), "the control: one batch");
+            assert_eq!(start_position(&held[0].progress_end), 8, "of two reads");
+        } // the engine stops
+
+        std::fs::rename(&input, dir.path().join("app.log.1")).unwrap();
+        std::fs::write(&input, "fresh\n").unwrap();
+        let mut second = Engine::new(config(), streams()).await.unwrap();
+        second.backend = backend;
+        let summary = second.recover().await.unwrap();
+        assert_eq!(summary.committed, 1, "{summary:?}");
+        assert_eq!(second.files_left_behind(), 0, "all of it is archived");
+    }
+
+    /// A file that is gone was longer than what is archived of it. After a
+    /// batch that a limit cut, whole lines are missing; after one that read to
+    /// the end of the file, only a last line without a newline is, and that
+    /// is no warning at every start.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_tells_a_full_batch_from_one_that_read_to_the_end() {
+        for (text, archived, behind) in [("a\nb\nc\n", 4, 1), ("a\npart", 2, 0)] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("app-0101.log");
+            let config = || {
+                let mut cfg = file_config(
+                    dir.path().join("work").to_str().unwrap(),
+                    &format!("sqlite://{}", dir.path().join("state.db").display()),
+                    vec![input.to_string_lossy().into_owned()],
+                    "mock",
+                );
+                cfg.batching.max_records = 2;
+                cfg
+            };
+            let streams = || StreamsConfig { streams: vec![] };
+            std::fs::write(&input, text).unwrap();
+            {
+                let mut first = Engine::new(config(), streams()).await.unwrap();
+                first.run_source(SourceType::File, true).await.unwrap();
+                let rows = first.store.list_batches().await.unwrap();
+                let ranges: Vec<_> = rows.iter().map(file_range).collect();
+                assert_eq!(ranges, [(0, archived)], "{text:?}: the control");
+            }
+            std::fs::remove_file(&input).unwrap();
+            for start in 1..3 {
+                let mut next = Engine::new(config(), streams()).await.unwrap();
+                next.recover().await.unwrap();
+                assert_eq!(next.files_left_behind(), behind, "{text:?}, start {start}");
+            }
+        }
+    }
+
+    /// A window fails, and is rebuilt as it was. What the same pass then reads
+    /// after it has only what the window left of the limits: fewer records
+    /// than a batch may have, and yet the read did not get to the end of the
+    /// file. The failed row beside the batch says so, and the whole line after
+    /// it is said to be missing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_does_not_take_a_read_after_a_rebuilt_window_for_one_to_the_end() {
+        use std::io::Write as _;
+        let _serial = THROTTLE_TESTS.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("app-0101.log");
+        let config = || {
+            let mut cfg = file_config(
+                dir.path().join("work").to_str().unwrap(),
+                &format!("sqlite://{}", dir.path().join("state.db").display()),
+                vec![input.to_string_lossy().into_owned()],
+                "mock",
+            );
+            cfg.batching.max_records = 3;
+            cfg
+        };
+        let streams = || StreamsConfig { streams: vec![] };
+        std::fs::write(&input, "a\nb\n").unwrap();
+        {
+            let mut first = Engine::new(config(), streams()).await.unwrap();
+            first.backend = Arc::new(vtop_upload::MockBackend::new().with_throttled_puts(1));
+            first.run_source(SourceType::File, true).await.unwrap();
+            assert!(committed_file_ranges(&first).await.is_empty(), "it fails");
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&input)
+                .unwrap();
+            file.write_all(b"c\nd\n").unwrap();
+            first.run_source(SourceType::File, true).await.unwrap();
+            let got: Vec<_> = committed_file_ranges(&first)
+                .await
+                .into_iter()
+                .map(|(_, start, end, records)| (start, end, records))
+                .collect();
+            assert_eq!(got, [(0, 4, Some(2)), (4, 6, Some(1))], "the control");
+        }
+        std::fs::remove_file(&input).unwrap();
+        for start in 1..3 {
+            let mut next = Engine::new(config(), streams()).await.unwrap();
+            next.recover().await.unwrap();
+            assert_eq!(next.files_left_behind(), 1, "start {start}");
+        }
+    }
+
     /// Review of #621 (Codex): a re-read of a rotated file must not become the
     /// path's restart position. One cycle sees the rotation: the old file's
     /// buffered window is sealed and fails, and the new file's window commits.
@@ -13902,6 +14119,140 @@ mod tests {
             1,
             "the refused rewind is counted under the engine's tenant"
         );
+    }
+
+    /// The same of a file that is archived in part, line by line and as a whole
+    /// file: the range is one refused rewind, and not a file left behind as
+    /// well. What the failed read saw above the range is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_range_of_a_renamed_file_is_counted_once() {
+        use std::io::Write as _;
+        let _serial = THROTTLE_TESTS.lock().await;
+        for (whole, text, behind) in [
+            (false, "two\n", 0),
+            (true, "two\n", 0),
+            (false, "two\nthree", 1),
+        ] {
+            let case = format!("whole file: {whole}, {text:?}");
+            let tenant = format!("lost-once-{whole}-{behind}");
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("app.log");
+            let config = |work: &str| {
+                let mut cfg = file_config(
+                    dir.path().join(work).to_str().unwrap(),
+                    &format!("sqlite://{}", dir.path().join("state.db").display()),
+                    vec![input.to_string_lossy().into_owned()],
+                    "mock",
+                );
+                cfg.engine.tenant = tenant.clone();
+                cfg.sources.file.as_mut().unwrap().whole_file = whole;
+                cfg
+            };
+            let streams = || StreamsConfig { streams: vec![] };
+            std::fs::write(&input, "one\n").unwrap();
+            {
+                let mut first = Engine::new(config("work-1"), streams()).await.unwrap();
+                first.run_source(SourceType::File, true).await.unwrap();
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&input)
+                    .unwrap();
+                file.write_all(text.as_bytes()).unwrap();
+                first.backend = Arc::new(vtop_upload::MockBackend::new().with_throttled_puts(1));
+                let done = first.run_source(SourceType::File, true).await.unwrap();
+                assert_eq!(done[0].final_state, BatchState::Failed, "{case}");
+                let got = committed_file_ranges(&first).await;
+                assert_eq!(got.len(), 1, "{case}: {got:?}");
+            }
+            // Rotated, compressed and deleted; made first, the new file has
+            // another inode.
+            let next = dir.path().join("next");
+            std::fs::write(&next, "fresh\n").unwrap();
+            std::fs::remove_file(&input).unwrap();
+            std::fs::rename(&next, &input).unwrap();
+
+            let before = refused_so_far(&tenant);
+            let mut second = Engine::new(config("work-2"), streams()).await.unwrap();
+            second.recover().await.unwrap();
+            for _ in 0..3 {
+                second.run_source(SourceType::File, true).await.unwrap();
+            }
+            assert_eq!(refused_so_far(&tenant) - before, 1, "{case}: the range");
+            assert_eq!(second.files_left_behind(), behind, "{case}: the file");
+        }
+    }
+
+    /// The batch above a lost range is VERIFIED, and its read saw more of the
+    /// file than the lost range's did. The engine is killed, and the file is
+    /// rotated, compressed and deleted: what no batch read is lost as well, and
+    /// the file is counted for it. A whole file is read to its end, so there
+    /// the two batches hold all that is known of it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn what_a_verified_batch_saw_above_a_lost_range_is_counted() {
+        let _serial = THROTTLE_TESTS.lock().await;
+        for (whole, behind) in [(false, 1), (true, 0)] {
+            let case = format!("whole file: {whole}");
+            let tenant = format!("lost-above-{whole}");
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("app.log");
+            let mut cfg = file_config(
+                dir.path().join("work").to_str().unwrap(),
+                &format!("sqlite://{}", dir.path().join("state.db").display()),
+                vec![input.to_string_lossy().into_owned()],
+                "mock",
+            );
+            cfg.engine.tenant = tenant.clone();
+            cfg.sources.file.as_mut().unwrap().whole_file = whole;
+            // Two lines are a batch, and so is one read of a whole file.
+            cfg.batching.max_records = if whole { 1 } else { 2 };
+            cfg.batching.max_batch_age_seconds = 3_600;
+            cfg.batching.idle_poll_interval_ms = 20;
+            let streams = || StreamsConfig { streams: vec![] };
+            let append = |text: &str| {
+                let mut options = std::fs::OpenOptions::new();
+                let mut file = options.append(true).open(&input).unwrap();
+                file.write_all(text.as_bytes()).unwrap();
+            };
+            let store = GatedObjects::new();
+            std::fs::write(&input, "1\n2\n").unwrap();
+            {
+                let mut first = Engine::new(cfg.clone(), streams()).await.unwrap();
+                first.backend = store.clone();
+                pass_until(&mut first, 0, BatchState::SourceCommitted).await;
+                // [4, 8) does not get past its upload; [8, 16) is VERIFIED
+                // behind it, and the last line waits for one more.
+                let lower = store.gate_manifest("b4-8");
+                append("3\n4\n");
+                pass_until(&mut first, 4, BatchState::ObjectUploaded).await;
+                append("555\n666\n7777777\n");
+                pass_until(&mut first, 8, BatchState::Verified).await;
+                let rows = first.store.list_batches().await.unwrap();
+                assert_eq!(rows.len(), 3, "{case}: {rows:?}");
+                drop(first);
+                lower.add_permits(1_000);
+            }
+            let next = dir.path().join("next");
+            std::fs::write(&next, "fresh\n").unwrap();
+            std::fs::remove_file(&input).unwrap();
+            std::fs::rename(&next, &input).unwrap();
+
+            let before = refused_so_far(&tenant);
+            let mut second = Engine::new(cfg, streams()).await.unwrap();
+            second.backend = store.clone();
+            let summary = second.recover().await.unwrap();
+            assert_eq!(
+                row_at(&second, 8).await.state,
+                BatchState::Verified,
+                "{case}: held back: {summary:?}"
+            );
+            for _ in 0..3 {
+                second.run_source(SourceType::File, true).await.unwrap();
+            }
+            assert_eq!(refused_so_far(&tenant) - before, 1, "{case}: the range");
+            assert_eq!(second.files_left_behind(), behind, "{case}: the file");
+        }
     }
 
     /// #736: a restart keeps the committed rows that a new file can have come
@@ -16181,6 +16532,7 @@ mod tests {
         };
         for note in [
             files_left_note(7),
+            files_left_behind_note(7),
             sources_not_read_note(7, 0),
             sources_not_read_note(7, 3),
             ranges_not_handed_back_note(7),
