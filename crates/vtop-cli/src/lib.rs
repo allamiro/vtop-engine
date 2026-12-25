@@ -4,6 +4,7 @@
 //! logic lives in [`engine`] so it can be exercised directly by integration
 //! tests; [`commands`] wires it to the CLI.
 
+mod archive_place;
 pub mod audit;
 mod bucket_versioning;
 pub mod commands;

@@ -1501,6 +1501,14 @@ impl<'a> Pipeline<'a> {
             &batch_id,
         );
 
+        // The local backend's disk can be missing under a directory that is
+        // still there: nothing is written into that.
+        if let Err(e) =
+            crate::archive_place::check(self.store, self.backend.as_ref(), &bucket).await
+        {
+            fail!(e.to_string());
+        }
+
         // Optionally provision the (per-format) bucket on demand. Cached like
         // the versioning preflight below: uncached, every batch of a soak paid
         // a live CreateBucket round trip against the very store whose
@@ -4269,13 +4277,15 @@ impl Engine {
             .await
     }
 
-    /// Both bucket checks at startup, in their order (#722, review of #770):
+    /// The bucket checks at startup, in their order (#722, review of #770):
     /// the Object Lock check first, so a store without Object Lock is refused
     /// for that and not for the versioning it usually lacks too, then the
     /// hardened profile's versioning check.
     pub async fn preflight_buckets(&self) -> Result<(), VtopError> {
         self.preflight_object_lock().await?;
-        self.preflight_bucket_versioning().await
+        self.preflight_bucket_versioning().await?;
+        crate::archive_place::preflight(&self.config, self.store.as_ref(), self.backend.as_ref())
+            .await
     }
 
     /// The hardened manifest profile's startup check (#722).
