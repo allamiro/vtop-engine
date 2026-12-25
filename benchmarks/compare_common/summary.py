@@ -57,7 +57,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from compare_common import registry, schema  # noqa: E402
+from compare_common import corrections, registry, schema  # noqa: E402
 from compare_common import report as creport  # noqa: E402
 from kafka_compare import reply_note  # noqa: E402
 
@@ -481,6 +481,8 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
             parts += [f"### {chart.title}", "", drawn.subtitle, "", f"![{chart.title}]({image})", ""]
             for part in sources[chart.name]:
                 parts += [source_line(part, doc_dir), ""]
+                if corrections.note(part.env["run_id"]):
+                    parts += [corrections.note(part.env["run_id"]), ""]
             for metric in drawn.metrics:
                 parts += [metric_table(m, metric), ""]
             scores = creport.scoreboard(m.rows, m.spec.kind, list(drawn.metrics), m.systems, m.profiles,
