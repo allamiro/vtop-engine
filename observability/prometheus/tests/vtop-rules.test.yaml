@@ -141,6 +141,241 @@ tests:
         summary: No batch committed for 30 minutes on engine-1:9090 while data is waiting
         description: The engine has batches in memory but has not committed one for 30 minutes, so nothing is being archived and source progress is not moving. Check the engine's WARN and ERROR lines and vtopctl status for where batches stop (upload, verify or the state store).
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopnocommits
+- name: 'VtopEngineDown: fires 10 minutes after the last answered scrape, and not for a short restart'
+  interval: 1m
+  input_series:
+  - series: up{job="vtop-engine",instance="engine-1:9090"}
+    values: '1x20 0x4 1x20 0x40'
+  alert_rule_test:
+  - eval_time: 32m
+    alertname: VtopEngineDown
+    exp_alerts: []
+  - eval_time: 56m
+    alertname: VtopEngineDown
+    exp_alerts: []
+  - eval_time: 57m
+    alertname: VtopEngineDown
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+      exp_annotations:
+        summary: 'Engine engine-1:9090 has not answered a scrape for 10 minutes'
+        description: 'The engine is stopped, ends at each start, or cannot be reached. Nothing is archived while it is down, and its sources go on rotating and expiring. Read the last lines of its log: an engine that ends at a start says why in its last ERROR line.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopenginedown
+- name: 'VtopEngineDown: quiet for an engine that is up, and for another job'
+  interval: 1m
+  input_series:
+  - series: up{job="vtop-engine",instance="engine-1:9090"}
+    values: '1x60'
+  - series: up{job="other",instance="engine-1:9090"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 50m
+    alertname: VtopEngineDown
+    exp_alerts: []
+- name: 'VtopEngineNotCycling: fires when a pass hangs, 45 minutes after the last one that finished'
+  interval: 1m
+  input_series:
+  - series: up{job="vtop-engine",instance="engine-1:9090"}
+    values: '1x120'
+  - series: vtop_last_cycle_timestamp_seconds{job="vtop-engine",instance="engine-1:9090"}
+    values: '0+60x20 1200x100'
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: VtopEngineNotCycling
+    exp_alerts: []
+  - eval_time: 66m
+    alertname: VtopEngineNotCycling
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+      exp_annotations:
+        summary: 'Engine engine-1:9090 has finished no pass over its sources for over 30 minutes'
+        description: 'The engine is up at least some of the time, but it has finished no pass and committed nothing. Either one source blocks it, such as a file on a network mount whose server is gone, and then every other source waits too, or it ends at each start. Check the mounts under the source paths, how often the process has started, and its last ERROR line.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopenginenotcycling
+- name: 'VtopEngineNotCycling: fires for an engine that starts again and again and finishes no pass'
+  interval: 1m
+  input_series:
+  - series: up{job="vtop-engine",instance="engine-1:9090"}
+    values: '1x20 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 '
+  - series: vtop_last_cycle_timestamp_seconds{job="vtop-engine",instance="engine-1:9090"}
+    values: '0+60x20 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 _ 0 '
+  alert_rule_test:
+  - eval_time: 66m
+    alertname: VtopEngineNotCycling
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+      exp_annotations:
+        summary: 'Engine engine-1:9090 has finished no pass over its sources for over 30 minutes'
+        description: 'The engine is up at least some of the time, but it has finished no pass and committed nothing. Either one source blocks it, such as a file on a network mount whose server is gone, and then every other source waits too, or it ends at each start. Check the mounts under the source paths, how often the process has started, and its last ERROR line.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopenginenotcycling
+- name: 'VtopEngineNotCycling: fires for an engine that has finished no pass since it was installed, after 15 minutes'
+  interval: 1m
+  input_series:
+  - series: up{job="vtop-engine",instance="engine-1:9090"}
+    values: '1x60'
+  - series: vtop_last_cycle_timestamp_seconds{job="vtop-engine",instance="engine-1:9090"}
+    values: '0x60'
+  alert_rule_test:
+  - eval_time: 31m
+    alertname: VtopEngineNotCycling
+    exp_alerts: []
+  - eval_time: 46m
+    alertname: VtopEngineNotCycling
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+      exp_annotations:
+        summary: 'Engine engine-1:9090 has finished no pass over its sources for over 30 minutes'
+        description: 'The engine is up at least some of the time, but it has finished no pass and committed nothing. Either one source blocks it, such as a file on a network mount whose server is gone, and then every other source waits too, or it ends at each start. Check the mounts under the source paths, how often the process has started, and its last ERROR line.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopenginenotcycling
+- name: 'VtopEngineNotCycling: quiet while passes finish, while a long pass commits, and for a pod that was replaced'
+  interval: 1m
+  input_series:
+  - series: up{job="vtop-engine",instance="engine-1:9090"}
+    values: '1x120'
+  - series: vtop_last_cycle_timestamp_seconds{job="vtop-engine",instance="engine-1:9090"}
+    values: '0+60x120'
+  - series: up{job="vtop-engine",instance="engine-2:9090"}
+    values: '1x120'
+  - series: vtop_last_cycle_timestamp_seconds{job="vtop-engine",instance="engine-2:9090"}
+    values: '0+60x20 1200x100'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-2:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x120'
+  - series: up{job="vtop-engine",instance="engine-3:9090"}
+    values: '1x20 _x100'
+  - series: vtop_last_cycle_timestamp_seconds{job="vtop-engine",instance="engine-3:9090"}
+    values: '0+60x20 _x100'
+  alert_rule_test:
+  - eval_time: 66m
+    alertname: VtopEngineNotCycling
+    exp_alerts: []
+  - eval_time: 110m
+    alertname: VtopEngineNotCycling
+    exp_alerts: []
+- name: 'VtopStreamNotCommitting: fires for a stream that only fails beside one that commits, and stays'
+  interval: 1m
+  input_series:
+  - series: vtop_failed_total{job="vtop-engine",instance="engine-1:9090",tenant="other",source_type="file",format="jsonl"}
+    values: '0x10 0+1x500'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-1:9090",tenant="other",source_type="file",format="jsonl"}
+    values: '5x510'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x510'
+  alert_rule_test:
+  - eval_time: 35m
+    alertname: VtopStreamNotCommitting
+    exp_alerts: []
+  - eval_time: 45m
+    alertname: VtopStreamNotCommitting
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: other
+        source_type: file
+        format: jsonl
+      exp_annotations:
+        summary: 'other/file/jsonl on engine-1:9090 has only failed batches for 30 minutes'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" of the stream: a bucket, key or prefix that only this stream uses is the usual cause.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
+  - eval_time: 500m
+    alertname: VtopStreamNotCommitting
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: other
+        source_type: file
+        format: jsonl
+      exp_annotations:
+        summary: 'other/file/jsonl on engine-1:9090 has only failed batches for 30 minutes'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" of the stream: a bucket, key or prefix that only this stream uses is the usual cause.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
+- name: 'VtopStreamNotCommitting: fires for a stream with no commit since the start'
+  interval: 1m
+  input_series:
+  - series: vtop_failed_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x60'
+  alert_rule_test:
+  - eval_time: 35m
+    alertname: VtopStreamNotCommitting
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+      exp_annotations:
+        summary: 'default/file/jsonl on engine-1:9090 has only failed batches for 30 minutes'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" of the stream: a bucket, key or prefix that only this stream uses is the usual cause.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
+- name: 'VtopStreamNotCommitting: quiet for a stream that also commits, and for failures that end after 15 minutes'
+  interval: 1m
+  input_series:
+  - series: vtop_failed_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x60'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x60'
+  - series: vtop_failed_total{job="vtop-engine",instance="engine-1:9090",tenant="other",source_type="file",format="jsonl"}
+    values: '0+1x15 15x45'
+  alert_rule_test:
+  - eval_time: 35m
+    alertname: VtopStreamNotCommitting
+    exp_alerts: []
+  - eval_time: 55m
+    alertname: VtopStreamNotCommitting
+    exp_alerts: []
+- name: 'VtopBatchesKeepFailing: fires after 2 hours of failures beside commits of the same stream, and not before'
+  interval: 1m
+  input_series:
+  - series: vtop_failed_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x200'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+5x200'
+  alert_rule_test:
+  - eval_time: 110m
+    alertname: VtopBatchesKeepFailing
+    exp_alerts: []
+  - eval_time: 125m
+    alertname: VtopBatchesKeepFailing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+      exp_annotations:
+        summary: 'Batches of default/file/jsonl on engine-1:9090 have kept failing for 2 hours'
+        description: 'A batch failed in every 10 minutes for 2 hours. It can be one file or partition that fails every time, and what follows it there is not archived. Read the ERROR lines "batch failed": the same source in each of them is the one to look at.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopbatcheskeepfailing
+- name: 'VtopBatchesKeepFailing: quiet when failures stop for a while'
+  interval: 1m
+  input_series:
+  - series: vtop_failed_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x60 60x30 60+1x90'
+  alert_rule_test:
+  - eval_time: 125m
+    alertname: VtopBatchesKeepFailing
+    exp_alerts: []
+  - eval_time: 175m
+    alertname: VtopBatchesKeepFailing
+    exp_alerts: []
 - name: 'VtopReplayRateSpike: fires on a spike over a quiet baseline'
   interval: 1m
   input_series:
