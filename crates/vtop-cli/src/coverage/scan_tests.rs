@@ -220,6 +220,7 @@ fn generate(seed: u64) -> Generated {
                 lease_expires_at: None,
                 updated_at: created_at.clone(),
                 created_at,
+                resume: None,
             }
         })
         .collect();
@@ -419,6 +420,7 @@ fn window(id: &str, start: u64, minute: u32) -> BatchRecord {
         lease_expires_at: None,
         updated_at: created_at.clone(),
         created_at,
+        resume: None,
     }
 }
 
@@ -438,16 +440,18 @@ impl Files {
         SqliteStateStore::connect(&url).await.unwrap()
     }
 
-    /// `[0, 30)` archived, its middle at the second attempt. A prune deletes
-    /// `a` and `retry`; `c` is the file's newest commit and `first-try` is
-    /// not committed, so both stay. Without `retry`, from the ledger or from
-    /// a digest, `first-try` is a range that failed and was never archived.
+    /// `[0, 30)` archived, and its middle read once more, which failed. A prune
+    /// deletes `a` and `retry`; `c` is the file's newest commit and `once-more`
+    /// is not committed, so both stay. (An older failed row would keep `retry`,
+    /// as the proof that its range was archived since.) Without `retry`, from
+    /// the ledger or from a digest, `once-more` is a range that failed and was
+    /// never archived.
     async fn with_a_retried_range() -> (Self, SqliteStateStore) {
         let files = Self::new();
         let store = files.open().await;
         for (row, committed) in [
             (window("a", 0, 1), true),
-            (window("first-try", 10, 2), false),
+            (window("once-more", 10, 4), false),
             (window("retry", 10, 3), true),
             (window("c", 20, 4), true),
         ] {
@@ -526,7 +530,7 @@ async fn a_prune_during_the_audit_does_not_change_the_verdict() {
     let nowhere = files.dir.path().join("no-digests");
     let (blind, _) = audit_ledger(&store, &nowhere, &options).await.unwrap();
     assert!(!blind.passed(), "the prune took nothing the audit needs");
-    // After the prune: `c` and `first-try` in the ledger, the rest digested.
+    // After the prune: `c` and `once-more` in the ledger, the rest digested.
     let (after, _) = audit_ledger(&store, &files.digests(), &options)
         .await
         .unwrap();
