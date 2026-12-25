@@ -298,3 +298,20 @@ def test_a_corrected_run_says_so_on_its_page_and_on_the_summary():
         assert page.index(corrections.note(run_id)) < page.index("## Scoreboard") < page.index("![")
         assert corrections.note(run_id) in summary_text
     assert corrections.note("a-run-without-one") == ""
+
+
+def test_a_chart_of_a_column_that_older_live_runs_did_not_fill_is_left_out_and_named(tmp_path):
+    from archive_compare import fixture
+    from archive_compare.report import REPORT
+
+    title = "Objects written at a steady rate"
+    for name, blank in (("new", False), ("old", True)):
+        run = fixture.write_run(str(tmp_path / name), plan_name="dec-live")
+        if blank:
+            for system in ("connect-lenses", "vtop", "vector"):
+                fixture.update_rows(run, system, "live", objects="", object_size_p50_bytes="")
+        page = tmp_path / name / "page.md"
+        creport.build(run, REPORT, str(tmp_path), doc_path=str(page), img_dir=str(tmp_path / name / "img"))
+        text = page.read_text()
+        assert (f"## {title}" in text) is not blank and ("| object size p50, bytes |" in text) is not blank
+        assert (title in text.split("Not run in this plan, so not drawn: ")[1].split("\n")[0]) is blank

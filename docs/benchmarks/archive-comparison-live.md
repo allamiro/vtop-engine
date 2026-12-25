@@ -13,7 +13,7 @@ One Kafka topic (Apache Kafka 4.3.2, one KRaft node, 3 partitions), the same lab
 
 Run `archive-v0127-live`, host class `dedicated`, plan `dec-live`. Data: [archive.csv](../../benchmarks/archive_compare/results/archive-v0127-live/archive.csv), [environment.json](../../benchmarks/archive_compare/results/archive-v0127-live/environment.json).
 
-Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Objects written, What a kill -9 costs, A corrupted read-back.
+Not run in this plan, so not drawn: Drain throughput, What draining costs, Store requests per GiB archived, Objects written at a steady rate, Objects written, What a kill -9 costs, Records lost to a fault outside the tool, A corrupted read-back.
 
 ## Where VTOP is behind, level and ahead
 
@@ -51,6 +51,8 @@ A producer at half the slowest tool's median drain rate; p99 per record, two clo
 | live, 1 KiB | 117,439 (117,430-117,606) | 56,361 (55,764-56,514) | 9,582 (9,578-9,598) | 57,068 (55,726-57,076) | no row |
 
 ## Reading this
+
+**Object counts, object sizes and PUTs per GiB are not on an equal footing.** Every tool closes an object at its own threshold, set to 32 MiB or 60 s for all, and the three count different bytes. VTOP counts the records' payload. Vector counts the size of its events in memory ([the option's text](https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/util/batch.rs#L100-L106), [the count](https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-common/src/byte_size_of.rs#L11-L21)), and Connect the staged file, which is compressed. In the drain run `archive-v0127-drain` (1,000,000 records of 1 KiB, 2,000,000 of 100 B) an object of Vector held about 17 MiB of payload at 1 KiB and 3 MiB at 100 B, one of VTOP 26 to 27 MiB and 21 to 24 MiB (the last one of a partition is short), and one of Connect about 163 MiB and 64 MiB. A run recorded before this was found says below, under "Deviations", that Vector's `batch.max_bytes` counts uncompressed payload. That is wrong; the measured figures are not affected.
 
 Not ranked: compression ratio (codec levels differ), JVM warm-up (excluded and recorded), each tool's exactly-once claim (the measured duplicates are the result). VTOP's `verify-off` profile is a deliberate weakening that isolates the cost of verification; it is in the CSV and the tables, never a second orange bar.
 
