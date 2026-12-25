@@ -31,6 +31,7 @@ pub mod version;
 #[cfg(test)]
 mod fence_race_tests;
 
+use crate::log_health::{LogFailing, LogHealth, LogRole};
 use crate::{
     storage_producer_id, BrokerError, BrokerResult, MetaFencingEpoch, MetaLeaseState,
     ProducerEpochJournal, SegmentFormat, PROMOTION_MARKER_PRODUCER,
@@ -442,6 +443,8 @@ pub struct InProcessFollower {
     retention_max_total_bytes: std::sync::atomic::AtomicU64,
     /// What retention has been doing, for the exporter (#561).
     retention_stats: crate::retention_stats::RetentionStats,
+    /// Whether the log can be written.
+    log_health: LogHealth,
     state: Mutex<FollowerState>,
     /// The offset of a cut that failed and left the range closed, or
     /// [`NO_CUT_OWED`]: see [`Self::finish_owed_cut`].
@@ -598,6 +601,7 @@ impl InProcessFollower {
             committed_floor_armed: AtomicBool::new(false),
             retention_max_total_bytes: std::sync::atomic::AtomicU64::new(0),
             retention_stats: Default::default(),
+            log_health: LogHealth::new(LogRole::Follower, producer_epochs.refusing()),
             state: Mutex::new(FollowerState {
                 segment,
                 producer_epochs,
@@ -1941,6 +1945,12 @@ impl InProcessFollower {
         self.fencing_epoch_history_broken.write_pending()
     }
 
+    /// What this follower's storage refuses now. Exported as
+    /// `vtop_broker_log_failing`. Never blocks.
+    pub fn log_failing(&self) -> LogFailing {
+        self.log_health.failing()
+    }
+
     /// The operator message the break was reported with, if it is broken.
     pub fn epoch_history_broken_reason(&self) -> Option<String> {
         self.fencing_epoch_history_broken.reason()
@@ -3048,8 +3058,15 @@ impl InProcessFollower {
         } else {
             state.segment.append_group_minting(&records, durability)
         };
+        self.log_health.note_append(&self.replica_name(), &appended);
         match appended {
             Ok(_) => {
+                // Only the leader's retries try a refused producer epoch
+                // again, and a new leader may not send that producer's
+                // record. An atomic load while nothing is refused.
+                if self.log_failing().producer_epoch {
+                    state.producer_epochs.retry_refused();
+                }
                 // Not under an fsync hold: the branch above already refused
                 // to roll there, and retention deletes files, which is even
                 // less compatible with "held bytes die with a crash". The
@@ -3279,6 +3296,8 @@ impl InProcessFollower {
                         .append_group_minting(&records, Durability::Buffered)
                 };
                 if let Err(problem) = appended {
+                    self.log_health
+                        .append_failed(&self.replica_name(), &problem);
                     return Err((
                         match problem {
                             vtop_log::LogError::FirstSequence { .. }
@@ -3305,10 +3324,15 @@ impl InProcessFollower {
             // consistent again and reports where it really is; the leader
             // resumes from there.
             if !self.hold_fsync() && state.segment.next_offset() > tip_before {
-                if let Ok(_committed) = state.segment.commit() {
-                    let tail = state.segment.next_offset();
-                    drop(state);
-                    self.follow_leader_lineage_after_append(requests[0].fencing_epoch, tail);
+                match state.segment.commit() {
+                    Ok(_committed) => {
+                        let tail = state.segment.next_offset();
+                        drop(state);
+                        self.follow_leader_lineage_after_append(requests[0].fencing_epoch, tail);
+                    }
+                    Err(problem) => self
+                        .log_health
+                        .append_failed(&self.replica_name(), &problem),
                 }
             }
             return Err(refusal);
@@ -3337,6 +3361,12 @@ impl InProcessFollower {
                 // and holding the follower's lock across a sidecar fsync
                 // would serialize every other lock user behind it.
                 self.run_retention(&mut state.segment);
+                if tail > tip_before {
+                    self.log_health.append_done(&self.replica_name());
+                }
+                if self.log_failing().producer_epoch {
+                    state.producer_epochs.retry_refused();
+                }
                 drop(state);
                 self.follow_leader_lineage_after_append(epoch, tail);
                 self.persist_committed_floor();
@@ -3344,7 +3374,11 @@ impl InProcessFollower {
                     local_committed_offset,
                 })
             }
-            Err(problem) => Err((ErrorCode::Storage, problem.to_string())),
+            Err(problem) => {
+                self.log_health
+                    .append_failed(&self.replica_name(), &problem);
+                Err((ErrorCode::Storage, problem.to_string()))
+            }
         }
     }
 

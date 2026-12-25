@@ -282,6 +282,16 @@ impl LeaderLineage for crate::LocalBroker {
                     Ok(fetched)
                 }
             });
+        self.log_health.note_read(
+            &self.replica_name(),
+            crate::log_health::LogRead {
+                from,
+                max_bytes: max_bytes.max(1),
+                max_records: CATCH_UP_MAX_RECORDS,
+                through: committed,
+            },
+            &fetched,
+        );
         let fetched = match fetched {
             Ok(fetched) => fetched,
             Err(vtop_log::LogError::OffsetBelowRange { earliest, .. }) => {

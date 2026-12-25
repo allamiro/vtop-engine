@@ -1913,6 +1913,148 @@ tests:
   - eval_time: 10m
     alertname: VtopEpochHistoryWritePending
     exp_alerts: []
+- name: 'VtopRangeLogFailing: fires for a leader that cannot write its log and keeps its lease'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_lease_active{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1"}
+    values: '1x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",operation="append"}
+    values: '0x4 1x10 0x5'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",operation="read"}
+    values: '0x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",operation="producer_epoch"}
+    values: '0x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",operation="append"}
+    values: '0x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",operation="producer_epoch"}
+    values: '0x20'
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: VtopRangeLogFailing
+    exp_alerts: []
+  - eval_time: 8m
+    alertname: VtopRangeLogFailing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-1:9611
+        topic: telemetry
+        range: r1
+        operation: append
+      exp_annotations:
+        summary: "Replica data-1:9611 of range r1 (telemetry) has a failing log: append"
+        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangelogfailing
+  # The leader is there, so no other rule says anything.
+  - eval_time: 14m
+    alertname: VtopRangeWithoutLeader
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopRangeLogFailing
+    exp_alerts: []
+- name: 'VtopRangeLogFailing: names each operation, and a follower as well as a leader'
+  interval: 1m
+  input_series:
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",operation="append"}
+    values: '0x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",operation="read"}
+    values: '1x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",operation="producer_epoch"}
+    values: '0x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",operation="append"}
+    values: '0x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",operation="producer_epoch"}
+    values: '1x20'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopRangeLogFailing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-1:9611
+        topic: telemetry
+        range: r1
+        operation: read
+      exp_annotations:
+        summary: "Replica data-1:9611 of range r1 (telemetry) has a failing log: read"
+        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangelogfailing
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+        operation: producer_epoch
+      exp_annotations:
+        summary: "Replica data-2:9612 of range r1 (telemetry) has a failing log: producer_epoch"
+        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangelogfailing
+- name: 'VtopRangeLogFailing: quiet for a refusal that is over within the minute'
+  interval: 30s
+  input_series:
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",operation="append"}
+    values: '0x4 1 0x10 1 0x10'
+  alert_rule_test:
+  - eval_time: 3m
+    alertname: VtopRangeLogFailing
+    exp_alerts: []
+  - eval_time: 6m
+    alertname: VtopRangeLogFailing
+    exp_alerts: []
+  - eval_time: 9m
+    alertname: VtopRangeLogFailing
+    exp_alerts: []
+- name: 'VtopFollowerLagGrowing: fires for a follower that keeps falling behind, not for noise, a jump or a catch-up'
+  interval: 1m
+  input_series:
+  # Keeps up until minute 20, then loses 50 records a minute.
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",namespace="lab",follower="slow"}
+    values: '0x20 50+50x59'
+  # A healthy follower: records under way at the moment of the scrape.
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",namespace="lab",follower="busy"}
+    values: '40 0 40 0 75 75 12 0 40 40 0 3 3 0 75 0 110 0 40 0 0 40 0 3 40 0 0 0 40 3 0 3 3 75 3 110 12 110 0 0 40 40 40 0 75 110 0 12 110 75 75 0 40 0 3 0 75 75 0 110 12 75 110 0 3 12 75 0 0 0 0 0 0 0 40 0 0 110 3 75'
+  # One burst that the follower stays behind by.
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",namespace="lab",follower="jumped"}
+    values: '0x20 5000x59'
+  # Back after a stop, and gaining on the leader.
+  - series: vtop_broker_follower_lag_records{job="vtop-node",instance="data-1:9611",namespace="lab",follower="returning"}
+    values: '0x10 9000-100x69'
+  alert_rule_test:
+  - eval_time: 15m
+    alertname: VtopFollowerLagGrowing
+    exp_alerts: []
+  - eval_time: 30m
+    alertname: VtopFollowerLagGrowing
+    exp_alerts: []
+  # Above zero for 5 minutes from minute 25, and held for 15 from there.
+  - eval_time: 39m
+    alertname: VtopFollowerLagGrowing
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopFollowerLagGrowing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        namespace: lab
+        follower: slow
+      exp_annotations:
+        summary: Follower slow falls further and further behind its leader
+        description: "For 15 minutes the lag of this follower has kept rising, over every scrape and not only at a peak: it takes records more slowly than the range gets them, or not at all. It is not the copy you count on if another replica fails, and once retention removes what it still lacks it has to be rebuilt. Look at VtopFollowerDisconnected first; if that is quiet, the follower is connected and slow, so look at its disk and at the network to it."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerlaggrowing
+  - eval_time: 60m
+    alertname: VtopFollowerLagGrowing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        namespace: lab
+        follower: slow
+      exp_annotations:
+        summary: Follower slow falls further and further behind its leader
+        description: "For 15 minutes the lag of this follower has kept rising, over every scrape and not only at a peak: it takes records more slowly than the range gets them, or not at all. It is not the copy you count on if another replica fails, and once retention removes what it still lacks it has to be rebuilt. Look at VtopFollowerDisconnected first; if that is quiet, the follower is connected and slow, so look at its disk and at the network to it."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerlaggrowing
 - name: "The seven-day soak's shape: each alert against the hour its cause began (#727)"
   interval: 1m
   input_series:

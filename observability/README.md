@@ -176,7 +176,7 @@ candidate that holds the lease:
 | Rule | Fires when | For |
 |---|---|---|
 | Follower disconnected | `vtop_broker_follower_connected` is 0, or is 1 at fewer than half the scrapes of 10 minutes, and the follower's lag is not falling | 2 min |
-| Follower lag growing | `deriv(vtop_broker_follower_lag_records[10m])` stays positive | 15 min |
+| Follower lag growing | `deriv(vtop_broker_follower_lag_records[10m])` stays positive. The Prometheus rule `VtopFollowerLagGrowing` compares the lag's lows with earlier highs instead, so ordinary ups and downs do not fire it | 15 min |
 | Fencing epoch churn | more than 3 `vtop_broker_meta_fencing_epoch` changes in 30 min | — |
 | Promotion boundary stuck | `vtop_broker_boundary_pending` stays 1 (reads are refused meanwhile, on a v1 range only those of the newest records) | 2 min |
 | Follower below the catch-up horizon | `vtop_broker_follower_below_catch_up_horizon` is 1 | 5 min |
