@@ -73,8 +73,12 @@ client sees is measured separately, in live-chaos scenarios 27, 28 and 30 to 33:
 with release binaries and the chart's 15 s lease, on one GitHub-hosted runner
 (2 vCPUs, every process on one host), producers resumed 12.5 s to 15.9 s after a
 leader kill, in the split and the co-located shape, and a consumer group read on
-13.0 s to 14.4 s after it. That is one host class and a different client path,
-so it is not comparable with that report's numbers.
+13.0 s to 14.4 s after it, with nearly empty ranges. From v0.13.0
+[each GiB a range holds adds](LIVE_CHAOS_VALIDATION.md#the-time-grows-with-the-retained-range)
+about 3 s (1 KiB records) to 8 s (100-byte records) on a 4-vCPU runner, and
+twice that before.
+The failover times are from one host class and a different client path,
+so they are not comparable with that report's numbers.
 
 ## VTOP vs LinkedIn Northguard/Xinfra
 
