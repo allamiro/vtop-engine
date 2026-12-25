@@ -1,0 +1,27 @@
+name: scratch kafka values
+on:
+  push:
+    branches: [scratch/kafka-values]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "fmt, naming, clippy", run: "cargo fmt --all --check && scripts/check-naming.sh && cargo clippy -p vtop-adapters -p vtop-core -p vtop-cli --features vtop-adapters/kafka --all-targets --locked -- -D warnings" }
+          - { name: "vtop-adapters", run: "cargo test -p vtop-adapters --features kafka --locked" }
+          - { name: "metrics endpoint", run: "cargo test -p vtop-cli --test integration_metrics_endpoint --locked" }
+          - { name: "live Kafka 4.4.0", run: "bash scripts/kafka-broker.sh up apache/kafka:4.4.0 && bash scripts/kafka-broker.sh seed && VTOP_TEST_KAFKA=localhost:9092 cargo test -p vtop-cli --test integration_kafka_to_minio --locked -- --ignored" }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.run }}
