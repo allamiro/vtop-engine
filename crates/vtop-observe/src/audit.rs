@@ -1700,6 +1700,20 @@ mod tests {
         (captured, guard)
     }
 
+    /// `production_logs` gets a line that a thread without a subscriber
+    /// reached first.
+    #[test]
+    fn a_line_first_reached_by_another_thread_is_captured() {
+        fn line() {
+            tracing::warn!("reached by two threads");
+        }
+        let (captured, _guard) = production_logs("warn");
+        std::thread::spawn(line).join().unwrap();
+        line();
+        let text = captured.text();
+        assert_eq!(text.matches("reached by two threads").count(), 1, "{text}");
+    }
+
     /// The plan's subscriber test: under `RUST_LOG=error` an INFO line is
     /// dropped, and every one of ten audit records still reaches the log.
     #[test]

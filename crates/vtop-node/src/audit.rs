@@ -491,6 +491,7 @@ mod tests {
             false,
             captured.clone(),
         );
+        crate::test_logs::keep_every_line_capturable();
         let _guard = tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
         let leader = Uuid::from_u128(0x1ead);
         let peer = Uuid::from_u128(0xbee);

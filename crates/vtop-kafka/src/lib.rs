@@ -48,6 +48,9 @@ pub mod records;
 pub mod refusals;
 pub mod remote;
 pub mod slot;
+#[cfg(test)]
+#[path = "../../vtop-adapters/src/test_logs.rs"]
+mod test_logs;
 pub mod topics;
 mod turnstile;
 pub mod wire;

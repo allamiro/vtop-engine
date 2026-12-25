@@ -7092,6 +7092,19 @@ mod tests {
         );
     }
 
+    /// `logged` gets a line that a thread without a subscriber reached first.
+    #[test]
+    fn a_line_first_reached_by_another_thread_is_captured() {
+        fn line() {
+            tracing::warn!("reached by two threads");
+        }
+        let ((), lines) = logged(|| {
+            std::thread::spawn(line).join().unwrap();
+            line();
+        });
+        assert_eq!(lines, ["WARN reached by two threads"], "captured lines");
+    }
+
     /// Every event logged while `f` runs, as `LEVEL message field=value ...`
     /// (#596: the operator-facing refusals are part of the contract). A
     /// minimal subscriber, so the crate needs no logging dependency.
@@ -7141,6 +7154,7 @@ mod tests {
             fn enter(&self, _: &tracing::span::Id) {}
             fn exit(&self, _: &tracing::span::Id) {}
         }
+        crate::test_logs::keep_every_line_capturable();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let out = tracing::subscriber::with_default(Capture(lines.clone()), f);
         let lines = lines.lock().unwrap().clone();

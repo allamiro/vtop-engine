@@ -6307,6 +6307,20 @@ mod stream_wait_tests {
         assert_eq!(shipped["for"], rule["for"]);
     }
 
+    /// `capture_logs` gets a line that a thread without a subscriber reached
+    /// first.
+    #[test]
+    fn a_line_first_reached_by_another_thread_is_captured() {
+        fn line() {
+            tracing::warn!("reached by two threads");
+        }
+        let ((), logs) = capture_logs(|| {
+            std::thread::spawn(line).join().unwrap();
+            line();
+        });
+        assert_eq!(logs.matches("reached by two threads").count(), 1, "{logs}");
+    }
+
     /// Logs written while `run` executes on this thread, as JSON lines at
     /// INFO and above: the format and filter the binary ships.
     pub(super) fn capture_logs<T>(run: impl FnOnce() -> T) -> (T, String) {
@@ -6336,6 +6350,7 @@ mod stream_wait_tests {
             false,
             captured.clone(),
         );
+        crate::test_logs::keep_every_line_capturable();
         let out = {
             let _guard =
                 tracing::subscriber::set_default(tracing_subscriber::registry().with(layer));
