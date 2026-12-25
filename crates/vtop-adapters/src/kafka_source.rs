@@ -523,6 +523,45 @@ const STALL_PASSES: u32 = 8;
 /// looks at it (#623). See `STALL_PASSES`.
 const STALL_AFTER: Duration = Duration::from_secs(10);
 
+/// How often the starts the group holds as offsets are committed again
+/// (`KafkaSource::commit_starts`): a broker forgets the offset of a group
+/// without members `offsets.retention.minutes` after its last commit.
+const START_RECOMMIT: Duration = Duration::from_secs(600);
+
+/// How soon a start whose commit failed is committed again.
+const START_RETRY: Duration = Duration::from_secs(60);
+
+/// What the metadata of a committed start says; the topic's id follows it.
+const START_NOTE: &str = "vtop: started here, nothing archived yet; topic id ";
+
+/// The group's committed offset of a partition, as the broker gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupOffset {
+    at: i64,
+    /// Not the end of a batch, but where an engine began to read under
+    /// `latest` (`KafkaSource::commit_starts`). It shows nothing as archived.
+    is_start: bool,
+    /// The id of the topic that start is of, if it was known.
+    topic_id: Option<String>,
+}
+
+impl GroupOffset {
+    fn new(at: i64, note: &str) -> Self {
+        let id = note.strip_prefix(START_NOTE);
+        Self {
+            at,
+            is_start: id.is_some(),
+            topic_id: id.filter(|id| !id.is_empty()).map(str::to_owned),
+        }
+    }
+
+    /// Whether it is a start in another topic than the one that has id `now`.
+    fn is_of_another_topic(&self, now: Option<&str>) -> bool {
+        let of = self.topic_id.as_deref();
+        now.is_some() && of.is_some() && of != now
+    }
+}
+
 /// A partition that is not assigned yet: since when, and when its start may be
 /// asked for again. Without the back-off every pass would wait on the same
 /// failing lookups.
@@ -1697,6 +1736,15 @@ pub struct KafkaSource {
     /// Partitions left out of the assignment because their start could not be
     /// established (review of #675): see `LeftOut`.
     born_deferred: HashMap<(String, i32), LeftOut>,
+    /// Under `latest`, where each partition began that no batch was committed
+    /// of yet. The group holds them as its offsets, so that a restart begins
+    /// there too, and not at the end the log has then (`commit_starts`).
+    starts: BTreeMap<(String, i32), i64>,
+    /// When `starts` are committed again; `None` for at once.
+    starts_due: Option<Instant>,
+    /// Topics neither the ledger nor the group knew when this process began to
+    /// read them: `latest` starts them at the end of the log.
+    first_read: HashSet<String>,
     /// Topics missing from discovery, and since when. Their per-partition
     /// state is forgotten only after `PARTITION_CACHE_TTL`: one listing that
     /// misses a topic (a lagging broker) must not make it look new when it
@@ -1802,6 +1850,9 @@ impl KafkaSource {
             pin_deferred: HashMap::new(),
             has_commit: HashSet::new(),
             born_deferred: HashMap::new(),
+            starts: BTreeMap::new(),
+            starts_due: None,
+            first_read: HashSet::new(),
             gone_since: HashMap::new(),
             discovered: std::sync::Mutex::new(None),
             warnings: WarnLimiter::default(),
@@ -2477,6 +2528,7 @@ impl KafkaSource {
         self.pin_deferred.retain(|key, _| other(key));
         self.has_commit.retain(|key| other(key));
         self.born_deferred.retain(|key, _| other(key));
+        self.starts.retain(|key, _| other(key));
         self.from_beginning.retain(|key| other(key));
         self.unproven.retain(|key| other(key));
         self.liveness.forget(other);
@@ -2605,6 +2657,7 @@ impl KafkaSource {
             match low {
                 Ok(low) => {
                     self.start_at_beginning(&key, low);
+                    self.hold_start(&key, low);
                     starts.push((key, Offset::Offset(low)));
                 }
                 Err(why) => {
@@ -3533,20 +3586,22 @@ impl KafkaSource {
         }
     }
 
-    /// Where each of `keys` - a partition born after this process read its
-    /// topic, with no position of its own - starts (#675 follow-up). Under
-    /// `latest`: the group's committed offset when it has one, else the
-    /// partition's beginning, pinned in its cursor; every record in it is
-    /// newer than the start `latest` promised when this process began reading
-    /// the topic. `Offset::Stored` would resolve to its END and skip what was
-    /// written to it before the assign. A partition whose start cannot be
-    /// established (the group or the broker did not answer) is left out of
-    /// this pass and asked again at the next. Other policies resolve at
-    /// `Offset::Stored` as before: `earliest` already starts at the beginning.
-    fn start_born_partitions(&mut self, keys: &[(String, i32)]) -> Vec<((String, i32), Offset)> {
-        if keys.is_empty() {
-            return Vec::new();
-        }
+    /// Where each of `keys`, partitions without a position of their own,
+    /// starts (#675 follow-up). `earliest` and the other policies leave that
+    /// to `Offset::Stored`. So does `latest` where the group has the end of a
+    /// batch as its offset. Otherwise the start is found here, pinned in the
+    /// cursor and committed for the group (`commit_starts`):
+    ///
+    /// - Where an earlier process started the partition, if the group has that.
+    /// - At the beginning of the log, if everything in it is newer than the
+    ///   start `latest` promised: the partition was born after this process
+    ///   read its topic, the topic was recreated, or this group has read the
+    ///   topic before and nothing was kept of this partition.
+    /// - At the end of the log, if this group never read the topic.
+    ///
+    /// A partition whose start cannot be established (the group or its leader
+    /// did not answer) is left out of this pass and asked for again shortly.
+    fn start_unplaced(&mut self, keys: &[(String, i32)]) -> Vec<((String, i32), Offset)> {
         if !resets_to_latest(&self.cfg.auto_offset_reset) {
             for key in keys {
                 self.partitions.settle_born(key);
@@ -3560,77 +3615,369 @@ impl KafkaSource {
         if keys.is_empty() {
             return Vec::new();
         }
-        let keys = keys.as_slice();
-        let answers = self.group_committed_answers(keys);
-        let need_low: Vec<(String, i32)> = keys
-            .iter()
-            .filter(|key| matches!(answers.as_ref().and_then(|a| a.get(*key)), Some(None)))
-            .cloned()
-            .collect();
-        let lows = match self.consumer.as_ref() {
-            Some(consumer) => list_offsets(consumer, &need_low, Offset::Beginning),
-            None => HashMap::new(),
-        };
+        // With the other partitions of their topics, which can show that the
+        // group has read a topic before.
+        let mut ask: BTreeSet<(String, i32)> = keys.iter().cloned().collect();
+        for (topic, _) in &keys {
+            let listed = self.partitions.entries.get(topic);
+            let listed = listed.into_iter().flat_map(|(ids, _)| ids);
+            ask.extend(listed.map(|&p| (topic.clone(), p)));
+        }
+        let ask: Vec<(String, i32)> = ask.into_iter().collect();
+        let group = self.group_offsets(&ask).unwrap_or_default();
+        let recreated = self.recreated_since_a_start(&group);
+
         let mut starts = Vec::new();
+        let (mut beginning, mut end) = (Vec::new(), Vec::new());
         for key in keys {
-            match (answers.as_ref().and_then(|a| a.get(key)), lows.get(key)) {
-                (Some(Some(committed)), _) => {
-                    tracing::info!(
-                        topic = %key.0,
-                        partition = key.1,
-                        offset = *committed,
-                        "kafka partition added after this consumer began reading its topic is \
-                         assigned from the group's committed offset (#675)"
-                    );
-                    self.born_deferred.remove(key);
-                    self.partitions.settle_born(key);
-                    starts.push((key.clone(), Offset::Stored));
+            match group.get(&key) {
+                None => self.wait_for_start(&key, "group coordinator"),
+                Some(_) if recreated.contains(&key.0) => beginning.push(key),
+                Some(Some(held)) if held.is_start => {
+                    self.note_unproven_start(&key, held);
+                    self.pin_start(&key, held.at);
+                    starts.push((key, Offset::Offset(held.at)));
                 }
-                (Some(None), Some(&low)) => {
-                    tracing::info!(
-                        topic = %key.0,
-                        partition = key.1,
-                        offset = low,
-                        "kafka partition added after this consumer began reading its topic is \
-                         assigned from its beginning, with nothing committed for it, so no \
-                         record written to it is skipped (#675)"
-                    );
-                    self.cursors
-                        .entry(key.clone())
-                        .or_default()
-                        .committed_offset = Some(low);
-                    self.born_deferred.remove(key);
-                    self.partitions.settle_born(key);
-                    count_partition_event("new_partition_from_beginning");
-                    starts.push((key.clone(), Offset::Offset(low)));
-                }
-                (answered, _) => {
-                    let waiting = self.leave_out(key);
-                    let unanswered = if answered.is_none() {
-                        "group coordinator"
-                    } else {
-                        "partition's leader"
-                    };
-                    let subject = format!("born:{}:{}", key.0, key.1);
-                    if let Some(suppressed) = self.warnings.allow(&subject, Instant::now()) {
-                        tracing::warn!(
+                Some(Some(held)) => {
+                    if self.partitions.is_born(&key) {
+                        tracing::info!(
                             topic = %key.0,
                             partition = key.1,
-                            suppressed,
-                            unanswered,
-                            waiting_secs = waiting.as_secs(),
-                            retry_secs = STALL_CHECK_INTERVAL.as_secs(),
+                            offset = held.at,
                             "kafka partition added after this consumer began reading its topic \
-                             is not assigned yet: where it starts could not be established (see \
-                             unanswered). Asked again after retry_secs; nothing is skipped, and \
-                             every other partition is read. Check the group coordinator or the \
-                             partition's leader if this repeats (#675)"
+                             is assigned from the group's committed offset (#675)"
                         );
                     }
+                    self.born_deferred.remove(&key);
+                    self.partitions.settle_born(&key);
+                    self.has_commit.insert(key.clone());
+                    starts.push((key, Offset::Stored));
                 }
+                Some(None) if self.partitions.is_born(&key) => beginning.push(key),
+                Some(None) => match self.read_before(&key.0, &group) {
+                    Some(true) => beginning.push(key),
+                    Some(false) => {
+                        self.first_read.insert(key.0.clone());
+                        end.push(key);
+                    }
+                    None => self.wait_for_start(&key, "group coordinator"),
+                },
             }
         }
+        let at_beginning = self.pin_at_beginning(beginning, &recreated);
+        let at_end = self.pin_at_end(end);
+        for (key, at) in at_beginning.into_iter().chain(at_end) {
+            starts.push((key, Offset::Offset(at)));
+        }
         starts
+    }
+
+    /// The topics that were deleted and created again since the group started
+    /// a partition of them: that start names another topic id. What else the
+    /// group has for them can be of the old topic too.
+    fn recreated_since_a_start(
+        &mut self,
+        group: &HashMap<(String, i32), Option<GroupOffset>>,
+    ) -> BTreeSet<String> {
+        let of_another = |(key, held): (&(String, i32), &Option<GroupOffset>)| {
+            let now = self.topic_id_of(&key.0);
+            let other = held
+                .as_ref()
+                .is_some_and(|held| held.is_of_another_topic(now.as_deref()));
+            other.then(|| key.0.clone())
+        };
+        let topics: BTreeSet<String> = group.iter().filter_map(of_another).collect();
+        for topic in &topics {
+            tracing::warn!(
+                topic,
+                group = %self.cfg.consumer_group,
+                "the kafka topic was deleted and recreated since this consumer group started to \
+                 read it: where it started names another topic id. The partitions nothing is \
+                 archived of are read from the beginning of the new topic. Nothing to do"
+            );
+            self.recreated_before_start(topic);
+        }
+        topics
+    }
+
+    /// Whether this group has read `topic` before: the ledger has a row of it,
+    /// or the group an offset for one of its partitions. `None` when no answer
+    /// shows it and one is missing.
+    fn read_before(
+        &self,
+        topic: &str,
+        group: &HashMap<(String, i32), Option<GroupOffset>>,
+    ) -> Option<bool> {
+        if self.first_read.contains(topic) {
+            return Some(false);
+        }
+        let mut placed = self.cursors.keys().filter(|key| key.0 == topic);
+        if self.resumed_by.contains_key(topic) || placed.any(|key| self.position(key).is_some()) {
+            return Some(true);
+        }
+        let listed = self.partitions.entries.get(topic);
+        let mut answers = listed
+            .into_iter()
+            .flat_map(|(ids, _)| ids)
+            .map(|&p| group.get(&(topic.to_owned(), p)));
+        if answers.clone().any(|held| matches!(held, Some(Some(_)))) {
+            return Some(true);
+        }
+        answers.all(|held| held.is_some()).then_some(false)
+    }
+
+    /// The broker has not given the topic's id yet, and `held` names one: the
+    /// id is held against it when it comes (`judge_topic`).
+    fn note_unproven_start(&mut self, key: &(String, i32), held: &GroupOffset) {
+        if held.topic_id.is_none() || self.topic_id_of(&key.0).is_some() {
+            return;
+        }
+        let of_topic = self.resumed_by.entry(key.0.clone()).or_default();
+        of_topic.entry(key.1).or_default().rows.push(ResumedBy {
+            topic_id: held.topic_id.clone(),
+            end_offset: held.at - 1,
+            newest_end: Some(held.at - 1),
+        });
+    }
+
+    /// Start each of `keys` at the beginning of its log.
+    fn pin_at_beginning(
+        &mut self,
+        keys: Vec<(String, i32)>,
+        recreated: &BTreeSet<String>,
+    ) -> Vec<((String, i32), i64)> {
+        let Some(consumer) = self.consumer.as_ref() else {
+            return Vec::new();
+        };
+        let lows = list_offsets(consumer, &keys, Offset::Beginning);
+        let not_said =
+            |key: &&(String, i32)| !recreated.contains(&key.0) && !self.partitions.is_born(key);
+        let to_say: Vec<(String, i32)> = keys.iter().filter(not_said).cloned().collect();
+        let ends = list_offsets(consumer, &to_say, Offset::End);
+        let mut starts = Vec::new();
+        for key in keys {
+            let Some(&low) = lows.get(&key) else {
+                self.wait_for_start(&key, "partition's leader");
+                continue;
+            };
+            if self.partitions.is_born(&key) {
+                tracing::info!(
+                    topic = %key.0,
+                    partition = key.1,
+                    offset = low,
+                    "kafka partition added after this consumer began reading its topic is \
+                     assigned from its beginning, with nothing committed for it, so no record \
+                     written to it is skipped (#675)"
+                );
+                count_partition_event("new_partition_from_beginning");
+            } else if to_say.contains(&key) && ends.get(&key) != Some(&low) {
+                tracing::warn!(
+                    topic = %key.0,
+                    partition = key.1,
+                    from = low,
+                    log_end = ends.get(&key),
+                    group = %self.cfg.consumer_group,
+                    "this consumer group has read the topic before, and has no offset for this \
+                     partition: it was added while the engine was stopped, or it had no record \
+                     while an older version read it. It is read from the beginning of \
+                     its log (offset from, to log_end), because under latest every record \
+                     written since would be skipped. To skip them instead, stop the engine, \
+                     commit an offset of this group for the partition by hand, and start again \
+                     before a batch of it is archived"
+                );
+                count_partition_event("new_partition_from_beginning");
+            }
+            self.pin_start(&key, low);
+            starts.push((key, low));
+        }
+        starts
+    }
+
+    /// Start each of `keys` where its log ended when it was first asked for:
+    /// what came while its leader did not answer is read.
+    fn pin_at_end(&mut self, keys: Vec<(String, i32)>) -> Vec<((String, i32), i64)> {
+        let Some(consumer) = self.consumer.as_ref() else {
+            return Vec::new();
+        };
+        let waited = |key: &(String, i32)| self.born_deferred.get(key).map(|out| out.since);
+        let (late, new): (Vec<_>, Vec<_>) = keys.into_iter().partition(|key| waited(key).is_some());
+        let ends = list_offsets(consumer, &new, Offset::End);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let since = |key: &(String, i32)| {
+            let waited = waited(key).map_or(Duration::ZERO, |since| since.elapsed());
+            now_ms - i64::try_from(waited.as_millis()).unwrap_or_default()
+        };
+        let mut found: Vec<((String, i32), Option<i64>)> = new
+            .into_iter()
+            .map(|key| {
+                let end = ends.get(&key).copied();
+                (key, end)
+            })
+            .collect();
+        if !late.is_empty() {
+            found.extend(end_of_log_starts_each(
+                &late,
+                |keys| list_offsets(consumer, keys, Offset::End),
+                |keys| offsets_at_time(consumer, keys, since),
+            ));
+        }
+        let mut starts = Vec::new();
+        for (key, end) in found {
+            let Some(end) = end else {
+                self.wait_for_start(&key, "partition's leader");
+                continue;
+            };
+            tracing::info!(
+                topic = %key.0,
+                partition = key.1,
+                offset = end,
+                group = %self.cfg.consumer_group,
+                "kafka partition is read from the end of its log: auto.offset.reset is latest, \
+                 and this consumer group has never read its topic. The offset is committed for \
+                 the group, so that a restart does not begin at a later end"
+            );
+            self.pin_start(&key, end);
+            starts.push((key, end));
+        }
+        starts
+    }
+
+    /// `key` starts at `at`: the position it is read from, in this process and,
+    /// once it is committed for the group, in the next one.
+    fn pin_start(&mut self, key: &(String, i32), at: i64) {
+        self.cursors
+            .entry(key.clone())
+            .or_default()
+            .committed_offset = Some(at);
+        self.born_deferred.remove(key);
+        self.partitions.settle_born(key);
+        self.hold_start(key, at);
+    }
+
+    /// Have the group hold `at` as its offset for `key`, under `latest`.
+    fn hold_start(&mut self, key: &(String, i32), at: i64) {
+        if resets_to_latest(&self.cfg.auto_offset_reset) {
+            self.starts.insert(key.clone(), at);
+            self.starts_due = None;
+        }
+    }
+
+    /// Leave `key` out of this pass: who is to say where it starts did not
+    /// answer.
+    fn wait_for_start(&mut self, key: &(String, i32), unanswered: &str) {
+        let waiting = self.leave_out(key);
+        let subject = format!("born:{}:{}", key.0, key.1);
+        if let Some(suppressed) = self.warnings.allow(&subject, Instant::now()) {
+            tracing::warn!(
+                topic = %key.0,
+                partition = key.1,
+                suppressed,
+                unanswered,
+                waiting_secs = waiting.as_secs(),
+                retry_secs = STALL_CHECK_INTERVAL.as_secs(),
+                "kafka partition is not assigned yet: where it starts could not be established \
+                 (see unanswered). Asked again after retry_secs; nothing is skipped, and every \
+                 other partition is read. Check the group coordinator or the partition's leader \
+                 if this repeats (#675)"
+            );
+        }
+    }
+
+    /// Commit the `starts` as the group's offsets, with a note that says what
+    /// they are, and again every [`START_RECOMMIT`] so that they do not expire.
+    ///
+    /// Only over nothing, over the same start or a later one, and in a topic
+    /// known to be recreated, where the offset can be the old topic's. Any other offset is a batch of
+    /// another engine or was set by hand, and stays: this process reads on
+    /// from where it is. A batch of its own cannot come in between, because
+    /// one pass or one commit has the adapter at a time, and the first batch
+    /// committed of a partition ends this. A start is no progress: nothing
+    /// that asks what is archived is told of it.
+    fn commit_starts(&mut self) {
+        let known = &self.known_committed;
+        self.starts
+            .retain(|key, at| known.get(key).is_none_or(|through| through <= at));
+        let now = Instant::now();
+        if self.starts.is_empty() || self.starts_due.is_some_and(|due| now < due) {
+            return;
+        }
+        let keys: Vec<(String, i32)> = self.starts.keys().cloned().collect();
+        let failed = match self.group_offsets(&keys) {
+            Some(group) if keys.iter().all(|key| group.contains_key(key)) => {
+                self.commit_starts_over(&group).err()
+            }
+            _ => Some("the group coordinator did not say what it holds".to_owned()),
+        };
+        let again = if failed.is_some() {
+            START_RETRY
+        } else {
+            START_RECOMMIT
+        };
+        self.starts_due = Some(Instant::now() + again);
+        let Some(error) = failed else {
+            return;
+        };
+        if let Some(suppressed) = self.warnings.allow("starts", now) {
+            tracing::warn!(
+                error,
+                partitions = keys.len(),
+                group = %self.cfg.consumer_group,
+                suppressed,
+                retry_secs = again.as_secs(),
+                "could not commit where kafka partitions start as the consumer group's offset. \
+                 They are read, and this is tried again after retry_secs. If the engine stops \
+                 before that, or before a batch of such a partition is archived, latest starts \
+                 it at the end of its log again, and what was written in between is skipped. \
+                 Check that the engine may read and commit offsets of its group"
+            );
+        }
+    }
+
+    /// Commit those of the `starts` that what the `group` holds leaves room
+    /// for, and give up the others.
+    fn commit_starts_over(
+        &mut self,
+        group: &HashMap<(String, i32), Option<GroupOffset>>,
+    ) -> Result<(), String> {
+        let mut tpl = TopicPartitionList::new();
+        let mut taken = Vec::new();
+        for (key, &at) in &self.starts {
+            let id = self.topic_id_of(&key.0);
+            if let Some(Some(held)) = group.get(key) {
+                let older_topic =
+                    self.recreated.contains(&key.0) || held.is_of_another_topic(id.as_deref());
+                if !(older_topic || held.is_start && at <= held.at) {
+                    taken.push((key.clone(), at, held.at));
+                    continue;
+                }
+            }
+            let mut start = tpl.add_partition(&key.0, key.1);
+            start
+                .set_offset(Offset::Offset(at))
+                .map_err(|e| e.to_string())?;
+            start.set_metadata(format!("{START_NOTE}{}", id.unwrap_or_default()));
+        }
+        for (key, at, held) in taken {
+            tracing::info!(
+                topic = %key.0,
+                partition = key.1,
+                started_at = at,
+                group_committed = held,
+                group = %self.cfg.consumer_group,
+                "the consumer group has an offset for this partition that this process did not \
+                 commit: another engine of the group did, or it was set by hand. It is left as \
+                 it is, and this process reads on. A restart begins at the group's offset, \
+                 unless the ledger has a batch of the partition by then"
+            );
+            self.starts.remove(&key);
+        }
+        if tpl.count() == 0 {
+            return Ok(());
+        }
+        let consumer = self.consumer().map_err(|e| e.to_string())?;
+        consumer
+            .commit(&tpl, rdkafka::consumer::CommitMode::Sync)
+            .map_err(|e| e.to_string())
     }
 
     /// Where each of `waiting` (assigned, `latest`, nothing delivered or held
@@ -3768,6 +4115,18 @@ impl KafkaSource {
         &mut self,
         partitions: &[(String, i32)],
     ) -> Option<HashMap<(String, i32), Option<i64>>> {
+        let held = self.group_offsets(partitions)?.into_iter();
+        Some(
+            held.map(|(key, held)| (key, held.map(|held| held.at)))
+                .collect(),
+        )
+    }
+
+    /// [`Self::group_committed_answers`], each with what its metadata says.
+    fn group_offsets(
+        &mut self,
+        partitions: &[(String, i32)],
+    ) -> Option<HashMap<(String, i32), Option<GroupOffset>>> {
         if partitions.is_empty() {
             return Some(HashMap::new());
         }
@@ -3787,11 +4146,11 @@ impl KafkaSource {
             if element.error().is_err() {
                 continue;
             }
-            let at = match element.offset() {
-                Offset::Offset(at) => Some(at),
+            let held = match element.offset() {
+                Offset::Offset(at) => Some(GroupOffset::new(at, element.metadata())),
                 _ => None,
             };
-            answers.insert((topic.clone(), *partition), at);
+            answers.insert((topic.clone(), *partition), held);
         }
         Some(answers)
     }
@@ -3847,6 +4206,7 @@ impl KafkaSource {
             .chain(self.pin_deferred.keys())
             .chain(self.has_commit.iter())
             .chain(self.born_deferred.keys())
+            .chain(self.starts.keys())
             .map(|(topic, _)| topic.clone())
             .collect();
         known.extend(self.gone_since.keys().cloned());
@@ -3865,6 +4225,7 @@ impl KafkaSource {
         self.has_commit.retain(|(topic, _)| keep(topic));
         self.said_not_kept.retain(|topic, _| keep(topic));
         self.born_deferred.retain(|(topic, _), _| keep(topic));
+        self.starts.retain(|(topic, _), _| keep(topic));
         // The loss bookmark tracks a broker-side fact, so it lives exactly as
         // long as the broker-side subject: a topic absent from live metadata
         // can never report that gap again, and a topic recreated under the
@@ -4682,9 +5043,11 @@ impl SourceAdapter for KafkaSource {
         // plus the sorted set for the sticky-assignment comparison.
         let mut desired: Vec<(String, i32, Offset)> = Vec::new();
         let mut assignment_set: Vec<(String, i32)> = Vec::new();
-        // Partitions born after this process read their topic, with no
-        // position of their own: where they start is decided below.
-        let mut born_waiting: Vec<(String, i32)> = Vec::new();
+        // Partitions with no position of their own that were born after this
+        // process read their topic, and under `latest` all without one: where
+        // they start is decided below.
+        let mut unplaced: Vec<(String, i32)> = Vec::new();
+        let latest = resets_to_latest(&self.cfg.auto_offset_reset);
         // Partitions of a recreated topic whose beginning is not known yet.
         let mut beginning_waiting: Vec<(String, i32)> = Vec::new();
         // Partitions whose log may not reach the ledger's position.
@@ -4732,7 +5095,7 @@ impl SourceAdapter for KafkaSource {
                         if self.recreated.contains(topic) {
                             beginning_waiting.push(key);
                         } else {
-                            born_waiting.push(key);
+                            unplaced.push(key);
                         }
                         continue;
                     }
@@ -4753,13 +5116,20 @@ impl SourceAdapter for KafkaSource {
                         // the ledger did not seed gets here: a fresh
                         // deployment, a partition with no committed batch, or,
                         // not under `latest`, one whose group offset is gone
-                        // (#614, `seed_committed_from_ledger`).
+                        // (#614, `seed_committed_from_ledger`). Under `latest`
+                        // that end of the log is found and kept instead, or
+                        // each restart would begin at another one
+                        // (`start_unplaced`).
                         //
                         // This must not be Offset::Beginning: subscribe() used
                         // to resume from the committed offset implicitly, and
                         // assign() does not. Starting at Beginning would make
                         // every engine restart re-read the topic from the start
                         // and re-archive already-committed records.
+                        None if latest && !self.has_commit.contains(&key) => {
+                            unplaced.push(key);
+                            continue;
+                        }
                         None => Offset::Stored,
                     },
                 };
@@ -4769,7 +5139,8 @@ impl SourceAdapter for KafkaSource {
         }
         let mut starts = self.start_from_beginning(&beginning_waiting);
         starts.extend(self.start_by_ledger(&ledger_waiting));
-        starts.extend(self.start_born_partitions(&born_waiting));
+        starts.extend(self.start_unplaced(&unplaced));
+        self.commit_starts();
         for ((topic, p), off) in starts {
             assignment_set.push((topic.clone(), p));
             desired.push((topic, p, off));
@@ -5460,6 +5831,7 @@ impl SourceAdapter for KafkaSource {
         // for (#614). Never lowered: a rewind can leave the cursor above a
         // range that is committed afterwards, and where this process resumes
         // must not go back below what it has archived.
+        self.starts.remove(&key);
         self.group_at.insert(key.clone(), commit_at);
         let known = self.known_committed.entry(key.clone()).or_insert(commit_at);
         *known = (*known).max(commit_at);
@@ -5556,9 +5928,12 @@ impl SourceAdapter for KafkaSource {
                 .get(key)
                 .is_some_and(|cur| cur.committed_offset.is_some())
         });
-        let broker = self.group_committed_answers(&unplaced).unwrap_or_default();
+        // Where an engine started a partition shows nothing as archived.
+        let batch_end =
+            |held: &Option<GroupOffset>| held.as_ref().filter(|h| !h.is_start).map(|h| h.at);
+        let broker = self.group_offsets(&unplaced).unwrap_or_default();
         for key in unplaced {
-            let answer = broker.get(&key).copied();
+            let answer = broker.get(&key).map(batch_end);
             if answer.is_none() {
                 tracing::warn!(
                     topic = %key.0,
@@ -9221,7 +9596,7 @@ mod tests {
         let mut src = latest_source_assigned_to(&[]);
         src.consumer().expect("consumer");
         src.partitions.born.insert(key.clone());
-        let (starts, lines) = logged(|| src.start_born_partitions(std::slice::from_ref(&key)));
+        let (starts, lines) = logged(|| src.start_unplaced(std::slice::from_ref(&key)));
         assert!(
             starts.is_empty(),
             "not assigned without a start: {starts:?}"
@@ -9235,9 +9610,300 @@ mod tests {
 
         let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
         src.partitions.born.insert(key.clone());
-        let starts = src.start_born_partitions(std::slice::from_ref(&key));
+        let starts = src.start_unplaced(std::slice::from_ref(&key));
         assert_eq!(starts, vec![(key.clone(), Offset::Stored)]);
         assert!(!src.partitions.is_born(&key), "earliest: settled");
+    }
+
+    /// librdkafka's mock broker, with two partitions of `t` that hold offsets
+    /// 0 to 4, and a source under `latest`.
+    struct UnderLatest {
+        cluster: rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>,
+        cfg: KafkaSourceConfig,
+    }
+
+    impl UnderLatest {
+        fn new() -> Self {
+            let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+            cluster.create_topic("t", 2, 1).unwrap();
+            let mut cfg = cfg();
+            cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+            cfg.auto_offset_reset = "latest".into();
+            let broker = Self { cluster, cfg };
+            broker.produce(5);
+            broker
+        }
+
+        fn produce(&self, to_each: usize) {
+            use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+            let producer: BaseProducer = build_client_config(&self.cfg).unwrap().create().unwrap();
+            for partition in 0..2 {
+                for _ in 0..to_each {
+                    let record = BaseRecord::<(), str>::to("t").partition(partition);
+                    producer.send(record.payload("x")).unwrap();
+                }
+            }
+            producer.flush(Duration::from_secs(10)).unwrap();
+        }
+
+        /// A source that has listed the partitions of `t`, whose id is `id`.
+        fn source(&self, id: Option<&str>) -> KafkaSource {
+            let mut src = KafkaSource::new(self.cfg.clone(), TelemetryFormat::Raw).unwrap();
+            src.partitions.observe("t", &[0, 1], Instant::now());
+            src.topic_ids.ids.insert("t".into(), id.map(str::to_owned));
+            src.topic_ids.asked = Some(Instant::now());
+            src
+        }
+    }
+
+    /// Where `src` starts both partitions of `t`, and what the group has then.
+    fn start_both(src: &mut KafkaSource) -> [(Option<Offset>, Option<GroupOffset>); 2] {
+        let keys = [tp("t", 0), tp("t", 1)];
+        let starts: HashMap<_, _> = src.start_unplaced(&keys).into_iter().collect();
+        src.commit_starts();
+        let group = src.group_offsets(&keys).unwrap();
+        keys.map(|key| (starts.get(&key).copied(), group[&key].clone()))
+    }
+
+    fn a_start(at: i64, topic_id: Option<&str>) -> Option<GroupOffset> {
+        Some(GroupOffset {
+            at,
+            is_start: true,
+            topic_id: topic_id.map(str::to_owned),
+        })
+    }
+
+    fn a_batch_end(at: i64) -> Option<GroupOffset> {
+        Some(GroupOffset {
+            at,
+            is_start: false,
+            topic_id: None,
+        })
+    }
+
+    /// The first start under `latest` is the end of the log, and it is kept
+    /// for the group. A restart before anything was archived, with five more
+    /// records in each log, begins there and reads them. It is no progress:
+    /// no range counts as archived for it, and none is moved up to it.
+    #[tokio::test]
+    async fn under_latest_a_restart_begins_where_the_first_start_was() {
+        let broker = UnderLatest::new();
+        let mut src = broker.source(Some("inc-1"));
+        let start = (Some(Offset::Offset(5)), a_start(5, Some("inc-1")));
+        assert_eq!(start_both(&mut src), [start.clone(), start.clone()]);
+        broker.produce(5);
+
+        let mut src = broker.source(Some("inc-1"));
+        assert_eq!(start_both(&mut src), [start.clone(), start]);
+        assert_eq!(src.committed_through(&offsets_of(None, 0, 4)), None);
+        let topic = DiscoveredSource {
+            source_type: SourceType::Kafka,
+            source_name: "t".into(),
+            format: TelemetryFormat::Raw,
+        };
+        let mut read = BTreeMap::new();
+        for _ in 0..30 {
+            let wait = Duration::from_secs(1);
+            let report = src
+                .read_all_batch_candidates(std::slice::from_ref(&topic), 1000, 1 << 20, wait)
+                .await
+                .unwrap();
+            for batch in report.outcomes.into_iter().flat_map(|o| o.result.unwrap()) {
+                let ProgressMarker::Kafka {
+                    partition,
+                    start_offset,
+                    ..
+                } = batch.progress_start
+                else {
+                    panic!("{:?}", batch.progress_start);
+                };
+                read.entry(partition).or_insert(start_offset);
+            }
+            if read.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(read, BTreeMap::from([(0, 5), (1, 5)]));
+
+        // A range below the start, of an engine before, is read again from
+        // where it began. Below the end of a batch it is not.
+        for (held, from) in [(a_start(5, Some("inc-1")), 2), (a_batch_end(5), 5)] {
+            let mut src = broker.source(Some("inc-1"));
+            if held == a_batch_end(5) {
+                src.advance_group_offset(&tp("t", 0), 5);
+            }
+            assert_eq!(src.group_offsets(&[tp("t", 0)]).unwrap()[&tp("t", 0)], held);
+            let range = offsets_of(Some("inc-1"), 2, 4);
+            src.replay_from_marker(&range).await.unwrap();
+            assert_eq!(src.position(&tp("t", 0)), Some(from), "{held:?}");
+        }
+    }
+
+    /// The start is committed again at intervals, so that it does not expire.
+    /// That never takes the place of a batch: not one of this process, also
+    /// when it lands just before, nor one of another engine of the group, nor
+    /// an offset that was set by hand. The engine reads on from where it is.
+    #[tokio::test]
+    async fn a_start_committed_again_does_not_replace_a_batch_or_an_offset_set_by_hand() {
+        let broker = UnderLatest::new();
+        let mut src = broker.source(Some("inc-1"));
+        start_both(&mut src);
+        let keys = [tp("t", 0), tp("t", 1)];
+        let held = |src: &mut KafkaSource| {
+            let group = src.group_offsets(&keys).unwrap();
+            keys.clone().map(|key| group[&key].clone())
+        };
+        let again = |src: &mut KafkaSource| {
+            src.starts_due = None;
+            let ((), lines) = logged(|| src.commit_starts());
+            lines
+        };
+        assert!(src.starts_due.is_some(), "not at every pass");
+        assert_eq!(again(&mut src), Vec::<String>::new());
+        let start = a_start(5, Some("inc-1"));
+        assert_eq!(held(&mut src), [start.clone(), start.clone()]);
+
+        // This process's own batch.
+        src.commit_progress(&offsets_of(Some("inc-1"), 5, 9))
+            .await
+            .unwrap();
+        assert_eq!(again(&mut src), Vec::<String>::new());
+        assert_eq!(held(&mut src), [a_batch_end(10), start]);
+
+        // Another engine's batch, then an offset set by hand, below the start.
+        for by_another in [8, 2] {
+            src.hold_start(&keys[1], 5);
+            let mut other = broker.source(Some("inc-1"));
+            other.advance_group_offset(&keys[1], by_another);
+            let lines = again(&mut src);
+            let said = one_line(&lines, "did not commit");
+            assert!(said.contains("partition=1"), "{said}");
+            assert_eq!(held(&mut src), [a_batch_end(10), a_batch_end(by_another)]);
+            assert_eq!(src.position(&keys[1]), Some(5));
+            assert_eq!(again(&mut src), Vec::<String>::new(), "said once");
+        }
+    }
+
+    /// Two engines start a group together and find different ends: the lower
+    /// start is kept, whichever commits last, so a restart skips nothing that
+    /// either was to read.
+    #[test]
+    fn of_two_starts_the_group_keeps_the_lower() {
+        let key = tp("t", 0);
+        for order in [[3, 5], [5, 3]] {
+            let broker = UnderLatest::new();
+            for at in order {
+                let mut src = broker.source(Some("inc-1"));
+                src.hold_start(&key, at);
+                src.commit_starts();
+            }
+            let mut src = broker.source(None);
+            let held = src.group_offsets(std::slice::from_ref(&key)).unwrap();
+            assert_eq!(held[&key], a_start(3, Some("inc-1")), "{order:?}");
+        }
+    }
+
+    /// A partition the group has nothing for, in a topic it has read: read
+    /// from the beginning of its log, with a warning that says which offsets
+    /// and how to skip them. The group's offset for another partition shows
+    /// it, and so does the ledger. A row of another group does not.
+    #[test]
+    fn a_partition_with_no_offset_in_a_topic_the_group_has_read_starts_at_its_beginning() {
+        for by_ledger in [false, true] {
+            let broker = UnderLatest::new();
+            let mut src = broker.source(None);
+            if by_ledger {
+                src.seed_committed_from_ledger([answer("t", 0, "vtop-engine", None, 3, Some(3))]);
+            } else {
+                src.advance_group_offset(&tp("t", 0), 4);
+            }
+            let key = tp("t", 1);
+            let (starts, lines) = logged(|| src.start_unplaced(std::slice::from_ref(&key)));
+            assert_eq!(starts, [(key, Offset::Offset(0))]);
+            let said = one_line(&lines, "has no offset for this partition");
+            assert!(said.starts_with("WARN"), "{said}");
+            for field in ["partition=1", "from=0", "log_end=5"] {
+                assert!(said.contains(field), "{field}: {said}");
+            }
+        }
+
+        let broker = UnderLatest::new();
+        let mut src = broker.source(None);
+        src.seed_committed_from_ledger([answer("t", 0, "another", None, 3, Some(3))]);
+        let start = (Some(Offset::Offset(5)), a_start(5, None));
+        assert_eq!(start_both(&mut src), [start.clone(), start]);
+        // One whose leader answers later is still of the first start.
+        src.cursors.remove(&tp("t", 1));
+        src.leave_out(&tp("t", 1));
+        src.born_deferred.get_mut(&tp("t", 1)).unwrap().again = Instant::now();
+        let late = src.start_unplaced(&[tp("t", 1)]);
+        assert_eq!(late, [(tp("t", 1), Offset::Offset(5))]);
+    }
+
+    /// The offsets of the group outlived the topic: its start names the id the
+    /// topic had. Every partition is read from the beginning of the new one,
+    /// and that is what the group has from then on. If the broker gives the id
+    /// only later, the partitions go back then.
+    #[test]
+    fn a_start_in_a_topic_that_was_recreated_places_nothing() {
+        let broker = UnderLatest::new();
+        start_both(&mut broker.source(Some("inc-1")));
+        broker.source(None).advance_group_offset(&tp("t", 1), 4);
+
+        let mut late = broker.source(None);
+        let starts = late.start_unplaced(&[tp("t", 0)]);
+        assert_eq!(starts, [(tp("t", 0), Offset::Offset(5))]);
+        let ids = HashMap::from([("t".to_owned(), Some("inc-2".to_owned()))]);
+        late.take_topic_ids(&["t".to_owned()], ids, Instant::now());
+        assert_eq!(late.position(&tp("t", 0)), None);
+        assert!(late.starts.is_empty(), "the old start is not committed");
+
+        let mut src = broker.source(Some("inc-2"));
+        let (starts, lines) = logged(|| start_both(&mut src));
+        let start = (Some(Offset::Offset(0)), a_start(0, Some("inc-2")));
+        assert_eq!(starts, [start.clone(), start]);
+        one_line(&lines, "deleted and recreated since");
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+    }
+
+    /// The group takes no commit: the partitions are read, one line says what
+    /// that means for a restart, and the commit is tried again.
+    #[test]
+    fn a_start_that_cannot_be_committed_is_read_and_committed_later() {
+        use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+        let broker = UnderLatest::new();
+        let mut src = broker.source(None);
+        let refused = RDKafkaRespErr::RD_KAFKA_RESP_ERR_GROUP_AUTHORIZATION_FAILED;
+        broker
+            .cluster
+            .request_errors(RDKafkaApiKey::OffsetCommit, &[refused]);
+        let (starts, lines) = logged(|| start_both(&mut src));
+        let start = (Some(Offset::Offset(5)), None);
+        assert_eq!(starts, [start.clone(), start]);
+        let said = one_line(&lines, "could not commit where kafka partitions start");
+        assert!(said.starts_with("WARN") && said.contains("partitions=2"));
+        assert_eq!(src.position(&tp("t", 0)), Some(5));
+
+        src.commit_starts();
+        assert_eq!(src.group_offsets(&[tp("t", 0)]).unwrap()[&tp("t", 0)], None);
+        src.starts_due = Some(Instant::now());
+        src.commit_starts();
+        let held = src.group_offsets(&[tp("t", 0)]).unwrap();
+        assert_eq!(held[&tp("t", 0)], a_start(5, None));
+    }
+
+    /// `earliest` finds the beginning of the log at every start: nothing is
+    /// asked for and nothing committed.
+    #[test]
+    fn under_earliest_no_start_is_committed() {
+        let mut broker = UnderLatest::new();
+        broker.cfg.auto_offset_reset = "earliest".into();
+        let mut src = broker.source(Some("inc-1"));
+        let start = (Some(Offset::Stored), None);
+        assert_eq!(start_both(&mut src), [start.clone(), start]);
+        src.from_beginning.insert(tp("t", 0));
+        src.start_from_beginning(&[tp("t", 0)]);
+        assert!(src.starts.is_empty());
     }
 
     /// Review of #675: a partition whose records in a pass were all rejected
