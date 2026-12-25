@@ -95,10 +95,11 @@ pub(crate) async fn serve_on(
         // itself, and an operator reading a node that came up "fine" has
         // nothing to go on otherwise (review).
         if directory.get(peer.id).is_none() {
-            eprintln!(
+            vtop_meta::stderr_line!(
                 "metadata peer {} at {:?} does not resolve yet; it will be looked up \
                  again on every failed exchange and stays unreachable until it answers",
-                peer.id, peer.addr
+                peer.id,
+                peer.addr
             );
         }
     }
@@ -224,7 +225,7 @@ pub(crate) async fn serve_on(
         Some(policy) => policy.authorizer(),
         None => {
             match config.admin_transport {
-                PlaneTransport::Tls => eprintln!(
+                PlaneTransport::Tls => vtop_meta::stderr_line!(
                     "warning: admin endpoint {} is authenticated but NOT authorized: any client \
                      holding a certificate signed by this CA — including every data node — may \
                      change cluster membership and grant range leases. Set `admin_authorization` \
@@ -233,13 +234,15 @@ pub(crate) async fn serve_on(
                 ),
                 // Not "authenticated but": nothing here is authenticated, and
                 // the warning must say who that admits (review).
-                PlaneTransport::Plaintext | PlaneTransport::PlaintextOnAnyInterface => eprintln!(
+                PlaneTransport::Plaintext | PlaneTransport::PlaintextOnAnyInterface => {
+                    vtop_meta::stderr_line!(
                     "warning: admin endpoint {} is PLAINTEXT and UNAUTHENTICATED: it carries no \
                      certificate, so anything that can reach it may run `meta init`, change \
                      cluster membership and grant range leases, and `admin_authorization` cannot \
                      apply (there is no CN to match). Keep it on loopback or a segment you trust.",
                     config.admin_listen
-                ),
+                )
+                }
             }
             AdminAuthorizer::permissive()
         }
@@ -289,7 +292,7 @@ pub(crate) async fn serve_on(
     observability.gate.mark_ready();
 
     // Scripts wait for this marker before issuing admin RPCs.
-    println!(
+    vtop_meta::stdout_line!(
         "meta_node_ready id={} peer={} admin={}{}",
         config.node_id,
         config.peer_listen,
@@ -323,7 +326,7 @@ pub(crate) async fn serve_on(
             // An orderly stop (#280). Raft state is durable on every apply,
             // so there is nothing to flush: dropping the listeners is the
             // whole drain, and the survivors elect around the departure.
-            println!("meta_node_stopping");
+            vtop_meta::stdout_line!("meta_node_stopping");
             Ok(())
         }
     }

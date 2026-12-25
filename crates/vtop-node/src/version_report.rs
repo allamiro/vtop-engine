@@ -152,7 +152,7 @@ pub async fn run(
     let mut said: Option<&'static str> = None;
     let mut say = |what: &'static str, line: String| {
         if said != Some(what) {
-            eprintln!("{line}");
+            vtop_meta::stderr_line!("{line}");
             said = Some(what);
         }
     };
@@ -171,7 +171,7 @@ pub async fn run(
                 Ok(Reported::Accepted { feature_level }) => {
                     reported = true;
                     level.observe(feature_level);
-                    println!(
+                    vtop_meta::stdout_line!(
                         "node_version_reported node={node_uuid} release={} \
                          supported_feature_level={} feature_level={feature_level}",
                         env!("CARGO_PKG_VERSION"),

@@ -52,6 +52,7 @@
 
 use crate::command::{Attribution, CommandActor, MetadataCommand};
 use crate::transport::authz::AdminIdentity;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
@@ -210,6 +211,26 @@ impl AuditRecord {
         }
     }
 
+    /// The record in place of one that could not be built: which entry or
+    /// request it is about, the actor, the command's name and how it ended.
+    /// Of the text that comes from outside only the actor's name is kept (for
+    /// a request the name in its certificate, for an applied record this
+    /// node's id); the rest can be what the record failed on.
+    fn substitute(&self) -> Self {
+        AuditRecord {
+            target_id: None,
+            // A fixed string of this build, not text of the request.
+            params: self
+                .params
+                .iter()
+                .filter(|(name, _)| *name == "command")
+                .cloned()
+                .collect(),
+            reason: Some(UNBUILT.to_owned()),
+            ..self.clone()
+        }
+    }
+
     /// A one-line form, for the fallback with no auditor installed.
     pub fn describe(&self) -> String {
         let actor = match &self.actor {
@@ -247,6 +268,12 @@ impl AuditRecord {
         line
     }
 }
+
+/// The reason in a record that stands in the place of one that could not be
+/// built.
+pub(crate) const UNBUILT: &str = "the record of this command could not be built, and this one \
+                                  stands in its place: the target's id, the other parameters \
+                                  and the reason are left out";
 
 /// Why a range of applied records cannot be re-derived (#706). Closed: the
 /// `reason` label of `vtop_audit_gaps_total`.
@@ -287,6 +314,52 @@ pub trait Auditor: Send + Sync {
     /// an applied record is then delivered again later (#706), and an edge
     /// record is left as the sink already reported it.
     fn record(&self, record: &AuditRecord) -> Result<(), String>;
+
+    /// A record could not be built: [`Auditor::record`] panicked on it. For
+    /// the process's counters.
+    fn count_unbuilt(&self) {}
+}
+
+/// What `run` gives, or `None` when it panics. Writing down what happened must
+/// not end what happened: each record is built and written inside this.
+///
+/// Unwind safety is the caller's: use nothing after a `None` that `run` may
+/// have left half done.
+pub fn without_panic<T>(run: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(run)).ok()
+}
+
+/// Hand `record` to `auditor`. A panic in there ends here, and the record
+/// counts as one that could not be built.
+///
+/// A substitute without the record's own text takes the place of a record
+/// that panicked, so a delivery in log order goes past it. When that one
+/// panics too, the auditor is treated as a sink that refused the record.
+pub(crate) fn record_with(auditor: &dyn Auditor, record: &AuditRecord) -> Result<(), String> {
+    let attempt = |record: &AuditRecord| without_panic(|| auditor.record(record));
+    if let Some(recorded) = attempt(record) {
+        return recorded;
+    }
+    let _ = without_panic(|| auditor.count_unbuilt());
+    let which = format!(
+        "{} ({:?}, log index {}, term {}, request {})",
+        record.action.as_str(),
+        record.stage,
+        record.log_index.map_or("-".to_owned(), |i| i.to_string()),
+        record.log_term.map_or("-".to_owned(), |t| t.to_string()),
+        record
+            .request_id
+            .map_or("-".to_owned(), |id| id.to_string()),
+    );
+    crate::stderr_line!(
+        "error: the audit record of {which} could not be built; a short one takes its place, and \
+         the command itself is not affected. Please report this"
+    );
+    attempt(&record.substitute()).unwrap_or_else(|| {
+        let error = format!("the short audit record of {which} could not be built either");
+        crate::stderr_line!("error: {error}");
+        Err(error)
+    })
 }
 
 static AUDITOR: RwLock<Option<Arc<dyn Auditor>>> = RwLock::new(None);
@@ -294,6 +367,14 @@ static AUDITOR: RwLock<Option<Arc<dyn Auditor>>> = RwLock::new(None);
 /// Install the process's auditor (replacing any earlier one).
 pub fn install(auditor: Arc<dyn Auditor>) {
     *AUDITOR.write().unwrap_or_else(|e| e.into_inner()) = Some(auditor);
+}
+
+/// [`Auditor::count_unbuilt`] of the installed auditor, if there is one.
+pub(crate) fn count_unbuilt() {
+    let auditor = AUDITOR.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(auditor) = auditor {
+        auditor.count_unbuilt();
+    }
 }
 
 /// Hand `record` to the installed auditor, or print it on stderr. Best
@@ -307,9 +388,9 @@ pub fn emit(record: &AuditRecord) {
 pub fn deliver(record: &AuditRecord) -> Result<(), String> {
     let auditor = AUDITOR.read().unwrap_or_else(|e| e.into_inner()).clone();
     match auditor {
-        Some(auditor) => auditor.record(record),
+        Some(auditor) => record_with(auditor.as_ref(), record),
         None => {
-            eprintln!("{}", record.describe());
+            crate::stderr_line!("{}", record.describe());
             Ok(())
         }
     }
@@ -722,13 +803,18 @@ pub fn is_attributed_when_audited(identity: &AdminIdentity, command: &MetadataCo
 /// the same command agree. `None` for a kind this build does not know.
 pub fn tail_subject(kind: u16) -> Option<(AuditAction, &'static str)> {
     let name = crate::command::command_kind_name(kind)?;
-    let action = match name {
+    Some((action_of(name), name))
+}
+
+/// The action the command called `name` is recorded under.
+pub(crate) fn action_of(name: &str) -> AuditAction {
+    match name {
         "SetFeatureLevel" => AuditAction::ClusterEnableFeatures,
         "CreateTopic" => AuditAction::ClusterCreateTopic,
         "AttestUnprovenPromotion" => AuditAction::PromotionAttest,
+        "MembershipIntent" => AuditAction::ClusterMembership,
         _ => AuditAction::ClusterPropose,
-    };
-    Some((action, name))
+    }
 }
 
 /// The parameters an applied record carries when its entry was attributed
@@ -785,6 +871,26 @@ pub fn refusal(identity: &AdminIdentity, command: &MetadataCommand, reason: Stri
     };
     record.reason = Some(reason);
     record
+}
+
+/// The record for a refused read. A read is no command: it has a name and no
+/// request id.
+pub fn read_refusal(identity: &AdminIdentity, read: &'static str, reason: String) -> AuditRecord {
+    AuditRecord {
+        stage: AuditStage::Edge,
+        action: AuditAction::ClusterPropose,
+        actor: AuditActor::Caller(identity.clone()),
+        target_kind: "cluster",
+        target_id: None,
+        params: vec![("command", read.to_owned())],
+        outcome: AuditOutcome::Refused,
+        reason: Some(reason),
+        request_id: None,
+        log_index: None,
+        log_term: None,
+        issued_at_ms: None,
+        replayed: false,
+    }
 }
 
 fn join(nodes: &[Uuid]) -> String {
