@@ -4936,8 +4936,7 @@ impl Engine {
                         true
                     }
                     Err(e) => {
-                        let lost = e.to_string().contains("claimed by another engine")
-                            || e.to_string().contains("not claimed by this engine");
+                        let lost = is_lost_claim(&e);
                         tracing::warn!(batch_id = %rec.batch_id, error = %e, lost, "could not finish retiring a row whose range is already committed (it is FAILED, not yet SUPERSEDED); retried after the next pass unless this engine no longer holds its claim (another engine claimed it, or its parked claim was dropped)");
                         lost
                     }
@@ -5038,16 +5037,15 @@ impl Engine {
         }
         self.failed_ranges
             .committed_row(&*adapter, &rec.progress_end);
-        for (window, _) in self.owed.committed(&rec.progress_end) {
-            owed::release_file(adapter, &window);
-        }
         failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
         if let Some(copy) = copy {
             return match self.retire_committed_copy(&rec, &copy).await {
-                Ok(()) => true,
+                Ok(()) => {
+                    self.late_commit_recorded(adapter, &rec).await;
+                    true
+                }
                 Err(e) => {
-                    let lost = e.to_string().contains("claimed by another engine")
-                        || e.to_string().contains("not claimed by this engine");
+                    let lost = is_lost_claim(&e);
                     tracing::warn!(
                         batch_id = %rec.batch_id,
                         error = %e,
@@ -5103,11 +5101,11 @@ impl Engine {
                     verification_class = verification_mode::class_name(&rec),
                     "source_committed (an earlier pass left it VERIFIED)"
                 );
+                self.late_commit_recorded(adapter, &rec).await;
                 true
             }
             Err(e) => {
-                let lost = e.to_string().contains("claimed by another engine")
-                    || e.to_string().contains("not claimed by this engine");
+                let lost = is_lost_claim(&e);
                 tracing::warn!(
                     batch_id = %rec.batch_id,
                     error = %e,
@@ -5117,6 +5115,18 @@ impl Engine {
                 lost
             }
         }
+    }
+
+    /// The commit of `rec`, a row that an earlier pass left VERIFIED, is in the
+    /// ledger. Only then: a row of [`owed`] is closed by what the ledger has.
+    async fn late_commit_recorded(&mut self, adapter: &mut dyn SourceAdapter, rec: &BatchRecord) {
+        match rec.resume {
+            // Below what is committed of its file: it does not show that what
+            // is below it was read again.
+            Some(_) => self.owed.look_at_closing(&rec.progress_end),
+            None => self.owed.committed(&rec.progress_end),
+        }
+        Box::pin(self.close_archived_again(adapter, &rec.source_type, false)).await;
     }
 
     /// Ask the store for the archive of the files that are due to be deleted
@@ -6445,11 +6455,10 @@ impl Engine {
                                 if !adapter.source_replaced(&window.end) {
                                     let through = end_position(&window.end);
                                     self.failed_ranges.committed(&window.end, through);
-                                    for (range, rows) in self.owed.committed(&window.end) {
-                                        let closing =
-                                            self.close_archived_again(adapter, &range, &rows);
-                                        Box::pin(closing).await;
-                                    }
+                                    self.owed.committed(&window.end);
+                                    let closing =
+                                        self.close_archived_again(adapter, source_type, false);
+                                    Box::pin(closing).await;
                                 }
                             } else {
                                 self.unsettled.push(Unsettled::commit_failed(
@@ -8937,6 +8946,13 @@ impl Rewind {
                 .iter()
                 .all(|mine| proven_other(Some(mine), content))
     }
+}
+
+/// Whether the ledger refused a write because the row is not this engine's any
+/// more: another one claimed it, or its claim was let go.
+fn is_lost_claim(e: &VtopError) -> bool {
+    let e = e.to_string();
+    e.contains("claimed by another engine") || e.contains("not claimed by this engine")
 }
 
 /// Whether two contents are proven different: fingerprints of the same

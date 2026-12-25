@@ -1238,10 +1238,10 @@ async fn a_copy_of_a_file_with_a_range_archived_late_is_read_from_that_range_on(
 }
 
 /// A copy of `archived` and `more`, whose only batch failed: its row begins
-/// below the byte the copy is resumed at.
-async fn a_copy_whose_batch_failed(source: Source, tag: &str) -> Rig {
+/// below the byte the copy is resumed at. Batches are of `lines` lines.
+async fn a_copy_whose_batch_failed(source: Source, tag: &str, lines: usize) -> Rig {
     let mut rig = Rig::new(source, tag, &["app.log*"], |cfg| {
-        cfg.batching.max_records = 100;
+        cfg.batching.max_records = lines;
     })
     .await;
     rig.write(APP, "archived", 2).await;
@@ -1263,13 +1263,13 @@ async fn a_copy_whose_batch_failed(source: Source, tag: &str) -> Rig {
 async fn a_failed_row_that_begins_below_the_byte_its_file_is_resumed_at_is_closed() {
     for source in [Source::File, Source::WholeFile] {
         let at = format!("{source:?}");
-        let mut rig = a_copy_whose_batch_failed(source, "owed-recognised-within").await;
+        let mut rig = a_copy_whose_batch_failed(source, "owed-recognised-within", 100).await;
         rig.stop();
         rig.start().await;
-        rig.settle().await;
+        let _ = rig.pass(true).await;
         rig.assert_once(&at).await;
         let failed = rig.failed_rows().await;
-        assert_eq!(failed, 0, "{at}: closed by the engine that read the rest");
+        assert_eq!(failed, 0, "{at}: closed with the commit of the rest");
         let rows = rig.rows().await.len();
         for start in 1..=2 {
             rig.stop();
@@ -1292,14 +1292,16 @@ async fn a_stop_before_the_row_of_a_recognised_copy_is_closed_loses_nothing() {
         for committed in [false, true] {
             let at = format!("{source:?}, the rest is committed: {committed}");
             let tag = format!("owed-recognised-stop-{committed}");
-            let mut rig = a_copy_whose_batch_failed(source, &tag).await;
+            let mut rig = a_copy_whose_batch_failed(source, &tag, 100).await;
             rig.stop();
             rig.start().await;
             if committed {
-                let write = LedgerWrite::To(BatchState::Superseded);
-                FaultyLedger::install(rig.engine(), &[write]).await;
+                // It tries again for as long as it runs.
+                let write = [LedgerWrite::To(BatchState::Superseded); 100];
+                FaultyLedger::install(rig.engine(), &write).await;
                 rig.settle().await;
                 rig.assert_once(&at).await;
+                assert_eq!(times(&rig, "could not be closed"), 1, "{at}: said once");
             }
             assert_eq!(rig.failed_rows().await, 1, "{at}");
             for start in 1..=2 {
@@ -1316,5 +1318,164 @@ async fn a_stop_before_the_row_of_a_recognised_copy_is_closed_loses_nothing() {
             }
             assert_eq!(rig.refused(), 0, "{at}");
         }
+    }
+}
+
+/// The row of the copy is closed, and two starts more read nothing again.
+async fn assert_closed_for_good(rig: &mut Rig, at: &str) {
+    rig.assert_once(at).await;
+    let row = rig.rows().await.into_iter().find(|row| {
+        row.source_name.ends_with("app.log.1") && start_position(&row.progress_start) == 0
+    });
+    let state = row.map(|row| row.state);
+    assert_eq!(state, Some(BatchState::Superseded), "{at}: not closed");
+    let rows = rig.rows().await.len();
+    for start in 1..=2 {
+        rig.stop();
+        rig.start().await;
+        rig.settle().await;
+        rig.assert_once(&format!("{at}, start {start}")).await;
+        assert_eq!(rig.rows().await.len(), rows, "{at}, start {start}");
+    }
+    assert_eq!(rig.failed_rows().await, 0, "{at}");
+}
+
+/// The row of a recognised copy is closed whichever way its rest is archived:
+/// by the retry of a commit that the ledger refused, ...
+#[tokio::test]
+async fn the_row_of_a_recognised_copy_is_closed_by_a_commit_that_is_tried_again() {
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = a_copy_whose_batch_failed(source, "owed-recognised-retry", 100).await;
+        rig.stop();
+        rig.start().await;
+        let write = LedgerWrite::To(BatchState::SourceCommitted);
+        FaultyLedger::install(rig.engine(), &[write]).await;
+        let _ = rig.pass(true).await;
+        assert_eq!(times(&rig, "commit failed after verify"), 1, "{at}");
+        let _ = rig.pass(true).await;
+        assert_closed_for_good(&mut rig, &at).await;
+    }
+}
+
+/// ... below the committed position, after later lines were archived, ...
+#[tokio::test]
+async fn the_row_of_a_recognised_copy_is_closed_by_a_range_archived_late() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        for refused in [false, true] {
+            let at = format!("{source:?}, its commit is refused first: {refused}");
+            let tag = format!("owed-recognised-late-{refused}");
+            let mut rig = a_copy_whose_batch_failed(source, &tag, 3).await;
+            rig.stop();
+            rig.start().await;
+            rig.hold_no_file();
+            let failed = rig.failed_rows().await;
+            let gate = rig.fail_next();
+            let rows = rig.rows().await.len();
+            rig.pass_unforced().await;
+            for _ in 0..3 {
+                if rig.rows().await.len() == rows {
+                    rig.write("app.log.1", "rest", 1).await;
+                    rig.pass_unforced().await;
+                }
+            }
+            assert_eq!(rig.rows().await.len(), rows + 1, "{at}: one batch");
+            let closes = Some(rig.path("app.log.1"));
+            rig.commit_past("app.log.1", "above", failed, gate, closes)
+                .await;
+            let lost = rig.lines_lost().await;
+            assert!(lost.contains(&"more".to_owned()), "{at}: {lost:?}");
+            if refused {
+                let write = LedgerWrite::To(BatchState::SourceCommitted);
+                FaultyLedger::install(rig.engine(), &[write]).await;
+            }
+            let_in(&rig.path("app.log.1"));
+            for _ in 0..=usize::from(refused) {
+                let _ = rig.pass(true).await;
+            }
+            assert_closed_for_good(&mut rig, &at).await;
+        }
+    }
+}
+
+/// ... and after the range itself was owed for a while.
+#[tokio::test]
+async fn the_row_of_a_recognised_copy_that_was_owed_is_closed() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = a_copy_whose_batch_failed(source, "owed-recognised-owed", 100).await;
+        rig.stop();
+        rig.start().await;
+        let row = rig.row_of(0, BatchState::Failed).await;
+        let window = RecordedWindow::from_row(&row);
+        let path = rig.path("app.log.1");
+        rig.hold_no_file();
+        lock_out(&path);
+        let engine = rig.engine();
+        let mut adapter = engine.adapters.remove(&SourceType::File).unwrap();
+        let refused = "the hand-back is refused";
+        let owe = engine.owe(adapter.as_mut(), &window, Vec::new(), &refused, false);
+        assert!(Box::pin(owe).await, "{at}");
+        engine.adapters.insert(SourceType::File, adapter);
+        let _ = rig.pass(true).await;
+        assert_eq!(rig.engine().ranges_owed(&SourceType::File), 1, "{at}");
+        let_in(&path);
+        rig.settle().await;
+        assert_eq!(rig.engine().ranges_owed(&SourceType::File), 0, "{at}");
+        assert_closed_for_good(&mut rig, &at).await;
+    }
+}
+
+/// A short file fails, is truncated and written anew, and fails up to the same
+/// byte. Its first page has another length by then, so nothing shows that the
+/// two ranges are one: the new content is archived, and only the old one lost.
+#[tokio::test]
+async fn a_short_file_written_anew_that_fails_at_the_same_byte_is_archived() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::SyslogSpool] {
+        let source_type = source.source_type();
+        let mut rig = rig(source, "owed-short", 2).await;
+        rig.hold_no_file();
+        for (nth, group) in [(1, "old"), (2, "new")] {
+            let gate = rig.fail_next();
+            rig.write(APP, group, 2).await;
+            if nth == 1 {
+                // The page is longer than the range.
+                let file = std::fs::File::options().append(true).open(rig.path(APP));
+                file.unwrap().write_all(b"not a line yet").unwrap();
+            }
+            rig.pass_unforced().await;
+            assert_eq!(rig.rows().await.len(), nth, "{source:?}: one batch");
+            lock_out(&rig.path(APP));
+            gate.add_permits(1_000_000);
+            rig.passes_until("the batch failed", |rows| {
+                let is_failed = |r: &&BatchRecord| {
+                    matches!(r.state, BatchState::Failed | BatchState::ReplayRequired)
+                };
+                rows.iter().filter(is_failed).count() == nth
+            })
+            .await;
+            assert_eq!(rig.engine().ranges_owed(&source_type), nth, "{source:?}");
+            rig.engine().owed.put_off();
+            let_in(&rig.path(APP));
+            if nth == 1 {
+                let file = std::fs::File::options().write(true).open(rig.path(APP));
+                file.unwrap().set_len(0).unwrap();
+                rig.pass_unforced().await;
+            }
+        }
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, ["old"], "{source:?}");
+        assert_eq!(rig.refused(), 1, "{source:?}: the old one is named");
+        let twice = rig.groups(|copies| copies > 1).await;
+        assert_eq!(twice, Vec::<String>::new(), "{source:?}");
     }
 }

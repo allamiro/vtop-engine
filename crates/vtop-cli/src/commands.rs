@@ -1873,8 +1873,9 @@ fn describe_recovery(state: BatchState) -> &'static str {
         RecoveryAction::RetrySourceCommit => "retry the source commit",
         RecoveryAction::None => "do nothing (committed, or superseded by a later commit)",
         _ => {
-            "mark REPLAY_REQUIRED (source progress preserved), or SUPERSEDED if its source \
-             has already committed past it"
+            "read its range again and mark it REPLAY_REQUIRED (it stays FAILED when its file is \
+             read on from within the range), or SUPERSEDED if the range is archived (Kafka: if \
+             its source has already committed past it)"
         }
     }
 }
