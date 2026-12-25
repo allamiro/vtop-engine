@@ -550,6 +550,8 @@ jobs:
               - 'rust-toolchain*'
               - 'benchmarks/scale/**'
               - 'benchmarks/compare_common/hostmeta.py'
+              - 'benchmarks/archive_compare/producer.py'
+              - 'benchmarks/kafka_compare/resources.py'
               - '.github/workflows/ci.yml'
   build-and-test:
     name: fmt + clippy + test + build
@@ -2976,6 +2978,14 @@ jobs:
         run: |
           python benchmarks/scale/run.py --check "$RUNNER_TEMP/scale-results/scale-smoke"
           python benchmarks/scale/report.py --check-run "$RUNNER_TEMP/scale-results/scale-smoke"
+      # The sizing rows that need no container. The Kafka and cluster points run
+      # in scale-hosted.yml, on dispatch.
+      - name: Run the sizing rows' ci profile, and check that every point passed
+        run: |
+          python benchmarks/scale/rows.py --profile ci --vtopctl target/debug/vtopctl \
+            --results "$RUNNER_TEMP/scale-results" --run-id rows-ci --work-root "$RUNNER_TEMP"
+          python benchmarks/scale/rows.py --check "$RUNNER_TEMP/scale-results/rows-ci" --every-point ok
+          python benchmarks/scale/report.py --check-run "$RUNNER_TEMP/scale-results/rows-ci"
       - name: Keep the run
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

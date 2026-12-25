@@ -1,11 +1,13 @@
 name: scale (hosted runner)
 
-# The scale harness (#736, benchmarks/scale/run.py) on a GitHub-hosted runner,
-# with the ledger and the store it does not cover elsewhere: SQLite or
-# PostgreSQL, localfs or the lab's MinIO. Dispatch only: a run takes a runner
-# for up to 6 hours. ci.yml's `scale harness smoke` job is what a pull request
-# runs. Nothing here commits: the run directory is uploaded as an artifact, and
-# a maintainer commits it in a data pull request.
+# The scale harness (#736) on a GitHub-hosted runner: benchmarks/scale/run.py,
+# with the ledger and the store it does not cover elsewhere (SQLite or
+# PostgreSQL, localfs or the lab's MinIO), and, for a `rows-*` profile,
+# benchmarks/scale/rows.py: the sizing rows of rows.json, always on SQLite and
+# localfs, with a Kafka broker or a cluster in containers. Dispatch only: a run
+# takes a runner for up to 6 hours. ci.yml's `scale harness smoke` job is what a
+# pull request runs. Nothing here commits: the run directory is uploaded as an
+# artifact, and a maintainer commits it in a data pull request.
 #
 # What it measures. Give exactly one of:
 #   release  a PUBLISHED release (v0.12.4, or a candidate v0.13.0-rc.1), never
@@ -15,10 +17,19 @@ name: scale (hosted runner)
 #            Sigstore bundle. The archives are built without the `postgres`
 #            feature, so with a PostgreSQL ledger it is the vtopctl of the
 #            release's container image, whose signature by release.yml at that
-#            tag is verified and which is pinned by digest.
+#            tag is verified and which is pinned by digest. A `rows-*` profile
+#            also gets the archive's vtop-node.
 #   commit   a commit on a branch of this repository, built here. The run is
 #            marked unreleased in environment.json and in the artifact's name,
 #            and benchmarks/scale/report.py refuses it for the sizing page.
+#
+# The profiles that prove the harness. `rows-smoke` runs every kind of point,
+# small, and every one must pass. `rows-planted` holds faults put there on
+# purpose, and `rows-planted-memory`, given `memory: 256M`, an engine that the
+# kernel kills: there every point must end as a failed row, for the reason that
+# rows.json gives beside it (`fails_with`), or the job fails.
+# The page refuses all three. There is no `rows-per-core`: it states records a
+# second, which this machine cannot; benchmarks/scale/README.md says where.
 #
 # What a hosted runner can and cannot show. It is a shared virtual machine
 # with neighbours nobody knows and an unknown disk. It shows peak memory, row
@@ -39,12 +50,15 @@ name: scale (hosted runner)
 #           files must archive at 79 files a second to finish; that run did
 #           131, on SQLite and localfs. For comparison,
 #           v0.12.0-rc.4 did 67 at 100,000 files on an m6i.xlarge.
+#           test_scale_rows.py holds the `rows-*` profiles to the same limit.
 #   memory  the harness and the engine run in a systemd scope limited to
 #           12 GiB without swap. An engine that grows past that is killed
 #           there, and named out of memory, instead of taking the runner and
 #           the results with it. The scope needs OOMPolicy=continue: under
 #           systemd's default the kill of the engine also stops the harness,
-#           before it has written the point.
+#           before it has written the point. `memory` sets another limit.
+#           The containers of a `rows-*` profile are outside the scope, each
+#           with a limit of its own (3 GiB for the broker).
 #   files   the engine may hold a descriptor for every file of a pass, and past
 #           the limit it goes on without the files it could not open. The
 #           runner's soft limit is 1,024. prlimit sets 1,048,576 on
@@ -73,9 +87,21 @@ on:
         type: string
         default: ""
       profile:
-        description: "benchmarks/scale/profiles.json"
+        description: "benchmarks/scale/profiles.json, or after `rows-`: benchmarks/scale/rows.json"
         type: choice
-        options: [smoke, hosted-files, hosted-300k, hosted-million, hosted-volume]
+        options:
+          - smoke
+          - hosted-files
+          - hosted-300k
+          - hosted-million
+          - hosted-volume
+          - rows-smoke
+          - rows-planted
+          - rows-planted-memory
+          - rows-hosted-partitions
+          - rows-hosted-growth
+          - rows-hosted-ledger-million
+          - rows-hosted-cluster
         default: smoke
       ledger:
         type: choice
@@ -89,6 +115,10 @@ on:
         description: "Leave empty. Or: a soft limit on open files to measure under on purpose. Low: never for the sizing page"
         type: string
         default: ""
+      memory:
+        description: "The memory the harness and the engine may take together (256M, 12G)"
+        type: string
+        default: 12G
 
 permissions:
   contents: read
@@ -109,7 +139,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       source: ${{ steps.result.outputs.source }}
-      sha256: ${{ steps.result.outputs.sha256 }}
+      sums: ${{ steps.result.outputs.sums }}
       label: ${{ steps.what.outputs.label }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -123,9 +153,21 @@ jobs:
           RELEASE: ${{ inputs.release }}
           COMMIT: ${{ inputs.commit }}
           OPEN_FILES: ${{ inputs.open_files }}
+          MEMORY: ${{ inputs.memory }}
+          PROFILE: ${{ inputs.profile }}
+          SERVERS: ${{ inputs.ledger }}, ${{ inputs.store }}
         run: |
           set -euo pipefail
           [[ "$OPEN_FILES" =~ ^[0-9]*$ ]] || { echo "::error::open_files must be a number"; exit 1; }
+          [[ "$MEMORY" =~ ^[1-9][0-9]*[MG]$ ]] || { echo "::error::memory must be a number of M or G"; exit 1; }
+          if [[ "$PROFILE" == rows-* && ( "$SERVERS" != "sqlite, localfs" || -n "$OPEN_FILES" ) ]]; then
+            echo "::error::a rows-* profile takes ledger sqlite, store localfs and no open_files"
+            exit 1
+          fi
+          if [[ "$PROFILE" == rows-planted-memory && "$MEMORY" == *G ]]; then
+            echo "::error::rows-planted-memory needs a memory limit that kills the engine, such as 256M"
+            exit 1
+          fi
           if [[ -n "$RELEASE" && -n "$COMMIT" ]] || [[ -z "$RELEASE$COMMIT" ]]; then
             echo "::error::give a release or a commit, and not both"
             exit 1
@@ -157,7 +199,8 @@ jobs:
         run: |
           set -euo pipefail
           dir="$(scripts/compat/fetch-release.sh "$RELEASE" "$RUNNER_TEMP/released")"
-          cp "$dir/vtopctl" vtopctl
+          mkdir bin
+          cp "$dir/vtopctl" "$dir/vtop-node" bin/
           echo "release archive $(basename "$dir").tar.gz" > source.txt
 
       # Nothing of the image runs before its signature verifies.
@@ -175,7 +218,8 @@ jobs:
           cosign verify "$pinned" --certificate-identity "$IDENTITY" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
           id="$(docker create "$pinned")"
-          docker cp "$id:/usr/local/bin/vtopctl" vtopctl
+          mkdir bin
+          docker cp "$id:/usr/local/bin/vtopctl" bin/vtopctl
           docker rm "$id" > /dev/null
           echo "release image $pinned" > source.txt
 
@@ -183,6 +227,7 @@ jobs:
         if: inputs.commit != ''
         env:
           COMMIT: ${{ inputs.commit }}
+          PROFILE: ${{ inputs.profile }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
@@ -191,7 +236,12 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/src" "$COMMIT"
           # The image's features (docker/Dockerfile), so either ledger works.
           (cd "$RUNNER_TEMP/src" && cargo build --release --locked --bin vtopctl --features vtop-cli/postgres)
-          cp "$RUNNER_TEMP/src/target/release/vtopctl" vtopctl
+          mkdir bin
+          cp "$RUNNER_TEMP/src/target/release/vtopctl" bin/
+          if [[ "$PROFILE" == rows-* ]]; then
+            (cd "$RUNNER_TEMP/src" && cargo build --release --locked --bin vtop-node)
+            cp "$RUNNER_TEMP/src/target/release/vtop-node" bin/
+          fi
           echo "commit $COMMIT" > source.txt
 
       - name: It runs here and reports the release's version
@@ -200,19 +250,23 @@ jobs:
           RELEASE: ${{ inputs.release }}
         run: |
           set -euo pipefail
-          reported="$(./vtopctl --version)"
+          reported="$(bin/vtopctl --version)"
           echo "$reported, from $(cat source.txt)"
           if [[ -n "$RELEASE" && "$reported" != "vtopctl ${RELEASE#v}" ]]; then
             echo "::error::the binary reports '$reported', not vtopctl ${RELEASE#v}"
             exit 1
           fi
           echo "source=$(cat source.txt)" >> "$GITHUB_OUTPUT"
-          echo "sha256=$(sha256sum vtopctl | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          {
+            echo "sums<<END"
+            (cd bin && sha256sum -- *)
+            echo "END"
+          } >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vtopctl-${{ steps.what.outputs.label }}
-          path: vtopctl
+          path: bin/
           if-no-files-found: error
           retention-days: 7
 
@@ -222,7 +276,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
-      RUN_ID: scale-${{ inputs.profile }}-${{ needs.binary.outputs.label }}-${{ inputs.ledger }}-${{ inputs.store }}${{ inputs.open_files != '' && format('-nofile{0}', inputs.open_files) || '' }}-${{ github.run_number }}
+      RUN_ID: scale-${{ inputs.profile }}-${{ needs.binary.outputs.label }}-${{ inputs.ledger }}-${{ inputs.store }}${{ inputs.open_files != '' && format('-nofile{0}', inputs.open_files) || '' }}${{ inputs.memory != '12G' && format('-{0}', inputs.memory) || '' }}-${{ github.run_number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -232,11 +286,10 @@ jobs:
 
       - name: The binary is the one that was checked, and what this runner has
         env:
-          SHA256: ${{ needs.binary.outputs.sha256 }}
+          SUMS: ${{ needs.binary.outputs.sums }}
         run: |
           set -euo pipefail
-          echo "$SHA256  $RUNNER_TEMP/bin/vtopctl" | sha256sum --check
-          chmod +x "$RUNNER_TEMP/bin/vtopctl"
+          (cd "$RUNNER_TEMP/bin" && sha256sum --check --strict <<< "$SUMS" && chmod +x -- *)
           nproc
           free -h
           df -hT "$RUNNER_TEMP" /var/lib/docker
@@ -280,6 +333,7 @@ jobs:
           STORE: ${{ inputs.store }}
           COMMIT: ${{ inputs.commit }}
           OPEN_FILES: ${{ inputs.open_files }}
+          MEMORY: ${{ inputs.memory }}
           SOURCE: ${{ needs.binary.outputs.source }}
           # LAB-ONLY credentials of the two servers above, on loopback.
           SCALE_POSTGRES_URL: postgres://vtop:vtop@127.0.0.1:5432/vtop
@@ -287,8 +341,14 @@ jobs:
           AWS_SECRET_ACCESS_KEY: minioadmin
         run: |
           set -euo pipefail
-          args=(--profile "$PROFILE" --ledger "$LEDGER" --store "$STORE" --keep-work
-            --vtopctl "$RUNNER_TEMP/bin/vtopctl" --run-id "$RUN_ID"
+          if [[ "$PROFILE" == rows-* ]]; then
+            script=rows.py
+            args=(--profile "${PROFILE#rows-}")
+          else
+            script=run.py
+            args=(--profile "$PROFILE" --ledger "$LEDGER" --store "$STORE" --keep-work)
+          fi
+          args+=(--vtopctl "$RUNNER_TEMP/bin/vtopctl" --run-id "$RUN_ID"
             --results "$RUNNER_TEMP/scale-results" --work-root "$RUNNER_TEMP"
             --shared-host "a GitHub-hosted runner, neighbours unknown")
           if [[ -n "$COMMIT" ]]; then
@@ -306,14 +366,28 @@ jobs:
             args+=(--s3-endpoint http://127.0.0.1:9000
               --store-note "MinIO $(docker compose config --format json | jq -r '.services.minio.image | split(":")[1]'), built from source, one container limited to 1 GiB")
           fi
+          expected=0
+          if [[ "$PROFILE" == rows-planted* ]]; then
+            expected=1  # what the harness exits with when a point failed
+          fi
+          code=0
+          # setpriv and not systemd-run's --uid: that leaves out the user's
+          # other groups, and without `docker` no container can be started.
           sudo --preserve-env=SCALE_POSTGRES_URL,AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY \
             prlimit --nofile=1048576:1048576 \
-            systemd-run --scope --quiet --collect --uid="$(id -u)" --gid="$(id -g)" \
-            --property=MemoryMax=12G --property=MemorySwapMax=0 --property=OOMPolicy=continue \
-            /usr/bin/python3 -u benchmarks/scale/run.py "${args[@]}"
+            systemd-run --scope --quiet --collect \
+            --property=MemoryMax="$MEMORY" --property=MemorySwapMax=0 --property=OOMPolicy=continue \
+            setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            /usr/bin/python3 -u "benchmarks/scale/$script" "${args[@]}" || code=$?
+          if (( code != expected )); then
+            echo "::error::the harness exited $code, not $expected"
+            exit 1
+          fi
 
       - name: Is it complete, and what it measured
         if: always() && steps.measure.outcome != 'skipped'
+        env:
+          PROFILE: ${{ inputs.profile }}
         run: |
           # Not -e, which is how the shell starts: a run without its CSVs must
           # still reach the check that says what is missing.
@@ -326,13 +400,24 @@ jobs:
             echo "A shared hosted runner: read the memory, the counts, the sizes and the outcomes, not the times."
             echo
             echo '```'
-            column -s, -t < <(cut -d, -f2-10 "$run/steps.csv")
-            echo
-            cut -d, -f2,3,6-13 "$run/points.csv" | column -s, -t
+            if [[ "$PROFILE" == rows-* ]]; then
+              cat "$run/points.csv"
+              echo
+              cat "$run/values.csv"
+            else
+              column -s, -t < <(cut -d, -f2-10 "$run/steps.csv")
+              echo
+              cut -d, -f2,3,6-13 "$run/points.csv" | column -s, -t
+            fi
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           df -h "$RUNNER_TEMP"; df -i "$RUNNER_TEMP"
-          python3 benchmarks/scale/run.py --check "$run"
+          case "$PROFILE" in
+            rows-planted*) python3 benchmarks/scale/rows.py --check "$run" --every-point failed ;;
+            rows-smoke) python3 benchmarks/scale/rows.py --check "$run" --every-point ok ;;
+            rows-*) python3 benchmarks/scale/rows.py --check "$run" ;;
+            *) python3 benchmarks/scale/run.py --check "$run" ;;
+          esac
           code=$?
           python3 benchmarks/scale/report.py --check-run "$run"
           exit "$code"

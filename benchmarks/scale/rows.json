@@ -1,0 +1,84 @@
+{
+  "_comment": "The profiles of rows.py (#736). A cell is every combination of its variants, scales and repetitions; the other keys are the kind's own parameters (rows_schema.py). `timeout_seconds` is a limit for one point and not an estimate: a point that passes it is a failed row. `for_the_page` is false for a profile that proves the harness and measures nothing. `fails_with` is the reason a planted point must fail with (rows.py --check compares). The page refuses a run whose points are not its profile's as they are here: once a run is committed, give changed points a new profile name.",
+  "profiles": {
+    "ci": {
+      "_comment": "What needs no container: on every change to the engine or the harness, with a debug build.",
+      "for_the_page": false,
+      "cells": [
+        {"kind": "per-core", "variants": ["file", "syslog-spool"], "scales": [4], "bytes_per_source": 1048576, "record_bytes": 256, "batch_records": 100000, "timeout_seconds": 120},
+        {"kind": "per-core", "variants": ["whole-file"], "scales": [16], "bytes_per_source": 65536, "record_bytes": 256, "batch_records": 100000, "timeout_seconds": 120},
+        {"kind": "growth", "variants": ["file, pruned", "file, kept", "syslog-spool, pruned", "syslog-spool, kept"], "scales": [3], "rounds": 2, "batches_per_round": 3, "records_per_batch": 20, "record_bytes": 256, "older_than_days": 0, "timeout_seconds": 120},
+        {"kind": "ledger", "variants": ["copied rows"], "scales": [2000], "timeout_seconds": 120}
+      ]
+    },
+    "smoke": {
+      "_comment": "Every kind and every variant, small: about ten minutes on a hosted runner.",
+      "for_the_page": false,
+      "cells": [
+        {"kind": "per-core", "variants": ["file", "syslog-spool", "kafka"], "scales": [4], "bytes_per_source": 16777216, "record_bytes": 256, "batch_records": 100000, "timeout_seconds": 180},
+        {"kind": "per-core", "variants": ["kafka"], "scales": [4], "bytes_per_source": 16777216, "record_bytes": 256, "batch_records": 10000, "timeout_seconds": 180},
+        {"kind": "per-core", "variants": ["whole-file"], "scales": [64], "bytes_per_source": 1048576, "record_bytes": 256, "batch_records": 100000, "timeout_seconds": 180},
+        {"kind": "partitions", "variants": ["kafka"], "scales": [1, 50], "rate": 500, "record_bytes": 256, "batch_records": 10000, "batch_age_seconds": 2, "warm_seconds": 15, "window_seconds": 30, "drift_limit_percent": 50, "timeout_seconds": 180},
+        {"kind": "growth", "variants": ["file, pruned", "file, kept", "syslog-spool, pruned", "syslog-spool, kept"], "scales": [5], "rounds": 3, "batches_per_round": 4, "records_per_batch": 50, "record_bytes": 256, "older_than_days": 0, "timeout_seconds": 180},
+        {"kind": "ledger", "variants": ["copied rows"], "scales": [10000], "timeout_seconds": 180},
+        {"kind": "cluster", "variants": ["replicated"], "scales": [1, 2], "idle_seconds": 20, "records": 8192, "rate": 1024, "record_bytes": 512, "node_memory": "512m", "timeout_seconds": 300}
+      ]
+    },
+    "planted": {
+      "_comment": "Faults on purpose, with the real binary: every point must end as a failed row. In order: a limit too short for a file, a spool and a Kafka backlog; a prune whose age keeps every row, for both sources; memory that is judged from the first second, when it still grows; an engine whose passes are too small for the producer's rate; a limit shorter than the window; nodes with too little memory to start.",
+      "for_the_page": false,
+      "cells": [
+        {"kind": "per-core", "variants": ["file", "syslog-spool", "kafka"], "scales": [4], "bytes_per_source": 134217728, "record_bytes": 256, "batch_records": 100000, "timeout_seconds": 1, "fails_with": "^timed out after (0\\.\\d+|1) s with 0 of 4 sources committed"},
+        {"kind": "growth", "variants": ["file, pruned", "syslog-spool, pruned"], "scales": [3], "rounds": 2, "batches_per_round": 3, "records_per_batch": 20, "record_bytes": 256, "older_than_days": 1, "timeout_seconds": 120, "fails_with": "^the prune of round 1 deleted nothing$"},
+        {"kind": "partitions", "variants": ["kafka"], "scales": [50], "rate": 5000, "record_bytes": 1024, "batch_records": 10000, "batch_age_seconds": 60, "warm_seconds": 0, "window_seconds": 30, "drift_limit_percent": 1, "timeout_seconds": 180, "fails_with": "^memory still grew by [0-9.]+ % over the window, more than 1 %: not a steady state$"},
+        {"kind": "partitions", "variants": ["kafka"], "scales": [4], "rate": 5000, "record_bytes": 256, "batch_records": 1000, "batch_age_seconds": 2, "warm_seconds": 5, "window_seconds": 120, "drift_limit_percent": 50, "timeout_seconds": 240, "fails_with": "^the engine was behind: [0-9]+ s of records were not committed"},
+        {"kind": "partitions", "variants": ["kafka"], "scales": [1], "rate": 500, "record_bytes": 256, "batch_records": 10000, "batch_age_seconds": 2, "warm_seconds": 15, "window_seconds": 30, "drift_limit_percent": 50, "timeout_seconds": 20, "fails_with": "^timed out after 20 s with 0 of 1 sources committed"},
+        {"kind": "cluster", "variants": ["replicated"], "scales": [1], "idle_seconds": 20, "records": 8192, "rate": 1024, "record_bytes": 512, "node_memory": "6m", "timeout_seconds": 240, "fails_with": "killed for memory at its limit of 6m"}
+      ]
+    },
+    "planted-memory": {
+      "_comment": "For a run under a memory limit that the engine cannot live with (scale-hosted.yml, `memory`: 256M): the kernel kills it, and each point must end as a failed row that says so.",
+      "for_the_page": false,
+      "cells": [
+        {"kind": "per-core", "variants": ["file", "syslog-spool", "kafka"], "scales": [16], "bytes_per_source": 134217728, "record_bytes": 1024, "batch_records": 100000, "timeout_seconds": 180, "fails_with": "exited -9 .*; killed by signal 9, which the harness did not send"}
+      ]
+    },
+    "per-core": {
+      "_comment": "Records a second on one logical CPU: 8 GiB from every source, three times, in batches of up to 100,000 records; and 2 GiB from Kafka at the default 10,000, which one topic is read more slowly with. Needs a host of its own; the page refuses it from a shared one.",
+      "for_the_page": true,
+      "cells": [
+        {"kind": "per-core", "variants": ["file", "syslog-spool", "kafka"], "scales": [16], "reps": 3, "bytes_per_source": 536870912, "record_bytes": 256, "batch_records": 100000, "timeout_seconds": 1500},
+        {"kind": "per-core", "variants": ["kafka"], "scales": [16], "reps": 3, "bytes_per_source": 134217728, "record_bytes": 256, "batch_records": 10000, "timeout_seconds": 1500},
+        {"kind": "per-core", "variants": ["whole-file"], "scales": [8192], "reps": 3, "bytes_per_source": 1048576, "record_bytes": 256, "batch_records": 100000, "timeout_seconds": 1500}
+      ]
+    },
+    "hosted-partitions": {
+      "_comment": "Resident memory against the partition count at one total rate, with the engine's default batch age, and how many partitions one engine keeps up with. Batches sealed a second grow with the partitions: 3,000 partitions and 60 s are 50 a second.",
+      "for_the_page": true,
+      "cells": [
+        {"kind": "partitions", "variants": ["kafka"], "scales": [1, 10, 100, 1000, 3000], "rate": 2000, "record_bytes": 512, "batch_records": 10000, "batch_age_seconds": 60, "warm_seconds": 240, "window_seconds": 360, "drift_limit_percent": 10, "timeout_seconds": 1200}
+      ]
+    },
+    "hosted-growth": {
+      "_comment": "Twenty rounds of 1,000 batches from 100 sources, with and without a prune after every round.",
+      "for_the_page": true,
+      "cells": [
+        {"kind": "growth", "variants": ["file, pruned", "file, kept", "syslog-spool, pruned", "syslog-spool, kept"], "scales": [100], "rounds": 20, "batches_per_round": 10, "records_per_batch": 100, "record_bytes": 256, "older_than_days": 0, "timeout_seconds": 3600}
+      ]
+    },
+    "hosted-ledger-million": {
+      "_comment": "The commands that read the whole ledger, at 100,000 and 1,000,000 rows. hosted-million skips them when its archive does not finish.",
+      "for_the_page": true,
+      "cells": [
+        {"kind": "ledger", "variants": ["copied rows"], "scales": [100000, 1000000], "timeout_seconds": 3600}
+      ]
+    },
+    "hosted-cluster": {
+      "_comment": "Ten idle minutes, then 256 MiB of values into every range at 1 MiB a second each. The rate is offered and not a limit, so a shared host does not change the byte counts.",
+      "for_the_page": true,
+      "cells": [
+        {"kind": "cluster", "variants": ["replicated"], "scales": [1, 2, 4, 8], "idle_seconds": 600, "records": 262144, "rate": 1024, "record_bytes": 1024, "node_memory": "1g", "timeout_seconds": 2400}
+      ]
+    }
+  }
+}
