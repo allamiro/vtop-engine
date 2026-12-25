@@ -239,7 +239,7 @@ impl Process {
     }
 
     fn mark(&self) -> CommittedFloorFile {
-        CommittedFloorFile::open_in(&self.env, path("committed-floor"))
+        CommittedFloorFile::open_in(&self.env, path("committed-floor")).unwrap()
     }
 
     fn follow(&self) {

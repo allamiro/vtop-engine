@@ -1938,6 +1938,15 @@ Short procedures now; expand into a full ops runbook before go-live.
   vtopctl node reconfigure-range --data-dir <data_dir> \
     --max-segment-records <max_segment_records>
   ```
+- **A data node refuses to start: a file in `data_dir` could not be read.** The
+  error names the file and what the disk answered, for example `Input/output
+  error`. It does not say that the file is damaged, and no acknowledged record
+  was changed. A candidate reads these files at each change of role too, so it
+  can also stop with this error while it runs. Start the node again. If the same
+  file fails again, look at the disk; if the disk is bad, rebuild the replica on
+  another one from the range's leader as above. Do not delete the file: it may
+  say where acknowledged records end, which records an unfinished cut has still
+  to remove, or that the epoch history is broken.
 - **Reconcile state store vs object storage:** list `SOURCE_COMMITTED` rows and
   confirm each object+manifest exists; flag orphan objects (no row) and missing
   objects (row but no object) for remediation.
