@@ -1,0 +1,38 @@
+name: scratch copy tests (throwaway)
+on:
+  push:
+    branches: [scratch/copy-tests]
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: ${{ matrix.what }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {what: clippy, os: ubuntu-latest}
+          - {what: tests linux, os: ubuntu-latest}
+          - {what: tests macos, os: macos-15}
+          - {what: mutants, os: ubuntu-latest}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - if: matrix.what == 'clippy'
+        run: cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
+      - if: startsWith(matrix.what, 'tests')
+        run: cargo test -p vtop-adapters --lib --locked file_source
+      - if: matrix.what == 'mutants'
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-mutants
+      - if: matrix.what == 'mutants'
+        run: |
+          cargo mutants --package vtop-adapters --file crates/vtop-adapters/src/file_source.rs \
+            --re 'prove_copy|of_cursor|lend_once|digest_at' --timeout 300 --no-shuffle -- --lib | tail -40 || true
+          echo "== missed"; cat mutants.out/missed.txt; echo "== timeout"; cat mutants.out/timeout.txt; echo "== caught"; wc -l mutants.out/caught.txt
