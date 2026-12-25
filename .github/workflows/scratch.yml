@@ -1,0 +1,33 @@
+name: scratch group commit
+on:
+  push:
+    branches: [scratch/group-commit]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  proof:
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: the epoch at the start, alone, tests, fmt, clippy, and without one part
+            run: cp .github/held-without.sh /tmp/ && git checkout -q HEAD~2 && git log --oneline -2 && cargo fmt --all --check && cargo clippy -p vtop-broker -p vtop-node --all-targets --locked -- -D warnings && cargo test -p vtop-broker -p vtop-node --locked --no-fail-fast ; a=$?; bash /tmp/held-without.sh; b=$?; exit $((a + b))
+          - name: with the cut, tests, fmt, clippy, and every failed fsync loses its pages
+            run: cargo fmt --all --check && cargo clippy -p vtop-broker -p vtop-log -p vtop-node --all-targets --locked -- -D warnings && cargo test -p vtop-broker -p vtop-log -p vtop-node --locked --no-fail-fast && bash .github/c11-lost.sh
+          - name: without one part of the cut
+            run: bash .github/c11-without.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 4
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
+        shell: bash
