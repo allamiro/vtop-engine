@@ -414,6 +414,12 @@ pub(crate) mod wrap {
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_incomplete_batches().await
         }
+        async fn list_incomplete_batches_of(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.list_incomplete_batches_of(source_type).await
+        }
         async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_failed_batches().await
         }
