@@ -179,7 +179,7 @@ impl ManifestKeyring {
             .map(|k| k.id.as_str())
             .chain(retired.iter().map(String::as_str))
         {
-            validate_key_id(id).map_err(&refuse)?;
+            validate_key_id(id).map_err(refuse)?;
             if !seen.insert(id) {
                 return Err(refuse(format!(
                     "key id {id:?} appears more than once (a retired id may not also be a key)"
