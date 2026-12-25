@@ -209,7 +209,7 @@ impl World {
             set,
             epochs: ProducerEpochJournal::open_in(&env, PRODUCER_EPOCHS).map_err(text)?,
             history: FencingEpochJournal::open_in(&env, FENCING_EPOCHS).map_err(text)?,
-            mark: CommittedFloorFile::open_in(&env, COMMITTED_FLOOR),
+            mark: CommittedFloorFile::open_in(&env, COMMITTED_FLOOR).map_err(text)?,
         })
     }
 

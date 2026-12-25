@@ -136,19 +136,23 @@ pub struct CommittedFloorFile {
 }
 
 impl CommittedFloorFile {
-    pub fn open(path: impl AsRef<Path>) -> Self {
+    pub fn open(path: impl AsRef<Path>) -> BrokerResult<Self> {
         Self::open_in(&Env::real(), path)
     }
 
-    /// Read the floor back, infallibly. Every unreadable shape — absent,
-    /// torn, checksum-mismatched, foreign magic or version, wrong length,
-    /// unprobeable — reads as an absent floor WITH a report, never as an
-    /// error: this file is protection, and a replica must not be refused its
-    /// own records because its protection got damaged. Losing the floor is
-    /// the safe direction; refusing to open the range is not.
-    pub fn open_in(env: &Env, path: impl AsRef<Path>) -> Self {
+    /// Read the floor back. Every damaged shape — torn, checksum-mismatched,
+    /// foreign magic or version, wrong length — reads as an absent floor WITH
+    /// a report, never as an error: this file is protection, and a replica
+    /// must not be refused its own records because its protection got damaged.
+    ///
+    /// A read that FAILS is an error (#727), as it is for the journals and the
+    /// log beside this file. The floor is still on the disk then. Taken for
+    /// absent, it would let a log that lost acknowledged records open and
+    /// vote, let a fence cut records below it, and the next save would write a
+    /// lower floor over it.
+    pub fn open_in(env: &Env, path: impl AsRef<Path>) -> BrokerResult<Self> {
         let path = path.as_ref().to_path_buf();
-        let (floor, write_slot) = match read_floor(env, &path) {
+        let (floor, write_slot) = match read_floor(env, &path)? {
             Ok(None) => (0, 0),
             Ok(Some((floor, holding_slot))) => (floor, 1 - holding_slot),
             Err(reason) => {
@@ -161,7 +165,7 @@ impl CommittedFloorFile {
                 (0, 0)
             }
         };
-        Self {
+        Ok(Self {
             env: env.clone(),
             path,
             file: None,
@@ -169,7 +173,7 @@ impl CommittedFloorFile {
             write_slot,
             parent_synced: false,
             poisoned: false,
-        }
+        })
     }
 
     /// The recovered (or last persisted) floor; zero when absent.
@@ -273,29 +277,23 @@ fn encode(floor: u64) -> [u8; FRAME_BYTES] {
 /// validate independently, so a frame torn by the crash that interrupted a
 /// save costs exactly that frame — the other slot still answers. Only a
 /// file in which NEITHER slot validates carries a reason back for the open
-/// to report.
-fn read_floor(env: &Env, path: &Path) -> Result<Option<(u64, usize)>, String> {
-    let exists = env
-        .storage
-        .exists(path)
-        .map_err(|error| format!("could not be probed: {error}"))?;
-    if !exists {
-        return Ok(None);
+/// to report. The outer error is a read that failed.
+fn read_floor(env: &Env, path: &Path) -> BrokerResult<Result<Option<(u64, usize)>, String>> {
+    let failed = |source| CommittedFloorFile::io(path, source);
+    if !env.storage.exists(path).map_err(failed)? {
+        return Ok(Ok(None));
     }
-    let bytes = env
-        .storage
-        .read(path)
-        .map_err(|error| format!("could not be read: {error}"))?;
+    let bytes = env.storage.read(path).map_err(failed)?;
     let best = (0..2)
         .filter_map(|slot| Some((read_frame(&bytes, slot)?, slot)))
         .max();
-    match best {
+    Ok(match best {
         Some((floor, slot)) => Ok(Some((floor, slot))),
         None => Err(format!(
             "holds no readable floor frame in its {} bytes",
             bytes.len()
         )),
-    }
+    })
 }
 
 /// One slot's floor, or `None` for any shape that cannot be trusted: short,
@@ -325,7 +323,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn open(dir: &TempDir) -> CommittedFloorFile {
-        CommittedFloorFile::open(dir.path().join("committed-floor"))
+        CommittedFloorFile::open(dir.path().join("committed-floor")).unwrap()
     }
 
     fn reseal(bytes: &mut [u8]) {
@@ -385,7 +383,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("committed-floor");
         {
-            let mut file = CommittedFloorFile::open(&path);
+            let mut file = CommittedFloorFile::open(&path).unwrap();
             file.save(5).unwrap();
             file.save(9).unwrap();
         }
@@ -397,7 +395,7 @@ mod tests {
             damaged[index] ^= 0xff;
             std::fs::write(&path, &damaged).unwrap();
             assert_eq!(
-                CommittedFloorFile::open(&path).floor(),
+                CommittedFloorFile::open(&path).unwrap().floor(),
                 9,
                 "a flip at byte {index} damaged only slot 0; slot 1's floor must answer"
             );
@@ -407,7 +405,7 @@ mod tests {
             damaged[index] ^= 0xff;
             std::fs::write(&path, &damaged).unwrap();
             assert_eq!(
-                CommittedFloorFile::open(&path).floor(),
+                CommittedFloorFile::open(&path).unwrap().floor(),
                 5,
                 "a flip at byte {index} tore the newer frame; the crash that tears a frame \
                  is exactly the restart the floor must survive, so the previous floor \
@@ -425,7 +423,7 @@ mod tests {
     fn only_a_file_with_no_valid_frame_reads_as_absent_never_as_garbage() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("committed-floor");
-        CommittedFloorFile::open(&path).save(7).unwrap();
+        CommittedFloorFile::open(&path).unwrap().save(7).unwrap();
         let pristine = std::fs::read(&path).unwrap();
         assert_eq!(
             pristine.len(),
@@ -438,7 +436,7 @@ mod tests {
             damaged[index] ^= 0xff;
             std::fs::write(&path, &damaged).unwrap();
             assert_eq!(
-                CommittedFloorFile::open(&path).floor(),
+                CommittedFloorFile::open(&path).unwrap().floor(),
                 0,
                 "a flip at byte {index} killed the only valid frame; absent, never garbage"
             );
@@ -446,7 +444,7 @@ mod tests {
         for length in 0..FRAME_BYTES {
             std::fs::write(&path, &pristine[..length]).unwrap();
             assert_eq!(
-                CommittedFloorFile::open(&path).floor(),
+                CommittedFloorFile::open(&path).unwrap().floor(),
                 0,
                 "a {length}-byte prefix holds no whole frame; torn, not a shorter floor"
             );
@@ -454,7 +452,7 @@ mod tests {
         for length in FRAME_BYTES..FILE_BYTES {
             std::fs::write(&path, &pristine[..length]).unwrap();
             assert_eq!(
-                CommittedFloorFile::open(&path).floor(),
+                CommittedFloorFile::open(&path).unwrap().floor(),
                 7,
                 "a cut at {length} bytes tore only the second slot; the first frame is \
                  whole and must still answer"
@@ -469,7 +467,7 @@ mod tests {
         reseal(&mut foreign[..FRAME_BYTES]);
         std::fs::write(&path, &foreign).unwrap();
         assert_eq!(
-            CommittedFloorFile::open(&path).floor(),
+            CommittedFloorFile::open(&path).unwrap().floor(),
             0,
             "another artifact's bytes must not be read as a floor"
         );
@@ -478,7 +476,7 @@ mod tests {
         reseal(&mut future[..FRAME_BYTES]);
         std::fs::write(&path, &future).unwrap();
         assert_eq!(
-            CommittedFloorFile::open(&path).floor(),
+            CommittedFloorFile::open(&path).unwrap().floor(),
             0,
             "a future version's meaning of these bytes is unknown; guessing could invent a floor"
         );
@@ -492,12 +490,12 @@ mod tests {
     fn a_tail_beyond_the_format_is_ignored_and_trimmed_by_the_next_save() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("committed-floor");
-        CommittedFloorFile::open(&path).save(7).unwrap();
+        CommittedFloorFile::open(&path).unwrap().save(7).unwrap();
         let mut longer = std::fs::read(&path).unwrap();
         longer.extend_from_slice(&[0xEE; 8]);
         std::fs::write(&path, &longer).unwrap();
 
-        let mut file = CommittedFloorFile::open(&path);
+        let mut file = CommittedFloorFile::open(&path).unwrap();
         assert_eq!(
             file.floor(),
             7,
@@ -509,6 +507,6 @@ mod tests {
             FILE_BYTES,
             "the stale tail must be gone after a save"
         );
-        assert_eq!(CommittedFloorFile::open(&path).floor(), 11);
+        assert_eq!(CommittedFloorFile::open(&path).unwrap().floor(), 11);
     }
 }

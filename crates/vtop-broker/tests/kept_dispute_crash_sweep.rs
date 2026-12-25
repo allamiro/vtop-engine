@@ -130,7 +130,7 @@ fn candidate_history() -> [EpochStart; 2] {
 fn open_replica(env: &Env, meta: &MetaFencingEpoch) -> Option<Arc<InProcessFollower>> {
     let segment = SegmentSet::open_in(env, DIR).ok()??;
     let producer_epochs = ProducerEpochJournal::open_in(env, path("epochs")).ok()?;
-    let floor = CommittedFloorFile::open_in(env, path("committed-floor"));
+    let floor = CommittedFloorFile::open_in(env, path("committed-floor")).ok()?;
     let node = Arc::new(
         InProcessFollower::new(
             FOLLOWER,
@@ -175,7 +175,7 @@ fn fixture() -> SimDiskState {
     node.set_fencing_epoch_journal(
         FencingEpochJournal::open_in(&env, path("fencing-epochs")).expect("epoch journal"),
     );
-    node.set_committed_floor(CommittedFloorFile::open_in(&env, path("committed-floor")));
+    node.set_committed_floor(CommittedFloorFile::open_in(&env, path("committed-floor")).unwrap());
     for offset in 0..HELD {
         node.apply_append(&append_request(OLD_EPOCH, OLD_LEADER, offset))
             .expect("fixture append");
@@ -441,6 +441,7 @@ fn a_stale_record_whose_clear_fails_at_open_keeps_the_replica_from_acking_past_i
         assert_eq!((outcome.truncated_records, outcome.next_offset), (0, HELD));
         drop(node);
         CommittedFloorFile::open_in(&env, path("committed-floor"))
+            .unwrap()
             .save(7)
             .expect("the mark moves past the record's start");
         sim.snapshot()

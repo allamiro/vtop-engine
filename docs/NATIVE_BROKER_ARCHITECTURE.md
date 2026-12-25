@@ -433,7 +433,9 @@ asymmetry is deliberate: a floor recovered too low merely weakens the guard to
 its pre-persistence behavior, while too high is prevented by construction —
 only values already clamped to the replica's own durable committed offset are
 ever written, so the recovered floor never exceeds what the replica durably
-holds. Saves alternate between two independently checksummed frames, writing
+holds. A sidecar that the disk fails to read stops the start (#727): what it says
+is still there.
+Saves alternate between two independently checksummed frames, writing
 only the one not holding the newest durable floor — so a torn write costs the
 frame being written, never the protection already earned, and a frame that
 fails its checksum is ignored rather than misread.
