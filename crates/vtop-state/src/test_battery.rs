@@ -109,6 +109,7 @@ pub async fn run_all(store: &dyn StateStore) {
     reads_a_row_or_a_page_at_a_time_give_the_whole_list(store).await;
     a_filter_gives_the_ids_of_the_rows_that_pass_it(store).await;
     the_newest_object_uris_are_the_committed_ones_of_a_bucket(store).await;
+    the_open_rows_of_one_source_are_all_that_are_not_terminal(store).await;
     // Last: it claims every claimable row on the shared store.
     a_superseded_row_is_terminal_and_never_recovery_work(store).await;
 }
@@ -1086,6 +1087,62 @@ pub async fn verification_class_after_restart(store: &dyn StateStore) {
 
 /// Claims `id` again after REPLAY_REQUIRED released this handle's claim on
 /// it, as recovery does.
+/// A row in each state a row can be in, of two sources: the open ones of one
+/// source are listed, and no others.
+async fn the_open_rows_of_one_source_are_all_that_are_not_terminal(store: &dyn StateStore) {
+    let mut reached = vec![BatchState::Batching];
+    reached.extend(LEGAL_WALK);
+    reached.extend([
+        BatchState::Failed,
+        BatchState::ReplayRequired,
+        BatchState::Superseded,
+    ]);
+    let of = [
+        (SourceType::File, "open-file"),
+        (SourceType::Kafka, "open-topic"),
+    ];
+    for (source_type, name) in &of {
+        for state in &reached {
+            let mut rec = sample_record(&format!("{name}-{state}"));
+            rec.source_type = source_type.clone();
+            store.save_batch_state(&rec).await.unwrap();
+            let walk: Vec<BatchState> = match LEGAL_WALK.iter().position(|s| s == state) {
+                Some(last) => LEGAL_WALK[..=last].to_vec(),
+                None if *state == BatchState::Batching => Vec::new(),
+                None if *state == BatchState::Failed => vec![BatchState::Failed],
+                None => vec![BatchState::Failed, BatchState::ReplayRequired],
+            };
+            for next in walk {
+                let patch = BatchPatch::default();
+                let written = store.update_batch_state(&rec.batch_id, next, &patch).await;
+                written.unwrap();
+            }
+        }
+    }
+    claim_again(store, "open-file-superseded").await;
+    for (_, name) in &of {
+        let (id, patch) = (format!("{name}-superseded"), BatchPatch::default());
+        let written = store.update_batch_state(&id, BatchState::Superseded, &patch);
+        written.await.unwrap();
+    }
+    for (source_type, name) in of {
+        let mut want: Vec<String> = reached
+            .iter()
+            .filter(|state| !state.is_terminal())
+            .map(|state| format!("{name}-{state}"))
+            .collect();
+        want.sort();
+        let rows = store.list_incomplete_batches_of(source_type.clone()).await;
+        let rows = rows.unwrap();
+        assert!(rows.iter().all(|row| row.source_type == source_type));
+        let ids = rows.into_iter().map(|row| row.batch_id);
+        let mut got: Vec<String> = ids.filter(|id| id.starts_with("open-")).collect();
+        got.sort();
+        assert_eq!(got, want);
+        assert_eq!(got.len(), 9);
+    }
+}
+
 async fn claim_again(store: &dyn StateStore, id: &str) {
     let claimed = store
         .claim_incomplete_batches(

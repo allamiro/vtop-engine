@@ -627,6 +627,18 @@ pub trait StateStore: Send + Sync {
     /// (`SOURCE_COMMITTED`, `SUPERSEDED`) — the recovery work-list.
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
 
+    /// Those of [`Self::list_incomplete_batches`] that are of `source_type`,
+    /// read through the index of the states: the running engine asks for them
+    /// again and again, and almost every row of a long ledger is committed.
+    ///
+    /// The two terminal states are left out by value. So a state that is added
+    /// later is listed, and a row in a state this release does not know is an
+    /// error, not a row that nobody hears of.
+    async fn list_incomplete_batches_of(
+        &self,
+        source_type: SourceType,
+    ) -> Result<Vec<BatchRecord>, VtopError>;
+
     /// Batches in the `FAILED` terminal state.
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
 
@@ -937,6 +949,12 @@ mod tests {
         }
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_incomplete_batches().await
+        }
+        async fn list_incomplete_batches_of(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.list_incomplete_batches_of(source_type).await
         }
         async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_failed_batches().await
