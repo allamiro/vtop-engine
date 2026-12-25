@@ -2736,7 +2736,9 @@ impl FileSource {
     }
 
     /// The files whose delete waits only for the store's answer about their
-    /// archive, at most `limit`, the one that has waited longest first.
+    /// archive, at most `limit`, the one that has waited longest first. One with
+    /// a range that is still to be archived ([`Self::keep_for_range`]) waits for
+    /// that first.
     pub fn archives_to_ask(&self, limit: usize) -> Vec<ArchiveQuestion> {
         if !self.delete_after_commit {
             return Vec::new();
@@ -2755,7 +2757,8 @@ impl FileSource {
                     inode: candidate.inode?,
                     end_byte: candidate.end_byte,
                 };
-                Some((since, question))
+                let waits = self.waits_for_a_range(path, question.inode);
+                (!waits).then_some((since, question))
             })
             .collect();
         due.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
@@ -12726,6 +12729,79 @@ mod tests {
         read_and_commit(&mut fs, &path).await;
         assert!(Path::new(&path).exists(), "deleted on an old answer");
         assert_eq!(fs.archives_to_ask(9), asked, "it is asked again");
+    }
+
+    /// The store has all the ledger names, and says so for an hour. A range of
+    /// the file that failed since is not among it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_does_not_stand_for_a_range_that_failed_since() {
+        for given_up in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.log").to_string_lossy().into_owned();
+            std::fs::write(&path, "one\ntwo\n").unwrap();
+            let row = archived_row(&path).await;
+            let mut fs = restarted_over(&path, &row);
+            the_store_has_all(&mut fs);
+            let marker = |end_byte| ProgressMarker::File {
+                path: path.clone(),
+                inode: row.inode,
+                start_byte: 0,
+                end_byte,
+                file_size: row.size,
+                mtime: row.mtime.clone(),
+                content_fingerprint: row.content.clone(),
+                tail_fingerprint: None,
+                ctime: None,
+                prefix_digest: None,
+            };
+            fs.keep_for_range(&marker(0), &marker(4), given_up);
+            read_and_commit(&mut fs, &path).await;
+            assert!(Path::new(&path).exists(), "given up: {given_up}");
+            assert_eq!(notice(&fs, "bytes 0..4 failed, were given up"), given_up);
+            if !given_up {
+                fs.release_for_range(&marker(0), &marker(4));
+                read_and_commit(&mut fs, &path).await;
+                assert!(!Path::new(&path).exists(), "all of it is archived");
+            }
+        }
+    }
+
+    /// The store is not asked for a file before the range that is read again is
+    /// archived, and then at once. A range that will not be, and one of what was
+    /// at the inode before, do not put the question off.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_store_is_asked_when_no_range_is_to_be_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let row = archived_row(&path).await;
+        let mut fs = restarted_over(&path, &row);
+        let mut range = [0, 4].map(|end| marker_at(&path, 0, end, row.inode));
+        let content_of = |range: &mut [ProgressMarker], page: &[u8]| {
+            for marker in range {
+                if let ProgressMarker::File {
+                    content_fingerprint,
+                    ..
+                } = marker
+                {
+                    *content_fingerprint = ContentFingerprint::of(page);
+                }
+            }
+        };
+        for (page, given_up, is_asked) in [
+            (&b"one\ntwo\n"[..], false, false),
+            (&b"one\n"[..], false, false),
+            (&b"one\ntwo\n"[..], true, true),
+            (&b"other\n"[..], false, true),
+        ] {
+            content_of(&mut range, page);
+            fs.keep_for_range(&range[0], &range[1], given_up);
+            assert_eq!(fs.archives_to_ask(9).len(), usize::from(is_asked));
+            fs.release_for_range(&range[0], &range[1]);
+            assert_eq!(fs.archives_to_ask(9).len(), 1, "it is archived");
+        }
     }
 
     /// A store that never gives an answer is asked less and less.
