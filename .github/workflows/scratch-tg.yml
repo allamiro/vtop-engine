@@ -1,0 +1,93 @@
+name: kafka topic gone (throwaway)
+on:
+  push:
+    branches: [scratch/topic-gone]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  docs:
+    name: the documentation builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --require-hashes -r docs/requirements.txt
+      - run: python scripts/check-docs-yaml.py
+      - env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: mkdocs build --strict --site-dir site
+  unit:
+    name: vtop-adapters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all && git --no-pager diff --exit-code
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-adapters -p vtop-core --features vtop-adapters/kafka --all-targets --locked -- -D warnings && cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-adapters --features kafka --locked --no-fail-fast
+  kafka:
+    name: Kafka source regression suite (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo clippy -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored
+      - name: the every-source table, files and spools
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --lib --locked -- source_matrix 2>&1 | tee table.log
+          grep -q '^test result: ok' table.log
+      - name: the new tests without the call that takes in the list
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/for _ in 0..self.topics.listed(&live) {/for _ in 0..0 {/' crates/vtop-adapters/src/kafka_source.rs
+          test "$(git diff --numstat | wc -l)" = 1
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-fail-fast -- --ignored a_start_names 2>&1 | tee without.log || true
+          grep -E '^test a_start_names.* FAILED$' without.log
+          cargo test --locked -p vtop-adapters --features kafka --lib a_topic_of_the_ledger 2>&1 | tee without.log || true
+          grep -E 'a_topic_of_the_ledger.* FAILED$' without.log
+  rules:
+    name: alert rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PROMETHEUS_IMAGE: prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2 # v3.15.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: cmp observability/prometheus/vtop-rules.yaml helm/vtop/files/vtop-rules.yaml
+      - run: docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /rules --entrypoint promtool "$PROMETHEUS_IMAGE" check rules vtop-rules.yaml
+      - run: docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /rules --entrypoint promtool "$PROMETHEUS_IMAGE" test rules tests/vtop-rules.test.yaml
