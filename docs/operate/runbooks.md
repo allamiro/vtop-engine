@@ -1205,7 +1205,9 @@ keep or discard the wrong records. It has one of these causes:
   cannot tell what a replica marked earlier missed, so the mark stays.
 - **The journal refused an entry**: the range has changed leader more often
   than a journal holds (4,096 times), or the entry contradicts the ones before
-  it.
+  it. Every replica counts the same changes, so the first case breaks all of
+  them at once, and no leader is left to repair from: go to
+  [VtopJournalNearlyFull](#vtopjournalnearlyfull).
 - **The log moved while a write was waiting.** Nothing appends then, so
   this means files were changed by hand or by another process.
 
@@ -1624,6 +1626,96 @@ rolling restart that waits for each takeover stays quiet.
 **When it clears by itself.** As soon as a replica leads and may serve. It also
 clears when the last replica goes down.
 
+## VtopJournalNearlyFull
+
+**What it means.** Each replica of a range keeps two journals that have a limit.
+Nothing shortens them today, not even a restart. One is more than three quarters
+full. `journal` says which:
+
+| `journal` | File in `data_dir` | An entry for | Limit | Full after |
+|---|---|---|---|---|
+| `epoch_history` | `fencing-epochs` | every change of leader, and every refused attempt to lead | 4,096 | 11 years at one a day, 42 days at four an hour |
+| `producer_epochs` | `epochs` | every producer that starts, and every new epoch of one | 1,198,372 (64 MiB) | 2 years at one a minute, 14 days at one a second |
+
+A Kafka client with `enable.idempotence=true`, the default of the Java client, is a
+new producer each time it starts. The replicas of a range record the same, so
+they reach a limit at about the same time.
+
+**What the node already did.** Nothing. The range works normally until the limit.
+
+**What happens at the limit.**
+
+- `epoch_history`: the range works on until its next change of leader. That
+  change marks the history broken on every replica that is up. The range then has
+  no leader and takes no writes and no reads, and it does not recover by itself.
+  [VtopEpochHistoryBroken](#vtopepochhistorybroken) and
+  [VtopRangeWithoutLeader](#vtoprangewithoutleader) page. The records are still
+  on the disks.
+- `producer_epochs`: producers that the journal knows go on. Every new one is
+  refused with a storage error, and trying again does not help. The text has
+  `reached its explicit size ceiling`; a Kafka client sees a timeout. A new leader needs an entry too: on a range
+  with `segment_format: v2` it cannot publish its first record, so reads stop with
+  the next change of leader
+  ([VtopPromotionBoundaryStuck](#vtoppromotionboundarystuck)).
+
+**What to check.** How fast it grows, and so how long you have:
+`delta(vtop_broker_journal_fill_ratio[7d])`. For `epoch_history` look at
+[VtopFencingEpochChurn](#vtopfencingepochchurn) and at planned restarts: each
+restart of a leader costs an entry. For `producer_epochs` look for clients that
+start again and again, one producer for each message or job above all.
+
+**What to do about `epoch_history`.**
+
+1. Stop what changes the leader. If nothing does, the remaining quarter is 1,024
+   changes.
+2. Move to a new topic before the limit: its range starts with an empty history.
+   Let the producers write there, let the consumers finish the old topic, then
+   retire it. A repair does not help: it copies the history with the records.
+
+If the limit has been reached and the range has no leader, there is one way back,
+and it is a last resort. It makes the log of one replica the history of the range,
+and **every record that this replica does not hold is lost**. It was tested on
+simulated disks in one process, not on a cluster. Ask for help first if you can.
+
+1. Note each replica's offset (`vtopctl node status`) and choose the one that
+   holds the most.
+2. Stop every data node of the range, and keep a copy of every `data_dir`.
+3. In the `data_dir` of the chosen replica only, move away every file whose name
+   begins with `fencing-epochs`. This is the one case for it. Never do it to a
+   history that is broken for another reason.
+4. Start the nodes, and name the replica with `vtopctl node promote-unproven`.
+   [Promote a range whose lineage cannot be proven](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)
+   has the command and what it can lose. Without step 3 the command gives the
+   range a leader whose history is still broken, and the next change of leader
+   fails again.
+5. Rebuild every other replica from it with `vtopctl node repair`, one at a time,
+   as that section says. They have the new, short history then.
+
+**What to do about `producer_epochs`.**
+
+1. Make the clients keep their producers instead of starting new ones. A Kafka
+   producer with `enable.idempotence=false` adds no entry, but its retries can
+   write a record twice.
+2. Rebuild the replicas one at a time, before the limit. `vtopctl node repair`
+   copies the log and not this journal, so a rebuilt replica starts with an empty
+   one. Rebuild the followers first: stop one, then go on as in
+   [a replica's disk was lost](lost-replica-disk.md#when-a-replicas-disk-is-lost-steps)
+   from step 2 on, and wait until each has caught up. Then restart the leader's
+   node, so that a rebuilt replica leads, and rebuild the old leader last.
+
+   What this costs: the journal is what refuses a producer session that a newer
+   one has replaced. A rebuilt replica knows only the sessions it finds in its
+   log. On a range with `segment_format: v1` (the default) a rebuilt leader also
+   cannot send records from before its rebuild to a follower that lacks them:
+   that follower has to be rebuilt as well.
+
+If the limit has been reached already, do the same, and do not change the leader
+before a majority is rebuilt. These steps follow from the code and from tests of its
+parts. They have not been rehearsed on a cluster.
+
+**When it is safe to ignore.** If the topic is retired before the limit, at the
+rate you measured.
+
 ## VtopReplicaSetMismatch
 
 **What it means.** For an hour the replica set in this node's configuration
@@ -1723,9 +1815,10 @@ does: in the seven-day soak that was about 4 an hour with a fault injected
 every hour, and 565 an hour once no replica could lead.
 
 **Why it cannot wait.** Every epoch adds an entry to the epoch history of each
-live replica, which holds 4,096. The next one marks the history broken, and that
-replica is shut out until it is repaired. At the soak's rate a healthy
-replica lasts about 7 hours. Every epoch also adds a record to the metadata
+live replica, which holds 4,096. The next one marks the history broken, on every
+live replica at once, and the range has no leader from then on
+([VtopJournalNearlyFull](#vtopjournalnearlyfull)). At the soak's rate a new range
+gets there in about 7 hours. Every epoch also adds a record to the metadata
 state ([VtopMetaStateGrowing](#vtopmetastategrowing)).
 
 **What the node already did.** A refused epoch serves nothing, and each new

@@ -31,6 +31,7 @@ pub mod version;
 #[cfg(test)]
 mod fence_race_tests;
 
+use crate::journal_fill::JournalFill;
 use crate::log_health::{LogFailing, LogHealth, LogRole};
 use crate::{
     storage_producer_id, BrokerError, BrokerResult, MetaFencingEpoch, MetaLeaseState,
@@ -445,6 +446,8 @@ pub struct InProcessFollower {
     retention_stats: crate::retention_stats::RetentionStats,
     /// Whether the log can be written.
     log_health: LogHealth,
+    /// Counted by the producer epoch journal, read without its lock.
+    producer_epoch_entries: Arc<AtomicU64>,
     state: Mutex<FollowerState>,
     /// The offset of a cut that failed and left the range closed, or
     /// [`NO_CUT_OWED`]: see [`Self::finish_owed_cut`].
@@ -602,6 +605,7 @@ impl InProcessFollower {
             retention_max_total_bytes: std::sync::atomic::AtomicU64::new(0),
             retention_stats: Default::default(),
             log_health: LogHealth::new(LogRole::Follower, producer_epochs.refusing()),
+            producer_epoch_entries: producer_epochs.entries(),
             state: Mutex::new(FollowerState {
                 segment,
                 producer_epochs,
@@ -1949,6 +1953,15 @@ impl InProcessFollower {
     /// `vtop_broker_log_failing`. Never blocks.
     pub fn log_failing(&self) -> LogFailing {
         self.log_health.failing()
+    }
+
+    /// How full this replica's epoch history and producer epoch journal are.
+    /// Exported as `vtop_broker_journal_fill_ratio`. Never blocks.
+    pub fn journal_fill(&self) -> JournalFill {
+        JournalFill::of(
+            self.fencing_epoch_history_broken.entries(),
+            self.producer_epoch_entries.load(Ordering::SeqCst),
+        )
     }
 
     /// The operator message the break was reported with, if it is broken.

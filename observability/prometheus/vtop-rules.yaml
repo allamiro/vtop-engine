@@ -75,6 +75,8 @@
 #   no_leader_hold               2m       VtopRangeWithoutLeader
 #   refusals_window              5m       VtopPromotionsRefused (a refusal in this window...)
 #   refusals_hold                10m      VtopPromotionsRefused (...at every check for this long)
+#   journal_fill                 0.75     VtopJournalNearlyFull
+#   journal_fill_hold            15m      VtopJournalNearlyFull
 #   epoch_churn_window           1h       VtopFencingEpochChurn
 #   epoch_churn_epochs           30       VtopFencingEpochChurn (more than this many new epochs in it...)
 #   epoch_churn_hold             5m       VtopFencingEpochChurn (...held this long)
@@ -920,6 +922,23 @@ groups:
           summary: "Range {{ $labels.range }} ({{ $labels.topic }}) went through more than 30 fencing epochs in an hour"
           description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; a replica that reaches that is shut out until it is repaired. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfencingepochchurn"
+
+      # The two journals of a range that have a limit and that nothing shortens:
+      # the epoch history (an entry for each change of leader, 4,096 at most)
+      # and the producer epoch journal (one for each producer that starts,
+      # about 1.2 million). The replicas record the same, so they reach the
+      # limit together, and one alert for the range is enough. The way out
+      # takes planning, so it must come long before.
+      - alert: VtopJournalNearlyFull
+        expr: |
+          max by (job, namespace, topic, range, journal) (vtop_broker_journal_fill_ratio) > 0.75
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The {{ $labels.journal }} journal of range {{ $labels.range }} ({{ $labels.topic }}) is {{ $value | humanizePercentage }} full"
+          description: "Nothing shortens this journal, and all replicas of the range reach its limit at about the same time. epoch_history grows with every change of leader: once it is full, the next change leaves the range without a leader, and it does not recover by itself. producer_epochs grows with every producer that starts: once it is full, new producers are refused, and the next change of leader can stop the reads too. Look at how fast it grows, stop what makes it grow, and plan the steps in the runbook now, while the range works."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopjournalnearlyfull"
 
       # A replica configured with another replica set than the one metadata
       # recorded refuses to lead (#553). While another replica leads, nothing
