@@ -55,6 +55,7 @@ action that takes it), and add the fixture and the matrix cell it needs
 - [ ] Builds on the MSRV (`rust-version` in `Cargo.toml`), if dependencies or language features changed
 - [ ] `scripts/check-naming.sh`, plus the shell, workflow or Helm checks in CONTRIBUTING.md if those files changed
 - [ ] No assertion, timeout or check weakened to get a pass; a corrected assertion is explained in the commit message
+- [ ] A change to how a source is read, handed back, bounded or replayed: checked for files, whole files, syslog spools and Kafka, with its row in `source_matrix.rs` (CONTRIBUTING.md, "Check every source")
 - [ ] No AI co-author trailer or "generated with" line in any commit
 - [ ] Use of an LLM is disclosed below, per CONTRIBUTING.md
 - [ ] Security impact considered (docs/SECURITY_MODEL.md); an undisclosed vulnerability goes through a private advisory, not this PR

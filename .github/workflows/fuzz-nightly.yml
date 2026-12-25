@@ -318,12 +318,23 @@ jobs:
   # that falls back under its threshold fails the night and lists the mutants
   # the tests missed.
   #
-  # The legs take up to two hours (vtop-adapters measured 110 minutes); the
-  # budget leaves room for a slow runner, which the old 120 minutes did not:
-  # four of the first six nights cancelled a leg part-way, and a cancelled run
-  # has no score at all.
+  # A leg cancelled at its limit has no score at all, so a leg is cut up
+  # before it comes near it. The vtop-adapters files were one leg until it ran
+  # into 200 minutes on 2026-12-21 and 2026-12-23. file_source.rs now runs as
+  # shards (cargo-mutants --shard k/n), and the job mutants-file-source scores
+  # them together: that is what a leg's `gated_by` names. round-robin, because
+  # mutants that hang until the timeout lie next to each other in the file and
+  # would all fall into one slice.
+  #
+  # To cut file_source.rs into more shards, add a leg and change the n of
+  # every one. Forgetting one cannot pass: the gate refuses unless every
+  # mutant of the file was tested exactly once.
+  #
+  # Run 51501188769: with three shards the jobs took 206, 132 and 149
+  # minutes. With five (run 51542567041) they took 78 to 122 minutes, setup
+  # included. Keep the 200-minute job limit.
   mutants:
-    name: mutation (${{ matrix.gate && 'gated' || 'report only' }}) ${{ matrix.package }}
+    name: mutation (${{ matrix.gate && 'gated' || matrix.gated_by && 'shard' || 'report only' }}) ${{ matrix.leg || matrix.package }}
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     if: github.event_name != 'workflow_dispatch' || inputs.mutation
@@ -344,13 +355,68 @@ jobs:
           # Gated: each file's score after the tests of #729 (continuity.rs
           # 79 of 82 = 0.963, rotated.rs 33 of 34 = 0.971, file_source.rs 497
           # of 510 = 0.975; the nightly measured 0.759, 0.765 and 0.741),
-          # minus 5 points, rounded down.
+          # minus 5 points, rounded down. file_source.rs's threshold is in the
+          # job mutants-file-source: a shard has only a part of its score.
           - package: vtop-adapters
-            files: crates/vtop-adapters/src/continuity.rs crates/vtop-adapters/src/rotated.rs crates/vtop-adapters/src/file_source.rs
+            leg: vtop-adapters-continuity
+            files: crates/vtop-adapters/src/continuity.rs crates/vtop-adapters/src/rotated.rs
             gate: >-
               crates/vtop-adapters/src/continuity.rs=0.91
               crates/vtop-adapters/src/rotated.rs=0.92
-              crates/vtop-adapters/src/file_source.rs=0.92
+          - package: vtop-adapters
+            leg: vtop-adapters-file-source-0
+            shard: 0/5
+            gated_by: mutants-file-source
+            files: crates/vtop-adapters/src/file_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-file-source-1
+            shard: 1/5
+            gated_by: mutants-file-source
+            files: crates/vtop-adapters/src/file_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-file-source-2
+            shard: 2/5
+            gated_by: mutants-file-source
+            files: crates/vtop-adapters/src/file_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-file-source-3
+            shard: 3/5
+            gated_by: mutants-file-source
+            files: crates/vtop-adapters/src/file_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-file-source-4
+            shard: 4/5
+            gated_by: mutants-file-source
+            files: crates/vtop-adapters/src/file_source.rs
+          # The other two sources. Report only: neither has a gate yet, and
+          # what the Kafka source does against a broker is tested in ci.yml's
+          # kafka-integration job, not here. Without its feature the Kafka
+          # source is not compiled, and every mutant of it would survive. Its
+          # 835 mutants take about 33 s each, build and tests: close to eight
+          # hours, so four jobs share them.
+          - package: vtop-adapters
+            leg: vtop-adapters-spool
+            files: crates/vtop-adapters/src/syslog_spool_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-kafka-0
+            features: kafka
+            shard: 0/4
+            files: crates/vtop-adapters/src/kafka_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-kafka-1
+            features: kafka
+            shard: 1/4
+            files: crates/vtop-adapters/src/kafka_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-kafka-2
+            features: kafka
+            shard: 2/4
+            files: crates/vtop-adapters/src/kafka_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-kafka-3
+            features: kafka
+            shard: 3/4
+            files: crates/vtop-adapters/src/kafka_source.rs
           # Recovery: the ledger's claims, fences and the store's recovery
           # reads. Gated: each file's score after the tests of #729 (fence.rs
           # 36 of 38 = 0.947, sqlite_store.rs 67 of 71 = 0.944, store.rs 13
@@ -364,11 +430,16 @@ jobs:
     env:
       PACKAGE: ${{ matrix.package }}
       FILES: ${{ matrix.files }}
+      FEATURES: ${{ matrix.features }}
+      SHARD: ${{ matrix.shard }}
       GATE: ${{ matrix.gate }}
+      GATED_BY: ${{ matrix.gated_by }}
+      LEG: ${{ matrix.leg || matrix.package }}
       # A pull request that changes this file runs a gated leg in full, so
       # the gate is proven on the PR head; a report-only leg only lists its
-      # mutants there (two hours would prove nothing the listing does not).
-      RUN_IN_FULL: ${{ github.event_name != 'pull_request' || matrix.gate != '' }}
+      # mutants there and builds its tests.
+      # A leg with `gated_by` is gated, by that job.
+      RUN_IN_FULL: ${{ github.event_name != 'pull_request' || matrix.gate != '' || matrix.gated_by != '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -378,7 +449,6 @@ jobs:
         with:
           tool: cargo-mutants
       - name: Install librdkafka build dependencies
-        if: env.RUN_IN_FULL == 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -386,11 +456,14 @@ jobs:
       - name: Build the --file and --file-min-score arguments
         id: args
         run: |
-          args=""
+          scope="${FEATURES:+--features $FEATURES}"
           for f in $FILES; do
             test -f "$f" || { echo "::error::$f does not exist; update the mutation scope"; exit 1; }
-            args="$args --file $f"
+            scope="$scope --file $f"
           done
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          args="$scope ${SHARD:+--shard $SHARD}"
+          if [ -n "$GATED_BY" ]; then args="$args --sharding round-robin"; fi
           echo "args=$args" >> "$GITHUB_OUTPUT"
           # Every gated file must be in the scope: a threshold on a file that
           # is not mutated would gate nothing.
@@ -415,6 +488,10 @@ jobs:
           count=$(wc -l < /tmp/mutants.txt)
           echo "$count mutant(s) in scope for $PACKAGE" | tee -a "$GITHUB_STEP_SUMMARY"
           test "$count" -gt 0
+      # And the tests a mutant has to survive build with the leg's features.
+      - name: Build the leg's tests (pull request)
+        if: env.RUN_IN_FULL != 'true'
+        run: cargo test --package "$PACKAGE" ${FEATURES:+--features "$FEATURES"} --no-run
       - name: Run cargo-mutants
         if: env.RUN_IN_FULL == 'true'
         env:
@@ -423,6 +500,17 @@ jobs:
           # shellcheck disable=SC2086
           cargo mutants --package "$PACKAGE" $ARGS \
             --timeout 300 --no-shuffle | tail -40 || true
+      # The mutants of all the shards together: what the gate over them
+      # compares the outcomes with. No colors, which CARGO_TERM_COLOR would
+      # put into the names.
+      - name: List the mutants of every shard
+        if: env.GATED_BY != ''
+        env:
+          SCOPE: ${{ steps.args.outputs.scope }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo mutants --package "$PACKAGE" $SCOPE --colors never --list > mutants.out/all-mutants.txt
+          echo "$(wc -l < mutants.out/all-mutants.txt) mutant(s) in all the shards"
       # The script decides, not cargo-mutants' exit code: it refuses a run
       # that is not evidence (no end time, a failed baseline, a gated file
       # with no viable mutant) and names every survivor.
@@ -435,21 +523,52 @@ jobs:
             # shellcheck disable=SC2086
             python3 scripts/mutants-gate.py $GATE_ARGS \
               --outcomes mutants.out/outcomes.json \
-              --title "Mutation testing (gated): $PACKAGE" \
+              --title "Mutation testing (gated): $LEG" \
               --summary "$GITHUB_STEP_SUMMARY"
           else
+            kind="report only"
+            if [ -n "$GATED_BY" ]; then kind="shard $SHARD, gated by $GATED_BY"; fi
             python3 scripts/mutants-gate.py --report-only \
               --outcomes mutants.out/outcomes.json \
-              --title "Mutation testing (report only): $PACKAGE" \
+              --title "Mutation testing ($kind): $LEG" \
               --summary "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && env.RUN_IN_FULL == 'true'
         with:
-          name: mutants-${{ matrix.package }}-${{ github.run_id }}
+          name: mutants-${{ matrix.leg || matrix.package }}-${{ github.run_id }}
           path: |
             mutants.out/outcomes.json
+            mutants.out/all-mutants.txt
             mutants.out/missed.txt
             mutants.out/timeout.txt
           if-no-files-found: ignore
           retention-days: 30
+
+  # The gate on file_source.rs, over all its shards: the same threshold on the
+  # same score as when the file was one leg. It runs when another leg failed
+  # too, and refuses when a shard left no finished outcomes or a mutant of the
+  # file was not tested.
+  mutants-file-source:
+    name: mutation (gated) vtop-adapters-file-source
+    needs: mutants
+    if: ${{ !cancelled() && (github.event_name != 'workflow_dispatch' || inputs.mutation) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-vtop-adapters-file-source-*-${{ github.run_id }}
+          path: shards
+      - name: Gate the score over all the shards
+        run: |
+          outcomes=""
+          for f in shards/*/outcomes.json; do outcomes="$outcomes --outcomes $f"; done
+          lists=(shards/*/all-mutants.txt)
+          # shellcheck disable=SC2086
+          python3 scripts/mutants-gate.py $outcomes \
+            --all-mutants "${lists[0]}" \
+            --file-min-score crates/vtop-adapters/src/file_source.rs=0.92 \
+            --title "Mutation testing (gated): vtop-adapters-file-source" \
+            --summary "$GITHUB_STEP_SUMMARY"

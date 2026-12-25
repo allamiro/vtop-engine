@@ -226,6 +226,15 @@ class FileThresholdTest(unittest.TestCase):
     def three_of_four(self, path):
         return [mutant(path, n, "CaughtMutant") for n in range(3)] + [mutant(path, 9, "MissedMutant")]
 
+    def test_a_rounded_score_does_not_appear_to_meet_the_gate(self):
+        # The first full run across shards caught 834 of 907 viable mutants.
+        entries = [mutant(FENCE, n, "CaughtMutant" if n < 834 else "MissedMutant") for n in range(907)]
+        for flag, limit in (("--file-min-score", f"{FENCE}=0.92"), ("--min-score", "0.92")):
+            run = GateRun(outcomes(baseline(), *entries), flag, limit)
+            self.assertEqual(run.code, 1)
+            self.assertIn("0.9195", run.summary)
+            self.assertIn("0.9195", run.out.splitlines()[-1])
+
     def test_every_file_at_or_above_its_threshold_passes(self):
         run = GateRun(
             outcomes(baseline(), *self.three_of_four(FENCE), mutant(STORE, 1, "CaughtMutant")),
@@ -297,6 +306,101 @@ class FileThresholdTest(unittest.TestCase):
             "--file-min-score", f"{FENCE}=0.80",
         )
         self.assertEqual(run.code, 0, run.out)
+
+
+SOURCE = "crates/vtop-adapters/src/file_source.rs"
+
+
+class ShardedRunTest(unittest.TestCase):
+    """Several --outcomes: one campaign cut up with cargo-mutants' --shard.
+    A file is gated on its score over all the shards, and only when every
+    mutant of the unsharded list was tested, once."""
+
+    def shard(self, *numbered, finished=True, base="Success"):
+        entries = [mutant(SOURCE, n, summary, name=f"{SOURCE}:{n}:5: m") for n, summary in numbered]
+        return outcomes(baseline(base), *entries, finished=finished)
+
+    def gate(self, shards, listed, *args, threshold="0.75"):
+        """Run the script on these shards; None is a shard whose file is missing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            command = [sys.executable, str(SCRIPT), "--file-min-score", f"{SOURCE}={threshold}", *args]
+            for index, document in enumerate(shards):
+                path = pathlib.Path(tmp) / f"shard-{index}.json"
+                if document is not None:
+                    path.write_text(json.dumps(document))
+                command += ["--outcomes", str(path)]
+            if listed is not None:
+                names = pathlib.Path(tmp) / "all-mutants.txt"
+                names.write_text("".join(f"{SOURCE}:{n}:5: m\n" for n in listed))
+                command += ["--all-mutants", str(names)]
+            proc = subprocess.run(command, capture_output=True, text=True, check=False)
+            return proc.returncode, proc.stdout + proc.stderr
+
+    def weak_and_strong(self):
+        # 1 of 2 caught in the first shard, 2 of 2 in the second: 3 of 4.
+        return [
+            self.shard((1, "CaughtMutant"), (3, "MissedMutant")),
+            self.shard((2, "CaughtMutant"), (4, "CaughtMutant")),
+        ]
+
+    def test_the_file_is_scored_over_all_the_shards(self):
+        code, out = self.gate(self.weak_and_strong(), range(1, 5))
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"file_source\.rs\s+3 caught\s+1 missed.*score 0\.750\s+\(threshold 0\.750\)")
+
+    def test_a_file_below_its_threshold_over_all_the_shards_fails(self):
+        code, out = self.gate(self.weak_and_strong(), range(1, 5), threshold="0.76")
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"{SOURCE} scores 0.750, below its threshold 0.760", out)
+        self.assertIn(f"MissedMutant: {SOURCE}:3:5: m", out)
+
+    def test_a_shard_that_was_not_handed_over_is_refused(self):
+        # What is left scores 1.0; the mutants of the absent shard decide.
+        code, out = self.gate(self.weak_and_strong()[1:], range(1, 5))
+        self.assertEqual(code, 2, out)
+        self.assertIn("2 of the 4 listed mutants have no outcome", out)
+
+    def test_a_shard_whose_file_is_missing_is_refused(self):
+        code, out = self.gate([self.weak_and_strong()[0], None], range(1, 5))
+        self.assertEqual(code, 2, out)
+        self.assertIn("cannot read", out)
+        self.assertIn("shard-1.json", out)
+
+    def test_an_unfinished_shard_is_refused_and_named(self):
+        shards = [self.shard((1, "CaughtMutant")), self.shard((2, "CaughtMutant"), finished=False)]
+        code, out = self.gate(shards, [1, 2])
+        self.assertEqual(code, 2, out)
+        self.assertIn("did not finish", out)
+        self.assertIn("shard-1.json", out)
+
+    def test_a_shard_with_a_failed_baseline_is_refused(self):
+        shards = [self.shard((1, "CaughtMutant")), self.shard((2, "CaughtMutant"), base="Failure")]
+        code, out = self.gate(shards, [1, 2])
+        self.assertEqual(code, 2, out)
+        self.assertIn("baseline", out)
+
+    def test_the_same_shard_twice_is_refused(self):
+        code, out = self.gate([self.shard((1, "CaughtMutant"))] * 2, [1])
+        self.assertEqual(code, 2, out)
+        self.assertIn("more than once", out)
+
+    def test_a_mutant_that_is_not_listed_is_refused(self):
+        code, out = self.gate([self.shard((1, "CaughtMutant")), self.shard((9, "CaughtMutant"))], [1])
+        self.assertEqual(code, 2, out)
+        self.assertIn("not in the list", out)
+
+    def test_several_outcomes_without_the_list_are_refused(self):
+        # Without it nothing shows that a shard is missing.
+        code, out = self.gate(self.weak_and_strong(), None)
+        self.assertEqual(code, 2, out)
+        self.assertIn("--all-mutants", out)
+
+    def test_a_missing_or_empty_list_is_refused(self):
+        code, out = self.gate(self.weak_and_strong(), [])
+        self.assertEqual(code, 2, out)
+        code, out = self.gate(self.weak_and_strong(), None, "--all-mutants", "/nonexistent/all-mutants.txt")
+        self.assertEqual(code, 2, out)
+        self.assertIn("cannot read", out)
 
 
 class LibraryTest(unittest.TestCase):
