@@ -12,8 +12,8 @@
 
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
-    parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
-    VerificationClass,
+    parse_content_fingerprint, unreadable_row, BatchPatch, BatchRecord, CommittedCursor,
+    CommittedKafkaOffset, HeldByAnother, VerificationClass,
 };
 use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
 use async_trait::async_trait;
@@ -1219,6 +1219,32 @@ impl StateStore for SqliteStateStore {
         Ok(ids)
     }
 
+    async fn batches_held_by_others(
+        &self,
+        owner: &str,
+        now: &str,
+    ) -> Result<Vec<HeldByAnother>, VtopError> {
+        let now = crate::store::normalize_rfc3339_utc("now", now)?;
+        let rows = sqlx::query(
+            "SELECT owner, COUNT(*) AS batches, MAX(lease_expires_at) AS lease_until \
+             FROM batches WHERE state NOT IN (?1, ?2) \
+             AND owner <> ?3 AND lease_expires_at > ?4 GROUP BY owner ORDER BY owner",
+        )
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(BatchState::Superseded.as_str())
+        .bind(owner)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let held = rows.into_iter().map(|row| HeldByAnother {
+            owner: row.get("owner"),
+            batches: row.get::<i64, _>("batches").unsigned_abs(),
+            lease_until: row.get("lease_until"),
+        });
+        Ok(held.collect())
+    }
+
     async fn newest_object_uris(
         &self,
         under: Option<&str>,
@@ -2095,8 +2121,14 @@ fn ledger_creation_opts(
     }
 }
 
+/// The row as a record. An error names the row: a start reads every open row
+/// at once, and one that cannot be read ends it.
 fn row_to_record(row: sqlx::sqlite::SqliteRow) -> Result<BatchRecord, VtopError> {
     let batch_id: String = row.get("batch_id");
+    decode_row(&row, batch_id.clone()).map_err(|e| unreadable_row(&batch_id, &e))
+}
+
+fn decode_row(row: &sqlx::sqlite::SqliteRow, batch_id: String) -> Result<BatchRecord, VtopError> {
     let sealed_at = crate::models::sealed_at_column(row.get("sealed_at"), &batch_id);
     let source_type_s: String = row.get("source_type");
     let format_s: String = row.get("format");
@@ -2149,6 +2181,47 @@ mod tests {
                     None => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
                 }
             }
+        }
+    }
+
+    /// A start reads every open row at once, so one damaged row ends it. The
+    /// error has to say which one, for each column that is decoded.
+    #[tokio::test]
+    async fn a_row_that_cannot_be_read_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        for id in ["whole", "damaged"] {
+            let row = test_battery::sample_record(id);
+            store.save_batch_state(&row).await.unwrap();
+        }
+        for (column, value) in [
+            ("progress_start_json", "{"),
+            ("progress_end_json", "null"),
+            ("state", "HALF_DONE"),
+            ("source_type", "pigeon"),
+            ("format", "smoke"),
+        ] {
+            let read = format!("SELECT {column} FROM batches WHERE batch_id = 'damaged'");
+            let was: String = sqlx::query_scalar(sqlx::AssertSqlSafe(read))
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+            let set = format!("UPDATE batches SET {column} = ? WHERE batch_id = 'damaged'");
+            let set = |to: String| {
+                sqlx::query(sqlx::AssertSqlSafe(set.clone()))
+                    .bind(to)
+                    .execute(&store.pool)
+            };
+            set(value.to_owned()).await.unwrap();
+            let now = "2026-01-01T00:00:00Z";
+            let error = store
+                .claim_incomplete_batches("e", now, now)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("ledger row damaged"), "{column}: {error}");
+            set(was).await.unwrap();
         }
     }
 

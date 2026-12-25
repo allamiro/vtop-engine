@@ -12,7 +12,8 @@
 //! Cargo feature and implements the exact same trait.
 
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
+    VerificationClass,
 };
 use crate::sqlite_store::SqliteStateStore;
 use async_trait::async_trait;
@@ -421,6 +422,34 @@ pub trait StateStore: Send + Sync {
     async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
         let rows = self.list_batches().await?;
         Ok(rows.into_iter().map(|row| row.batch_id).collect())
+    }
+
+    /// What [`StateStore::claim_incomplete_batches`] leaves to other engine
+    /// names at `now`: the open batches whose lease has not run out, one entry
+    /// for each owner, in the order of their names.
+    async fn batches_held_by_others(
+        &self,
+        owner: &str,
+        now: &str,
+    ) -> Result<Vec<HeldByAnother>, VtopError> {
+        let now = crate::store::normalize_rfc3339_utc("now", now)?;
+        let mut held = std::collections::BTreeMap::<String, HeldByAnother>::new();
+        for row in self.list_incomplete_batches().await? {
+            let (Some(holder), Some(until)) = (row.owner, row.lease_expires_at) else {
+                continue;
+            };
+            if holder == owner || until <= now {
+                continue;
+            }
+            let entry = held.entry(holder.clone()).or_insert(HeldByAnother {
+                owner: holder,
+                batches: 0,
+                lease_until: String::new(),
+            });
+            entry.batches += 1;
+            entry.lease_until = std::mem::take(&mut entry.lease_until).max(until);
+        }
+        Ok(held.into_values().collect())
     }
 
     /// The object URIs of the newest `limit` committed batches, newest first:

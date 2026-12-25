@@ -6723,6 +6723,35 @@ impl Engine {
         }
     }
 
+    /// Say which open rows the claim left to another engine name. After a
+    /// change of `engine.name`, or on another host with a name of its own, the
+    /// old name's lease can still run. Its failed ranges are then recovered by
+    /// the next start only, and one of a file that was rotated away is lost if
+    /// the file is deleted before that.
+    async fn warn_of_rows_held_by_others(
+        &self,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<(), VtopError> {
+        let name = &self.config.engine.name;
+        let held = self
+            .store
+            .batches_held_by_others(name, &now.to_rfc3339())
+            .await?;
+        for held in held {
+            tracing::warn!(
+                engine = %name,
+                other_engine = %held.owner,
+                batches = held.batches,
+                lease_until = %held.lease_until,
+                "recovery left open batches to another engine name, whose lease has not run out. \
+                 If that engine still runs, stop one of the two: a ledger is for one engine. If \
+                 it is gone, restart this engine after `lease_until` to recover them; until then \
+                 their source ranges may be missing from the archive, so keep rotated files"
+            );
+        }
+        Ok(())
+    }
+
     /// Recovery scan run at startup. Seeds adapters from committed batches and
     /// resolves incomplete batches without ever advancing source progress for
     /// unverified data.
@@ -6750,6 +6779,7 @@ impl Engine {
             )
             .await?;
         recovery_span.record("rows", incomplete.len());
+        self.warn_of_rows_held_by_others(now).await?;
         let mut summary = RecoverySummary::default();
         // Rewinds are COLLECTED, not applied row by row. Each call to
         // `replay_from_marker` overwrites the adapter's read position, so with
@@ -16768,6 +16798,68 @@ mod tests {
         }
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self.inner.as_any_mut()
+        }
+    }
+
+    /// `engine.name` is changed right after a crash. The old name's lease still
+    /// runs, so the start leaves its open row alone. That has to be said, with
+    /// the time from which a restart takes it over. Under the same name, or
+    /// once the lease has run out, nothing is left and nothing said.
+    #[tokio::test]
+    async fn a_start_says_which_open_rows_another_engine_name_still_holds() {
+        let said = "recovery left open batches to another engine name";
+        for (name, crashed_days_ago, silent) in [
+            ("renamed", 0, false),
+            ("renamed", 1, true),
+            ("before", 0, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.log");
+            std::fs::write(&input, "line 1\n").unwrap();
+            let path = input.to_string_lossy().into_owned();
+            let url = format!("sqlite://{}", dir.path().join("state.db").display());
+            let work = dir.path().join("work");
+            let mut cfg = file_config(work.to_str().unwrap(), &url, vec![path.clone()], "mock");
+            cfg.engine.name = name.to_owned();
+            let ledger = vtop_state::SqliteStateStore::connect(&url).await.unwrap();
+            let crashed = Utc::now() - chrono::Duration::days(crashed_days_ago);
+            let until = (crashed + chrono::Duration::seconds(LEASE_TTL_SECS)).to_rfc3339();
+            let mut row = vtop_state::test_battery::sample_record("left-open");
+            row.source_type = SourceType::File;
+            row.source_name = path.clone();
+            let marker = |end_byte| ProgressMarker::File {
+                path: path.clone(),
+                inode: None,
+                start_byte: 0,
+                end_byte,
+                file_size: 7,
+                mtime: String::new(),
+                content_fingerprint: None,
+                tail_fingerprint: None,
+                ctime: None,
+                prefix_digest: None,
+            };
+            row.progress_start = marker(0);
+            row.progress_end = marker(7);
+            row.owner = Some("before".to_owned());
+            row.lease_expires_at = Some(until.clone());
+            ledger.save_batch_state(&row).await.unwrap();
+
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            let (logs, guard) = CapturedLogs::start();
+            engine.recover().await.unwrap();
+            drop(guard);
+            let case = format!("{name}, {crashed_days_ago} days ago");
+            if silent {
+                assert!(!logs.lines().iter().any(|l| l.contains(said)), "{case}");
+                continue;
+            }
+            let line = logs.line(said);
+            for part in ["other_engine=before", "batches=1", until.as_str()] {
+                assert!(line.contains(part), "{case}: no {part} in {line}");
+            }
         }
     }
 

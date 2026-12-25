@@ -52,6 +52,11 @@ ledger lets the standby rebuild.
    the `postgres` feature, the state-store secret (the same PostgreSQL URL),
    the key files, and the shared `engine.ledger_digest_dir`. It starts with
    recovery, as [below](#what-the-standby-does).
+   Keep `engine.name` the same. Under another name, the standby may not take
+   over the batches the old engine left open until their lease has run out, up
+   to 10 minutes after the crash. Recovery runs at a start only, so it then
+   needs one more restart. The WARN line `recovery left open batches to another
+   engine name` gives the time (from v0.13.0; earlier releases say nothing).
 3. **Wait for it to catch up.** With `VTOP_METRICS_ADDR` set on the engine
    (for example `VTOP_METRICS_ADDR=127.0.0.1:9090`, see
    [Metrics and alerts](../operate/monitoring.md)), `curl -s

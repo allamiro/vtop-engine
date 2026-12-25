@@ -2905,6 +2905,16 @@ async fn claims_respect_live_leases_and_take_over_expired_ones(store: &dyn State
     edge.lease_expires_at = Some(now.to_string());
     store.save_batch_state(&edge).await.unwrap();
 
+    // What engine-b will not get is counted for it: the live row, and not the
+    // one whose lease ends at `now`, nor a committed one.
+    let held = |owner: &'static str| async move {
+        let held = store.batches_held_by_others(owner, now).await.unwrap();
+        held.into_iter().find(|held| held.owner == "engine-a")
+    };
+    let of_a = held("engine-b").await.expect("engine-a holds a row");
+    assert_eq!((of_a.batches, of_a.lease_until), (1, future.clone()));
+    assert_eq!(held("engine-a").await, None, "its own rows are not others'");
+
     // engine-b recovers: gets the expired batch and the orphan - NOT the live
     // one, NOT the committed one.
     let claimed = store
