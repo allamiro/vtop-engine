@@ -1,7 +1,7 @@
 name: scratch boundary sync
 on:
   push:
-    branches: [scratch/boundary-sync]
+    branches: [scratch/boundary-sync-2]
 permissions:
   contents: read
 env:
@@ -15,12 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         part:
-          - name: tests, fmt, clippy, and every failed fsync loses its pages
-            run: cargo fmt --all --check && cargo clippy -p vtop-broker -p vtop-log -p vtop-meta -p vtop-node --all-targets --locked -- -D warnings && cargo test -p vtop-broker -p vtop-log -p vtop-meta -p vtop-node --locked --no-fail-fast && bash .github/c11-lost.sh
           - name: without one part of what a restarted node reads back
             run: bash .github/bound-without.sh
-          - name: without one part of the cut or of the epoch at the start
-            run: a=0; b=0; bash .github/c11-without.sh || a=1; bash .github/held-without.sh || b=1; exit $((a + b))
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:

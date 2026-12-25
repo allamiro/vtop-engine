@@ -22,7 +22,7 @@ assert s.count(a)==1; open(p,'w').write(s.replace(a,"        if scan.truncated_b
 P
 must_fail "-p vtop-broker --test restarted_follower" "the directory sync, seen by the leader" a_restarted_follower_acknowledges_only_what_a_power_loss_leaves 'LOST:'
 sed -i 's/^                file\.write_all(&read\[\.\.keep\])?;$//' crates/vtop-meta/src/storage/log.rs
-must_fail "-p vtop-meta --test storage_crash_sweep" "the tail chunk written again" what_a_restarted_node_answers_from_survives_a_power_loss 'chunk header checksum mismatch'
+must_fail "-p vtop-meta --test storage_crash_sweep" "the tail chunk written again" what_a_restarted_node_answers_from_survives_a_power_loss 'LOST:.*loses_writes=true'
 sed -i 's/persisted\.is_some() && marker\.sync_name()\.is_ok();/persisted.is_some();/' crates/vtop-broker/src/fencing_epochs.rs
 must_fail "-p vtop-broker --lib a_mark_that_was" "the sync of the broken mark, once" a_mark_that_was_read_back_is_on_disk_before_a_record_is_taken 'LOST:'
 # An entry whose fsync failed and that could not be cut out, apart from the header of a chunk.
