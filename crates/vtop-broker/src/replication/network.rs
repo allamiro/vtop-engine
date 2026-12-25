@@ -667,6 +667,7 @@ impl ReplicaPeerHandler for InProcessFollower {
                 "replica status range identity does not match this follower".to_owned(),
             ));
         }
+        self.reopen_if_closed()?;
         // Capped at a kept dispute's start (#611, #616 review): the leader
         // prunes its reconnect buffer by this answer.
         let (local_committed_offset, next_offset) = self.replication_status();

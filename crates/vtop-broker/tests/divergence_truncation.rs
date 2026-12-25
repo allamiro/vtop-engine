@@ -18,10 +18,14 @@ use std::sync::Arc;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
-use vtop_broker::replication::{ClusterCommittedOffset, InProcessFollower};
+use vtop_broker::replication::{ClusterCommittedOffset, InProcessFollower, ReplicaPeerHandler};
 use vtop_broker::{BrokerError, MetaFencingEpoch, ProducerEpochJournal};
-use vtop_log::{ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentDescriptor};
-use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest};
+use vtop_log::sim::{FaultPlan, SimStorage};
+use vtop_log::{
+    ActiveSegment, KeyRange, RangeLineage, RetentionPolicy, SegmentConfig, SegmentDescriptor,
+    SegmentSet,
+};
+use vtop_protocol::{ErrorCode, ProduceRecord, RangeIdentity, ReplicaAppendRequest};
 
 const FOLLOWER: Uuid = Uuid::from_u128(0xA2);
 const OLD_LEADER: Uuid = Uuid::from_u128(0xA1);
@@ -40,7 +44,16 @@ fn range_identity() -> RangeIdentity {
 }
 
 fn open_segment(dir: &TempDir, range: &RangeIdentity) -> ActiveSegment {
-    let descriptor = SegmentDescriptor {
+    ActiveSegment::create(
+        dir.path().join("range.active"),
+        descriptor(range),
+        SegmentConfig::default(),
+    )
+    .unwrap()
+}
+
+fn descriptor(range: &RangeIdentity) -> SegmentDescriptor {
+    SegmentDescriptor {
         segment_id: Uuid::from_u128(0xE1),
         topic: range.topic.clone(),
         topic_epoch: range.topic_epoch,
@@ -51,13 +64,7 @@ fn open_segment(dir: &TempDir, range: &RangeIdentity) -> ActiveSegment {
             parents: Vec::new(),
         },
         base_offset: 0,
-    };
-    ActiveSegment::create(
-        dir.path().join("range.active"),
-        descriptor,
-        SegmentConfig::default(),
-    )
-    .unwrap()
+    }
 }
 
 struct Follower {
@@ -79,9 +86,13 @@ impl Follower {
 }
 
 fn follower() -> Follower {
-    let range = range_identity();
     let dir = tempfile::tempdir().unwrap();
-    let segment = open_segment(&dir, &range);
+    let segment = open_segment(&dir, &range_identity());
+    follower_over(dir, segment.into())
+}
+
+fn follower_over(dir: TempDir, segment: SegmentSet) -> Follower {
+    let range = range_identity();
     let epochs = ProducerEpochJournal::open(dir.path().join("epochs")).unwrap();
     let cluster_committed = ClusterCommittedOffset::new(0);
     let meta = MetaFencingEpoch::new(OLD_EPOCH);
@@ -289,6 +300,215 @@ fn truncation_drops_the_epoch_entries_it_invalidated() {
         2,
         "re-anchoring must not leave the stale start_offset 4 behind"
     );
+}
+
+/// A disk that fails in the middle of a cut across segments, and comes back
+/// later. The follower used to panic at every request from then on, a fence, a
+/// status, an append, until its process was restarted. Now it refuses them
+/// while the disk fails, and then finishes the cut by itself, the epoch history
+/// included: reopening the range alone would leave the history naming epochs
+/// at offsets that are gone.
+#[test]
+fn a_follower_finishes_a_cut_that_its_disk_refused() {
+    const CUT: u64 = 2;
+    let root = std::path::Path::new("/range");
+    let starts = |second: u64| {
+        [(OLD_EPOCH, 0), (NEW_EPOCH, second)].map(|(epoch, start_offset)| EpochStart {
+            epoch,
+            start_offset,
+        })
+    };
+    let started = |fault: Option<u64>| {
+        let sim = SimStorage::new();
+        sim.create_dir_all(root);
+        let config = SegmentConfig {
+            max_segment_records: CUT,
+            ..SegmentConfig::default()
+        };
+        let env = sim.env(0x5eed_0240);
+        let set = SegmentSet::create_in(&env, root, descriptor(&range_identity()), config);
+        let f = follower_over(tempfile::tempdir().unwrap(), set.unwrap());
+        replicate(&f, OLD_EPOCH, OLD_LEADER, 0, 4);
+        f.grant(NEW_EPOCH);
+        replicate(&f, NEW_EPOCH, NEW_LEADER, 4, 3);
+        let first = sim.op_count();
+        if let Some(op) = fault {
+            let kind = std::io::ErrorKind::Other;
+            sim.set_fault(FaultPlan::FailOpsFrom { op, kind });
+        }
+        let outcome = f.node.truncate_to(CUT);
+        (sim, env, f, first, outcome)
+    };
+    let (sim, _, _, first, clean) = started(None);
+    clean.unwrap();
+    let mut refused = 0;
+    // Who comes first once the disk is back.
+    for first_call in ["status", "fence", "watcher", "append"] {
+        for op in first..sim.op_count() {
+            let context = format!("{first_call} op={op}");
+            let (sim, env, f, _, outcome) = started(Some(op));
+            assert!(outcome.is_err(), "{context}");
+            let status = || f.node.status(&f.range);
+            // The metrics, which are not refused.
+            f.node.try_local_offsets().unwrap();
+            f.node.try_log_start_offset().unwrap();
+            if let Err((code, _)) = status() {
+                assert_eq!(code, ErrorCode::Storage, "{context}");
+                assert_eq!(f.node.fence_locally(NEW_EPOCH).unwrap_err().0, code);
+                assert!(f.node.epoch_starts().is_empty(), "{context}");
+                refused += 1;
+            } else {
+                // Refused before anything was touched: all of it is there.
+                assert_eq!(f.node.next_offset(), 7, "{context}");
+                assert_eq!(f.node.epoch_starts(), starts(4), "{context}");
+                continue;
+            }
+
+            sim.set_fault(FaultPlan::None);
+            match first_call {
+                "status" => assert_eq!(status().unwrap().next_offset, CUT, "{context}"),
+                "fence" => assert_eq!(f.node.fence_locally(NEW_EPOCH).unwrap(), CUT, "{context}"),
+                "watcher" => assert!(!f.node.adopt_fencing_epoch(NEW_EPOCH), "{context}"),
+                _ => {}
+            }
+            if first_call != "append" {
+                assert_eq!(f.node.epoch_starts(), starts(CUT), "{context}");
+            }
+            replicate(&f, NEW_EPOCH, NEW_LEADER, CUT, 3);
+            assert_eq!(f.node.epoch_starts(), starts(CUT), "{context}");
+            drop(f);
+            let reopened = SegmentSet::open_in(&env, root).unwrap().unwrap();
+            assert_eq!(reopened.next_offset(), CUT + 3, "{context}");
+        }
+    }
+    assert!(refused > 0, "the disk failed in the middle of a cut");
+}
+
+/// The leader restarts inside its epoch without its last records and writes
+/// others at their offsets (#599). The follower cuts its own there, and its
+/// disk fails in the middle. The file could then be shorter than the follower
+/// believed, and it acknowledged the leader's records on the offsets alone:
+/// they counted towards the quorum, and it did not hold them. An answer that
+/// acknowledges the record must mean that a power loss leaves it there.
+#[test]
+fn a_cut_that_fails_never_acknowledges_what_the_follower_does_not_hold() {
+    const CUT: u64 = 4;
+    let root = std::path::Path::new("/range");
+    let sent = |range: &RangeIdentity| ReplicaAppendRequest {
+        range: range.clone(),
+        fencing_epoch: OLD_EPOCH,
+        leader_node_id: OLD_LEADER,
+        expected_base_offset: CUT,
+        producer_id: PRODUCER,
+        producer_epoch: 1,
+        first_sequence: CUT,
+        records: vec![ProduceRecord {
+            timestamp_millis: 1_000,
+            key: b"k".to_vec(),
+            value: b"written after the restart".to_vec(),
+        }],
+    };
+    let started = |fault: FaultPlan| {
+        let sim = SimStorage::new();
+        sim.create_dir_all(root);
+        let env = sim.env(0x5eed_0599);
+        let (range, config) = (range_identity(), SegmentConfig::default());
+        let set = SegmentSet::create_in(&env, root, descriptor(&range), config).unwrap();
+        let f = follower_over(tempfile::tempdir().unwrap(), set);
+        replicate(&f, OLD_EPOCH, OLD_LEADER, 0, 8);
+        let first = sim.op_count();
+        sim.set_fault(fault);
+        let answer = f.node.apply_append(&sent(&f.range));
+        (sim, env, f, first, answer)
+    };
+    let (sim, _, _, first, clean) = started(FaultPlan::None);
+    assert_eq!(clean.unwrap().local_committed_offset, CUT + 1);
+    let (kind, last) = (std::io::ErrorKind::Other, sim.op_count());
+    let mut refused = 0;
+    for op in first..last {
+        for fault in [
+            FaultPlan::FailOp { op, kind },
+            FaultPlan::FailOpsFrom { op, kind },
+        ] {
+            // The leader sends it again and again. The disk is back for the
+            // third time.
+            for times in 1..=3 {
+                let context = format!("{fault:?}, sent {times} time(s)");
+                let (sim, env, f, _, mut answer) = started(fault);
+                for time in 2..=times {
+                    if time == 3 {
+                        sim.set_fault(FaultPlan::None);
+                    }
+                    answer = f.node.apply_append(&sent(&f.range));
+                }
+                if let Err(error) = answer {
+                    assert!(times < 3, "it has to recover ({context}): {error:?}");
+                    refused += 1;
+                    continue;
+                }
+                drop(f);
+                sim.crash();
+                sim.reboot();
+                sim.set_fault(FaultPlan::None);
+                let mut log = SegmentSet::open_in(&env, root).unwrap().unwrap();
+                let end = log.next_offset();
+                let held = log.fetch_through(0, usize::MAX, usize::MAX, end).unwrap();
+                let values: Vec<_> = held.records.iter().map(|r| &r.record.value[..]).collect();
+                let expected: [&[u8]; 5] =
+                    [b"v0", b"v1", b"v2", b"v3", b"written after the restart"];
+                assert_eq!(values, expected, "{context}");
+            }
+        }
+    }
+    assert!(refused > 0, "the disk failed in the middle of a cut");
+}
+
+/// The leader comes back with an old log and writes new records at offsets that
+/// the follower's retention has already taken. The follower has nothing to
+/// compare them with, and it used to acknowledge each one without holding it.
+/// A retry of a record that retention took is still acknowledged.
+#[test]
+fn a_new_record_below_the_followers_log_start_is_not_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("range");
+    std::fs::create_dir(&root).unwrap();
+    let config = SegmentConfig {
+        max_segment_records: 2,
+        ..SegmentConfig::default()
+    };
+    let env = vtop_log::env::Env::real();
+    let set = SegmentSet::create_in(&env, &root, descriptor(&range_identity()), config).unwrap();
+    let f = follower_over(dir, set);
+    replicate(&f, OLD_EPOCH, OLD_LEADER, 0, 8);
+    f.cluster_committed.advance_to(8);
+    f.node
+        .set_retention(Some(RetentionPolicy { max_total_bytes: 1 }));
+    replicate(&f, OLD_EPOCH, OLD_LEADER, 8, 1);
+    let start = f.node.try_log_start_offset().unwrap();
+    assert!(
+        start > 1,
+        "retention took nothing: the log starts at {start}"
+    );
+
+    replicate(&f, OLD_EPOCH, OLD_LEADER, 1, 1);
+    let new = ReplicaAppendRequest {
+        range: f.range.clone(),
+        fencing_epoch: OLD_EPOCH,
+        leader_node_id: OLD_LEADER,
+        expected_base_offset: 1,
+        producer_id: Uuid::from_u128(0xB2),
+        producer_epoch: 1,
+        first_sequence: 0,
+        records: vec![ProduceRecord {
+            timestamp_millis: 1_000,
+            key: b"k".to_vec(),
+            value: b"new".to_vec(),
+        }],
+    };
+    let (code, why) = f.node.apply_append(&new).expect_err("it does not hold it");
+    assert_eq!(code, ErrorCode::InvalidRequest, "{why}");
+    assert!(why.contains("missing acknowledged records"), "{why}");
+    assert_eq!(f.node.next_offset(), 9);
 }
 
 /// Re-anchoring is skipped for the "no grant yet" sentinel: a replica holding
