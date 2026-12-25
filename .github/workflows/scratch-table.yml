@@ -1,0 +1,254 @@
+name: the every-source table after a fix (throwaway)
+on:
+  push:
+    branches: ["scratch/table-kafka"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  as-declared-before:
+    name: the cells as they were fail where the fix changed the result
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      kafka:
+        image: apache/kafka:4.3.1
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 12
+          --health-start-period 20s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Warm up the Kafka group coordinator
+        run: |
+          set -euo pipefail
+          cid=$(docker ps --filter "ancestor=apache/kafka:4.3.1" --format '{{.ID}}' | head -1)
+          docker exec "$cid" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+            --create --if-not-exists --topic it_events --partitions 1 --replication-factor 1
+          bash docker/seed-events.sh cef 40 | docker exec -i "$cid" \
+            /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic it_events
+          docker exec "$cid" /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server localhost:9092 --topic it_events \
+            --group ci-warmup --from-beginning --max-messages 1 --timeout-ms 30000
+      - name: Put the table back as it is without the update
+        run: git show 03b90b0a3e68a86ba3e62b7d9598916162e3d45e:crates/vtop-cli/src/engine/tests/source_matrix.rs > crates/vtop-cli/src/engine/tests/source_matrix.rs
+      - name: Build
+        run: cargo test -p vtop-cli --lib --locked --no-run
+      - name: Exactly the named cells fail
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: |
+          set -uo pipefail
+          files=0; kafka=0
+          cargo test -p vtop-cli --lib --locked --no-fail-fast -- source_matrix > files.txt 2>&1 || files=$?
+          cargo test -p vtop-cli --lib --locked -- source_matrix --ignored > kafka.txt 2>&1 || kafka=$?
+          cat files.txt kafka.txt
+          echo "exit codes: $files $kafka"
+          cat > want.txt <<'CELLS'
+          ReplacedAfterHandBack / Kafka
+          CELLS
+          sort -o want.txt want.txt
+          cat files.txt kafka.txt | grep -oE '^[A-Za-z]+ / [A-Za-z]+:' | tr -d ':' | sort -u > got.txt
+          echo "=== cells that failed"; cat got.txt
+          test "$files" = 0
+          test "$kafka" = 101
+          diff want.txt got.txt
+  updated:
+    name: the updated cells pass
+    needs: as-declared-before
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      kafka:
+        image: apache/kafka:4.3.1
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 12
+          --health-start-period 20s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Warm up the Kafka group coordinator
+        run: |
+          set -euo pipefail
+          cid=$(docker ps --filter "ancestor=apache/kafka:4.3.1" --format '{{.ID}}' | head -1)
+          docker exec "$cid" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+            --create --if-not-exists --topic it_events --partitions 1 --replication-factor 1
+          bash docker/seed-events.sh cef 40 | docker exec -i "$cid" \
+            /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic it_events
+          docker exec "$cid" /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server localhost:9092 --topic it_events \
+            --group ci-warmup --from-beginning --max-messages 1 --timeout-ms 30000
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Build
+        run: cargo test -p vtop-cli --lib --locked --no-run
+      - name: Files, whole files and spools, ten times
+        run: |
+          bad=0
+          for i in $(seq 10); do cargo test -p vtop-cli --lib --locked --no-fail-fast -- source_matrix --nocapture || bad=$((bad+1)); done
+          echo "failed runs: $bad of 10"; [ $bad = 0 ]
+      - name: The Kafka column three times
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: |
+          set -o pipefail
+          for i in 1 2 3; do
+            cargo test -p vtop-cli --lib --locked -- source_matrix --ignored --nocapture | tee column.txt
+            grep -q "^test result: ok. 1 passed" column.txt
+          done
+      - name: Clippy with warnings denied
+        if: ${{ !cancelled() }}
+        run: |
+          rustc --version; cargo clippy --version
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+  own:
+    name: the fix's own tests on the merged tree
+    needs: updated
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      kafka:
+        image: apache/kafka:4.3.1
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 12
+          --health-start-period 20s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Warm up the Kafka group coordinator
+        run: |
+          set -euo pipefail
+          cid=$(docker ps --filter "ancestor=apache/kafka:4.3.1" --format '{{.ID}}' | head -1)
+          docker exec "$cid" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+            --create --if-not-exists --topic it_events --partitions 1 --replication-factor 1
+          bash docker/seed-events.sh cef 40 | docker exec -i "$cid" \
+            /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic it_events
+          docker exec "$cid" /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server localhost:9092 --topic it_events \
+            --group ci-warmup --from-beginning --max-messages 1 --timeout-ms 30000
+      - name: The adapters' tests, the Kafka source among them
+        run: cargo test -p vtop-adapters --all-features --locked --no-fail-fast
+      - name: Every test of the engine's crate
+        if: ${{ !cancelled() }}
+        run: cargo test -p vtop-cli --locked --no-fail-fast
+      - name: The Kafka source against a live broker
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: |
+          cargo test -p vtop-cli --test integration_kafka_to_minio --locked --no-fail-fast -- --ignored
+          cargo test -p vtop-cli --test process_once_kafka_waits --locked --no-fail-fast -- --include-ignored
