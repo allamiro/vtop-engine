@@ -57,6 +57,7 @@ These carry the commit rule:
 | `vtop_batch_errors_total` | Batches that ended in an error before they were verified without becoming `failed`: the store did not answer or refused the request that verifies them, the ledger did not take a write, the manifest could not be written to `engine.work_dir`, or the batch's task crashed. Their ranges are read again. A batch is counted here or in `vtop_failed_total`, not in both. |
 | `vtop_stage_duration_seconds{stage}`, `vtop_batch_duration_seconds` | Where time goes, per stage and end to end. |
 | `vtop_upload_throttled_total`, `vtop_upload_width` | The object store asking for less concurrency, and the width in flight. |
+| `vtop_source_held_bytes`, `vtop_source_read_held` | Bytes of source records in memory by source type, and whether that stops reading. 1 is ordinary while a backlog is drained. If it stays 1 and the lag grows, either the store takes less than arrives, or the budget is small for the number of partitions: see [the lag runbook](runbooks.md#vtopsourcelaggrowing). |
 | `vtop_sealed_batches_in_flight` | Batches sealed and not yet settled: uploading, verifying, or verified and waiting for a batch sealed before them to settle. It stays at or below the upload width plus the windows one pass seals; pinned there while `vtop_commits_total` stops rising is a store that does not answer. |
 
 Counters are per process: a restart starts them again from zero. Labels are

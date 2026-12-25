@@ -70,6 +70,64 @@ so that this fits in the memory the engine may use. The defaults multiply to
 spool source with lines of 201 bytes; shorter lines cost more memory per byte,
 and with both sources enabled the budget is double.
 
+### Memory of a Kafka source
+
+The engine has a buffer for each topic partition, and seals it at
+`max_records`, `max_bytes` or `max_batch_age_seconds`. In releases up to v0.12
+nothing bounds the buffers together: 500 partitions that each have 10 MB waiting
+take 5 GB. From v0.13.0 all buffers and the batches in flight have one budget,
+`max_concurrent_batches` times `max_bytes`, 800 MiB by default. A record counts with
+its payload and 64 bytes more, so records without a payload count too.
+
+- A read pass ends when the budget is used up. It goes over it by one record at most.
+- At the budget the engine reads nothing more until an eighth of it is free. The
+  consumer keeps its partitions and its positions for as long as that takes: the
+  engine assigns partitions itself and is not a member of the group, so there is no
+  rebalance.
+- Meanwhile it seals the largest buffers early, until those that stay hold half the
+  budget. Smaller buffers wait for their age. So objects are smaller while a backlog
+  is drained: roughly the budget divided by the number of partitions with data.
+- A WARN, `reading is held for memory`, says so with the bytes and the budget, again every
+  10 minutes while it goes on, and an INFO line when it is over. `vtop_source_held_bytes`
+  and `vtop_source_read_held` show both at any time.
+- After an outage the windows that failed are read again as they were first cut, and not
+  sealed before their end. If those alone fill the budget, as many as hold half of it are
+  sealed as far as they were read, so a second object may be written for some bytes. One
+  WARN, `replay_window_released`, gives their number.
+
+This is not only about a backlog. Ordinary traffic fills the budget too when it brings more
+than the budget within `max_batch_age_seconds`: with the defaults, more than 800 MiB in 60
+seconds, 13 MiB/s. From there on the number of partitions sets a limit, because an object
+holds about the budget divided by the partitions:
+
+    MiB/s that can be archived = width x budget / partitions / seconds for one batch
+
+If more than that arrives, the lag grows for good. Calculated, not measured, with the default
+width of 8, the default budget, traffic spread evenly, and 0.5 seconds assumed for one small
+batch (compress, upload, manifest, verify):
+
+| Partitions with data | One object | Archived at most |
+|---|---|---|
+| 500 | 1.6 MiB | 26 MiB/s |
+| 5,000 | 0.16 MiB | 2.6 MiB/s |
+
+Take the seconds from `vtop_stage_duration_seconds` of your store. The budget is itself the
+width times `max_bytes`, so twice `max_concurrent_batches` allows four times as much, and
+twice `max_bytes` twice as much. Both cost that much memory. The other way is fewer
+partitions for each engine.
+
+`process-once` is not bounded this way. It makes one read pass, which ends after
+`source_poll_wait_ms`.
+
+The process needs more memory than the budget. The 2.5 times above holds here too, and
+the Kafka client keeps a queue of its own beside it: up to 64 MiB, plus the answers on
+their way from the brokers, at most 50 MiB from each as sent, and more once
+decompressed. The client also keeps about 300 bytes for each record it has fetched, which
+is in none of these numbers. That matters for very small records only: 50 MiB of
+uncompressed 10-byte records are about 3 million, and take about 0.9 GB for each broker, also
+while reading is held (calculated from the client's structures, not measured).
+@@MEASURED@@
+
 The file source, whole-file mode included, keeps up to 128 of the files it reads
 open. One that is renamed to a name no pattern matches, or removed, is read to
 its end that way by the engine that was reading it, before the file now at the

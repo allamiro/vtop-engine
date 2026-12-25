@@ -107,6 +107,22 @@ records, and [`VtopKafkaPartitionWaiting`](runbooks.md#vtopkafkapartitionwaiting
 half an hour. Older releases left such partitions waiting too, and mostly without a word. An
 alert of your own on WARN can fire for it.
 
+**The memory of a Kafka source is bounded, and a backlog can give smaller objects.** The
+buffers of all partitions and the batches in flight now share one budget,
+`batching.max_concurrent_batches` times `batching.max_bytes` (800 MiB by default). Up to
+v0.12 the buffers were in no budget, so an engine with a backlog on many partitions could be
+killed for its memory at every start. At the budget the largest buffers are sealed early.
+So with many partitions, and with these two values set low, objects are smaller while a
+backlog is drained, and there are more of them. This holds for ordinary traffic as well if
+more than the budget arrives within `max_batch_age_seconds`: 13 MiB/s with the defaults. An
+engine with many partitions can then archive less than before, and its lag grows. Before the
+upgrade check the rule and its examples for 500 and 5,000 partitions in
+[memory of a Kafka source](../reference/archive-path.md#memory-of-a-kafka-source), and raise
+the two values if the host has the memory. A WARN, `reading is held for memory`, says when it
+applies. If the older release left failed batches of many partitions behind, the first start
+can say `replay_window_released` and write second objects for some of them; there is nothing
+to do. The ledger and the objects are not different, and an older release reads both.
+
 ### Check the S3 permissions before you stop the old release
 
 This is not a change of v0.13.0. The documentation of earlier releases left

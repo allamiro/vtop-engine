@@ -189,6 +189,30 @@ pub struct AdapterReadReport {
     pub retention_lost: Vec<SourceRetentionLoss>,
 }
 
+impl AdapterReadReport {
+    /// What a pass over no source reports.
+    pub fn nothing() -> Self {
+        Self {
+            outcomes: Vec::new(),
+            productive_ms: 0,
+            empty_ms: 0,
+            failed_ms: 0,
+            retention_lost: Vec::new(),
+        }
+    }
+}
+
+/// What one record costs in memory beside its payload: the entry of the list
+/// it is held in, which can be twice as long as it is full, and the
+/// allocator's own part. A record without a payload costs it too, so a
+/// backlog of tombstones or of very short records is bounded as well.
+pub const RECORD_OVERHEAD_BYTES: usize = 64;
+
+/// What `records` of `payload_bytes` together hold in memory.
+pub fn held_bytes(records: usize, payload_bytes: usize) -> usize {
+    payload_bytes.saturating_add(records.saturating_mul(RECORD_OVERHEAD_BYTES))
+}
+
 /// A range handed back to its source that the engine wants rebuilt exactly
 /// as it was first cut (#626): from `start` to `end`, the markers of the
 /// window's ledger row.
@@ -253,13 +277,8 @@ pub trait SourceAdapter: Send + Sync {
         max_bytes: usize,
         max_wait: Duration,
     ) -> Result<AdapterReadReport, VtopError> {
-        let mut report = AdapterReadReport {
-            outcomes: Vec::with_capacity(sources.len()),
-            productive_ms: 0,
-            empty_ms: 0,
-            failed_ms: 0,
-            retention_lost: Vec::new(),
-        };
+        let mut report = AdapterReadReport::nothing();
+        report.outcomes.reserve(sources.len());
         for (source_index, source) in sources.iter().enumerate() {
             let started = std::time::Instant::now();
             let result = self
@@ -280,6 +299,16 @@ pub trait SourceAdapter: Send + Sync {
         }
         Ok(report)
     }
+
+    /// End the next pass once it holds `room` bytes, counted by
+    /// [`held_bytes`], whatever source they came from; `None` for no limit.
+    /// For one pass only. The record that reaches it is kept, so a pass always
+    /// moves on, and what was not read stays in the source.
+    ///
+    /// The per-source budgets do not bound the sum over many sources. The
+    /// default does nothing: files and spools have a limit of their own
+    /// ([`crate::file_source::PassLimit`]).
+    fn limit_next_pass_bytes(&mut self, _room: Option<usize>) {}
 
     /// Commit source progress. MUST only be invoked by the engine after the
     /// batch reaches `VERIFIED`.

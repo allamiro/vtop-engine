@@ -96,13 +96,16 @@ pub const OBJECT_KEY_DECISIONS: [&str; 15] = [
 /// current end as before. `too_large`: the window is over 4x the current
 /// batching limits and is not bounded. `dropped_at_stop`: the engine stopped
 /// inside a rebuild and dropped the partial window rather than flush it.
-pub const REPLAY_REBUILD_RESULTS: [&str; 6] = [
+/// `memory`: the windows being rebuilt filled the memory budget, so this one
+/// was sealed short of its recorded end.
+pub const REPLAY_REBUILD_RESULTS: [&str; 7] = [
     "exact",
     "bytes_differ",
     "fallback",
     "refused",
     "too_large",
     "dropped_at_stop",
+    "memory",
 ];
 
 /// The values of `result` on `vtop_multipart_parts_total` (#668): a part
@@ -323,6 +326,14 @@ pub struct Metrics {
     /// in-flight byte budget; one that stays at its ceiling while commits
     /// stop is a store that does not answer.
     pub sealed_batches_in_flight: IntGauge,
+    /// Bytes of source records in memory, by source type: buffered, and in
+    /// batches that have not settled. Kafka counts what a record costs beside
+    /// its payload.
+    pub source_held_bytes: IntGaugeVec,
+    /// 1 while the engine reads nothing more from this type of source, because
+    /// what it holds in memory is at its budget or as many batches as it keeps
+    /// are in flight.
+    pub source_read_held: IntGaugeVec,
     /// Uploads the engine keeps in flight this cycle (#102): the configured
     /// width, or the adaptive controller's current one. Read beside
     /// `upload_throttled_total`: a width that fell is a store that asked.
@@ -824,6 +835,22 @@ impl Metrics {
             "Batches sealed and not yet settled: uploading, verifying, or verified and waiting for a batch sealed before them",
         ))?;
         registry.register(Box::new(sealed_batches_in_flight.clone()))?;
+        let source_held_bytes = IntGaugeVec::new(
+            Opts::new(
+                "source_held_bytes",
+                "Bytes of source records in memory: buffered, and in batches that have not settled; for kafka with 64 bytes for each record beside its payload",
+            ),
+            &["source_type"],
+        )?;
+        registry.register(Box::new(source_held_bytes.clone()))?;
+        let source_read_held = IntGaugeVec::new(
+            Opts::new(
+                "source_read_held",
+                "1 while nothing more is read from this type of source because what is in memory is at its budget or as many batches as the engine keeps are in flight, else 0",
+            ),
+            &["source_type"],
+        )?;
+        registry.register(Box::new(source_read_held.clone()))?;
         let upload_width = IntGauge::with_opts(Opts::new(
             "upload_width",
             "Uploads kept in flight this cycle: the configured width, or the adaptive controller's current width when batching.adaptive_width is enabled",
@@ -870,6 +897,8 @@ impl Metrics {
             inflight_batches,
             last_cycle_timestamp_seconds,
             sealed_batches_in_flight,
+            source_held_bytes,
+            source_read_held,
             upload_width,
             bucket_versioning_paused,
             bucket_versioning_paused_batches_total,
