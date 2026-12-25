@@ -1,0 +1,211 @@
+diff --git a/crates/vtop-broker/src/replication/mod.rs b/crates/vtop-broker/src/replication/mod.rs
+index 3ebdd207..ff29bda7 100644
+--- a/crates/vtop-broker/src/replication/mod.rs
++++ b/crates/vtop-broker/src/replication/mod.rs
+@@ -140,51 +140,6 @@ impl ReplicaQuorumResult {
+     }
+ }
+ 
+-#[cfg(test)]
+-mod write_quorum_tests {
+-    use super::*;
+-
+-    /// The serving threshold and the ack threshold are the same number
+-    /// (#750): exactly `write_quorum_followers(rf)` follower acks make a
+-    /// quorum, and one fewer does not.
+-    #[test]
+-    fn the_write_quorum_is_the_number_of_acks_that_makes_a_quorum() {
+-        for rf in 1..=7 {
+-            let needed = write_quorum_followers(rf);
+-            let at = ReplicaQuorumResult {
+-                follower_acks: needed,
+-                replication_factor: rf,
+-            };
+-            assert!(
+-                at.has_quorum(),
+-                "rf {rf}: {needed} follower acks must be a quorum"
+-            );
+-            if needed > 0 {
+-                let below = ReplicaQuorumResult {
+-                    follower_acks: needed - 1,
+-                    replication_factor: rf,
+-                };
+-                assert!(
+-                    !below.has_quorum(),
+-                    "rf {rf}: {} acks must not be",
+-                    needed - 1
+-                );
+-            }
+-        }
+-        assert_eq!(
+-            write_quorum_followers(3),
+-            1,
+-            "three replicas: the leader and one peer"
+-        );
+-        assert_eq!(write_quorum_followers(5), 2);
+-        assert_eq!(
+-            write_quorum_followers(1),
+-            0,
+-            "a lone leader needs no stream"
+-        );
+-    }
+-}
+-
+ /// Fan-out surface used by the leader produce path.
+ pub trait ReplicaSet: Send + Sync {
+     fn replication_factor(&self) -> usize;
+@@ -3271,3 +3226,48 @@ fn records_from_wire(
+         })
+         .collect()
+ }
++
++#[cfg(test)]
++mod write_quorum_tests {
++    use super::*;
++
++    /// The serving threshold and the ack threshold are the same number
++    /// (#750): exactly `write_quorum_followers(rf)` follower acks make a
++    /// quorum, and one fewer does not.
++    #[test]
++    fn the_write_quorum_is_the_number_of_acks_that_makes_a_quorum() {
++        for rf in 1..=7 {
++            let needed = write_quorum_followers(rf);
++            let at = ReplicaQuorumResult {
++                follower_acks: needed,
++                replication_factor: rf,
++            };
++            assert!(
++                at.has_quorum(),
++                "rf {rf}: {needed} follower acks must be a quorum"
++            );
++            if needed > 0 {
++                let below = ReplicaQuorumResult {
++                    follower_acks: needed - 1,
++                    replication_factor: rf,
++                };
++                assert!(
++                    !below.has_quorum(),
++                    "rf {rf}: {} acks must not be",
++                    needed - 1
++                );
++            }
++        }
++        assert_eq!(
++            write_quorum_followers(3),
++            1,
++            "three replicas: the leader and one peer"
++        );
++        assert_eq!(write_quorum_followers(5), 2);
++        assert_eq!(
++            write_quorum_followers(1),
++            0,
++            "a lone leader needs no stream"
++        );
++    }
++}
+diff --git a/crates/vtop-core/src/manifest/keyring.rs b/crates/vtop-core/src/manifest/keyring.rs
+index 5a8dc8dc..9b467e00 100644
+--- a/crates/vtop-core/src/manifest/keyring.rs
++++ b/crates/vtop-core/src/manifest/keyring.rs
+@@ -179,7 +179,7 @@ impl ManifestKeyring {
+             .map(|k| k.id.as_str())
+             .chain(retired.iter().map(String::as_str))
+         {
+-            validate_key_id(id).map_err(&refuse)?;
++            validate_key_id(id).map_err(refuse)?;
+             if !seen.insert(id) {
+                 return Err(refuse(format!(
+                     "key id {id:?} appears more than once (a retired id may not also be a key)"
+diff --git a/crates/vtop-kafka/src/api.rs b/crates/vtop-kafka/src/api.rs
+index 30c3b6ad..39d45fab 100644
+--- a/crates/vtop-kafka/src/api.rs
++++ b/crates/vtop-kafka/src/api.rs
+@@ -581,6 +581,45 @@ pub fn encode_list_offsets(out: &mut Encoder, version: i16, topics: &[ListOffset
+     }
+ }
+ 
++// --------------------------------------------------------------- InitProducerId
++
++/// InitProducerId v0..=1 (#457): a transactional id — refused here, transactions
++/// are out of scope — and a transaction timeout there is no transaction for.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct InitProducerIdRequest {
++    pub transactional_id: Option<String>,
++    pub transaction_timeout_ms: i32,
++}
++
++pub fn decode_init_producer_id(
++    d: &mut Decoder<'_>,
++    _version: i16,
++) -> Result<InitProducerIdRequest, WireError> {
++    let transactional_id = d
++        .nullable_string("initProducerId.transactionalId")?
++        .map(str::to_owned);
++    let transaction_timeout_ms = d.i32("initProducerId.transactionTimeoutMs")?;
++    Ok(InitProducerIdRequest {
++        transactional_id,
++        transaction_timeout_ms,
++    })
++}
++
++/// The v0/v1 response: throttle, error, and the id and epoch the client's
++/// batches will carry from now on (-1 and -1 beside an error).
++pub fn encode_init_producer_id(
++    out: &mut Encoder,
++    _version: i16,
++    error: ErrorCode,
++    producer_id: i64,
++    producer_epoch: i16,
++) {
++    out.i32(0); // throttle_time_ms
++    out.i16(error.as_i16());
++    out.i64(producer_id);
++    out.i16(producer_epoch);
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -994,42 +1033,3 @@ mod tests {
+         }
+     }
+ }
+-
+-// --------------------------------------------------------------- InitProducerId
+-
+-/// InitProducerId v0..=1 (#457): a transactional id — refused here, transactions
+-/// are out of scope — and a transaction timeout there is no transaction for.
+-#[derive(Debug, Clone, PartialEq, Eq)]
+-pub struct InitProducerIdRequest {
+-    pub transactional_id: Option<String>,
+-    pub transaction_timeout_ms: i32,
+-}
+-
+-pub fn decode_init_producer_id(
+-    d: &mut Decoder<'_>,
+-    _version: i16,
+-) -> Result<InitProducerIdRequest, WireError> {
+-    let transactional_id = d
+-        .nullable_string("initProducerId.transactionalId")?
+-        .map(str::to_owned);
+-    let transaction_timeout_ms = d.i32("initProducerId.transactionTimeoutMs")?;
+-    Ok(InitProducerIdRequest {
+-        transactional_id,
+-        transaction_timeout_ms,
+-    })
+-}
+-
+-/// The v0/v1 response: throttle, error, and the id and epoch the client's
+-/// batches will carry from now on (-1 and -1 beside an error).
+-pub fn encode_init_producer_id(
+-    out: &mut Encoder,
+-    _version: i16,
+-    error: ErrorCode,
+-    producer_id: i64,
+-    producer_epoch: i16,
+-) {
+-    out.i32(0); // throttle_time_ms
+-    out.i16(error.as_i16());
+-    out.i64(producer_id);
+-    out.i16(producer_epoch);
+-}

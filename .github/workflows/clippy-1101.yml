@@ -1,0 +1,63 @@
+name: clippy 1.101 on every open line
+on:
+  push:
+    branches: ['scratch/clippy-1.101']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+defaults:
+  run:
+    shell: bash
+jobs:
+  clippy:
+    name: ${{ matrix.tree }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {tree: main, patch: main}
+          - {tree: scratch/kafka-retired-first, patch: main}
+          - {tree: test/every-source-table, patch: main}
+          - {tree: release/v0.12.x, patch: rel}
+          - {tree: scratch/kafka-retired-first-port, patch: rel}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.tree }}
+          fetch-depth: 0
+      - name: Put the fix on this tree
+        env:
+          FIX: ${{ github.sha }}
+          LINE: ${{ matrix.patch }}
+        run: |
+          git fetch -q origin "$FIX"
+          git show "$FIX:clippy-$LINE.patch" | git apply -v
+          git diff --stat
+      - run: rustup toolchain install 1.101.0 --profile minimal -c clippy,rustfmt && rustup default 1.101.0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - run: cargo fmt --all --check
+      - name: List every finding
+        run: cargo clippy --workspace --all-targets --locked 2>&1 | tee all.txt
+      - name: The workspace, warnings denied
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: The adapters without Kafka, warnings denied
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
+      - name: The CLI with failpoints, warnings denied
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-cli --features failpoints --all-targets --locked -- -D warnings
+      - name: The Kafka feature, warnings denied
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-adapters -p vtop-cli --features kafka --all-targets --locked -- -D warnings
