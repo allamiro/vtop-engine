@@ -1539,8 +1539,27 @@ impl BrokerLeasePublisher {
     }
 }
 
+/// Beside the runtime, all three: they wait for the lease view's lock, which an
+/// append holds over its fsync. The agent that calls them is a task among
+/// others, and a disk that hangs would take a worker thread along with it. Each
+/// returns when its work is done, so the agent's own order does not change.
 impl LeasePublisher for BrokerLeasePublisher {
     fn promote(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
+        beside_the_runtime(|| self.promote_now(fencing_epoch, committed_offset, rivals));
+    }
+
+    fn demote(&self, fencing_epoch: u64) {
+        beside_the_runtime(|| self.demote_now(fencing_epoch));
+    }
+
+    fn suspend(&self, fencing_epoch: u64) {
+        beside_the_runtime(|| self.suspend_now(fencing_epoch));
+    }
+}
+
+/// What the three calls of [`LeasePublisher`] do.
+impl BrokerLeasePublisher {
+    fn promote_now(&self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
         let gated = self.gates_on_marker();
         if gated {
             // THE GATE GOES UP BEFORE THE LEASE GOES LIVE (review): a fetch
@@ -1612,7 +1631,7 @@ impl LeasePublisher for BrokerLeasePublisher {
         }
     }
 
-    fn demote(&self, fencing_epoch: u64) {
+    fn demote_now(&self, fencing_epoch: u64) {
         // Only the metadata view is cleared. The held epoch stays where it is:
         // it records what this process was last granted, and rewinding it
         // would let a later stale grant look current.
@@ -1624,7 +1643,7 @@ impl LeasePublisher for BrokerLeasePublisher {
         self.broker.retire_inherited_wait();
     }
 
-    fn suspend(&self, fencing_epoch: u64) {
+    fn suspend_now(&self, fencing_epoch: u64) {
         // NOT `clear_lease`: that records the epoch in `released_through`,
         // after which a successful re-promotion at the same epoch could never
         // reactivate the view — the broker would stay fenced under its own
@@ -12060,6 +12079,8 @@ mod tests {
             "C took the range {late_ms} ms after B's lease lapsed"
         );
     }
+
+    mod leader_waits;
 
     /// What a leader inherits (#727): which older epochs may hold a record it
     /// does not know of, from metadata's own state machine to the broker.

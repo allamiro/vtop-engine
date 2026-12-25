@@ -366,14 +366,60 @@ fn a_certificate_that_names_another_node_is_reported_at_start() {
     assert!(foreign_replica_certificate(&unnamed, node_id(ME)).is_some());
 }
 
+type Call = fn(&CandidateLeasePublisher);
+/// Says that what is waited for is held, and returns when it may be let go.
+type Hold = Box<dyn Fn() + Send>;
+
+/// On a node with one CPU, `call` waits for what `held_by` holds on another
+/// thread, and the only worker thread goes on with other work.
+fn leaves_the_threads_to_other_work(
+    name: &str,
+    publisher: &Arc<CandidateLeasePublisher>,
+    call: Call,
+    held_by: impl FnOnce(Hold) + Send + 'static,
+) {
+    use std::sync::mpsc::channel;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (held, is_held) = channel();
+    let (release, released) = channel::<()>();
+    let holder = std::thread::spawn(move || {
+        held_by(Box::new(move || {
+            held.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        }))
+    });
+    is_held.recv().unwrap();
+    let (asks, asked) = channel();
+    let caller = Arc::clone(publisher);
+    let agent = runtime.spawn(async move {
+        asks.send(()).unwrap();
+        call(&caller);
+    });
+    asked.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!agent.is_finished(), "{name} waits");
+    let (works, worked) = channel();
+    let other = runtime.spawn(async move { works.send(()).unwrap() });
+    let answered = worked.recv_timeout(Duration::from_secs(10));
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    runtime.block_on(async {
+        agent.await.unwrap();
+        other.await.unwrap();
+    });
+    assert!(answered.is_ok(), "{name} held the only worker thread");
+}
+
 /// An append on a disk that hangs holds the lease view's lock. A candidate's
 /// lease agent takes the same lock on every poll. On a node with one CPU that
 /// was the only worker thread, and with it went everything else the process
 /// answers, its metadata member included.
 #[test]
 fn a_candidate_that_waits_for_the_lease_view_leaves_the_threads_to_other_work() {
-    use std::sync::mpsc::channel;
-    type Call = fn(&CandidateLeasePublisher);
     let calls: [(&str, Call); 3] = [
         ("demote", |publisher| publisher.demote(2)),
         ("suspend", |publisher| publisher.suspend(2)),
@@ -381,40 +427,58 @@ fn a_candidate_that_waits_for_the_lease_view_leaves_the_threads_to_other_work() 
             publisher.observe_holder(3, node_id(RIVAL))
         }),
     ];
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .unwrap();
     let (node, _agent) = Candidate::new(1);
     for (name, call) in calls {
-        let (held, is_held) = channel();
-        let (release, released) = channel::<()>();
         let view = node.meta.clone();
-        let append = std::thread::spawn(move || {
+        leaves_the_threads_to_other_work(name, &node.publisher, call, move |hold| {
             let _lock = view.hold_for_test();
-            held.send(()).unwrap();
-            let _ = released.recv_timeout(Duration::from_secs(60));
+            hold();
         });
-        is_held.recv().unwrap();
-        let (asks, asked) = channel();
+    }
+}
+
+/// A leader whose promotion hangs, as one does that writes its epoch to a disk
+/// that hangs.
+struct HangingLeader(std::sync::Mutex<Hold>);
+
+impl LeasePublisher for HangingLeader {
+    fn promote(&self, _: u64, _: Option<u64>, _: &[Rival]) {
+        (self.0.lock().unwrap())();
+    }
+    fn demote(&self, _: u64) {}
+    fn suspend(&self, _: u64) {}
+}
+
+/// The supervisor completes a promotion under the lock that the agent's calls
+/// take, and the completion writes the epoch to disk.
+#[test]
+fn a_candidate_that_waits_for_its_leader_to_stand_leaves_the_threads_to_other_work() {
+    let calls: [(&str, Call); 3] = [
+        ("promote", |publisher| publisher.promote(3, None, &[])),
+        ("suspend", |publisher| publisher.suspend(2)),
+        ("demote", |publisher| publisher.demote(2)),
+    ];
+    for (name, call) in calls {
+        let (node, _agent) = Candidate::new(1);
         let publisher = Arc::clone(&node.publisher);
-        let agent = runtime.spawn(async move {
-            asks.send(()).unwrap();
-            call(&publisher);
+        leaves_the_threads_to_other_work(name, &node.publisher, call, move |hold| {
+            let leader = Arc::new(HangingLeader(std::sync::Mutex::new(hold)));
+            assert!(publisher.complete_promotion(leader, 2, None, &[]));
         });
-        asked.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!agent.is_finished(), "{name} waits for the append");
-        let (works, worked) = channel();
-        let other = runtime.spawn(async move { works.send(()).unwrap() });
-        let answered = worked.recv_timeout(Duration::from_secs(10));
-        release.send(()).unwrap();
-        append.join().unwrap();
-        runtime.block_on(async {
-            agent.await.unwrap();
-            other.await.unwrap();
-        });
-        assert!(answered.is_ok(), "{name} held the only worker thread");
+        let verdict = node.verdicts.borrow().clone();
+        match name {
+            "promote" => assert!(
+                matches!(
+                    verdict,
+                    RoleVerdict::Lead {
+                        fencing_epoch: 3,
+                        ..
+                    }
+                ),
+                "{verdict:?}"
+            ),
+            "demote" => assert!(matches!(verdict, RoleVerdict::Follow), "{verdict:?}"),
+            _ => assert!(matches!(verdict, RoleVerdict::Undecided), "{verdict:?}"),
+        }
     }
 }

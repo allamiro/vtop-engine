@@ -4797,14 +4797,19 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
         // publish anyway. Inside it, the two linearize — the completion
         // either sees this record and refuses, or finishes first and the
         // queued verdict re-promotes the standing leader at this epoch.
-        {
+        //
+        // Beside the runtime, here and in the three below: this waits for a
+        // completion, which writes the epoch to disk, and those also wait for
+        // the view's lock, which an append holds over its fsync. The agent
+        // that calls them on every poll is a task among others.
+        beside_the_runtime(|| {
             let _guard = self
                 .target
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.recorded_through
                 .fetch_max(fencing_epoch, std::sync::atomic::Ordering::SeqCst);
-        }
+        });
         let _ = self.verdicts.send(RoleVerdict::Lead {
             fencing_epoch,
             committed_offset,
@@ -4817,10 +4822,6 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
         // `complete_promotion`, and the ceiling must rise inside the same
         // critical section that forwards — otherwise a completion could
         // slip between the two and serve at an epoch already finished.
-        //
-        // Beside the runtime, here and in the two below: they wait for the
-        // view's lock, which an append holds over its fsync, and the agent
-        // that calls them on every poll is a task among others.
         beside_the_runtime(|| {
             let guard = self
                 .target
