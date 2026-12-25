@@ -393,6 +393,18 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn list_incomplete_batches_of(
+        &self,
+        source_type: SourceType,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        self.within(
+            "list_incomplete_batches_of",
+            self.scan,
+            self.inner.list_incomplete_batches_of(source_type),
+        )
+        .await
+    }
+
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.within(
             "list_failed_batches",
@@ -660,6 +672,12 @@ mod tests {
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             never!()
         }
+        async fn list_incomplete_batches_of(
+            &self,
+            _: SourceType,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            never!()
+        }
         async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             never!()
         }
@@ -789,6 +807,10 @@ mod tests {
         assert_expired(
             store.list_incomplete_batches().await,
             "list_incomplete_batches",
+        );
+        assert_expired(
+            store.list_incomplete_batches_of(SourceType::File).await,
+            "list_incomplete_batches_of",
         );
         assert_expired(store.list_failed_batches().await, "list_failed_batches");
         assert_expired(
