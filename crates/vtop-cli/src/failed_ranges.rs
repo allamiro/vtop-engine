@@ -26,7 +26,7 @@ fn span(start: &ProgressMarker, end: &ProgressMarker) -> Span {
 }
 
 /// `spans` less the offsets in `gone`.
-fn without(spans: &[Span], gone: Span) -> Vec<Span> {
+pub(crate) fn without(spans: &[Span], gone: Span) -> Vec<Span> {
     let left = |&(from, to): &Span| {
         if gone.0 >= to || gone.1 <= from {
             return [(from, to), (0, 0)];
