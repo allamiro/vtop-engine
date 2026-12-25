@@ -655,7 +655,7 @@ impl Metrics {
         )?;
         let kafka_partition_events_total = cv(
             "kafka_partition_events_total",
-            "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, pinned_before_renewal, recreated_or_truncated",
+            "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, pinned_before_renewal, recreated_or_truncated; and, once per topic, what its records have that the archive does not keep: not_kept_null, not_kept_newline, not_kept_key, not_kept_headers",
             vec!["event"],
         )?;
         let audit_events_total = cv(

@@ -2635,6 +2635,10 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **Nothing to configure.** With more than 64 new files, or one that changes
     during the start, every row is held as before. The engine says so at INFO
     (`recognition_reads_every_row`).
+- **What a Kafka archive does not keep is said.** It holds the values of the
+  records, as lines. A WARN, once per topic, names keys, headers, records without
+  a value and values with a newline when the engine meets them. Nothing changes in
+  what is archived.
 
 ---
 

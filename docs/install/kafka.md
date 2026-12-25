@@ -102,6 +102,31 @@ The `mtls` legs above run the whole suite presenting the certificate, and
 check that the broker refuses a client with none and one whose certificate
 another CA signed.
 
+## What the archive keeps of a record
+
+**The value, and nothing else.** An archived object holds the values of a range
+of records in offset order, each ended by a newline. The manifest and the ledger
+name the topic, the partition and the first and last offset. From the archive you
+get back the values as lines, not the records:
+
+| In the topic | In the archive |
+|---|---|
+| Key, headers, the timestamp and offset of each record | not kept |
+| A record without a value (a tombstone) | an empty line, as for an empty value |
+| A value with a newline in it (Avro, Protobuf, formatted JSON, a stack trace) | the same bytes, but nothing says where the record ends |
+| A value that ends in a newline | the same line as for the value without it |
+| Records removed by compaction, or transaction markers | nothing: line N is not the first offset plus N |
+
+For one JSON document or log line per record, with a key you do not need, this
+loses nothing. Otherwise keep the topic's own retention as long as you need the
+records, or put what you need into the value.
+
+The engine says once per topic, in a WARN, which of these it has met, and counts
+it in `vtop_kafka_partition_events_total` (`not_kept_null`, `not_kept_newline`,
+`not_kept_key`, `not_kept_headers`). Verification, `vtopctl scrub` and
+`vtopctl audit-coverage` do not see it: they compare the archive with what was
+to be written.
+
 ## A three-broker cluster
 
 The [kafka cluster](https://github.com/allamiro/vtop-engine/blob/main/.github/workflows/kafka-cluster.yml)

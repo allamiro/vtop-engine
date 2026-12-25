@@ -3770,3 +3770,61 @@ async fn a_held_kafka_rebuild_over_four_times_the_byte_limit_is_released() {
         "it is released and sealed by the thresholds, not held whole: {committed:?}"
     );
 }
+
+/// The archive of a topic is the values of its records, as lines. What a
+/// record has beside that is counted once per topic, and its value is still
+/// archived.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn what_the_archive_does_not_keep_of_a_record_is_counted() {
+    use rdkafka::message::{Header, OwnedHeaders};
+    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+    const EVENTS: [&str; 4] = [
+        "not_kept_null",
+        "not_kept_newline",
+        "not_kept_key",
+        "not_kept_headers",
+    ];
+    // Over every topic; no other test here writes such records.
+    let counted = || {
+        let mx = vtop_core::telemetry::init().unwrap();
+        EVENTS.map(|event| {
+            let events = &mx.kafka_partition_events_total;
+            events.with_label_values(&[event]).get()
+        })
+    };
+    let (topic, _cleanup) = fresh_topic("not_kept", 5).await;
+    let group = unique_group("not-kept");
+    let mut adapter =
+        KafkaSource::new(kafka_cfg(&bootstrap(), &group), TelemetryFormat::Cef).unwrap();
+    let sources = [kafka_source(&topic)];
+    let mut read = 0;
+    while read < 5 {
+        read += read_pass(&mut adapter, &sources).await[0];
+    }
+    let before = counted();
+
+    let producer: BaseProducer = build_client_config(&kafka_cfg(&bootstrap(), "vtop-it-producer"))
+        .unwrap()
+        .create()
+        .expect("producer");
+    for _ in 0..2 {
+        let headers = OwnedHeaders::new().insert(Header {
+            key: "trace",
+            value: Some("1"),
+        });
+        let tombstone = BaseRecord::<str, str>::to(&topic).key("k");
+        producer.send(tombstone).expect("enqueue a tombstone");
+        let two_lines = BaseRecord::<str, str>::to(&topic).payload("a\nb");
+        producer
+            .send(two_lines.headers(headers))
+            .expect("enqueue two lines");
+    }
+    producer
+        .flush(std::time::Duration::from_secs(10))
+        .expect("flush produce");
+    while read < 9 {
+        read += read_pass(&mut adapter, &sources).await[0];
+    }
+    assert_eq!(counted(), before.map(|n| n + 1), "{EVENTS:?}, once each");
+}

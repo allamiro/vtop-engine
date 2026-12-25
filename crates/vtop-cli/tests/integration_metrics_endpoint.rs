@@ -42,7 +42,7 @@ const DASHBOARD_METRICS: [&str; 12] = [
 
 /// The `event` values of `vtop_kafka_partition_events_total` (#675), as the
 /// Kafka source counts them.
-const KAFKA_PARTITION_EVENTS: [&str; 7] = [
+const KAFKA_PARTITION_EVENTS: [&str; 11] = [
     "no_partitions",
     "lookup_failed",
     "grew",
@@ -50,6 +50,10 @@ const KAFKA_PARTITION_EVENTS: [&str; 7] = [
     "start_deferred",
     "pinned_before_renewal",
     "recreated_or_truncated",
+    "not_kept_null",
+    "not_kept_newline",
+    "not_kept_key",
+    "not_kept_headers",
 ];
 
 fn populated() -> String {
