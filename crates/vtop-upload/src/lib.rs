@@ -16,6 +16,9 @@ pub mod mock;
 pub mod multipart;
 pub mod s3_native;
 pub mod s3cmd_backend;
+#[cfg(test)]
+#[path = "../../vtop-adapters/src/test_logs.rs"]
+mod test_logs;
 
 pub use vtop_core::effective_config::{verification_method, VerificationMethod};
 

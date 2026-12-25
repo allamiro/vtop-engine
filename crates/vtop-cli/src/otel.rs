@@ -46,7 +46,7 @@ pub async fn shutdown() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::Engine;
     use crate::testkit::file_config;
@@ -86,7 +86,7 @@ mod tests {
     /// wanted, and this thread's exporter gets nothing. A second dispatcher,
     /// registered once and kept for the life of the process, means there is
     /// never exactly one. It wants nothing, so it adds no span anywhere.
-    fn subscribe(
+    pub(crate) fn subscribe(
         subscriber: impl tracing::Subscriber + Send + Sync + 'static,
     ) -> tracing::subscriber::DefaultGuard {
         static ALWAYS_A_SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
