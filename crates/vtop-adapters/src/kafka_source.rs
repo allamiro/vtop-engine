@@ -9304,6 +9304,19 @@ mod tests {
         assert_eq!(cc.get("enable.auto.commit"), Some("false"));
     }
 
+    /// A codec that is not built in stops the read pass at the first batch
+    /// compressed with it, for every topic.
+    #[test]
+    fn every_kafka_codec_is_built_in() {
+        let config = build_client_config(&cfg()).unwrap();
+        let config = config.create_native_config().unwrap();
+        let features = config.get("builtin.features").unwrap();
+        let features: Vec<_> = features.split(',').map(str::trim).collect();
+        for codec in ["gzip", "snappy", "lz4", "zstd"] {
+            assert!(features.contains(&codec), "{codec}: {features:?}");
+        }
+    }
+
     #[test]
     fn missing_password_env_is_a_config_error_not_a_silent_downgrade() {
         // The operator asked for SASL by naming an env var. If that var is not
