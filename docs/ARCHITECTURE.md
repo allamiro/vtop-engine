@@ -544,6 +544,46 @@ What follows from that, in the engine:
   itself (`EXDEV` - a bind-mounted single file - `EACCES`, `EPERM`,
   `EROFS`, `EBUSY`) keeps the file, says so with the errno and what to fix,
   and is retried a quiet period later.
+- **...and only when the store still has what an earlier run archived of it.**
+  The ledger says that a batch was verified in the store when it was committed.
+  A file can wait much longer than that for its delete: it was archived with
+  `delete_after_commit` off, or the engine was stopped. By then a lifecycle rule
+  can have expired the objects, or the bucket was lost and an empty one has its
+  name, and the file is the only copy. So after a restart the engine asks the
+  store (a HEAD request each) for the object and the manifest of every batch the
+  file consists of, before it deletes a file that an earlier process archived a
+  part of (`vtop-cli` `archive_check.rs`). What it committed itself since the
+  start it has just verified, and does not ask for.
+  - Everything is there: the file is deleted, by the checks below, which run
+    after the answer. The answer holds for an hour from when the store was first
+    asked about the file.
+  - Something is missing, or an object has another size than the ledger says:
+    the file is kept (`archive_missing`), and the store is asked again when more
+    of the file is committed or at the next start. A WARN names each of the first
+    five files in an hour and what is missing; the others are counted in one more
+    line.
+  - The store does not answer, or refuses, or its backend cannot tell a missing
+    object from a refused request: the file is kept (`archive_unknown`) and the
+    store is asked again after `delete_quiet_seconds`, at most a minute. That
+    pause doubles each time, up to an hour. After eight such files the round ends,
+    and the files it left out wait half as long.
+
+  The requests run beside the read passes, for four files at once with four
+  requests each. There are two requests for a batch: 2,000 for a file of 1,000
+  batches, 20,000 for 10,000 files of one batch. One round is of at most 1,000
+  files. `process-once` waits for the answers for ten minutes a run at most, and
+  leaves the rest to the next one.
+
+  A file that was renamed or copied, and read on from where its original was
+  archived to, has no row of the bytes below under its own path. The rows of its
+  original are asked for then. They are found by what they recorded of the
+  file's bytes: with the inode the first page and the page at the row's end for a
+  renamed file, the digest of every byte below the row's end for a copy. That
+  reads the ledger from end to end, once or a few times for all files of a
+  round, and hashes the copies. Batches that were pruned from the ledger
+  (`engine.ledger_retention_days`) are not known any more: the rows that are left
+  decide, there is always the newest one, and before the file is deleted a line in
+  the log (`archive_partly_asked`) names it and the part that was not asked for.
 - **A configured path that is a symbolic link is never deleted.** A rename
   moves the link, not its target: #631's delete removed the link, left the
   target, and dropped the cursor, so a writer still writing to the target
