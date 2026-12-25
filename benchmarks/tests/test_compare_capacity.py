@@ -374,7 +374,9 @@ def test_assert_live_fails_a_run_that_showed_only_one_side_and_says_when_it_cann
 # ------------------------------------------------------------- the January plans
 
 JANUARY = {
-    ("archive", "jan-kafka-correct"): 44, ("spool", "jan-drain-spool"): 32, ("spool", "jan-spool-correct"): 22,
+    ("archive", "jan-kafka-correct"): 44, ("archive", "jan-store-outage"): 12, ("archive", "jan-recreated-topic"): 21,
+    ("archive", "jan-live-age"): 12,
+    ("spool", "jan-drain-spool"): 32, ("spool", "jan-spool-correct"): 22,
     ("spool", "jan-files-correct-vtop"): 22, ("spool", "jan-files-correct-others"): 66, ("spool", "jan-live"): 24,
 }
 
@@ -423,6 +425,9 @@ def test_a_january_plan_whose_rows_or_hours_change_alone_is_refused(kind, name):
 WHO = {
     ("archive", "jan-kafka-correct"): "connect-lenses/exactly-once vector/acks vector/disk-buffer vtop/strong "
                                       "vtop/verify-readback",
+    ("archive", "jan-store-outage"): "connect-lenses/exactly-once-small vector/acks-small vtop/strong-small",
+    ("archive", "jan-recreated-topic"): "connect-lenses/exactly-once-small vector/acks-small vtop/strong-small",
+    ("archive", "jan-live-age"): "vector/acks vtop/age5 vtop/strong",
     ("spool", "jan-drain-spool"): "fluent-bit/durable vector/acks vector/disk-buffer vtop/strong",
     ("spool", "jan-spool-correct"): "vtop/strong",
     ("spool", "jan-files-correct-vtop"): "vtop/strong",

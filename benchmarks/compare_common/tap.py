@@ -24,6 +24,15 @@ object in `one_in` (chosen by a seeded hash of the key, so every tool's
 corrupted set is decided by the same rule), and records which keys it
 corrupted.
 
+In the `store-outage` cell it plays a store that is gone for some seconds
+(`outage`): every connection that is open when the outage starts is reset, and
+every connection made while it lasts is accepted and reset at once, before a
+byte is read, so the tool's request cannot reach the store. A connection must be
+accepted to be counted, so a tool sees "connection reset", not "connection
+refused"; both are a store that does not answer. Each outage records how many
+connections it reset while it lasted (`refused`) and how many requests it cut off
+(`cut`).
+
 Every request is one line of a trace (CSV): times, method, path, query,
 status, bytes each way, its PUT number, and whether it was flipped or killed.
 Performance cells never run through the tap (#744 rule 17): `refuse_in_cell`
@@ -33,8 +42,9 @@ is the check every runner calls.
         --control 0.0.0.0:9300 --trace /logs/tap.csv [--fault-seed 7 --fault-one-in 10]
 
 The control port takes `POST /arm` ({"kind": "K1"|"K2", "n": N, "container": NAME}),
-`POST /reset` (a restarted tool counts PUTs from zero) and `GET /state` (`put_count`, the object PUTs
-counted; `gets`, the object GETs answered with a status under 300; the armed and fired kills; the corrupted keys).
+`POST /reset` (a restarted tool counts PUTs from zero), `POST /outage` ({"seconds": S}) and `GET /state` (`put_count`,
+the object PUTs counted; `last_put_ok_at`, when the store last answered one with a status under 300; `gets`, the object
+GETs answered with a status under 300; the armed and fired kills; the corrupted keys; the outages).
 """
 from __future__ import annotations
 
@@ -44,13 +54,16 @@ import csv
 import hashlib
 import json
 import os
+import socket
+import struct
 import sys
 import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-TAP_CELLS = ("crash-K1", "crash-K2", "crash-K3", "crash-K4-rotation", "verify-fault", "down-while-rotating")
+TAP_CELLS = ("crash-K1", "crash-K2", "crash-K3", "crash-K4-rotation", "verify-fault", "down-while-rotating",
+             "store-outage")
 TRACE_COLUMNS = ("t_start", "t_end", "conn", "method", "path", "query", "status", "req_bytes", "resp_bytes",
                  "put_n", "flipped", "killed")
 MAX_HEAD = 64 * 1024
@@ -131,6 +144,17 @@ async def read_head(reader: asyncio.StreamReader) -> bytes | None:
     return head
 
 
+def reset_connection(writer: asyncio.StreamWriter) -> None:
+    """Close a connection with a TCP reset, as a store that died does, whatever is still buffered on it."""
+    sock = writer.get_extra_info("socket")
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError:
+            pass  # the peer closed it first
+    writer.transport.abort()
+
+
 async def _open(gate: asyncio.Event | None) -> None:
     if gate is not None:
         await gate.wait()
@@ -209,6 +233,11 @@ class Tap:
         self.fired: list[dict[str, Any]] = []
         self.corrupted: list[str] = []
         self.gets: list[str] = []
+        self.last_put_ok_at = 0.0
+        self.outages: list[dict[str, Any]] = []
+        self._down_until = 0.0
+        self._live: dict[int, tuple[asyncio.StreamWriter, asyncio.StreamWriter]] = {}
+        self._busy: set[int] = set()  # connections with a request the store has not finished answering
         self._gate: asyncio.Event | None = None
         self._conn = 0
         self._trace = None
@@ -244,7 +273,26 @@ class Tap:
 
     def state(self) -> dict[str, Any]:
         return {"put_count": self.put_count, "armed": self.armed, "fired": self.fired,
-                "corrupted": self.corrupted, "gets": len(self.gets)}
+                "corrupted": self.corrupted, "gets": len(self.gets), "last_put_ok_at": self.last_put_ok_at,
+                "outages": self.outages}
+
+    def outage(self, seconds: float) -> None:
+        """The store is gone from now for `seconds`. Zero cuts nothing and refuses nothing: the cell that asks for it
+        must then find that its fault was not reached."""
+        if seconds < 0:
+            raise TapRefused("an outage lasts zero seconds or more")
+        now = self.clock()
+        if now < self._down_until:
+            raise TapRefused("an outage is running")
+        entry = {"started_at": now, "ends_at": now + seconds, "refused": 0, "cut": 0}
+        self.outages.append(entry)
+        if seconds == 0:
+            return
+        self._down_until = now + seconds
+        entry["cut"] = len(self._busy)
+        for writers in list(self._live.values()):
+            for writer in writers:
+                reset_connection(writer)
 
     async def _fire(self, kind: str, n: int, delivered_at: float) -> None:
         armed = self.armed or {}
@@ -271,14 +319,28 @@ class Tap:
     async def handle(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
         self._conn += 1
         conn = self._conn
+        if self.clock() < self._down_until:
+            self.outages[-1]["refused"] += 1
+            self._trace_row({"t_start": f"{self.clock():.3f}", "conn": conn, "killed": "outage"})
+            reset_connection(client_writer)
+            return
         upstream_reader, upstream_writer = await asyncio.open_connection(*self.upstream, limit=MAX_HEAD)
+        if self.clock() < self._down_until:  # the outage began while the store was being dialled
+            self.outages[-1]["refused"] += 1
+            reset_connection(client_writer)
+            reset_connection(upstream_writer)
+            return
+        self._live[conn] = (client_writer, upstream_writer)
         try:
             while True:
+                self._busy.discard(conn)
                 if not await self._one(conn, client_reader, client_writer, upstream_reader, upstream_writer):
                     break
         except (asyncio.IncompleteReadError, ConnectionError, TapRefused):
             pass
         finally:
+            self._live.pop(conn, None)
+            self._busy.discard(conn)
             for writer in (client_writer, upstream_writer):
                 writer.close()
 
@@ -287,6 +349,7 @@ class Tap:
         head = await read_head(client_reader)
         if head is None:
             return False
+        self._busy.add(conn)
         started = self.clock()
         request_line, headers = parse_head(head)
         method, target = request_line.split(" ")[:2]
@@ -357,6 +420,8 @@ class Tap:
         delivered = self.clock()
         row.update({"status": status, "req_bytes": request_bytes, "resp_bytes": response_bytes,
                     "t_end": f"{delivered:.3f}"})
+        if put_n is not None and status < 300:
+            self.last_put_ok_at = delivered
         armed = self.armed
         if put_n is not None and armed and armed["kind"] == "K2" and armed["n"] == put_n and status < 300:
             self.gate.clear()
@@ -389,6 +454,8 @@ async def _control(tap: Tap, reader: asyncio.StreamReader, writer: asyncio.Strea
                 tap.arm(spec["kind"], int(spec["n"]), spec.get("container", ""))
             elif method == "POST" and path == "/reset":
                 tap.reset()
+            elif method == "POST" and path == "/outage":
+                tap.outage(float(json.loads(body or b"{}")["seconds"]))
             elif method != "GET" or path != "/state":
                 status, answer = 404, {"error": f"no {method} {path}"}
         except (TapRefused, KeyError, ValueError) as exc:

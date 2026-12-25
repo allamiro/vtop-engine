@@ -99,7 +99,8 @@ USE_CASES: tuple[UseCase, ...] = (
                       "archive", ("records", "mib")),
          SummaryChart("summary-a-cost", "(a) CPU and store requests per GiB archived",
                       "CPU-seconds from the tool container's cgroup counters; PUT and GET from the store's own "
-                      "request counters. VTOP reads objects back by design.",
+                      "request counters. VTOP reads objects back by design. PUT per GiB is not on an equal footing: "
+                      "each tool closes an object at 32 MiB, and each counts other bytes (the drain's page has them).",
                       "archive", ("cpu", "put", "get")),
          SummaryChart("summary-a-latency", "(a) Time until a record is in the store",
                       "A producer at half the slowest tool's median drain rate; p99 per record, two clocks: visible "

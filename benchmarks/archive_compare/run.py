@@ -31,10 +31,12 @@ committed by hand in a data PR; nothing here commits.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import csv
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -49,8 +51,9 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from archive_compare import check_bucket, commits, faults, producer  # noqa: E402
-from archive_compare.kind import KIND, LIVE_CELLS, TOOLS  # noqa: E402
+from archive_compare import check_bucket, commits, evidence, faults, outage, producer, recreated  # noqa: E402
+from archive_compare.kind import CONTROLS, KIND, LIVE_CELLS, LOSS_CELLS  # noqa: E402
+from archive_compare.kind import TOOLS as PRODUCTS  # noqa: E402
 from compare_common import (  # noqa: E402
     capacity,
     cgroup,
@@ -73,6 +76,8 @@ RESULTS = os.path.join(HERE, "results")
 BUCKET = "bench"
 TOPIC = "bench"
 PROBE_TOPIC = "capacity-probe"  # the producer's own capacity is measured here, before the tool starts
+STOP_FILE = "stop-producing"  # in the run's logs, where the producer looks for it
+TOOLS = {**PRODUCTS, **CONTROLS}  # what a plan can name; a control has no entry in products.toml
 CONFIGS = {system: dict(spec["profiles"]) for system, spec in TOOLS.items()}
 EXTRA_CONFIGS = {system: dict(spec.get("extra_configs") or {}) for system, spec in TOOLS.items()}
 KAFKA_IMAGE = "apache/kafka:4.3.2@sha256:852a0d49fc4e656b022e7f23785411802c9a088c78a7c5e39f33969de9c227a7"
@@ -82,9 +87,18 @@ DEVIATIONS = [
     "content may not. The smoke counts byte-exact and JSON-equal records separately; the checker reads the id token "
     "in either form, and MiB/s is of source bytes (the value as produced), so the framing does not change it "
     "(rule 15).",
-    "Object size is set by each tool's documented threshold nearest to 'about 32 MiB uncompressed or 60 s': VTOP "
-    "`batching.max_bytes` and Vector `batch.max_bytes` count uncompressed payload; Connect (Lenses) `flush.size` "
-    "counts the staged file. The measured object sizes (p50 and p99) are reported.",
+    # Vector 0.61.0, `batch.max_bytes`: "This is based on the uncompressed size of the batched events, before they are
+    # serialized or compressed." The size of an event, not of its payload: the S3 sink batches with
+    # `as_byte_size_config`, which adds up `ByteSizeOf::size_of`, "the in-memory size of this type".
+    # https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/util/batch.rs#L100-L106
+    # https://github.com/vectordotdev/vector/blob/v0.61.0/src/sinks/s3_common/sink.rs#L50-L51
+    # https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-stream/src/batcher/limiter.rs#L77-L83
+    # https://github.com/vectordotdev/vector/blob/v0.61.0/lib/vector-common/src/byte_size_of.rs#L11-L21
+    "Object size is set by each tool's documented threshold nearest to 'about 32 MiB or 60 s', and the three count "
+    "different bytes: VTOP `batching.max_bytes` the uncompressed payload; Vector `batch.max_bytes` the size of its "
+    "events in memory, which includes about 950 bytes an event beside the payload here; Connect (Lenses) `flush.size` "
+    "the staged file, which is compressed. So object counts, object sizes and PUTs per GiB are not on an equal "
+    "footing. The measured object sizes (p50 and p99) are reported.",
     "Connect's `.temp-upload/` objects (the staging step of its exactly-once commit) and `.indexes/` entries "
     "(its commit-chain bookkeeping) are counted as orphan objects and listed by name, as #746 specifies; the "
     "`.indexes/` entries are permanent by design, so Connect's orphan count has a floor.",
@@ -99,6 +113,7 @@ DEVIATIONS = [
     "Connect runs in standalone mode (one worker, no internal topics); its sink tasks' offsets are committed to the "
     "consumer group, as in distributed mode (#746 open question 2).",
 ]
+NOTICE_SECONDS = 330  # Kafka clients ask for a topic's metadata at least every 5 min by default (recreated-topic)
 QUIET_SECONDS = 75  # one 60 s batch age and margin: no new object for this long is quiescence
 LAG_GROWTH = 0.05  # the live window's allowed lag growth, a share of its offered records (stats.sustained's tolerance)
 SOURCE_CPUS, SOURCE_MEMORY = "2", "3g"
@@ -147,7 +162,7 @@ class Lab:
     """One Compose project: the source, the store, the offset sampler, one tool, and in some cells the tap."""
 
     def __init__(self, project: str, system: str, config: str, *, cell: str, vtop_image: str, tap: bool, logs: str,
-                 cpus: str, memory: str, partitions: int, fault_args: str = ""):
+                 cpus: str, memory: str, partitions: int, fault_args: str = "", tool_env: dict[str, str] | None = None):
         if tap:
             tap_module.refuse_in_cell(cell)  # a drain or live cell through the tap is refused (rule 17)
         self.project, self.system, self.tap, self.logs = project, system, tap, logs
@@ -160,7 +175,8 @@ class Lab:
                     "KAFKA_MEMORY": SOURCE_MEMORY, "KAFKA_IMAGE": KAFKA_IMAGE, "TOPIC": TOPIC,
                     "PARTITIONS": str(partitions), "STORE_ALIAS": "minio-real" if tap else "minio",
                     "DOCKER_SOCKET": "/var/run/docker.sock", "HARNESS_IMAGE": lab.HARNESS_IMAGE,
-                    "FAULT_ARGS": fault_args}
+                    "FAULT_ARGS": fault_args, **(tool_env or {})}
+        self.memory_kills = 0  # lives of the tool that the kernel ended for memory, as far as they were looked at
         self.env.update({k: v for k, v in (("KAFKA_CPUS", os.environ.get("VTOP_SOURCE_CPUS")),
                                            ("KAFKA_MEMORY", os.environ.get("VTOP_SOURCE_MEMORY"))) if v})
         self.profiles = ["--profile", self.service] + (["--profile", "tap"] if tap else [])
@@ -239,22 +255,45 @@ class Lab:
 
     # ---- the source and the producer
 
-    def console_producer(self, topic: str = TOPIC) -> list[str]:
+    def topics(self, *args: str) -> str:
+        return self.compose("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka", "/opt/kafka/bin/kafka-topics.sh",
+                            "--bootstrap-server", "kafka:9092", *args, timeout=120).stdout
+
+    def topic_id(self) -> str:
+        """The broker's id of the topic, which a topic made again under the same name does not keep; '' if none."""
+        found = re.search(r"TopicId: (\S+)", self.topics("--describe", "--topic", TOPIC))
+        return found[1] if found else ""
+
+    def make_topic(self, topic: str) -> None:
+        self.topics("--create", "--topic", topic, "--partitions", str(self.partitions), "--replication-factor", "1")
+
+    def first_batches(self) -> list[int]:
+        """How many records the first batch of each partition holds, from the broker's own log files."""
+        out = []
+        for part in range(self.partitions):
+            text = self.compose("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka",
+                                "/opt/kafka/bin/kafka-dump-log.sh", "--files",
+                                f"/var/lib/kafka/data/{TOPIC}-{part}/{0:020d}.log", timeout=120).stdout
+            first = re.search(r"baseOffset: 0 lastOffset: (\d+) ", text)
+            out.append(int(first[1]) + 1 if first else 0)
+        return out
+
+    def console_producer(self, topic: str = TOPIC, linger_ms: int = 5) -> list[str]:
         return self.command("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka",
                             "/opt/kafka/bin/kafka-console-producer.sh", "--bootstrap-server", "kafka:9092",
                             "--topic", topic, "--reader-property", "parse.key=true",
                             "--reader-property", f"key.separator={producer.KEY_SEPARATOR}",
-                            "--command-property", "acks=all", "--command-property", "linger.ms=5",
+                            "--command-property", "acks=all", "--command-property", f"linger.ms={linger_ms}",
                             "--batch-size", "131072")
 
-    def produce(self, producer_args: list[str], timeout: float, topic: str = TOPIC) -> None:
+    def produce(self, producer_args: list[str], timeout: float, topic: str = TOPIC, linger_ms: int = 5) -> None:
         """Pipe the seeded producer (in the lab) into the console producer (in the source's container)."""
         gen_err = os.path.join(self.logs, "producer.err")
         with open(gen_err, "ab") as err:
             gen = subprocess.Popen(self.command("run", "--rm", "-T", "--no-deps", "producer", "python", "-m",
                                                 "archive_compare.producer", *producer_args),
                                    stdout=subprocess.PIPE, stderr=err, env={**os.environ, **self.env})
-            sink = subprocess.Popen(self.console_producer(topic), stdin=gen.stdout, stdout=subprocess.PIPE,
+            sink = subprocess.Popen(self.console_producer(topic, linger_ms), stdin=gen.stdout, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, env={**os.environ, **self.env})
             gen.stdout.close()
             try:
@@ -275,9 +314,7 @@ class Lab:
     def producer_capacity(self, seed: int, size: int) -> float:
         """The records a second the live cell's own path (the seeded producer, the pipe, the console producer, the
         broker) carries flat out, measured on a topic of its own that no tool reads."""
-        self.compose("exec", "-T", "-e", "KAFKA_HEAP_OPTS=-Xmx256m", "kafka", "/opt/kafka/bin/kafka-topics.sh",
-                     "--bootstrap-server", "kafka:9092", "--create", "--topic", PROBE_TOPIC, "--partitions",
-                     str(self.partitions), "--replication-factor", "1", timeout=120)
+        self.make_topic(PROBE_TOPIC)
         self.produce(["probe", "--seed", str(seed), "--tag", "probe000", "--size", str(size), "--partitions",
                       str(self.partitions), "--log", "/logs/probe.json"], timeout=300, topic=PROBE_TOPIC)
         with open(os.path.join(self.logs, "probe.json"), encoding="utf-8") as handle:
@@ -321,6 +358,26 @@ class Lab:
     def running(self) -> bool:
         name = self.container()
         return bool(name) and bool(lab.container_exit(name)["running"])
+
+    def end_of_life(self) -> dict[str, Any]:
+        """How the tool's present life stands or ended. A restart forgets it, so a kill cell asks before each."""
+        state = lab.container_exit(self.container())
+        if not isinstance(state.get("oom_killed"), bool):
+            raise RuntimeError("missing container OOMKilled status")
+        self.memory_kills += state["oom_killed"]
+        return state
+
+    def exit_note(self) -> str:
+        """The tool's state at the end of the run, for the row's note; '' when there is no container to ask."""
+        if not self.container():
+            return ""
+        state = self.end_of_life()
+        memory = f"killed for memory {self.memory_kills}x" if self.memory_kills else "never killed for memory"
+        return f"tool at the end: {'running' if state['running'] else 'exit code ' + str(state['exit_code'])}, {memory}"
+
+    def copy_out(self, path: str, target: str) -> None:
+        """A directory of the tool's container, running or not, copied into the existing directory `target`."""
+        lab.sh(["docker", "cp", f"{self.container()}:{path}/.", target], timeout=600)
 
     def kill(self) -> float:
         docker_api.kill(self.container())
@@ -382,6 +439,18 @@ def _wait(predicate: Callable[[], bool], seconds: float, what: str, interval: fl
             return
         time.sleep(interval)
     raise RuntimeError(f"{what} was not ready within {seconds:.0f} s")
+
+
+def _with(note: str | None, more: str) -> str:
+    return "; ".join(part for part in (note, more) if part)
+
+
+def _state_of(tool: Lab) -> str:
+    """`exit_note` for a run that failed: what it cannot tell must not hide the failure itself."""
+    try:
+        return tool.exit_note()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        return f"the tool's state is not known ({str(exc)[-120:]})"
 
 
 def _until(predicate: Callable[[], bool], seconds: float, interval: float = 0.5) -> bool:
@@ -528,19 +597,23 @@ def read_trace(logs: str) -> list[dict[str, str]]:
 
 
 def uses_tap(cell: str) -> bool:
-    """K1 and K2 fire on the store's requests and `verify-fault` flips a read-back, so they go through the tap; every
-    other cell goes straight to the store (K3 kills at a seeded time and needs none)."""
-    return cell in ("crash-K1", "crash-K2", "verify-fault")
+    """K1 and K2 fire on the store's requests, `verify-fault` flips a read-back and `store-outage` takes the store away,
+    so they go through the tap; every other cell goes straight to the store (K3 kills at a seeded time)."""
+    return cell in ("crash-K1", "crash-K2", "verify-fault", "store-outage")
 
 
 class Runner:
     def __init__(self, args: argparse.Namespace, env: dict[str, Any], run_dir: str, vtop_image: str):
         self.args, self.env, self.run_dir, self.vtop_image = args, env, run_dir, vtop_image
         self.tag = lab.run_tag(env["run_id"])
+        self.new_tag = lab.run_tag(f"{env['run_id']}/again")  # the records of a topic made again (`recreated-topic`)
         self.index = 0
         self.kill_log = kills.KillLog(os.path.join(run_dir, "kills.csv"), env["run_id"])
 
     def describe(self, item: plans.Planned) -> dict[str, str]:
+        if item.system in CONTROLS:
+            return {"system_version": "this repository", "image_digest": lab.HARNESS_IMAGE,
+                    "config_sha256": self.env["configs"][item.system][item.profile]["sha256"]}
         reg = registry.load()
         entry = registry.product(reg, item.system)
         image = self.vtop_image if item.system == "vtop" else entry.get("image", "")
@@ -585,15 +658,17 @@ class Runner:
         if item.cell == "verify-fault":
             fault_args = f"--fault-seed {int(p.get('fault_seed', 746))} --fault-one-in {int(p.get('fault_one_in', 10))}"
         project = f"vtop746-{self.tag}-{self.index}"
+        buffer = evidence.buffer_of(item.system, item.profile, item.cell)
         tool = Lab(project, item.system, config, cell=item.cell, vtop_image=self.vtop_image, tap=tap, logs=logs,
                    cpus=self.args.tool_cpus, memory=self.args.tool_memory, partitions=int(p.get("partitions", 3)),
-                   fault_args=fault_args)
+                   fault_args=fault_args, tool_env=buffer.env if buffer else None)
         tool.down()
         try:
             tool.up_base()
-            return self._cell(item, tool, logs)
-        except runner.ToolFailed as exc:
-            raise runner.ToolFailed(f"{exc} ({lab.exit_note(tool.container())})") from exc
+            out = self._cell(item, tool, logs)
+            return {**out, "note": _with(out.get("note"), tool.exit_note())}
+        except (runner.ToolFailed, runner.CellRefused) as exc:
+            raise type(exc)(_with(str(exc), _state_of(tool))) from exc
         finally:
             self.kill_log.write()  # a failed run's kills too, with no gap
             try:
@@ -663,6 +738,8 @@ class Runner:
         before = tool.request_counts() if item.cell == "drain" else None
         sampler = cgroup.Sampler(container, docker_api.stats)
         total = records
+        again: recreated.Recreated | None = None
+        keeper = evidence.Keeper(logs) if evidence.buffer_of(item.system, item.profile, item.cell) else None
         with sampler:
             started = tool.start_tool()
             # What happens to the running tool: one driver per kind of cell. A new fault cell adds its own here, a
@@ -673,9 +750,29 @@ class Runner:
                 total = len(produced)
                 ends = producer.counts(0, total, partitions)
             elif kind:
-                out.update(self._kill_and_restart(item, tool, points, kind, container, started, timeout))
-            entries = quiesce(lambda: tool.listing(), tool.running, lambda: tool.timeline().lag(ends),
-                              quiet=QUIET_SECONDS, timeout=timeout)
+                out.update(self._kill_and_restart(item, tool, points, kind, container, started, timeout, keeper))
+            elif item.cell == "store-outage":
+                total = self._store_outage(tool, p, seed, size, partitions, records)
+                ends = producer.counts(0, total, partitions)
+            elif item.cell == "recreated-topic":
+                again = self._recreate_topic(tool, p, seed, size, partitions, ends)
+
+            def lag() -> int:
+                seen = tool.timeline()
+                return seen.lag_since(again.new_ends, again.deleted_at) if again else seen.lag(ends)
+
+            def settle() -> list[dict[str, Any]]:
+                try:
+                    return quiesce(lambda: tool.listing(), tool.running, lag,
+                                   quiet=QUIET_SECONDS, timeout=float(p.get("catch_up_seconds", timeout)))
+                except runner.ToolFailed as exc:
+                    if item.cell not in LOSS_CELLS:
+                        raise
+                    if item.cell == "store-outage":
+                        self._outages(tool, logs)  # what happened, for whoever reads why it did not catch up
+                    raise runner.CellRefused(f"{outage.NOT_CAUGHT_UP}: {exc}") from exc
+
+            entries = settle()
             ended = time.time()
         after = tool.request_counts() if before is not None else None
         harness_requests = None
@@ -689,7 +786,32 @@ class Runner:
             unit = store.requests_by_method(idle_before, tool.request_counts())
             harness_requests = {method: unit[method] * tool.polls for method in unit}
         snap = tool.snapshot(tempfile.mkdtemp(prefix="snap-", dir=logs))
-        result = check_bucket.check(snap, total, self.tag)
+        if item.cell == "store-outage":
+            named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
+            result = check_bucket.check(named, total, self.tag)
+            met = self._outages(tool, logs)
+            reason = outage.not_reached(item.system, met, result.gaps)
+            if reason:
+                raise runner.CellRefused(reason)
+            unnamed = check_bucket.only_in(loose, result.missing, self.tag)
+            out["note"] = outage.note(item.system, met, unnamed, len(loose))
+        elif again:
+            named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
+            late = again.deleted_at + NOTICE_SECONDS - time.time()
+            if check_bucket.check(named, again.records, self.new_tag).gaps and late > 0:
+                time.sleep(late)  # a tool that has yet to notice the new topic may still go back for them
+                settle()
+                snap = tool.snapshot(tempfile.mkdtemp(prefix="snap-", dir=logs))
+                named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
+            result, old = check_bucket.check_again(named, again.records, self.new_tag, records, self.tag)
+            unnamed = check_bucket.only_in(loose, result.missing, self.new_tag)
+            under = recreated.below(result.missing, producer.layout(again.records, partitions), again.old_ends)
+            out["note"] = recreated.note(again, under, old.gaps, unnamed)
+        else:
+            result = check_bucket.check(snap, total, self.tag)
+        evidence.write_missing(logs, self.new_tag if again else self.tag, result.missing)
+        if keeper:
+            keeper.finish(snap, self.tag, bool(result.gaps))
         out.update({"records_expected": result.expected, "records_present": result.present_unique,
                     "gaps": result.gaps, "duplicates": result.duplicates, "torn_objects": result.torn_objects,
                     "orphan_objects": result.orphan_objects, "unexpected": result.unexpected})
@@ -704,6 +826,10 @@ class Runner:
                     f"smoke: {result.gaps} gaps, {result.duplicates} duplicates, {result.torn_objects} torn, "
                     f"{result.unexpected} unexpected, {len(wrong)} records that differ from the seeded one; the "
                     "tool is not timed (sample gaps: " + ",".join(map(str, result.gap_sample[:5])) + ")")
+        if item.cell == "drain" or live_cell:
+            sizes = result.object_sizes or [0]
+            out.update({"objects": result.data_objects, "object_size_p50_bytes": int(stats.percentile(sizes, 50)),
+                        "object_size_p99_bytes": int(stats.percentile(sizes, 99))})
         if item.cell == "drain":
             last_object = max(result.first_visible.values()) if result.first_visible else started
             lag_zero = [timeline.committed_at(part, end - 1) for part, end in enumerate(ends) if end]
@@ -713,7 +839,6 @@ class Runner:
             gib = source_bytes / 2**30
             counts = without_harness(store.requests_by_method(before, after), harness_requests)
             per = store.per_gib(counts, source_bytes)
-            sizes = result.object_sizes or [0]
             out.update({"window_seconds": f"{window:.1f}", "records_per_sec": f"{result.present_unique / window:.1f}",
                         "mib_per_sec": f"{source_bytes / 2**20 / window:.2f}", "source_bytes": source_bytes,
                         "cpu_seconds": f"{usage.cpu_seconds:.2f}",
@@ -722,8 +847,6 @@ class Runner:
                         "put_per_gib": f"{per['PUT']:.2f}", "get_per_gib": f"{per['GET']:.2f}",
                         "head_per_gib": f"{per['HEAD']:.2f}", "list_per_gib": f"{per['LIST']:.2f}",
                         "other_per_gib": f"{per['POST'] + per['DELETE'] + per['OTHER']:.2f}",
-                        "objects": result.data_objects, "object_size_p50_bytes": int(stats.percentile(sizes, 50)),
-                        "object_size_p99_bytes": int(stats.percentile(sizes, 99)),
                         "compression_ratio": f"{result.present_unique * (size + 1) / max(result.data_bytes, 1):.2f}"})
         if live_cell:
             measured = measured_window(produced, float(p.get("warmup_seconds", 120)),
@@ -782,8 +905,98 @@ class Runner:
             raise runner.CellRefused(reason)
         return produced, offered
 
+    def _store_outage(self, tool: Lab, p: dict[str, Any], seed: int, size: int, partitions: int, backlog: int) -> int:
+        """Take the store away `stops` times for `outage_seconds`, with a producer writing on beside the tool; returns
+        how many records the topic then holds.
+
+        The first outage waits for `after_puts` object PUTs, so that there is a commit before it. The next one waits
+        until the store has answered an object PUT again (at most `recover_seconds`: the tools wait up to a minute
+        between tries) and `up_seconds` more, so that each outage meets a tool at work, whatever its pace."""
+        down, up = float(p["outage_seconds"]), float(p.get("up_seconds", 15))
+        stop = os.path.join(tool.logs, STOP_FILE)
+        if os.path.exists(stop):
+            os.remove(stop)
+        base = producer.counts(0, backlog, partitions)
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            feed = pool.submit(tool.produce, [
+                "live", "--seed", str(seed), "--tag", self.tag, "--size", str(size), "--rate", str(p["rate"]),
+                "--start", str(backlog), "--base-offsets", ",".join(map(str, base)), "--seconds", "3600",
+                "--stop-file", f"/logs/{STOP_FILE}", "--log", "/logs/produced.csv", "--partitions", str(partitions)],
+                4000)
+            try:
+                puts = int(p.get("after_puts", 10))
+                if not _until(lambda: feed.done() or tool.tap_ctl("/state")["put_count"] >= puts, 300, 1):
+                    raise runner.CellRefused(f"{outage.NOT_REACHED}: the tool made fewer than {puts} object PUTs in "
+                                             "300 s, so nothing was in flight to cut")
+                for _ in range(int(p["stops"])):
+                    if feed.done():
+                        break  # it failed: `result` below says why
+                    until = tool.tap_ctl("/outage", {"seconds": down})["outages"][-1]["ends_at"]
+                    time.sleep(down)
+                    _until(lambda until=until: tool.tap_ctl("/state")["last_put_ok_at"] > until or not tool.running(),
+                           float(p.get("recover_seconds", 120)), 1)
+                    time.sleep(up)
+                early = feed.done()
+            finally:
+                with open(stop, "w", encoding="utf-8"):
+                    pass
+            feed.result()
+        if early:
+            raise RuntimeError("the producer ended before the last outage")
+        total = backlog + len(commits.read_produced(tool.produced_path))
+        ends = producer.counts(0, total, partitions)
+        if tool.end_offsets() != ends:
+            raise RuntimeError(f"the topic holds {tool.end_offsets()} records a partition, the producer logged {ends}")
+        return total
+
+    def _recreate_topic(self, tool: Lab, p: dict[str, Any], seed: int, size: int, partitions: int,
+                        old_ends: list[int]) -> recreated.Recreated:
+        """Delete the topic once the group has committed all of it, start the new topic's producer, and only then make
+        the topic again: the producer is waiting for it, so its first batches are there before a tool can look.
+
+        Its `linger.ms` is long enough that these batches are full (`recreated.not_reached` checks them in the broker's
+        log). `recreate: false` leaves the topic as it is, for the control that must end as `fault not reached`."""
+        if not _until(lambda: tool.timeline().lag(old_ends) == 0 or not tool.running(), 300, 2) or not tool.running():
+            raise runner.CellRefused(f"{outage.NOT_REACHED}: the group had not committed the whole of the first topic "
+                                     f"in 300 s (lag {tool.timeline().lag(old_ends)} records), so its position there "
+                                     "is not known")
+        old_id = tool.topic_id()
+        again = bool(p.get("recreate", True))
+        if again:
+            tool.topics("--delete", "--topic", TOPIC)
+        deleted_at = time.time()
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            feed = pool.submit(tool.produce, [
+                "live", "--seed", str(seed), "--tag", self.new_tag, "--size", str(size), "--rate", str(p["rate"]),
+                "--seconds", str(p["new_seconds"]), "--log", "/logs/produced.csv", "--partitions", str(partitions)],
+                float(p["new_seconds"]) + 300, linger_ms=500)
+            time.sleep(float(p.get("away_seconds", 10)))  # a JVM starts and asks for the topic meanwhile
+            if again:
+                tool.make_topic(TOPIC)
+            feed.result()
+        seen = recreated.Recreated(p["new_log"], old_id, tool.topic_id(), old_ends, tool.end_offsets(),
+                                   tool.first_batches(), deleted_at, len(commits.read_produced(tool.produced_path)))
+        with open(os.path.join(tool.logs, "recreated.json"), "w", encoding="utf-8") as handle:
+            json.dump(seen.facts(), handle, indent=1)
+        reason = recreated.not_reached(seen)
+        if reason:
+            raise runner.CellRefused(reason)
+        wrote = producer.counts(0, seen.records, partitions)
+        if seen.new_ends != wrote:
+            raise RuntimeError(f"the new topic holds {seen.new_ends} records a partition, the producer logged {wrote}")
+        return seen
+
+    def _outages(self, tool: Lab, logs: str) -> list[dict[str, Any]]:
+        """The run's outages with what the tap and VTOP's own log say of each; kept in `logs/<key>/outage.json`."""
+        ranges = outage.handed_back(tool.log_text()) if tool.system == "vtop" else []
+        met = outage.rounds(tool.tap_ctl("/state")["outages"], ranges)
+        with open(os.path.join(logs, "outage.json"), "w", encoding="utf-8") as handle:
+            json.dump(met, handle, indent=1)
+        return met
+
     def _kill_and_restart(self, item: plans.Planned, tool: Lab, points: list[kills.KillPoint], kind: str,
-                          container: str, started: float, timeout: float) -> dict[str, Any]:
+                          container: str, started: float, timeout: float,
+                          keeper: evidence.Keeper | None = None) -> dict[str, Any]:
         """Take the schedule's kills, restarting the tool after each; returns the row's `kills` (and a `note`)."""
         out: dict[str, Any] = {}
         life = started
@@ -802,6 +1015,11 @@ class Runner:
             fired += 1
             last = lab.last_log_line(container)
             _until(lambda: not tool.running(), 30)
+            tool.end_of_life()
+            if keeper:
+                path = evidence.BUFFERS[item.system, item.profile].path
+                keeper.at_kill(lambda target, path=path: tool.copy_out(path, target),
+                               [entry["key"] for entry in tool.listing()])
             if kind in ("K1", "K2"):
                 # The restarted life counts its PUTs from zero, and its trigger is armed before it starts.
                 tool.tap_ctl("/reset", {})
@@ -863,7 +1081,8 @@ def readback_note(out: dict[str, Any], gets: int, log_text: str, tap_corrupted: 
 
 def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image: str, configs: dict) -> dict:
     reg = registry.load()
-    images = {s: registry.product(reg, s).get("image", "") for s in plan["systems"] if s != "vtop"}
+    images = {s: lab.HARNESS_IMAGE if s in CONTROLS else registry.product(reg, s).get("image", "")
+              for s in plan["systems"] if s != "vtop"}
     images["vtop"] = lab.image_id(vtop_image) if vtop_image else ""
     for system in plan["systems"]:
         if TOOLS[system].get("image_tag"):
@@ -960,7 +1179,7 @@ def ensure_tool_images(systems: list[str], reg: dict[str, Any], rebuild: bool) -
                 log(f"building {tag} from {spec['dockerfile']}")
                 lab.sh(["docker", "build", "-f", os.path.join(REPO, spec["dockerfile"]), "-t", tag,
                         os.path.dirname(os.path.join(REPO, spec["dockerfile"]))], timeout=3600)
-        elif system != "vtop":
+        elif system != "vtop" and system not in CONTROLS:
             lab.ensure_image(registry.product(reg, system)["image"])
 
 
@@ -1022,7 +1241,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     reg = registry.load()
     registry.check(reg)
-    for system in plan["systems"]:
+    for system in [s for s in plan["systems"] if s not in CONTROLS]:
         registry.require_runnable(reg, system, private=args.private, use_case="a")
     drift = environment.config_drift(config_paths(plan["systems"]))
     if drift:
