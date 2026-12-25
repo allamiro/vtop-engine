@@ -13,10 +13,11 @@
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
-    VerificationClass,
+    FileRange, FileRangeColumns, VerificationClass,
 };
-use crate::store::StateStore;
+use crate::store::{FileRangeVisitor, StateStore};
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
@@ -945,6 +946,18 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
 /// holds the column, not over the rows.
 const NEWEST_CREATED_AT_SQL: &str = "SELECT MAX(created_at) FROM batches";
 
+/// [`StateStore::for_each_file_range`]. The source name of a file's row is its
+/// path, which has an index. The inode is read as the JSON token, as in
+/// `committed_cursors`.
+const FILE_RANGES_SQL: &str = "SELECT source_name, state, \
+        CAST(progress_end_json -> '$.inode' AS TEXT) AS inode, \
+        CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) AS began, \
+        CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS ended, \
+        CAST(progress_end_json -> '$.content_fingerprint' AS TEXT) AS content, \
+        CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix \
+     FROM batches WHERE source_type = ? AND source_name IN (SELECT value FROM json_each(?)) \
+     ORDER BY created_at DESC, batch_id DESC";
+
 #[async_trait]
 impl StateStore for SqliteStateStore {
     /// Insert a new batch. Plain INSERT (not INSERT OR REPLACE): a `batch_id` is
@@ -1381,6 +1394,30 @@ impl StateStore for SqliteStateStore {
         .await
         .map_err(map_sqlx)?;
         Ok(cursors_of(&rows, true))
+    }
+
+    async fn for_each_file_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        let mut rows = sqlx::query(FILE_RANGES_SQL)
+            .bind(source_type.as_str())
+            .bind(serde_json::to_string(paths)?)
+            .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            visit(FileRange::from(FileRangeColumns {
+                path: row.get("source_name"),
+                inode: row.get("inode"),
+                start: row.get("began"),
+                end: row.get("ended"),
+                state: row.get("state"),
+                content: row.get("content"),
+                prefix: row.get("prefix"),
+            }))?;
+        }
+        Ok(())
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -3168,6 +3205,28 @@ mod tests {
             };
             assert_eq!(ends.resume(), want, "{ordered} {by_time} {by_writing}");
         }
+    }
+
+    /// The rows of one file are found by an index, not among all of a ledger.
+    #[tokio::test]
+    async fn the_ranges_of_a_file_are_found_by_an_index() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {FILE_RANGES_SQL}"
+        )))
+        .bind("file")
+        .bind("[]")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("idx_batches_source (source_type=? AND source_name=?)")),
+            "{plan:?}"
+        );
     }
 
     /// The newest `created_at` is read from an index: every start asks for it,

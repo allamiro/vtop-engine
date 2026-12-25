@@ -28,10 +28,12 @@
 
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, FileRangeColumns,
+    VerificationClass,
 };
-use crate::store::StateStore;
+use crate::store::{FileRangeVisitor, StateStore};
 use async_trait::async_trait;
+use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::{ConnectOptions, Row};
 use std::net::IpAddr;
@@ -642,6 +644,16 @@ impl PgStateStore {
     }
 }
 
+/// [`StateStore::for_each_file_range`]: see the SQLite statement.
+const FILE_RANGES_SQL: &str = "SELECT source_name, state, \
+        progress_end_json::jsonb ->> 'inode' AS inode, \
+        (progress_start_json::jsonb ->> 'start_byte')::bigint AS began, \
+        (progress_end_json::jsonb ->> 'end_byte')::bigint AS ended, \
+        progress_end_json::jsonb ->> 'content_fingerprint' AS content, \
+        progress_end_json::jsonb ->> 'prefix_digest' AS prefix \
+     FROM batches WHERE source_type = $1 AND source_name = ANY($2) \
+     ORDER BY created_at DESC, batch_id DESC";
+
 #[async_trait]
 impl StateStore for PgStateStore {
     async fn save_batch_state(&self, rec: &BatchRecord) -> Result<(), VtopError> {
@@ -1073,6 +1085,30 @@ impl StateStore for PgStateStore {
                 .await
                 .map_err(map_sqlx)?;
         crate::store::parse_newest_created_at(newest)
+    }
+
+    async fn for_each_file_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        let mut rows = sqlx::query(FILE_RANGES_SQL)
+            .bind(source_type.as_str())
+            .bind(paths)
+            .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            visit(FileRange::from(FileRangeColumns {
+                path: row.get("source_name"),
+                inode: row.get("inode"),
+                start: row.get("began"),
+                end: row.get("ended"),
+                state: row.get("state"),
+                content: row.get("content"),
+                prefix: row.get("prefix"),
+            }))?;
+        }
+        Ok(())
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {

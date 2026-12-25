@@ -96,6 +96,7 @@ pub async fn run_all(store: &dyn StateStore) {
     a_truncated_log_under_one_topic_id_falls_back_to_the_newest_row(store).await;
     claims_respect_live_leases_and_take_over_expired_ones(store).await;
     committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store).await;
+    every_row_of_a_file_gives_its_range_newest_first(store).await;
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
     // Last: it claims every claimable row on the shared store.
@@ -2311,6 +2312,124 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
             want("/at.log", Some(41), 50),
         ]
     );
+}
+
+/// What is archived of a file is told by all its rows, whatever their state
+/// (#748): the start of the first read, the end of the last one, and what
+/// tells which bytes they were.
+async fn every_row_of_a_file_gives_its_range_newest_first(store: &dyn StateStore) {
+    let page = vtop_core::types::ContentFingerprint::of(b"one\n");
+    let mut chain = vtop_core::checksum::PrefixChain::new();
+    chain.update(b"one\n");
+    let digest = chain.digest();
+    let marker = |path: &str, inode, start, end, known: bool| ProgressMarker::File {
+        path: path.into(),
+        inode,
+        start_byte: start,
+        end_byte: end,
+        file_size: end,
+        mtime: String::new(),
+        content_fingerprint: page.clone().filter(|_| known),
+        tail_fingerprint: None,
+        ctime: None,
+        prefix_digest: known.then(|| digest.clone()),
+    };
+    // Above i64::MAX, which a JSON number of a database can lose.
+    let large = u64::MAX - 1;
+    let rows = [
+        (
+            "fr-1",
+            "/fr.log",
+            Some(7),
+            0,
+            10,
+            BatchState::SourceCommitted,
+        ),
+        ("fr-2", "/fr.log", Some(7), 10, 20, BatchState::Superseded),
+        ("fr-3", "/fr.log", None, 20, 30, BatchState::Failed),
+        ("fr-4", "/fr.log", Some(large), 0, 5, BatchState::Batching),
+        (
+            "fr-5",
+            "/fr-b'\"]}.log",
+            Some(7),
+            0,
+            8,
+            BatchState::SourceCommitted,
+        ),
+        (
+            "fr-6",
+            "/fr-not.log",
+            Some(7),
+            0,
+            9,
+            BatchState::SourceCommitted,
+        ),
+    ];
+    let p = BatchPatch::default();
+    for (n, (id, path, inode, start, end, state)) in rows.into_iter().enumerate() {
+        let mut r = sample_record(id);
+        r.source_type = SourceType::File;
+        r.source_name = path.into();
+        r.progress_start = marker(path, inode, start, end - 1, false);
+        // The end marker is of the batch's last read, which began later.
+        r.progress_end = marker(path, inode, end - 1, end, id != "fr-4");
+        r.created_at = format!("2020-01-01T00:00:{n:02}Z");
+        store.save_batch_state(&r).await.unwrap();
+        match state {
+            BatchState::SourceCommitted => {
+                for st in LEGAL_WALK {
+                    store.update_batch_state(id, st, &p).await.unwrap();
+                }
+            }
+            BatchState::Failed | BatchState::Superseded => {
+                store.mark_failed(id, "refused").await.unwrap();
+                if state == BatchState::Superseded {
+                    store.update_batch_state(id, state, &p).await.unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+    let paths = ["/fr.log", "/fr-b'\"]}.log", "/fr-none.log"].map(String::from);
+    let mut got = Vec::new();
+    let keep = &mut |row: crate::FileRange| {
+        got.push(row);
+        Ok(())
+    };
+    let read = store.for_each_file_range(SourceType::File, &paths, keep);
+    read.await.unwrap();
+    let want = rows.into_iter().rev().skip(1);
+    let want: Vec<_> = want
+        .map(
+            |(id, path, inode, start_byte, end_byte, state)| crate::FileRange {
+                path: path.into(),
+                inode,
+                start_byte,
+                end_byte,
+                committed: state == BatchState::SourceCommitted,
+                content_fingerprint: page.clone().filter(|_| id != "fr-4"),
+                prefix_digest: (id != "fr-4").then(|| digest.clone()),
+            },
+        )
+        .collect();
+    assert_eq!(got, want);
+    for (source_type, paths) in [
+        (SourceType::File, &[][..]),
+        (SourceType::SyslogSpool, &paths[..]),
+    ] {
+        let none = &mut |row| panic!("nothing was asked for: {row:?}");
+        let read = store.for_each_file_range(source_type, paths, none);
+        read.await.unwrap();
+    }
+    // The visitor's error ends it.
+    let mut seen = 0;
+    let stop = &mut |_| {
+        seen += 1;
+        Err(vtop_core::errors::VtopError::Other("test: enough".into()))
+    };
+    let stopped = store.for_each_file_range(SourceType::File, &paths, stop);
+    let stopped = stopped.await.unwrap_err().to_string();
+    assert_eq!((seen, stopped.contains("test: enough")), (1, true));
 }
 
 /// #558: a restart seeds each file's cursor from the ledger. The ledger's

@@ -12,7 +12,7 @@
 //! Cargo feature and implements the exact same trait.
 
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, VerificationClass,
 };
 use crate::sqlite_store::SqliteStateStore;
 use async_trait::async_trait;
@@ -185,6 +185,9 @@ pub(crate) fn require_class_only_at_verified(
     }
 }
 
+/// What [`StateStore::for_each_file_range`] gives each row to.
+pub type FileRangeVisitor<'a> = dyn FnMut(FileRange) -> Result<(), VtopError> + Send + 'a;
+
 /// A durable, replay-safe ledger of batch state transitions.
 ///
 /// The method set is deliberately small and matches exactly what the engine
@@ -351,6 +354,22 @@ pub trait StateStore: Send + Sync {
         &self,
         source_type: SourceType,
     ) -> Result<Vec<CommittedCursor>, VtopError>;
+
+    /// What every row, in any state, of the files at `paths` says of its range,
+    /// newest first by `(created_at, batch_id)`. Only read, and a row at a
+    /// time: a file can have a hundred thousand of them. An error of `visit`
+    /// ends the read.
+    ///
+    /// For a copy of one of these files (#748). The digest in the newest
+    /// committed row is of what was READ below its end. Only the rows
+    /// themselves tell what of that was ARCHIVED. History pruning removes them,
+    /// and the caller then takes less for archived.
+    async fn for_each_file_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError>;
 
     /// All batches, newest first.
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
@@ -632,6 +651,14 @@ mod tests {
             source_type: SourceType,
         ) -> Result<Vec<CommittedCursor>, VtopError> {
             self.0.committed_cursors_by_file(source_type).await
+        }
+        async fn for_each_file_range(
+            &self,
+            source_type: SourceType,
+            paths: &[String],
+            visit: &mut FileRangeVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.0.for_each_file_range(source_type, paths, visit).await
         }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_batches().await
