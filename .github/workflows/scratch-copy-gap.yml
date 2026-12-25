@@ -1,0 +1,151 @@
+name: copy over a lost range (throwaway)
+on:
+  push:
+    branches: [scratch/copy-gap-1]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  engine:
+    name: the engine on SQLite and PostgreSQL 18 (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres --lib --locked --no-fail-fast -- a_copy_is_not_resumed --nocapture
+      - if: ${{ !cancelled() }}
+        run: for i in $(seq 8); do cargo test -q -p vtop-cli --no-default-features --features postgres --lib --locked -- a_copy_is_not_resumed || exit 1; done
+      - if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
+      - if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        run: cargo test -p vtop-state --features postgres,test-support --locked --no-fail-fast
+  adapters:
+    name: fmt, clippy, naming, documentation, adapters and default build of the engine (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - if: ${{ !cancelled() }}
+        run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: bash scripts/check-naming.sh
+      - if: ${{ !cancelled() }}
+        run: python3 -m venv /tmp/v && /tmp/v/bin/pip install -q --require-hashes -r docs/requirements.txt && NO_MKDOCS_2_WARNING=1 /tmp/v/bin/mkdocs build --strict --site-dir /tmp/site
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-state --features postgres,test-support --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-state --locked --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-cli --no-default-features --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-cli --no-default-features --features postgres,failpoints --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-adapters --locked --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-cli --no-default-features --locked --no-fail-fast --lib --test rotated_while_stopped
+  macos:
+    needs: adapters
+    if: ${{ !cancelled() }}
+    name: vtop-adapters and the new engine tests (macOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-adapters --lib --locked --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-cli --no-default-features --lib --locked -- a_copy_is_not_resumed
+  without:
+    needs: adapters
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [engine, adapters]
+    name: without the rule or a part of it the tests fail (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - if: ${{ !cancelled() }}
+        run: python3 .github/scratch/cg_without.py ${{ matrix.part }}
+  speed:
+    needs: adapters
+    if: ${{ !cancelled() }}
+    name: the rows of one file in a large ledger, and the proof
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - if: ${{ !cancelled() }}
+        run: cp .github/scratch/cg_speed.rs crates/vtop-state/tests/
+      - if: ${{ !cancelled() }}
+        run: cargo test --release -p vtop-state --features postgres,test-support --test cg_speed --locked -- --ignored --nocapture --test-threads 1
+      - if: ${{ !cancelled() }}
+        run: cat .github/scratch/cg_proof_speed.rs >> crates/vtop-adapters/src/file_source/archived.rs && cargo test --release -p vtop-adapters --lib --locked -- speed --ignored --nocapture

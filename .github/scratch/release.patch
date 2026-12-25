@@ -1,0 +1,1603 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 991c27b7..466995f4 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4274,7 +4274,6 @@ version = "0.12.13"
+ dependencies = [
+  "async-trait",
+  "chrono",
+- "futures",
+  "serde",
+  "serde_json",
+  "sqlx",
+diff --git a/crates/vtop-adapters/src/file_source.rs b/crates/vtop-adapters/src/file_source.rs
+index bcab40ed..a19bf4cf 100644
+--- a/crates/vtop-adapters/src/file_source.rs
++++ b/crates/vtop-adapters/src/file_source.rs
+@@ -1207,20 +1207,12 @@ pub struct CommittedFile<'a> {
+     /// The length the committing batch saw the file at.
+     pub observed_size: Option<u64>,
+     /// The digest of every byte below the row's end it recorded (#748):
+-    /// what [`FileSource::resume_copies`] proves a copy by, and what a
++    /// what [`FileSource::recognise_copies`] proves a copy by, and what a
+     /// renamed file's chain is carried on from. `None` for a row written
+     /// before the field.
+     pub prefix: Option<PrefixDigest>,
+ }
+ 
+-/// A file that starts and ends like a copy of the one `row` archived, for
+-/// [`FileSource::resume_copies`] to prove.
+-pub struct LikelyCopy<'a> {
+-    path: String,
+-    inode: u64,
+-    row: CommittedFile<'a>,
+-}
+-
+ /// The rows [`FileSource::recognise_rotated`] tries to prove the file
+ /// (`dev`, `inode`) against: the rows of its inode, named in a directory on
+ /// its filesystem, whose own path is gone or now names another file. A row
+@@ -1256,7 +1248,7 @@ fn named_on_device(path: &str, dev: u64) -> bool {
+     std::fs::metadata(dir).is_ok_and(|md| dev_ino(&md).is_some_and(|(on, _)| on == dev))
+ }
+ 
+-/// The rows [`FileSource::likely_copies`] may take the file `inode`,
++/// The rows [`FileSource::recognise_copies`] may prove the file `inode`,
+ /// `len` bytes long and starting with `head`, at `path` to be a copy of
+ /// (#748): rows of ANOTHER path and another inode that carry what the proof
+ /// needs - the first page, the page ending at the row's end and the digest of
+@@ -1313,77 +1305,38 @@ struct CopyOf {
+     digest: PrefixDigest,
+ }
+ 
+-impl CopyOf {
+-    /// What `row` holds the file `inode` to; `None` when it carries too little.
+-    fn of(row: &CommittedFile<'_>, inode: u64) -> Option<Self> {
+-        let end = row.archived.end_byte;
+-        Some(Self {
+-            inode,
+-            end,
+-            min_len: end.max(row.observed_size.unwrap_or(0)),
+-            content: row.archived.content.clone()?,
+-            tail: continuity::Tail {
+-                end,
+-                fingerprint: row.archived.tail.clone()?,
+-            },
+-            digest: row.prefix.clone()?,
+-        })
+-    }
+-
+-    /// Whether `file` has the two pages ([`continuity::proves`], with the
+-    /// file's own inode). Cheap, and nearly every file that is no copy fails it.
+-    fn has_pages(&self, file: &std::fs::File) -> bool {
+-        let identity = continuity::Identity {
+-            inode: self.inode,
+-            contents: &[&self.content],
+-            tails: &[&self.tail],
+-            min_len: self.min_len,
+-        };
+-        continuity::proves(file, &identity)
+-    }
+-}
+-
+-/// A proven copy, and how far its bytes are archived.
+-struct ProvenCopy {
+-    archived: Archived,
+-    /// The page that ends where the archived bytes do.
+-    tail: Option<ContentFingerprint>,
+-}
+-
+-/// Whether `file` holds exactly the bytes that were read below `of`'s end
+-/// (#748), and if so how far they are archived by `rows`, what the ledger has
+-/// of the file `of` is a row of. Blocking: it reads every byte below the end,
+-/// so it runs on the blocking pool.
++/// Whether `file` holds exactly the bytes `of` archived below its end (#748),
++/// and if so the chain at that end, to carry on from. Blocking: it reads
++/// every byte below the end, so it runs on the blocking pool.
+ ///
+-/// The two pages first ([`CopyOf::has_pages`]). Then every
++/// The two pages first ([`continuity::proves`], with the file's own inode):
++/// cheap, and they turn away nearly every file that is not a copy. Then every
+ /// byte below the end is hashed as the reads that archived them hashed them
+ /// ([`PrefixChain`]) and compared with the row's digest: a file with the same
+ /// first page and the same page at the end but other bytes between them is
+ /// not the copy. Last, the file must still be what it was when the hash
+ /// began - the same length, mtime and ctime - so a copy still being written
+ /// is read from byte 0. Anything unknown answers no.
+-fn prove_copy(
+-    file: &std::fs::File,
+-    of: &CopyOf,
+-    rows: Vec<LedgerRow>,
+-    path: &str,
+-) -> Option<ProvenCopy> {
++fn prove_copy(file: &std::fs::File, of: &CopyOf, path: &str) -> Option<PrefixChain> {
+     use std::io::{Read, Seek};
+     let before = file.metadata().ok()?;
+-    if !of.has_pages(file) {
++    if !continuity::proves(
++        file,
++        &continuity::Identity {
++            inode: of.inode,
++            contents: &[&of.content],
++            tails: &[&of.tail],
++            min_len: of.min_len,
++        },
++    ) {
+         return None;
+     }
+     let mut reader = file;
+     reader.seek(std::io::SeekFrom::Start(0)).ok()?;
+     let mut chain = PrefixChain::new();
+-    let mut proof = RangeProof::of(rows, of.end);
+     let mut buf = vec![0u8; 1 << 20];
+-    loop {
+-        proof.hashed_to(&chain);
+-        if chain.pos() >= of.end {
+-            break;
+-        }
+-        let left = proof.next_end().unwrap_or(of.end) - chain.pos();
++    while chain.pos() < of.end {
++        let left = of.end - chain.pos();
+         let want = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+         match reader.read(&mut buf[..want]) {
+             Ok(0) => return None,
+@@ -1392,13 +1345,6 @@ fn prove_copy(
+             Err(_) => return None,
+         }
+     }
+-    if chain.digest() != of.digest {
+-        return None;
+-    }
+-    let head = continuity::read_at_most(file, 0, ContentFingerprint::MAX_LEN as u64).ok()?;
+-    let archived = proof.archived(&head);
+-    let page = archived.end.min(ContentFingerprint::MAX_LEN as u64);
+-    let tail = continuity::read_at_most(file, archived.end - page, page).ok()?;
+     // A test's write while the file is being hashed.
+     #[cfg(test)]
+     run_read_hook(path);
+@@ -1417,10 +1363,7 @@ fn prove_copy(
+         && after.len() == before.len()
+         && known_and_equal(before.modified().ok(), after.modified().ok())
+         && known_and_equal(ctime_of(&before), ctime_of(&after));
+-    unchanged.then(|| ProvenCopy {
+-        archived,
+-        tail: ContentFingerprint::of_tail(&tail),
+-    })
++    (unchanged && chain.digest() == of.digest).then_some(chain)
+ }
+ 
+ /// A file [`FileSource::recognise_rotated`] resumed at the end of what was
+@@ -1737,16 +1680,20 @@ impl FileSource {
+         recognised
+     }
+ 
+-    /// The files that can be copies of a file archived under another
++    /// Resume the files that are copies of a file archived under another
+     /// path, made while the engine was stopped (#748): logrotate's
+     /// `copytruncate` copies `app.log` to `app.log.1` and truncates `app.log`
+     /// in place. The copy is a new inode, so [`Self::recognise_rotated`],
+     /// which follows inodes, cannot resume it, and a pattern that matches it
+     /// archived its first bytes a second time. Called once at startup, after
+-    /// `recognise_rotated`, with the same rows. [`Self::resume_copies`] proves
+-    /// them.
++    /// `recognise_rotated`, with the same rows. Returns what it resumed.
+     ///
+-    /// A matched file is one of them when, and only when:
++    /// A first page and the page ending at the row's end do not prove a file
++    /// with another inode holds the bytes between them: two files can share a
++    /// header and a page and differ in between, and skipping to the end of
++    /// such a lookalike would lose data. So the proof is every byte: a matched
++    /// file is resumed at the end of a committed row of another path when,
++    /// and only when:
+     ///
+     /// - its path's cursor does not already name its inode (its own seed, or
+     ///   a rename `recognise_rotated` proved);
+@@ -1756,18 +1703,26 @@ impl FileSource {
+     ///   seen to be, and the row's own path no longer holding those bytes.
+     ///   Two or more (two originals that were the same bytes, say) are not
+     ///   told apart: the file is read from byte 0;
+-    /// - and it holds both pages.
++    /// - and [`prove_copy`] holds: both pages, then every byte below the end
++    ///   hashed to the row's digest ([`PrefixChain`]), and the file unchanged
++    ///   while it was hashed.
++    ///
++    /// The cost is one sequential read of the file up to the row's end, on
++    /// the blocking pool, once per such file and restart, and only for a file
++    /// that has passed every cheap test above. A resumed file is then never
++    /// read below the end, so the hash costs no more than the re-read it
++    /// saves; a file that fails the hash is read from byte 0 as before.
+     ///
+     /// Not with `delete_after_commit`, for the reason `recognise_rotated`
+     /// gives. A row written before the digest proves nothing: its copy is
+     /// read from byte 0, as before.
+-    pub fn likely_copies<'a>(&self, committed: &[CommittedFile<'a>]) -> Vec<LikelyCopy<'a>> {
+-        let mut copies = Vec::new();
++    pub async fn recognise_copies(&mut self, committed: &[CommittedFile<'_>]) -> Vec<Recognised> {
++        let mut recognised = Vec::new();
+         if self.delete_after_commit {
+-            return copies;
++            return recognised;
+         }
+         let Ok(MatchedFiles { files: matched, .. }) = self.matched_files() else {
+-            return copies;
++            return recognised;
+         };
+         for (path, md) in matched {
+             let Some(inode) = inode_of(&md) else {
+@@ -1788,7 +1743,7 @@ impl FileSource {
+             else {
+                 continue;
+             };
+-            let rows: Vec<&CommittedFile<'a>> =
++            let rows: Vec<&CommittedFile<'_>> =
+                 copied_rows(committed, &path, inode, md.len(), &head).collect();
+             let [row] = rows.as_slice() else {
+                 if rows.len() > 1 {
+@@ -1803,53 +1758,27 @@ impl FileSource {
+                 }
+                 continue;
+             };
+-            let row: CommittedFile<'a> = (*row).clone();
+-            if CopyOf::of(&row, inode).is_some_and(|of| of.has_pages(&file)) {
+-                copies.push(LikelyCopy { path, inode, row });
+-            }
+-        }
+-        copies
+-    }
+-
+-    /// Resume each of `copies` that is one, where what is archived of its
+-    /// original stops. Returns what it resumed.
+-    ///
+-    /// A first page and the page ending at the row's end do not prove a file
+-    /// with another inode holds the bytes between them: two files can share a
+-    /// header and a page and differ in between, and skipping to the end of
+-    /// such a lookalike would lose data. So the proof is every byte
+-    /// ([`prove_copy`]): both pages, then every byte below the end hashed to
+-    /// the row's digest ([`PrefixChain`]), and the file unchanged while it was
+-    /// hashed.
+-    ///
+-    /// That proves which bytes were read below the end, not that they were
+-    /// archived. A batch can fail and its range be cut away with the file
+-    /// before it is read again, while a later batch of the same content is
+-    /// committed. The copy still holds that range. So it is resumed where the
+-    /// committed ranges among `rows` stop reaching from byte 0 without a gap
+-    /// ([`archived`]), and one WARN names the gap.
+-    ///
+-    /// The cost is one sequential read of the file up to the row's end, on
+-    /// the blocking pool, once per such file and restart. What is resumed is
+-    /// not read below that point, so the hash costs no more than the re-read
+-    /// it saves; a file that fails the hash is read from byte 0 as before.
+-    pub async fn resume_copies(
+-        &mut self,
+-        copies: Vec<LikelyCopy<'_>>,
+-        rows: &LedgerRows,
+-    ) -> Vec<Recognised> {
+-        let mut recognised = Vec::new();
+-        for LikelyCopy { path, inode, row } in copies {
+-            let Some(of) = CopyOf::of(&row, inode) else {
++            let (Some(content), Some(tail), Some(digest)) =
++                (&row.archived.content, &row.archived.tail, &row.prefix)
++            else {
+                 continue;
+             };
+-            let end = of.end;
+-            let (proving, known) = (PathBuf::from(&path), rows.of(&row));
+-            let proven = tokio::task::spawn_blocking(move || {
+-                let file = continuity::open_regular(&proving).ok()?;
+-                prove_copy(&file, &of, known, &proving.to_string_lossy())
+-            });
+-            let Ok(Some(copy)) = proven.await else {
++            let end = row.archived.end_byte;
++            let of = CopyOf {
++                inode,
++                end,
++                min_len: end.max(row.observed_size.unwrap_or(0)),
++                content: content.clone(),
++                tail: continuity::Tail {
++                    end,
++                    fingerprint: tail.clone(),
++                },
++                digest: digest.clone(),
++            };
++            let proving = path.clone();
++            let proven =
++                tokio::task::spawn_blocking(move || prove_copy(&file, &of, &proving)).await;
++            let Ok(Some(chain)) = proven else {
+                 tracing::debug!(
+                     path = %path,
+                     from_path = %row.path,
+@@ -1859,54 +1788,34 @@ impl FileSource {
+                 );
+                 continue;
+             };
+-            let Archived {
+-                end: at,
+-                digest,
+-                next,
+-            } = copy.archived;
+-            if at < end {
+-                tracing::warn!(
+-                    path = %path,
+-                    from_path = %row.path,
+-                    inode,
+-                    "{path} is a copy, made while the engine was stopped, of what was read of {} \
+-                     up to byte {end}, but the ledger does not prove that bytes {at} to {next} of \
+-                     that are archived, and this copy may be all that still holds them. It is \
+-                     read from byte {at}, so lines archived from {} above that are archived a \
+-                     second time; nothing to do",
+-                    row.path,
+-                    row.path
+-                );
+-            }
+-            // Nothing of it is archived: a new file, read from byte 0.
+-            let Some(digest) = digest else {
+-                continue;
+-            };
+             self.seed_committed_from(
+                 &path,
+-                at,
++                end,
+                 Some(inode),
+                 row.observed_size,
+-                row.archived.content.clone(),
+-                copy.tail,
++                Some(content.clone()),
++                Some(tail.clone()),
+             );
+-            self.seed_prefix_digest(&path, at, Some(digest));
++            if let Some(cursor) = self.cursors.get_mut(&path) {
++                cursor.prefix = Some(PrefixState::Hashed(chain));
++            }
+             tracing::info!(
+                 path = %path,
+                 from_path = %row.path,
+                 inode,
+-                archived_bytes = at,
+-                "resuming {path} at byte {at}: it is a copy of the file archived under {} up to \
+-                 that byte (every byte below it hashes to the digests that file's committed rows \
++                archived_bytes = end,
++                "resuming {path} at byte {end}: it is a copy of the file archived under {} up to \
++                 that byte (every byte below it hashes to the digest that file's committed row \
+                  recorded, and {} no longer holds them), made while the engine was stopped; its \
+-                 first {at} bytes are not archived again",
++                 first {end} bytes are not archived again",
+                 row.path,
+                 row.path
+             );
++            let from_path = row.path.to_string();
+             recognised.push(Recognised {
+                 path,
+-                from_path: row.path.to_string(),
+-                end_byte: at,
++                from_path,
++                end_byte: end,
+             });
+         }
+         recognised
+@@ -6446,10 +6355,6 @@ fn inode_of(md: &std::fs::Metadata) -> Option<u64> {
+     }
+ }
+ 
+-mod archived;
+-use archived::{Archived, RangeProof};
+-pub use archived::{LedgerRow, LedgerRows};
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+@@ -16702,25 +16607,12 @@ mod tests {
+ 
+     /// A restart over `pattern` as the engine makes it: every path's own seed
+     /// from `rows` with its digest, then the recognition of renamed files,
+-    /// then of copies. All below the end of each row is archived. Returns the
+-    /// copies recognised.
++    /// then of copies. Returns the copies recognised.
+     #[cfg(unix)]
+     async fn restart_with_copies(
+         pattern: &str,
+         rows: &[CopyRow],
+         delete_after_commit: bool,
+-    ) -> (FileSource, Vec<Recognised>) {
+-        restart_beside(pattern, rows, delete_after_commit, None).await
+-    }
+-
+-    /// The same with `ledger`, newest first, for what is archived of the first
+-    /// row's file.
+-    #[cfg(unix)]
+-    async fn restart_beside(
+-        pattern: &str,
+-        rows: &[CopyRow],
+-        delete_after_commit: bool,
+-        ledger: Option<&[LedgerRow]>,
+     ) -> (FileSource, Vec<Recognised>) {
+         let mut fs = FileSource::new(
+             vec![pattern.to_string()],
+@@ -16749,15 +16641,7 @@ mod tests {
+             .collect();
+         let renamed = fs.recognise_rotated(&committed);
+         assert!(renamed.is_empty(), "nothing here is renamed: {renamed:?}");
+-        let copies = fs.likely_copies(&committed);
+-        let mut known = LedgerRows::whole(&committed);
+-        if let Some(ledger) = ledger {
+-            known = LedgerRows::wanted(&copies);
+-            for row in ledger {
+-                known.keep(committed[0].path, row.clone());
+-            }
+-        }
+-        let copies = fs.resume_copies(copies, &known).await;
++        let copies = fs.recognise_copies(&committed).await;
+         (fs, copies)
+     }
+ 
+@@ -16820,84 +16704,6 @@ mod tests {
+         );
+     }
+ 
+-    /// A copy is read from where the committed ranges of its original stop
+-    /// reaching from byte 0, whatever the newest row says that was read, and
+-    /// one WARN names what the ledger does not prove ([`archived`]).
+-    #[cfg(unix)]
+-    #[tokio::test]
+-    async fn a_copy_is_read_from_where_its_original_is_no_longer_archived() {
+-        let dir = tempfile::tempdir().unwrap();
+-        let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+-        let (at, copy) = (p("app.log"), p("app.log.1"));
+-        let text = "one\ntwo\nthree\n";
+-        std::fs::write(&at, text).unwrap();
+-        let row = committed_copy_row(&at).await;
+-        copytruncate(&at, &copy);
+-        let range = |start: usize, end: usize| LedgerRow {
+-            inode: row.1.inode,
+-            start_byte: start as u64,
+-            end_byte: end as u64,
+-            committed: true,
+-            content: row.1.content.clone(),
+-            prefix: Some(digest_of(&text.as_bytes()[..end])),
+-        };
+-        let failed = LedgerRow {
+-            committed: false,
+-            ..range(4, 8)
+-        };
+-        let replaced = LedgerRow {
+-            inode: Some(1),
+-            ..range(4, 8)
+-        };
+-        // The rows from the newest on, where the copy is read from, and the
+-        // bytes that are named.
+-        let cases: [(&str, &[LedgerRow], usize, &str); 6] = [
+-            ("all", &[range(8, 14), range(4, 8), range(0, 4)], 14, ""),
+-            ("a gap", &[range(8, 14), range(0, 4)], 4, "bytes 4 to 8 of"),
+-            (
+-                "a failed row in it",
+-                &[range(8, 14), failed, range(0, 4)],
+-                4,
+-                "bytes 4 to 8 of",
+-            ),
+-            (
+-                "a row of another file in it",
+-                &[range(8, 14), replaced, range(0, 4)],
+-                4,
+-                "bytes 4 to 8 of",
+-            ),
+-            ("no start", &[range(8, 14)], 0, "bytes 0 to 8 of"),
+-            ("no rows", &[], 0, "bytes 0 to 14 of"),
+-        ];
+-        for (case, ledger, from, named) in cases {
+-            let (events, _guard) = Events::capture();
+-            let rows = std::slice::from_ref(&row);
+-            let (mut fs, copies) = restart_beside(&p("app.log*"), rows, false, Some(ledger)).await;
+-            let ends: Vec<u64> = copies.iter().map(|copy| copy.end_byte).collect();
+-            let resumed = (from > 0).then_some(from as u64);
+-            assert_eq!(ends, Vec::from_iter(resumed), "{case}");
+-            let reads = read_one(&mut fs, &copy).await;
+-            let lines = reads.iter().flat_map(|read| &read.records);
+-            let lines: Vec<&str> = lines.map(|l| std::str::from_utf8(l).unwrap()).collect();
+-            assert_eq!(lines, Vec::from_iter(text[from..].lines()), "{case}");
+-            if from < text.len() {
+-                assert_eq!(events.levels(named), [tracing::Level::WARN], "{case}");
+-                // The rows of the copy have a digest of every byte below.
+-                let ProgressMarker::File { prefix_digest, .. } = &reads[0].progress_end else {
+-                    panic!("a file marker");
+-                };
+-                assert_eq!(*prefix_digest, range(0, 14).prefix, "{case}");
+-            }
+-            let resumed = events.levels("not archived again").len();
+-            assert_eq!(resumed, usize::from(from > 0), "{case}");
+-            assert_eq!(
+-                events.levels("does not prove").len(),
+-                usize::from(from < text.len()),
+-                "{case}"
+-            );
+-        }
+-    }
+-
+     /// #748: the truncated original regrew past the committed end with new
+     /// content before the restart. It no longer holds the archived bytes, so
+     /// the copy is still resumed, and the original is read from byte 0 (its
+diff --git a/crates/vtop-adapters/src/file_source/archived.rs b/crates/vtop-adapters/src/file_source/archived.rs
+deleted file mode 100644
+index 49684ebe..00000000
+--- a/crates/vtop-adapters/src/file_source/archived.rs
++++ /dev/null
+@@ -1,442 +0,0 @@
+-//! What is archived of a file that another one is a copy of (#748).
+-//!
+-//! The digest in a committed row is of every byte that was READ below its end.
+-//! It does not say that they are ARCHIVED: a range can fail and be gone from
+-//! the file before it is read again, while a row above it is committed. A copy
+-//! can still hold that range, so it is resumed no further than the committed
+-//! ranges reach from byte 0 without a gap.
+-//!
+-//! Each range counts by its own digest, which has to be that of the copy at
+-//! the range's end. The digest is taken over the bytes as they were read, the
+-//! batch's own among them. So where it matches, the copy holds in
+-//! `start..end` what the batch read there, and a committed batch has archived
+-//! that. Of the bytes below `start` it says nothing, and they need a range of
+-//! their own.
+-//!
+-//! Two contents of a file can begin with the same bytes: a header, or lines
+-//! without a time. What was archived of the older one says nothing of the one
+-//! that was copied. The digest cannot tell them apart, but later rows can: one
+-//! of other bytes was read from an older content, and one that was not committed
+-//! was read where the older content was read before. So the rows are gone
+-//! through from the newest one back ([`RangeProof::archived`]).
+-
+-use super::*;
+-
+-/// How many rows a start holds. The oldest are passed over, and a copy that
+-/// needs them is read from its start.
+-const MAX_ROWS: usize = 1 << 18;
+-
+-/// What a row of the ledger says of the file its batch was read from.
+-#[derive(Debug, Clone)]
+-pub struct LedgerRow {
+-    /// `None` for a row that recorded no inode.
+-    pub inode: Option<u64>,
+-    pub start_byte: u64,
+-    pub end_byte: u64,
+-    /// Whether the row is SOURCE_COMMITTED.
+-    pub committed: bool,
+-    /// The file's first page as the read saw it.
+-    pub content: Option<ContentFingerprint>,
+-    /// Of every byte of the file below `end_byte`.
+-    pub prefix: Option<PrefixDigest>,
+-}
+-
+-impl LedgerRow {
+-    /// Whether the row is of another content than that of a file which starts
+-    /// with `head`. Unknown answers no.
+-    fn is_of_another_content(&self, head: &[u8]) -> bool {
+-        self.content
+-            .as_ref()
+-            .is_some_and(|content| content.len <= head.len() as u64 && !content.matches_head(head))
+-    }
+-}
+-
+-/// The rows of the files that matched files may be copies of
+-/// (`StateStore::for_each_file_range`).
+-#[derive(Debug, Default)]
+-pub struct LedgerRows {
+-    /// By path, newest first.
+-    of: HashMap<String, Vec<LedgerRow>>,
+-    held: usize,
+-}
+-
+-impl LedgerRows {
+-    /// For the originals of `copies`, without their rows.
+-    pub fn wanted(copies: &[LikelyCopy<'_>]) -> Self {
+-        let of = copies.iter().map(|copy| copy.row.path.to_owned());
+-        Self {
+-            of: of.map(|path| (path, Vec::new())).collect(),
+-            held: 0,
+-        }
+-    }
+-
+-    /// The paths to read the rows of.
+-    pub fn paths(&self) -> Vec<String> {
+-        self.of.keys().cloned().collect()
+-    }
+-
+-    /// Take a row of the file at `path`, older than those taken before it.
+-    pub fn keep(&mut self, path: &str, row: LedgerRow) {
+-        if self.held >= MAX_ROWS {
+-            return;
+-        }
+-        if let Some(rows) = self.of.get_mut(path) {
+-            rows.push(row);
+-            self.held += 1;
+-        }
+-    }
+-
+-    /// The rows of the file of `row`, newest first. One without an inode can be
+-    /// of any file at the path: it is taken for one of this file if it was not
+-    /// committed.
+-    pub(super) fn of(&self, row: &CommittedFile<'_>) -> Vec<LedgerRow> {
+-        let inode = row.archived.inode;
+-        let rows = self.of.get(row.path).into_iter().flatten();
+-        rows.filter(|row| match row.inode {
+-            Some(_) => row.inode == inode,
+-            None => !row.committed,
+-        })
+-        .cloned()
+-        .collect()
+-    }
+-}
+-
+-/// How far a copy is archived.
+-#[derive(Debug, PartialEq, Eq)]
+-pub(super) struct Archived {
+-    /// Every byte below it is.
+-    pub(super) end: u64,
+-    /// The digest of those bytes; `None` when there are none.
+-    pub(super) digest: Option<PrefixDigest>,
+-    /// The next byte from which on something is archived, or the end of what
+-    /// was read.
+-    pub(super) next: u64,
+-}
+-
+-/// Finds out how far a copy is archived while it is hashed.
+-pub(super) struct RangeProof {
+-    /// Newest first.
+-    rows: Vec<LedgerRow>,
+-    /// The end of what was read, which the copy is hashed up to.
+-    read_to: u64,
+-    /// The ends of the committed rows up to there with their places, the
+-    /// lowest last.
+-    ends: Vec<(u64, usize)>,
+-    /// Whether the copy has the digest of the row.
+-    same: Vec<bool>,
+-}
+-
+-impl RangeProof {
+-    pub(super) fn of(rows: Vec<LedgerRow>, read_to: u64) -> Self {
+-        let known = rows.iter().enumerate();
+-        let mut ends: Vec<(u64, usize)> = known
+-            .filter(|(_, row)| row.committed && row.prefix.is_some() && row.end_byte <= read_to)
+-            .map(|(n, row)| (row.end_byte, n))
+-            .collect();
+-        ends.sort_unstable_by(|a, b| b.cmp(a));
+-        Self {
+-            same: vec![false; rows.len()],
+-            rows,
+-            read_to,
+-            ends,
+-        }
+-    }
+-
+-    /// Where [`Self::hashed_to`] has to be told next.
+-    pub(super) fn next_end(&self) -> Option<u64> {
+-        self.ends.last().map(|(end, _)| *end)
+-    }
+-
+-    /// The copy is hashed up to the end of `chain`.
+-    pub(super) fn hashed_to(&mut self, chain: &PrefixChain) {
+-        while let Some(&(end, n)) = self.ends.last() {
+-            if end > chain.pos() {
+-                break;
+-            }
+-            self.ends.pop();
+-            self.same[n] = self.rows[n].prefix.as_ref() == Some(&chain.digest());
+-        }
+-    }
+-
+-    /// How far the copy, which starts with `head`, is archived.
+-    ///
+-    /// From the newest row back, a committed one counts if the copy has its
+-    /// digest. The first committed one of other bytes ends it: that and all
+-    /// before it are of an older content. A row that was not committed shows
+-    /// that the file was read again from its start on, so of the rows before
+-    /// it, only those that end below count.
+-    pub(super) fn archived(self, head: &[u8]) -> Archived {
+-        let mut read_again_from = u64::MAX;
+-        let mut counted = Vec::new();
+-        for (row, same) in self.rows.into_iter().zip(self.same) {
+-            if !row.committed {
+-                if !row.is_of_another_content(head) {
+-                    read_again_from = read_again_from.min(row.start_byte);
+-                }
+-            } else if !same {
+-                break;
+-            } else if row.end_byte <= read_again_from {
+-                counted.push(row);
+-            }
+-        }
+-        counted.sort_unstable_by_key(|row| row.end_byte);
+-        let mut end = 0;
+-        let mut digest = None;
+-        for row in &counted {
+-            if row.start_byte <= end && row.end_byte > end {
+-                end = row.end_byte;
+-                digest.clone_from(&row.prefix);
+-            }
+-        }
+-        let above = counted.iter().map(|row| row.start_byte);
+-        let next = above.filter(|start| *start > end).min();
+-        Archived {
+-            end,
+-            digest,
+-            next: next.unwrap_or(self.read_to),
+-        }
+-    }
+-}
+-
+-#[cfg(test)]
+-impl LedgerRows {
+-    /// Every byte below the end of each row archived.
+-    pub(super) fn whole<'r, 'a: 'r>(rows: impl IntoIterator<Item = &'r CommittedFile<'a>>) -> Self {
+-        let mut all = Self::default();
+-        for row in rows {
+-            let one = LedgerRow {
+-                inode: row.archived.inode,
+-                start_byte: 0,
+-                end_byte: row.archived.end_byte,
+-                committed: true,
+-                content: row.archived.content.clone(),
+-                prefix: row.prefix.clone(),
+-            };
+-            all.of.entry(row.path.to_owned()).or_default().push(one);
+-        }
+-        all
+-    }
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+-
+-    fn hashed(text: &[u8]) -> PrefixChain {
+-        let mut chain = PrefixChain::new();
+-        chain.update(text);
+-        chain
+-    }
+-
+-    /// A batch that read `start..end` of a file while that held the text.
+-    type Batch<'a> = (&'a [u8], u64, u64, bool);
+-
+-    fn row((text, start, end, committed): Batch) -> LedgerRow {
+-        LedgerRow {
+-            inode: Some(7),
+-            start_byte: start,
+-            end_byte: end,
+-            committed,
+-            content: ContentFingerprint::of(&text[..text.len().min(4)]),
+-            prefix: Some(hashed(&text[..end as usize]).digest()),
+-        }
+-    }
+-
+-    /// How far `copy` is archived by the batches, given in the order they were
+-    /// read, and where the first gap ends.
+-    fn archived(copy: &[u8], rows: Vec<LedgerRow>) -> (u64, u64) {
+-        let mut proof = RangeProof::of(rows, copy.len() as u64);
+-        let mut chain = PrefixChain::new();
+-        proof.hashed_to(&chain);
+-        while let Some(end) = proof.next_end() {
+-            chain.update(&copy[chain.pos() as usize..end as usize]);
+-            proof.hashed_to(&chain);
+-        }
+-        let got = proof.archived(copy);
+-        let want = (got.end > 0).then(|| hashed(&copy[..got.end as usize]).digest());
+-        assert_eq!(got.digest, want);
+-        (got.end, got.next)
+-    }
+-
+-    /// The copy in all of these is `T`, and the last row is the one that
+-    /// proves it.
+-    #[test]
+-    fn a_copy_is_archived_as_far_as_the_committed_ranges_reach_without_a_gap() {
+-        const T: &[u8] = b"0123456789abcdefghij";
+-        let (alike, fresh): (&[u8], &[u8]) = (b"0123456789ABCDEFGHIJ", b"ABCDEFGHIJKLMNOPQRST");
+-        let (yes, no) = (true, false);
+-        let cases: [(&str, &[Batch], (u64, u64)); 19] = [
+-            (
+-                "whole",
+-                &[(T, 0, 5, yes), (T, 5, 12, yes), (T, 12, 20, yes)],
+-                (20, 20),
+-            ),
+-            (
+-                "no row of a gap",
+-                &[(T, 0, 5, yes), (T, 12, 20, yes)],
+-                (5, 12),
+-            ),
+-            (
+-                "no row of the start",
+-                &[(T, 5, 12, yes), (T, 12, 20, yes)],
+-                (0, 5),
+-            ),
+-            ("one byte", &[(T, 0, 5, yes), (T, 6, 20, yes)], (5, 6)),
+-            (
+-                "a failed row",
+-                &[(T, 0, 5, yes), (T, 5, 12, no), (T, 12, 20, yes)],
+-                (5, 12),
+-            ),
+-            (
+-                "failed and read again from byte 0",
+-                &[
+-                    (T, 0, 5, no),
+-                    (T, 5, 12, yes),
+-                    (T, 0, 5, yes),
+-                    (T, 5, 20, yes),
+-                ],
+-                (20, 20),
+-            ),
+-            (
+-                "failed, and what was read again too",
+-                &[
+-                    (T, 0, 5, yes),
+-                    (T, 5, 12, no),
+-                    (T, 5, 12, no),
+-                    (T, 12, 20, yes),
+-                ],
+-                (5, 12),
+-            ),
+-            (
+-                "committed after the one above",
+-                &[
+-                    (T, 0, 5, yes),
+-                    (T, 12, 20, yes),
+-                    (T, 5, 12, yes),
+-                    (T, 12, 20, yes),
+-                ],
+-                (20, 20),
+-            ),
+-            (
+-                "archived twice",
+-                &[(T, 0, 5, yes), (T, 0, 12, yes), (T, 3, 20, yes)],
+-                (20, 20),
+-            ),
+-            (
+-                "within another",
+-                &[(T, 0, 12, yes), (T, 5, 8, yes), (T, 8, 20, yes)],
+-                (20, 20),
+-            ),
+-            (
+-                "not finished when the engine stopped",
+-                &[(T, 0, 20, yes), (b"0123456789abcdefghijk", 20, 21, no)],
+-                (20, 20),
+-            ),
+-            // The file held something else before.
+-            (
+-                "other bytes that fit into the gap",
+-                &[(fresh, 0, 5, yes), (fresh, 5, 12, yes), (T, 12, 20, yes)],
+-                (0, 12),
+-            ),
+-            (
+-                "the same first bytes, and then others",
+-                &[(alike, 0, 10, yes), (alike, 10, 12, yes), (T, 10, 20, yes)],
+-                (0, 10),
+-            ),
+-            (
+-                "the same first bytes, and a longer one",
+-                &[(alike, 0, 10, yes), (T, 10, 20, yes)],
+-                // Nothing tells it from one content that grew.
+-                (20, 20),
+-            ),
+-            (
+-                "the same first bytes, which then failed",
+-                &[(alike, 0, 10, yes), (T, 0, 10, no), (T, 10, 20, yes)],
+-                (0, 10),
+-            ),
+-            (
+-                "the same first bytes, of which the last failed",
+-                &[
+-                    (alike, 0, 5, yes),
+-                    (alike, 5, 10, yes),
+-                    (T, 0, 5, yes),
+-                    (T, 5, 10, no),
+-                    (T, 10, 20, yes),
+-                ],
+-                (5, 10),
+-            ),
+-            (
+-                "a failed one of an older content",
+-                &[(fresh, 0, 12, no), (T, 0, 20, yes)],
+-                (20, 20),
+-            ),
+-            (
+-                "a failed one of a newer content",
+-                &[(T, 0, 20, yes), (fresh, 0, 12, no)],
+-                (20, 20),
+-            ),
+-            (
+-                "a row above the end",
+-                &[
+-                    (T, 0, 12, yes),
+-                    (b"0123456789abcdefghijk", 12, 21, yes),
+-                    (T, 12, 20, yes),
+-                ],
+-                (0, 12),
+-            ),
+-        ];
+-        for (case, batches, want) in cases {
+-            let rows = batches.iter().rev().map(|batch| row(*batch)).collect();
+-            assert_eq!(archived(T, rows), want, "{case}");
+-        }
+-        assert_eq!(archived(T, vec![]), (0, 20), "nothing");
+-        // A row that cannot be told from one of this content counts as one.
+-        let mut unknown = row((fresh, 0, 5, false));
+-        for content in [None, ContentFingerprint::of(&[b'x'; 21])] {
+-            unknown.content = content;
+-            let rows = vec![row((T, 5, 20, true)), unknown.clone(), row((T, 0, 5, true))];
+-            assert_eq!(archived(T, rows), (0, 5));
+-        }
+-        let mut no_digest = row((T, 5, 12, true));
+-        no_digest.prefix = None;
+-        let rows = vec![row((T, 12, 20, true)), no_digest, row((T, 0, 5, true))];
+-        assert_eq!(archived(T, rows), (0, 12), "a row without a digest");
+-    }
+-
+-    #[test]
+-    fn only_the_rows_of_the_files_asked_for_are_held() {
+-        let text = b"0123456789";
+-        let of = CommittedFile {
+-            path: "/a.log",
+-            archived: ArchivedEnd {
+-                inode: Some(7),
+-                end_byte: 10,
+-                content: None,
+-                tail: None,
+-            },
+-            observed_size: None,
+-            prefix: None,
+-        };
+-        let copy = LikelyCopy {
+-            path: "/a.log.1".into(),
+-            inode: 9,
+-            row: of.clone(),
+-        };
+-        let mut rows = LedgerRows::wanted(&[copy]);
+-        assert_eq!(rows.paths(), ["/a.log"]);
+-        let one = |inode, committed| LedgerRow {
+-            inode,
+-            ..row((text, 0, 10, committed))
+-        };
+-        rows.keep("/b.log", one(Some(7), true));
+-        assert_eq!(rows.held, 0);
+-        for row in [one(Some(8), true), one(None, true), one(None, false)] {
+-            rows.keep("/a.log", row);
+-        }
+-        assert_eq!(rows.of(&of).len(), 1, "only the last can be of the file");
+-        for _ in 0..MAX_ROWS {
+-            rows.keep("/a.log", one(Some(7), true));
+-        }
+-        assert_eq!((rows.held, rows.of(&of).len()), (MAX_ROWS, MAX_ROWS - 2));
+-    }
+-}
+diff --git a/crates/vtop-cli/src/engine.rs b/crates/vtop-cli/src/engine.rs
+index adfea20c..399ddc43 100644
+--- a/crates/vtop-cli/src/engine.rs
++++ b/crates/vtop-cli/src/engine.rs
+@@ -20,9 +20,7 @@ use chrono::Utc;
+ use tracing::instrument::WithSubscriber;
+ use tracing::Instrument;
+ use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
+-use vtop_adapters::file_source::{
+-    ArchivedEnd, CommittedFile, LedgerRow, LedgerRows, LostWhileLeft, PassLimit,
+-};
++use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, LostWhileLeft, PassLimit};
+ use vtop_adapters::warn_limit::{Said, WarnLimiter};
+ #[cfg(feature = "kafka")]
+ use vtop_adapters::KafkaSource;
+@@ -7560,34 +7558,10 @@ impl Engine {
+                 fs.recognise_rotated(&committed);
+                 // Then a copy of a file archived under another path, made
+                 // while the engine was stopped (`copytruncate`, #748): resumed
+-                // where what is archived of the original stops when every
+-                // byte that was read of it is proven the same; otherwise read
+-                // from byte 0, as before. What is archived is told by all the
+-                // rows of the original, which are read only when there is a
+-                // file that looks like such a copy.
+-                let copies = fs.likely_copies(&committed);
+-                if !copies.is_empty() {
+-                    let mut rows = LedgerRows::wanted(&copies);
+-                    let paths = rows.paths();
+-                    let keep = &mut |row: vtop_state::FileRange| {
+-                        rows.keep(
+-                            &row.path,
+-                            LedgerRow {
+-                                inode: row.inode,
+-                                start_byte: row.start_byte,
+-                                end_byte: row.end_byte,
+-                                committed: row.committed,
+-                                content: row.content_fingerprint,
+-                                prefix: row.prefix_digest,
+-                            },
+-                        );
+-                        Ok(())
+-                    };
+-                    self.store
+-                        .for_each_file_range(SourceType::File, &paths, keep)
+-                        .await?;
+-                    fs.resume_copies(copies, &rows).await;
+-                }
++                // at the end of what was archived of the original when every
++                // byte below it is proven the same; otherwise read from byte
++                // 0, as before.
++                fs.recognise_copies(&committed).await;
+             }
+         }
+         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
+@@ -14253,16 +14227,6 @@ mod tests {
+         ) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+             self.inner.newest_created_at().await
+         }
+-        async fn for_each_file_range(
+-            &self,
+-            source_type: SourceType,
+-            paths: &[String],
+-            visit: &mut vtop_state::FileRangeVisitor<'_>,
+-        ) -> Result<(), VtopError> {
+-            self.inner
+-                .for_each_file_range(source_type, paths, visit)
+-                .await
+-        }
+         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+             self.inner.list_batches().await
+         }
+diff --git a/crates/vtop-cli/src/failpoints.rs b/crates/vtop-cli/src/failpoints.rs
+index 28a0e11e..20d83880 100644
+--- a/crates/vtop-cli/src/failpoints.rs
++++ b/crates/vtop-cli/src/failpoints.rs
+@@ -351,14 +351,6 @@ pub(crate) mod wrap {
+         ) -> Result<Vec<CommittedCursor>, VtopError> {
+             self.0.committed_cursors_by_file(source_type).await
+         }
+-        async fn for_each_file_range(
+-            &self,
+-            source_type: SourceType,
+-            paths: &[String],
+-            visit: &mut vtop_state::FileRangeVisitor<'_>,
+-        ) -> Result<(), VtopError> {
+-            self.0.for_each_file_range(source_type, paths, visit).await
+-        }
+         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+             self.0.list_batches().await
+         }
+diff --git a/crates/vtop-cli/tests/ledger_power_loss.rs b/crates/vtop-cli/tests/ledger_power_loss.rs
+index 3173cf64..7028c4fa 100644
+--- a/crates/vtop-cli/tests/ledger_power_loss.rs
++++ b/crates/vtop-cli/tests/ledger_power_loss.rs
+@@ -194,16 +194,6 @@ impl StateStore for Recorder {
+     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
+         self.inner.newest_created_at().await
+     }
+-    async fn for_each_file_range(
+-        &self,
+-        source_type: SourceType,
+-        paths: &[String],
+-        visit: &mut vtop_state::FileRangeVisitor<'_>,
+-    ) -> Result<(), VtopError> {
+-        self.inner
+-            .for_each_file_range(source_type, paths, visit)
+-            .await
+-    }
+     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+         self.inner.list_batches().await
+     }
+diff --git a/crates/vtop-cli/tests/rotated_while_stopped.rs b/crates/vtop-cli/tests/rotated_while_stopped.rs
+index 7c824aff..de84425e 100644
+--- a/crates/vtop-cli/tests/rotated_while_stopped.rs
++++ b/crates/vtop-cli/tests/rotated_while_stopped.rs
+@@ -10,7 +10,7 @@
+ //! overlap. A `copytruncate` twin holds the copies to the same tiling: a copy
+ //! has a new inode, but every byte of it below the end of what was archived
+ //! of the original hashes to the digest the original's committed row
+-//! recorded, so it resumes there (`FileSource::resume_copies`); a copy
++//! recorded, so it resumes there (`FileSource::recognise_copies`); a copy
+ //! nothing proves is read from byte 0 - a duplicate, never a loss.
+ //!
+ //! The same two rotations while ONE engine runs, archived to quiescence
+diff --git a/crates/vtop-state/Cargo.toml b/crates/vtop-state/Cargo.toml
+index 74445606..757b93ec 100644
+--- a/crates/vtop-state/Cargo.toml
++++ b/crates/vtop-state/Cargo.toml
+@@ -22,7 +22,6 @@ async-trait = { workspace = true }
+ serde = { workspace = true }
+ serde_json = { workspace = true }
+ chrono = { workspace = true }
+-futures = { workspace = true }
+ tokio = { workspace = true }
+ tracing = { workspace = true }
+ thiserror = { workspace = true }
+diff --git a/crates/vtop-state/src/deadline.rs b/crates/vtop-state/src/deadline.rs
+index 0ed2a0a1..07df592a 100644
+--- a/crates/vtop-state/src/deadline.rs
++++ b/crates/vtop-state/src/deadline.rs
+@@ -17,7 +17,7 @@
+ //! incomplete. The worst case is a range archived twice, never a lost one.
+ 
+ use crate::models::{BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset};
+-use crate::store::{FileRangeVisitor, StateStore};
++use crate::store::StateStore;
+ use async_trait::async_trait;
+ use std::future::Future;
+ use std::time::Duration;
+@@ -175,20 +175,6 @@ impl StateStore for DeadlineStore {
+         .await
+     }
+ 
+-    async fn for_each_file_range(
+-        &self,
+-        source_type: SourceType,
+-        paths: &[String],
+-        visit: &mut FileRangeVisitor<'_>,
+-    ) -> Result<(), VtopError> {
+-        self.within(
+-            "for_each_file_range",
+-            self.scan,
+-            self.inner.for_each_file_range(source_type, paths, visit),
+-        )
+-        .await
+-    }
+-
+     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+         self.within("list_batches", self.scan, self.inner.list_batches())
+             .await
+@@ -388,14 +374,6 @@ mod tests {
+         ) -> Result<Vec<CommittedCursor>, VtopError> {
+             never!()
+         }
+-        async fn for_each_file_range(
+-            &self,
+-            _: SourceType,
+-            _: &[String],
+-            _: &mut FileRangeVisitor<'_>,
+-        ) -> Result<(), VtopError> {
+-            never!()
+-        }
+         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+             never!()
+         }
+@@ -484,12 +462,6 @@ mod tests {
+             store.committed_cursors_by_file(SourceType::File).await,
+             "committed_cursors_by_file",
+         );
+-        expired(
+-            store
+-                .for_each_file_range(SourceType::File, &[], &mut |_| Ok(()))
+-                .await,
+-            "for_each_file_range",
+-        );
+         expired(store.list_batches().await, "list_batches");
+         expired(
+             store.list_incomplete_batches().await,
+diff --git a/crates/vtop-state/src/lib.rs b/crates/vtop-state/src/lib.rs
+index 11c49fa7..24315fa1 100644
+--- a/crates/vtop-state/src/lib.rs
++++ b/crates/vtop-state/src/lib.rs
+@@ -53,12 +53,11 @@ pub mod test_battery;
+ 
+ pub use audit::{verify_chain, AuditInsert, AuditRow, ChainReport};
+ pub use models::{
+-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, VerificationClass,
++    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+ };
+ #[cfg(feature = "postgres")]
+ pub use pg_store::PgStateStore;
+ pub use sqlite_store::SqliteStateStore;
+ pub use store::{
+-    connect_state_store, connect_state_store_with_deadline, migrate_state_store, FileRangeVisitor,
+-    StateStore,
++    connect_state_store, connect_state_store_with_deadline, migrate_state_store, StateStore,
+ };
+diff --git a/crates/vtop-state/src/models.rs b/crates/vtop-state/src/models.rs
+index 1f73f4c5..a8a02bcf 100644
+--- a/crates/vtop-state/src/models.rs
++++ b/crates/vtop-state/src/models.rs
+@@ -360,56 +360,6 @@ pub struct CommittedCursor {
+     pub passed_over: Option<u64>,
+ }
+ 
+-/// What a row says of the file its batch was read from
+-/// ([`crate::StateStore::for_each_file_range`]).
+-#[derive(Debug, Clone, PartialEq, Eq)]
+-pub struct FileRange {
+-    pub path: String,
+-    /// `None` for a row that recorded no inode.
+-    pub inode: Option<u64>,
+-    pub start_byte: u64,
+-    pub end_byte: u64,
+-    /// Whether the row is SOURCE_COMMITTED. In every other state, SUPERSEDED
+-    /// too, its batch did not archive the range as far as the ledger knows.
+-    pub committed: bool,
+-    /// The file's first page as the read saw it.
+-    pub content_fingerprint: Option<ContentFingerprint>,
+-    /// Of every byte of the file below `end_byte`.
+-    pub prefix_digest: Option<vtop_core::types::PrefixDigest>,
+-}
+-
+-/// The columns of [`FileRange`] as both stores read them.
+-pub(crate) struct FileRangeColumns {
+-    pub path: String,
+-    pub inode: Option<String>,
+-    pub start: Option<i64>,
+-    pub end: Option<i64>,
+-    pub state: String,
+-    pub content: Option<String>,
+-    pub prefix: Option<String>,
+-}
+-
+-impl From<FileRangeColumns> for FileRange {
+-    /// What cannot be read is taken for the most that it can be: a range that
+-    /// was not archived, of the whole file.
+-    fn from(row: FileRangeColumns) -> Self {
+-        let byte = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
+-        let range = byte(row.start).zip(byte(row.end));
+-        let (start_byte, end_byte) = range.unwrap_or((0, u64::MAX));
+-        let content = row.content.as_deref();
+-        let prefix = row.prefix.as_deref();
+-        Self {
+-            path: row.path,
+-            inode: row.inode.and_then(|inode| inode.parse().ok()),
+-            start_byte,
+-            end_byte,
+-            committed: row.state == vtop_core::state_machine::BatchState::SourceCommitted.as_str(),
+-            content_fingerprint: content.and_then(parse_content_fingerprint),
+-            prefix_digest: prefix.and_then(parse_prefix_digest),
+-        }
+-    }
+-}
+-
+ /// Where the ledger says a Kafka partition resumes, for one consumer group and
+ /// one incarnation of the topic (#614): the highest end offset any committed
+ /// batch of that incarnation reached.
+diff --git a/crates/vtop-state/src/pg_store.rs b/crates/vtop-state/src/pg_store.rs
+index 59badeef..b257623a 100644
+--- a/crates/vtop-state/src/pg_store.rs
++++ b/crates/vtop-state/src/pg_store.rs
+@@ -28,12 +28,10 @@
+ 
+ use crate::audit::{AuditInsert, AuditRow};
+ use crate::models::{
+-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, FileRangeColumns,
+-    VerificationClass,
++    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+ };
+-use crate::store::{FileRangeVisitor, StateStore};
++use crate::store::StateStore;
+ use async_trait::async_trait;
+-use futures::TryStreamExt;
+ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
+ use sqlx::{ConnectOptions, Row};
+ use std::net::IpAddr;
+@@ -644,16 +642,6 @@ impl PgStateStore {
+     }
+ }
+ 
+-/// [`StateStore::for_each_file_range`]: see the SQLite statement.
+-const FILE_RANGES_SQL: &str = "SELECT source_name, state, \
+-        progress_end_json::jsonb ->> 'inode' AS inode, \
+-        (progress_start_json::jsonb ->> 'start_byte')::bigint AS began, \
+-        (progress_end_json::jsonb ->> 'end_byte')::bigint AS ended, \
+-        progress_end_json::jsonb ->> 'content_fingerprint' AS content, \
+-        progress_end_json::jsonb ->> 'prefix_digest' AS prefix \
+-     FROM batches WHERE source_type = $1 AND source_name = ANY($2) \
+-     ORDER BY created_at DESC, batch_id DESC";
+-
+ #[async_trait]
+ impl StateStore for PgStateStore {
+     async fn save_batch_state(&self, rec: &BatchRecord) -> Result<(), VtopError> {
+@@ -1087,30 +1075,6 @@ impl StateStore for PgStateStore {
+         crate::store::parse_newest_created_at(newest)
+     }
+ 
+-    async fn for_each_file_range(
+-        &self,
+-        source_type: SourceType,
+-        paths: &[String],
+-        visit: &mut FileRangeVisitor<'_>,
+-    ) -> Result<(), VtopError> {
+-        let mut rows = sqlx::query(FILE_RANGES_SQL)
+-            .bind(source_type.as_str())
+-            .bind(paths)
+-            .fetch(&self.pool);
+-        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+-            visit(FileRange::from(FileRangeColumns {
+-                path: row.get("source_name"),
+-                inode: row.get("inode"),
+-                start: row.get("began"),
+-                end: row.get("ended"),
+-                state: row.get("state"),
+-                content: row.get("content"),
+-                prefix: row.get("prefix"),
+-            }))?;
+-        }
+-        Ok(())
+-    }
+-
+     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+         let rows = sqlx::query(concat!(
+             "SELECT ",
+diff --git a/crates/vtop-state/src/sqlite_store.rs b/crates/vtop-state/src/sqlite_store.rs
+index b13c7b27..bc419f94 100644
+--- a/crates/vtop-state/src/sqlite_store.rs
++++ b/crates/vtop-state/src/sqlite_store.rs
+@@ -13,11 +13,10 @@
+ use crate::audit::{AuditInsert, AuditRow};
+ use crate::models::{
+     parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
+-    FileRange, FileRangeColumns, VerificationClass,
++    VerificationClass,
+ };
+-use crate::store::{FileRangeVisitor, StateStore};
++use crate::store::StateStore;
+ use async_trait::async_trait;
+-use futures::TryStreamExt;
+ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+ use sqlx::{Row, SqlitePool};
+ use std::str::FromStr;
+@@ -946,18 +945,6 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
+ /// holds the column, not over the rows.
+ const NEWEST_CREATED_AT_SQL: &str = "SELECT MAX(created_at) FROM batches";
+ 
+-/// [`StateStore::for_each_file_range`]. The source name of a file's row is its
+-/// path, which has an index. The inode is read as the JSON token, as in
+-/// `committed_cursors`.
+-const FILE_RANGES_SQL: &str = "SELECT source_name, state, \
+-        CAST(progress_end_json -> '$.inode' AS TEXT) AS inode, \
+-        CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) AS began, \
+-        CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS ended, \
+-        CAST(progress_end_json -> '$.content_fingerprint' AS TEXT) AS content, \
+-        CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix \
+-     FROM batches WHERE source_type = ? AND source_name IN (SELECT value FROM json_each(?)) \
+-     ORDER BY created_at DESC, batch_id DESC";
+-
+ #[async_trait]
+ impl StateStore for SqliteStateStore {
+     /// Insert a new batch. Plain INSERT (not INSERT OR REPLACE): a `batch_id` is
+@@ -1396,30 +1383,6 @@ impl StateStore for SqliteStateStore {
+         Ok(cursors_of(&rows, true))
+     }
+ 
+-    async fn for_each_file_range(
+-        &self,
+-        source_type: SourceType,
+-        paths: &[String],
+-        visit: &mut FileRangeVisitor<'_>,
+-    ) -> Result<(), VtopError> {
+-        let mut rows = sqlx::query(FILE_RANGES_SQL)
+-            .bind(source_type.as_str())
+-            .bind(serde_json::to_string(paths)?)
+-            .fetch(&self.pool);
+-        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+-            visit(FileRange::from(FileRangeColumns {
+-                path: row.get("source_name"),
+-                inode: row.get("inode"),
+-                start: row.get("began"),
+-                end: row.get("ended"),
+-                state: row.get("state"),
+-                content: row.get("content"),
+-                prefix: row.get("prefix"),
+-            }))?;
+-        }
+-        Ok(())
+-    }
+-
+     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+         let rows = sqlx::query(concat!(
+             "SELECT ",
+@@ -3207,28 +3170,6 @@ mod tests {
+         }
+     }
+ 
+-    /// The rows of one file are found by an index, not among all of a ledger.
+-    #[tokio::test]
+-    async fn the_ranges_of_a_file_are_found_by_an_index() {
+-        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+-        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+-            "EXPLAIN QUERY PLAN {FILE_RANGES_SQL}"
+-        )))
+-        .bind("file")
+-        .bind("[]")
+-        .fetch_all(&store.pool)
+-        .await
+-        .unwrap()
+-        .iter()
+-        .map(|row| row.get("detail"))
+-        .collect();
+-        assert!(
+-            plan.iter()
+-                .any(|l| l.contains("idx_batches_source (source_type=? AND source_name=?)")),
+-            "{plan:?}"
+-        );
+-    }
+-
+     /// The newest `created_at` is read from an index: every start asks for it,
+     /// and the rows of a large ledger are many times the size of it (#714).
+     #[tokio::test]
+diff --git a/crates/vtop-state/src/store.rs b/crates/vtop-state/src/store.rs
+index 6e4c92d9..bfa0a3c8 100644
+--- a/crates/vtop-state/src/store.rs
++++ b/crates/vtop-state/src/store.rs
+@@ -12,7 +12,7 @@
+ //! Cargo feature and implements the exact same trait.
+ 
+ use crate::models::{
+-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, VerificationClass,
++    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+ };
+ use crate::sqlite_store::SqliteStateStore;
+ use async_trait::async_trait;
+@@ -185,9 +185,6 @@ pub(crate) fn require_class_only_at_verified(
+     }
+ }
+ 
+-/// What [`StateStore::for_each_file_range`] gives each row to.
+-pub type FileRangeVisitor<'a> = dyn FnMut(FileRange) -> Result<(), VtopError> + Send + 'a;
+-
+ /// A durable, replay-safe ledger of batch state transitions.
+ ///
+ /// The method set is deliberately small and matches exactly what the engine
+@@ -355,22 +352,6 @@ pub trait StateStore: Send + Sync {
+         source_type: SourceType,
+     ) -> Result<Vec<CommittedCursor>, VtopError>;
+ 
+-    /// What every row, in any state, of the files at `paths` says of its range,
+-    /// newest first by `(created_at, batch_id)`. Only read, and a row at a
+-    /// time: a file can have a hundred thousand of them. An error of `visit`
+-    /// ends the read.
+-    ///
+-    /// For a copy of one of these files (#748). The digest in the newest
+-    /// committed row is of what was READ below its end. Only the rows
+-    /// themselves tell what of that was ARCHIVED. History pruning removes them,
+-    /// and the caller then takes less for archived.
+-    async fn for_each_file_range(
+-        &self,
+-        source_type: SourceType,
+-        paths: &[String],
+-        visit: &mut FileRangeVisitor<'_>,
+-    ) -> Result<(), VtopError>;
+-
+     /// All batches, newest first.
+     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
+ 
+@@ -652,14 +633,6 @@ mod tests {
+         ) -> Result<Vec<CommittedCursor>, VtopError> {
+             self.0.committed_cursors_by_file(source_type).await
+         }
+-        async fn for_each_file_range(
+-            &self,
+-            source_type: SourceType,
+-            paths: &[String],
+-            visit: &mut FileRangeVisitor<'_>,
+-        ) -> Result<(), VtopError> {
+-            self.0.for_each_file_range(source_type, paths, visit).await
+-        }
+         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
+             self.0.list_batches().await
+         }
+diff --git a/crates/vtop-state/src/test_battery.rs b/crates/vtop-state/src/test_battery.rs
+index adad5643..efc2c1ba 100644
+--- a/crates/vtop-state/src/test_battery.rs
++++ b/crates/vtop-state/src/test_battery.rs
+@@ -96,7 +96,6 @@ pub async fn run_all(store: &dyn StateStore) {
+     a_truncated_log_under_one_topic_id_falls_back_to_the_newest_row(store).await;
+     claims_respect_live_leases_and_take_over_expired_ones(store).await;
+     committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store).await;
+-    every_row_of_a_file_gives_its_range_newest_first(store).await;
+     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
+     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
+     // Last: it claims every claimable row on the shared store.
+@@ -2314,124 +2313,6 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store:
+     );
+ }
+ 
+-/// What is archived of a file is told by all its rows, whatever their state
+-/// (#748): the start of the first read, the end of the last one, and what
+-/// tells which bytes they were.
+-async fn every_row_of_a_file_gives_its_range_newest_first(store: &dyn StateStore) {
+-    let page = vtop_core::types::ContentFingerprint::of(b"one\n");
+-    let mut chain = vtop_core::checksum::PrefixChain::new();
+-    chain.update(b"one\n");
+-    let digest = chain.digest();
+-    let marker = |path: &str, inode, start, end, known: bool| ProgressMarker::File {
+-        path: path.into(),
+-        inode,
+-        start_byte: start,
+-        end_byte: end,
+-        file_size: end,
+-        mtime: String::new(),
+-        content_fingerprint: page.clone().filter(|_| known),
+-        tail_fingerprint: None,
+-        ctime: None,
+-        prefix_digest: known.then(|| digest.clone()),
+-    };
+-    // Above i64::MAX, which a JSON number of a database can lose.
+-    let large = u64::MAX - 1;
+-    let rows = [
+-        (
+-            "fr-1",
+-            "/fr.log",
+-            Some(7),
+-            0,
+-            10,
+-            BatchState::SourceCommitted,
+-        ),
+-        ("fr-2", "/fr.log", Some(7), 10, 20, BatchState::Superseded),
+-        ("fr-3", "/fr.log", None, 20, 30, BatchState::Failed),
+-        ("fr-4", "/fr.log", Some(large), 0, 5, BatchState::Batching),
+-        (
+-            "fr-5",
+-            "/fr-b'\"]}.log",
+-            Some(7),
+-            0,
+-            8,
+-            BatchState::SourceCommitted,
+-        ),
+-        (
+-            "fr-6",
+-            "/fr-not.log",
+-            Some(7),
+-            0,
+-            9,
+-            BatchState::SourceCommitted,
+-        ),
+-    ];
+-    let p = BatchPatch::default();
+-    for (n, (id, path, inode, start, end, state)) in rows.into_iter().enumerate() {
+-        let mut r = sample_record(id);
+-        r.source_type = SourceType::File;
+-        r.source_name = path.into();
+-        r.progress_start = marker(path, inode, start, end - 1, false);
+-        // The end marker is of the batch's last read, which began later.
+-        r.progress_end = marker(path, inode, end - 1, end, id != "fr-4");
+-        r.created_at = format!("2020-01-01T00:00:{n:02}Z");
+-        store.save_batch_state(&r).await.unwrap();
+-        match state {
+-            BatchState::SourceCommitted => {
+-                for st in LEGAL_WALK {
+-                    store.update_batch_state(id, st, &p).await.unwrap();
+-                }
+-            }
+-            BatchState::Failed | BatchState::Superseded => {
+-                store.mark_failed(id, "refused").await.unwrap();
+-                if state == BatchState::Superseded {
+-                    store.update_batch_state(id, state, &p).await.unwrap();
+-                }
+-            }
+-            _ => {}
+-        }
+-    }
+-    let paths = ["/fr.log", "/fr-b'\"]}.log", "/fr-none.log"].map(String::from);
+-    let mut got = Vec::new();
+-    let keep = &mut |row: crate::FileRange| {
+-        got.push(row);
+-        Ok(())
+-    };
+-    let read = store.for_each_file_range(SourceType::File, &paths, keep);
+-    read.await.unwrap();
+-    let want = rows.into_iter().rev().skip(1);
+-    let want: Vec<_> = want
+-        .map(
+-            |(id, path, inode, start_byte, end_byte, state)| crate::FileRange {
+-                path: path.into(),
+-                inode,
+-                start_byte,
+-                end_byte,
+-                committed: state == BatchState::SourceCommitted,
+-                content_fingerprint: page.clone().filter(|_| id != "fr-4"),
+-                prefix_digest: (id != "fr-4").then(|| digest.clone()),
+-            },
+-        )
+-        .collect();
+-    assert_eq!(got, want);
+-    for (source_type, paths) in [
+-        (SourceType::File, &[][..]),
+-        (SourceType::SyslogSpool, &paths[..]),
+-    ] {
+-        let none = &mut |row| panic!("nothing was asked for: {row:?}");
+-        let read = store.for_each_file_range(source_type, paths, none);
+-        read.await.unwrap();
+-    }
+-    // The visitor's error ends it.
+-    let mut seen = 0;
+-    let stop = &mut |_| {
+-        seen += 1;
+-        Err(vtop_core::errors::VtopError::Other("test: enough".into()))
+-    };
+-    let stopped = store.for_each_file_range(SourceType::File, &paths, stop);
+-    let stopped = stopped.await.unwrap_err().to_string();
+-    assert_eq!((seen, stopped.contains("test: enough")), (1, true));
+-}
+-
+ /// #558: a restart seeds each file's cursor from the ledger. The ledger's
+ /// per-path MAX(end_byte) mixes every file that has ever lived at the path, so
+ /// after a rotation it handed the NEW file the OLD file's high-water mark.
