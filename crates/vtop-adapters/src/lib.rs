@@ -18,6 +18,8 @@ mod stepped_over;
 pub mod syslog_spool_source;
 #[cfg(test)]
 mod test_logs;
+#[cfg(feature = "kafka")]
+mod unreadable;
 pub mod warn_limit;
 mod write_lease;
 

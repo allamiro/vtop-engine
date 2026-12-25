@@ -1110,6 +1110,37 @@ tests:
   - eval_time: 45m
     alertname: VtopSourceReadErrors
     exp_alerts: []
+- name: 'VtopKafkaPartitionUnreadable: fires while the tries fail, ends after them, and not for one that failed once'
+  interval: 1m
+  input_series:
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="unreadable"}
+    values: '_x10 1+1x30 31x60'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-3:9090",event="unreadable"}
+    values: '_x12 1x20 2x60'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-2:9090",event="grew"}
+    values: '0+1x100'
+  alert_rule_test:
+  - eval_time: 14m
+    alertname: VtopKafkaPartitionUnreadable
+    exp_alerts: []
+  - eval_time: 17m
+    alertname: VtopKafkaPartitionUnreadable
+    exp_alerts: &unreadable
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        event: unreadable
+      exp_annotations:
+        summary: 'A Kafka partition engine-1:9090 reads cannot be read'
+        description: 'The next batch of the partition is damaged, cannot be decompressed, or its leader refuses the fetch. The engine left the partition out, reads every other one, and tries again every minute. Nothing in it is skipped, so nothing behind that offset is archived, and the topic''s retention goes on. The ERROR line "a kafka partition cannot be read from this offset on" names the topic, the partition, the offset and the error. The runbook says how to repair it, or how to go on behind the batch.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkapartitionunreadable'
+  - eval_time: 40m
+    alertname: VtopKafkaPartitionUnreadable
+    exp_alerts: *unreadable
+  - eval_time: 46m
+    alertname: VtopKafkaPartitionUnreadable
+    exp_alerts: []
 - name: 'VtopKafkaTopicRecreated: fires on the first event, when the series first appears, for the engine that saw it'
   interval: 1m
   input_series:
