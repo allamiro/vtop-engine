@@ -12,6 +12,7 @@ pub mod kafka_source;
 #[cfg(feature = "kafka")]
 mod kafka_topic_id;
 mod listing;
+pub mod open_lines;
 mod patterns;
 mod rotated;
 pub mod syslog_spool_source;

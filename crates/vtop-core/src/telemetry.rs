@@ -425,6 +425,11 @@ pub struct Metrics {
     /// its directory is gone too.
     pub source_patterns_empty: IntGaugeVec,
 
+    /// Files of a source type whose last line has no newline and has not
+    /// changed for a minute, so that it is not archived. The WARN line names
+    /// them, never a label.
+    pub source_open_lines: IntGaugeVec,
+
     /// Changes to a Kafka topic's partition list seen while reading, and what
     /// the source did about them (#675), by `event`: `no_partitions` (a topic
     /// listed without partitions), `lookup_failed`, `grew`,
@@ -678,6 +683,14 @@ impl Metrics {
             &["source_type"],
         )?;
         registry.register(Box::new(source_patterns_empty.clone()))?;
+        let source_open_lines = IntGaugeVec::new(
+            Opts::new(
+                "source_open_lines",
+                "Files of the file or syslog_spool source whose last line has no newline and has not changed for a minute, so it is not archived (the WARN line names them)",
+            ),
+            &["source_type"],
+        )?;
+        registry.register(Box::new(source_open_lines.clone()))?;
         let retention_lost_records_total = cv(
             "retention_lost_records_total",
             "Records source-side retention removed before the engine read them; any increase is data loss upstream of the archive (see logs for topic/partition)",
@@ -836,6 +849,7 @@ impl Metrics {
             file_delete_decisions_total,
             source_files_matched,
             source_patterns_empty,
+            source_open_lines,
             object_key_decisions_total,
             replay_rebuilds_total,
             kafka_partition_events_total,
