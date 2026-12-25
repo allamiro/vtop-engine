@@ -264,6 +264,8 @@ enum Told {
     TopicMadeAgain,
     /// Every file of a pattern was renamed away, and none has come after it.
     NoFile,
+    /// Nothing more is read until there is room in memory.
+    ReadHeld,
 }
 
 impl Told {
@@ -278,6 +280,7 @@ impl Told {
         Told::TwoNames,
         Told::TopicMadeAgain,
         Told::NoFile,
+        Told::ReadHeld,
     ];
 
     /// Words its lines have and no others.
@@ -312,6 +315,7 @@ impl Told {
                 "was deleted and recreated since the engine last committed",
             ],
             Told::NoFile => &["source pattern matches no file"],
+            Told::ReadHeld => &["reading is held for memory"],
         }
     }
 
@@ -325,7 +329,8 @@ impl Told {
             | Told::LetGo
             | Told::TwoNames
             | Told::TopicMadeAgain
-            | Told::NoFile => false,
+            | Told::NoFile
+            | Told::ReadHeld => false,
         }
     }
 }
@@ -417,10 +422,6 @@ impl Outcome {
     }
     fn then_told(mut self, told: Told) -> Self {
         self.heard_after_restart.told.insert(told);
-        self
-    }
-    fn held(mut self, sources: usize) -> Self {
-        self.over_bound = Some(sources);
         self
     }
     fn note(mut self, note: &'static str) -> Self {
@@ -743,10 +744,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
         },
         BacklogOverBound => match source {
             File | WholeFile | SyslogSpool => Runs(Outcome::once()),
-            Kafka => gap(
-                "what is buffered over all topics has no bound",
-                Outcome::once().held(BACKLOG),
-            ),
+            Kafka => Runs(Outcome::once().told(Told::ReadHeld)),
         },
         ManyRotatedReReads => match source {
             File | WholeFile => Runs(Outcome::once().then_told(Told::NoFile)),

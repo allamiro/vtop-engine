@@ -5,7 +5,7 @@
 //! batch = one topic + one partition + one offset range.
 
 use crate::base::{
-    AdapterReadReport, DiscoveredSource, ReadResult, SourceAdapter, SourceReadOutcome,
+    held_bytes, AdapterReadReport, DiscoveredSource, ReadResult, SourceAdapter, SourceReadOutcome,
     SourceRetentionLoss,
 };
 use crate::open_transactions::Open;
@@ -379,6 +379,11 @@ struct MultiTopicAcc {
     total_records: usize,
     max_records: usize,
     max_bytes: usize,
+    /// What the kept records of all topics hold in memory, and where the pass
+    /// ends for it ([`SourceAdapter::limit_next_pass_bytes`]). The topic
+    /// budgets above do not bound their sum.
+    held: usize,
+    room: usize,
 }
 
 impl MultiTopicAcc {
@@ -393,7 +398,15 @@ impl MultiTopicAcc {
             total_records: 0,
             max_records,
             max_bytes,
+            held: 0,
+            room: usize::MAX,
         }
+    }
+
+    /// Whether the pass holds all it may. The record that reached it was
+    /// kept, so none is given back for it.
+    fn out_of_room(&self) -> bool {
+        self.held >= self.room
     }
 
     /// Keep `payload` for `(topic_idx, partition)` unless the topic is at
@@ -431,6 +444,7 @@ impl MultiTopicAcc {
             self.full_topics += 1;
         }
         self.total_records += 1;
+        self.held = self.held.saturating_add(held_bytes(1, payload.len()));
         let acc = self
             .parts
             .entry((topic_idx, partition))
@@ -484,10 +498,11 @@ impl MultiTopicAcc {
         for key in keys {
             self.parts.remove(&key);
         }
-        self.total_records = self
-            .total_records
-            .saturating_sub(self.usage[topic_idx].records);
-        self.usage[topic_idx] = TopicUsage::default();
+        let of_it = std::mem::take(&mut self.usage[topic_idx]);
+        self.total_records = self.total_records.saturating_sub(of_it.records);
+        self.held = self
+            .held
+            .saturating_sub(held_bytes(of_it.records, of_it.bytes));
         if !self.full[topic_idx] {
             self.full[topic_idx] = true;
             self.full_topics += 1;
@@ -500,6 +515,10 @@ impl MultiTopicAcc {
         let of_it = (topic_idx, partition);
         if let Some(part) = self.parts.remove(&of_it) {
             self.total_records -= part.records.len();
+            let payload = part.records.iter().map(Vec::len).sum();
+            self.held = self
+                .held
+                .saturating_sub(held_bytes(part.records.len(), payload));
         }
         self.unreachable.retain(|&(idx, p, _)| (idx, p) != of_it);
     }
@@ -532,6 +551,22 @@ impl MultiTopicAcc {
 /// in under a second with short poll windows, and wall time alone is reached
 /// when the engine simply stopped reading for a while (backpressure).
 const STALL_PASSES: u32 = 8;
+
+/// How many passes that ended for want of memory count as one towards
+/// [`STALL_PASSES`]. Such a pass leaves records in the client's queue, so it
+/// says little of a partition it did not get to. It says something: records are
+/// delivered in the order they were fetched, and a partition that hundreds of
+/// passes in a row did not get to has stopped.
+///
+/// The engine lets a pass read an eighth of its memory budget or more, so this
+/// makes about 30 budgets, 25 GB by default. That is not longer than every round
+/// over the partitions: a request moves the client on by one partition and brings
+/// a whole answer, so a round is the number of partitions times the size of an
+/// answer. With answers of 50 MiB, 500 partitions make 25 GB. In a round that is
+/// longer, live partitions are taken for stalled, and each is assigned again
+/// where it was. No time limit stands beside it: behind a slow store such a round
+/// takes hours, so any limit short enough to help would restart live partitions.
+const PASSES_CUT_SHORT: u32 = 30;
 
 /// How long an assigned partition must deliver nothing before the stall check
 /// looks at it (#623). See `STALL_PASSES`.
@@ -598,6 +633,8 @@ const STALL_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, Copy)]
 struct IdleRun {
     passes: u32,
+    /// Passes that ended for want of memory, up to [`PASSES_CUT_SHORT`].
+    cut_short: u32,
     since: Instant,
 }
 
@@ -730,12 +767,16 @@ impl PartitionLiveness {
     /// baseline: a partition that reads again is a new case, and a later
     /// stall at the same high watermark must still be recovered.
     ///
+    /// `cut_short`: the pass ended because it held all it may, and says little
+    /// of the partitions it did not get to ([`PASSES_CUT_SHORT`]).
+    ///
     /// Runs on every pass, so it allocates only when a partition starts an
     /// idle run.
     fn record_pass(
         &mut self,
         assigned: &[(String, i32)],
         delivered: impl Fn(&(String, i32)) -> bool,
+        cut_short: bool,
         now: Instant,
     ) {
         for key in assigned {
@@ -751,12 +792,21 @@ impl PartitionLiveness {
                     self.end_baseline.remove(key);
                 }
             } else if let Some(run) = self.idle.get_mut(key) {
-                run.passes += 1;
+                if cut_short {
+                    run.cut_short += 1;
+                    if run.cut_short == PASSES_CUT_SHORT {
+                        run.cut_short = 0;
+                        run.passes += 1;
+                    }
+                } else {
+                    run.passes += 1;
+                }
             } else {
                 self.idle.insert(
                     key.clone(),
                     IdleRun {
-                        passes: 1,
+                        passes: u32::from(!cut_short),
+                        cut_short: u32::from(cut_short),
                         since: now,
                     },
                 );
@@ -1840,6 +1890,8 @@ pub struct KafkaSource {
     scripted_ids: std::collections::VecDeque<HashMap<String, Option<String>>>,
     /// Windows a read could not rebuild as cut, for the engine to count.
     refused_cuts: Vec<crate::file_source::RefusedCut>,
+    /// What the next pass may hold ([`SourceAdapter::limit_next_pass_bytes`]).
+    next_pass_room: Option<usize>,
     /// Where the next round of cut watermark checks starts, in the sorted
     /// list of partitions with a cut, so a round cut short by its budget is
     /// continued rather than restarted (#626).
@@ -2008,6 +2060,7 @@ impl KafkaSource {
             #[cfg(test)]
             scripted_ids: std::collections::VecDeque::new(),
             refused_cuts: Vec::new(),
+            next_pass_room: None,
             cut_check_cursor: 0,
             liveness: PartitionLiveness::default(),
             assignments: 0,
@@ -5650,6 +5703,8 @@ impl SourceAdapter for KafkaSource {
     ) -> Result<AdapterReadReport, VtopError> {
         let group = self.cfg.consumer_group.clone();
         let started = std::time::Instant::now();
+        // For this pass, whether or not it gets to its poll.
+        let room = self.next_pass_room.take();
 
         // Demux target: topic name -> index into `sources`.
         let topic_index: HashMap<&str, usize> = sources
@@ -6033,7 +6088,13 @@ impl SourceAdapter for KafkaSource {
         // busy topic monopolise the whole topic-count multiple in a single
         // in-memory unit. Messages for a full topic are skipped and re-read
         // next pass; the loop stops early once every assigned topic is full.
+        // The sum over the topics is bounded by the room the engine has left,
+        // and the pass ends there: the records behind it wait in the client's
+        // queue, which hands them out in the order they were fetched, whatever
+        // their partition, so the next pass goes on where this one ended. That
+        // says nothing of the partitions the client has not fetched from yet.
         let mut acc = MultiTopicAcc::new(sources.len(), max_records, max_bytes);
+        acc.room = room.unwrap_or(usize::MAX);
         // A partition rebuilding a window handed back stops at its recorded
         // end (#626). Cuts the cursor has passed are forgotten.
         for (idx, source) in sources.iter().enumerate() {
@@ -6082,7 +6143,7 @@ impl SourceAdapter for KafkaSource {
         // Cursors are only advanced AFTER the loop, so failing the whole pass
         // below abandons nothing: every accumulated offset is re-read on the
         // next cycle.
-        let polled = if acc.all_full(assigned_topics) {
+        let polled = if acc.all_full(assigned_topics) || acc.out_of_room() {
             Ok(PollPass::default())
         } else {
             poll_pass(
@@ -6181,10 +6242,12 @@ impl SourceAdapter for KafkaSource {
                         }
                         paused[idx] = true;
                     }
-                    Ok(acc.all_full(assigned_topics))
+                    Ok(acc.all_full(assigned_topics) || acc.out_of_room())
                 },
             )
         };
+        // Before anything of it is thrown away.
+        let cut_short = acc.out_of_room();
         for ((idx, what), at) in not_kept {
             self.say_not_kept(&sources[idx].source_name, what, at);
         }
@@ -6374,6 +6437,7 @@ impl SourceAdapter for KafkaSource {
                         .get(topic.as_str())
                         .is_some_and(|&idx| progressed.contains(&(idx, *p)))
                 },
+                cut_short,
                 Instant::now(),
             );
             self.check_stalled_partitions();
@@ -6483,6 +6547,10 @@ impl SourceAdapter for KafkaSource {
             failed_ms: meta_failed_ms.saturating_add(poll_failed_ms),
             retention_lost,
         })
+    }
+
+    fn limit_next_pass_bytes(&mut self, room: Option<usize>) {
+        self.next_pass_room = room;
     }
 
     async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
@@ -7165,7 +7233,7 @@ mod tests {
             let now = start + PASS * pass;
             // a-0 and b-0 deliver on every pass, so no pass reads nothing and
             // the retry this replaced would never have fired.
-            live.record_pass(&assigned, |key| *key != dead, now);
+            live.record_pass(&assigned, |key| *key != dead, false, now);
             let due = live.due(now);
             if !due.is_empty() && due_at.is_none() {
                 assert_eq!(due, vec![dead.clone()], "only the silent partition is due");
@@ -7197,7 +7265,7 @@ mod tests {
         let mut due_at = None;
         for pass in 1..=(STALL_AFTER * 7).as_millis() as u32 / PASS.as_millis() as u32 {
             let now = start + PASS * pass;
-            live.record_pass(&assigned, |_| false, now);
+            live.record_pass(&assigned, |_| false, false, now);
             if !live.due(now).is_empty() {
                 due_at = Some(PASS * (pass - 1));
                 break;
@@ -7225,7 +7293,7 @@ mod tests {
         let mut due = Vec::new();
         for pass in 1..=passes {
             let now = start + PASS * pass;
-            live.record_pass(&assigned, |key| *key != stopped, now);
+            live.record_pass(&assigned, |key| *key != stopped, false, now);
             due.extend(live.due(now));
         }
         assert_eq!(due, vec![stopped]);
@@ -7244,7 +7312,7 @@ mod tests {
         live.note_reassigned(&key, 100);
         live.note_reassigned(&key, 100);
         assert_eq!(live.stalled_lag(&key, Some(40), 100), None);
-        live.record_pass(&assigned, |_| true, Instant::now());
+        live.record_pass(&assigned, |_| true, false, Instant::now());
         assert_eq!(live.stalled_lag(&key, Some(60), 100), Some(40));
         assert_eq!(live.recovery(&key, 100), Recovery::Reassign);
     }
@@ -7442,7 +7510,7 @@ mod tests {
         assert_eq!(live.stalled_lag(&other, Some(3), 57), Some(54));
 
         // Delivery and a fresh assign both drop the baseline.
-        live.record_pass(&assigned, |_| true, Instant::now());
+        live.record_pass(&assigned, |_| true, false, Instant::now());
         assert_eq!(live.next_or_baseline(&key, None), None);
         live.note_baseline(&key, 60);
         live.on_assign(&assigned);
@@ -7573,6 +7641,7 @@ mod tests {
             live.record_pass(
                 &assigned,
                 |_| false,
+                false,
                 start + Duration::from_millis(10) * pass,
             );
         }
@@ -7584,10 +7653,15 @@ mod tests {
         let mut live = PartitionLiveness::default();
         live.on_assign(&assigned);
         for pass in 1..STALL_PASSES {
-            live.record_pass(&assigned, |_| false, start + STALL_AFTER * pass);
+            live.record_pass(&assigned, |_| false, false, start + STALL_AFTER * pass);
         }
         assert!(live.due(start + STALL_AFTER * STALL_PASSES).is_empty());
-        live.record_pass(&assigned, |_| false, start + STALL_AFTER * STALL_PASSES);
+        live.record_pass(
+            &assigned,
+            |_| false,
+            false,
+            start + STALL_AFTER * STALL_PASSES,
+        );
         assert_eq!(
             live.due(start + STALL_AFTER * STALL_PASSES),
             vec![tp("a", 0)]
@@ -7604,11 +7678,11 @@ mod tests {
         live.on_assign(&assigned);
         let idle_until = |live: &mut PartitionLiveness, from: u32| {
             for pass in from..from + STALL_PASSES + 1 {
-                live.record_pass(&assigned, |_| false, start + STALL_AFTER * pass);
+                live.record_pass(&assigned, |_| false, false, start + STALL_AFTER * pass);
             }
         };
         idle_until(&mut live, 0);
-        live.record_pass(&assigned, |_| true, start + STALL_AFTER * 20);
+        live.record_pass(&assigned, |_| true, false, start + STALL_AFTER * 20);
         assert!(live.due(start + STALL_AFTER * 20).is_empty());
 
         idle_until(&mut live, 30);
@@ -7625,7 +7699,7 @@ mod tests {
         let mut live = PartitionLiveness::default();
         live.on_assign(&assigned);
         for pass in 1..=STALL_PASSES {
-            live.record_pass(&assigned, |_| false, start + STALL_AFTER * pass);
+            live.record_pass(&assigned, |_| false, false, start + STALL_AFTER * pass);
         }
         let first = start + STALL_AFTER * STALL_PASSES;
         assert_eq!(live.due(first), vec![tp("a", 0)]);
@@ -11380,6 +11454,55 @@ mod tests {
         assert_eq!(p0.2.records.len(), 2);
     }
 
+    /// The topic budgets do not bound their sum: the pass ends once all topics
+    /// together hold its room, with the record that reached it, and a record
+    /// without a payload counts too.
+    #[test]
+    fn a_pass_ends_when_all_its_topics_together_hold_its_room() {
+        let mut acc = MultiTopicAcc::new(100, 10, 1_000);
+        assert!(!acc.out_of_room(), "without a room there is no such end");
+        acc.room = 3 * held_bytes(1, 100);
+        for topic in 0..2 {
+            assert!(acc.push(topic, 0, 0, vec![0; 100]));
+            assert!(!acc.out_of_room(), "topic {topic}");
+        }
+        assert!(acc.push(2, 0, 0, vec![0; 100]), "it is kept");
+        assert!(acc.out_of_room());
+        assert!(!acc.all_full(100));
+        assert_eq!(acc.into_sorted().len(), 3);
+
+        let mut tombstones = MultiTopicAcc::new(1, usize::MAX, 1_000);
+        tombstones.room = held_bytes(1_000, 0);
+        let kept = (0..)
+            .take_while(|&offset| {
+                !tombstones.out_of_room() && tombstones.push(0, 0, offset, Vec::new())
+            })
+            .count();
+        assert_eq!(kept, 1_000);
+    }
+
+    /// A pass that ended for want of memory did not get to every partition, so
+    /// eight of them in a row do not make one that waits its turn a stalled
+    /// one, which would be assigned again and lose what the client has fetched
+    /// of it. Many partitions wait like that in the middle of a backlog.
+    /// One that has truly stopped is still found while the backlog lasts.
+    #[test]
+    fn a_partition_a_cut_short_pass_did_not_get_to_is_not_taken_for_stalled() {
+        let mut live = PartitionLiveness::default();
+        let assigned = vec![tp("a", 0), tp("a", 1)];
+        let start = Instant::now();
+        live.on_assign(&assigned);
+        let mut at = start;
+        for pass in 1..STALL_PASSES * PASSES_CUT_SHORT {
+            at = start + STALL_AFTER * pass;
+            live.record_pass(&assigned, |key| key.1 == 0, true, at);
+            assert!(live.due(at).is_empty(), "pass {pass}");
+        }
+        at += STALL_AFTER;
+        live.record_pass(&assigned, |key| key.1 == 0, true, at);
+        assert_eq!(live.due(at), vec![tp("a", 1)]);
+    }
+
     /// Review of #626 PR 3: a window being rebuilt whose remaining offsets
     /// the log no longer holds is refused from the low watermark alone, so an
     /// idle partition does not hold it for ever. A cut whose remaining range
@@ -11562,10 +11685,24 @@ mod tests {
 
         assert!(acc.is_full(0));
         assert_eq!(acc.total_records, 1);
+        assert_eq!(acc.held, held_bytes(1, 8), "its memory is free again");
         let sorted = acc.into_sorted();
         assert_eq!(sorted.len(), 1);
         assert_eq!((sorted[0].0, sorted[0].1), (1, 0));
         assert_eq!(sorted[0].2.records, vec![b"preserve".to_vec()]);
+    }
+
+    #[test]
+    fn a_partition_that_is_left_out_holds_no_memory() {
+        let mut acc = MultiTopicAcc::new(1, usize::MAX, usize::MAX);
+        for partition in 0..2 {
+            assert!(acc.push(0, partition, 0, b"one".to_vec()));
+            assert!(acc.push(0, partition, 1, Vec::new()));
+        }
+        acc.discard(0, 0);
+        assert_eq!(acc.held, held_bytes(2, 3));
+        acc.discard(0, 0);
+        assert_eq!(acc.held, held_bytes(2, 3));
     }
 
     /// #559: a partition's records carry the earliest and latest message

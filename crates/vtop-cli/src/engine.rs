@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
-use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
+use vtop_adapters::base::{AdapterReadReport, DiscoveredSource, ReadResult, SourceAdapter};
 use vtop_adapters::file_source::{
     ArchivedEnd, CommittedFile, LedgerRow, LedgerRows, LostWhileLeft, PassLimit, ReplacedContent,
 };
@@ -51,6 +51,8 @@ use crate::failpoints;
 use crate::rebuild::{RecordedWindow, RecordedWindows};
 use crate::spans::{self, BatchTrace, Stage};
 use crate::verification_mode::{self, Recheck};
+
+mod read_memory;
 
 /// How long a batch claim stays exclusive without renewal (#93). Batches
 /// complete in seconds; the lease only has to outlive the slowest healthy
@@ -3682,6 +3684,9 @@ pub struct Engine {
     files_left_behind: usize,
     /// The batches a [`Engine::process_once`] settled that ended in an error.
     settled_before_error: Vec<BatchOutcome>,
+    /// Per source type, whether reading is held because the engine has as much
+    /// in memory as it may ([`read_memory`]).
+    memory_holds: HashMap<SourceType, read_memory::MemoryHold>,
     /// Set for each pass of [`Engine::process_once`], to be filled with the
     /// sources the pass did not finish with (#736). `None` in `run`, whose
     /// next pass lists every source again.
@@ -3711,7 +3716,8 @@ struct InFlight {
     /// The id its ledger row was written under when it was queued, for the
     /// line that names it if it ends in an error.
     batch_id: Option<String>,
-    /// The window's uncompressed bytes, held in memory until it settles.
+    /// The window's uncompressed bytes, held in memory until it settles
+    /// ([`read_memory::counted_bytes`]).
     bytes: usize,
     /// A window of the same unit sealed BEFORE this one did not reach
     /// VERIFIED and was handed back: this window's range is read again, so it
@@ -4317,6 +4323,7 @@ impl Engine {
             lost_while_left: LostWhileLeft::default(),
             files_left_behind: 0,
             settled_before_error: Vec::new(),
+            memory_holds: HashMap::new(),
             left: None,
             only: None,
             _instance_locks: Vec::new(),
@@ -4436,21 +4443,26 @@ impl Engine {
         if self.config.batching.adaptive_width.enabled {
             self.width.width()
         } else {
-            // Fixed width: the RESOLVED ceiling (#480), so the active
-            // transport's max_concurrency narrows it here too — not just when
-            // adaptive width is on. Backend-gated (s3_native only).
-            // And under the operator's ceiling (#481), for the same reason the
-            // controller is: by construction, not only by validation.
-            let resolved = self
-                .config
-                .upload
-                .resolved_upload_ceiling(self.config.batching.max_concurrent_batches);
-            self.config
-                .upload
-                .max_concurrency_ceiling
-                .map_or(resolved, |operator| resolved.min(operator))
-                .max(1)
+            self.configured_width()
         }
+    }
+
+    /// The width without the controller, which is also the widest it goes.
+    fn configured_width(&self) -> usize {
+        // The RESOLVED ceiling (#480), so the active transport's
+        // max_concurrency narrows it here too — not just when adaptive width
+        // is on. Backend-gated (s3_native only).
+        // And under the operator's ceiling (#481), for the same reason the
+        // controller is: by construction, not only by validation.
+        let resolved = self
+            .config
+            .upload
+            .resolved_upload_ceiling(self.config.batching.max_concurrent_batches);
+        self.config
+            .upload
+            .max_concurrency_ceiling
+            .map_or(resolved, |operator| resolved.min(operator))
+            .max(1)
     }
 
     /// Keys used by read-only manifest verification (#685); empty when
@@ -5230,6 +5242,7 @@ impl Engine {
         // Backpressure: while the batches in flight hold the byte budget, read
         // nothing more; wait for one of them to finish and act on it.
         if !force_flush && self.inflight_is_full(source_type) {
+            self.export_held(source_type);
             self.wait_for_inflight(source_type, Wait::Any(None)).await;
             self.observe_width();
             // A narrower width is withdrawn from the slots here too, not only
@@ -5245,9 +5258,13 @@ impl Engine {
         // made, so a file gone from its path since is a read that fails and
         // is reported, as when one pass read every file.
         let only = self.only.take();
+        // Memory is full: nothing is looked for or read, and the rest of the
+        // cycle goes on, for that is what makes room.
+        let held = self.hold_reading(source_type, force_flush, &[]);
         // Whether `sources` is every live source, or a part of them.
-        let listed_all = only.is_none();
+        let listed_all = only.is_none() && !held;
         let sources = match only {
+            _ if held => Vec::new(),
             Some(left) => left,
             None => match adapter.discover_sources().await {
                 Ok(sources) => sources,
@@ -5361,16 +5378,21 @@ impl Engine {
         }
         // The pass deletes the files the store has answered for.
         self.ask_for_archives(adapter).await;
+        self.limit_pass_bytes(adapter, source_type, force_flush);
         let read_started = Instant::now();
-        match adapter
-            .read_all_batch_candidates(
-                &sources,
-                self.config.batching.max_records,
-                self.config.batching.max_bytes,
-                max_wait,
-            )
-            .await
-        {
+        let read = if held {
+            Ok(AdapterReadReport::nothing())
+        } else {
+            adapter
+                .read_all_batch_candidates(
+                    &sources,
+                    self.config.batching.max_records,
+                    self.config.batching.max_bytes,
+                    max_wait,
+                )
+                .await
+        };
+        match read {
             Err(e) => {
                 // The whole pass failed before any source progressed (e.g. the
                 // shared consumer could not assign). One error event — the
@@ -5693,6 +5715,15 @@ impl Engine {
         }
         self.settle_refused_cuts(adapter, source_type, overshot);
         self.release_too_large(source_type, too_big);
+        let held = self.hold_reading(source_type, force_flush, &discontinued);
+        if held && !force_flush {
+            // Nothing is read, and that is no idle cycle: the room the batches
+            // give back is used at once. A batch that settles within this cycle
+            // leaves no other sign of it, and with a width of 1 each object
+            // would cost `idle_poll_interval_ms`.
+            self.cycle_had_data = true;
+            self.release_rebuilds_for_memory(source_type);
+        }
 
         let read_phase_ms = cycle_started.elapsed().as_millis() as u64;
         // Logged once per cycle per source type. The ratio that matters is
@@ -5785,6 +5816,17 @@ impl Engine {
             {
                 flush_keys.push(key.clone());
             }
+        }
+        if held && !force_flush {
+            let more = self.sealed_for_memory(source_type, &flush_keys, discontinued.len());
+            if !more.is_empty() {
+                tracing::info!(
+                    source_type = %source_type,
+                    buffers = more.len(),
+                    "batch_seal_memory"
+                );
+            }
+            flush_keys.extend(more);
         }
 
         // Sealed for whatever reason, or nothing was left to seal: done with.
@@ -5898,7 +5940,8 @@ impl Engine {
                     bounded: false,
                     above_replay: false,
                 });
-                let bytes = read.records.iter().map(Vec::len).sum();
+                let payload = read.records.iter().map(Vec::len).sum();
+                let bytes = read_memory::counted_bytes(source_type, read.records.len(), payload);
                 let unit = unit_key(&window.start);
                 if unrecorded_units.contains(&unit) {
                     queue.push_back(InFlight {
@@ -5986,6 +6029,7 @@ impl Engine {
         }
 
         self.export_inflight();
+        self.export_held(source_type);
         if force_flush {
             // A forced flush (`process-once`, the shutdown flush) returns
             // only once every batch of this source type has settled.
@@ -6493,6 +6537,7 @@ impl Engine {
         }
         self.inflight.insert(source_type.clone(), queue);
         self.export_inflight();
+        self.export_held(source_type);
 
         if !rewinds.is_empty() {
             self.cycle_had_failure = true;
@@ -6851,17 +6896,8 @@ impl Engine {
             self.config.batching.max_bytes,
         );
         for (start, end) in windows {
-            let source = match &start {
-                ProgressMarker::Kafka { topic, .. } => topic.clone(),
-                ProgressMarker::File { path, .. } | ProgressMarker::SyslogSpool { path, .. } => {
-                    path.clone()
-                }
-            };
-            let from = u64::try_from(start_position(&start)).unwrap_or_default();
-            let to = u64::try_from(end).unwrap_or_default();
-            let partition = crate::rebuild::partition_of(&start);
-            if let Some(window) = self.recorded.unbind(&source, partition, from, to) {
-                let (tenant, format) = self.replay_labels(source_type, &source);
+            if let Some(window) = self.unbind_rebuild(&start, end) {
+                let (tenant, format) = self.replay_labels(source_type, window.source());
                 crate::rebuild::note_too_large(
                     &window,
                     limits,
@@ -6869,6 +6905,18 @@ impl Engine {
                 );
             }
         }
+    }
+
+    /// Forget that the window read from `start` was to end at `end`.
+    fn unbind_rebuild(&mut self, start: &ProgressMarker, end: i128) -> Option<RecordedWindow> {
+        let source = match start {
+            ProgressMarker::Kafka { topic, .. } => topic,
+            ProgressMarker::File { path, .. } | ProgressMarker::SyslogSpool { path, .. } => path,
+        };
+        let from = u64::try_from(start_position(start)).unwrap_or_default();
+        let to = u64::try_from(end).unwrap_or_default();
+        let partition = crate::rebuild::partition_of(start);
+        self.recorded.unbind(source, partition, from, to)
     }
 
     /// Drop the windows still being rebuilt when the engine stops (#626): the
@@ -10094,6 +10142,7 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use vtop_core::config::StreamsConfig;
 
+    mod read_memory;
     /// Every source through the same faults, one table.
     #[cfg(unix)]
     mod source_matrix;

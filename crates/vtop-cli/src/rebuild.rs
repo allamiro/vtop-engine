@@ -642,6 +642,36 @@ pub(crate) fn note_too_large(window: &RecordedWindow, limits: (usize, usize), la
     );
 }
 
+/// The windows being rebuilt filled the memory budget, and this one is sealed as
+/// far as it was read (`memory`).
+pub(crate) fn count_released_for_memory(labels: [&str; 3]) {
+    count("memory", labels);
+}
+
+/// One line for all of them: a start after an outage can have hundreds.
+pub(crate) fn say_released_for_memory(windows: &[RecordedWindow], budget: usize) {
+    let Some(largest) = windows.first() else {
+        return;
+    };
+    let count = windows.len();
+    let (range, source) = (largest.range(), largest.source());
+    let earlier = largest.batch_id.as_deref().unwrap_or("unrecorded");
+    tracing::warn!(
+        event = "replay_window_released",
+        windows = count,
+        earlier_batch_id = earlier,
+        source,
+        range,
+        budget_bytes = budget,
+        "the windows being read again fill the memory budget ({budget} bytes), so {count} of them \
+         are not rebuilt as first cut, the largest of them range {range} of {source} (batch \
+         {earlier}): what was read of each is archived now and the rest after it, so a second \
+         object may be written for bytes already archived (nothing is lost). After an outage, or \
+         the first start of a release that has this bound, there is nothing to do; if it goes on, \
+         raise batching.max_concurrent_batches or batching.max_bytes if the host has the memory"
+    );
+}
+
 /// The engine is stopping inside the rebuild of a window (`dropped_at_stop`).
 pub(crate) fn note_dropped_at_stop(source: &str, range: &str, labels: [&str; 3]) {
     count("dropped_at_stop", labels);

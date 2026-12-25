@@ -247,11 +247,21 @@ pipeline allows.
   `vtop_upload_throttled_total`, and `vtop_stage_duration_seconds{stage}` for
   the slowest stage.
 - Whether batches are failing and being replayed (`VtopReplayRateSpike`).
+- `vtop_source_read_held{source_type="kafka"}`: at 1 most of the time, the engine
+  holds reading back, not Kafka. There are two causes. The store is slow: the upload
+  stage takes long for objects of an ordinary size. Or the memory budget is small for
+  the number of partitions: objects are small and there are many of them, and the
+  store answers each quickly. The WARN `reading is held for memory` gives the budget
+  and the number of buffers; the rule for how much an engine can archive with them is
+  in [memory of a Kafka source](../reference/archive-path.md#memory-of-a-kafka-source).
 - The topic's retention against the current lag: when lag reaches retention,
   records are deleted before they are read (`VtopRetentionLoss`).
 
 **What to do.** Remove the bottleneck (store throttling, a slow stage), raise
 `batching.max_concurrent_batches`, or run more engines over separate streams.
+With a memory budget that is small for the partitions, raise
+`batching.max_concurrent_batches` or `batching.max_bytes` as far as the host has
+the memory; a faster store does not help much there.
 Raise the topic's retention until the lag is back under control.
 
 **When it is safe to ignore.** During a planned backfill or burst that the
