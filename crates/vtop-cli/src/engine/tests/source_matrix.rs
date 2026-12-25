@@ -1002,6 +1002,12 @@ impl Rig {
     }
 
     async fn start(&mut self) {
+        self.start_and(|| ()).await;
+    }
+
+    /// Start, with `meanwhile` between the recognition of the files and the
+    /// recovery of the rows.
+    async fn start_and(&mut self, meanwhile: impl FnOnce()) {
         assert!(self.engine.is_none(), "one engine at a time");
         let mut engine = Box::pin(Engine::new(
             self.cfg.clone(),
@@ -1010,6 +1016,7 @@ impl Rig {
         .await
         .unwrap();
         engine.backend = self.store.clone();
+        meanwhile();
         Box::pin(engine.recover()).await.unwrap();
         self.engine = Some(Box::new(engine));
     }
@@ -2058,14 +2065,26 @@ impl Rig {
             rows.iter().filter(is_failed).count() > failed
         })
         .await;
-        while self.engine().inflight.values().any(|q| !q.is_empty()) {
-            self.pass_unforced().await;
-        }
+        self.pass_until_none_is_under_way().await;
         let source_type = self.source.source_type();
         let _ = Box::pin(self.engine().run_source(source_type, true)).await;
         if closes.is_some() {
             let lost = self.lines_lost().await;
             assert!(!lost.iter().any(|g| g == above), "{above}: {lost:?}");
+        }
+    }
+
+    /// Unforced passes until the engine has heard of the end of every batch. A
+    /// batch writes its row first, and only then does the engine hear of it.
+    async fn pass_until_none_is_under_way(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while self.engine().inflight.values().any(|q| !q.is_empty()) {
+            assert!(
+                Instant::now() < deadline,
+                "a batch is still under way after 60 s"
+            );
+            self.pass_unforced().await;
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
 

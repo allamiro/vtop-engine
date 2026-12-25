@@ -190,6 +190,188 @@ async fn a_range_is_reached_only_in_the_file_it_was_read_from() {
     }
 }
 
+/// The file of a range was renamed, and its directory cannot be listed: the
+/// range is not given up, however many ask, and the file is found once it can.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_that_cannot_be_listed_does_not_give_the_range_up() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |dir: &Path, mode| {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for (kind, whole) in MODES {
+        for (once, replaced) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{kind}, listed once: {once}, replaced: {replaced}");
+            let mut run = Run::new(whole, &["app.log"]);
+            let at = run.at("app.log");
+            std::fs::write(&at, "one\ntwo\n").unwrap();
+            run.pass().await;
+            run.fs.hold_at_most(0);
+            let range = window(&run);
+            std::fs::rename(&at, run.at("app.log.1")).unwrap();
+            if replaced {
+                std::fs::write(&at, "fresh\n").unwrap();
+            }
+            run.fs.list_names_once(once);
+            // Its files can be opened by name, and it cannot be listed.
+            mode(run.dir.path(), 0o311);
+            if std::fs::read_dir(run.dir.path()).is_ok() {
+                mode(run.dir.path(), 0o755);
+                return; // no mode stops this user
+            }
+            let mut answers = Vec::new();
+            for _ in 0..2 {
+                answers.push(run.fs.reach_range(&range.0, &range.1).await);
+            }
+            mode(run.dir.path(), 0o755);
+            for answer in answers {
+                let Some(Reached::Unopenable(why)) = answer else {
+                    panic!("{case}: {answer:?}");
+                };
+                assert!(
+                    why.to_string().contains("cannot be listed"),
+                    "{case}: {why}"
+                );
+            }
+            same(&run.fs, &range).await;
+        }
+    }
+}
+
+/// With no descriptor to spare a range takes the place of a file that is
+/// archived. Where each place is on a file that is itself read again, it is
+/// refused for that, the file is there all the same, and it gets the first place
+/// that is free.
+#[tokio::test]
+async fn a_range_waits_only_for_descriptors_that_are_in_use() {
+    for (mode, whole) in MODES {
+        for busy in [false, true] {
+            let case = format!("{mode}, busy: {busy}");
+            let mut run = Run::new(whole, &["*.log"]);
+            let mut ranges = Vec::new();
+            for name in ["a", "b", "c"] {
+                let at = run.at(&format!("{name}.log"));
+                std::fs::write(&at, format!("{name}\n")).unwrap();
+                assert_eq!(run.pass().await, [name], "{case}");
+                ranges.push(window(&run));
+                if busy || name == "c" {
+                    run.reads.clear();
+                } else {
+                    run.commit().await;
+                }
+            }
+            let start = &ranges[2].0;
+            run.fs.hold_at_most(2);
+            std::fs::rename(run.at("c.log"), run.at("c.log.1")).unwrap();
+            if busy {
+                for (name, range) in ["a", "b"].iter().zip(&ranges) {
+                    let at = run.at(&format!("{name}.log"));
+                    std::fs::rename(&at, format!("{at}.1")).unwrap();
+                    run.fs.replay_from_marker(&range.0).await.unwrap();
+                }
+                assert_eq!(run.fs.rotated.len(), 2, "{case}");
+                let refused = run.fs.replay_from_marker(start).await;
+                let said = refused.expect_err(&case).to_string();
+                assert!(said.contains("all 2 descriptors"), "{case}: {said}");
+                same(&run.fs, &ranges[2]).await;
+                let mut again = run.pass().await;
+                again.sort();
+                assert_eq!(again, ["a", "b"], "{case}");
+                run.commit().await;
+            } else {
+                append(&run.at("a.log"), "more a\n");
+                append(&run.at("b.log"), "more b\n");
+                assert_eq!(run.pass().await.len(), 2, "{case}");
+                run.commit().await;
+                assert_eq!(run.fs.held.len(), 2, "{case}: each place is taken");
+            }
+            run.fs.replay_from_marker(start).await.expect(&case);
+            assert_eq!(run.pass().await, ["c"], "{case}");
+        }
+    }
+}
+
+/// Nothing is left where the file was, or something that is no file: that is an
+/// answer, and the range is not asked about for ever.
+#[tokio::test]
+async fn a_range_is_not_looked_for_where_no_file_can_be() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["logs/app.log"]);
+        let (dir, at) = (run.at("logs"), run.at("logs/app.log"));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        run.pass().await;
+        run.fs.hold_at_most(0);
+        let (start, end) = window(&run);
+        std::fs::remove_file(&at).unwrap();
+        std::fs::create_dir(&at).unwrap();
+        let other = run.fs.reach_range(&start, &end).await.unwrap();
+        let told = matches!(other, Reached::Other { same_start: false });
+        assert!(told, "{mode}: a directory at the path: {other:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let gone = run.fs.reach_range(&start, &end).await.unwrap();
+        assert!(
+            matches!(gone, Reached::Gone),
+            "{mode}: no directory: {gone:?}"
+        );
+    }
+}
+
+/// Markers of two files say nothing of either, and a marker of another path says
+/// nothing of this one, though the file has both names.
+#[tokio::test]
+async fn markers_of_two_files_prove_nothing() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        run.pass().await;
+        let (start, end) = window(&run);
+        let other = |marker: &ProgressMarker, new_path: bool| {
+            let mut marker = marker.clone();
+            let ProgressMarker::File { path, inode, .. } = &mut marker else {
+                panic!("a file marker");
+            };
+            if new_path {
+                path.push_str(".1");
+            } else {
+                *inode = inode.map(|inode| inode + 1);
+            }
+            marker
+        };
+        for new_path in [true, false] {
+            let start = other(&start, new_path);
+            let reached = run.fs.reach_range(&start, &end).await;
+            assert!(reached.is_none(), "{mode}, {new_path}: {reached:?}");
+        }
+        let file = same(&run.fs, &(start.clone(), end.clone())).await;
+        assert!(file.holds(&start, &end).unwrap(), "{mode}");
+        let linked = run.at("app.log.1");
+        std::fs::hard_link(&at, &linked).unwrap();
+        let (start, end) = (other(&start, true), other(&end, true));
+        assert!(!file.holds(&start, &end).unwrap(), "{mode}: of {linked}");
+    }
+}
+
+/// Where a recognised file was resumed is an answer only as long as the file
+/// holds what it was recognised by.
+#[tokio::test]
+async fn a_file_written_anew_is_not_resumed_where_the_old_one_was() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\ntwo\n").unwrap();
+        run.pass().await;
+        let range = window(&run);
+        let file = same(&run.fs, &range).await;
+        assert!(file.resumed().unwrap().is_none(), "{mode}: not recognised");
+        let file = file.resumed_at(Some(&range.1));
+        assert_eq!(file.resumed().unwrap(), Some(&range.1), "{mode}");
+        std::fs::write(&at, "ONE\nTWO\nTHREE\n").unwrap();
+        assert!(file.resumed().unwrap().is_none(), "{mode}: written anew");
+    }
+}
+
 /// Names that are kept for many ranges are listed again when asked for: a file
 /// renamed since is not found by the old ones.
 #[tokio::test]

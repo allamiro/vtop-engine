@@ -382,19 +382,22 @@ fn search(
     start: u64,
     tail: Option<&Tail>,
 ) -> Option<(PathBuf, std::fs::File)> {
-    named(path, patterns, inode)
-        .ok()?
-        .into_iter()
-        .find_map(|candidate| {
-            let file = continuity::open_regular(&candidate).ok()?;
-            proves(&file, inode, content, size_when_read, start, tail).then_some((candidate, file))
-        })
+    let (names, _) = named(path, patterns, inode);
+    names.into_iter().find_map(|candidate| {
+        let file = continuity::open_regular(&candidate).ok()?;
+        proves(&file, inode, content, size_when_read, start, tail).then_some((candidate, file))
+    })
 }
 
 /// Where the file `inode` that was read at `path` may be now: the names in its
 /// directory and those the source's `patterns` match that are regular files of
-/// that inode. An error when the directory cannot be looked at.
-pub(crate) fn named(path: &str, patterns: &[String], inode: u64) -> std::io::Result<Vec<PathBuf>> {
+/// that inode. With an error the directory could not be looked through, and the
+/// file can be there under a name that is not among them.
+pub(crate) fn named(
+    path: &str,
+    patterns: &[String],
+    inode: u64,
+) -> (Vec<PathBuf>, Option<std::io::Error>) {
     Names::default().of(path, patterns, inode)
 }
 
@@ -406,6 +409,9 @@ pub(crate) struct Names {
     /// By device and inode.
     dirs: HashMap<PathBuf, HashMap<(u64, u64), Vec<PathBuf>>>,
     matched: Option<HashMap<(u64, u64), Vec<PathBuf>>>,
+    /// Why the directory asked about last could not be listed to its end.
+    #[cfg(unix)]
+    unlisted: Option<std::io::Error>,
 }
 
 impl Names {
@@ -419,7 +425,7 @@ impl Names {
         path: &str,
         patterns: &[String],
         inode: u64,
-    ) -> std::io::Result<Vec<PathBuf>> {
+    ) -> (Vec<PathBuf>, Option<std::io::Error>) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -429,14 +435,24 @@ impl Names {
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             // Inode numbers are per filesystem, and a rename never crosses one.
-            let dev = std::fs::metadata(dir)?.dev();
-            Ok(self.candidates(dir, patterns, inode, dev))
+            let dev = match std::fs::metadata(dir) {
+                Ok(md) => md.dev(),
+                Err(error) => return (Vec::new(), Some(error)),
+            };
+            let names = self.candidates(dir, patterns, inode, dev);
+            let unlisted = self.unlisted.take().map(|error| {
+                // Not kept: the next question is to hear of it too.
+                self.dirs.remove(dir);
+                let why = format!("{} cannot be listed: {error}", dir.display());
+                std::io::Error::new(error.kind(), why)
+            });
+            (names, unlisted)
         }
         // Without inode numbers nothing can be the file.
         #[cfg(not(unix))]
         {
             let _ = (path, patterns, inode);
-            Ok(Vec::new())
+            (Vec::new(), None)
         }
     }
 
@@ -461,12 +477,29 @@ impl Names {
         use std::os::unix::fs::MetadataExt;
         if !self.dirs.contains_key(dir) {
             let mut listed: HashMap<_, Vec<PathBuf>> = HashMap::new();
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.take(MAX_SCAN).flatten() {
-                    if let Some(md) = entry.metadata().ok().filter(std::fs::Metadata::is_file) {
+            let entries = std::fs::read_dir(dir).map_err(|error| self.unlisted = Some(error));
+            for entry in entries.into_iter().flatten().take(MAX_SCAN) {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        self.unlisted = Some(error);
+                        continue;
+                    }
+                };
+                // An entry that is no file, as a mount that does not answer,
+                // is not the one looked for.
+                if entry.file_type().is_ok_and(|kind| !kind.is_file()) {
+                    continue;
+                }
+                match entry.metadata() {
+                    Ok(md) if md.is_file() => {
                         let of = listed.entry((md.dev(), md.ino())).or_default();
                         of.push(entry.path());
                     }
+                    Ok(_) => {}
+                    // Removed since it was listed.
+                    Err(error) if crate::continuity::settles(&error) => {}
+                    Err(error) => self.unlisted = Some(error),
                 }
             }
             self.dirs.insert(dir.to_owned(), listed);
@@ -578,6 +611,39 @@ mod tests {
         assert!(find(&path, &[], inode, &content, 9, 0, None).is_none());
         // Another inode is not the file whatever it holds.
         assert!(find(&path, &[], inode + 1_000_000, &content, 8, 0, None).is_none());
+    }
+
+    /// An entry of the directory that cannot be looked at may be the file: that
+    /// is no answer. One that is known to be no file is passed over.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cannot_be_looked_at_is_no_answer() {
+        use std::os::unix::fs::PermissionsExt;
+        for with_file in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let logs = dir.path().join("logs");
+            std::fs::create_dir_all(logs.join("a-directory")).unwrap();
+            if with_file {
+                file_in(&logs, "app.log.1", b"one\ntwo\n");
+            }
+            let mode = |mode| {
+                std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            // Its names can be read, and nothing else of its entries.
+            mode(0o444);
+            if std::fs::metadata(logs.join("a-directory")).is_ok() {
+                mode(0o755);
+                return; // no mode stops this user
+            }
+            let mut names = Names::default();
+            let path = logs.join("app.log").to_string_lossy().into_owned();
+            let (found, unlisted) = names.of(&path, &[], u64::MAX);
+            mode(0o755);
+            assert_eq!(found, Vec::<PathBuf>::new());
+            let unlisted = unlisted.map(|error| error.kind());
+            let refused = with_file.then_some(std::io::ErrorKind::PermissionDenied);
+            assert_eq!(unlisted, refused, "with a file: {with_file}");
+        }
     }
 
     /// An `olddir` that is configured as a source is searched by its pattern.

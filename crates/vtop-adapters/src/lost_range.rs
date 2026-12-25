@@ -134,11 +134,11 @@ impl Evidence {
 
     /// Look for the file: at its path, among the descriptors `held` on it, and
     /// where a rotation leaves it, if the source looks there: `named` lists the
-    /// names an inode has now.
+    /// names an inode has now, and says if it could not look everywhere.
     pub(crate) fn reach<'a>(
         self,
         held: impl Iterator<Item = &'a File>,
-        named: Option<impl FnOnce(&str, u64) -> io::Result<Vec<PathBuf>>>,
+        named: Option<impl FnOnce(&str, u64) -> (Vec<PathBuf>, Option<io::Error>)>,
         kind: Kind,
         format: &TelemetryFormat,
     ) -> Reached {
@@ -185,23 +185,19 @@ impl Evidence {
             }
         }
         if let Some(named) = named {
-            match named(&self.path, self.inode) {
-                Ok(names) => {
-                    for name in names {
-                        match continuity::open_regular(&name) {
-                            Ok(file) => {
-                                if let Some(file) = same(file) {
-                                    return here(file);
-                                }
-                            }
-                            Err(error) if continuity::settles(&error) => {}
-                            Err(error) => errors.push(error),
+            let (names, unlisted) = named(&self.path, self.inode);
+            for name in names {
+                match continuity::open_regular(&name) {
+                    Ok(file) => {
+                        if let Some(file) = same(file) {
+                            return here(file);
                         }
                     }
+                    Err(error) if continuity::settles(&error) => {}
+                    Err(error) => errors.push(error),
                 }
-                Err(error) if continuity::settles(&error) => {}
-                Err(error) => errors.push(error),
             }
+            errors.extend(unlisted.filter(|error| !continuity::settles(error)));
         }
         match (unknown.or_else(|| errors.into_iter().next()), other) {
             (Some(error), _) => Reached::Unopenable(error),

@@ -4763,6 +4763,7 @@ impl Engine {
         self.sources_not_read = 0;
         self.lost_while_left = LostWhileLeft::default();
         self.commit_waits.remove(&source_type);
+        self.owed.begin_pass(force_flush);
         // First: it settles what is under way of the files it needs, and what
         // it hands back is read by this pass, if this pass reads them all.
         let mut settled = Vec::new();
@@ -4936,8 +4937,7 @@ impl Engine {
                         true
                     }
                     Err(e) => {
-                        let lost = e.to_string().contains("claimed by another engine")
-                            || e.to_string().contains("not claimed by this engine");
+                        let lost = is_lost_claim(&e);
                         tracing::warn!(batch_id = %rec.batch_id, error = %e, lost, "could not finish retiring a row whose range is already committed (it is FAILED, not yet SUPERSEDED); retried after the next pass unless this engine no longer holds its claim (another engine claimed it, or its parked claim was dropped)");
                         lost
                     }
@@ -5038,16 +5038,15 @@ impl Engine {
         }
         self.failed_ranges
             .committed_row(&*adapter, &rec.progress_end);
-        for (window, _) in self.owed.committed(&rec.progress_end) {
-            owed::release_file(adapter, &window);
-        }
         failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
         if let Some(copy) = copy {
             return match self.retire_committed_copy(&rec, &copy).await {
-                Ok(()) => true,
+                Ok(()) => {
+                    self.late_commit_recorded(adapter, &rec).await;
+                    true
+                }
                 Err(e) => {
-                    let lost = e.to_string().contains("claimed by another engine")
-                        || e.to_string().contains("not claimed by this engine");
+                    let lost = is_lost_claim(&e);
                     tracing::warn!(
                         batch_id = %rec.batch_id,
                         error = %e,
@@ -5103,11 +5102,11 @@ impl Engine {
                     verification_class = verification_mode::class_name(&rec),
                     "source_committed (an earlier pass left it VERIFIED)"
                 );
+                self.late_commit_recorded(adapter, &rec).await;
                 true
             }
             Err(e) => {
-                let lost = e.to_string().contains("claimed by another engine")
-                    || e.to_string().contains("not claimed by this engine");
+                let lost = is_lost_claim(&e);
                 tracing::warn!(
                     batch_id = %rec.batch_id,
                     error = %e,
@@ -5117,6 +5116,18 @@ impl Engine {
                 lost
             }
         }
+    }
+
+    /// The commit of `rec`, a row that an earlier pass left VERIFIED, is in the
+    /// ledger. Only then: a row of [`owed`] is closed by what the ledger has.
+    async fn late_commit_recorded(&mut self, adapter: &mut dyn SourceAdapter, rec: &BatchRecord) {
+        match rec.resume {
+            // Below what is committed of its file: it does not show that what
+            // is below it was read again.
+            Some(_) => self.owed.look_at_closing(&rec.progress_end),
+            None => self.owed.committed(&rec.progress_end),
+        }
+        Box::pin(self.close_archived_again(adapter, &rec.source_type, false)).await;
     }
 
     /// Ask the store for the archive of the files that are due to be deleted
@@ -6445,11 +6456,10 @@ impl Engine {
                                 if !adapter.source_replaced(&window.end) {
                                     let through = end_position(&window.end);
                                     self.failed_ranges.committed(&window.end, through);
-                                    for (range, rows) in self.owed.committed(&window.end) {
-                                        let closing =
-                                            self.close_archived_again(adapter, &range, &rows);
-                                        Box::pin(closing).await;
-                                    }
+                                    self.owed.committed(&window.end);
+                                    let closing =
+                                        self.close_archived_again(adapter, source_type, false);
+                                    Box::pin(closing).await;
                                 }
                             } else {
                                 self.unsettled.push(Unsettled::commit_failed(
@@ -7260,35 +7270,13 @@ impl Engine {
                         // above it may commit in this pass. Committing one
                         // moved the committed point past it, and the next
                         // recovery's rewind for it was clamped there.
-                        if let Err(e) = self
-                            .store
-                            .mark_failed(
-                                &rec.batch_id,
-                                "recovery: stale VERIFIED (storage re-check failed)",
-                            )
-                            .await
-                        {
-                            self.report_lost_decision(&rec, BatchState::Failed, &e);
+                        let why = "recovery: stale VERIFIED (storage re-check failed)";
+                        let Some(state) = self.record_replay(&rec, why).await else {
                             rewinds.hold(&rec.progress_start);
                             summary.still_pending += 1;
                             spans::decide_error(&row, "held_ledger_write_failed");
                             continue;
-                        }
-                        if let Err(e) = self
-                            .store
-                            .update_batch_state(
-                                &rec.batch_id,
-                                BatchState::ReplayRequired,
-                                &BatchPatch::default(),
-                            )
-                            .await
-                        {
-                            self.report_lost_decision(&rec, BatchState::ReplayRequired, &e);
-                            rewinds.hold(&rec.progress_start);
-                            summary.still_pending += 1;
-                            spans::decide_error(&row, "held_ledger_write_failed");
-                            continue;
-                        }
+                        };
                         rewinds.add_row(&rec);
                         scanned.push(RecordedWindow::from_row(&rec));
                         self.recorded.remember(RecordedWindow::from_row(&rec));
@@ -7303,12 +7291,7 @@ impl Engine {
                             ];
                             mx.replay_required_total.with_label_values(&l).inc();
                             mx.batches_total
-                                .with_label_values(&[
-                                    l[0],
-                                    l[1],
-                                    l[2],
-                                    BatchState::ReplayRequired.as_str(),
-                                ])
+                                .with_label_values(&[l[0], l[1], l[2], state.as_str()])
                                 .inc();
                         }
                         summary.replay_required += 1;
@@ -7364,48 +7347,19 @@ impl Engine {
                     //
                     // Held, not rewound, as on the stale-VERIFIED path (#639):
                     // a VERIFIED range above it must not commit past it.
-                    if let Err(e) = self
-                        .store
-                        .mark_failed(&rec.batch_id, "recovered: replay required")
-                        .await
-                    {
-                        self.report_lost_decision(&rec, BatchState::Failed, &e);
+                    let why = "recovered: replay required";
+                    let Some(state) = self.record_replay(&rec, why).await else {
                         rewinds.hold(&rec.progress_start);
                         summary.still_pending += 1;
                         spans::decide_error(&row, "held_ledger_write_failed");
                         continue;
-                    }
-                    // One this engine closes itself stays FAILED: the ledger
-                    // lets go of a row that is REPLAY_REQUIRED. A start reads
-                    // the range of either again.
-                    let closes = self.resumes_within(&rec);
-                    let write = async {
-                        if closes {
-                            return Ok(());
-                        }
-                        let (id, patch) = (&rec.batch_id, BatchPatch::default());
-                        self.store
-                            .update_batch_state(id, BatchState::ReplayRequired, &patch)
-                            .await
                     };
-                    if let Err(e) = write.await {
-                        self.report_lost_decision(&rec, BatchState::ReplayRequired, &e);
-                        rewinds.hold(&rec.progress_start);
-                        summary.still_pending += 1;
-                        spans::decide_error(&row, "held_ledger_write_failed");
-                        continue;
-                    }
                     rewinds.add_row(&rec);
                     // What the range was, read back from its row (#626): its
                     // re-read is sealed at the instant this row recorded.
                     scanned.push(RecordedWindow::from_row(&rec));
                     self.recorded.remember(RecordedWindow::from_row(&rec));
                     self.note_failed_row(&rec);
-                    let state = if closes {
-                        BatchState::Failed
-                    } else {
-                        BatchState::ReplayRequired
-                    };
                     if let Some(mx) = telemetry::metrics() {
                         // Replay is safe by design, but a sustained rate means
                         // work is being repeated - worth seeing on a dashboard.
@@ -7427,7 +7381,7 @@ impl Engine {
                     }
                     summary.replay_required += 1;
                     spans::decide(&row, "replay_required");
-                    if closes {
+                    if state == BatchState::Failed {
                         tracing::warn!(batch_id = %rec.batch_id, "recovered: FAILED (its file is read on from within its range; SUPERSEDED when that is archived)");
                     } else {
                         tracing::warn!(batch_id = %rec.batch_id, "recovered: REPLAY_REQUIRED (source progress preserved)");
@@ -7810,6 +7764,31 @@ impl Engine {
             rec.batch_id,
             rec.source_name,
         );
+    }
+
+    /// Recovery: record that the range of `rec` is read again, and answer the
+    /// state its row has now: REPLAY_REQUIRED, or FAILED for one that this
+    /// engine closes itself, because the ledger lets go of a row that is
+    /// REPLAY_REQUIRED. A start reads the range of either again. `None` when
+    /// the ledger did not take it, which is reported here.
+    async fn record_replay(&mut self, rec: &BatchRecord, why: &str) -> Option<BatchState> {
+        if let Err(e) = self.store.mark_failed(&rec.batch_id, why).await {
+            self.report_lost_decision(rec, BatchState::Failed, &e);
+            return None;
+        }
+        if self.resumes_within(rec) {
+            let rows = vec![rec.batch_id.clone()];
+            let window = RecordedWindow::from_row(rec);
+            self.owed.close_when_archived(&window, rows);
+            return Some(BatchState::Failed);
+        }
+        let (to, patch) = (BatchState::ReplayRequired, BatchPatch::default());
+        let write = self.store.update_batch_state(&rec.batch_id, to, &patch);
+        if let Err(e) = write.await {
+            self.report_lost_decision(rec, to, &e);
+            return None;
+        }
+        Some(to)
     }
 
     fn count_refused_replay_of(&self, source_type: &SourceType, source_name: &str) {
@@ -8937,6 +8916,13 @@ impl Rewind {
                 .iter()
                 .all(|mine| proven_other(Some(mine), content))
     }
+}
+
+/// Whether the ledger refused a write because the row is not this engine's any
+/// more: another one claimed it, or its claim was let go.
+fn is_lost_claim(e: &VtopError) -> bool {
+    let e = e.to_string();
+    e.contains("claimed by another engine") || e.contains("not claimed by this engine")
 }
 
 /// Whether two contents are proven different: fingerprints of the same
@@ -15513,6 +15499,13 @@ mod tests {
         /// do at the end of the second time (#736).
         paths_read: std::sync::atomic::AtomicUsize,
         after_second: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// The rows that were asked for, and how long such a question takes
+        /// before it fails, while it does.
+        asked: std::sync::Mutex<Vec<String>>,
+        hangs: std::sync::Mutex<Option<Duration>>,
+        /// Rows that another engine claimed: their writes are refused as the
+        /// real store refuses them.
+        claimed: std::sync::Mutex<Vec<String>>,
         /// Run when a write is refused.
         and: Box<dyn Fn() + Send + Sync>,
     }
@@ -15537,6 +15530,9 @@ mod tests {
                 armed: std::sync::Mutex::new(writes.to_vec()),
                 paths_read: Default::default(),
                 after_second: Default::default(),
+                asked: Default::default(),
+                hangs: Default::default(),
+                claimed: Default::default(),
                 and: Box::new(and),
             });
             engine.store = ledger.clone();
@@ -15571,9 +15567,20 @@ mod tests {
             patch: &BatchPatch,
         ) -> Result<(), VtopError> {
             self.refuse(LedgerWrite::To(to))?;
+            if self.claimed.lock().unwrap().iter().any(|id| id == batch_id) {
+                return Err(VtopError::State(format!(
+                    "batch {batch_id} is claimed by another engine"
+                )));
+            }
             self.inner.update_batch_state(batch_id, to, patch).await
         }
         async fn get_batch(&self, batch_id: &str) -> Result<Option<BatchRecord>, VtopError> {
+            self.asked.lock().unwrap().push(batch_id.to_owned());
+            let hangs = *self.hangs.lock().unwrap();
+            if let Some(hangs) = hangs {
+                tokio::time::sleep(hangs).await;
+                return Err(VtopError::State("test: no answer in time".into()));
+            }
             self.inner.get_batch(batch_id).await
         }
         async fn claim_incomplete_batches(
