@@ -56,7 +56,8 @@
 # CHAOS_611_SHARED is the shared prefix (default 200), CHAOS_611_BATCH the
 # produce batch (default 20), and CHAOS_611_SUFFIX_MAX (default 2000, at
 # least one batch) bounds the suffix acknowledged before L dies, chosen in
-# [BATCH, SUFFIX_MAX].
+# [BATCH, SUFFIX_MAX]. CHAOS_611_FORMAT (v1 or v2) is the segment format;
+# unset, the seed picks it.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
 # METADATA LEADERSHIP MAY MOVE, so everything here follows it. This scenario
@@ -96,9 +97,6 @@ lease_field() { # <meta-id> <python expression over `d`>
   return 1
 }
 
-# v2: every promotion appends a boundary marker, as in scenario 14.
-export CHAOS_SEGMENT_FORMAT=v2
-
 require_binaries
 init_workdir
 
@@ -114,7 +112,13 @@ require_integer_in_range CHAOS_611_SUFFIX_MAX "$SUFFIX_MAX" "$BATCH" 100000000
 # How much suffix L and R acknowledge before L dies: in [BATCH, SUFFIX_MAX].
 SUFFIX=$((BATCH + SEED % (SUFFIX_MAX - BATCH + 1)))
 TOTAL=$((SHARED + SUFFIX + 100000))
-log "seed=$SEED shared=$SHARED suffix=$SUFFIX batch=$BATCH"
+# The format too: v1, the default, where a promotion leaves nothing in the log,
+# or v2, where it appends a boundary marker as in scenario 14. The other
+# failovers of the campaign run on v2 only (09, 14) or v1 only (38).
+FORMAT="${CHAOS_611_FORMAT:-v$((1 + SEED / 2 % 2))}"
+[[ "$FORMAT" == v1 || "$FORMAT" == v2 ]] || fail "CHAOS_611_FORMAT is '$FORMAT', not v1 or v2"
+export CHAOS_SEGMENT_FORMAT="$FORMAT"
+log "seed=$SEED format=$FORMAT shared=$SHARED suffix=$SUFFIX batch=$BATCH"
 
 # --- metadata plane and three candidates (scenario 14's bring-up) ------------
 M1=$(start_meta_node 1 2 3)
@@ -196,7 +200,7 @@ for n in "$C" "$R"; do
 shared prefix) before C is killed"
 done
 # Boundary markers in the log so far, for turning C's entry count into a
-# record count below: one per marker the leader published.
+# record count below: one per marker the leader published, none on v1.
 MARKERS="$(grep -c "boundary_marker_published" "$WORKDIR/logs/data-candidate-$L.log" || true)"
 kill9_pid "${PIDS[$C]}"
 replica_out produce
@@ -227,7 +231,7 @@ log "C=$C restarted from its own directory holding ${C_NEXT:-?} log entries \
 # did: C came back with all 300). Then C lacks nothing, may legitimately
 # lead, and the #611 shape was not reached: reported, never a PASS.
 if [[ -n "$C_RECORDS" && "$C_RECORDS" -ge "$ACKED" ]]; then
-  log "RESULT seed=$SEED shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=$C_RECORDS \
+  log "RESULT seed=$SEED format=$FORMAT shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=$C_RECORDS \
 serving=none (shape not reached) $PRODUCER_SUMMARY"
   log "SKIP: C came back holding every one of the $ACKED acknowledged records; the #611 \
 shape (C lacking acknowledged records) was not reached"
@@ -321,7 +325,7 @@ while :; do
     fi
   fi
   if [[ $SECONDS -ge $deadline && "$SHAPE_641" == 1 ]]; then
-    log "RESULT seed=$SEED shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=${C_RECORDS:-?} c_epoch=$C_EPOCH \
+    log "RESULT seed=$SEED format=$FORMAT shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=${C_RECORDS:-?} c_epoch=$C_EPOCH \
 c_refused_by_r=$REFUSED r_epoch=$R_EPOCH r_next=$R_NEXT l_next=$L_NEXT serving=none (#641) $PRODUCER_SUMMARY"
     log "SKIP: L returned holding $((L_NEXT - R_NEXT)) unacknowledged record(s) past R's tail \
 and is never fenced (#641); no quorum can form until it is"
@@ -394,7 +398,7 @@ ${holder:-none}; see $WORKDIR/logs/produce-after-2.log)"
   check_history
 fi
 
-log "RESULT seed=$SEED shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=${C_RECORDS:-?} c_epoch=$C_EPOCH \
+log "RESULT seed=$SEED format=$FORMAT shared=$FROZEN_AT acked=$ACKED c=$C r=$R c_records=${C_RECORDS:-?} c_epoch=$C_EPOCH \
 c_refused_by_r=$REFUSED r_epoch=$R_EPOCH r_next=${R_NEXT:-?} l_next=${L_NEXT:-?} \
 serving=$SERVING serving_epoch=$SERVING_EPOCH serving2=${SERVING2:-skipped} \
 serving2_epoch=${SERVING2_EPOCH:-skipped} $PRODUCER_SUMMARY"
