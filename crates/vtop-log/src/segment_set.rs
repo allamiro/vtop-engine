@@ -74,6 +74,11 @@ fn finish_pending_truncation(env: &Env, directory: &Path) -> VtopLogResult<()> {
         .map_err(|source| io_error(&marker, source))
         .and_then(|bytes| TruncateIntent::decode(&bytes));
     if let Ok(intent) = decoded {
+        // The write of the marker can have failed at this very sync. Without
+        // it a power loss could keep the deletions and not the marker.
+        env.storage
+            .sync_dir(directory)
+            .map_err(|source| io_error(directory, source))?;
         finish_truncation(env, directory, &intent)?;
     }
     Ok(())
@@ -266,9 +271,9 @@ pub struct SegmentSet {
     /// `Option` only so the tail can be moved out by value during a
     /// cross-segment truncation, which deletes the file the tail has open,
     /// and during the empty-tail header rewrite of a reconfigure. It is
-    /// `None` for the duration of those calls — and permanently if either
-    /// fails part-way, which every accessor treats as a programming error
-    /// rather than a state to serve from. An earlier version parked a
+    /// `None` for the duration of those calls, and after one that failed
+    /// when reopening the range failed too. The offsets then answer with
+    /// `resumes_at`, and the next write reopens the range. An earlier version parked a
     /// throwaway segment in the range directory instead, and its orphaned
     /// sidecars made discovery quarantine the whole range on the next open.
     ///
@@ -278,6 +283,13 @@ pub struct SegmentSet {
     /// full disk at a roll used to leave this `None`, and every later call
     /// panicked, `/metrics` included, until the process restarted.
     active: Option<ActiveSegment>,
+    /// Where a set without a tail ends: the offset of the cut that failed.
+    /// Reopening it finishes that cut. Read only while `active` is `None`.
+    resumes_at: u64,
+    /// Where the tail began that a set without one gave up. The records from
+    /// there up to `resumes_at` are on disk, and cannot be read until the
+    /// range is reopened. Read only while `active` is `None`.
+    closed_base: u64,
 }
 
 /// The file a repair writes when it finds a destination diverged from its
@@ -677,6 +689,8 @@ impl SegmentSet {
             directory,
             sealed,
             active: Some(active),
+            resumes_at: 0,
+            closed_base: 0,
         };
         set.validate_contiguous()?;
         Ok(Some(set))
@@ -799,6 +813,8 @@ impl SegmentSet {
             directory,
             sealed,
             active: Some(active),
+            resumes_at: 0,
+            closed_base: 0,
         };
         // The same invariant `open_in` ends on, so an adopted range and a
         // reopened one are the same thing by the time either is returned.
@@ -870,6 +886,8 @@ impl SegmentSet {
             directory,
             sealed: Vec::new(),
             active: Some(active),
+            resumes_at: 0,
+            closed_base: 0,
         })
     }
 
@@ -888,6 +906,8 @@ impl SegmentSet {
             directory,
             sealed: Vec::new(),
             active: Some(active),
+            resumes_at: 0,
+            closed_base: 0,
         })
     }
 
@@ -937,7 +957,8 @@ impl SegmentSet {
     /// It is a no-op for a healthy tail, so every write path calls it first.
     ///
     /// The rebuilt range must hold EXACTLY what this one does: the same
-    /// first offset, the same next offset, all of it committed. Records the
+    /// first offset, or the one of a retention that failed half-way and that
+    /// reopening finished, the same next offset, all of it committed. Records the
     /// failed write itself left past that offset are cut, since its caller
     /// was told it failed. Any other difference is refused and the range
     /// stays as it is, failing closed, because the broker above has served
@@ -949,8 +970,30 @@ impl SegmentSet {
     /// every group, so that only arises under the fault harness's fsync hold.
     fn heal_tail(&mut self) -> VtopLogResult<()> {
         let Some(tail) = self.active.as_ref() else {
-            // A failed cross-segment truncation or header rewrite: not a
-            // state this rebuild was written for. Unchanged behaviour.
+            // A cut across segments or a header rewrite failed, and so did
+            // the reopening after it. The directory is a crash state all the
+            // same: finish it as a restart would, now that this may succeed.
+            let Some(mut rebuilt) = Self::open_in(&self.env, &self.directory)? else {
+                return Err(LogError::WriterPoisoned);
+            };
+            // It has answered as if the cut were done, so it has to be.
+            if rebuilt.next_offset() > self.resumes_at {
+                rebuilt.truncate_to(self.resumes_at)?;
+            }
+            if !self.may_begin_at(rebuilt.base_offset()) || rebuilt.next_offset() != self.resumes_at
+            {
+                return Err(LogError::InvalidDescriptor(format!(
+                    "range at {} reopened as offsets {}..{} after a failed cut, but this process \
+                     was serving {}..{}; refusing to replace the range it served with a \
+                     different one. Restart the node so the range is recovered as a whole.",
+                    self.directory.display(),
+                    rebuilt.base_offset(),
+                    rebuilt.next_offset(),
+                    self.base_offset(),
+                    self.resumes_at,
+                )));
+            }
+            *self = rebuilt;
             return Ok(());
         };
         if !tail.is_poisoned() && !tail.is_sealed() {
@@ -985,13 +1028,11 @@ impl SegmentSet {
         // committed offset this view never advanced). A restart would serve
         // them; this rebuild cuts them, so the range is exactly the one the
         // broker above has been answering from.
-        if rebuilt.base_offset() == base && rebuilt.next_offset() > next {
+        let same_start = self.may_begin_at(rebuilt.base_offset());
+        if same_start && rebuilt.next_offset() > next {
             rebuilt.truncate_to(next)?;
         }
-        if rebuilt.base_offset() != base
-            || rebuilt.next_offset() != next
-            || rebuilt.committed_offset() != next
-        {
+        if !same_start || rebuilt.next_offset() != next || rebuilt.committed_offset() != next {
             return Err(LogError::InvalidDescriptor(format!(
                 "range at {} reopened as offsets {}..{} (committed through {}), but this \
                  process was serving {base}..{next}; refusing to replace the range it served \
@@ -1004,6 +1045,17 @@ impl SegmentSet {
         }
         *self = rebuilt;
         Ok(())
+    }
+
+    /// Whether the range reopened from disk may begin at `base`: where this
+    /// one begins, or where one of its later segments does. The second is a
+    /// [`Self::retain`] whose marker reached the disk and which then failed:
+    /// opening the range finishes it.
+    fn may_begin_at(&self, base: u64) -> bool {
+        self.sealed
+            .iter()
+            .any(|sealed| sealed.base_offset() == base)
+            || self.tail_base() == base
     }
 
     /// Every segment must begin where the previous one ended.
@@ -1047,17 +1099,33 @@ impl SegmentSet {
         self.sealed
             .first()
             .map(SegmentReader::base_offset)
-            .unwrap_or_else(|| self.tail().base_offset())
+            .unwrap_or_else(|| self.tail_base())
+    }
+
+    /// Whether the range has no tail: a cut or a header rewrite failed, and
+    /// so did the reopening after it. The next write tries that again.
+    pub fn is_closed(&self) -> bool {
+        self.active.is_none()
+    }
+
+    fn tail_base(&self) -> u64 {
+        self.active
+            .as_ref()
+            .map_or(self.closed_base, ActiveSegment::base_offset)
     }
 
     /// First offset it does not hold.
     pub fn next_offset(&self) -> u64 {
-        self.tail().next_offset()
+        self.active
+            .as_ref()
+            .map_or(self.resumes_at, ActiveSegment::next_offset)
     }
 
     /// Durably committed frontier of the range.
     pub fn committed_offset(&self) -> u64 {
-        self.tail().committed_offset()
+        self.active
+            .as_ref()
+            .map_or(self.resumes_at, ActiveSegment::committed_offset)
     }
 
     /// Sealed segments, oldest first. This is what a transfer ships and what
@@ -1093,8 +1161,8 @@ impl SegmentSet {
 
     /// The tail. Present except transiently inside [`Self::truncate_to`]'s
     /// cross-segment path and [`Self::reconfigure`]'s empty-tail rewrite — or
-    /// permanently after either fails, which poisons the set. A failed roll
-    /// keeps it (#881).
+    /// after either failed and the reopening that follows failed too, until a
+    /// write path reopens it. A failed roll keeps it (#881).
     fn tail(&self) -> &ActiveSegment {
         self.active
             .as_ref()
@@ -1246,12 +1314,22 @@ impl SegmentSet {
             }
         };
         if self.tail().next_offset() == self.tail().base_offset() {
+            self.resumes_at = self.tail().next_offset();
+            self.closed_base = self.tail().base_offset();
             let active = self.active.take().expect(
                 "the tail is absent only mid-truncation or mid-rewrite, or after one failed",
             );
-            let replacement = rewrite_empty_header_in_place(&self.env, active, candidate)?;
-            self.active = Some(replacement);
-            return Ok(ReconfigureOutcome::RewrittenInPlace);
+            return match rewrite_empty_header_in_place(&self.env, active, candidate) {
+                Ok(replacement) => {
+                    self.active = Some(replacement);
+                    Ok(ReconfigureOutcome::RewrittenInPlace)
+                }
+                Err(error) => {
+                    // Not left without a tail if the disk answers again.
+                    let _ = self.heal_tail();
+                    Err(error)
+                }
+            };
         }
         // Borrowed, as in `roll` (#881): a failed roll keeps the tail.
         let tail = self
@@ -1463,7 +1541,44 @@ impl SegmentSet {
         if offset < self.tail().base_offset() {
             return self.truncate_across_segments(offset);
         }
-        self.tail_mut().truncate_to(offset)
+        self.truncate_tail(offset)
+    }
+
+    /// A cut inside the tail. Once it has begun, the tail's own view is the
+    /// one from before the cut while the file may already be shorter. Such a
+    /// tail must not go on answering: it claims records that are gone, and a
+    /// follower acknowledged them to its leader. So it is given up, as in
+    /// [`Self::truncate_across_segments`], and the range reopened. The commit
+    /// boundary shrinks before the file does, so an open finds the cut done or
+    /// the whole tail.
+    fn truncate_tail(&mut self, offset: u64) -> VtopLogResult<crate::TruncateOutcome> {
+        let (base, next) = (self.tail().base_offset(), self.next_offset());
+        let bytes = self.tail().content_bytes();
+        let error = match self.tail_mut().truncate_to(offset) {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => error,
+        };
+        if !self.tail().is_poisoned() {
+            // Refused before anything was changed.
+            return Err(error);
+        }
+        drop(self.active.take());
+        self.resumes_at = offset;
+        self.closed_base = base;
+        if let Ok(Some(rebuilt)) = Self::open_in(&self.env, &self.directory) {
+            let reached = rebuilt.next_offset();
+            if reached == offset || reached == next {
+                *self = rebuilt;
+            }
+            if reached == offset {
+                return Ok(crate::TruncateOutcome {
+                    records_removed: next - offset,
+                    bytes_removed: bytes.saturating_sub(self.tail().content_bytes()),
+                    next_offset: offset,
+                });
+            }
+        }
+        Err(error)
     }
 
     /// Honour a cut below the tail: delete every segment at or above the cut
@@ -1499,17 +1614,17 @@ impl SegmentSet {
     /// rejected as `FirstSequence` — the exact failure `.producers` exists to
     /// prevent.
     ///
-    /// # On failure the set poisons
+    /// # On failure the range is reopened
     ///
-    /// Once the marker is durable, the directory changes underneath this
+    /// Once the marker is on disk, the directory changes underneath this
     /// value, and an error part-way would leave it describing segments that
-    /// no longer exist on disk. Ownership of the tail is therefore given up
-    /// before any file is touched and only restored on success — the same
-    /// posture as a failed [`Self::roll`], where every accessor treats the
-    /// missing tail as a programming error rather than a state to serve
-    /// from. Refusing to serve is safe precisely BECAUSE the marker is
-    /// durable: the next open finishes the truncation instead of reopening
-    /// the wreckage.
+    /// no longer exist. The tail is therefore given up before any file is
+    /// touched, and after an error the range is reopened from disk, as a
+    /// restart would: that finishes the cut if the marker is there, and finds
+    /// the whole range if it is not. Only if that fails too is the set left
+    /// without a tail: it then reads as if the cut were done, and the next
+    /// write reopens it. That is safe BECAUSE of the marker: an open finishes
+    /// the cut before anything is appended.
     fn truncate_across_segments(&mut self, offset: u64) -> VtopLogResult<crate::TruncateOutcome> {
         let Some(cut_index) = self
             .sealed
@@ -1607,15 +1722,48 @@ impl SegmentSet {
             .sum::<u64>()
             + self.tail().content_bytes();
 
-        // Nothing above changed any state, so every refusal so far left the
-        // range untouched. This write is the point of no return: once the
+        let outcome = crate::TruncateOutcome {
+            records_removed,
+            bytes_removed,
+            next_offset: offset,
+        };
+        let marker = self.directory.join(TRUNCATE_INTENT_FILE);
+        let Err(error) = self.cut_with(&marker, &intent, cut_index) else {
+            return Ok(outcome);
+        };
+        // The write of the marker can fail after its rename. It then stays,
+        // and an open that comes much later would finish this cut, over
+        // records written since.
+        let undone = self.active.is_some() && matches!(self.env.storage.exists(&marker), Ok(false));
+        if undone {
+            return Err(error);
+        }
+        drop(self.active.take());
+        self.resumes_at = offset;
+        self.closed_base = offset;
+        self.sealed.truncate(cut_index);
+        if let Ok(Some(rebuilt)) = Self::open_in(&self.env, &self.directory) {
+            *self = rebuilt;
+            if self.next_offset() == offset {
+                return Ok(outcome);
+            }
+        }
+        Err(error)
+    }
+
+    /// Write the marker of a cut and carry it out. An error leaves the
+    /// directory in a state that an open recovers.
+    fn cut_with(
+        &mut self,
+        marker: &Path,
+        intent: &TruncateIntent,
+        cut_index: usize,
+    ) -> VtopLogResult<()> {
+        // Nothing before this changed any state, so every refusal so far left
+        // the range untouched. This write is the point of no return: once the
         // marker is durable the truncation WILL complete — in this call, or
         // in the next open if this process dies first.
-        write_atomic(
-            &self.env,
-            &self.directory.join(TRUNCATE_INTENT_FILE),
-            &intent.encode()?,
-        )?;
+        write_atomic(&self.env, marker, &intent.encode()?)?;
 
         // Close every handle onto doomed files before deleting them, and
         // give up the tail so a failure below leaves the set refusing to
@@ -1626,20 +1774,16 @@ impl SegmentSet {
             ),
         );
         self.sealed.truncate(cut_index);
-        finish_truncation(&self.env, &self.directory, &intent)?;
+        finish_truncation(&self.env, &self.directory, intent)?;
         // Reopen through recovery rather than keeping a create-time handle:
         // recovery is the path that seeds producer state from the sidecar,
         // so the in-memory tail and the on-disk one cannot disagree about
         // what was inherited.
         let replacement_path = self
             .directory
-            .join(format!("{}.active", segment_stem(offset)));
+            .join(format!("{}.active", segment_stem(intent.target_offset)));
         self.active = Some(ActiveSegment::recover_in(&self.env, &replacement_path)?);
-        Ok(crate::TruncateOutcome {
-            records_removed,
-            bytes_removed,
-            next_offset: offset,
-        })
+        Ok(())
     }
 
     /// Read from `start_offset`, crossing segment boundaries as needed.
@@ -1674,6 +1818,11 @@ impl SegmentSet {
         let mut cursor = start_offset;
 
         while cursor < high_watermark && records.len() < max_records && encoded_bytes < max_bytes {
+            if self.is_closed() && cursor >= self.closed_base && !records.is_empty() {
+                // What was read so far is good; the next read says why it
+                // stops here.
+                break;
+            }
             let remaining_bytes = max_bytes - encoded_bytes;
             let remaining_records = max_records - records.len();
             let batch =
@@ -1705,10 +1854,11 @@ impl SegmentSet {
         max_records: usize,
         high_watermark: u64,
     ) -> VtopLogResult<FetchBatch> {
-        if offset >= self.tail().base_offset() {
-            return self
-                .tail_mut()
-                .fetch_through(offset, max_bytes, max_records, high_watermark);
+        if offset >= self.tail_base() {
+            // Between a cut inside the tail that failed and the reopening,
+            // nothing here can say what these records are.
+            let tail = self.active.as_mut().ok_or(LogError::WriterPoisoned)?;
+            return tail.fetch_through(offset, max_bytes, max_records, high_watermark);
         }
         let index = self
             .sealed
@@ -1754,6 +1904,8 @@ impl From<ActiveSegment> for SegmentSet {
             directory,
             sealed: Vec::new(),
             active: Some(active),
+            resumes_at: 0,
+            closed_base: 0,
         }
     }
 }
