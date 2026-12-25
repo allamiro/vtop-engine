@@ -83,6 +83,14 @@ struct Rare {
     /// ([`FileSource::adopt_renamed`]). Cleared when the cursor moves to
     /// another file.
     handed_on: bool,
+    /// The file this cursor last saw has left the path, and is read to its
+    /// end, or what is missing of it is said ([`follow`]). Cleared as
+    /// `handed_on` is.
+    settled: Option<follow::Settled>,
+    /// Whole lines of that file are known to be missing from the archive, or
+    /// may be: see [`FileSource::seed_stopped_short`]. Cleared as `handed_on`
+    /// is.
+    stopped_short: bool,
 }
 
 impl FileCursor {
@@ -116,6 +124,30 @@ impl FileCursor {
         self.set_rare(handed_on, |rare| rare.handed_on = handed_on);
     }
 
+    fn settled(&self) -> Option<follow::Settled> {
+        self.rare.as_ref()?.settled
+    }
+
+    fn set_settled(&mut self, settled: Option<follow::Settled>) {
+        self.set_rare(settled.is_some(), |rare| rare.settled = settled);
+    }
+
+    fn stopped_short(&self) -> bool {
+        self.rare.as_ref().is_some_and(|rare| rare.stopped_short)
+    }
+
+    fn set_stopped_short(&mut self, stopped_short: bool) {
+        self.set_rare(stopped_short, |rare| rare.stopped_short = stopped_short);
+    }
+
+    /// The cursor moves to another file: what was kept of the one it leaves
+    /// does not hold for that one.
+    fn leave_file(&mut self) {
+        self.set_handed_on(false);
+        self.set_settled(None);
+        self.set_stopped_short(false);
+    }
+
     /// Change [`Self::rare`]. The box is made only for something to keep in
     /// it (`keeps`), and dropped with the last thing in it.
     fn set_rare(&mut self, keeps: bool, change: impl FnOnce(&mut Rare)) {
@@ -124,7 +156,12 @@ impl FileCursor {
         }
         let rare = self.rare.get_or_insert_default();
         change(rare);
-        if rare.rewound_for.is_none() && rare.delete_candidate.is_none() && !rare.handed_on {
+        if rare.rewound_for.is_none()
+            && rare.delete_candidate.is_none()
+            && !rare.handed_on
+            && rare.settled.is_none()
+            && !rare.stopped_short
+        {
             self.rare = None;
         }
     }
@@ -1023,6 +1060,9 @@ pub struct FileSource {
     /// order in which the reads end is then not the one they started in.
     #[cfg(test)]
     read_delay: Option<ReadDelay>,
+    /// How often the patterns were listed.
+    #[cfg(test)]
+    listings: std::sync::atomic::AtomicUsize,
     /// Files left under a delete's hidden name that discovery has warned
     /// about (#619), so the warning is said once per file.
     warned_leftovers: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -1030,9 +1070,9 @@ pub struct FileSource {
     /// other process holds the file open (#619,
     /// `sources.file.delete_without_open_check`).
     delete_without_open_check: bool,
-    /// Per path, a descriptor on the file its cursor reads, kept while a
-    /// range read from it is not committed (#621): when the file is rotated
-    /// away, it is the way back to those ranges if one fails.
+    /// Per path, a descriptor on the file its cursor reads: when the file is
+    /// rotated away, it is the way back to a range that fails (#621), and to
+    /// the lines not read yet ([`follow`]).
     held: HashMap<String, HeldFile>,
     /// Files that have left the path their ranges were read under, kept to
     /// re-read a failed range from (#621). See [`crate::rotated`].
@@ -1046,6 +1086,31 @@ pub struct FileSource {
     /// descriptor had to refuse, for the engine to count
     /// ([`Self::take_refused_rereads`]).
     refused_rereads: Vec<String>,
+    /// How long a file that was renamed or removed is looked at after it last
+    /// grew ([`rotated::LINGER`]).
+    linger: Duration,
+    /// The held files that this pass found under another name a source
+    /// pattern matches, by path and inode: they are read there ([`follow`]).
+    left_for_listed: std::collections::HashSet<(String, u64)>,
+    /// Files replaced at their paths with no descriptor kept on them, for the
+    /// end of the pass to report ([`Self::report_unheld`]).
+    unheld: Vec<follow::Unheld>,
+    /// What recovery committed of files that are not the ones their paths'
+    /// cursors name, for [`Self::report_left_behind`]; `None` once that has
+    /// judged them.
+    recovered: Option<follow::RecoveredFiles>,
+    /// Which files a descriptor is kept on the last discovery found listed
+    /// under some name, by device and inode; taken by the pass after it.
+    listed_held: std::sync::Mutex<Option<std::collections::HashSet<(u64, u64)>>>,
+    /// See [`Self::take_left_behind`].
+    left_behind: usize,
+    /// How many renamed files gave up their descriptors since the last report
+    /// though their writers can still add to them ([`Self::close_one`]), and
+    /// how many bytes in them were not read.
+    let_go_early: (usize, u64),
+    /// The held files with records this pass has read and not applied yet: a
+    /// descriptor on one is not spare.
+    pending: std::collections::HashSet<String>,
     /// Per path, the ends of the windows handed back to be rebuilt exactly
     /// (#626, [`SourceAdapter::bound_replays`]): a read stops at the next one
     /// above its start, so the window it rebuilds ends where the failed
@@ -1588,8 +1653,8 @@ struct KeptOutcome {
     /// Where the read was to start.
     start: u64,
     outcome: PassOutcome,
-    /// The re-read of a rotated file has reached its end (#621).
-    drained: bool,
+    /// The inodes of the rotated files that were found at their ends (#621).
+    drained: Vec<u64>,
 }
 
 /// What a pass has found out so far about the files that wait for their turn
@@ -1662,6 +1727,14 @@ impl FileSource {
             max_held: rotated::MAX_HELD_FILES,
             hold_for: rotated::HOLD_FOR,
             refused_rereads: Vec::new(),
+            linger: rotated::LINGER,
+            left_for_listed: std::collections::HashSet::new(),
+            unheld: Vec::new(),
+            recovered: Some(follow::RecoveredFiles::default()),
+            listed_held: std::sync::Mutex::new(None),
+            left_behind: 0,
+            let_go_early: (0, 0),
+            pending: std::collections::HashSet::new(),
             cuts: HashMap::new(),
             reached_cut: Vec::new(),
             unfinished: Default::default(),
@@ -1697,6 +1770,8 @@ impl FileSource {
             after_reads: None,
             #[cfg(test)]
             read_delay: None,
+            #[cfg(test)]
+            listings: std::sync::atomic::AtomicUsize::new(0),
             warned_leftovers: std::sync::Mutex::new(std::collections::HashSet::new()),
             // Off by default. Except in this crate's own tests off Linux
             // (#619): no platform but Linux has a check that no process holds
@@ -1737,6 +1812,9 @@ impl FileSource {
     /// the spellings already taken ([`without_dot_components`]), so
     /// discovery adds no second spelling of one of them.
     fn matched_files(&self) -> Result<MatchedFiles, VtopError> {
+        #[cfg(test)]
+        self.listings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut files = Vec::new();
         let mut unseen = Vec::new();
         let mut seen = std::collections::HashSet::<std::path::PathBuf>::new();
@@ -2187,7 +2265,7 @@ impl FileSource {
         c.committed_byte = committed_byte;
         c.confirmed_for = None;
         c.read_byte = committed_byte;
-        c.set_handed_on(false);
+        c.leave_file();
         c.prefix = None;
     }
 
@@ -2409,10 +2487,27 @@ impl FileSource {
         }));
     }
 
+    /// Two names of one file due in the same pass: our descriptor on it goes to
+    /// one of the deletes. They run side by side, and a lease taken through the
+    /// same descriptor twice would tell neither of the other.
+    fn lend_once(due: &mut [(usize, DeleteJob)]) {
+        let mut lent = std::collections::HashSet::new();
+        for (_, job) in due {
+            let of = job.held.as_ref().and_then(|file| file.metadata().ok());
+            if of
+                .as_ref()
+                .and_then(dev_ino)
+                .is_some_and(|id| !lent.insert(id))
+            {
+                job.held = None;
+            }
+        }
+    }
+
     /// The delete `path`'s cursor is due for: a [`DeleteCandidate`] that has
     /// waited out the quiet period (#619). `None` when there is none, or it
     /// is still waiting.
-    fn due_delete(&self, path: &str) -> Option<DeleteJob> {
+    fn due_delete(&mut self, path: &str) -> Option<DeleteJob> {
         if !self.delete_after_commit {
             return None;
         }
@@ -2421,11 +2516,26 @@ impl FileSource {
             return None;
         }
         // Our own descriptor on this file, if we keep one (#621), for the
-        // lease to be taken through (see `DeleteJob::held`).
-        let held = self
-            .held
-            .get(path)
-            .filter(|held| candidate.inode == Some(held.inode))
+        // lease to be taken through (see `DeleteJob::held`): under this path,
+        // or under another name of the file. A second one of ours, kept only
+        // in case the file is renamed, is closed, or no lease could be had.
+        let id = std::fs::metadata(path).ok().as_ref().and_then(dev_ino);
+        let on_it = |held: &HeldFile| {
+            candidate.inode == Some(held.inode)
+                && id.is_some()
+                && held.file.metadata().ok().as_ref().and_then(dev_ino) == id
+        };
+        let of = if self.held.get(path).is_some_and(on_it) {
+            Some(path.to_owned())
+        } else {
+            let others = self.held.iter().filter(|(_, held)| on_it(held));
+            others.map(|(other, _)| other).min().cloned()
+        };
+        self.held.retain(|other, held| {
+            of.as_deref() == Some(other) || held.outstanding() || !on_it(held)
+        });
+        let held = of
+            .and_then(|of| self.held.get(&of))
             .and_then(|held| held.file.try_clone().ok());
         Some(DeleteJob {
             path: path.to_owned(),
@@ -2525,18 +2635,18 @@ impl FileSource {
                 // The file this cursor described is gone. A new file at the
                 // path may be handed the freed inode number, and an inode
                 // check cannot tell it from the one it replaced, so the cursor
-                // must not outlive it (#558). Nor may a descriptor kept to
-                // re-read its ranges (#621). The commit that recorded this
-                // delete usually released it, but not when a later window had
-                // been read and the file was then cut back to this commit's
-                // end: the later range is still outstanding. With the file and
-                // its cursor gone, nothing would read this path again, so
-                // nothing else would close it, and it would pin the deleted
-                // file's space (a_delete_closes_a_descriptor_the_adapter_still_
-                // held_for_that_path). A rotated file being re-read under
-                // this path is a different file and stays.
+                // must not outlive it (#558). Nor may the descriptor kept on
+                // it (#621): with the file and its cursor gone, nothing would
+                // read this path again, so nothing else would close it, and
+                // it would pin the deleted file's space
+                // (a_delete_closes_a_descriptor_the_adapter_still_held_for_
+                // that_path). A rotated file being re-read under this path is
+                // a different file and stays.
                 self.cursors.remove(path);
                 self.held.remove(path);
+                if let Some(inode) = inode {
+                    self.settle_deleted(path, inode, archived);
+                }
                 if let Some(OpenedAtUnlink {
                     aside,
                     names,
@@ -2962,6 +3072,9 @@ impl FileSource {
         if renamed_in {
             self.note_departed(path);
         }
+        if let Some(why) = discontinuity {
+            self.note_unheld(path, why);
+        }
         let cursor = self.cursors.entry(path.to_string()).or_default();
         let read_byte_before = cursor.read_byte;
         if let Some(why) = discontinuity {
@@ -2970,7 +3083,7 @@ impl FileSource {
             cursor.confirmed_for = None;
             cursor.generations.discontinuity();
             cursor.set_delete_candidate(None);
-            cursor.set_handed_on(false);
+            cursor.leave_file();
         }
         // A path with a window to rebuild (#626) reads it as recorded.
         if (renamed_in || first_read) && !self.cuts.contains_key(path) {
@@ -3054,6 +3167,7 @@ impl FileSource {
             if renamed_in {
                 self.note_departed(path);
             }
+            self.note_unheld(path, why);
             let inode = opened.inode;
             let cursor = self.cursors.entry(path.to_string()).or_default();
             let read_byte_before = cursor.read_byte;
@@ -3067,7 +3181,7 @@ impl FileSource {
             cursor.read_byte = 0;
             cursor.generations.discontinuity();
             cursor.set_delete_candidate(None);
-            cursor.set_handed_on(false);
+            cursor.leave_file();
             cursor.seen = Some(opened);
             // Another file, nothing of it read: the next read, from byte 0,
             // starts its digest afresh.
@@ -3204,6 +3318,7 @@ impl FileSource {
         inode: u64,
         read: Option<&std::fs::File>,
     ) -> Option<u64> {
+        self.stop_following_at(path, inode, read);
         if self.delete_after_commit {
             return None;
         }
@@ -3242,7 +3357,9 @@ impl FileSource {
         let chosen = candidates
             .into_iter()
             .filter(|known| known.left(dev) && known.proves(file))
-            .min_by_key(|known| known.committed)?;
+            // An equal floor must choose the same cursor to hand on,
+            // regardless of the order of the cursor map.
+            .min_by(|a, b| (a.committed, &a.from_path).cmp(&(b.committed, &b.from_path)))?;
         if let Some(from) = self.cursors.get_mut(&chosen.from_path) {
             if from.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
                 from.set_handed_on(true);
@@ -3258,7 +3375,7 @@ impl FileSource {
         cursor.committed_byte = at;
         cursor.confirmed_for = None;
         cursor.set_delete_candidate(None);
-        cursor.set_handed_on(false);
+        cursor.leave_file();
         // The old cursor's digest is of its own read position, not of `at`:
         // this one records none until it reads the file from byte 0 (#748).
         cursor.prefix = None;
@@ -3292,12 +3409,14 @@ impl FileSource {
     // path re-reads the range from a rotated file proven to be the one read.
 
     /// A read restarted the cursor on new content. A descriptor held on the
-    /// file that was RENAMED away still reaches its bytes, and is kept while a
-    /// range read from it is outstanding - with the re-read already started
-    /// when the cursor had been rewound into it, since that rewind was
-    /// accepted on the promise that the range would be read again. After a
-    /// truncation or a replacement at the same inode the descriptor reaches
-    /// the new content, not the old, and is closed.
+    /// file that was RENAMED away still reaches its bytes, and is kept: for a
+    /// range read from it that fails, with the re-read already started when
+    /// the cursor had been rewound into it, since that rewind was accepted on
+    /// the promise that the range would be read again; and to read it on to
+    /// its end ([`follow`]), unless this pass has found it under another name
+    /// a source pattern matches. After a truncation or a replacement at the
+    /// same inode the descriptor reaches the new content, not the old, and is
+    /// closed.
     fn retire_held(&mut self, path: &str, read_byte_before: u64, why: Discontinuity) {
         let Some(held) = self.held.remove(path) else {
             return;
@@ -3306,33 +3425,41 @@ impl FileSource {
             return;
         }
         let rewound = read_byte_before < held.read_end;
-        if !held.outstanding() && !rewound {
+        let listed = self
+            .left_for_listed
+            .contains(&(path.to_string(), held.inode));
+        if listed && !held.outstanding() && !rewound {
             return;
         }
         let replay = rewound.then(|| Replay {
             read_byte: read_byte_before.max(held.committed),
             drained: false,
         });
-        tracing::info!(
-            path,
-            inode = held.inode,
-            read_end = held.read_end,
-            committed = held.committed,
-            rewound,
-            "file rotated away with ranges not yet archived; its descriptor is kept to re-read them"
-        );
+        if held.outstanding() || rewound {
+            tracing::info!(
+                path,
+                inode = held.inode,
+                read_end = held.read_end,
+                committed = held.committed,
+                rewound,
+                "file rotated away with ranges not yet archived; its descriptor is kept to \
+                 re-read them"
+            );
+        }
+        let from = read_byte_before.max(held.committed);
+        let rotated = RotatedFile::new(path, held, replay);
         // Moving a descriptor from `held` to `rotated` does not change the
         // count, so there is always room.
-        self.rotated.push(RotatedFile {
-            path: path.to_string(),
-            held,
-            replay,
+        self.rotated.push(if listed {
+            rotated
+        } else {
+            rotated.followed(from)
         });
     }
 
-    /// Keep (or refresh) the descriptor on the file a read just handed a
-    /// range out of. `descriptor` is a duplicate of the read's, taken only
-    /// when the read opened another file than the one held.
+    /// Keep (or refresh) the descriptor on the file a read just read.
+    /// `descriptor` is a duplicate of the read's, taken only when the read
+    /// opened another file than the one held.
     fn hold(
         &mut self,
         path: &str,
@@ -3341,35 +3468,35 @@ impl FileSource {
         start: u64,
         end: u64,
     ) {
-        let (Some(inode), Some(content)) = (identity.inode, identity.pages.content()) else {
+        let Some(inode) = identity.inode else {
             return;
         };
-        if end <= start {
-            if self
-                .held
-                .get(path)
-                .is_some_and(|held| held.inode == inode && !held.outstanding())
-            {
-                self.held.remove(path);
-            }
-            return;
-        }
+        let content = identity.pages.content();
+        let fed = (end > start).then(Instant::now);
         if let Some(held) = self.held.get_mut(path) {
             if held.inode == inode && descriptor.is_none() {
+                if fed.is_none() {
+                    return;
+                }
                 held.read_end = held.read_end.max(end);
                 held.seen_len(identity.file_size);
                 if let Some(tail) = identity.pages.tail() {
                     held.tail = Some(tail);
                 }
                 held.content = content;
-                held.touched = std::time::Instant::now();
+                held.touched = Instant::now();
+                held.fed = fed;
                 return;
             }
         }
         let Some(file) = descriptor else {
             return;
         };
-        if !self.held.contains_key(path) && !self.make_room() {
+        // A file with nothing new is held only while there is room.
+        let room = self.held.contains_key(path)
+            || self.held.len() + self.rotated.len() < self.max_held
+            || fed.is_some() && self.make_room();
+        if !room {
             tracing::debug!(
                 path,
                 max = self.max_held,
@@ -3381,53 +3508,55 @@ impl FileSource {
         let committed = self.cursors.get(path).map_or(0, |c| c.committed_byte);
         let mut held = HeldFile::new(file, inode, content, end, committed, identity.file_size);
         held.tail = identity.pages.tail();
+        held.fed = fed;
         self.held.insert(path.to_string(), held);
     }
 
     /// How many descriptors a read pass may keep from its reads until they are
-    /// applied: as many as [`Self::hold`] can still take. A rotated file with
-    /// no re-read in progress gives way to a new one ([`Self::make_room`]), so
-    /// it does not count.
+    /// applied: as many as [`Self::hold`] can still take. Where that is less
+    /// than one for each read that runs, the pass closes others first
+    /// ([`Self::close_one`]). A rotated file with a range not committed gives
+    /// way only to one that is kept, in [`Self::hold`], so it does not count.
     ///
     /// A read that finds the file held for its path replaced or truncated
     /// needs no place here: what it read takes the place of what is held, in
     /// [`Self::hold`]. There are at most as many such reads as held files, so
-    /// a pass has at most twice the limit open, what is held included.
+    /// a pass has at most twice the limit open, what is held included. Files
+    /// renamed since the last pass are not held for their paths any more
+    /// ([`Self::follow_departures`]), so a rotation of them all at once does
+    /// not come to that. The new files at their paths, among those the pass
+    /// reads (`paths`), go before others ([`Places`]).
     ///
     /// Without it a pass kept one open for every file it read until the last
     /// read was done, and over more files than the process may have open the
     /// rest of the pass failed with "Too many open files" (#736).
-    fn room_to_keep(&self) -> Arc<Semaphore> {
-        let replaying = self.rotated.iter().filter(|r| r.replaying()).count();
-        let taken = self.held.len() + replaying;
-        Arc::new(Semaphore::new(self.max_held.saturating_sub(taken)))
+    fn room_to_keep<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Places {
+        let stay = |rotated: &&RotatedFile| rotated.needed() || rotated.resolved();
+        let taken = self.held.len() + self.rotated.iter().filter(stay).count();
+        let left: std::collections::HashSet<&str> = self
+            .rotated
+            .iter()
+            .filter(|rotated| rotated.follow.is_some())
+            .map(|rotated| rotated.path.as_str())
+            .filter(|path| !self.held.contains_key(*path))
+            .collect();
+        let owed = paths.filter(|path| left.contains(path));
+        Places {
+            free: Arc::new(Semaphore::new(self.max_held.saturating_sub(taken))),
+            owed: std::sync::Mutex::new(owed.map(str::to_owned).collect()),
+        }
     }
 
-    /// Whether one more descriptor may be kept. At the limit, the rotated file
-    /// unused for longest with no re-read in progress is closed to make room.
+    /// Whether one more descriptor may be kept. At the limit, another one is
+    /// closed to make room ([`Self::close_one`]).
     fn make_room(&mut self) -> bool {
         if self.held.len() + self.rotated.len() < self.max_held {
             return true;
         }
-        let Some(oldest) = self
-            .rotated
-            .iter()
-            .enumerate()
-            .filter(|(_, rotated)| !rotated.replaying())
-            .min_by_key(|(_, rotated)| rotated.held.touched)
-            .map(|(i, _)| i)
-        else {
-            return false;
-        };
-        let closed = self.rotated.remove(oldest);
-        tracing::warn!(
-            path = closed.path,
-            inode = closed.held.inode,
-            max = self.max_held,
-            "closed the descriptor on a rotated file to stay within the limit; a range read \
-             from it that fails is looked for by its inode instead"
-        );
-        true
+        let pending = std::mem::take(&mut self.pending);
+        let made = self.close_one(&pending, false);
+        self.pending = pending;
+        made
     }
 
     /// Close the descriptors on rotated files unused for longer than
@@ -3435,7 +3564,9 @@ impl FileSource {
     fn expire_rotated(&mut self) {
         let hold_for = self.hold_for;
         self.rotated.retain(|rotated| {
-            let keep = rotated.replaying() || rotated.held.touched.elapsed() < hold_for;
+            let keep = rotated.replaying()
+                || rotated.follow.is_some()
+                || rotated.held.touched.elapsed() < hold_for;
             if !keep {
                 tracing::info!(
                     path = rotated.path,
@@ -3449,7 +3580,8 @@ impl FileSource {
     }
 
     /// Note a commit for the file it was read from, wherever it is held, and
-    /// close a descriptor nothing read from it waits on any more.
+    /// close a descriptor on a file that left its path, when nothing read from
+    /// it waits on it any more and it is not read on ([`follow`]).
     ///
     /// A descriptor counts the commit only if the marker's content - its first
     /// page, and the page ending at its end (#620) - is what the descriptor
@@ -3473,9 +3605,6 @@ impl FileSource {
         if let Some(held) = self.held.get_mut(path) {
             if held.inode == inode && held.holds(content, tail.as_ref()) {
                 held.committed_to(end);
-                if !held.outstanding() {
-                    self.held.remove(path);
-                }
             }
         }
         for rotated in self.rotated.iter_mut().filter(|rotated| {
@@ -3485,8 +3614,17 @@ impl FileSource {
         }) {
             rotated.raise_floor(end);
         }
+        let read_on = self.rotated.iter().find(|rotated| {
+            rotated.path == path && rotated.held.inode == inode && rotated.follow.is_some()
+        });
+        if read_on.is_some_and(|rotated| !rotated.held.outstanding()) {
+            self.departed_to(path, inode, end, tail.as_ref());
+        }
         self.rotated.retain(|rotated| {
-            let done = rotated.path == path && rotated.held.inode == inode && rotated.resolved();
+            let done = rotated.path == path
+                && rotated.held.inode == inode
+                && rotated.follow.is_none()
+                && rotated.resolved();
             if done {
                 tracing::info!(
                     path,
@@ -3505,15 +3643,21 @@ impl FileSource {
             .position(|rotated| rotated.path == path && rotated.replaying())
     }
 
-    /// A read of a rotated file found nothing more to re-read.
-    fn rotated_drained(&mut self, path: &str) {
-        let Some(i) = self.replaying(path) else {
+    /// A read of the rotated file `inode` of `path` found nothing more to
+    /// re-read. Other files that left the path can be waiting for their turn.
+    fn rotated_drained(&mut self, path: &str, inode: u64) {
+        let Some(i) = self.rotated.iter().position(|rotated| {
+            rotated.path == path && rotated.held.inode == inode && rotated.replaying()
+        }) else {
             return;
         };
         if let Some(replay) = self.rotated[i].replay.as_mut() {
             replay.drained = true;
         }
-        if self.rotated[i].resolved() {
+        if let Some(follow) = self.rotated[i].follow.as_mut() {
+            follow.ended = true;
+            follow.failing = None;
+        } else if self.rotated[i].resolved() {
             let done = self.rotated.remove(i);
             tracing::info!(
                 path,
@@ -3527,6 +3671,7 @@ impl FileSource {
     /// The markers name the source path, as the range's first read did, and
     /// the inode the bytes are actually in.
     fn apply_rotated(&mut self, path: &str, slice: SliceRead) -> ReadResult {
+        self.settle_cut(path, slice.cut);
         if let Some(rotated) = self.rotated.iter_mut().find(|rotated| {
             rotated.path == path
                 && rotated.replaying()
@@ -3541,7 +3686,17 @@ impl FileSource {
             if let Some(tail) = slice.identity.pages.tail() {
                 rotated.held.tail = Some(tail);
             }
+            if rotated.held.content.is_none() {
+                rotated.held.content = slice.identity.pages.content();
+            }
             rotated.held.touched = std::time::Instant::now();
+            if let Some(follow) = rotated.follow.as_mut() {
+                follow.failing = None;
+                // Its writer may never open the path again: once it was read
+                // to its end, the file at the path has every other read.
+                follow.ended |= slice.end >= slice.identity.file_size;
+                follow.yields = follow.ended;
+            }
         }
         ReadResult {
             progress_start: Self::marker_from(
@@ -3569,8 +3724,14 @@ impl FileSource {
     /// file, or the read itself failed. The range will not be re-read in this
     /// process, so this is loud - and handed to the engine to count, as a
     /// refused rewind is ([`Self::take_refused_rereads`]); a restart looks for
-    /// the file again.
+    /// the file again. Bytes of it never read before are no such range
+    /// ([`Self::follow_failed`]).
     fn rotated_read_failed(&mut self, path: &str, error: VtopError) -> VtopError {
+        if let Some(i) = self.replaying(path) {
+            if self.follow_failed(i, &error) {
+                return error;
+            }
+        }
         self.refused_rereads.push(path.to_string());
         if let Some(i) = self.replaying(path) {
             let failed = self.rotated.remove(i);
@@ -3597,14 +3758,12 @@ impl FileSource {
             .get(path)
             .map_or(0, |c| c.read_byte)
             .max(held.committed);
-        self.rotated.push(RotatedFile {
-            path: path.to_string(),
-            held,
-            replay: Some(Replay {
-                read_byte,
-                drained: false,
-            }),
-        });
+        let replay = Replay {
+            read_byte,
+            drained: false,
+        };
+        self.rotated
+            .push(RotatedFile::new(path, held, Some(replay)).followed(read_byte));
     }
 
     /// Re-read a range through a descriptor on a rotated file. The descriptor
@@ -3622,7 +3781,7 @@ impl FileSource {
         max_bytes: usize,
         whole_file: bool,
     ) -> Result<SliceRead, VtopError> {
-        let mut file = tokio::fs::File::from_std(read.file);
+        let mut file = read.file;
         let identity = Self::identity_of(&file.metadata().await?);
         if identity.file_size < read.min_len || read.start > identity.file_size {
             return Err(VtopError::Source(format!(
@@ -3633,7 +3792,8 @@ impl FileSource {
             )));
         }
         let head = continuity::read_head(&mut file).await?;
-        if identity.inode != Some(read.inode) || !read.content.matches_head(&head) {
+        let other = |content: &ContentFingerprint| !content.matches_head(&head);
+        if identity.inode != Some(read.inode) || read.content.as_ref().is_some_and(other) {
             return Err(VtopError::Source(format!(
                 "cannot re-read {path} from the file it was rotated to: that file's first bytes \
                  are no longer the ones the range was read after"
@@ -3664,9 +3824,7 @@ impl FileSource {
             whole_file,
             identity.file_size,
             None,
-            // A rotated file's re-read is not stopped at a recorded end: it
-            // reads what is left of the old file, as before (#626).
-            None,
+            read.cut,
         )
         .await?;
         slice.start_tail = continuity::Tail::at(read.start, ContentFingerprint::of_tail(&below));
@@ -3721,11 +3879,8 @@ impl FileSource {
             let min_len = (*size_when_read).max(held.min_len);
             if held.proves(content, min_len, start, tail.as_ref()) {
                 held.seen_len(*size_when_read);
-                let mut rotated = RotatedFile {
-                    path: path.to_string(),
-                    held,
-                    replay: None,
-                };
+                let from = held.read_end;
+                let mut rotated = RotatedFile::new(path, held, None).followed(from);
                 rotated.rewind(start);
                 self.rotated.push(rotated);
                 return true;
@@ -3762,11 +3917,14 @@ impl FileSource {
         );
         let mut held = HeldFile::new(file, inode, content.clone(), 0, 0, *size_when_read);
         held.tail = tail;
-        let mut rotated = RotatedFile {
-            path: path.to_string(),
-            held,
-            replay: None,
-        };
+        let mut rotated = RotatedFile::new(path, held, None);
+        // It is read on to its end and looked at after that, as a file that
+        // left its path under this process is ([`follow`]): its writer may not
+        // have opened the path again. Under a name that is a source, the range
+        // is read again here, and what comes after it is read there.
+        if !follow::covered(&self.paths, &found.to_string_lossy()) {
+            rotated = rotated.followed(start);
+        }
         rotated.rewind(start);
         self.rotated.push(rotated);
         true
@@ -3868,8 +4026,9 @@ impl FileSource {
     /// review of #1046) and returns nothing, so neither is bounded: an idle or
     /// fully archived tree is still looked over whole every pass. A file
     /// replaced by another of the same length is read from byte 0, and is
-    /// bounded. A re-read of a range from a rotated file (#621) is never
-    /// held back. A read of a file in `continuing`, whose buffer the engine
+    /// bounded, and so is a read through a descriptor on a file rotated away
+    /// (#621): after a rotation there can be one for every descriptor held.
+    /// A read of a file in `continuing`, whose buffer the engine
     /// has already counted, takes no file of the bound (review of #1046), so
     /// a buffer filling up is not stalled behind the files waiting for a
     /// first read; it still takes its bytes from the byte room (Codex review
@@ -4067,6 +4226,8 @@ impl FileSource {
             !waits
         });
         self.waiting = still;
+        // One whose descriptor is kept is read to its end through it.
+        lost.retain(|(path, was, why)| *why == CUT || !self.follows(path, was.inode));
 
         // Where the files that left their path are now. Only those are looked
         // up, and the listing is made only when this pass did not have them.
@@ -4118,6 +4279,9 @@ impl FileSource {
         }
 
         let unnamed = lost.len().saturating_sub(MAX_LOST_NAMED);
+        for (path, was, _) in lost.iter().filter(|(_, _, why)| *why != CUT) {
+            self.named_as_lost(path, was.inode);
+        }
         self.lost_while_left.lost += lost.len();
         self.lost_while_left.unnamed += unnamed;
         for (n, (path, was, why)) in lost.iter().enumerate() {
@@ -4159,10 +4323,32 @@ impl FileSource {
         std::mem::take(&mut self.refused_cuts)
     }
 
+    /// The recorded end the next read on in a file that left `path` stops at,
+    /// read from `start`: of a window cut in that file.
+    fn next_cut_of(&self, path: &str, inode: u64, start: u64) -> Option<u64> {
+        let after = (std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded);
+        let mut cuts = self.cuts.get(path)?.range(after);
+        cuts.find(|(_, cut)| cut.inode == Some(inode))
+            .map(|(end, _)| *end)
+    }
+
     /// The recorded end the next read of `path` from `start` stops at, and
     /// the inode it was recorded for. Cuts at or below `start` are behind the
-    /// read and are forgotten.
+    /// read and are forgotten - but not while a file that left the path is
+    /// read on, whose cuts are not this read's.
     fn next_cut(&mut self, path: &str, start: u64) -> Option<(u64, Option<u64>)> {
+        if self.replaying(path).is_some() {
+            let of_another = |inode: Option<u64>| {
+                self.rotated.iter().any(|rotated| {
+                    rotated.path == path && rotated.replaying() && inode == Some(rotated.held.inode)
+                })
+            };
+            let after = (std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded);
+            let mut cuts = self.cuts.get(path)?.range(after);
+            return cuts
+                .find(|(_, cut)| !of_another(cut.inode))
+                .map(|(end, cut)| (*end, cut.inode));
+        }
         let cuts = self.cuts.get_mut(path)?;
         while cuts.first_key_value().is_some_and(|(end, _)| *end <= start) {
             cuts.pop_first();
@@ -4260,7 +4446,7 @@ impl FileSource {
                 None,
             )
             .await;
-            match self.apply_outcome(path, start, outcome, drained) {
+            match self.apply_outcome(path, start, outcome, &drained) {
                 Ok(more) => {
                     let got: usize = more
                         .iter()
@@ -4307,24 +4493,68 @@ impl FileSource {
     fn read_job(&mut self, path: &str) -> ReadJob {
         let cursor = self.cursors.entry(path.to_string()).or_default();
         let (start, seen) = (cursor.read_byte, cursor.seen.clone());
-        let rotated = self.replaying(path).and_then(|i| {
-            let rotated = &self.rotated[i];
-            Some(RotatedRead {
-                file: rotated.held.file.try_clone().ok()?,
-                inode: rotated.held.inode,
-                content: rotated.held.content.clone(),
-                min_len: rotated.held.min_len,
-                tail: rotated.held.tail.clone(),
-                start: rotated.replay?.read_byte,
-            })
+        let followed = self
+            .rotated
+            .iter()
+            .any(|rotated| rotated.path == path && rotated.follow.is_some());
+        // This read goes to the next in line: a file not read to its end yet,
+        // or else the one at the path. The files are then in the order of
+        // their turns, which is what `replaying` goes by.
+        let behind = |r: &RotatedFile| {
+            let follow = r.follow.as_ref();
+            follow.is_some_and(|follow| follow.ended || follow.failing.is_some())
+        };
+        let first = self.replaying(path);
+        let yields = first.filter(|&i| {
+            let follow = self.rotated[i].follow.as_mut();
+            follow.is_some_and(|follow| std::mem::take(&mut follow.yields))
         });
+        if let Some(i) = yields {
+            // Rotate only this path's queue. A bounded pass can start at
+            // any path, and yielding here must leave other queues in place.
+            let slots: Vec<_> = (i..self.rotated.len())
+                .filter(|&j| self.rotated[j].path == path && self.rotated[j].replaying())
+                .collect();
+            for pair in slots.windows(2) {
+                self.rotated.swap(pair[0], pair[1]);
+            }
+            // Stable partition: first reads before lingering or failed ones.
+            let mut first_behind = 0;
+            for (at, &slot) in slots.iter().enumerate() {
+                if !behind(&self.rotated[slot]) {
+                    for pair in slots[first_behind..=at].windows(2).rev() {
+                        self.rotated.swap(pair[0], pair[1]);
+                    }
+                    first_behind += 1;
+                }
+            }
+        }
+        let rotated: Vec<RotatedRead> = self
+            .rotated
+            .iter()
+            .filter(|rotated| rotated.path == path && rotated.replaying())
+            .take_while(|rotated| yields.is_none() || !behind(rotated))
+            .map_while(|rotated| {
+                let start = rotated.replay?.read_byte;
+                Some(RotatedRead {
+                    file: tokio::fs::File::from_std(rotated.held.file.try_clone().ok()?),
+                    inode: rotated.held.inode,
+                    content: rotated.held.content.clone(),
+                    min_len: rotated.held.min_len,
+                    tail: rotated.held.tail.clone(),
+                    cut: self.next_cut_of(path, rotated.held.inode, start),
+                    start,
+                })
+            })
+            .collect();
         let rewound = self.rewound_held(path).and_then(|held| {
             Some(RotatedRead {
-                file: held.file.try_clone().ok()?,
+                file: tokio::fs::File::from_std(held.file.try_clone().ok()?),
                 inode: held.inode,
                 content: held.content.clone(),
                 min_len: held.min_len,
                 tail: held.tail.clone(),
+                cut: self.next_cut_of(path, held.inode, start.max(held.committed)),
                 start: start.max(held.committed),
             })
         });
@@ -4336,6 +4566,7 @@ impl FileSource {
             start,
             seen,
             held_inode: held.map(|held| held.inode),
+            followed,
             rotated,
             rewound,
             cut,
@@ -4348,11 +4579,10 @@ impl FileSource {
         }
     }
 
-    /// One file's read. A rotated file's range being re-read comes first;
-    /// only when it has nothing more is the path read. The first `bool`
-    /// alongside means that re-read reached its end in this pass; the second,
-    /// that the read took a slot of the pass's bound and kept it (#736). Last,
-    /// what was at the path just before.
+    /// One file's read. The rotated files being read on come first; only when
+    /// they have nothing more is the path read. Alongside: which of them, by
+    /// inode, were found at their ends; whether the read took a slot of the
+    /// pass's bound and kept it (#736); and what was at the path just before.
     ///
     /// `turn` is the job's place in a bounded pass ([`PassBudget`]); `None`
     /// for a read the bound does not apply to. `keep` is the pass's room for
@@ -4364,18 +4594,8 @@ impl FileSource {
         max_bytes: usize,
         whole_file: bool,
         turn: Option<Turn<'_>>,
-        keep: Option<&Arc<Semaphore>>,
-    ) -> (PassOutcome, bool, bool, Option<Waiting>) {
-        let mut turn = turn;
-        let budget = turn.as_ref().map(|turn| turn.budget);
-        let file = turn.as_ref().is_some_and(|turn| turn.file);
-        let mut drained = false;
-        if let Some(rotated) = job.rotated {
-            match Self::read_rotated(rotated, &job.path, max_records, max_bytes, whole_file).await {
-                Ok(slice) if slice.records.is_empty() => drained = true,
-                other => return (PassOutcome::Rotated(other), false, false, None),
-            }
-        }
+        keep: Option<&Places>,
+    ) -> (PassOutcome, Vec<u64>, bool, Option<Waiting>) {
         // A path that cannot be stat'd is NOT skipped: it goes to the read,
         // which reports the error properly instead of having it swallowed
         // here as a silent skip.
@@ -4383,20 +4603,96 @@ impl FileSource {
         // Nor is anything but a regular file: a directory that could not be
         // listed is in the list for its error, and has nothing to wait for a
         // turn with.
-        let current = tokio::fs::metadata(&job.path).await.ok();
-        let current = current.filter(|md| md.is_file());
+        let current = tokio::fs::metadata(&job.path).await;
+        let missing = matches!(&current, Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+        let current = current.ok().filter(|md| md.is_file());
         let found = current.as_ref().map(Waiting::of);
         let current = current.map(|md| Self::identity_of(&md));
-        if let Some(rewound) = job.rewound {
-            if current.as_ref().and_then(|current| current.inode) != Some(rewound.inode) {
-                drop(turn.take());
-                let read =
-                    Self::read_rotated(rewound, &job.path, max_records, max_bytes, whole_file)
-                        .await;
-                return (PassOutcome::Rewound(read), drained, false, found);
+        let inode = current.as_ref().and_then(|current| current.inode);
+        let rewound = job.rewound.filter(|rewound| inode != Some(rewound.inode));
+        // Only a read that can return records takes from the pass's bound
+        // (#736). The ones exempt here should not: an empty file, and the file
+        // the cursor last saw (same inode) at the position the cursor reads,
+        // which a restart's seeded cursor is checked by. Any other file at the
+        // path - one appended to, truncated, or replaced by another of the
+        // same length (review of #1046: its read restarts at byte 0) - takes
+        // from it before it is read, and an exempt read that returns records
+        // all the same takes from it after ([`Charge::settle`]). A path that
+        // cannot be stat'd goes to a read that fails.
+        //
+        // What it takes is sized at the bytes the read may return: what is
+        // above the cursor when the file is the one the cursor last saw (the
+        // same inode, known on both sides, and no shorter), or else the whole
+        // file, which the read starts again from 0 (Codex review of #1046).
+        // A same-inode file rewritten in place is the one case sized short;
+        // `settle` charges what it returned.
+        let seen_inode = job.seen.as_ref().and_then(|seen| seen.inode);
+        let at_the_path = current.as_ref().map_or(0, |current| {
+            let same_file = current.inode.is_some() && current.inode == seen_inode;
+            if same_file && current.file_size >= job.start {
+                current.file_size - job.start
+            } else {
+                current.file_size
             }
+        });
+        let cap = |left: u64| usize::try_from(left).unwrap_or(usize::MAX).min(max_bytes);
+        let want = cap(match &rewound {
+            Some(rewound) => rewound.left().await,
+            None => at_the_path,
+        });
+        // A pass that takes in no new files (the flush of a stop, #1046) still
+        // reads what only a descriptor reaches: the next start may not find
+        // that file again.
+        let file = turn.as_ref().is_some_and(|turn| turn.file);
+        let by_descriptor = file && turn.as_ref().is_some_and(|t| t.budget.limit.files > 0);
+        let mut charge = Charge { turn, slot: None };
+        // The reads through a descriptor take from the bound as well: a
+        // rotation of many files at once would else put `max_bytes` of each in
+        // memory in one pass. One slot is enough for the whole job, sized at
+        // the largest of its reads, since the first that returns records is
+        // the last.
+        let mut drained = Vec::new();
+        let mut lefts = Vec::with_capacity(job.rotated.len());
+        for rotated in &job.rotated {
+            lefts.push(cap(rotated.left().await));
         }
-        if drained && current.is_none() {
+        let largest = lefts.iter().copied().fold(want, usize::max);
+        for (rotated, left) in job.rotated.into_iter().zip(lefts) {
+            if left > 0 && !charge.take(largest, by_descriptor).await {
+                return (PassOutcome::Deferred, drained, false, found);
+            }
+            let inode = rotated.inode;
+            let read =
+                Self::read_rotated(rotated, &job.path, max_records, max_bytes, whole_file).await;
+            if read.as_ref().is_ok_and(|slice| slice.records.is_empty()) {
+                drained.push(inode);
+                continue;
+            }
+            let got = read.as_ref().ok().and_then(SliceRead::returned);
+            return match charge.settle(got).await {
+                Some(admitted) => (PassOutcome::Rotated(read), drained, admitted, None),
+                None => (PassOutcome::Deferred, drained, false, found),
+            };
+        }
+        // Over the pass's bound the file is left for a later pass, unopened.
+        let file = if rewound.is_some() {
+            by_descriptor
+        } else {
+            file
+        };
+        if !charge.take(want, file).await {
+            return (PassOutcome::Deferred, drained, false, found);
+        }
+        if let Some(rewound) = rewound {
+            let read =
+                Self::read_rotated(rewound, &job.path, max_records, max_bytes, whole_file).await;
+            let got = read.as_ref().ok().and_then(SliceRead::returned);
+            return match charge.settle(got).await {
+                Some(admitted) => (PassOutcome::Rewound(read), drained, admitted, found),
+                None => (PassOutcome::Deferred, drained, false, found),
+            };
+        }
+        if current.is_none() && (!drained.is_empty() || (job.followed && missing)) {
             return (PassOutcome::Nothing, drained, false, None);
         }
         if let (None, Some(why)) = (&current, &job.unseen) {
@@ -4406,119 +4702,38 @@ impl FileSource {
             };
             return (PassOutcome::Read(Err(failed)), drained, false, None);
         }
-        // Only a read that can return records takes from the pass's bound
-        // (#736). The ones exempt here should not: an empty file, and the file
-        // the cursor last saw (same inode) at the position the cursor reads,
-        // which a restart's seeded cursor is checked by. Any other file at the
-        // path - one appended to, truncated, or replaced by another of the
-        // same length (review of #1046: its read restarts at byte 0) - takes
-        // from it before it is read, and an exempt read that returns records
-        // all the same takes from it after (below). A path that cannot be
-        // stat'd goes to a read that fails.
-        let at_its_end = current.as_ref().is_some_and(|current| {
-            current.file_size == 0
-                || (current.file_size == job.start
-                    && current.inode.is_some()
-                    && job.seen.as_ref().and_then(|seen| seen.inode) == current.inode)
-        });
-        let may_return_records = current.is_some() && !at_its_end;
-        // The bytes the read may return, which its slot is sized at: what is
-        // above the cursor when the file is the one the cursor last saw (the
-        // same inode, known on both sides, and no shorter), or else the whole
-        // file, which the read starts again from 0 (Codex review of #1046).
-        // A same-inode file rewritten in place is the one case sized short;
-        // `settle` charges what it returned.
-        let seen_inode = job.seen.as_ref().and_then(|seen| seen.inode);
-        let want = current.as_ref().map_or(0, |current| {
-            let same_file = current.inode.is_some() && current.inode == seen_inode;
-            let left = if same_file && current.file_size >= job.start {
-                current.file_size - job.start
-            } else {
-                current.file_size
-            };
-            usize::try_from(left).unwrap_or(usize::MAX).min(max_bytes)
-        });
         let snapshot = FileCursor {
             read_byte: job.start,
             seen: job.seen,
             ..FileCursor::default()
         };
-        let mut admitted = false;
-        let outcome = match current {
-            Some(current) if Self::can_skip(&snapshot, &current) => {
-                drop(turn.take());
-                PassOutcome::SkippedUnchanged(current)
-            }
-            _ => 'read: {
-                // A read that can return records waits for its turn and
-                // takes a slot; over the pass's bound (#736) it is left for a
-                // later pass, unopened. Any other read lets the next job have
-                // its turn at once.
-                let counted = may_return_records && turn.is_some();
-                // An exempt read keeps its turn while it reads, and decides
-                // at it afterwards (below), so later jobs wait for it.
-                let late = match turn.take() {
-                    Some(place) if counted => {
-                        if !place.take(want).await {
-                            break 'read PassOutcome::Deferred;
-                        }
-                        None
-                    }
-                    other => other,
-                };
-                let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
-                let read = Self::read_slice(
-                    job.path.clone(),
-                    job.start,
-                    max_records,
-                    max_bytes,
-                    whole_file,
-                    last_seen,
-                    job.held_inode,
-                    job.cut,
-                    job.prefix,
-                    keep,
-                )
-                .await;
-                let got = read
-                    .as_ref()
-                    .ok()
-                    .filter(|slice| !slice.records.is_empty())
-                    .map(|slice| slice.records.iter().map(|r| r.len() + 1).sum::<usize>());
-                match budget {
-                    // A counted read keeps its slot only if it returned
-                    // records, and gives it back otherwise (review of #1046,
-                    // B1).
-                    Some(budget) if counted => {
-                        budget.settle(want, file, got);
-                        admitted = file && got.is_some();
-                        PassOutcome::Read(read)
-                    }
-                    // An exempt read that found the file rewritten in place
-                    // (the same inode and length, other bytes: the read
-                    // restarts at byte 0) returns records after all, and
-                    // takes a slot at its turn (review of #1046). With none
-                    // left it is dropped unapplied, the cursor untouched, and
-                    // a later pass, which starts with it, reads it again: one
-                    // read per concurrent job is all a pass of such files
-                    // holds.
-                    Some(_) => match (late, got) {
-                        (Some(place), Some(got)) => {
-                            if place.keep(got).await {
-                                admitted = file;
-                                PassOutcome::Read(read)
-                            } else {
-                                PassOutcome::Deferred
-                            }
-                        }
-                        // Nothing returned: the turn passes (dropped here).
-                        _ => PassOutcome::Read(read),
-                    },
-                    None => PassOutcome::Read(read),
-                }
-            }
-        };
-        (outcome, drained, admitted, found)
+        if let Some(current) = current.filter(|current| Self::can_skip(&snapshot, current)) {
+            return (
+                PassOutcome::SkippedUnchanged(current),
+                drained,
+                false,
+                found,
+            );
+        }
+        let last_seen = snapshot.seen.as_ref().map(FileIdentity::observed);
+        let read = Self::read_slice(
+            job.path.clone(),
+            job.start,
+            max_records,
+            max_bytes,
+            whole_file,
+            last_seen,
+            job.held_inode,
+            job.cut,
+            job.prefix,
+            keep,
+        )
+        .await;
+        let got = read.as_ref().ok().and_then(SliceRead::returned);
+        match charge.settle(got).await {
+            Some(admitted) => (PassOutcome::Read(read), drained, admitted, found),
+            None => (PassOutcome::Deferred, drained, false, found),
+        }
     }
 
     /// Fold one file's read into the adapter and build what the engine sees.
@@ -4527,10 +4742,15 @@ impl FileSource {
         path: &str,
         start: u64,
         outcome: PassOutcome,
-        drained: bool,
+        drained: &[u64],
     ) -> Result<Vec<ReadResult>, VtopError> {
-        if drained {
-            self.rotated_drained(path);
+        for inode in drained {
+            self.rotated_drained(path, *inode);
+        }
+        if !drained.is_empty() {
+            // The final EOF probe can be the first time a descriptor
+            // qualifies for closing, even after the quiet period elapsed.
+            self.stop_lingering(Some(path));
         }
         match outcome {
             // A skipped file reports an empty read at the cursor it already
@@ -4551,6 +4771,10 @@ impl FileSource {
             PassOutcome::Rewound(Ok(slice)) => {
                 self.promote_rewound(path);
                 Ok(vec![self.apply_rotated(path, slice)])
+            }
+            PassOutcome::Rewound(Err(error @ VtopError::Io(_))) => {
+                self.promote_rewound(path);
+                Err(self.rotated_read_failed(path, error))
             }
             PassOutcome::Rewound(Err(error)) => {
                 self.held.remove(path);
@@ -4599,7 +4823,7 @@ impl FileSource {
         held_inode: Option<u64>,
         cut: Option<(u64, Option<u64>)>,
         prefix: Option<PrefixState>,
-        keep: Option<&Arc<Semaphore>>,
+        keep: Option<&Places>,
     ) -> Result<SliceRead, SliceError> {
         // Read AND fingerprint through one open descriptor: a rotation between
         // "read the bytes" and "stat the path" would otherwise mix the old
@@ -4735,15 +4959,15 @@ impl FileSource {
             slice
         })
         .map(|mut slice| {
-            // Only a read that returned records leaves a range to re-read
-            // (#621). One that returned none - every file of an idle restart -
-            // closes its duplicate here, and takes no room from one that did.
-            // One that replaces a held file needs none: at the limit, every
-            // held file rotated in one pass would else be held no more.
-            let keep = keep.filter(|_| held_inode.is_none());
-            slice.descriptor = descriptor
-                .filter(|_| slice.end > slice.start)
-                .and_then(|file| KeptDescriptor::take(file, keep, &path));
+            // A read that returned records leaves a range to re-read (#621)
+            // and takes a place at once. One that returned none - every file
+            // of an idle restart - has its place given by the pass, which
+            // keeps enough for the reads that run. One that replaces a held
+            // file needs none: at the limit, every held file rotated in one
+            // pass would else be held no more.
+            let takes = slice.end > slice.start && held_inode.is_none();
+            let keep = keep.filter(|_| takes);
+            slice.descriptor = descriptor.and_then(|file| KeptDescriptor::take(file, keep, &path));
             // The tails are of the bytes this read consumed, not a second
             // read of the file after it: one rewritten in between must not
             // be fingerprinted as what was archived (#620).
@@ -5415,6 +5639,41 @@ struct SliceRead {
     prefix: Option<PrefixState>,
 }
 
+impl SliceRead {
+    /// The bytes of the records it returned, a newline each, if it did.
+    fn returned(&self) -> Option<usize> {
+        let bytes = self.records.iter().map(|r| r.len() + 1).sum();
+        (!self.records.is_empty()).then_some(bytes)
+    }
+}
+
+/// The descriptors a read pass may still keep ([`FileSource::room_to_keep`]).
+struct Places {
+    free: Arc<Semaphore>,
+    /// The paths whose held file has left them, and which this pass has not
+    /// read yet. The file there now takes that one's place: a place is kept for
+    /// each, or files seen for the first time could take them all when many
+    /// files are rotated at once.
+    owed: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl Places {
+    fn take(&self, path: &str) -> Option<OwnedSemaphorePermit> {
+        let mut owed = self.owed.lock().ok()?;
+        if !owed.remove(path) && self.free.available_permits() <= owed.len() {
+            return None;
+        }
+        Arc::clone(&self.free).try_acquire_owned().ok()
+    }
+
+    /// `path` has been read: it has its place, or needs none.
+    fn read(&self, path: &str) {
+        if let Ok(mut owed) = self.owed.lock() {
+            owed.remove(path);
+        }
+    }
+}
+
 /// A duplicate of a read's descriptor, kept from the read until it is applied,
 /// with the place it takes among those one pass may keep
 /// ([`FileSource::room_to_keep`]); the place is given back when this is
@@ -5428,16 +5687,16 @@ impl KeptDescriptor {
     /// `file` with a place in `keep`, or `None`, closing it, when there is
     /// none left: the file is not held, as when [`FileSource::hold`] finds no
     /// room. Without a `keep` it needs no place.
-    fn take(file: std::fs::File, keep: Option<&Arc<Semaphore>>, path: &str) -> Option<Self> {
+    fn take(file: std::fs::File, keep: Option<&Places>, path: &str) -> Option<Self> {
         let Some(keep) = keep else {
             return Some(Self { file, _place: None });
         };
-        match Arc::clone(keep).try_acquire_owned() {
-            Ok(place) => Some(Self {
+        match keep.take(path) {
+            Some(place) => Some(Self {
                 file,
                 _place: Some(place),
             }),
-            Err(_) => {
+            None => {
                 tracing::debug!(
                     path,
                     "not holding a descriptor: this pass keeps as many as may be held; a failed \
@@ -5451,15 +5710,26 @@ impl KeptDescriptor {
 
 /// A descriptor on a rotated file, and where to re-read it from (#621).
 struct RotatedRead {
-    file: std::fs::File,
+    file: tokio::fs::File,
     inode: u64,
-    /// The first bytes the file must still start with.
-    content: ContentFingerprint,
+    /// The first bytes the file must still start with, when any were read.
+    content: Option<ContentFingerprint>,
     /// How long it must still be: it was seen this long (review of #621).
     min_len: u64,
     /// The page it must still hold where it was last read up to (#620).
     tail: Option<continuity::Tail>,
+    /// The recorded end of the window it rebuilds (#626).
+    cut: Option<u64>,
     start: u64,
+}
+
+impl RotatedRead {
+    /// The most bytes the read can return, as its file is now. None when that
+    /// cannot be looked up: the read then fails on the same.
+    async fn left(&self) -> u64 {
+        let len = self.file.metadata().await.map_or(0, |md| md.len());
+        len.saturating_sub(self.start)
+    }
 }
 
 /// One file's share of a read pass, snapshotted from the adapter so many
@@ -5469,8 +5739,12 @@ struct ReadJob {
     start: u64,
     seen: Option<FileIdentity>,
     held_inode: Option<u64>,
-    /// A rotated file's range being re-read: read before the path (#621).
-    rotated: Option<RotatedRead>,
+    /// A file that left the path is read on ([`follow`]): with nothing at the
+    /// path, there is nothing to report.
+    followed: bool,
+    /// The rotated files of the path that are read on, in the order they left
+    /// it: read before the path (#621).
+    rotated: Vec<RotatedRead>,
     /// The descriptor held on the file the cursor was rewound into: if that
     /// file has left the path, the rewound range is read from it (#621).
     rewound: Option<RotatedRead>,
@@ -5636,6 +5910,91 @@ impl PassBudget {
     }
 }
 
+/// A slot of a bounded pass while the job's reads run: given back when
+/// dropped, unless a read kept it.
+struct Slot<'a> {
+    budget: &'a PassBudget,
+    want: usize,
+    file: bool,
+    /// What a read returned.
+    got: Option<usize>,
+}
+
+impl Slot<'_> {
+    /// Keep it, at the `got` bytes of records a read returned. Whether it is
+    /// one of the bound's files.
+    fn keep(mut self, got: usize) -> bool {
+        self.got = Some(got);
+        self.file
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.budget.settle(self.want, self.file, self.got);
+    }
+}
+
+/// What one job of a pass takes of the bound: its turn, until it has decided,
+/// and then its slot. Neither in a pass without a bound.
+struct Charge<'a> {
+    turn: Option<Turn<'a>>,
+    slot: Option<Slot<'a>>,
+}
+
+impl Charge<'_> {
+    /// At this job's turn, take a slot for reads of up to `want` bytes, of one
+    /// of the bound's files if `file`; `false` when the bound is used up. A
+    /// slot the job has already does, unless it is not of a file and has to be.
+    /// A read that should return nothing (`want` is 0) takes none: the job
+    /// keeps its turn while it reads and decides at it afterwards
+    /// ([`Self::settle`]), so later jobs wait for it.
+    async fn take(&mut self, want: usize, file: bool) -> bool {
+        if let Some(slot) = &self.slot {
+            return want == 0 || slot.file || !file;
+        }
+        let Some(mut turn) = self.turn.take_if(|_| want > 0) else {
+            return true;
+        };
+        turn.file = file;
+        let budget = turn.budget;
+        let taken = turn.take(want).await;
+        if taken {
+            self.slot = Some(Slot {
+                budget,
+                want,
+                file,
+                got: None,
+            });
+        }
+        taken
+    }
+
+    /// The job's last read is done; `got` is the bytes of the records it
+    /// returned, `None` for none. A slot is kept only for records, and given
+    /// back otherwise (review of #1046, B1).
+    ///
+    /// A read that should have returned nothing and returned records after all
+    /// (the file was rewritten in place, with the same inode and length and
+    /// other bytes, or it grew meanwhile) takes a slot now, at its turn
+    /// (review of #1046). With none left it is dropped unapplied, the cursor
+    /// untouched, and a later pass, which starts with it, reads it again: one
+    /// read per concurrent job is all a pass of such files holds.
+    ///
+    /// `None` when the read is not to be applied, and otherwise whether it
+    /// took a file of the bound.
+    async fn settle(self, got: Option<usize>) -> Option<bool> {
+        match (got, self.slot, self.turn) {
+            (Some(got), Some(slot), _) => Some(slot.keep(got)),
+            (Some(got), None, Some(turn)) => {
+                let file = turn.file;
+                turn.keep(got).await.then_some(file)
+            }
+            _ => Some(false),
+        }
+    }
+}
+
 /// One job's place in a bounded pass ([`PassBudget`]). Its turn passes when
 /// it takes or declines a slot, or when it is dropped: every job passes its
 /// turn exactly once, whichever way it ends, so no later job waits for ever.
@@ -5785,6 +6144,17 @@ impl SourceAdapter for FileSource {
         if let Ok(mut last) = self.unseen.lock() {
             *last = unseen;
         }
+        let rotated = self.rotated.iter().map(|rotated| &rotated.held);
+        let held: std::collections::HashSet<u64> =
+            self.held.values().chain(rotated).map(|h| h.inode).collect();
+        let ids = matched.iter().filter_map(|file| file.id);
+        let listed_held: std::collections::HashSet<(u64, u64)> =
+            ids.filter(|(_, inode)| held.contains(inode)).collect();
+        let listed: std::collections::HashSet<u64> =
+            listed_held.iter().map(|(_, inode)| *inode).collect();
+        if let Ok(mut last) = self.listed_held.lock() {
+            *last = Some(listed_held);
+        }
         let mut out: Vec<DiscoveredSource> = matched
             .into_iter()
             .map(|file| file.path)
@@ -5804,16 +6174,21 @@ impl SourceAdapter for FileSource {
         // created in its place, only a read of the path moves the rewound
         // range onto the rotated list, and no read happens for a path that is
         // not a source.
+        // And so does a path that a file with unread bytes has left, unless
+        // the file is in the list under another name ([`follow`]).
         let replaying = self
             .rotated
             .iter()
-            .filter(|rotated| rotated.replaying())
+            .filter(|rotated| Self::followed_unread(rotated))
             .map(|rotated| rotated.path.as_str());
         let rewound = self
             .held
-            .keys()
-            .map(String::as_str)
-            .filter(|path| self.rewound_held(path).is_some());
+            .iter()
+            .filter(|(path, held)| {
+                self.rewound_held(path).is_some()
+                    || !listed.contains(&held.inode) && self.held_unread(path)
+            })
+            .map(|(path, _)| path.as_str());
         for path in replaying.chain(rewound) {
             if seen.insert(without_dot_components(Path::new(path))) {
                 out.push(DiscoveredSource {
@@ -5897,6 +6272,7 @@ impl SourceAdapter for FileSource {
         // Expired rotated descriptors are closed first: one still open on the
         // file would make the delete's lease fail (#619).
         self.expire_rotated();
+        self.follow_departures().await;
         // A fully archived file that has stayed unwritten for the quiet period
         // goes now (#619); nothing in it is left to read.
         if self.delete_if_quiet(&path).await {
@@ -5912,7 +6288,9 @@ impl SourceAdapter for FileSource {
         let start = job.start;
         let (outcome, drained, ..) =
             Self::run_job(job, max_records, max_bytes, self.whole_file, None, None).await;
-        let mut reads = self.apply_outcome(&path, start, outcome, drained)?;
+        let applied = self.apply_outcome(&path, start, outcome, &drained);
+        self.report_unheld();
+        let mut reads = applied?;
         // A read of one source is not a bounded pass: no byte room.
         let mut room = usize::MAX;
         self.read_on_after_cuts(&path, &mut reads, max_records, max_bytes, &mut room)
@@ -5961,11 +6339,13 @@ impl SourceAdapter for FileSource {
         // Expired rotated descriptors are closed first: one still open on a
         // file would make its delete's lease fail.
         self.expire_rotated();
-        let due: Vec<(usize, DeleteJob)> = sources
+        self.follow_departures().await;
+        let mut due: Vec<(usize, DeleteJob)> = sources
             .iter()
             .enumerate()
             .filter_map(|(i, s)| self.due_delete(&s.source_name).map(|job| (i, job)))
             .collect();
+        Self::lend_once(&mut due);
         let attempts: Vec<(usize, DeleteAttempt)> = futures::stream::iter(
             due.into_iter()
                 .map(|(i, job)| async move { (i, job.run_blocking().await) }),
@@ -6004,11 +6384,13 @@ impl SourceAdapter for FileSource {
         let mut turns = (first..sources.len())
             .chain(0..first)
             .filter(|i| !deleted.contains(i))
-            .enumerate();
+            .enumerate()
+            .peekable();
         let budget = limit.map(PassBudget::new);
         let budget = budget.as_ref();
-        let keep = self.room_to_keep();
-        let keep = Some(&keep);
+        let read = (0..sources.len()).filter(|i| !deleted.contains(i));
+        let places = self.room_to_keep(read.map(|i| sources[i].source_name.as_str()));
+        let keep = Some(&places);
 
         // Each job is made when its read can start, and what came of it is
         // looked at when the read ends (#736): an unchanged file, and one left
@@ -6023,11 +6405,45 @@ impl SourceAdapter for FileSource {
         let mut admitted_files = std::collections::HashSet::new();
         let mut skipped_count = 0_usize;
         let mut running = futures::stream::FuturesUnordered::new();
+        // The held files whose reads this pass has started and not found
+        // empty, and the descriptors of files with nothing new, kept while no
+        // read that returns records needs their place.
+        let mut busy = std::collections::HashSet::new();
+        let mut spare: std::collections::VecDeque<(usize, KeptDescriptor)> =
+            std::collections::VecDeque::new();
+        // The reads that run of paths nothing is held for. Each may need a
+        // place for its descriptor; one of a held file has it.
+        let mut unplaced = 0_usize;
+        // A held file with no outstanding range can give up its descriptor
+        // once its read reports nothing new. Let those reads finish before
+        // starting a job that would otherwise have no room for its range.
+        let mut pending_spares = 0_usize;
         loop {
             while running.len() < FILE_READ_CONCURRENCY {
-                let Some((order, i)) = turns.next() else {
+                let Some(&(order, i)) = turns.peek() else {
                     break;
                 };
+                let held = self.held.get(&sources[i].source_name);
+                let has_place = held.is_some();
+                let may_spare = held.is_some_and(|held| !held.outstanding());
+                if has_place {
+                    busy.insert(sources[i].source_name.clone());
+                    pending_spares += usize::from(may_spare);
+                } else {
+                    while places.free.available_permits() <= unplaced {
+                        if spare.pop_front().is_none() {
+                            if !self.close_one(&busy, true) {
+                                break;
+                            }
+                            places.free.add_permits(1);
+                        }
+                    }
+                    if places.free.available_permits() <= unplaced && pending_spares > 0 {
+                        break;
+                    }
+                    unplaced += 1;
+                }
+                let _ = turns.next();
                 let job = self.read_job(&sources[i].source_name);
                 // Every job of a bounded pass has a turn, in start order. A
                 // file whose buffer the engine already counts takes no file
@@ -6050,14 +6466,35 @@ impl SourceAdapter for FileSource {
                     if let Some(delay) = delay {
                         tokio::time::sleep(delay).await;
                     }
-                    (i, order, start, read)
+                    (i, order, start, has_place, may_spare, read)
                 });
             }
-            let Some((i, order, start, read)) = running.next().await else {
+            let Some((i, order, start, has_place, may_spare, read)) = running.next().await else {
                 break;
             };
-            let (outcome, drained, admitted, found) = read;
+            pending_spares -= usize::from(may_spare);
+            unplaced -= usize::from(!has_place);
+            let (mut outcome, drained, admitted, found) = read;
             let path = &sources[i].source_name;
+            places.read(path);
+            let nothing_new = match &mut outcome {
+                PassOutcome::SkippedUnchanged(_) | PassOutcome::Deferred => true,
+                PassOutcome::Read(Ok(slice)) if slice.records.is_empty() => {
+                    let descriptor = slice.descriptor.take().map(|kept| kept.file);
+                    if places.free.available_permits() > unplaced {
+                        spare.extend(
+                            descriptor
+                                .and_then(|file| KeptDescriptor::take(file, keep, path))
+                                .map(|kept| (i, kept)),
+                        );
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if nothing_new {
+                busy.remove(path);
+            }
             self.note_waiting(path, &outcome, found, &mut waits);
             if admitted {
                 admitted_files.insert(path.clone());
@@ -6077,7 +6514,7 @@ impl SourceAdapter for FileSource {
                 outcome,
                 PassOutcome::Deferred | PassOutcome::SkippedUnchanged(_)
             );
-            if drained || !nothing_to_apply {
+            if !drained.is_empty() || !nothing_to_apply {
                 let outcome = KeptOutcome {
                     start,
                     outcome,
@@ -6134,6 +6571,13 @@ impl SourceAdapter for FileSource {
         // source order. The caller sees one outcome per source, however the
         // pass got there: an empty one for each that gave no records.
         kept.sort_unstable_by_key(|(i, _)| *i);
+        for (i, descriptor) in spare {
+            let at = kept.binary_search_by_key(&i, |(i, _)| *i);
+            if let Ok(PassOutcome::Read(Ok(slice))) = at.map(|at| &mut kept[at].1.outcome) {
+                slice.descriptor = Some(descriptor);
+            }
+        }
+        self.pending = busy;
         let mut kept = kept.into_iter().peekable();
         for (source_index, source) in sources.iter().enumerate() {
             let mut result = Ok(Vec::new());
@@ -6144,7 +6588,7 @@ impl SourceAdapter for FileSource {
                     outcome,
                     drained,
                 } = *read;
-                result = self.apply_outcome(path, start, outcome, drained);
+                result = self.apply_outcome(path, start, outcome, &drained);
                 if let Ok(reads) = &mut result {
                     self.read_on_after_cuts(path, reads, max_records, max_bytes, &mut room)
                         .await;
@@ -6163,8 +6607,10 @@ impl SourceAdapter for FileSource {
                 result,
             });
         }
+        self.pending.clear();
         // Only applying an outcome asks for it, and it names every file.
         self.holders = None;
+        self.report_unheld();
         // The reads overlapped, so the pass's wall-clock is one shared bucket
         // (splitting per source would double-count it): productive if ANY file
         // yielded, else failed if ANY file errored, else empty. File reads
@@ -6198,6 +6644,14 @@ impl SourceAdapter for FileSource {
                 "file adapter given non-file marker".into(),
             ));
         };
+        // A file that left the path, read on through its descriptor. Its
+        // windows are not the cursor's, even where their offsets agree, once
+        // the cursor is on another file.
+        let read_on = marker_inode.is_some_and(|inode| self.follows(path, inode));
+        let cursor_of = self
+            .cursors
+            .get(path)
+            .and_then(|cursor| cursor.seen.as_ref()?.inode);
         // Whatever the cursor makes of it below, these bytes of that file are
         // archived: a descriptor kept to re-read them can be let go (#621) -
         // if it still reaches the content they were read from.
@@ -6220,12 +6674,12 @@ impl SourceAdapter for FileSource {
             Self::probe_with_tail(Path::new(path), *end_byte, marker_tail.as_ref());
         // The length test cannot see a truncation that has since regrown past
         // this range; the record of which generation it was read in can.
-        let generation = self
-            .cursors
-            .entry(path.clone())
-            .or_default()
-            .generations
-            .settle(*start_byte, *end_byte);
+        let generations = &mut self.cursors.entry(path.clone()).or_default().generations;
+        let generation = if read_on && cursor_of != *marker_inode {
+            continuity::Settled::Stale
+        } else {
+            generations.settle(*start_byte, *end_byte)
+        };
         let still_current = generation != continuity::Settled::Stale
             && continuity::commit_is_current(
                 *marker_inode,
@@ -6237,6 +6691,9 @@ impl SourceAdapter for FileSource {
             )
             && continuity::tail_is_current(marker_tail.as_ref(), &current_tail);
         if still_current {
+            if generation == continuity::Settled::Unknown {
+                self.keep_file_left(path, *marker_inode);
+            }
             let c = self.cursors.entry(path.clone()).or_default();
             // A range this process has already committed past, in this file,
             // is superseded (#624): it is archived, and so is everything up
@@ -6342,6 +6799,14 @@ impl SourceAdapter for FileSource {
                 });
             }
             tracing::info!(path, end_byte, "file source progress committed");
+        } else if read_on {
+            tracing::info!(
+                path,
+                inode = *marker_inode,
+                end_byte,
+                "committed a batch of a file that was renamed or removed while it was read; the \
+                 read position is that of the file now at the path"
+            );
         } else {
             tracing::warn!(
                 path,
@@ -6349,6 +6814,10 @@ impl SourceAdapter for FileSource {
                 "committed batch belongs to a file that was rotated or truncated since it was read; \
                  the archive has it, the read position is left on the current file"
             );
+            // No in-process record: recovery, before the first read.
+            if generation == continuity::Settled::Unknown && current_inode != *marker_inode {
+                self.recovered_of_departed(marker);
+            }
         }
 
         if self.delete_after_commit {
@@ -6600,6 +7069,7 @@ impl SourceAdapter for FileSource {
                 );
                 return Ok(());
             }
+            self.note_refused(path, *marker_inode, *start_byte);
             return Err(refusal);
         }
         let c = self.cursors.entry(path.clone()).or_default();
@@ -6643,7 +7113,8 @@ impl SourceAdapter for FileSource {
             .filter(|rotated| {
                 marker_content
                     .as_ref()
-                    .is_none_or(|marker| rotated.held.content.same_content(marker) != Some(false))
+                    .zip(rotated.held.content.as_ref())
+                    .is_none_or(|(marker, held)| held.same_content(marker) != Some(false))
             })
             .find_map(|rotated| rotated.replay)
         {
@@ -6785,7 +7256,19 @@ impl SourceAdapter for FileSource {
                 else {
                     return false;
                 };
-                if self.whole_file || path != end_path || end_byte <= start_byte {
+                if path != end_path || end_byte <= start_byte {
+                    return false;
+                }
+                // What was handed out of a file found where it was rotated to
+                // is known only from here.
+                for rotated in self
+                    .rotated
+                    .iter_mut()
+                    .filter(|rotated| rotated.path == *path && Some(rotated.held.inode) == *inode)
+                {
+                    rotated.held.read_end = rotated.held.read_end.max(*end_byte);
+                }
+                if self.whole_file {
                     return false;
                 }
                 let cuts = self.cuts.entry(path.clone()).or_default();
@@ -6826,6 +7309,9 @@ fn inode_of(md: &std::fs::Metadata) -> Option<u64> {
     }
 }
 
+mod follow;
+#[cfg(all(test, unix))]
+mod follow_tests;
 #[cfg(all(test, unix))]
 mod pass_as_it_was;
 #[cfg(all(test, unix))]
@@ -10763,8 +11249,16 @@ mod tests {
             Path::new(&rotated).exists(),
             "the rotated file is not this adapter's to delete"
         );
+        assert!(fs.held.is_empty(), "the deleted file is let go");
+        assert_eq!(
+            fs.rotated.len(),
+            1,
+            "the rotated one may still be written to"
+        );
+        fs.linger = Duration::ZERO;
+        assert!(read_all_one(&mut fs, &path).await.is_empty());
         assert!(
-            fs.held.is_empty() && fs.rotated.is_empty(),
+            fs.rotated.is_empty(),
             "no descriptor outlives what it was kept for"
         );
     }
@@ -11023,7 +11517,8 @@ mod tests {
 
     /// #621: the descriptors are bounded. Past the limit a file is not held,
     /// and a rotated file's descriptor with no re-read in progress is closed
-    /// once unused for the hold time - after which a range of a rotated file
+    /// once the file is no longer looked at for new lines and unused for the
+    /// hold time - after which a range of a rotated file
     /// that is gone cannot be re-read, and is refused as before.
     #[cfg(unix)]
     #[tokio::test]
@@ -11061,10 +11556,14 @@ mod tests {
         std::fs::write(&a, "a 2\n").unwrap();
         let mut fs = FileSource::new(vec![a.clone()], TelemetryFormat::Raw, false)
             .with_hold_limits(8, Duration::ZERO);
+        fs.linger = Duration::ZERO;
         let start = read_one(&mut fs, &a).await[0].progress_start.clone();
         rotate_away(&a);
         assert_eq!(lines(&read_one(&mut fs, &a).await), ["new 1"]);
         assert_eq!(fs.rotated.len(), 1, "kept: its range is not committed");
+        fs.read_batch_candidates(&src(&a), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
         let err = fs.replay_from_marker(&start).await.unwrap_err().to_string();
         assert!(err.contains("identity changed"), "{err}");
         assert!(fs.rotated.is_empty() && fs.held.len() <= 1);
@@ -11367,6 +11866,9 @@ mod tests {
             .unwrap();
         before.commit_progress(&read[0].progress_end).await.unwrap();
         assert!(std::path::Path::new(&path).exists(), "kept: not quiet yet");
+        // A restart closes the previous engine's follow descriptor. Leaving
+        // it open would correctly prevent the next engine's write lease.
+        drop(before);
         let ProgressMarker::File {
             inode,
             end_byte,
@@ -11406,6 +11908,8 @@ mod tests {
             std::path::Path::new(&path).exists(),
             "a seed without the first page cannot prove this is the file it archived"
         );
+        // It holds the file open, as another engine on the same files would.
+        drop(legacy);
         let reads = after
             .read_batch_candidates(&src(&path), 100, 1 << 20, Duration::ZERO)
             .await
@@ -13249,7 +13753,9 @@ mod tests {
             .write_all(b"late\n")
             .unwrap();
 
-        // After the restart: a fresh adapter on the same patterns.
+        // After the restart: a fresh adapter on the same patterns. The
+        // descriptors of the one before went with its process.
+        drop(fs);
         let mut fs = FileSource::new(vec![pattern], TelemetryFormat::Raw, true)
             .with_delete_quiet_period(Duration::ZERO);
         let found = fs.discover_sources().await.unwrap();
@@ -14428,7 +14934,7 @@ mod tests {
 
     /// The events a scope emits: `(level, message)`.
     #[derive(Clone, Default)]
-    struct Events(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+    pub(super) struct Events(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
 
     struct Message(String);
 
@@ -14463,14 +14969,20 @@ mod tests {
 
     impl Events {
         /// Record this thread's events until the guard is dropped.
-        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
             let events = Self::default();
             let guard = tracing::subscriber::set_default(events.clone());
             (events, guard)
         }
 
+        /// Every event so far, with its level.
+        #[cfg(unix)]
+        pub(super) fn all(&self) -> Vec<(tracing::Level, String)> {
+            self.0.lock().unwrap().clone()
+        }
+
         /// The levels of the events whose message contains `needle`.
-        fn levels(&self, needle: &str) -> Vec<tracing::Level> {
+        pub(super) fn levels(&self, needle: &str) -> Vec<tracing::Level> {
             self.0
                 .lock()
                 .unwrap()
@@ -14886,14 +15398,39 @@ mod tests {
 
     #[cfg(unix)]
     fn rotated_file(path: &str, held: HeldFile, replaying: bool) -> RotatedFile {
-        RotatedFile {
-            path: path.to_owned(),
-            held,
-            replay: replaying.then_some(Replay {
-                read_byte: 0,
-                drained: false,
-            }),
+        let replay = replaying.then_some(Replay {
+            read_byte: 0,
+            drained: false,
+        });
+        RotatedFile::new(path, held, replay)
+    }
+
+    /// One path yielding its turn must leave the order of other paths
+    /// unchanged, including when a bounded pass starts in the middle.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turn_is_given_only_within_the_same_paths_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
+        for (path, name, ended) in [
+            ("/a", "first", true),
+            ("/b", "other", false),
+            ("/a", "late", true),
+            ("/a", "unread", false),
+        ] {
+            let held = held_on(dir.path(), name, 8, 0);
+            let mut file = rotated_file(path, held, true).followed(0);
+            let follow = file.follow.as_mut().unwrap();
+            follow.ended = ended;
+            follow.yields = ended;
+            fs.rotated.push(file);
         }
+        let inodes = |fs: &FileSource| fs.rotated.iter().map(|r| r.held.inode).collect::<Vec<_>>();
+        let before = inodes(&fs);
+        let job = fs.read_job("/a");
+        assert_eq!(job.rotated.len(), 1);
+        assert_eq!(job.rotated[0].inode, before[3]);
+        assert_eq!(inodes(&fs), [before[3], before[1], before[2], before[0]]);
     }
 
     /// A rotated file's descriptor is kept an hour unused, by default.
@@ -14944,29 +15481,43 @@ mod tests {
     }
 
     /// A read restarted on a rotated-away file's successor: its descriptor is
-    /// kept for the ranges not archived yet, and for a range already handed
-    /// back to be read again - and closed when nothing waits on it.
+    /// kept for the ranges not archived yet, for a range already handed back to
+    /// be read again, and for what was written to it after its last read. Under
+    /// a name a source pattern matches it is read there, and the descriptor is
+    /// closed when nothing waits on it.
     #[cfg(unix)]
     #[test]
-    fn a_rotation_keeps_the_descriptor_only_while_a_range_of_it_is_unarchived() {
+    fn a_rotation_keeps_the_descriptor_unless_the_file_is_listed_and_archived() {
         let dir = tempfile::tempdir().unwrap();
         let rotation = Discontinuity::Rotated { from: 1, to: 2 };
-        let retire = |read_end: u64, committed: u64, read_byte_before: u64, why: Discontinuity| {
+        let retire_as = |listed: bool, read_end, committed, read_byte_before, why| {
             let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
-            fs.held.insert(
-                "/a".to_owned(),
-                held_on(dir.path(), "a", read_end, committed),
-            );
+            let held = held_on(dir.path(), "a", read_end, committed);
+            if listed {
+                fs.left_for_listed.insert(("/a".to_owned(), held.inode));
+            }
+            fs.held.insert("/a".to_owned(), held);
             fs.retire_held("/a", read_byte_before, why);
             assert!(fs.held.is_empty(), "the path no longer holds it");
             fs.rotated
+        };
+        let retire = |read_end: u64, committed: u64, read_byte_before: u64, why: Discontinuity| {
+            retire_as(false, read_end, committed, read_byte_before, why)
         };
         // Read to 8, none archived, the cursor not rewound: kept, no re-read.
         let kept = retire(8, 0, 8, rotation);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].replay, None);
-        // Everything archived and nothing rewound: closed.
-        assert!(retire(8, 8, 8, rotation).is_empty());
+        assert_eq!(kept[0].follow.as_ref().map(|follow| follow.from), Some(8));
+        // Everything archived and nothing rewound: kept to read on from there,
+        // but not under a name that is a source.
+        let kept = retire(8, 8, 8, rotation);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].follow.as_ref().map(|follow| follow.from), Some(8));
+        assert!(retire_as(true, 8, 8, 8, rotation).is_empty());
+        let kept = retire_as(true, 8, 0, 8, rotation);
+        assert_eq!(kept.len(), 1, "a range of it can still fail");
+        assert!(kept[0].follow.is_none(), "it is read under its new name");
         // Archived, but the cursor was rewound into it before the rotation:
         // the re-read was promised, so it starts - above what is committed.
         let rewound = retire(8, 6, 4, rotation);
@@ -14993,11 +15544,12 @@ mod tests {
     }
 
     /// `hold` after a read that handed out nothing (end at start): the
-    /// descriptor of that file is let go once nothing is outstanding on it,
-    /// and only that file's.
+    /// descriptor held stays, also when all that was read is archived - what
+    /// is written next is not. One is taken for a file not held yet, while
+    /// there is room without closing another.
     #[cfg(unix)]
     #[test]
-    fn an_empty_read_releases_the_held_descriptor_only_when_nothing_is_outstanding() {
+    fn an_empty_read_keeps_the_held_descriptor_and_takes_one_while_there_is_room() {
         let dir = tempfile::tempdir().unwrap();
         let held = held_on(dir.path(), "a", 8, 8);
         let identity = |inode| FileIdentity {
@@ -15014,7 +15566,7 @@ mod tests {
             fs.hold("/a", None, &identity(read_inode), 8, 8);
             fs.held.len()
         };
-        assert_eq!(run(held_on(dir.path(), "a", 8, 8), inode), 0, "archived");
+        assert_eq!(run(held_on(dir.path(), "a", 8, 8), inode), 1, "archived");
         assert_eq!(
             run(held_on(dir.path(), "a", 8, 3), inode),
             1,
@@ -15025,6 +15577,16 @@ mod tests {
             1,
             "another file's empty read is not this one's"
         );
+        for (max_held, held) in [(1, 1), (0, 0)] {
+            let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false)
+                .with_hold_limits(max_held, Duration::from_secs(3600));
+            let given = || Some(std::fs::File::open(dir.path().join("a")).unwrap());
+            fs.hold("/a", given(), &identity(inode), 8, 8);
+            assert_eq!(fs.held.len(), held, "room for {max_held}");
+            fs.hold("/b", given(), &identity(inode), 8, 8);
+            assert_eq!(fs.held.len(), held, "none is closed for it");
+            assert!(!fs.held.contains_key("/b"));
+        }
     }
 
     /// `hold` after a read that handed a range out: the descriptor already
@@ -15171,14 +15733,12 @@ mod tests {
         fs.rotated.push(rotated_file("/a", other_inode, true));
         let mut drained = held_on(dir.path(), "drained", 8, 0);
         drained.inode = inode;
-        fs.rotated.push(RotatedFile {
-            path: "/a".to_owned(),
-            held: drained,
-            replay: Some(Replay {
-                read_byte: 3,
-                drained: true,
-            }),
-        });
+        let at_its_end = Replay {
+            read_byte: 3,
+            drained: true,
+        };
+        fs.rotated
+            .push(RotatedFile::new("/a", drained, Some(at_its_end)));
         fs.rotated.push(rotated_file("/a", target, true));
         for entry in &mut fs.rotated[..3] {
             entry.held.read_end = 0;
@@ -15330,11 +15890,12 @@ mod tests {
         let content = ContentFingerprint::of(text.as_bytes()).unwrap();
         let read =
             |min_len: u64, start: u64, inode: u64, content: &ContentFingerprint| RotatedRead {
-                file: std::fs::File::open(&path).unwrap(),
+                file: tokio::fs::File::from_std(std::fs::File::open(&path).unwrap()),
                 inode,
-                content: content.clone(),
+                content: Some(content.clone()),
                 min_len,
                 tail: None,
+                cut: None,
                 start,
             };
         let reread = |read: RotatedRead| async move {
@@ -16046,7 +16607,7 @@ mod tests {
     #[cfg(unix)]
     async fn due_after(path: &str, swap: impl FnOnce()) -> DeleteJob {
         let quiet = Duration::from_millis(20);
-        let fs = committed(path, quiet).await;
+        let mut fs = committed(path, quiet).await;
         swap();
         std::thread::sleep(quiet * 2);
         fs.due_delete(path).expect("the delete is due")
@@ -16293,14 +16854,11 @@ mod tests {
             if let Some(inode) = inode {
                 held.inode = inode;
             }
-            fs.rotated.push(RotatedFile {
-                path: path.to_owned(),
-                held,
-                replay: Some(Replay {
-                    read_byte,
-                    drained: false,
-                }),
-            });
+            let replay = Replay {
+                read_byte,
+                drained: false,
+            };
+            fs.rotated.push(RotatedFile::new(path, held, Some(replay)));
         };
         // The inode asked for, under another path; another inode, under the
         // path asked for.
@@ -18396,10 +18954,12 @@ mod tests {
 
     /// The first pass after a restart opens every archived file, since a
     /// seeded cursor has no mtime to skip it by, and finds nothing new in
-    /// them. None of their descriptors outlives its read.
+    /// them. It keeps a descriptor on as many as the source may hold, in case
+    /// they are renamed, and none of the others outlives its read. The next
+    /// passes keep the same ones, but for the places reads need.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn an_idle_restart_keeps_no_descriptor_open() {
+    async fn an_idle_restart_keeps_no_more_descriptors_open_than_may_be_held() {
         let dir = tempfile::tempdir().unwrap();
         let paths = many_files(dir.path(), "a", 400);
         let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
@@ -18409,10 +18969,17 @@ mod tests {
         let counts = count_after_reads(&mut fs, dir.path());
         let read = pass_over_all(&mut fs, &paths).await;
         assert!(read.iter().all(Vec::is_empty), "nothing new in any file");
-        assert_eq!(
-            *counts.lock().unwrap(),
-            vec![0],
-            "descriptors open on the 400 archived files when the pass's reads were done"
+        for _ in 0..3 {
+            pass_over_all(&mut fs, &paths).await;
+        }
+        let kept = rotated::MAX_HELD_FILES - FILE_READ_CONCURRENCY;
+        let counts = counts.lock().unwrap();
+        assert!(
+            counts
+                .iter()
+                .all(|open| (kept..=rotated::MAX_HELD_FILES).contains(open)),
+            "descriptors open on the 400 archived files when each pass's reads were done: \
+             {counts:?}"
         );
     }
 
@@ -18554,7 +19121,9 @@ mod tests {
         }
         assert_eq!(many_files(dir.path(), "a", limit), paths);
         let rotated: Vec<String> = paths.clone();
-        paths.extend(many_files(dir.path(), "b", 40));
+        // Before and after them: the order of the reads must not matter.
+        paths.splice(0..0, many_files(dir.path(), "b", 20));
+        paths.extend(many_files(dir.path(), "c", 20));
         let read = pass_over_all(&mut fs, &paths).await;
         assert!(read.iter().all(|lines| lines.len() == 1), "every file read");
         for path in &rotated {

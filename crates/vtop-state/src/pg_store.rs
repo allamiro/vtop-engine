@@ -276,6 +276,9 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
     let tail: Option<String> = r.get("tail");
     let ctime: Option<String> = r.get("ctime");
     let prefix: Option<String> = r.get("prefix");
+    let records: Option<i64> = r.get("records");
+    let read_from: Option<i64> = r.get("read_from");
+    let beside_failed: Option<bool> = r.get("beside_failed");
     Some(CommittedCursor {
         path: path?,
         inode: inode.and_then(|i| i.parse().ok()),
@@ -292,6 +295,9 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
         prefix_digest: prefix
             .as_deref()
             .and_then(crate::models::parse_prefix_digest),
+        batch_records: records.and_then(|n| n.try_into().ok()),
+        read_from: read_from.and_then(|at| at.try_into().ok()),
+        beside_failed: beside_failed == Some(true),
         // No order but `created_at` is kept here (#714).
         passed_over: None,
     })
@@ -969,17 +975,31 @@ impl StateStore for PgStateStore {
                         progress_end_json::jsonb ->> 'mtime' AS mtime, \
                         progress_end_json::jsonb ->> 'ctime' AS ctime, \
                         progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
+                        record_count AS records, \
+                        (progress_end_json::jsonb ->> 'start_byte')::bigint AS read_from, \
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, ROW_NUMBER() OVER ( \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, read_from, ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
+             ), again AS ( \
+                 SELECT progress_end_json::jsonb ->> 'path' AS path, \
+                        progress_end_json::jsonb ->> 'inode' AS inode, \
+                        (progress_end_json::jsonb ->> 'end_byte')::bigint AS end_byte \
+                 FROM batches WHERE state IN ($3, $4, $5) AND source_type = $2 \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix FROM latest WHERE rn = 1",
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, read_from, \
+                    ((path, inode, end_byte) IN (SELECT path, inode, end_byte FROM again) \
+                     OR (path, inode, read_from) IN (SELECT path, inode, end_byte FROM again)) \
+                        AS beside_failed \
+             FROM latest WHERE rn = 1",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
+        .bind(BatchState::Failed.as_str())
+        .bind(BatchState::ReplayRequired.as_str())
+        .bind(BatchState::Superseded.as_str())
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
@@ -1017,19 +1037,33 @@ impl StateStore for PgStateStore {
                         progress_end_json::jsonb ->> 'mtime' AS mtime, \
                         progress_end_json::jsonb ->> 'ctime' AS ctime, \
                         progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
+                        record_count AS records, \
+                        (progress_end_json::jsonb ->> 'start_byte')::bigint AS read_from, \
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, read_from, \
                         created_at, batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path, inode ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
+             ), again AS ( \
+                 SELECT progress_end_json::jsonb ->> 'path' AS path, \
+                        progress_end_json::jsonb ->> 'inode' AS inode, \
+                        (progress_end_json::jsonb ->> 'end_byte')::bigint AS end_byte \
+                 FROM batches WHERE state IN ($3, $4, $5) AND source_type = $2 \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix FROM latest \
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, read_from, \
+                    ((path, inode, end_byte) IN (SELECT path, inode, end_byte FROM again) \
+                     OR (path, inode, read_from) IN (SELECT path, inode, end_byte FROM again)) \
+                        AS beside_failed \
+             FROM latest \
              WHERE rn = 1 ORDER BY path, created_at DESC, batch_id DESC",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
+        .bind(BatchState::Failed.as_str())
+        .bind(BatchState::ReplayRequired.as_str())
+        .bind(BatchState::Superseded.as_str())
         .fetch(&self.pool);
         // A path's rows are together (`ORDER BY path`). One that cannot be
         // read as a cursor is passed over.
