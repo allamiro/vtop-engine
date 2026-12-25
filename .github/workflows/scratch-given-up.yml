@@ -1,0 +1,29 @@
+name: given-up range (throwaway)
+on:
+  push:
+    branches: ["scratch/given-up-range-*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  quick:
+    name: it builds, and the tests of the parts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo check -p vtop-adapters -p vtop-state --all-targets --locked
+      - id: check
+        run: cargo check -p vtop-cli --no-default-features --features postgres,failpoints --all-targets --locked
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo fmt --all --check
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo clippy -p vtop-adapters -p vtop-state -p vtop-cli --no-default-features --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-cli --no-default-features --features failpoints --lib --locked --no-fail-fast -- source_matrix
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-adapters --lib --locked --no-fail-fast
