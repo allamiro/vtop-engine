@@ -404,6 +404,10 @@ jobs:
             leg: vtop-adapters-follow-2
             shard: 2/3
             files: crates/vtop-adapters/src/file_source/follow.rs
+          # Copies of what a file held before. Report only, as above.
+          - package: vtop-adapters
+            leg: vtop-adapters-replaced
+            files: crates/vtop-adapters/src/file_source/archived.rs crates/vtop-adapters/src/file_source/replaced.rs
           # The other two sources. Report only: neither has a gate yet, and
           # what the Kafka source does against a broker is tested in ci.yml's
           # kafka-integration job, not here. Without its feature the Kafka

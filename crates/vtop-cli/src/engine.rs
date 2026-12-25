@@ -20,7 +20,9 @@ use chrono::Utc;
 use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
-use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, LostWhileLeft, PassLimit};
+use vtop_adapters::file_source::{
+    ArchivedEnd, CommittedFile, LedgerRow, LedgerRows, LostWhileLeft, PassLimit, ReplacedContent,
+};
 use vtop_adapters::warn_limit::{Said, WarnLimiter};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
@@ -8073,7 +8075,27 @@ impl Engine {
                         Ok(())
                     })
                     .await?;
-                (_, wanted) = fs.recognise(&picked).await;
+                let mut rows = picked.ledger_rows(fs);
+                read_ledger_rows(self.store.as_ref(), &mut rows).await?;
+                (_, wanted) = fs.recognise(&picked, &rows).await;
+            }
+            // A copy whose original has archived new content since: the row
+            // that proves it is behind the original's newest one.
+            if let Some(mut wanted) = fs.wanted_contents() {
+                let keep = &mut |content: vtop_state::ReplacedContent| {
+                    wanted.keep(ReplacedContent {
+                        batch_id: content.batch_id,
+                        row: committed_file(content.cursor),
+                        replaced_at: content.replaced_at,
+                    });
+                    Ok(())
+                };
+                self.store
+                    .for_each_replaced_content(SourceType::File, keep)
+                    .await?;
+                let mut rows = wanted.ledger_rows(fs);
+                read_ledger_rows(self.store.as_ref(), &mut rows).await?;
+                fs.recognise_replaced(wanted, &rows).await;
             }
         }
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
@@ -9563,6 +9585,29 @@ fn read_to_the_end(
         return false;
     }
     records < batching.max_records as u64 && size.saturating_sub(from) <= batching.max_bytes as u64
+}
+
+/// Read the rows of the files that `rows` asks for.
+async fn read_ledger_rows(store: &dyn StateStore, rows: &mut LedgerRows) -> Result<(), VtopError> {
+    let paths = rows.paths();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let keep = &mut |row: vtop_state::FileRange| {
+        let of_it = LedgerRow {
+            inode: row.inode,
+            start_byte: row.start_byte,
+            end_byte: row.end_byte,
+            committed: row.committed,
+            content: row.content_fingerprint,
+            prefix: row.prefix_digest,
+        };
+        rows.keep(&row.path, &row.batch_id, of_it);
+        Ok(())
+    };
+    store
+        .for_each_file_range(SourceType::File, &paths, keep)
+        .await
 }
 
 /// What the file source looks for a renamed or copied file in (#748).
@@ -13908,6 +13953,464 @@ mod tests {
         got
     }
 
+    /// A database of its own on the server `VTOP_TEST_POSTGRES` names, whose
+    /// role may create one.
+    #[cfg(all(unix, feature = "postgres"))]
+    async fn postgres_ledger(
+        admin: &str,
+        name: &str,
+        dir: &std::path::Path,
+    ) -> vtop_core::config::StateStoreConfig {
+        use std::os::unix::fs::PermissionsExt;
+        vtop_state::migrate_state_store(admin).await.unwrap();
+        let on = vtop_state::PgStateStore::connect(admin).await.unwrap();
+        for sql in [
+            format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+            format!("CREATE DATABASE {name}"),
+        ] {
+            let sql: &'static str = Box::leak(sql.into_boxed_str());
+            on.execute_raw(sql).await.unwrap();
+        }
+        let url = format!("{}/{name}", admin.rsplit_once('/').unwrap().0);
+        vtop_state::migrate_state_store(&url).await.unwrap();
+        // The engine takes such a URL only from a secret reference.
+        let file = dir.join("state-store-url");
+        std::fs::write(&file, &url).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        vtop_core::config::StateStoreConfig::File(vtop_core::config::StateStoreFileRef {
+            file: file.display().to_string(),
+        })
+    }
+
+    /// Lines of `app.log` are read as they are written, two to a batch, and
+    /// that is copied to `app.log.1` and truncated. A digest in a committed row
+    /// says that the bytes below its end were read, not that they were archived.
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Copied {
+        /// Everything was archived.
+        Healthy,
+        /// The batch [40, 80) failed, and the range is only in the copy. The
+        /// next start matches the copy.
+        BeforeTheReRead,
+        /// The same, and that start is stopped when the copy's first batch has
+        /// failed: the one after it has to find the range as well.
+        AndTheCopyFails,
+        /// [0, 40) failed, but was archived before the stop. Its failed row is
+        /// still in the ledger.
+        AfterTheReRead,
+        /// The same with [40, 80): a file read again from another byte than 0
+        /// has no digest to prove a copy by.
+        AfterAReReadFromAbove,
+        /// Before `app.log` was truncated and began anew it held other lines,
+        /// of which [0, 40) was archived. Of the new ones, [0, 40) failed, and
+        /// is only in the copy.
+        OverOtherLines,
+        /// The same, but both began with the same two lines.
+        OverTheSameLines,
+        /// [40, 80) failed and could not be handed back, as `app.log` could
+        /// not be opened then. No row was written for the batch.
+        WithoutARow,
+        /// The same with a row, which a start retired as SUPERSEDED: more of
+        /// `app.log` was archived since.
+        Superseded,
+    }
+
+    #[cfg(unix)]
+    impl Copied {
+        /// `app.log` cannot be opened when the range is to be read again, and
+        /// the engine has no descriptor of it.
+        fn unreadable(self) -> bool {
+            matches!(self, Self::WithoutARow | Self::Superseded)
+        }
+
+        /// Copied and truncated before the range is read again, not after the
+        /// stop.
+        fn at_once(self) -> bool {
+            use Copied::*;
+            matches!(
+                self,
+                BeforeTheReRead | AndTheCopyFails | OverOtherLines | OverTheSameLines
+            )
+        }
+
+        /// The batch whose object is refused.
+        fn fails(self) -> Option<&'static str> {
+            use Copied::*;
+            match self {
+                Healthy | WithoutARow => None,
+                AfterTheReRead | OverOtherLines | OverTheSameLines => Some("b0-40"),
+                _ => Some("b40-80"),
+            }
+        }
+
+        /// Where the copy is read from.
+        fn resumes_at(self) -> i128 {
+            use Copied::*;
+            match self {
+                Healthy | AfterTheReRead => 100,
+                AfterAReReadFromAbove | OverOtherLines | OverTheSameLines => 0,
+                _ => 40,
+            }
+        }
+
+        /// The bytes of what `app.log` held last that are not archived from it.
+        fn lost(self) -> Vec<i128> {
+            let lost = match self.fails() {
+                _ if !self.at_once() && !self.unreadable() => 0..0,
+                // [40, 80) was read before the failure and waits for it.
+                Some("b0-40") => 0..80,
+                _ => 40..80,
+            };
+            lost.collect()
+        }
+
+        /// What the coverage audit names as lost. It takes the same first lines
+        /// for the same file.
+        fn hole(self) -> Vec<(u64, u64)> {
+            use Copied::*;
+            match self {
+                Healthy | AfterTheReRead | AfterAReReadFromAbove | OverTheSameLines => vec![],
+                OverOtherLines => vec![(0, 40)],
+                _ => vec![(40, 80)],
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn a_copy_over_a_lost_range(
+        postgres: Option<&str>,
+        whole: bool,
+        copied: Copied,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let case = format!("whole files: {whole}, {copied:?}");
+        let tenant = format!("copy-gap-{}-{whole}-{copied:?}", postgres.is_some());
+        let tenant = tenant.to_lowercase();
+        assert_eq!(refused_so_far(&tenant), 0);
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("app.log");
+        let others = dir.path().join("others");
+        std::fs::create_dir(&others).unwrap();
+        let input = |of_app_log: &str| {
+            [dir.path().join(of_app_log), others.join("*.log")]
+                .map(|path| path.to_string_lossy().into_owned())
+                .to_vec()
+        };
+        let mut cfg = file_config(
+            dir.path().join("work").to_str().unwrap(),
+            &format!("sqlite://{}", dir.path().join("state.db").display()),
+            input("app.log"),
+            "mock",
+        );
+        #[cfg(feature = "postgres")]
+        if let Some(admin) = postgres {
+            let name = format!("vtop_copy_gap_{whole}_{copied:?}").to_lowercase();
+            cfg.engine.state_store = postgres_ledger(admin, &name, dir.path()).await;
+        }
+        cfg.engine.tenant = tenant.clone();
+        cfg.batching.max_records = 2;
+        cfg.batching.max_batch_age_seconds = 3_600;
+        cfg.sources.file.as_mut().unwrap().whole_file = whole;
+        let start = |cfg: &VtopConfig, store: &Arc<GatedObjects>| {
+            let (cfg, store) = (cfg.clone(), store.clone());
+            async move {
+                let streams = StreamsConfig { streams: vec![] };
+                let mut engine = Engine::new(cfg, streams).await.unwrap();
+                engine.backend = store;
+                engine.recover().await.unwrap();
+                engine
+            }
+        };
+        async fn rows(engine: &Engine) -> Vec<BatchRecord> {
+            let mut rows = engine.store.list_batches().await.unwrap();
+            rows.retain(|row| row.source_name.contains("app.log"));
+            rows
+        }
+        async fn pass(engine: &mut Engine, force: bool) -> Vec<BatchRecord> {
+            let _ = engine.run_source(SourceType::File, force).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            rows(engine).await
+        }
+        let buffered = |engine: &Engine| {
+            let mut all = engine.pending.iter();
+            all.any(|((_, name), lines)| name.ends_with("app.log") && !lines.is_empty())
+        };
+        let failed = |row: &BatchRecord| {
+            matches!(row.state, BatchState::Failed | BatchState::ReplayRequired)
+        };
+        let committed = |rows: &[BatchRecord]| {
+            let rows = rows.iter();
+            rows.filter(|row| row.state == BatchState::SourceCommitted)
+                .map(|row| {
+                    let (start, end) = (&row.progress_start, &row.progress_end);
+                    let range = (start_position(start), end_position(end));
+                    (row.source_name.ends_with(".1"), range.0, range.1)
+                })
+                .collect::<Vec<_>>()
+        };
+        let missing = |ranges: &[(bool, i128, i128)]| {
+            let holds = |byte: i128| {
+                ranges
+                    .iter()
+                    .any(|range| (range.1..range.2).contains(&byte))
+            };
+            (0..100).filter(|byte| !holds(*byte)).collect::<Vec<_>>()
+        };
+        let holes = |rows: Vec<BatchRecord>| {
+            let units = crate::coverage::audit(rows);
+            let holes = units
+                .iter()
+                .flat_map(|unit| unit.failed_holes.iter().chain(&unit.unexplained_holes));
+            holes.map(|hole| (hole.start, hole.end)).collect::<Vec<_>>()
+        };
+        let truncate = || {
+            let original = std::fs::OpenOptions::new().write(true).open(&log);
+            original.unwrap().set_len(0).unwrap();
+        };
+        let copy_and_truncate = || {
+            std::fs::copy(&log, dir.path().join("app.log.1")).unwrap();
+            truncate();
+        };
+        let unreadable = {
+            let log = log.clone();
+            move || {
+                let nobody = std::fs::Permissions::from_mode(0o000);
+                std::fs::set_permissions(&log, nobody).unwrap();
+            }
+        };
+        let write = |text: String| {
+            let mut options = std::fs::OpenOptions::new();
+            let mut file = options.create(true).append(true).open(&log).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        };
+        let line = |n: usize| format!("line {n:04} xxxxxxxxx\n");
+        let store = GatedObjects::new();
+        let mut in_the_original;
+        {
+            let mut engine = start(&cfg, &store).await;
+            if copied.unreadable() {
+                // As many files as the engine keeps a descriptor of, each with
+                // a line that waits for a batch.
+                for n in 0..128 {
+                    std::fs::write(others.join(format!("{n}.log")), "a line\n").unwrap();
+                }
+                let mut tries = 0;
+                while engine.pending.len() < 128 {
+                    pass(&mut engine, false).await;
+                    tries += 1;
+                    assert!(tries < 1_000, "{case}: {} files", engine.pending.len());
+                }
+            }
+            let mut older = Vec::new();
+            if matches!(copied, Copied::OverOtherLines | Copied::OverTheSameLines) {
+                let other = copied == Copied::OverOtherLines;
+                engine.set_seal_clock(|| in_hour(5));
+                for n in 0..2 {
+                    let text = line(n);
+                    write(if other { text.to_uppercase() } else { text });
+                    let mut tries = 0;
+                    while buffered(&engine) != (n == 0) {
+                        pass(&mut engine, false).await;
+                        tries += 1;
+                        assert!(tries < 1_000, "{case}: an older line");
+                    }
+                }
+                let mut tries = 0;
+                while committed(&pass(&mut engine, false).await).is_empty() {
+                    tries += 1;
+                    assert!(tries < 1_000, "{case}: the older lines");
+                }
+                older = rows(&engine).await;
+                assert_eq!(older.len(), 1, "{case}: {older:?}");
+                // Within the hour the same lines are the object that is there.
+                engine.set_seal_clock(|| in_hour(6));
+                truncate();
+                for _ in 0..3 {
+                    pass(&mut engine, false).await;
+                }
+            }
+            let gate = copied.fails().map(|part| {
+                store.refuse_once(part);
+                store.gate(part)
+            });
+            let open_gate = || gate.iter().for_each(|gate| gate.add_permits(1_000_000));
+            for n in 0..5 {
+                let mut want = older.len() + usize::div_ceil(n, 2);
+                if copied == Copied::WithoutARow && n >= 3 {
+                    want -= 1;
+                }
+                if copied == Copied::WithoutARow && n == 3 {
+                    let unreadable = unreadable.clone();
+                    let refused = [LedgerWrite::Insert];
+                    FaultyLedger::install_and(&mut engine, &refused, unreadable).await;
+                }
+                write(line(n));
+                let mut tries = 0;
+                while pass(&mut engine, false).await.len() != want
+                    || buffered(&engine) != (n % 2 == 0)
+                {
+                    tries += 1;
+                    assert!(tries < 1_000, "{case}: line {n} was not read");
+                }
+                if copied.unreadable() && n == 3 {
+                    unreadable();
+                    if std::fs::File::open(&log).is_ok() {
+                        eprintln!("{case}: skipped, root opens every file");
+                        return Ok(());
+                    }
+                    open_gate();
+                    let mut tries = 0;
+                    while refused_so_far(&tenant) == 0 {
+                        pass(&mut engine, false).await;
+                        tries += 1;
+                        assert!(tries < 1_000, "{case}: the range was handed back");
+                    }
+                    let readable = std::fs::Permissions::from_mode(0o644);
+                    std::fs::set_permissions(&log, readable).unwrap();
+                }
+            }
+            if copied.at_once() {
+                copy_and_truncate();
+            }
+            open_gate();
+            // Until the engine has acted on the failure, before anything
+            // buffered above the range is sealed.
+            let mut tries = 0;
+            while pass(&mut engine, false).await.iter().any(failed) != copied.fails().is_some()
+                || engine.inflight.values().any(|queue| !queue.is_empty())
+            {
+                tries += 1;
+                assert!(tries < 1_000, "{case}: the batch has not failed");
+            }
+            for _ in 0..100 {
+                pass(&mut engine, true).await;
+            }
+            let all = rows(&engine).await;
+            let mut of_these = all.clone();
+            of_these.retain(|row| older.iter().all(|old| old.batch_id != row.batch_id));
+            let ranges = committed(&of_these);
+            assert_eq!(missing(&ranges), copied.lost(), "{case}: {ranges:?}");
+            assert_eq!(holes(all), copied.hole(), "{case}: before the copy");
+            let refused = u64::from(!copied.lost().is_empty());
+            assert_eq!(refused_so_far(&tenant), refused, "{case}");
+            in_the_original = ranges;
+        }
+        if copied == Copied::Superseded {
+            let engine = start(&cfg, &store).await;
+            let rows = rows(&engine).await;
+            let retired = rows
+                .iter()
+                .filter(|row| row.state == BatchState::Superseded);
+            assert_eq!((retired.count(), rows.len()), (1, 3), "{case}: {rows:?}");
+        }
+        if !copied.at_once() {
+            copy_and_truncate();
+        }
+        cfg.sources.file.as_mut().unwrap().paths = input("app.log*");
+        let mut stops = 0;
+        if copied == Copied::AndTheCopyFails {
+            let mut engine = start(&cfg, &store).await;
+            store.refuse_once("");
+            let of_the_copy = |row: &BatchRecord| row.source_name.ends_with(".1") && failed(row);
+            for _ in 0..100 {
+                if pass(&mut engine, true).await.iter().any(of_the_copy) {
+                    stops = 1;
+                    break;
+                }
+            }
+        }
+        store.refused.lock().unwrap().clear();
+        let mut engine = start(&cfg, &store).await;
+        for _ in 0..100 {
+            pass(&mut engine, true).await;
+        }
+        let rows = rows(&engine).await;
+        let mut copy = committed(&rows);
+        copy.retain(|(of_the_copy, ..)| *of_the_copy);
+        in_the_original.extend(&copy);
+        if let [first, .., last] = missing(&in_the_original)[..] {
+            return Err(format!(
+                "{case}: bytes {first} to {last} are in no committed batch: {in_the_original:?}"
+            ));
+        }
+        // The price: what is archived above the range is archived again.
+        let from = copy.iter().map(|range| range.1).min().unwrap_or(100);
+        if from != copied.resumes_at() {
+            return Err(format!(
+                "{case}: the copy was read from byte {from}: {copy:?}"
+            ));
+        }
+        let bytes: i128 = copy.iter().map(|range| range.2 - range.1).sum();
+        assert_eq!(bytes, 100 - from, "{case}: {copy:?}");
+        // A failed row stays: the audit judges each file by itself, and each
+        // start says that the range is lost.
+        assert_eq!(holes(rows), copied.hole(), "{case}: with the copy archived");
+        let failed_again = u64::from(copied == Copied::AndTheCopyFails);
+        assert_eq!(stops, failed_again, "{case}: the copy's first batch");
+        let row_stays = copied.fails().is_some() && copied != Copied::Superseded;
+        let refused = u64::from(!copied.lost().is_empty()) + stops + u64::from(row_stays);
+        assert_eq!(refused_so_far(&tenant), refused, "{case}");
+        Ok(())
+    }
+
+    /// v0.12.0 to v0.12.13 resumed the copy at the end of the newest committed
+    /// row, and the failed range, which only the copy still held, was never
+    /// archived.
+    #[cfg(unix)]
+    async fn no_copy_is_resumed_above_a_lost_range(postgres: Option<&str>, whole: bool) {
+        use Copied::*;
+        let mut lost = Vec::new();
+        for copied in [
+            Healthy,
+            BeforeTheReRead,
+            AndTheCopyFails,
+            AfterTheReRead,
+            AfterAReReadFromAbove,
+            OverOtherLines,
+            OverTheSameLines,
+            WithoutARow,
+            Superseded,
+        ] {
+            // The engine holds 128 descriptors in these, half of what a process
+            // may have open on macOS.
+            if copied.unreadable() && !cfg!(target_os = "linux") {
+                continue;
+            }
+            let archived = a_copy_over_a_lost_range(postgres, whole, copied).await;
+            lost.extend(archived.err());
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+    }
+
+    #[cfg(unix)]
+    mod a_copy_is_not_resumed_above_a_lost_range {
+        use super::no_copy_is_resumed_above_a_lost_range as check;
+
+        #[tokio::test]
+        async fn lines_on_sqlite() {
+            check(None, false).await;
+        }
+
+        #[tokio::test]
+        async fn whole_files_on_sqlite() {
+            check(None, true).await;
+        }
+
+        /// On the server `VTOP_TEST_POSTGRES` names.
+        #[cfg(feature = "postgres")]
+        #[tokio::test]
+        async fn on_postgres() {
+            let Ok(admin) = std::env::var("VTOP_TEST_POSTGRES") else {
+                eprintln!("VTOP_TEST_POSTGRES not set; skipping");
+                return;
+            };
+            for whole in [false, true] {
+                check(Some(&admin), whole).await;
+            }
+        }
+    }
+
     /// #621: a batch fails and its range is handed back while the file is
     /// still at its path - then logrotate renames it, compresses it and
     /// removes the original before the re-read. The next read found another
@@ -14737,11 +15240,21 @@ mod tests {
         /// do at the end of the second time (#736).
         paths_read: std::sync::atomic::AtomicUsize,
         after_second: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Run when a write is refused.
+        and: Box<dyn Fn() + Send + Sync>,
     }
 
     impl FaultyLedger {
         /// Put `engine`'s own store behind a ledger that refuses `writes`.
         async fn install(engine: &mut Engine, writes: &[LedgerWrite]) -> Arc<Self> {
+            Self::install_and(engine, writes, || ()).await
+        }
+
+        async fn install_and(
+            engine: &mut Engine,
+            writes: &[LedgerWrite],
+            and: impl Fn() + Send + Sync + 'static,
+        ) -> Arc<Self> {
             let stand_in = vtop_state::connect_state_store("sqlite::memory:")
                 .await
                 .unwrap();
@@ -14751,6 +15264,7 @@ mod tests {
                 armed: std::sync::Mutex::new(writes.to_vec()),
                 paths_read: Default::default(),
                 after_second: Default::default(),
+                and: Box::new(and),
             });
             engine.store = ledger.clone();
             ledger
@@ -14761,6 +15275,7 @@ mod tests {
             match armed.iter().position(|w| *w == write) {
                 Some(i) => {
                     armed.remove(i);
+                    (self.and)();
                     Err(VtopError::State(format!(
                         "test: ledger write {write:?} refused"
                     )))
@@ -14835,6 +15350,25 @@ mod tests {
                 change();
             }
             Ok(())
+        }
+        async fn for_each_replaced_content(
+            &self,
+            source_type: SourceType,
+            visit: &mut vtop_state::ReplacedContentVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.inner
+                .for_each_replaced_content(source_type, visit)
+                .await
+        }
+        async fn for_each_file_range(
+            &self,
+            source_type: SourceType,
+            paths: &[String],
+            visit: &mut vtop_state::FileRangeVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.inner
+                .for_each_file_range(source_type, paths, visit)
+                .await
         }
         async fn committed_kafka_offsets(
             &self,
