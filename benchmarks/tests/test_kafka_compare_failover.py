@@ -130,7 +130,8 @@ def test_vtop_time_to_leader_reads_the_lease_log():
     lines = [f"500000 {a1} 1", "1200000 unreadable", f"16800000 {a2} 2"]
     assert fstats.vtop_time_to_leader(lines, 1000, a1) == (15800, a2, 2)
     assert fstats.vtop_time_to_leader(lines[:2], 1000, a1) is None
-    assert fstats.lease_holder_at(lines, 10_000) == (a1, 1)
+    assert fstats.lease_holder_at(lines, 1_000) == (a1, 1)
+    assert fstats.lease_holder_at(lines, 10_000) is None  # its last reading failed: not known, never "not moved"
     assert fstats.lease_holder_at(lines, 20_000) == (a2, 2)
 
 
@@ -275,13 +276,13 @@ def test_affected_percentile_holds_the_in_flight_and_backlog_records():
     assert fstats.affected_percentile(latencies, 10**9, post, 99) is None
 
 
-def test_a_producer_behind_schedule_before_the_fault_is_named_in_the_rows_note():
+def test_a_producer_that_did_not_sustain_the_rate_before_the_fault_is_named():
     from kafka_compare import failover
 
     events = [fstats.AckEvent(t, 0, 400) for t in range(5_000, 35_000, 100)]  # 4,000/s
-    note = failover.behind_schedule_note(events, 35_000, 5000)
-    assert note == "producer behind schedule: acked 4,000/s of 5,000/s in the 30 s before the fault"
-    assert failover.behind_schedule_note(events, 35_000, 4100) == ""  # 97.6% of the offer is on schedule
+    why = failover.not_sustained(events, 35_000, 5000)
+    assert why == "rate not sustained before the fault: acknowledged 4,000/s of 5,000/s in the 30 s before it"
+    assert failover.not_sustained(events, 35_000, 4100) == ""  # 97.6% of the offer is on schedule
 
 
 def test_a_record_acknowledged_twice_counts_once_at_its_first_ack():
@@ -323,21 +324,23 @@ def metadata_response(correlation, leader, isr, partition_error=0):
     body += string("cluster") + struct.pack(">i", 2)
     body += struct.pack(">i", 1) + struct.pack(">h", 0) + string("bench") + struct.pack(">b", 0)
     body += struct.pack(">i", 1) + struct.pack(">h", partition_error) + struct.pack(">i", 0) + struct.pack(">i", leader)
+    body += struct.pack(">i", 12)  # leader_epoch
     body += struct.pack(">i", 3) + b"".join(struct.pack(">i", n) for n in (1, 2, 3))
     body += struct.pack(">i", len(isr)) + b"".join(struct.pack(">i", n) for n in isr)
-    return body
+    return body + struct.pack(">i", 0)  # offline_replicas
 
 
-def test_metadata_v4_request_is_framed_for_one_topic():
+def test_metadata_v7_request_is_framed_for_one_topic():
     frame = metadata_probe.encode_request(7, "bench", client_id="c")
     size, api_key, version, correlation = struct.unpack_from(">ihhi", frame)
-    assert (size, api_key, version, correlation) == (len(frame) - 4, 3, 4, 7)
+    assert (size, api_key, version, correlation) == (len(frame) - 4, 3, 7, 7)
     assert frame.endswith(struct.pack(">i", 1) + struct.pack(">h", 5) + b"bench" + b"\x00")
 
 
-def test_metadata_v4_response_names_the_leader_and_isr():
+def test_metadata_v7_response_names_the_leader_its_epoch_and_the_isr():
     answer = metadata_probe.decode_response(metadata_response(7, leader=2, isr=(3, 2)), "bench")
     assert answer["correlation_id"] == 7 and answer["leader"] == 2 and answer["isr"] == [2, 3]
+    assert answer["leader_epoch"] == 12
     assert answer["brokers"] == {1: "kafka-1:9092", 2: "kafka-2:9092"} and answer["error"] is None
     errored = metadata_probe.decode_response(metadata_response(8, leader=-1, isr=(), partition_error=5), "bench")
     assert errored["leader"] == -1 and errored["error"] == "partition error 5"
@@ -812,9 +815,11 @@ def _failed_readback_run(tmp_path, monkeypatch, archiver, verify=None):
             return subprocess.CompletedProcess(args, archiver(node, host_dir), "", "tar: denied")
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    def fake_up(ctx, raw):
-        # What the driver container leaves in /out for a finished repetition.
+    def fake_up(ctx, raw, fault=""):
+        # What the driver container leaves in /out for a finished repetition: 100 records/s, then a 4 s gap.
         t0 = int((fault_ms - 2000) * 1000)
+        with open(os.path.join(raw, "meta.log"), "w") as handle:
+            handle.write(f"{t0} 2 1\n")
         with open(os.path.join(raw, "acks.log"), "w") as handle:
             handle.write(f"{t0} 100 5000\n{t0 + 4_000_000} 200 5000\n")
         with open(os.path.join(raw, "lease.log"), "w") as handle:
@@ -826,6 +831,9 @@ def _failed_readback_run(tmp_path, monkeypatch, archiver, verify=None):
 
     monkeypatch.setattr(failover, "sh", fake_sh)
     monkeypatch.setattr(failover, "vtop_up", fake_up)
+    # The files already hold the whole repetition, so "the roles just before the fault" are given here.
+    monkeypatch.setattr(failover, "roles_at_fault", lambda *_a: failover.control.Roles(1, 3, 2, 1))
+    monkeypatch.setattr(failover, "confirm_fault", lambda *_a: None)
     # The metadata leader is not the partition leader (node 1): an F1 kill under the selector (#597 plan D4).
     monkeypatch.setattr(failover, "vtop_meta", lambda *_a, **_k: {"current_leader": 2})
     monkeypatch.setattr(failover, "vtop_lease", lambda *_a: (failover.NODE_UUID[2], 4))
@@ -1002,6 +1010,33 @@ def test_the_contention_note_names_repetitions_behind_schedule_or_on_an_oversubs
     assert failover_report.contention_note(env, [quiet]) == ""
 
 
+def _quorum_answer(correlation, leader=2, epoch=9, top=0, part=0, voters=3):
+    """DescribeQuorum v0's response as the message definition lays it out (DescribeQuorumResponse.json, header v1)."""
+    replica = struct.pack(">iq", 1, 100) + b"\0"
+    partition = (struct.pack(">ihiiq", 0, part, leader, epoch, 100) + bytes([voters + 1]) + replica * voters
+                 + b"\x01" + b"\0")
+    name = b"__cluster_metadata"
+    topic = bytes([len(name) + 1]) + name + b"\x02" + partition + b"\0"
+    body = struct.pack(">h", top) + (b"\x02" + topic if not top else b"\x01") + b"\0"
+    return struct.pack(">i", correlation) + b"\0" + body
+
+
+def test_the_probe_reads_the_active_controller_from_describe_quorum():
+    request = metadata_probe.encode_quorum_request(7, "c")
+    assert struct.unpack(">i", request[:4])[0] == len(request) - 4
+    # API 55 v0, correlation, client id, header tags; one topic, one partition (index 0), three empty tag sections.
+    assert request[4:] == (struct.pack(">hhih", 55, 0, 7, 1) + b"c\0" + b"\x02\x13__cluster_metadata"
+                           + b"\x02\0\0\0\0\0" + b"\0\0")
+    assert metadata_probe.decode_quorum_response(_quorum_answer(7)) == {
+        "correlation_id": 7, "leader": 2, "leader_epoch": 9, "error": None}
+    for answer, error in ((_quorum_answer(7, top=41), "error 41"), (_quorum_answer(7, part=6), "partition error 6"),
+                          (_quorum_answer(7, leader=-1), "no leader")):
+        read = metadata_probe.decode_quorum_response(answer)
+        assert (read["leader"], read["leader_epoch"], read["error"]) == (None, None, error)
+    with pytest.raises(metadata_probe.ProtocolError):
+        metadata_probe.decode_quorum_response(_quorum_answer(7)[:30])
+
+
 def test_the_method_and_contention_text_name_the_windows_a_new_run_used():
     from kafka_compare import failover, failover_report
 
@@ -1009,7 +1044,12 @@ def test_the_method_and_contention_text_name_the_windows_a_new_run_used():
     # holds it byte for byte).
     env = json.load(open(os.path.join(V0111_RUN, "environment.json")))
     assert "latency_windows" not in env["comparable"]
-    assert failover_report.method_text(env["comparable"]) == failover_report.METHOD
+    # But for the clock: that run was made on a host with its own Docker Engine, so there is no VM clock to name.
+    assert "Desktop" not in env["comparable"]["docker_platform"]
+    assert failover_report.method_text(env["comparable"]) == failover_report.METHOD.replace(
+        *failover_report.clock_text(env["comparable"], []))
+    on_desktop = {**env["comparable"], "docker_platform": "Docker Desktop 4.99"}
+    assert failover_report.method_text(on_desktop) == failover_report.METHOD
     old_note = failover_report.contention_note({"comparable": {}}, [_fo_row(p99_before_ms="7000.0")])
     assert "(30 s-before p99 7.00 s" in old_note
     # A new run records the windows; the method says acknowledged-before and due-after, the note likewise.

@@ -111,13 +111,17 @@ The unavailability window is the longest gap between acknowledgements after the 
 - **Load.** 5,000 records/s offered for 475,000 records, `acks=all`, one partition, one producer. The
   rate is well under both systems' saturation (phase 1: about 24K records/s for VTOP at 100 B through the
   gateway; its native client reached about 16K records/s closed-loop in batches of 100 while this
-  benchmark was built), so neither cluster recovers from a full queue. Kafka:
+  benchmark was built). That did not hold in this run for the
+  repetitions named above as behind their schedule before the fault: their numbers include a queue. Kafka:
   `kafka-verifiable-producer.sh --throughput 5000 --acks -1`, bootstrapped at all three brokers, idempotent
   and every timeout at the client's default; its records are the decimal sequence numbers (1-6 bytes, no
   key). VTOP: `vtop-node produce --rate 5000` in batches of 100 records (8-byte key, 8-byte value),
   one producer identity for the run, `--request-timeout-ms 30000` and a 100 ms back-off (the JVM client's
   `request.timeout.ms` and `retry.backoff.ms` defaults). The driver looks the leader up in the range lease
-  only when a produce ends, the way the JVM client refreshes metadata on an error; both schedules are anchored
+  only when a produce ends, the way the JVM client refreshes metadata on an error. In this run it asked the
+  three metadata voters one after another and waited up to 2 s for one that did not answer, so when that voter was
+  the faulted node up to 2 s of VTOP's outage, and of its time to new leader, can be the driver's own wait;
+  both schedules are anchored
   for the whole run, so what an outage held back is sent as a backlog afterwards.
 - **Timeline.** 5 s warm-up, 30 s "before" window, the fault, 60 s "after". Faults, on the
   partition's leader (Kafka: the broker all three name as leader, ISR full; VTOP: the lease holder):
@@ -133,9 +137,12 @@ The unavailability window is the longest gap between acknowledgements after the 
   read every 100 ms. *Latency*: acknowledgement time minus the record's intended send time on the fixed-rate
   schedule (no coordinated omission), p99 of the records due in the 30 s after the fault vs the 30 s before.
   *Retries*: Kafka, the producer's logged retried requests; VTOP, produce attempts after the first.
-  Timestamps are the Docker VM's clock (producer, observers); the fault is stamped on the host and moved onto
-  that clock by a per-repetition `docker exec date` probe, whose half-width is recorded
-  (`clock_uncertainty_ms`).
+  Timestamps are the containers' clock (producer, observers), which without a VM is the host's own; the fault
+  is stamped on the host and moved onto that clock by a per-repetition
+  `docker exec date` probe, whose half-width is recorded
+  (`clock_uncertainty_ms`). On this host the two are one clock, so the correction (26 to 31 ms)
+  is the probe's own delay: every time to new leader here reads that much too short, on both systems. The
+  unavailability window does not use it.
 - **Repetition (rule 7).** 5 repetitions per (system, fault), Kafka and VTOP alternating; median and
   min-max reported, every repetition listed. A repetition that failed is a row, not a retry.
 
@@ -218,8 +225,8 @@ No `matched-timeouts` profile was run: these are the shipped defaults, and the f
 - **`matched-timeouts` profile** and the idempotent producer turned off (#597 metric 5 asks for both).
 - **Ten kills per cell** (#595 rule 7 for failover): this run has the repetitions its matrix records.
 - **Evidence left behind** (#597 metric 7): VTOP's transition record is not read back here.
-- **Laptop, one host.** Docker Desktop's VM; network partitions are `docker network disconnect`, not a
-  packet-loss link.
+- **Single host.** Every node ran on one host, on the host's Docker Engine;
+  network partitions are `docker network disconnect`, not a packet-loss link.
 
 ## Environment
 

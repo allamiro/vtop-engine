@@ -1,0 +1,23 @@
+# The JVM producer's logging in the failover comparison (#597 metric 6): the Kafka image's own tools configuration
+# (config/tools-log4j2.yaml: WARN to stderr) plus one logger, the client's Metadata class at DEBUG, which writes one
+# line per metadata response it takes ("Updated cluster metadata updateVersion") and one per rebootstrap.
+Configuration:
+  Properties:
+    Property:
+      - name: "logPattern"
+        value: "[%d] %p %m (%c)%n"
+
+  Appenders:
+    Console:
+      name: STDERR
+      target: SYSTEM_ERR
+      PatternLayout:
+        pattern: "${logPattern}"
+  Loggers:
+    Root:
+      level: WARN
+      AppenderRef:
+        - ref: STDERR
+    Logger:
+      - name: org.apache.kafka.clients.Metadata
+        level: DEBUG

@@ -17,8 +17,9 @@ import json
 import os
 from typing import Any
 
+from kafka_compare import failover_control as control
+from kafka_compare import failover_evidence, failover_rate, footer, partition, profiles, reply_note, stats
 from kafka_compare import failover_schema as fschema
-from kafka_compare import footer, profiles, reply_note, stats
 from kafka_compare import report as base
 from kafka_compare.failover_stats import FAULT_LABELS, SCENARIO_IDS, classify_vtop_reason
 
@@ -98,6 +99,22 @@ def case_label(fault: str, idempotence: str | None) -> str:
 def case_key(fault: str, idempotence: str | None) -> str:
     """The fault column of the tables: the fault id, marked when the producer's idempotence was off."""
     return fault + (" (idempotence off)" if idempotence == "off" else "")
+
+
+def on_docker_desktop(comparable: dict[str, Any]) -> bool:
+    return "Desktop" in (comparable.get("docker_platform") or "")
+
+
+def host_sentence(comparable: dict[str, Any]) -> str:
+    """Where the run was made, for the limits of what it says: never assumed, read from what Docker reported."""
+    if on_docker_desktop(comparable):
+        return "Every node ran on one host, inside Docker Desktop's VM"
+    return "Every node ran on one host, on the host's Docker Engine"
+
+
+def partition_method(env: dict[str, Any]) -> str:
+    """How `partition_leader` cut the node off; a run that does not say took the network away."""
+    return env["matrix"].get("partition_method") or partition.NETWORK_DISCONNECT
 
 
 def timeouts_phrase(env: dict[str, Any]) -> str:
@@ -397,7 +414,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         "change the generator or re-run the benchmark. -->")
     add("")
     model = f" ({c['host_model']})" if c.get("host_model") else ""
-    where = "in the same Docker Desktop VM" if "Desktop" in c["docker_platform"] else "on the host's Docker Engine"
+    where = "in the same Docker Desktop VM" if on_docker_desktop(c) else "on the host's Docker Engine"
     add(f"> **Single host, {c['host_cpu']}{model}, {c['docker_platform']}; indicative, not a "
         f"production benchmark.** Both clusters ran as Linux containers {where}, one at a "
         "time, with identical per-node limits.")
@@ -486,7 +503,9 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         add("")
     not_ok = [row for row in rows if row["status"] != "ok" and not (cells and row["selector_note"])]
     if not_ok:
-        add("Repetitions that did not produce a measurement (recorded, not retried):")
+        add("Attempts that did not produce a measurement (each is recorded and none counts; its cell was attempted "
+            "again until it had its ok repetitions):" if cells else
+            "Repetitions that did not produce a measurement (recorded, not retried):")
         add("")
         for row in not_ok:
             add(f"- {row['system']} / {case_key(row['fault'], row['idempotence'] or None)} / repetition "
@@ -497,6 +516,9 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         if selector:
             add(selector)
             add("")
+    if cells:
+        for line in control_section(run):
+            add(line)
     add("## Headline")
     add("")
     add("Median (min - max) over the repetitions that ran, each system at its shipped timeouts." if not cells else
@@ -547,6 +569,9 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("")
     add(f"![Acknowledgement rate around the fault]({images['timeline']})")
     add("")
+    if cells:
+        for line in [*metadata_section(env, rows, cases), *evidence_section(env, rows, cases)]:
+            add(line)
     add("## Per repetition")
     add("")
     if not cells:
@@ -577,7 +602,8 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("")
     add("## Method")
     add("")
-    add(method_text(c, cells).format(rate=m["offered_rate"], total=m["records_per_repetition"], warm=m["warmup_s"],
+    add(method_text(c, cells, m, rows, env).format(rate=m["offered_rate"], total=m["records_per_repetition"],
+                              warm=m["warmup_s"],
                               pre=m["pre_s"], post=m["post_s"], heal=m["heal_after_s"], grace=m["stop_grace_s"],
                               batch=m["vtop_batch"], value=m["vtop_value_bytes"], reps=reps,
                               cpus=c["node_limits"]["cpus"], mem=c["node_limits"]["mem_limit"],
@@ -641,7 +667,8 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     add("")
     add("## Not measured here")
     add("")
-    add(NOT_MEASURED if not cells else not_measured_cells(env))
+    add(NOT_MEASURED + f"\n- **Single host.** {host_sentence(c)};\n  network partitions are `docker network "
+        "disconnect`, not a packet-loss link." if not cells else not_measured_cells(env))
     add("")
     add("## Environment")
     add("")
@@ -660,7 +687,7 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
     if others:
         add(f"{others} unrelated containers were running on the same Docker host when the run started "
             "(`environment.json`, `other_containers_at_start_count`). Both systems shared the VM with them, one "
-            "system at a time; they are noise neither system chose, and part of why these are laptop numbers.")
+            "system at a time; they are noise neither system chose, and part of why these are one host's numbers.")
         add("")
     noise = host_noise_paragraph(env)
     if noise:
@@ -668,6 +695,91 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         add("")
     with open(doc_path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
+
+
+def control_section(run: fschema.FailoverRun) -> list[str]:
+    """The no-fault control's table; nothing for a run without one (said under "Not measured here")."""
+    if not run.control:
+        return []
+    lines = ["## No-fault control", "",
+             "Before any cell, each system carried the same load under the same timeouts with nothing injected. A "
+             "failover here would mean the timeouts are too short for this host, and the run would have stopped. The "
+             "counts are how much the leader's epoch and the controller's epoch grew, so a change and a change back "
+             "count too. It would have stopped as well for a system acknowledged at under "
+             f"{control.SUSTAINED_SHARE:.0%} of the offered rate, or stalled for {control.STALL_MS / 1000:g} s.", "",
+             "| system | watched | failovers | new leader epochs | controller elections | acknowledged | longest ack "
+             "gap |",
+             "|---|---|---|---|---|---|---|"]
+    for system in run_systems(run.environment):
+        for row in (r for r in run.control if r["system"] == system):
+            gap = _f(row["longest_ack_gap_ms"])
+            lines.append(f"| {SHORT[system]} | {float(row['seconds']):,.0f} s | **{row['failovers']}** | "
+                         f"{row['leader_epochs']} | {row['controller_elections']} | "
+                         f"{float(row['acked_per_sec']):,.0f} of {float(row['offered_rate']):,.0f} records/s | "
+                         f"{'-' if gap is None else fmt_ms(gap)} |")
+    return [*lines, ""]
+
+
+def metadata_section(env: dict[str, Any], rows: list[dict[str, str]], cases) -> list[str]:
+    """#597 metric 6: what the client saw and asked while the leader was gone."""
+    window = env["matrix"].get("metadata_window_s")
+    if not window:
+        return []
+    lines = ["## What the client saw (#597 metric 6)", "",
+             f"Median (min - max). Metadata refreshes and rebootstraps are counted in the {window} s from the fault; "
+             "failed sends and retries over the whole repetition, the time before the fault included. Kafka: metadata "
+             "responses the producer took and rebootstraps it made, from its own log. VTOP: the native driver's "
+             "lookups of the range lease, one before every produce attempt; it has no rebootstrap. Failed sends: "
+             "Kafka, records reported failed to "
+             "the application; VTOP, produce attempts that ended early. The two clients count different events, so "
+             "read each row against its own system only.", "",
+             "| fault | system | metadata refreshes, after the fault | rebootstraps, after the fault | "
+             "failed sends, whole repetition | retries, whole repetition |",
+             "|---|---|---|---|---|---|"]
+    for fault, idempotence in cases:
+        for system in run_systems(env):
+            ok = ok_rows(rows, system, fault, idempotence)
+
+            cells = []
+            for column in ("metadata_refreshes", "rebootstraps", "send_errors", "retries"):
+                found = summary(rows, system, fault, column, idempotence)
+                cells.append("none exists" if (system, column) == ("vtop", "rebootstraps") else
+                             "not counted" if found is None else fmt_summary(found, len(ok), fmt_count))
+            lines.append(f"| {case_label(fault, idempotence)} | {SHORT[system]} | " + " | ".join(cells) + " |")
+    return [*lines, ""]
+
+
+def evidence_section(env: dict[str, Any], rows: list[dict[str, str]], cases) -> list[str]:
+    """#597 metric 7: what each system can show afterwards about the leader change."""
+    if not env["matrix"].get("metadata_window_s"):
+        return []
+    items = failover_evidence.ITEMS
+    lines = ["## Evidence left behind (#597 metric 7)", "",
+             "Read back after each repetition whose leader changed: how many of them left each item. Kafka: the "
+             "`PARTITION_CHANGE_RECORD` in the KRaft metadata log and the new leader's `leader-epoch-checkpoint`. "
+             "VTOP: `vtopctl meta transitions`. Kafka keeps no per-replica answers because its rule needs none: any "
+             "in-sync replica may lead. The excerpts are in `logs/<repetition>/transition/`.", "",
+             "| fault | system | leader changes | " + " | ".join(failover_evidence.LABELS[i] for i in items) + " |",
+             "|---|---|---|" + "---|" * len(items)]
+    unread = 0
+    for fault, idempotence in cases:
+        for system in run_systems(env):
+            states = [failover_evidence.parse(row["evidence_flags"])
+                      for row in ok_rows(rows, system, fault, idempotence)]
+            states = [state for state in states if state]
+            counts = []
+            for item in items:
+                kinds = [state[item] for state in states]
+                unread += kinds.count("unread")
+                counts.append("-" if not kinds else "not kept, by design" if set(kinds) == {"not-kept"} else
+                              f"{kinds.count('present')} of {len(kinds)}"
+                              + (f" ({kinds.count('unread')} unread)" if "unread" in kinds else ""))
+            lines.append(f"| {case_label(fault, idempotence)} | {SHORT[system]} | {len(states)} | "
+                         + " | ".join(counts) + " |")
+    lines.append("")
+    if unread:
+        lines += ["*Unread* means the file or command could not be read, not that the system kept nothing.", ""]
+    return lines
 
 
 def selector_paragraph(rows: list[dict[str, str]], cases: list[tuple[str, str | None]]) -> str:
@@ -712,10 +824,17 @@ def not_measured_cells(env: dict[str, Any]) -> str:
     if "vtop" in m["systems"]:
         items.append("- **VTOP with idempotence off:** the native driver resumes one producer identity, so it has "
                      "no idempotence-off cell.")
-    items.append("- **Client metadata refreshes and evidence left behind** (#597 metrics 6 and 7): their columns "
-                 "are empty in this run.")
-    items.append("- **Partitions by packet loss:** `partition_leader` is `docker network disconnect`, which also "
-                 "removes the node from the network's DNS.")
+    if not m.get("metadata_window_s"):
+        items.append("- **Client metadata refreshes and evidence left behind** (#597 metrics 6 and 7): their columns "
+                     "are empty in this run.")
+    if not m.get("control_seconds"):
+        items.append("- **A no-fault control:** this run did not first watch the clusters with nothing injected, so it "
+                     "does not show that its timeouts cause no failover by themselves.")
+    if "partition_leader" in m["faults"] and partition_method(env) == partition.NETWORK_DISCONNECT:
+        items.append("- **Partitions by packet loss:** `partition_leader` is `docker network disconnect`, which also "
+                     "removes the node from the network's DNS.")
+    items.append(f"- **More than one host.** {host_sentence(env['comparable'])}, so no number here includes a "
+                 "network between machines.")
     return "\n".join(items)
 
 
@@ -897,8 +1016,87 @@ METHOD_REPETITION_CELLS = f"""\
   does not count."""
 
 
-def method_text(comparable: dict[str, Any], cells: bool = False) -> str:
+METHOD_CLOCK_VM = """\
+  Timestamps are the Docker VM's clock (producer, observers); the fault is stamped on the host and moved onto
+  that clock by a per-repetition"""
+METHOD_CLOCK_HOST = """\
+  Timestamps are the containers' clock (producer, observers), which without a VM is the host's own; the fault
+  is stamped on the host and moved onto that clock by a per-repetition"""
+METHOD_RATE_FIRST = """The
+  rate is well under both systems' saturation (phase 1: about 24K records/s for VTOP at 100 B through the
+  gateway; its native client reached about 16K records/s closed-loop in batches of {batch} while this
+  benchmark was built), so neither cluster recovers from a full queue."""
+METHOD_PARTITION_DISCONNECT = """`partition_leader` =
+  `docker network disconnect`, reconnected after {heal} s."""
+METHOD_TIMEOUTS_KAFKA = "idempotent\n  and every timeout at the client's default"
+METHOD_TIMEOUTS_VTOP = "`--request-timeout-ms 30000`"
+METHOD_CONNECT = """and a 100 ms back-off (the JVM client's
+  `request.timeout.ms` and `retry.backoff.ms` defaults)."""
+
+
+def _swap(text: str, old: str, new: str) -> str:
+    if old not in text:
+        raise AssertionError(f"METHOD no longer holds the sentence method_text replaces: {old[:60]!r}")
+    return text.replace(old, new.replace("{", "{{").replace("}", "}}"))
+
+
+METHOD_CLOCK_PROBED = """`docker exec date` probe, whose half-width is recorded
+  (`clock_uncertainty_ms`)."""
+METHOD_CLOCK_SHARED = """\
+  Timestamps are the host's clock throughout (producer, observers and the fault): the containers of a Linux
+  daemon read it, so no correction is applied."""
+METHOD_NO_QUEUE = ", so neither cluster recovers from a full queue."
+METHOD_LOOKUP = """The driver looks the leader up in the range lease
+  only when a produce ends, the way the JVM client refreshes metadata on an error;"""
+
+
+def clock_text(comparable: dict[str, Any], rows: list[dict[str, str]]) -> tuple[str, str]:
+    """(METHOD's clock sentence, what stands there for this run). On native Linux the containers read the host's
+    clock; the first runs there still moved the fault by the probe's own delay, and their page says by how much."""
+    old = METHOD_CLOCK_VM + " " + METHOD_CLOCK_PROBED
+    if comparable.get("clock") == "shared":
+        return old, METHOD_CLOCK_SHARED
+    new = METHOD_CLOCK_HOST + "\n  " + METHOD_CLOCK_PROBED
+    offsets = [value for value in (_f(row.get("clock_offset_ms", "")) for row in rows) if value is not None]
+    if offsets:
+        new += (f" On this host the two are one clock, so the correction ({min(offsets):.0f} to {max(offsets):.0f} "
+                "ms)\n  is the probe's own delay: every time to new leader here reads that much too short, on both "
+                "systems. The\n  unavailability window does not use it.")
+    return old, new
+
+
+def method_text(comparable: dict[str, Any], cells: bool = False, matrix: dict[str, Any] | None = None,
+                rows: list[dict[str, str]] | None = None, env: dict[str, Any] | None = None) -> str:
     text = METHOD
+    if not on_docker_desktop(comparable) and comparable.get("docker_platform"):
+        text = _swap(text, *clock_text(comparable, rows or []))
+    if any((_f(row["p99_before_ms"]) or 0) > BEHIND_SCHEDULE_MS for row in rows or [] if row["status"] == "ok") \
+            and not (cells and matrix and matrix.get("metadata_window_s")):
+        text = _swap(text, METHOD_NO_QUEUE, ". That did not hold in this run for the\n  repetitions named above "
+                     "as behind their schedule before the fault: their numbers include a queue.")
+    if "timeout 2 vtopctl" in ((env or {}).get("configs") or {}).get("vtop_driver", ""):
+        text = _swap(text, METHOD_LOOKUP, """The driver looks the leader up in the range lease
+  only when a produce ends, the way the JVM client refreshes metadata on an error. In this run it asked the
+  three metadata voters one after another and waited up to 2 s for one that did not answer, so when that voter was
+  the faulted node up to 2 s of VTOP's outage, and of its time to new leader, can be the driver's own wait;
+ """)
+    if cells and matrix is not None and matrix.get("metadata_window_s"):
+        # A run by the harness that records them: the rate's source, how the partition was made, the connect bound.
+        text = _swap(text, METHOD_RATE_FIRST, failover_rate.sentence(matrix))
+        copied = "`request.timeout.ms`, `retry.backoff.ms` and\n  `socket.connection.setup.timeout.ms`"
+        if comparable.get("profile", profiles.DEFAULTS) != profiles.DEFAULTS:
+            copied = "`retry.backoff.ms` and `socket.connection.setup.timeout.ms`"
+            text = _swap(text, METHOD_TIMEOUTS_KAFKA, "idempotent\n  and its timeouts from the profile table below")
+            text = _swap(text, METHOD_TIMEOUTS_VTOP, "its request timeout from the same table")
+        if matrix.get("partition_method") == partition.IPTABLES:
+            text = _swap(text, METHOD_PARTITION_DISCONNECT, "`partition_leader` =\n  " + partition.TEXT[
+                partition.IPTABLES] + f", healed after {matrix['heal_after_s']} s.")
+        text = _swap(text, METHOD_CONNECT, f"""with a 100 ms back-off and a 10 s
+  limit on opening a connection (the JVM client's defaults for {copied}). Both clients name all three brokers or
+  voters.""")
+        text = _swap(text, METHOD_LOOKUP, """The driver looks the leader up in the range lease only when a
+  produce ends, the way the JVM client refreshes metadata on an error: it asks the three voters at once and takes
+  the first answer, waiting at most 0.5 s for each, as the Kafka observer waits for a broker;""")
     if comparable.get("latency_windows"):
         if METHOD_WINDOWS_BY_SCHEDULE not in METHOD:
             raise AssertionError("METHOD no longer holds the latency sentence that method_text replaces")
@@ -968,9 +1166,7 @@ its native client after #751 closed the gap. No VTOP number on this page is a Ka
   when it was.
 - **`matched-timeouts` profile** and the idempotent producer turned off (#597 metric 5 asks for both).
 - **Ten kills per cell** (#595 rule 7 for failover): this run has the repetitions its matrix records.
-- **Evidence left behind** (#597 metric 7): VTOP's transition record is not read back here.
-- **Laptop, one host.** Docker Desktop's VM; network partitions are `docker network disconnect`, not a
-  packet-loss link."""
+- **Evidence left behind** (#597 metric 7): VTOP's transition record is not read back here."""
 
 
 def build(run_dir: str, img_dir: str, doc_path: str, setup_matplotlib) -> list[str]:
