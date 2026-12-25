@@ -4265,6 +4265,7 @@ dependencies = [
  "uuid",
  "vtop-surface",
  "vtop-tls",
+ "x509-parser",
 ]
 
 [[package]]

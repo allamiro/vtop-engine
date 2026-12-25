@@ -65,6 +65,10 @@ pub async fn maybe_start() -> Option<SocketAddr> {
         tracing::error!(error = %e, "metrics registry failed to initialize; endpoint disabled");
         return None;
     }
+    if tls.is_some() {
+        // The endpoint's certificate, said again every day near its end.
+        tokio::spawn(vtop_observe::certificates::remind_daily());
+    }
     vtop_observe::start_lenient(addr, Arc::new(EngineMetrics), tls).await
 }
 
@@ -93,6 +97,13 @@ pub fn init_registry() -> Result<&'static telemetry::Metrics, String> {
                 error = %e,
                 "the TLS key-exchange counters could not be registered; they will be missing \
                  from /metrics, and batches are unaffected"
+            );
+        }
+        if let Err(e) = vtop_observe::certificates::register(&m.registry) {
+            tracing::warn!(
+                error = %e,
+                "the end date of the metrics endpoint's certificate could not be registered; it \
+                 will be missing from /metrics, and batches are unaffected"
             );
         }
     });

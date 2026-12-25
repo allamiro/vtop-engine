@@ -40,19 +40,31 @@ impl TlsMaterial {
         key_path: impl AsRef<Path>,
         ca_path: impl AsRef<Path>,
     ) -> TransportResult<Self> {
+        Self::from_pem_files_with_ca(cert_path, key_path, ca_path).map(|(material, _)| material)
+    }
+
+    /// [`Self::from_pem_files`], and the CA certificates as they were read: a
+    /// trust root keeps a CA's name and key, not the date it ends.
+    pub fn from_pem_files_with_ca(
+        cert_path: impl AsRef<Path>,
+        key_path: impl AsRef<Path>,
+        ca_path: impl AsRef<Path>,
+    ) -> TransportResult<(Self, Vec<CertificateDer<'static>>)> {
         let certificate_chain = load_certs(cert_path.as_ref())?;
         let private_key = load_private_key(key_path.as_ref())?;
         let mut trust_roots = RootCertStore::empty();
-        for cert in load_certs(ca_path.as_ref())? {
+        let ca = load_certs(ca_path.as_ref())?;
+        for cert in &ca {
             trust_roots
-                .add(cert)
+                .add(cert.clone())
                 .map_err(|error| TransportError::Tls(format!("add CA: {error}")))?;
         }
-        Ok(Self {
+        let material = Self {
             certificate_chain,
             private_key,
             trust_roots,
-        })
+        };
+        Ok((material, ca))
     }
 }
 

@@ -180,20 +180,105 @@ No acknowledged record is lost by this.
 
 ### Renew the certificates in time
 
-A node reads its certificates once, at its start. A file that is renewed on disk
-changes nothing until the node is restarted, and nothing warns before a
-certificate ends. Metadata requests make a new TLS connection each time, so they
-fail as soon as a certificate has ended, and the leases run out after that. If
-all certificates were made on one day, they end on one day, and the whole
-cluster stops.
+A process reads its certificates when it starts and goes on with them. **A file
+that is renewed on disk changes nothing until the process is restarted.** If all
+certificates were made on one day, they end on one day, and the whole cluster
+stops.
 
-- Watch the end date outside VTOP, for example with
-  `openssl x509 -enddate -noout -in <cert>`, and renew weeks before it.
-- To renew, replace the files and restart one node at a time. Wait until each is
-  ready before the next.
-- To change the CA, first add the new CA to every node's `ca` file, which can
-  hold several, and restart them one by one. Then replace the certificates the
-  same way, and remove the old CA last.
+**What warns you.** From 14 days before the end:
+
+- Each process logs a WARN that names the file and the date, at its start and
+  then once a day.
+- The alert [VtopCertificateEndsSoon](../operate/runbooks.md#vtopcertificateendssoon)
+  opens a ticket. At two days
+  [VtopCertificateEnding](../operate/runbooks.md#vtopcertificateending) pages.
+  Both read `vtop_tls_certificate_not_after_timestamp_seconds`, the end date of
+  what each process has loaded.
+
+They cover the TLS files of `vtop-node` and of the engine's metrics endpoint. They
+do not cover the certificates of clients: `vtopctl`, producers, consumers,
+scrapers, and what the engine uses towards its object store, Kafka and
+PostgreSQL. For those, look at the file:
+`openssl x509 -enddate -noout -in <cert>`.
+
+**What stops, and in which order.** A certificate is checked when two processes
+connect for the first time. A connection that is open is not checked again. A
+process that connects again to one it knows can resume the earlier TLS session,
+which checks no certificate either. That works for a day after their last
+connection, and only while neither of them was restarted.
+
+1. At the end date every connection that does not resume one is refused, with
+   `certificate expired` in the message. Metadata nodes never resume: they start
+   anew for every message. Once a majority has ended, the group has no working
+   leader. A new `vtopctl meta` fails too.
+2. No lease can be renewed or taken. Each range stops taking writes when its
+   lease runs out, and no other replica can take it over.
+3. If only data nodes have ended, nothing may stop at first. Their replication
+   streams go on, and so do their calls to the metadata nodes, which resume.
+   They stop when one side is restarted, perhaps weeks later, or when a stream
+   breaks that was open for more than a day. New files on disk do not prevent
+   that: a process has to load them. So restart such a node itself, with its new
+   files in place, before you restart any node it talks to, a metadata node
+   above all.
+
+No acknowledged record is lost by this. An ended CA certificate does not stop
+VTOP's own connections: a node goes on accepting what that CA issued. Other
+programs may not.
+
+**To renew the certificates:**
+
+1. Make new ones with the same names (CN and SAN) from the same CA.
+2. Replace a node's certificate and key together, with the
+   [permissions](../operate/secrets.md) they had.
+3. Restart that node, and wait until it is ready and has caught up. Then go on
+   with the next one. The gauge shows the new date after the restart.
+
+**To change the CA**, in this order:
+
+1. Add the new CA to every `ca` file, behind the old one: the file can hold
+   several. Do this on every node, and for every client. Restart them one by one.
+2. Only then replace the certificates, as above.
+3. Remove the old CA from the files last, and restart again.
+
+A certificate of the new CA is refused by every process that has loaded only the
+old one. Do not even put one on disk before the first step is done everywhere:
+a data node with `role: candidate` reads its `replica_tls` files again when it
+becomes leader, for the streams it opens to the followers. Its listener goes on
+with the certificate it started with, so it needs the restart like any other.
+
+**If they have ended already**, put the new files on every node first. What to
+restart first depends on whose certificates have ended:
+
+- **Those of a majority of the metadata nodes.** No lease can be renewed any
+  more. Restart the metadata nodes first: a majority with new certificates has a
+  leader again. Then the data nodes.
+- **Those of data nodes, while the metadata group works.** Restart the data nodes
+  first, and no metadata node before all of them are done. They renew their
+  leases in TLS sessions that the metadata nodes remember. A restarted metadata
+  node has forgotten them and refuses the ended certificates, and the ranges lose
+  their leases. If some metadata nodes have ended too, but no majority, restart
+  those after the ended data nodes, one at a time. If no data node has ended,
+  restart them at once.
+
+In a co-located cluster (`vtop-node node`, and the chart's default) every process
+is both, so each restart renews both roles. There you have no such choice: follow
+the three steps for the data nodes below.
+
+Do not restart the data nodes of a range one at a time here. A follower with a
+new certificate and a leader with an ended one refuse each other, so the follower
+does not catch up while that leader runs:
+
+1. Restart one follower.
+2. Restart the leader's node next, without waiting for that follower.
+3. The two can talk to each other, and one of them leads. Then restart the rest,
+   one at a time, and wait until each has caught up.
+
+The range takes no writes between steps 2 and 3. No acknowledged record is lost.
+These steps follow from the code and from tests of its parts. They have not been
+rehearsed on a cluster.
+
+On Kubernetes, a changed Secret reaches the pods' files by itself, but it does
+not restart them: see [Renew the TLS Secrets](kubernetes.md#renew-the-tls-secrets).
 
 ### The Kafka gateway
 

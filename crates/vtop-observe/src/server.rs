@@ -32,6 +32,7 @@
 //! that CAN reach the port can tie up at most [`MAX_CONNECTIONS`] tasks for
 //! [`CONNECTION_DEADLINE`] rather than spawning unbounded work.
 
+use crate::certificates::{self, Part, Plane};
 use crate::readiness::{Readiness, ReadinessGate};
 use http_body_util::Full;
 use hyper::body::Bytes;
@@ -224,6 +225,7 @@ pub struct TlsSettings {
 
 impl TlsSettings {
     /// Load from PEM files; `client_ca` given makes the endpoint mutual.
+    /// Their end dates go to [`crate::certificates`].
     pub fn from_pem_files(
         cert: &Path,
         key: &Path,
@@ -235,15 +237,18 @@ impl TlsSettings {
         let client_roots = match client_ca {
             None => None,
             Some(ca) => {
+                let certs = pem_certs(ca)?;
                 let mut roots = RootCertStore::empty();
-                for cert in pem_certs(ca)? {
+                for cert in &certs {
                     roots
-                        .add(cert)
+                        .add(cert.clone())
                         .map_err(|error| format!("add client CA {}: {error}", ca.display()))?;
                 }
+                certificates::loaded(Plane::Metrics, Part::Ca, ca, &certs);
                 Some(roots)
             }
         };
+        certificates::loaded(Plane::Metrics, Part::Cert, cert, &certificate_chain);
         Ok(Self {
             certificate_chain,
             private_key,
