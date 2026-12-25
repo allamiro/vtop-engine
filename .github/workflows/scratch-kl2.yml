@@ -1,0 +1,39 @@
+name: kafka retention, order of steps (throwaway)
+on:
+  push:
+    branches: [scratch/kafka-loss-2]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  unit:
+    name: vtop-adapters, with the change and without each part
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all && git --no-pager diff --exit-code
+      - run: cargo test -p vtop-adapters --features kafka --locked --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-adapters -p vtop-core --features vtop-adapters/kafka --all-targets --locked -- -D warnings
+      - name: only how far it was counted
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/^        self.ranges = apart;$/        self.ranges = vec![(0, apart.last().expect("one").1)];/' crates/vtop-adapters/src/stepped_over.rs
+          test "$(git diff --numstat | wc -l)" = 1
+          cargo test -p vtop-adapters --features kafka --lib --locked --no-fail-fast -- a_step_that_is_settled_late each_offset_is_counted_once 2>&1 | tee without.log || true
+          git checkout crates
+          test "$(grep -cE '^test .*(a_step_that_is_settled_late|each_offset_is_counted_once).* FAILED$' without.log)" = 2
+      - name: a marker that went later is counted
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/^        if low > to \&\& to - from == 1 {$/        if low < 0 {/' crates/vtop-adapters/src/kafka_source.rs
+          test "$(git diff --numstat | wc -l)" = 1
+          cargo test -p vtop-adapters --features kafka --lib --locked --no-fail-fast -- a_marker_that_retention_removed 2>&1 | tee without.log || true
+          git checkout crates
+          grep -E '^test .*a_marker_that_retention_removed.* FAILED$' without.log
