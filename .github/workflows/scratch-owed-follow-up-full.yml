@@ -1,0 +1,157 @@
+name: owed ranges, follow-up, all of it (throwaway)
+on:
+  push:
+    branches: ["scratch/owed-follow-up-full-*"]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  quick:
+    name: the tests of the change, on both ledgers, and on the old code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: bash scripts/check-naming.sh
+      - id: check
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-cli --no-default-features --features postgres --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres --lib --locked --no-fail-fast -- source_matrix::owed
+      - name: the tests on the engine before the change
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: bash .github/scratch/old.sh
+      - name: the engine's test on PostgreSQL
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          trap 'git checkout -q -- crates' EXIT
+          python3 .github/scratch/table_on_postgres.py
+          cargo test -p vtop-cli --no-default-features --features postgres --lib --locked -- source_matrix::owed --nocapture 2>&1 | tee table.log
+          grep -c 'matrix ledger: PostgreSQL' table.log
+          git checkout -q -- crates
+  whole:
+    name: the whole vtop-cli suite (SQLite and PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - env:
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+          VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
+  without:
+    name: without each part, its tests fail
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python3 .github/scratch/without.py
+  kafka:
+    name: Kafka source regression suite (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo clippy -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored
+      - name: the Kafka column of the every-source table on SQLite
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --lib --locked -- source_matrix --ignored --nocapture 2>&1 | tee column.log
+          grep -q '^test result: ok. 1 passed' column.log
+      - name: the Kafka column on PostgreSQL
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+          VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+        run: |
+          set -o pipefail
+          python3 .github/scratch/table_on_postgres.py
+          cargo test -p vtop-cli --features postgres --lib --locked -- source_matrix --ignored --nocapture 2>&1 | tee column.log
+          grep -q '^test result: ok. 1 passed' column.log
+          grep -c 'matrix ledger: PostgreSQL' column.log
