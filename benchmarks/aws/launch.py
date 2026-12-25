@@ -27,11 +27,12 @@ def settings(args: argparse.Namespace, data: dict, now) -> dict:
     hours = data["hours"] if args.hours is None else args.hours
     if not data["min_hours"] <= hours <= data["hours"]:
         raise guard.Refused(f"--hours {hours}: this round takes {data['min_hours']} to {data['hours']}")
+    extras = round(float(data["extras_usd"]) + guard.evidence_usd(kit.evidence_rows(data)), 4)
     return {
         "region": args.region, "round": data["name"], "launch": f"{now:%Y%m%dt%H%Mz}",
         "made_at": f"{now:%Y-%m-%dT%H:%M:%SZ}", "dry": args.dry_run, "instance_type": data["instance_type"],
         "root_gib": data["root_gib"], "data_gib": data["data_gib"], "hours": hours, "min_hours": data["min_hours"],
-        "fit": args.fit, "extras_usd": float(data["extras_usd"]), **kit.money_settings(args),
+        "fit": args.fit, "extras_usd": extras, **kit.money_settings(args),
         "instance_profile": args.instance_profile, "terminator_role": args.terminator_role,
         "image_owner": args.image_owner, "userdata": kit.template(),
         "bucket_regions": data.get("bucket_regions", []), "stop_after": args.stop_after,
@@ -94,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
         print(script, end="")
         return 0
     print(json.dumps({"round": P["round"], "tag": args.tag, "commit": commit, "harness": harness, "money": figures,
+                      "evidence_rows": kit.evidence_rows(data), "fixed_costs_usd": P["extras_usd"],
                       "on_host_deadline_hours": figures["hours"] - 1, "stages": kit.stage_lines(data["stages"]),
                       "stop_after": args.stop_after,
                       "not_checked_here": ["live hosts", "hosts in the ledger", "Cost Explorer",

@@ -198,6 +198,7 @@ def read_run(directory: str, run: str) -> list[str]:
     rows, why = rows_of(directory, run)
     lines = [f"{run}: {told[-1] if told[0].startswith('Traceback') else told[0]}" + (
         "" if checked.returncode == 0 and checked.stdout.strip() and rows else f" {NOT_COMPLETE}")]
+    lines += [f"{run}: {line}" for line in told[1:] if line.startswith("problem:")][:10]
     if not rows:
         return lines + [f"{run}: {why}"]
     states: dict[str, int] = {}
@@ -264,8 +265,8 @@ def verify(listing_path: str, directory: str) -> int:
     return 0
 
 
-SUMS = ("kills_planned", "kills", "gaps", "duplicates", "torn_objects", "orphan_objects", "unexpected",
-        "corrupted_objects", "corrupted_read_back", "corrupted_noticed", "corrupted_committed_past")
+SUMS = ("kills_planned", "kills", "memory_kills", "gaps", "duplicates", "torn_objects", "orphan_objects", "unexpected",
+        "unnamed_only", "corrupted_objects", "corrupted_read_back", "corrupted_noticed", "corrupted_committed_past")
 MEDIANS = ("window_seconds", "lines_per_sec", "records_per_sec", "mib_per_sec", "cpu_seconds_per_gib",
            "peak_rss_sampled_bytes", "put_per_gib", "get_per_gib", "head_per_gib", "objects",
            "seconds_to_first_object_after_restart", "visible_p50_ms", "visible_p99_ms")

@@ -43,7 +43,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from compare_common import cgroup, docker_api, environment, lab, registry, runner, schema  # noqa: E402
+from compare_common import cgroup, docker_api, environment, lab, registry, row_evidence, runner, schema  # noqa: E402
 from compare_common import plan as plans  # noqa: E402
 from link_compare import kind as link  # noqa: E402
 from link_compare.kind import KIND  # noqa: E402
@@ -151,6 +151,11 @@ class Lab:
         modified = {entry["key"]: checker.parse_time(entry["lastModified"]) for entry in files
                     if entry.get("lastModified")}
         return objects, modified
+
+    def manifests(self, bucket: str, objects: list[tuple[str, int, str]]) -> dict[str, bytes]:
+        """The text of VTOP's manifests among `objects`: they name the objects that count as archived."""
+        return {key: self.mc("cat", f"lab/{bucket}/{key}").encode() for key, _size, _sha in objects
+                if key.endswith(row_evidence.MANIFEST)}
 
 
 # ------------------------------------------------------------------- tools
@@ -385,6 +390,10 @@ def execute(lab_: Lab, env: dict[str, Any], item: plans.Planned, counter: list[i
         raise runner.CellRefused(str(exc)) from exc
     objects, modified = lab_.readback(bucket)
     judged = link.judge_readback(lab_.manifest, objects)
+    texts = lab_.manifests(bucket, objects)
+    out["evidence_sha256"] = row_evidence.write_files(
+        row_evidence.folder(lab_.run_dir, item.key(KIND.variant_columns)), lab_.manifest,
+        [(*one, texts.get(one[0], b"")) for one in objects], by_key=True)
     end = tool.done_at if tool.done_at else tool.ended
     seconds = max(end - tool.started, 1e-3)
     committed_keys = [key for key, size, sha in objects if (size, sha) in set(lab_.manifest.values())]
@@ -531,6 +540,7 @@ def check_run(run_dir: str) -> int:
         env = schema.read_environment(run_dir)
         rows = schema.read_rows(os.path.join(run_dir, "link.csv"), KIND)
         problems = schema.check_rows(rows, KIND, env)
+        problems += row_evidence.problems(run_dir, rows, KIND.key, env)
         extra, missing = schema.check_completeness(rows, KIND, env["plan"])
     except schema.RunRefused as exc:
         print(f"check refused: {exc}", file=sys.stderr)
@@ -556,6 +566,7 @@ def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image:
     comparable = environment.host_facts(probe_disk=not args.no_disk_probe)
     comparable.update({
         "host_class": plan["host_class"], "vtop_commit": environment.engine_commit(),
+        "vtop_release": environment.engine_release(),
         "vtop_engine_tree": lab.engine_tree(), "vtop_image": vtop_image if "vtop" in plan["systems"] else "",
         "vtop_image_id": images.get("vtop", ""),
         "tool_images": {system: images[system] for system in plan["systems"]}, "tool_limits": TOOL_LIMITS,
@@ -670,7 +681,8 @@ def main(argv: list[str] | None = None) -> int:
         os.makedirs(run_dir)
         env = environment.new_environment("link", run_id, plan, comparable, configs, telemetry=telemetry_lines(),
                                           private=args.private,
-                                          extra={"projected_hours": round(hours, 2), "seed": SEED})
+                                          extra={"projected_hours": round(hours, 2), "seed": SEED,
+                                                 **row_evidence.RECORDED})
     environment.save(run_dir, env)
     the_lab = Lab(args.lab_prefix, vtop_image, run_dir)
     counter = [0]

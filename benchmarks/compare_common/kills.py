@@ -20,6 +20,14 @@ to the first object the tool then wrote. An object counts for a restart only
 if the store finished it before the NEXT kill; a life that wrote none says so.
 Runs recorded before `RECORDED` was in `environment.json` measured it another
 way (`OLD_MEASURE`).
+
+Each row also says which log source and rotation style was read, and how much was
+done before the kill: `records_archived_before` counts the records in finished
+objects (for a tool that writes manifests, in those that one names), and for Kafka
+`records_committed_before` counts the offsets the group had committed. 0 is an
+answer: a kill before the first object shows nothing about records that a tool
+already holds for done. An empty field was not measured: the run failed first, or
+the source has no commit that is seen from outside.
 """
 from __future__ import annotations
 
@@ -67,7 +75,8 @@ def schedule(seed: int, kind: str, run: int, kills_per_run: int = 3, *, n_range:
 
 KILLS_COLUMNS = ("run_id", "system", "profile", "cell", "repetition", "index", "kind", "trigger", "n",
                  "at_seconds", "window_ms", "killed_at", "kill_delay_ms", "restarted_at",
-                 "seconds_to_first_object_after_restart", "last_log_line")
+                 "seconds_to_first_object_after_restart", "last_log_line", "source", "rotation", "record_size",
+                 "records_archived_before", "records_committed_before")
 
 NONE_BEFORE_NEXT_KILL = "none before the next kill"
 NONE_IN_THE_RUN = "none before the run ended"
@@ -127,8 +136,8 @@ def median_gap(gaps: Sequence[str]) -> str:
 class KillLog:
     """One system run's kills, written to `kills.csv` when it is over: only then is each restart's gap known."""
 
-    def __init__(self, path: str, run_id: str):
-        self.path, self.run_id = path, run_id
+    def __init__(self, path: str, run_id: str, source: str = ""):
+        self.path, self.run_id, self.source = path, run_id, source  # `source` where the rows' key has none
         self.rows: list[list[Any]] = []
         self.lives: list[Life] = []
 
@@ -138,7 +147,17 @@ class KillLog:
         self.rows.append([self.run_id, item.system, item.profile, item.cell, item.repetition, point.index, point.kind,
                           trigger, point.n or "", point.at_seconds or "",
                           point.window_ms if point.window_ms is not None else "", f"{killed_at:.3f}", delay_ms,
-                          f"{restarted_at:.3f}", "", last_line])
+                          f"{restarted_at:.3f}", "", last_line, item.variant.get("source", self.source),
+                          item.variant.get("rotation", ""), item.variant.get("record_size", ""), "", ""])
+
+    @property
+    def moments(self) -> list[float]:
+        return [life.killed_at for life in self.lives]
+
+    def before(self, column: str, counts: Sequence[int]) -> None:
+        """Fill in how many records were archived or committed (`column`) when each kill came."""
+        for row, count in zip(self.rows, counts):
+            row[KILLS_COLUMNS.index(column)] = count
 
     def first_object(self, listing: Sequence[dict[str, Any]]) -> str:
         """Fill in every kill's gap from the run's final listing; the run's median."""
@@ -151,6 +170,11 @@ class KillLog:
         """Append the rows. A run that failed before its final listing leaves the gap empty: not measured."""
         if self.rows:
             new = not os.path.exists(self.path)
+            if not new:
+                with open(self.path, newline="", encoding="utf-8") as handle:
+                    if tuple(next(csv.reader(handle), ())) != KILLS_COLUMNS:
+                        raise schema.RunRefused(f"{self.path} has other columns than this harness writes; a run is "
+                                                "resumed only by the harness it was started with")
             with open(self.path, "a", newline="", encoding="utf-8") as handle:
                 writer = csv.writer(handle)
                 if new:

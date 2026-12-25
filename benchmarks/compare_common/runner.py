@@ -32,7 +32,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
-from compare_common import capacity, schema
+from compare_common import capacity, row_evidence, schema
 from compare_common import plan as plans
 
 LIVE_SHORT = 3  # exit code: a `live` row whose generator fell short of the rate; `--resume` runs it again
@@ -133,6 +133,7 @@ def base_row(env: dict[str, Any], item: plans.Planned, *, system_version: str, i
         "env_fingerprint": schema.fingerprint(comparable),
         "vtop_commit": comparable["vtop_commit"],
         "host_class": comparable["host_class"],
+        "vtop_release": comparable.get("vtop_release", ""),
         "system": item.system,
         "profile": item.profile,
         "cell": item.cell,
@@ -195,6 +196,10 @@ def run_plan(run_dir: str, kind: schema.Kind, env: dict[str, Any],
         except CellRefused as exc:
             row["status"] = "refused"
             row["note"] = str(exc) or "refused, no reason given"
+        if env.get("stored_records") and row["status"] == "ok":
+            why = row_evidence.why_not(run_dir, key, row)
+            if why:  # a count that nobody can check is no result
+                row.update(status="failed", note="; ".join(filter(None, (f"no evidence: {why}", row.get("note")))))
         row["wall_seconds"] = f"{clock() - began:.1f}"
         if item.cell == "smoke" and row["status"] != "ok":
             smoke_failed.add((item.system, item.profile))
