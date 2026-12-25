@@ -1430,6 +1430,8 @@ pub struct RefusedCut {
     pub end: u64,
     /// Why, for the operator.
     pub reason: &'static str,
+    /// Whether the source no longer has the range, or a part of it.
+    pub gone: bool,
 }
 
 /// What recovery knows is already archived of one file at a path (#621): the
@@ -4659,6 +4661,7 @@ impl FileSource {
                         start: cut.start,
                         end,
                         reason,
+                        gone: false,
                     });
                 }
             }

@@ -565,12 +565,13 @@ fn count(result: &'static str, labels: [&str; 3]) {
     }
 }
 
-/// The window's re-read could not stop at its recorded end (`refused`).
+/// The window's re-read could not stop at its recorded end (`refused`), and
+/// why. `gone`: the source no longer has the range, or a part of it.
 /// Rate-limited by the caller: `suppressed` is how many were not logged since
 /// the last notice for this source.
 pub(crate) fn note_refused(
     window: &RecordedWindow,
-    why: &str,
+    (why, gone): (&str, bool),
     labels: [&str; 3],
     suppressed: Option<u64>,
 ) {
@@ -580,6 +581,22 @@ pub(crate) fn note_refused(
     };
     let (range, source) = (window.range(), window.source());
     let earlier = window.batch_id.as_deref().unwrap_or("unrecorded");
+    if gone {
+        tracing::warn!(
+            event = "replay_bound_refused",
+            earlier_batch_id = earlier,
+            source,
+            range,
+            reason = why,
+            suppressed,
+            "range {range} of {source} (batch {earlier}) failed, and is gone before it could be \
+             read again: {why}. What the source still has of it is read. The rest is missing from \
+             the archive, unless the failed attempt had stored its object: no ledger row counts \
+             that one, and `vtopctl audit-coverage` shows the range as a hole ({suppressed} more \
+             like this suppressed since the last notice)"
+        );
+        return;
+    }
     tracing::warn!(
         event = "replay_bound_refused",
         earlier_batch_id = earlier,

@@ -122,13 +122,29 @@ A session the sweep is not yet due to abort does not raise it.
 ### Retention loss
 
 `vtop_retention_lost_records_total` counts records a Kafka source lost to the
-broker's retention before the engine read them. The engine detects the loss
-when a fetch is refused as out of range below the topic's oldest offset, counts
-the gap, resets to the new oldest offset and logs a WARN naming the rule:
+broker's retention before the engine read them. The engine finds the loss in two
+ways: once a minute it compares its position with the oldest offset of each
+partition, and when the next record that comes is not the next offset, it asks
+for the oldest offset at once. Steps that compaction or a transaction made are not
+counted. It counts the gap, reads on from the oldest offset and logs a WARN
+naming the rule:
 *retention removed records this source had not read: the commit rule covers
 records the engine read, and these were never read, never manifested and never
 verified.* The #98 soak saw it fire once, for 27,582,996 records, when a 120 s
 retention outran an engine reading 6k rec/s against a 200k rec/s inflow.
+
+If exactly one offset is gone when the engine starts, it can be a record or the
+marker at the end of a transaction. The WARN says so, and it is not counted. The
+same goes for one offset that a read stepped over, when retention has moved past
+it before the broker said where the log starts. Of more than one offset, what
+compaction or an aborted transaction took is counted with the rest in that case.
+
+What a read stepped over is settled about a second later. An engine that stops
+before that, or before the partition's leader has answered, does not count it. The
+counted offsets are held in memory: after a restart before the next batch is
+committed, the same gap is counted again. At most 256 steps of a partition wait at
+a time. The WARN *reads stepped over offsets of this kafka partition more often than
+is kept* says when some were not looked at.
 
 Those records will never be archived; the engine cannot prevent that, only
 name it. The remedy is operational: size retention above the worst-case lag
