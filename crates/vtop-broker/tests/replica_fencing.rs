@@ -1130,6 +1130,68 @@ fn a_retry_of_the_agreed_prefix_is_not_acked_past_a_kept_dispute() {
     assert_eq!(h.node.next_offset(), 10, "and nothing was discarded");
 }
 
+/// The leader has another record below the kept suffix, which the epochs do not
+/// show. Its comparison cuts there, and the suffix and its dispute go with it.
+/// What the leader then sends is filed under the leader's history, which waited
+/// for the dispute (#640), as after a settlement: offset 3 under the oldest
+/// epoch, and 4 under the next one.
+#[test]
+fn a_cut_below_a_kept_suffix_takes_the_leaders_history() {
+    let theirs = [(OLD_EPOCH, 0), (NEW_EPOCH, 4), (NEWER_EPOCH, 5)].map(|(epoch, at)| EpochStart {
+        epoch,
+        start_offset: at,
+    });
+    let leader = Uuid::from_u128(0xAA);
+    // Cut by the comparison, or by an append over it. In the last case the
+    // suffix is settled where it begins.
+    for (cut, compared) in [(3, true), (3, false), (5, false)] {
+        let h = follower();
+        for offset in 0..4 {
+            append_at(&h, OLD_EPOCH, OLD_LEADER, offset).unwrap();
+        }
+        h.meta.set(NEW_EPOCH);
+        h.node.adopt_fencing_epoch(NEW_EPOCH);
+        for offset in 4..10 {
+            append_at(&h, NEW_EPOCH, OLD_LEADER, offset).unwrap();
+        }
+        h.node.cluster_committed().advance_to(2);
+        h.meta.set(NEWER_EPOCH);
+        let fenced = h.node.fence(NEWER_EPOCH, &theirs).unwrap();
+        assert_eq!((fenced.truncated_records, fenced.next_offset), (0, 10));
+        assert_eq!(h.node.replication_status(), (5, 5), "precondition");
+
+        let sent = |offset: u64| {
+            let mut request = append_request(&h.range, NEWER_EPOCH, leader, offset);
+            if offset >= cut {
+                request.records[0].value = format!("other {offset}").into_bytes();
+            }
+            request
+        };
+        if compared {
+            // As a v1 log stores them: with a hash of the producer.
+            let stored = h.node.fetch(0, usize::MAX, 1).unwrap().records[0].clone();
+            let sent: Vec<_> = (1..5)
+                .map(|offset| ReplicaAppendRequest {
+                    producer_id: stored.record.producer_id,
+                    producer_epoch: stored.record.producer_epoch,
+                    ..sent(offset)
+                })
+                .collect();
+            let same = h.node.compare_sent_by(None, &sent).unwrap();
+            assert_eq!(same.local_committed_offset, cut);
+        }
+        for offset in cut..8 {
+            h.node.apply_append(&sent(offset)).unwrap();
+        }
+        assert_eq!(h.node.next_offset(), 8);
+        assert_eq!(
+            h.node.epoch_starts(),
+            theirs,
+            "cut at {cut}, by a comparison: {compared}"
+        );
+    }
+}
+
 /// #616 review (cubic P2). A newer fence whose caller HOLDS the kept records
 /// (it agrees with this replica through 10) resolves the old dispute, which
 /// must stop capping what the replica reports. Left in place it made every

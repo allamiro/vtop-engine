@@ -508,9 +508,9 @@ impl LocalBroker {
         Some(InheritedNews::Waiting(wait))
     }
 
-    /// Attach the file the committed mark is stored in when this leader stops
-    /// ([`Self::quiesce`]). The cell is not raised from it here: the
-    /// constructor's caller seeds it, as on a follower.
+    /// Attach the file the committed mark is stored in, when this leader stops
+    /// ([`Self::quiesce`]) and by [`Self::store_mark_now`]. The cell is not
+    /// raised from it here: the constructor's caller seeds it, as on a follower.
     pub fn set_committed_floor(&self, file: crate::committed_floor::CommittedFloorFile) {
         *self
             .committed_floor
@@ -518,9 +518,27 @@ impl LocalBroker {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(file);
     }
 
+    pub(crate) fn detach_committed_floor(&self) {
+        *self
+            .committed_floor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// Store the mark while this leader leads. Off the produce path: a sync, if
+    /// the mark has moved, and the state lock only for a read of the offset.
+    ///
+    /// A leader that is killed comes back as a follower, and the leader then
+    /// compares all it holds above its stored mark. Without this, that was all
+    /// it wrote while it led.
+    pub fn store_mark_now(&self) {
+        self.store_mark(self.local_offsets().0);
+    }
+
     /// Store the mark, clipped to what this log holds, for whatever role opens
-    /// the directory next. A failure is reported and changes nothing else: the
-    /// next leader then starts from an older mark, as after a crash.
+    /// the directory next. A failure is reported once, and the mark is not
+    /// stored again before the next open: the next role then starts from an
+    /// older one, as after a crash.
     pub(crate) fn store_mark(&self, committed: u64) {
         let Some(cluster) = self.cluster_committed.as_ref() else {
             return;
@@ -535,11 +553,12 @@ impl LocalBroker {
         let mark = cluster.get().min(committed);
         if let Err(problem) = file.save(mark) {
             eprintln!(
-                "range {}: the committed mark {mark} was not stored while this leader stopped: \
-                 {problem}. No record is lost. If this node leads next, reads may stop at an \
-                 older mark until a new record is written",
+                "range {}: this leader could not store its committed mark {mark}: {problem}. It \
+                 does not try again before the node starts again. No record is lost. If this node \
+                 leads next, reads may stop at an older mark until a new record is written",
                 self.range.range_id
             );
+            *guard = None;
         }
     }
 }

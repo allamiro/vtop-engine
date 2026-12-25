@@ -2449,10 +2449,14 @@ impl LocalBroker {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.segment.commit().map_err(BrokerError::from)?
+            state.segment.commit().map_err(BrokerError::from)
         };
-        self.store_mark(committed);
-        Ok(committed)
+        if let Ok(committed) = committed {
+            self.store_mark(committed);
+        }
+        // The next role opens the file, so this leader writes it no more.
+        self.detach_committed_floor();
+        committed
     }
 
     /// Seal the active tail so the sealed prefix reaches this leader's

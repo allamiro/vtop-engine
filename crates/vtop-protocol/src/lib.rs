@@ -311,6 +311,23 @@ pub struct ReplicaAppendBatchRequest {
     pub requests: Vec<ReplicaAppendRequest>,
 }
 
+/// The [`WireFrame::stream_id`] of the requests with which a leader compares a
+/// replica's log with its own. They carry 0 otherwise. Not a small number, which
+/// some other client may count up to.
+///
+/// - A [`ReplicaStatusRequest`]: the replica answers with where the comparison
+///   begins as its `local_committed_offset` and where it ends as its
+///   `next_offset`. It answers on stream 1 if the record where it begins was
+///   acknowledged, so that a leader whose log ends there has lost it, and on
+///   stream 0 if not. A replica that predates this answers as it does to every
+///   status request, on the stream it was asked on. It is never sent the next
+///   one, which it would append.
+/// - A [`ReplicaAppendRequest`], or a batch: the replica appends nothing. The
+///   records are at consecutive offsets, with the producer as the leader's log
+///   stores it. The answer's `local_committed_offset` is where the two logs
+///   first differ, or where the records end.
+pub const REPLICA_COMPARE_STREAM: u64 = u64::from_be_bytes(*b"compare1");
+
 /// Leader → follower probe of local durability / tip after reconnect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaStatusRequest {
