@@ -424,6 +424,22 @@ again. Objects the replica already holds are found and reused.
 the region died, for ranges the restored ledger already calls committed: it
 never re-reads a committed range. The check in step 4 names them.
 
+**On AWS the replica cannot be used in place of the primary bucket.** Bucket
+names are global there, so the replica has another name, and the ledger names
+the primary bucket. Steps 2 to 4 need a store that can hold the same name in the
+DR region, such as MinIO, where the drill ran. With a replica of another name:
+
+- the check in step 4 fails whatever the replica holds. No `vtopctl` command
+  checks a replica under another name; use the store's own tools
+  ([science archive](science-archive.md));
+- what the source still holds can be archived again. Set `upload.bucket` to a
+  bucket in the DR region and do step 5 with a new, empty ledger;
+- what the source no longer holds is only in the replica. Keep the replica, the
+  restored ledger and its digests: the manifests in the replica have the
+  digest of each object, so the objects can be checked by hand.
+
+Decide this before you need it, and try it with your store.
+
 ### Steps
 
 1. **Fence.** Make sure nothing in the primary region can start again.
