@@ -289,6 +289,54 @@ async fn a_file_copied_and_truncated_while_the_engine_is_stopped_is_not_archived
     }
 }
 
+/// The bytes in committed batches, a range once for each batch.
+async fn bytes_archived(dir: &Path, whole_file: bool) -> u64 {
+    let mut cfg = config(dir);
+    cfg.sources.file.as_mut().unwrap().whole_file = whole_file;
+    let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+        .await
+        .unwrap();
+    engine.recover().await.unwrap();
+    archive_all(&mut engine).await;
+    let ranges = committed_ranges(&engine).await;
+    let lengths = ranges.values().flatten().map(|(_, start, end)| end - start);
+    lengths.sum()
+}
+
+/// Copies with nothing left to read get no row of their own. Two rotations by
+/// `copytruncate`, the first copy renamed at the second, and three starts
+/// after each: every line is archived once. The second start archived the
+/// copies again, once the original had a row of its new content.
+#[tokio::test]
+async fn a_copy_with_nothing_unread_is_archived_once_over_several_starts() {
+    for whole_file in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool");
+        std::fs::create_dir(&spool).unwrap();
+        let log = |suffix: &str| spool.join(format!("app.log{suffix}"));
+        let mut written = 0;
+        // Longer than a page, shorter, and longer again.
+        for (rotation, lines) in [600, 30, 700].into_iter().enumerate() {
+            if rotation > 0 {
+                let _ = std::fs::rename(log(".1"), log(".2"));
+                std::fs::copy(log(""), log(".1")).unwrap();
+                let original = std::fs::OpenOptions::new().write(true).open(log(""));
+                original.unwrap().set_len(0).unwrap();
+            }
+            write_lines(&log(""), rotation * 1_000, lines);
+            written += std::fs::metadata(log("")).unwrap().len();
+            for start in 1..=3 {
+                assert_eq!(
+                    bytes_archived(dir.path(), whole_file).await,
+                    written,
+                    "whole files: {whole_file}, {rotation} rotation(s), start {start}"
+                );
+            }
+        }
+        assert!(log(".2").exists(), "two copies are left");
+    }
+}
+
 /// Every file's committed ranges, matched by inode across every path it was
 /// archived under, tile it from byte 0 to its end, with no overlap when
 /// `exact`.

@@ -13,9 +13,12 @@
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
-    VerificationClass,
+    FileRange, FileRangeColumns, ReplacedContent, VerificationClass,
 };
-use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore, ABOVE_EVERY_TIME};
+use crate::store::{
+    BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
+    ABOVE_EVERY_TIME,
+};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -975,6 +978,18 @@ const LIST_BATCHES: &str = concat!(
 /// holds the column, not over the rows.
 const NEWEST_CREATED_AT_SQL: &str = "SELECT MAX(created_at) FROM batches";
 
+/// [`StateStore::for_each_file_range`]. The source name of a file's row is its
+/// path, which has an index. The inode is read as the JSON token, as in
+/// `committed_cursors`.
+const FILE_RANGES_SQL: &str = "SELECT batch_id, source_name, state, \
+        CAST(progress_end_json -> '$.inode' AS TEXT) AS inode, \
+        CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) AS began, \
+        CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS ended, \
+        CAST(progress_end_json -> '$.content_fingerprint' AS TEXT) AS content, \
+        CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix \
+     FROM batches WHERE source_type = ? AND source_name IN (SELECT value FROM json_each(?)) \
+     ORDER BY created_at DESC, batch_id DESC";
+
 #[async_trait]
 impl StateStore for SqliteStateStore {
     /// Insert a new batch. Plain INSERT (not INSERT OR REPLACE): a `batch_id` is
@@ -1528,6 +1543,77 @@ impl StateStore for SqliteStateStore {
                 None => return Ok(()),
             }
         }
+    }
+
+    async fn for_each_replaced_content(
+        &self,
+        source_type: SourceType,
+        visit: &mut ReplacedContentVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        // Only what is compared goes through the sort. The markers are read
+        // again for the few rows that are answered, by rowid: CROSS JOIN keeps
+        // the order of the two tables.
+        let mut rows = sqlx::query(
+            "WITH committed AS ( \
+                 SELECT json_extract(progress_end_json, '$.path') AS path, \
+                        CAST(progress_end_json -> '$.inode' AS TEXT) AS inode, \
+                        CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) AS began, \
+                        CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS ended, \
+                        created_at, batch_id, rowid AS written \
+                 FROM batches WHERE state = ? AND source_type = ? \
+             ), followed AS ( \
+                 SELECT written, ended, LEAD(began) OVER of_file AS next_began, \
+                        LEAD(created_at) OVER of_file AS replaced_at \
+                 FROM committed \
+                 WINDOW of_file AS (PARTITION BY path, inode ORDER BY created_at, batch_id) \
+             ) \
+             SELECT b.batch_id AS batch_id, json_extract(b.progress_end_json, '$.path') AS path, \
+                    CAST(b.progress_end_json -> '$.inode' AS TEXT) AS inode, \
+                    f.ended AS end_byte, \
+                    CAST(json_extract(b.progress_end_json, '$.file_size') AS INTEGER) AS file_size, \
+                    CAST(b.progress_end_json -> '$.content_fingerprint' AS TEXT) AS content, \
+                    CAST(b.progress_end_json -> '$.tail_fingerprint' AS TEXT) AS tail, \
+                    CAST(b.progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
+                    NULL AS mtime, NULL AS ctime, NULL AS records, NULL AS read_from, \
+                    NULL AS beside_failed, f.replaced_at AS replaced_at \
+             FROM followed f CROSS JOIN batches b ON b.rowid = f.written \
+             WHERE f.next_began < f.ended",
+        )
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(source_type.as_str())
+        .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            let (id, cursor) = (row.get("batch_id"), committed_cursor_of(&row));
+            if let Some(replaced) = ReplacedContent::of(id, cursor, row.get("replaced_at")) {
+                visit(replaced)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn for_each_file_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        let mut rows = sqlx::query(FILE_RANGES_SQL)
+            .bind(source_type.as_str())
+            .bind(serde_json::to_string(paths)?)
+            .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            visit(FileRange::from(FileRangeColumns {
+                batch_id: row.get("batch_id"),
+                path: row.get("source_name"),
+                inode: row.get("inode"),
+                start: row.get("began"),
+                end: row.get("ended"),
+                state: row.get("state"),
+                content: row.get("content"),
+                prefix: row.get("prefix"),
+            }))?;
+        }
+        Ok(())
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -3162,6 +3248,55 @@ mod tests {
         }
     }
 
+    /// What each file held before is read in one pass over the ledger, however
+    /// many contents a file had: with 5 of each of 20,000 files, in a few
+    /// times what the newest rows take.
+    #[tokio::test]
+    async fn the_replaced_contents_are_read_in_one_pass() {
+        const FILES: usize = 20_000;
+        const CONTENTS: usize = 5;
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let marker = test_battery::provable_file_marker("", 0, 0, 100);
+        sqlx::query(
+            "INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+             progress_start_json, progress_end_json, created_at, updated_at, claim_gen) \
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < ?), \
+             marker(i, m) AS (SELECT i, json_set(?, '$.path', printf('/var/log/%06d.log', i % ?), \
+                 '$.inode', i % ? + 1) FROM n) \
+             SELECT printf('%06d', i), 'd', 'file', 'f', 'raw', 'batching', m, m, \
+                    printf('2030-01-01T00:00:%02d.000Z', i / ?), '2030-01-01T00:00:00.000Z', 0 \
+             FROM marker",
+        )
+        .bind((FILES * CONTENTS) as i64)
+        .bind(serde_json::to_string(&marker).unwrap())
+        .bind(FILES as i64)
+        .bind(FILES as i64)
+        .bind(FILES as i64)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE batches SET state = 'source_committed'")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let newest = store.committed_cursors_by_file(SourceType::File).await;
+        let newest = (newest.unwrap().len(), started.elapsed());
+        assert_eq!(newest.0, FILES);
+        let started = std::time::Instant::now();
+        let mut replaced = 0;
+        let count = &mut |_| {
+            replaced += 1;
+            Ok(())
+        };
+        let read = store.for_each_replaced_content(SourceType::File, count);
+        read.await.unwrap();
+        let took = started.elapsed();
+        println!("newest {:?}, replaced {took:?}", newest.1);
+        assert_eq!(replaced, FILES * (CONTENTS - 1));
+        assert!(took < newest.1 * 20, "{took:?}, newest {:?}", newest.1);
+    }
+
     /// #625, in the database: a write that skips `save_batch_state` (a tool
     /// with its own connection, a future import) still cannot create a row in
     /// any state but BATCHING.
@@ -3539,6 +3674,28 @@ mod tests {
             };
             assert_eq!(ends.resume(), want, "{ordered} {by_time} {by_writing}");
         }
+    }
+
+    /// The rows of one file are found by an index, not among all of a ledger.
+    #[tokio::test]
+    async fn the_ranges_of_a_file_are_found_by_an_index() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {FILE_RANGES_SQL}"
+        )))
+        .bind("file")
+        .bind("[]")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get("detail"))
+        .collect();
+        assert!(
+            plan.iter()
+                .any(|l| l.contains("idx_batches_source (source_type=? AND source_name=?)")),
+            "{plan:?}"
+        );
     }
 
     /// The newest `created_at` is read from an index: every start asks for it,

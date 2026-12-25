@@ -28,9 +28,13 @@
 
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, FileRangeColumns,
+    ReplacedContent, VerificationClass,
 };
-use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore, ABOVE_EVERY_TIME};
+use crate::store::{
+    BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
+    ABOVE_EVERY_TIME,
+};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
@@ -681,6 +685,16 @@ const LIST_BATCHES: &str = concat!(
     " FROM batches ORDER BY created_at DESC"
 );
 
+/// [`StateStore::for_each_file_range`]: see the SQLite statement.
+const FILE_RANGES_SQL: &str = "SELECT batch_id, source_name, state, \
+        progress_end_json::jsonb ->> 'inode' AS inode, \
+        (progress_start_json::jsonb ->> 'start_byte')::bigint AS began, \
+        (progress_end_json::jsonb ->> 'end_byte')::bigint AS ended, \
+        progress_end_json::jsonb ->> 'content_fingerprint' AS content, \
+        progress_end_json::jsonb ->> 'prefix_digest' AS prefix \
+     FROM batches WHERE source_type = $1 AND source_name = ANY($2) \
+     ORDER BY created_at DESC, batch_id DESC";
+
 #[async_trait]
 impl StateStore for PgStateStore {
     async fn save_batch_state(&self, rec: &BatchRecord) -> Result<(), VtopError> {
@@ -1129,6 +1143,77 @@ impl StateStore for PgStateStore {
         }
         if !files.is_empty() {
             visit(files)?;
+        }
+        Ok(())
+    }
+
+    async fn for_each_replaced_content(
+        &self,
+        source_type: SourceType,
+        visit: &mut ReplacedContentVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        // See the SQLite implementation. The markers are read again by the
+        // primary key.
+        let mut rows = sqlx::query(
+            "WITH committed AS ( \
+                 SELECT progress_end_json::jsonb ->> 'path' AS path, \
+                        progress_end_json::jsonb ->> 'inode' AS inode, \
+                        (progress_start_json::jsonb ->> 'start_byte')::bigint AS began, \
+                        (progress_end_json::jsonb ->> 'end_byte')::bigint AS ended, \
+                        created_at, batch_id \
+                 FROM batches WHERE state = $1 AND source_type = $2 \
+             ), followed AS ( \
+                 SELECT batch_id, ended, LEAD(began) OVER of_file AS next_began, \
+                        LEAD(created_at) OVER of_file AS replaced_at \
+                 FROM committed \
+                 WINDOW of_file AS (PARTITION BY path, inode ORDER BY created_at, batch_id) \
+             ) \
+             SELECT b.batch_id AS batch_id, b.progress_end_json::jsonb ->> 'path' AS path, \
+                    b.progress_end_json::jsonb ->> 'inode' AS inode, \
+                    f.ended AS end_byte, \
+                    (b.progress_end_json::jsonb ->> 'file_size')::bigint AS file_size, \
+                    b.progress_end_json::jsonb ->> 'content_fingerprint' AS content, \
+                    b.progress_end_json::jsonb ->> 'tail_fingerprint' AS tail, \
+                    b.progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
+                    NULL::text AS mtime, NULL::text AS ctime, NULL::bigint AS records, \
+                    NULL::bigint AS read_from, NULL::boolean AS beside_failed, \
+                    f.replaced_at AS replaced_at \
+             FROM followed f JOIN batches b ON b.batch_id = f.batch_id \
+             WHERE f.next_began < f.ended",
+        )
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(source_type.as_str())
+        .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            let (id, cursor) = (row.get("batch_id"), committed_cursor_of(&row));
+            if let Some(replaced) = ReplacedContent::of(id, cursor, row.get("replaced_at")) {
+                visit(replaced)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn for_each_file_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        let mut rows = sqlx::query(FILE_RANGES_SQL)
+            .bind(source_type.as_str())
+            .bind(paths)
+            .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            visit(FileRange::from(FileRangeColumns {
+                batch_id: row.get("batch_id"),
+                path: row.get("source_name"),
+                inode: row.get("inode"),
+                start: row.get("began"),
+                end: row.get("ended"),
+                state: row.get("state"),
+                content: row.get("content"),
+                prefix: row.get("prefix"),
+            }))?;
         }
         Ok(())
     }

@@ -170,6 +170,19 @@ scenarios! {
     /// An archived file is copied to a name a pattern matches and truncated
     /// while the engine is stopped.
     CopiedWhileStopped => an_archived_file_copied_and_truncated_while_stopped,
+    /// The same, with nothing unread in the copy, and the engine is started
+    /// again after the original has new lines.
+    CopiedAndStartedAgain => an_archived_copy_with_nothing_unread_over_several_starts,
+    /// A file is copied and truncated while a range of it is on the wire. The
+    /// range fails and is gone from the file, and a range above it is
+    /// committed. The engine is started again with a pattern that matches the
+    /// copy, which still holds the range.
+    CopyOverALostRange => a_copy_that_holds_a_range_its_original_lost,
+    /// The same, and the original has new lines in the archive by then.
+    CopyOverALostRangeReplaced => a_copy_that_holds_a_range_its_replaced_original_lost,
+    /// That again, with a pattern that matches the copy from the start: the
+    /// engine is stopped before a batch of the copy is archived.
+    CopyOverALostRangeUnfinished => a_copy_with_a_lost_range_that_was_read_and_not_archived,
     /// Two patterns match one file.
     TwoPatterns => a_file_that_two_patterns_match,
     /// Two names, hard links, of one file.
@@ -235,6 +248,9 @@ enum Told {
     /// A file is not what it was, and is read from its start. Nothing about
     /// lines that are missing.
     ReadFromStart,
+    /// A copy is read from the first byte its original's rows do not prove
+    /// archived. What it holds above that is archived twice.
+    ReadFromGap,
     /// A range cannot be read again as it was. The line adds that nothing is
     /// lost, which is not so when the range never was archived.
     NotAsCut,
@@ -254,6 +270,7 @@ impl Told {
         Told::Removed,
         Told::LeftBehind,
         Told::ReadFromStart,
+        Told::ReadFromGap,
         Told::NotAsCut,
         Told::LetGo,
         Told::TwoNames,
@@ -280,6 +297,7 @@ impl Told {
                 "rewritten at the same inode",
                 "file truncated (length",
             ],
+            Told::ReadFromGap => &["but the ledger does not prove that bytes"],
             Told::NotAsCut => &["cannot be rebuilt as first cut"],
             Told::LetGo => &[
                 "closed the descriptor on a rotated file to stay within the limit",
@@ -298,6 +316,7 @@ impl Told {
         match self {
             Told::GivenUp | Told::Removed | Told::LeftBehind => true,
             Told::ReadFromStart
+            | Told::ReadFromGap
             | Told::NotAsCut
             | Told::LetGo
             | Told::TwoNames
@@ -647,6 +666,38 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             ),
             Kafka => NotApplicable(NO_PATHS),
         },
+        CopiedAndStartedAgain => match source {
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
+            SyslogSpool => gap(
+                "a copy of a spool made while the engine was stopped is archived again (#984)",
+                Outcome::once()
+                    .twice(&["archived"])
+                    .told(Told::ReadFromStart),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        CopyOverALostRange | CopyOverALostRangeReplaced | CopyOverALostRangeUnfinished => {
+            match source {
+                File | WholeFile => gap(
+                    "a range that its file lost is archived from a copy, and named as lost",
+                    Outcome::once()
+                        .twice(&["above"])
+                        .refused(2)
+                        .told(Told::ReadFromStart)
+                        .told(Told::ReadFromGap)
+                        .then_refused(1),
+                ),
+                SyslogSpool => gap(
+                    "a range that its spool lost is archived from a copy, and named as lost",
+                    Outcome::once()
+                        .twice(&["archived", "above"])
+                        .refused(2)
+                        .told(Told::ReadFromStart)
+                        .then_refused(1),
+                ),
+                Kafka => NotApplicable(NO_PATHS),
+            }
+        }
         TwoPatterns => match source {
             File | WholeFile => Runs(Outcome::once()),
             SyslogSpool => gap(
@@ -1457,6 +1508,108 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             }
             rig.write(APP, "new", 1).await;
             rig.start().await;
+            rig.outcome().await
+        }
+        Scenario::CopiedAndStartedAgain => {
+            let mut rig = Rig::new(source, &tag, &["app.log*"], none).await;
+            rig.write(APP, "archived", 4).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+            rig.stop();
+            if fault {
+                std::fs::copy(rig.path(APP), rig.path("app.log.1")).unwrap();
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(rig.path(APP))
+                    .unwrap();
+                file.set_len(0).unwrap();
+            }
+            rig.write(APP, "new", 1).await;
+            for _ in 0..2 {
+                rig.start().await;
+                rig.settle().await;
+                rig.stop();
+            }
+            rig.start().await;
+            rig.outcome().await
+        }
+        Scenario::CopyOverALostRange
+        | Scenario::CopyOverALostRangeReplaced
+        | Scenario::CopyOverALostRangeUnfinished => {
+            let matched = scenario == Scenario::CopyOverALostRangeUnfinished;
+            let pattern = if matched { "app.log*" } else { APP };
+            let mut rig = Rig::new(source, &tag, &[pattern], |cfg| {
+                cfg.batching.max_records = 2;
+            })
+            .await;
+            // The second batch is on the wire, and the last line waits for more
+            // until it has failed. A batch that is made before that is held
+            // back, and not committed. Each line is read by itself: a read of a
+            // whole file is one record.
+            let second = "app_log-b40-80";
+            let gate = rig.store.gate(second);
+            rig.store.refuse_once(second);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let groups = ["archived", "archived", "failed", "failed", "above"];
+            for (n, group) in groups.into_iter().enumerate() {
+                rig.write(APP, group, 1).await;
+                while rig.rows().await.len() < n.div_ceil(2)
+                    || rig.engine().pending.values().all(|b| b.is_empty()) != (n % 2 == 1)
+                {
+                    assert!(Instant::now() < deadline, "line {n} is not read");
+                    let _ = Box::pin(rig.engine().run_source(source.source_type(), false)).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            if fault {
+                for _ in 0..1_000 {
+                    rig.store.refuse_once("app_log_1");
+                }
+                std::fs::copy(rig.path(APP), rig.path("app.log.1")).unwrap();
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(rig.path(APP))
+                    .unwrap();
+                file.set_len(0).unwrap();
+            }
+            gate.add_permits(1_000_000);
+            let failed = |row: &BatchRecord| {
+                matches!(row.state, BatchState::Failed | BatchState::ReplayRequired)
+            };
+            // Failed, and settled by the engine. The copy goes on failing.
+            let file = format!("{}|", rig.path(APP).display());
+            let of_the_file = |batch: &InFlight| batch.unit.contains(&file);
+            while !rig.rows().await.iter().any(failed)
+                || rig.engine().inflight.values().flatten().any(of_the_file)
+            {
+                assert!(Instant::now() < deadline, "the second batch has not failed");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = Box::pin(rig.engine().run_source(source.source_type(), false)).await;
+            }
+            rig.settle().await;
+            let ends = |row: &BatchRecord| end_position(&row.progress_end);
+            let rows = rig.rows().await;
+            let committed = |row: &&BatchRecord| row.state == BatchState::SourceCommitted;
+            assert_eq!(rows.iter().filter(committed).map(ends).max(), Some(100));
+            if fault {
+                assert!(rig.lines_lost().await.contains(&"failed".to_owned()));
+            }
+            if scenario != Scenario::CopyOverALostRange {
+                rig.write(APP, "new", 2).await;
+                rig.settle().await;
+            }
+            rig.stop();
+            rig.store.refused.lock().unwrap().clear();
+            let paths = vec![rig.path("app.log*").to_string_lossy().into_owned()];
+            if let Some(spool) = &mut rig.cfg.sources.syslog_spool {
+                spool.paths = paths;
+            } else {
+                rig.cfg.sources.file.as_mut().unwrap().paths = paths;
+            }
+            rig.start().await;
+            if scenario == Scenario::CopyOverALostRange {
+                rig.write(APP, "new", 2).await;
+            }
             rig.outcome().await
         }
         Scenario::TwoPatterns => {
