@@ -419,7 +419,9 @@ use Cell::{AcceptedLoss, Behind, ByDecision, KnownGap, NotApplicable, NotShown, 
 
 const NO_PATHS: &str = "a partition has no path, name or descriptor";
 const BROKER_AWAY: &str = "a range is handed back by setting the partition's cursor, which asks \
-                           the broker nothing: read in the code, not run with a broker away";
+                           the broker nothing, and is read once the broker gives the topic's id: \
+                           until then the partition waits, and a line says so. The waiting is \
+                           tested in the adapter, with no broker away here";
 const AS_CUT: &str = "the failed range is rebuilt as first cut";
 /// Files only. Of 130 rows still to be read again, a start hands back 128, and
 /// which ones is chance: the rows of ranges read again from a renamed file stay
@@ -723,13 +725,14 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                 Outcome::once().told(Told::ReadFromStart).then_refused(1),
             ),
             SyslogSpool => gap(SPOOL_DROPPED, dropped(1)),
-            // The new topic is read under the old id until the engine asks
-            // again, so the range passes for read again.
-            Kafka => gap(
-                "a failed range that went with its topic is named by the next start only",
+            // The engine asks for the topic's id before it reads the range
+            // again. The next start finds the row, says the same once more, and
+            // retires it.
+            Kafka => AcceptedLoss(
+                "the records went with their topic before they could be read again",
                 Outcome::once()
                     .lost_for_good(&["failed"])
-                    .twice(&["fresh"])
+                    .refused(1)
                     .told(Told::TopicMadeAgain)
                     .then_refused(1),
             ),
@@ -1605,9 +1608,16 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
                 let archived = Box::pin(rig.engine().process_once(source.source_type()))
                     .await
                     .unwrap();
-                let nothing = archived.is_empty();
+                // The command names a partition that is not read yet, and does
+                // not call the topic drained then.
+                let waiting = rig.engine().partitions_waiting(&source.source_type());
+                let nothing = archived.is_empty() && waiting.is_empty();
                 if !nothing && n < tries {
-                    println!("source_matrix | {tag} | try {n}: the source was not slow");
+                    println!(
+                        "source_matrix | {tag} | try {n}: not taken for drained: {} batches, \
+                         waiting {waiting:?}",
+                        archived.len()
+                    );
                     continue;
                 }
                 rig.engine().config.batching.source_poll_wait_ms = 500;
