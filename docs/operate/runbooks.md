@@ -711,6 +711,56 @@ Exclude those topics with `topic_exclude_regex`, or silence the alert.
 topics that the ledger has and the brokers do not list. That line comes at every
 start and does not raise this alert. It ends when the topic is excluded.
 
+## VtopKafkaPartitionUnreadable
+
+**What it means.** The next batch of a Kafka partition cannot be read: it is damaged,
+it cannot be decompressed, or the partition's leader refuses the fetch.
+
+**What the engine already did.** It archived what came before that batch, left the
+partition out, and goes on with every other one. It tries the partition again every
+minute, and an INFO line says when it can be read. It skips nothing, so nothing behind
+the batch is archived, and the topic's retention goes on.
+
+**What to check.** The ERROR line `a kafka partition cannot be read from this offset on`
+names the topic, the partition, the offset and the error. It comes every ten minutes.
+
+| The error says | Usual cause |
+|---|---|
+| `Bad message format`, `corrupt` | the batch is damaged on the leader's disk |
+| `Decompression failure`, `unsupported` | the batch is damaged, or compressed with a method this build cannot read |
+| `Topic authorization failed` | the engine's principal may no longer read the topic |
+| `Auto offset reset` | `auto_offset_reset` is not `earliest` or `latest`, and the log no longer has the offset |
+| `Unknown broker error` | the leader cannot read its own log: see the broker's log |
+
+Ask whether another client can read the batch:
+
+```bash
+kafka-console-consumer.sh --bootstrap-server BROKER --topic TOPIC \
+  --partition PARTITION --offset OFFSET --max-messages 1
+```
+
+**What to do.**
+
+- **Another replica has a good copy.** Make its broker the leader of the partition, and
+  let the damaged replica copy the log again. The engine goes on within a minute, without a
+  restart.
+- **Rights are missing.** Give the engine's principal `Read` on the topic.
+- **No good copy is left.** The records of the batch cannot be archived. Find the first
+  offset behind it with the command above, then remove what is below. **This deletes
+  records of the topic for every consumer**, so first check that the others are past it.
+  The broker refuses it for a topic whose `cleanup.policy` is `compact` alone.
+
+    ```bash
+    echo '{"version":1,"partitions":[{"topic":"TOPIC","partition":PARTITION,"offset":FIRST_BEHIND}]}' > below.json
+    kafka-delete-records.sh --bootstrap-server BROKER --offset-json-file below.json
+    ```
+
+    The engine goes on there within a minute, and counts the removed records in
+    `vtop_retention_lost_records_total`. With `auto_offset_reset: error` it stays left out,
+    with the error `Auto offset reset`: set `earliest` and restart the engine.
+
+**When it is safe to ignore.** Never: the partition is not archived.
+
 ## VtopKafkaTopicRecreated
 
 **What it means.** A topic the engine reads was deleted and created again, or its

@@ -432,6 +432,7 @@ jobs:
               - 'scripts/kafka-cluster.sh'
               # The recreated-topic run (kafka-recreated-topic.yml), the same.
               - 'scripts/kafka-recreated-topic.sh'
+              - 'scripts/kafka-damaged-batch.sh'
               # The release-notes generator only ever runs during a tag build,
               # where a failure means a published release with a broken body and
               # no second chance to get it right before people see it. Lint it
@@ -1691,6 +1692,7 @@ jobs:
             scripts/check-failpoints-absent.sh scripts/kafka-broker.sh \
             scripts/gen-kafka-fixtures.sh scripts/kafka-cluster.sh \
             scripts/kafka-recreated-topic.sh \
+            scripts/kafka-damaged-batch.sh \
             scripts/update-surface-snapshots.sh \
             scripts/s3-lab.sh docker/s3-servers/init/bootstrap.sh \
             benchmarks/kafka_compare/crash/*.sh benchmarks/aws/*.sh
