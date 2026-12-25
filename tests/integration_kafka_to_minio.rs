@@ -2766,6 +2766,216 @@ async fn a_restart_without_the_groups_offset_skips_nothing() {
     }
 }
 
+/// Some passes over a topic nothing new is written to: enough to start every
+/// partition.
+async fn quiet_passes(engine: &mut vtop_cli::Engine) {
+    for _ in 0..8 {
+        if let Err(e) = engine.process_once(SOURCE).await {
+            eprintln!("a pass failed: {e}");
+        }
+    }
+}
+
+/// Run passes until exactly the offsets `wanted` names, per partition, are
+/// archived from the topic with id `id`, each once.
+async fn archive_only(
+    engine: &mut vtop_cli::Engine,
+    id: &str,
+    wanted: &[(i32, std::ops::Range<i64>)],
+) {
+    let once = |offsets: &std::ops::Range<i64>| offsets.clone().map(|at| (at, 1)).collect();
+    let wanted: std::collections::BTreeMap<i32, std::collections::BTreeMap<i64, usize>> =
+        wanted.iter().map(|(p, of)| (*p, once(of))).collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while archived_of(engine, id).await != wanted {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "wanted are {wanted:?}; archived are {:?}",
+            all_archived(engine).await
+        );
+        if let Err(e) = engine.process_once(SOURCE).await {
+            eprintln!("a pass failed: {e}");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    quiet_passes(engine).await;
+    assert_eq!(archived_of(engine, id).await, wanted, "and nothing more");
+}
+
+/// Under `latest` the end of the log counts at the FIRST start of a group.
+/// The engine is stopped, twice, before a partition had a record, and records
+/// come while it is down. Neither the ledger nor the group knew the partition,
+/// so each start began at the end of the log as it was then.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn under_latest_a_restart_before_the_first_record_skips_nothing() {
+    let topic = fresh_topic_name("latest_quiet");
+    let _topic = create_topic_of(&topic, 2).await;
+    fill(&topic, &[5]);
+    let id = id_of(&topic).await;
+    let group = unique_group("latest-quiet");
+    let dir = tempfile::tempdir().unwrap();
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+    for _ in 0..2 {
+        let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+        quiet_passes(&mut engine).await;
+        assert!(all_archived(&engine).await.is_empty(), "nothing old");
+    }
+
+    fill(&topic, &[10, 12]);
+    let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+    archive_only(&mut engine, &id, &[(0, 5..15), (1, 0..12)]).await;
+}
+
+/// The same, but records were read and not archived yet when the process was
+/// killed: no row names them.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn under_latest_records_read_and_not_archived_before_a_kill_are_read_again() {
+    let topic = fresh_topic_name("latest_killed");
+    let _topic = create_topic_of(&topic, 1).await;
+    fill(&topic, &[5]);
+    let id = id_of(&topic).await;
+    let group = unique_group("latest-killed");
+    let mut cfg = kafka_cfg(&bootstrap(), &group);
+    cfg.auto_offset_reset = "latest".into();
+    let mut adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+    let sources = [kafka_source(&topic)];
+    for _ in 0..12 {
+        assert_eq!(read_pass(&mut adapter, &sources).await, [0], "nothing old");
+    }
+    fill(&topic, &[10]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut read = 0;
+    while read < 10 {
+        assert!(std::time::Instant::now() < deadline, "precondition: read");
+        read += read_pass(&mut adapter, &sources).await[0];
+    }
+    drop(adapter);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+    let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+    archive_only(&mut engine, &id, &[(0, 5..15)]).await;
+}
+
+/// A partition is added, and written to, while the engine is stopped. One added
+/// while it runs is read from its beginning, and so must this be, whether the
+/// group has archived something of the topic already or only started it.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn under_latest_a_partition_added_while_stopped_is_read_from_its_beginning() {
+    for busy in [true, false] {
+        let topic = fresh_topic_name("latest_grown");
+        let _topic = create_topic_of(&topic, 1).await;
+        fill(&topic, &[5]);
+        let id = id_of(&topic).await;
+        let group = unique_group("latest-grown");
+        let dir = tempfile::tempdir().unwrap();
+        let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+        let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+        quiet_passes(&mut engine).await;
+        let mut wanted = Vec::new();
+        if busy {
+            fill(&topic, &[10]);
+            wanted.push((0, 5..15));
+            archive_only(&mut engine, &id, &wanted).await;
+        }
+        drop(engine);
+
+        add_partitions(&topic, 2).await;
+        wait_for_partitions(&topic, 2);
+        produce_to(&topic, 1, 20);
+        eprintln!("something archived before: {busy}");
+        let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+        wanted.push((1, 0..20));
+        archive_only(&mut engine, &id, &wanted).await;
+    }
+}
+
+/// The first batch of a partition fails and the engine is stopped. Its row
+/// brings the range back, and what came after it is read too.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn under_latest_a_failed_first_batch_is_read_again_after_a_restart() {
+    let topic = fresh_topic_name("latest_failed");
+    let _topic = create_topic_of(&topic, 1).await;
+    fill(&topic, &[5]);
+    let id = id_of(&topic).await;
+    let group = unique_group("latest-failed");
+    let dir = tempfile::tempdir().unwrap();
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+    let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+    quiet_passes(&mut engine).await;
+    fill(&topic, &[10]);
+    let throttled = vtop_upload::MockBackend::new().with_throttled_manifest_puts(1000);
+    let throttled = std::sync::Arc::new(throttled);
+    let (start, end, _) = fail_first_window(&mut engine, &throttled).await;
+    assert_eq!((start, end), (5, 14));
+    drop(engine);
+
+    fill(&topic, &[10]);
+    let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+    archive_only(&mut engine, &id, &[(0, 5..25)]).await;
+}
+
+/// A topic whose partitions were started and had no record is deleted and
+/// created again: while the engine runs, and while it is stopped, where a row
+/// of another partition names the old topic. All of the new one is read.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn under_latest_a_recreated_topic_with_a_quiet_partition_is_read_from_its_beginning() {
+    for stopped in [true, false] {
+        let topic = fresh_topic_name("latest_recreated");
+        let old = create_topic_of(&topic, 2).await;
+        fill(&topic, &[5, 5]);
+        let old_id = id_of(&topic).await;
+        let group = unique_group("latest-recreated");
+        let dir = tempfile::tempdir().unwrap();
+        let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+        let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+        quiet_passes(&mut engine).await;
+        if stopped {
+            fill(&topic, &[10]);
+            archive_only(&mut engine, &old_id, &[(0, 5..15)]).await;
+            drop(engine);
+            let _new = recreate_topic(&topic, old, &[30, 30]).await;
+            let new_id = id_of(&topic).await;
+            let mut engine = engine_over(dir.path(), &topic, &group, "latest", &mock).await;
+            archive_only(&mut engine, &new_id, &[(0, 0..30), (1, 0..30)]).await;
+            continue;
+        }
+        let _new = recreate_topic(&topic, old, &[30, 30]).await;
+        let new_id = id_of(&topic).await;
+        eprintln!("the group has {:?}", group_offset_if_any(&topic, &group));
+        archive_all_of(&mut engine, &new_id, &[30, 30]).await;
+    }
+}
+
+/// `earliest` is as it was: a start commits nothing for the group, and a
+/// partition nothing was archived of is read from the start of its log.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn under_earliest_a_start_commits_nothing_and_a_restart_reads_all() {
+    let topic = fresh_topic_name("earliest_quiet");
+    let _topic = create_topic_of(&topic, 1).await;
+    let group = unique_group("earliest-quiet");
+    let dir = tempfile::tempdir().unwrap();
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+    let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+    quiet_passes(&mut engine).await;
+    drop(engine);
+    assert_eq!(group_offset_if_any(&topic, &group), None);
+
+    fill(&topic, &[10]);
+    let id = id_of(&topic).await;
+    add_partitions(&topic, 2).await;
+    wait_for_partitions(&topic, 2);
+    produce_to(&topic, 1, 7);
+    let mut engine = engine_over(dir.path(), &topic, &group, "earliest", &mock).await;
+    archive_only(&mut engine, &id, &[(0, 0..10), (1, 0..7)]).await;
+}
+
 /// #727: a topic is recreated while the engine is down, its group's offset goes
 /// with it, and the ledger's rows have no topic id. The new log is far shorter
 /// than the ledger's position. Under `latest` the engine must not start at the
