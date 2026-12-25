@@ -626,6 +626,43 @@ longest time between two passes, and `for` to that window plus 15 minutes.
 or a Kafka cluster that is away for longer than 15 minutes, while the source keeps its data until it
 is back.
 
+## VtopSourcePatternEmpty
+
+**What it means.** A pattern under `paths` has matched no file for 30 minutes.
+Nothing is archived for it. No read fails, because there is nothing to read, so
+no other alert has to fire.
+
+**Which sources it covers.** `file` (whole-file mode too) and `syslog_spool`.
+Kafka topics are not counted here.
+
+**What the engine already did.** It looks again on every pass and reads what
+appears. It goes on with the other patterns.
+
+**What to check.** The WARN line names the pattern and the directory it looks in:
+
+- `source pattern matches no file`: it has matched nothing since the engine
+  started;
+- `source pattern no longer matches any file`: it did match, and has not for a
+  minute.
+
+`directory_exists=false` points at a mount that did not come back or a directory
+that was renamed. With `true`, the disk can still be missing: an empty mount
+point is a directory too. Compare `mount` or `findmnt` with what you expect.
+Otherwise the application writes elsewhere or not at all, or the pattern is
+misspelled.
+
+**What to do.** Mount the disk or correct the pattern. Files that appear are
+read without a restart; a changed pattern needs one. What was rotated and
+removed before the engine could read it is lost.
+
+**When it is safe to ignore.** For an application that writes only now and then.
+If a pattern is meant to be empty most of the time, silence the alert for that
+instance, or leave the pattern out until it is needed.
+
+**What it does not see.** With `delete_after_commit` an empty directory is the
+normal state, so only a directory that is gone counts. An empty mount point is
+then not noticed. Two patterns that match the same files both count as matched.
+
 ## VtopKafkaTopicRecreated
 
 **What it means.** A topic the engine reads was deleted and created again, or its

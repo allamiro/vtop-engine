@@ -13,6 +13,7 @@ use crate::file_source::{
     CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::patterns::{self, Patterns};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -72,6 +73,8 @@ pub struct SyslogSpoolSource {
     /// What the last discovery could not look up, and why. A sync Mutex
     /// because `discover_sources` takes `&self`.
     unseen: std::sync::Mutex<Unseen>,
+    /// Which patterns matched no file. A Mutex for the same reason.
+    patterns: std::sync::Mutex<Patterns>,
     cursors: HashMap<String, SpoolCursor>,
     /// Per spool, the recorded ends its re-reads stop at (#626), as the file
     /// source keeps them: end -> (start, inode).
@@ -101,6 +104,14 @@ pub struct SyslogSpoolSource {
     read_in_part: HashSet<String>,
 }
 
+/// The spools the patterns match, the paths that could not be looked up with
+/// the reason, and what each pattern matched ([`SyslogSpoolSource::matched`]).
+type MatchedSpools = (
+    Vec<PathBuf>,
+    BTreeMap<PathBuf, String>,
+    Vec<patterns::Matched>,
+);
+
 /// How many cuts one spool keeps; the lowest is dropped beyond it.
 const MAX_CUTS_PER_SPOOL: usize = 1024;
 
@@ -109,6 +120,7 @@ impl SyslogSpoolSource {
         Self {
             paths,
             unseen: Default::default(),
+            patterns: Default::default(),
             cursors: HashMap::new(),
             cuts: HashMap::new(),
             refused_cuts: Vec::new(),
@@ -210,7 +222,7 @@ impl SyslogSpoolSource {
             lost.retain(|(_, was, why)| !is_there(&here, was, why));
         }
         if lost.iter().any(|(_, _, why)| *why != CUT) {
-            let (listed, _) = self.matched().unwrap_or_default();
+            let (listed, ..) = self.matched().unwrap_or_default();
             let there = listed
                 .iter()
                 .filter_map(|path| std::fs::metadata(path).ok())
@@ -335,24 +347,32 @@ impl SyslogSpoolSource {
 
     /// The spool files the patterns match, and the paths that could not be
     /// looked up ([`Match::Unseen`]) with the reason. Two patterns can name
-    /// files in one closed directory: such a path is there once.
-    fn matched(&self) -> Result<(Vec<PathBuf>, BTreeMap<PathBuf, String>), VtopError> {
+    /// files in one closed directory: such a path is there once. With them,
+    /// what each pattern matched.
+    fn matched(&self) -> Result<MatchedSpools, VtopError> {
+        let mut by_pattern = Vec::with_capacity(self.paths.len());
         let mut files = Vec::new();
         let mut unseen = BTreeMap::new();
         for pattern in &self.paths {
+            let mut of_this = patterns::Matched::default();
             each_match(pattern, |found| match found {
-                Match::File(path, _) => files.push(path),
+                Match::File(path, _) => {
+                    of_this.files += 1;
+                    files.push(path);
+                }
                 Match::Unseen(path, why) => {
+                    of_this.unseen += 1;
                     unseen.insert(path, why);
                 }
             })?;
+            by_pattern.push(of_this);
         }
         if !unseen.is_empty() {
             // Closed between two patterns that name it: listed as the file.
             let files: HashSet<&PathBuf> = files.iter().collect();
             unseen.retain(|path, _| !files.contains(path));
         }
-        Ok((files, unseen))
+        Ok((files, unseen, by_pattern))
     }
 
     /// Read one spool of a pass. `turn` is its place in a bounded pass
@@ -1106,7 +1126,11 @@ impl SourceAdapter for SyslogSpoolSource {
             source_name: path.to_string_lossy().into_owned(),
             format: TelemetryFormat::Syslog,
         };
-        let (files, unseen) = self.matched()?;
+        let (files, unseen, by_pattern) = self.matched()?;
+        if let Ok(mut patterns) = self.patterns.lock() {
+            // Nothing here deletes a spool.
+            patterns.listed(&SourceType::SyslogSpool, &self.paths, &by_pattern, false);
+        }
         let named =
             |(path, why): (&PathBuf, &String)| (path.to_string_lossy().into_owned(), why.clone());
         if let Ok(mut last) = self.unseen.lock() {
