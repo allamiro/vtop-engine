@@ -13,6 +13,7 @@ use crate::file_source::{
     CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::lost_range::{Evidence, Kind, Reached};
 use crate::open_lines::OpenLines;
 use crate::patterns::{self, Patterns};
 use async_trait::async_trait;
@@ -105,6 +106,8 @@ pub struct SyslogSpoolSource {
     lost_while_left: LostWhileLeft,
     /// See [`Self::read_in_part`].
     read_in_part: HashSet<String>,
+    /// See [`Self::hold_back_replacements`].
+    only_of: HashMap<String, u64>,
 }
 
 /// The spools the patterns match, the paths that could not be looked up with
@@ -140,7 +143,27 @@ impl SyslogSpoolSource {
             waiting: HashMap::new(),
             lost_while_left: LostWhileLeft::default(),
             read_in_part: Default::default(),
+            only_of: HashMap::new(),
         }
+    }
+
+    /// Until the next call, leave what is at each of these paths for a later
+    /// pass if it is not the spool with this inode.
+    pub fn hold_back_replacements(&mut self, only_of: HashMap<String, u64>) {
+        self.only_of = only_of;
+    }
+
+    /// Whether `read` is of a spool that is held back: it is dropped, and the
+    /// cursor stays where it is.
+    fn is_held_back(&self, path: &str, read: &Result<SpoolSlice, SpoolReadError>) -> bool {
+        let Some(inode) = self.only_of.get(path) else {
+            return false;
+        };
+        let seen = match read {
+            Ok(slice) => Some(&slice.seen),
+            Err(failed) => failed.restart.as_ref().map(|restart| &restart.1),
+        };
+        seen.is_some_and(|seen| seen.inode != Some(*inode))
     }
 
     /// Bound the next [`SourceAdapter::read_all_batch_candidates`], as
@@ -538,7 +561,7 @@ impl SyslogSpoolSource {
             let start = cursor.read_byte;
             let last_seen = cursor.seen.as_ref().map(SpoolSeen::observed);
             let cut = self.next_cut(path, start);
-            match Self::read_slice(
+            let read = Self::read_slice(
                 path.to_string(),
                 start,
                 max_records - records,
@@ -546,8 +569,12 @@ impl SyslogSpoolSource {
                 last_seen,
                 cut,
             )
-            .await
-            {
+            .await;
+            if self.is_held_back(path, &read) {
+                self.unfinished.insert(path.to_string());
+                return;
+            }
+            match read {
                 Ok(slice) => {
                     let reached = self.settle_cut(path, slice.cut);
                     let read = self.apply_slice(path, slice);
@@ -844,6 +871,40 @@ impl SyslogSpoolSource {
             slice
         })
         .map_err(|error| SpoolReadError { error, restart })
+    }
+
+    /// Whole lines of an open spool from `from`, at most up to `to`, for
+    /// [`crate::lost_range`]. `None` when no line ends there.
+    pub(crate) async fn read_lines_of(
+        mut file: tokio::fs::File,
+        path: &str,
+        from: u64,
+        to: u64,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<Option<ReadResult>, VtopError> {
+        let head = continuity::read_head(&mut file).await?;
+        let SpoolSlice {
+            records,
+            times,
+            end,
+            mut seen,
+            at_end,
+            cut,
+            ..
+        } = Self::read_opened(file, path, from, max_records, max_bytes, None, Some(to)).await?;
+        if records.is_empty() || matches!(cut, CutOutcome::Refused(..)) || (at_end && end < to) {
+            return Ok(None);
+        }
+        seen.content = ContentFingerprint::of(&head);
+        Ok(Some(ReadResult {
+            progress_start: Self::marker(path, &seen, from, from),
+            progress_end: Self::timed_marker(path, &seen, from, end, &times),
+            records,
+            first_timestamp: None,
+            last_timestamp: None,
+            verbatim: false,
+        }))
     }
 
     async fn read_opened(
@@ -1195,7 +1256,12 @@ impl SourceAdapter for SyslogSpoolSource {
             .and_then(|c| c.seen.as_ref())
             .map(SpoolSeen::observed);
         let cut = self.next_cut(&path, start);
-        match Self::read_slice(path.clone(), start, max_records, max_bytes, last_seen, cut).await {
+        let read =
+            Self::read_slice(path.clone(), start, max_records, max_bytes, last_seen, cut).await;
+        if self.is_held_back(&path, &read) {
+            return Ok(Vec::new());
+        }
+        match read {
             Ok(slice) => {
                 let reached = self.settle_cut(&path, slice.cut);
                 let mut reads = vec![self.apply_slice(&path, slice)];
@@ -1319,6 +1385,12 @@ impl SourceAdapter for SyslogSpoolSource {
             .buffer_unordered(SPOOL_READ_CONCURRENCY)
             .collect()
             .await;
+        for read in &mut results {
+            if matches!(&read.outcome, JobOutcome::Read(got, _) if self.is_held_back(&read.path, got))
+            {
+                read.outcome = JobOutcome::Deferred;
+            }
+        }
         results.sort_by_key(|read| read.order);
         if !self.waiting.is_empty() {
             let mut now: HashMap<&str, Option<Waiting>> = skipped
@@ -1602,6 +1674,17 @@ impl SourceAdapter for SyslogSpoolSource {
             return None;
         }
         Some(i128::from(c.read_byte))
+    }
+
+    /// At its path only: a spool is not looked for under another name.
+    async fn reach_range(&self, start: &ProgressMarker, end: &ProgressMarker) -> Option<Reached> {
+        let evidence = Evidence::of(start, end)?;
+        Some(evidence.reach(
+            std::iter::empty(),
+            None::<fn(&str, u64) -> std::io::Result<Vec<std::path::PathBuf>>>,
+            Kind::Spool,
+            &TelemetryFormat::Syslog,
+        ))
     }
 
     /// The cursor's committed byte, only when the cursor is PROVEN to describe
@@ -3204,6 +3287,35 @@ mod tests {
         };
         let read = report.outcomes.iter().filter(records);
         read.map(|o| o.source_index).collect()
+    }
+
+    /// A spool that replaced one whose range is archived in parts: it is left for
+    /// a later pass, whichever way it is read, and then read from its start. The
+    /// spool itself is read on, and so is every other one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_that_is_held_back_is_read_from_its_start_later() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = spools_in(dir.path(), "s", 2, |n| format!("old {n}\n"));
+        let mut s = SyslogSpoolSource::new(paths.clone());
+        assert_eq!(read_by(&pass(&mut s, &paths, None, 1 << 20).await), [0, 1]);
+        let inode = std::fs::metadata(&paths[0]).unwrap().ino();
+        s.hold_back_replacements([(paths[0].clone(), inode)].into());
+        paths.iter().for_each(|path| append(path, "more\n"));
+        assert_eq!(read_by(&pass(&mut s, &paths, None, 1 << 20).await), [0, 1]);
+        replace(&paths[0], "a new spool\n");
+        append(&paths[1], "still more\n");
+        assert_eq!(read_by(&pass(&mut s, &paths, None, 1 << 20).await), [1]);
+        assert_eq!(s.deferred_last_pass(), [0]);
+        let source = &sources(&paths)[0];
+        let read = s.read_batch_candidates(source, 100, 1 << 20, Duration::ZERO);
+        assert!(read.await.unwrap().is_empty());
+        s.hold_back_replacements(HashMap::new());
+        let report = pass(&mut s, &paths, None, 1 << 20).await;
+        assert_eq!(read_by(&report), [0]);
+        let read = report.outcomes[0].result.as_ref().unwrap();
+        assert_eq!(spool_lines(read), ["a new spool"]);
     }
 
     async fn bounded(s: &mut SyslogSpoolSource, paths: &[String], bound: PassLimit) -> Vec<usize> {
