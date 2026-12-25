@@ -194,6 +194,19 @@ impl StateStore for DeadlineStore {
             .await
     }
 
+    async fn newest_object_uris(
+        &self,
+        under: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, VtopError> {
+        self.within(
+            "newest_object_uris",
+            self.scan,
+            self.inner.newest_object_uris(under, limit),
+        )
+        .await
+    }
+
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.within(
             "list_incomplete_batches",
@@ -491,6 +504,10 @@ mod tests {
             "for_each_file_range",
         );
         expired(store.list_batches().await, "list_batches");
+        expired(
+            store.newest_object_uris(None, 1).await,
+            "newest_object_uris",
+        );
         expired(
             store.list_incomplete_batches().await,
             "list_incomplete_batches",
