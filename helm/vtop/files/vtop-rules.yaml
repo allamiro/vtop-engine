@@ -51,6 +51,8 @@
 #   read_errors_hold             20m      VtopSourceReadErrors (...at every check for this long: 15 min from first to last)
 #   partition_unreadable_window  3m       VtopKafkaPartitionUnreadable (a failed try in this window, one a minute...)
 #   partition_unreadable_hold    5m       VtopKafkaPartitionUnreadable (...at every check for this long)
+#   transaction_open_window      15m      VtopKafkaTransactionOpen (seen open for over 20m; looked at every 5m)
+#   transaction_open_hold        5m       VtopKafkaTransactionOpen (found so at every check for this long)
 #   topic_recreated_window       15m      VtopKafkaTopicRecreated
 #   object_rejected_window       1h       VtopRecordedObjectRejected
 #   opened_at_delete_window      15m      VtopFileOpenedAtDelete
@@ -455,6 +457,24 @@ groups:
           summary: "A Kafka partition {{ $labels.instance }} reads cannot be read"
           description: "The next batch of the partition is damaged, cannot be decompressed, or its leader refuses the fetch. The engine left the partition out, reads every other one, and tries again every minute. Nothing in it is skipped, so nothing behind that offset is archived, and the topic's retention goes on. The ERROR line \"a kafka partition cannot be read from this offset on\" names the topic, the partition, the offset and the error. The runbook says how to repair it, or how to go on behind the batch."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkapartitionunreadable"
+
+      # A transaction that nobody ends. The engine looks every 5 minutes and
+      # counts one that it has seen open for 20. The broker ends most by itself
+      # after the producer's transaction.timeout.ms, 15 minutes at most by
+      # default, so what is counted hangs, or has a longer limit. Not primed: the
+      # second branch catches the first event.
+      - alert: VtopKafkaTransactionOpen
+        expr: |
+          increase(vtop_kafka_partition_events_total{event="open_transaction"}[15m]) > 0
+          or
+          (vtop_kafka_partition_events_total{event="open_transaction"} > 0 unless vtop_kafka_partition_events_total{event="open_transaction"} offset 15m)
+        for: 5m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "An open transaction holds up a Kafka partition {{ $labels.instance }} reads"
+          description: "A transaction in the partition has been open for over 20 minutes. Kafka gives a consumer nothing from its first record on, whoever wrote it, so nothing behind it is archived, and the topic's retention goes on. No read fails, and the consumer group shows no lag that names it. The WARN line \"a kafka partition is not read past a transaction that stays open\" names the topic and the partition. If the producer is gone, end the transaction: the runbook says how."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatransactionopen"
 
       # A Kafka topic deleted and recreated, or a log cut short, under a
       # running engine (#675). Kafka only. A topic whose id changed is read

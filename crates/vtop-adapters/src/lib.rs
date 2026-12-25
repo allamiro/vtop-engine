@@ -12,6 +12,8 @@ pub mod kafka_source;
 #[cfg(feature = "kafka")]
 mod kafka_topic_id;
 mod listing;
+#[cfg(feature = "kafka")]
+mod open_transactions;
 mod rotated;
 #[cfg(feature = "kafka")]
 mod stepped_over;

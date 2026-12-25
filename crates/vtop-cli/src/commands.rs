@@ -768,8 +768,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // What this run knows it did not archive: files it could not go on
             // to, sources it could not read, ranges that failed earlier and
             // that a source refused to give again or gave only in part, Kafka
-            // partitions whose start is not known yet, and batches that
-            // failed. Said after the batches, where it is not
+            // partitions whose start is not known yet or that an open
+            // transaction holds up, and batches that failed. Said after the batches, where it is not
             // scrolled away by them, and as one event for whoever reads the
             // log.
             let left = engine.files_left_for_next_run();
@@ -781,6 +781,12 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .count();
             let unfinished = engine.ranges_unfinished(&source_type);
             let waiting = engine.partitions_waiting(&source_type);
+            // Asks the brokers, which a run that failed has just had trouble
+            // with.
+            let (open, not_told) = match &error {
+                None => engine.transactions_open(&source_type),
+                Some(_) => Default::default(),
+            };
             let in_part = engine.sources_read_in_part(&source_type);
             let behind = if source_type == SourceType::File {
                 engine.files_left_behind()
@@ -811,6 +817,12 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             if !waiting.is_empty() {
                 notes.push(crate::engine::partitions_waiting_note(&waiting));
             }
+            if !open.is_empty() {
+                notes.push(crate::engine::transactions_open_note(&open));
+            }
+            if !not_told.is_empty() {
+                notes.push(crate::engine::transactions_unknown_note(&not_told));
+            }
             if uncommitted > 0 {
                 notes.push(crate::engine::batches_not_committed_note(uncommitted));
             }
@@ -824,6 +836,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     ranges_not_handed_back = refused,
                     ranges_unfinished = unfinished,
                     partitions_waiting = waiting.len(),
+                    transactions_open = open.len(),
+                    transactions_unknown = not_told.len(),
                     batches_not_committed = uncommitted,
                     "process-once did not archive everything it knows of"
                 );

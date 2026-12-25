@@ -8,6 +8,7 @@ use crate::base::{
     AdapterReadReport, DiscoveredSource, ReadResult, SourceAdapter, SourceReadOutcome,
     SourceRetentionLoss,
 };
+use crate::open_transactions::Open;
 use crate::unreadable::{from_the_group, is_partition_error, Change, Probe};
 use crate::warn_limit::WarnLimiter;
 use async_trait::async_trait;
@@ -1795,6 +1796,8 @@ pub struct KafkaSource {
     stored_at: HashMap<(String, i32), Option<i64>>,
     /// Partitions that cannot be read, left out of the assignment.
     unreadable: crate::unreadable::Unreadable,
+    /// Partitions that an open transaction holds up.
+    open_transactions: crate::open_transactions::OpenTransactions,
     /// The partitions a record of which has come since the start.
     seen: HashSet<(String, i32)>,
     /// Retention loss observed but not yet delivered, per topic (#361). The
@@ -1986,6 +1989,7 @@ impl KafkaSource {
             past_markers: HashMap::new(),
             stored_at: HashMap::new(),
             unreadable: Default::default(),
+            open_transactions: Default::default(),
             seen: HashSet::new(),
             pending_lost: BTreeMap::new(),
             said_not_kept: HashMap::new(),
@@ -2533,6 +2537,96 @@ impl KafkaSource {
         self.unreadable.next_search(Instant::now())
     }
 
+    /// The partitions of `keys` that an open transaction holds up now, and
+    /// those that both questions were answered for: the end of the log with
+    /// open transactions and without. The first is asked first, so records that
+    /// arrive between the two are not taken for one.
+    fn ask_open_transactions(&self, keys: &[(String, i32)]) -> (Vec<(String, i32)>, Vec<Open>) {
+        let (Some(committed), false) = (&self.consumer, keys.is_empty()) else {
+            return (Vec::new(), Vec::new());
+        };
+        // Of its own, for these questions only: a consumer has one level.
+        let with_open: KafkaResult<BaseConsumer> = build_client_config(&self.cfg)
+            .map_err(|e| KafkaError::ClientCreation(e.to_string()))
+            .and_then(|mut config| config.set("isolation.level", "read_uncommitted").create());
+        let Ok(with_open) = with_open else {
+            return (Vec::new(), Vec::new());
+        };
+        let ends = list_offsets_by_leader(&with_open, keys, Offset::End, |_| None);
+        let known = |key: &&(String, i32)| ends.get(*key).is_some_and(Result::is_ok);
+        let keys: Vec<(String, i32)> = keys.iter().filter(known).cloned().collect();
+        let firsts = list_offsets_by_leader(committed, &keys, Offset::End, |_| None);
+        let (mut asked, mut open) = (Vec::new(), Vec::new());
+        for key in keys {
+            let (Some(Ok(end)), Some(Ok(first))) = (ends.get(&key), firsts.get(&key)) else {
+                continue;
+            };
+            if end > first {
+                open.push(Open {
+                    key: key.clone(),
+                    first: *first,
+                    end: *end,
+                });
+            }
+            asked.push(key);
+        }
+        (asked, open)
+    }
+
+    /// The partitions with a transaction that is open now, and those that no
+    /// broker said it of, as `topic[partition]`. Asks the brokers. Finding no
+    /// records says nothing about what is behind the first one of a transaction.
+    pub fn transactions_open(&self) -> (Vec<String>, Vec<String>) {
+        let mut unknown = self.open_transactions.read();
+        let (asked, open) = self.ask_open_transactions(&unknown);
+        let asked: std::collections::HashSet<(String, i32)> = asked.into_iter().collect();
+        unknown.retain(|key| !asked.contains(key));
+        let name = |key: (String, i32)| format!("{}[{}]", key.0, key.1);
+        let open = open.into_iter().map(|open| name(open.key)).collect();
+        (open, unknown.into_iter().map(name).collect())
+    }
+
+    /// Name a partition that gives nothing because a transaction in it stays
+    /// open (audit K7). Asks only for those that have given nothing since the
+    /// last look, and never fails the pass.
+    fn look_for_open_transactions(&mut self) {
+        let keys = self.open_transactions.due(Instant::now());
+        if keys.is_empty() {
+            return;
+        }
+        let (asked, open) = self.ask_open_transactions(&keys);
+        let looked = self.open_transactions.looked(&asked, open, Instant::now());
+        for (topic, partition) in looked.ended {
+            tracing::info!(
+                topic,
+                partition,
+                "the open transaction that held a kafka partition up has ended"
+            );
+        }
+        for (open, say, age) in looked.held {
+            count_partition_event("open_transaction");
+            if say {
+                tracing::warn!(
+                    topic = %open.key.0,
+                    partition = open.key.1,
+                    read_to = open.first,
+                    log_end = open.end,
+                    seen_for_secs = age.as_secs(),
+                    "a kafka partition is not read past a transaction that stays open. Nothing \
+                     from there on is archived until it ends, records of other \
+                     producers included, and the topic's retention goes on. If its producer is \
+                     gone, end it: see VtopKafkaTransactionOpen in the runbooks"
+                );
+            }
+        }
+    }
+
+    /// Look for open transactions this often. For live tests.
+    #[doc(hidden)]
+    pub fn look_for_open_transactions_every(&mut self, every: Duration) {
+        self.open_transactions.look_every(every);
+    }
+
     /// Remember which of the partitions `listed` for `sources` are not in
     /// `assigned`.
     fn note_not_started(
@@ -2881,6 +2975,7 @@ impl KafkaSource {
         self.stored_at.retain(|key, _| other(key));
         self.seen.retain(other);
         self.unreadable.retain(other);
+        self.open_transactions.forget(other);
         self.stored_since.retain(|key, _| other(key));
         self.pin_deferred.retain(|key, _| other(key));
         self.has_commit.retain(|key| other(key));
@@ -4675,6 +4770,8 @@ impl KafkaSource {
         self.seen.retain(|(topic, _)| live.contains(topic.as_str()));
         self.unreadable
             .retain(|(topic, _)| live.contains(topic.as_str()));
+        self.open_transactions
+            .forget(|(topic, _)| live.contains(topic.as_str()));
     }
 
     /// Partition ids for `topic`, served from cache when fresh.
@@ -6099,6 +6196,12 @@ impl SourceAdapter for KafkaSource {
             );
         }
 
+        let gave = |(topic, p): &(String, i32)| {
+            let idx = topic_index.get(topic.as_str());
+            idx.is_some_and(|&idx| delivered_local.contains_key(&(idx, *p)))
+        };
+        self.open_transactions
+            .passed(&self.assigned, gave, Instant::now());
         if must_reassign {
             self.assigned.clear();
         }
@@ -6172,6 +6275,7 @@ impl SourceAdapter for KafkaSource {
             );
             self.check_stalled_partitions();
         }
+        self.look_for_open_transactions();
 
         // Demux into one ReadResult per (topic, partition), routed to the
         // outcome of the source that owns the topic. The ENGINE isolates
