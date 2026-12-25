@@ -8026,6 +8026,9 @@ impl Engine {
                     tracing::error!(error = %e, source_type = %st, "process cycle error");
                 }
             }
+            if let Some(mx) = telemetry::metrics() {
+                mx.last_cycle_timestamp_seconds.set(Utc::now().timestamp());
+            }
             self.failure_streak = next_failure_streak(
                 self.failure_streak,
                 self.cycle_had_failure,
@@ -15374,6 +15377,9 @@ mod tests {
             .unwrap();
         let store = Arc::new(vtop_upload::MockBackend::new());
         engine.backend = store.clone();
+        let mx = telemetry::init().unwrap();
+        mx.last_cycle_timestamp_seconds.set(0);
+        let started = Utc::now().timestamp();
         let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
         let driver = async {
             while !store
@@ -15381,6 +15387,9 @@ mod tests {
                 .iter()
                 .any(|uri| uri.ends_with(".manifest.json"))
             {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            while mx.last_cycle_timestamp_seconds.get() < started {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             stop.send("test-stop").unwrap();

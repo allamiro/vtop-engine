@@ -303,6 +303,9 @@ pub struct Metrics {
     /// Batches accumulated but not yet sealed. A gauge that climbs without
     /// bound means sealing has stalled.
     pub inflight_batches: IntGauge,
+    /// When the engine last finished a pass over all its sources (Unix time);
+    /// 0 until the first. A process that hangs in one still answers scrapes.
+    pub last_cycle_timestamp_seconds: IntGauge,
     /// Batches sealed and on their way to VERIFIED and their source commit,
     /// across source types: uploading, verifying, or verified and waiting
     /// for a batch sealed before them. Bounded by the upload width and the
@@ -740,6 +743,11 @@ impl Metrics {
             "Batches accumulated in memory but not yet sealed",
         ))?;
         registry.register(Box::new(inflight_batches.clone()))?;
+        let last_cycle_timestamp_seconds = IntGauge::with_opts(Opts::new(
+            "last_cycle_timestamp_seconds",
+            "Unix time at which the engine last finished a pass over all its sources; 0 until the first",
+        ))?;
+        registry.register(Box::new(last_cycle_timestamp_seconds.clone()))?;
         let sealed_batches_in_flight = IntGauge::with_opts(Opts::new(
             "sealed_batches_in_flight",
             "Batches sealed and not yet settled: uploading, verifying, or verified and waiting for a batch sealed before them",
@@ -788,6 +796,7 @@ impl Metrics {
             batch_duration_seconds,
             compression_ratio,
             inflight_batches,
+            last_cycle_timestamp_seconds,
             sealed_batches_in_flight,
             upload_width,
             bucket_versioning_paused,
