@@ -44,6 +44,7 @@ use vtop_state::{connect_state_store_with_deadline, BatchPatch, BatchRecord, Sta
 use vtop_upload::multipart::{self, MultipartFence, MultipartUploadConfig};
 use vtop_upload::{ObjectChecksum, UploadBackend};
 
+use crate::failed_ranges::FailedRanges;
 use crate::failpoints;
 use crate::rebuild::{RecordedWindow, RecordedWindows};
 use crate::spans::{self, BatchTrace, Stage};
@@ -3094,7 +3095,7 @@ impl PendingBuffer {
     /// file takes the path (#558). A Kafka read continues a window unless both
     /// name a topic id and the ids differ: two incarnations of a topic number
     /// their offsets separately, so one window of both would carry a range no
-    /// marker can claim. Offsets are not judged.
+    /// marker can claim. Nor does a read that starts at or below its end.
     fn continues(&self, start: &ProgressMarker) -> bool {
         let Some(end) = self.latest_end.as_ref() else {
             return true;
@@ -3129,18 +3130,10 @@ impl PendingBuffer {
                     ..
                 },
             ) => same_file(*end_inode, *start_inode) && end_byte == start_byte,
-            (
-                ProgressMarker::Kafka {
-                    topic_id: Some(end_id),
-                    ..
-                },
-                ProgressMarker::Kafka {
-                    topic_id: Some(start_id),
-                    ..
-                },
-            ) => end_id == start_id,
-            // One of them names no id. Within one log a later read starts
-            // higher; a lower start is another log's.
+            // Within one log a later read starts higher. A lower start is
+            // another log's, or the same one read from its beginning again:
+            // the brokers named another id for the topic and then this one
+            // again (review of #1189).
             (
                 ProgressMarker::Kafka {
                     topic_id: end_id,
@@ -3152,7 +3145,10 @@ impl PendingBuffer {
                     start_offset,
                     ..
                 },
-            ) => end_id == start_id || start_offset > end_offset,
+            ) => {
+                let other_topic = matches!((end_id, start_id), (Some(a), Some(b)) if a != b);
+                !other_topic && start_offset > end_offset
+            }
             _ => true,
         }
     }
@@ -3566,6 +3562,9 @@ pub struct Engine {
     /// a drained window that covers exactly one of these is sealed at the
     /// instant the earlier attempt recorded, so it names the same key.
     recorded: RecordedWindows,
+    /// Kafka ranges that failed and are not archived yet, for the report of
+    /// what is lost when their topic is recreated ([`Engine::name_lost_ranges`]).
+    failed_ranges: FailedRanges,
     /// The clock a drained window's seal instant is read from. `Utc::now`,
     /// except in tests that replay a window in another hour.
     seal_clock: SealClock,
@@ -3648,6 +3647,9 @@ struct InFlight {
     /// (#626 PR 2); if it fails, it hands nothing back (the rewind below it
     /// covers it).
     superseded: bool,
+    /// Superseded, and the rewind below it was refused: nothing reads its
+    /// range again, so if it fails too, that is reported as its own loss.
+    not_read_again: bool,
     /// Set once this window's failure has been acted on.
     failure_handled: bool,
     task: Option<tokio::task::JoinHandle<Result<VerifyStep, VtopError>>>,
@@ -4219,6 +4221,7 @@ impl Engine {
             last_multipart_sweep: None,
             unsettled: Vec::new(),
             recorded: RecordedWindows::default(),
+            failed_ranges: FailedRanges::default(),
             seal_clock: Arc::new(Utc::now),
             inflight: HashMap::new(),
             upload_slots,
@@ -4574,6 +4577,24 @@ impl Engine {
             .count()
     }
 
+    /// The Kafka partitions of `source_type` that the last pass over their
+    /// topic did not read, because where to start in them is not known, or
+    /// whether their topic is still the one a failed range was read from.
+    /// Finding no records says nothing about them. Empty for a file or spool.
+    pub fn partitions_waiting(&mut self, source_type: &SourceType) -> Vec<String> {
+        #[cfg(feature = "kafka")]
+        if let Some(kafka) = self
+            .adapters
+            .get_mut(source_type)
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<KafkaSource>())
+        {
+            return kafka.partitions_waiting();
+        }
+        #[cfg(not(feature = "kafka"))]
+        let _ = source_type;
+        Vec::new()
+    }
+
     /// How many files or spools held more than the last read of them took in
     /// (`max_records`, `max_bytes`), after [`Self::process_once`]: it reads
     /// each once, so the rest is for the next run. 0 for Kafka, whose poll
@@ -4909,7 +4930,9 @@ impl Engine {
             // once reading starts again.
             let limit = self.upload_width();
             self.resize_upload_slots(limit);
-            return self.settle_inflight(adapter, source_type).await;
+            let settled = self.settle_inflight(adapter, source_type).await;
+            self.name_lost_ranges(adapter, source_type);
+            return settled;
         }
         let discovery_started = Instant::now();
         // A later pass of `process-once` goes on with the list its first one
@@ -5574,6 +5597,7 @@ impl Engine {
                         window,
                         bytes,
                         superseded: false,
+                        not_read_again: false,
                         failure_handled: false,
                         task: None,
                         result: Some(Err(VtopError::Other(
@@ -5602,6 +5626,7 @@ impl Engine {
                             window,
                             bytes,
                             superseded: false,
+                            not_read_again: false,
                             failure_handled: false,
                             task: None,
                             result: Some(Err(e)),
@@ -5639,6 +5664,7 @@ impl Engine {
                     window,
                     bytes,
                     superseded: false,
+                    not_read_again: false,
                     failure_handled: false,
                     task: Some(task),
                     result: None,
@@ -5662,7 +5688,9 @@ impl Engine {
         }
 
         self.observe_width();
-        self.settle_inflight(adapter, source_type).await
+        let settled = self.settle_inflight(adapter, source_type).await;
+        self.name_lost_ranges(adapter, source_type);
+        settled
     }
 
     /// The width controller's verdict (#102) on every request answered since
@@ -5915,6 +5943,9 @@ impl Engine {
         // Windows of a unit sealed after one of its windows failed: read
         // again with it, so recorded like it once the rewind has landed.
         let mut read_again: Vec<RecordedWindow> = Vec::new();
+        // Failed windows above one that failed too: the rewind to the lowest
+        // reads them again, if the source grants it.
+        let mut failed_above: Vec<RecordedWindow> = Vec::new();
 
         // Failures first, wherever they are in the queue: the read head is
         // past them, and the next read must start at their first byte.
@@ -5923,7 +5954,19 @@ impl Engine {
                 continue;
             }
             queue[i].failure_handled = true;
+            let window = &queue[i].window;
+            self.failed_ranges.failed(&window.start, &window.end);
+            if queue[i].not_read_again {
+                self.report_not_read_again(
+                    source_type,
+                    &window.start,
+                    window,
+                    &"its source refused to hand back a failed range below it",
+                );
+                continue;
+            }
             if queue[i].superseded {
+                failed_above.push((**window).clone());
                 tracing::debug!(
                     source = queue[i].window.source(),
                     range = %queue[i].window.range(),
@@ -6003,6 +6046,7 @@ impl Engine {
             let window = entry.window;
             match entry.result.take() {
                 Some(Ok(VerifyStep::Verified(v))) if entry.superseded => {
+                    self.failed_ranges.archived(&window.start, &window.end);
                     // Held VERIFIED, as recovery holds a row above a range
                     // being read again (#624): it settles once the source
                     // has committed through its end, which only the failed
@@ -6030,12 +6074,19 @@ impl Engine {
                 }
                 Some(Ok(VerifyStep::Verified(v))) => {
                     let batch_id = v.batch_id.clone();
+                    self.failed_ranges.archived(&window.start, &window.end);
                     match self.pipeline().commit_verified(adapter, v).await {
                         Ok(outcome) => {
                             // The source commit failed: the row stays
                             // VERIFIED, and a later pass retries it (#624).
                             if outcome.committed {
                                 self.cycle_had_commit = true;
+                                // A commit in a topic that is gone moves no
+                                // position, so nothing below it was read.
+                                if !adapter.source_replaced(&window.end) {
+                                    let through = end_position(&window.end);
+                                    self.failed_ranges.committed(&window.end, through);
+                                }
                             } else {
                                 self.unsettled.push(Unsettled::commit_failed(
                                     &batch_id,
@@ -6086,12 +6137,11 @@ impl Engine {
         // later window committed past it, and the restart's rewind of it was
         // clamped to that commit, so it was never archived. The rewind to the
         // lowest start re-reads the higher windows too.
-        let (rewinds, covered) = lowest_rewind_per_unit(rewinds);
+        let (rewinds, _) = lowest_rewind_per_unit(rewinds);
         let mut refused_units: Vec<&ProgressMarker> = Vec::new();
-        for (at, (marker, result)) in rewinds
+        for (marker, result) in rewinds
             .iter()
             .zip(adapter.replay_from_markers(&rewinds).await)
-            .enumerate()
         {
             if result.is_err() {
                 refused_units.push(marker);
@@ -6110,22 +6160,30 @@ impl Engine {
                     // rotated away, say). The range is NOT being re-read, so
                     // this must be loud: it is the one outcome that leaves the
                     // archive short of the source - and counted, so it can be
-                    // alerted on rather than grepped for (#621).
-                    self.count_refused_replay(source_type, marker);
-                    // Not re-read, so nothing will rebuild it (#626).
-                    self.recorded.forget(marker);
-                    // Nor the failed windows of the unit above it, which
-                    // this rewind was to re-read.
-                    for (_, above) in covered.iter().filter(|(by, _)| *by == at) {
-                        self.count_refused_replay(source_type, above);
-                        self.recorded.forget(above);
+                    // alerted on rather than grepped for (#621). So is each
+                    // failed window of the unit above it, which this rewind
+                    // was to re-read, now or once it fails.
+                    //
+                    // The ranges of a recreated topic are named when the pass
+                    // ends (`name_lost_ranges`), less what is still in hand.
+                    let replaced = adapter.source_replaced(marker);
+                    let failed = handed_back.iter().chain(&failed_above);
+                    for window in failed.filter(|w| same_content(marker, &w.start)) {
+                        // Not re-read, so nothing will rebuild it (#626).
+                        self.recorded.forget(&window.start);
+                        if !replaced {
+                            self.report_not_read_again(source_type, marker, window, &e);
+                        }
                     }
-                    tracing::error!(
-                        source_type = %source_type,
-                        start = ?marker,
-                        error = %e,
-                        "could not hand a failed range back to its source; it will not be re-read"
-                    );
+                    if !replaced {
+                        self.failed_ranges.forget(marker);
+                        let queue = self.inflight.get_mut(source_type);
+                        for later in queue.into_iter().flatten().filter(|later| {
+                            later.superseded && same_content(marker, &later.window.start)
+                        }) {
+                            later.not_read_again = true;
+                        }
+                    }
                     first_err.get_or_insert(e);
                 }
             }
@@ -6226,6 +6284,12 @@ impl Engine {
                 .span_bytes()
                 .is_some_and(|n| n > cap.saturating_mul(limits.1 as u64));
             if records_over || bytes_over {
+                // Skipping the cut keeps memory bounded. Kafka still needs
+                // the end to guard every read against a replacement topic.
+                #[cfg(feature = "kafka")]
+                if let Some(kafka) = adapter.as_any_mut().downcast_mut::<KafkaSource>() {
+                    kafka.guard_replay_through(&window.end);
+                }
                 let (tenant, format) = self.replay_labels(&adapter.source_type(), window.source());
                 crate::rebuild::note_too_large(
                     &window,
@@ -6302,7 +6366,7 @@ impl Engine {
                 "the source read past the recorded end".to_owned(),
             ));
         }
-        self.forget_replaced_windows(&*adapter, source_type);
+        self.forget_replaced_windows(&*adapter);
         for (source, partition, start, end, why) in gone {
             for buf in self.pending.values_mut() {
                 // A topic's partitions are buffered apart and can rebuild
@@ -6332,25 +6396,75 @@ impl Engine {
     }
 
     /// Forget the windows handed back to a topic that was recreated before it
-    /// read them again: nothing rebuilds them any more. Each is reported and
-    /// counted as a refused replay, but for one that is held VERIFIED, which
-    /// is archived and settles by itself.
-    fn forget_replaced_windows(&mut self, adapter: &dyn SourceAdapter, source_type: &SourceType) {
-        let replaced = self
+    /// read them again: nothing rebuilds them any more. A buffer that was to
+    /// rebuild one is sealed as any other, with what it holds.
+    fn forget_replaced_windows(&mut self, adapter: &dyn SourceAdapter) {
+        let gone = self
             .recorded
             .take_where(|window| adapter.source_replaced(&window.start));
-        for window in replaced.iter().filter(|window| !window.above_replay) {
-            self.count_refused_replay(source_type, &window.start);
+        if gone.is_empty() {
+            return;
+        }
+        for buf in self.pending.values_mut() {
+            let first = buf.batcher.first_marker();
+            if first.is_some_and(|first| adapter.source_replaced(first)) {
+                buf.rebuild_end = None;
+            }
+        }
+    }
+
+    /// Report and count, as a refused replay, each failed range of a topic
+    /// that was deleted and recreated before all of the range was archived:
+    /// once, and only the offsets that are not. What was read and is buffered
+    /// or in flight can still be archived, and is reported if it fails.
+    fn name_lost_ranges(&mut self, adapter: &dyn SourceAdapter, source_type: &SourceType) {
+        if *source_type != SourceType::Kafka {
+            return;
+        }
+        let in_flight = self.inflight.get(source_type).into_iter().flatten();
+        let in_flight = in_flight
+            .filter(|entry| !entry.failure_handled)
+            .map(|entry| (entry.window.start.clone(), entry.window.end.clone()));
+        let buffered = self.pending.values().filter_map(|buf| {
+            let first = buf.batcher.first_marker()?;
+            Some((first.clone(), buf.latest_end.clone()?))
+        });
+        let in_hand: Vec<_> = in_flight.chain(buffered).collect();
+        let replaced = |marker: &ProgressMarker| adapter.source_replaced(marker);
+        for lost in self.failed_ranges.take_lost(replaced, &in_hand) {
+            self.count_refused_replay(source_type, &lost);
+            let source = marker_source_name(&lost);
             tracing::error!(
                 source_type = %source_type,
-                source = window.source(),
-                range = %window.range(),
+                source,
+                range = %lost.range_token(),
                 "a failed range of {} was to be read again, and its topic was deleted and \
-                 recreated first. It is gone with the old topic, unless it was read shortly \
-                 after that: it is then of the new topic, which is read from its beginning",
-                window.source()
+                 recreated first. It will not be re-read: it is gone with the old topic, unless \
+                 it was read shortly after that, when it is of the new topic, which is read from \
+                 its beginning",
+                source
             );
         }
+    }
+
+    /// `window` failed, and its source refused, at `rewind`, to read it again:
+    /// said for each range and counted, because it is what leaves the archive
+    /// short of the source.
+    fn report_not_read_again(
+        &self,
+        source_type: &SourceType,
+        rewind: &ProgressMarker,
+        window: &RecordedWindow,
+        error: &dyn std::fmt::Display,
+    ) {
+        self.count_refused_replay(source_type, &window.start);
+        tracing::error!(
+            source_type = %source_type,
+            range = %window.range(),
+            start = ?rewind,
+            error = %error,
+            "could not hand a failed range back to its source; it will not be re-read"
+        );
     }
 
     /// Stop holding the rebuilt windows whose buffer went over
@@ -6626,6 +6740,8 @@ impl Engine {
         // The windows handed back, to be re-read up to where each ended
         // (#626), once every rewind has been applied.
         let mut scanned: Vec<RecordedWindow> = Vec::new();
+        // Of recreated topics: a range has a row for each attempt that failed.
+        let mut lost = FailedRanges::default();
         for rec in incomplete {
             let action = next_recovery_action(rec.state);
             tracing::info!(batch_id = %rec.batch_id, state = %rec.state, ?action, "recovery_scan");
@@ -6737,6 +6853,7 @@ impl Engine {
                         rewinds.add_row(&rec);
                         scanned.push(RecordedWindow::from_row(&rec));
                         self.recorded.remember(RecordedWindow::from_row(&rec));
+                        self.note_failed_row(&rec);
                         // Dashboards must see this refusal path like any other
                         // replay (#123 review).
                         if let Some(mx) = telemetry::metrics() {
@@ -6776,7 +6893,7 @@ impl Engine {
                     // Its topic was deleted and recreated: no start can read
                     // the range again, so it is reported once and retired,
                     // not refused at every start.
-                    self.retire_replaced(&rec, &mut summary).await;
+                    self.retire_replaced(&rec, &mut lost, &mut summary).await;
                     spans::decide(&row, "source_replaced");
                 }
                 _ if self.committed_past(&rec) => {
@@ -6870,6 +6987,7 @@ impl Engine {
                     // re-read is sealed at the instant this row recorded.
                     scanned.push(RecordedWindow::from_row(&rec));
                     self.recorded.remember(RecordedWindow::from_row(&rec));
+                    self.note_failed_row(&rec);
                     if let Some(mx) = telemetry::metrics() {
                         // Replay is safe by design, but a sustained rate means
                         // work is being repeated - worth seeing on a dashboard.
@@ -6997,6 +7115,8 @@ impl Engine {
                 scanned.push(RecordedWindow::held_above_replay(&rec));
                 self.recorded
                     .remember(RecordedWindow::held_above_replay(&rec));
+                self.failed_ranges
+                    .archived(&rec.progress_start, &rec.progress_end);
                 self.unsettled
                     .push(Unsettled::held_back(&rec, at_hold, recheck));
                 continue;
@@ -7032,15 +7152,35 @@ impl Engine {
                     // The decision to replay is already durable; what failed is
                     // the rewind itself. Swallowing this made recovery report
                     // success for a range that was never going to be re-read.
-                    self.count_refused_replay(&source_type, marker);
+                    // The rewind was for every failed range of the unit, so
+                    // each is said and counted, once however often it failed.
+                    let mut ranges: Vec<String> = Vec::new();
+                    for window in scanned
+                        .iter()
+                        .filter(|w| !w.above_replay && same_content(marker, &w.start))
+                    {
+                        self.recorded.forget(&window.start);
+                        let range = window.range();
+                        if !ranges.contains(&range) {
+                            ranges.push(range);
+                        }
+                    }
+                    if ranges.is_empty() {
+                        ranges.push(marker.range_token());
+                    }
                     self.recorded.forget(marker);
-                    tracing::error!(
-                        start = ?marker,
-                        error = %e,
-                        "recovery could not hand an incomplete range back to its source; it will not be re-read"
-                    );
-                    summary.still_pending += 1;
-                    summary.not_handed_back.push(source_type.clone());
+                    self.failed_ranges.forget(marker);
+                    for range in ranges {
+                        self.count_refused_replay(&source_type, marker);
+                        tracing::error!(
+                            range = %range,
+                            start = ?marker,
+                            error = %e,
+                            "recovery could not hand an incomplete range back to its source; it will not be re-read"
+                        );
+                        summary.still_pending += 1;
+                        summary.not_handed_back.push(source_type.clone());
+                    }
                 }
             }
         }
@@ -7179,6 +7319,17 @@ impl Engine {
         })
     }
 
+    /// Keep the range of `rec`, a row to be read again, for the report of what
+    /// is lost, from where its source is committed.
+    fn note_failed_row(&mut self, rec: &BatchRecord) {
+        let (start, end) = (&rec.progress_start, &rec.progress_end);
+        self.failed_ranges.failed(start, end);
+        let adapter = self.adapters.get(&rec.source_type);
+        if let Some(through) = adapter.and_then(|adapter| adapter.committed_through(start)) {
+            self.failed_ranges.committed(start, through);
+        }
+    }
+
     /// Whether what `rec` was read from was replaced since, so that nothing
     /// of its range can be read again ([`SourceAdapter::source_replaced`]).
     fn source_replaced(&self, rec: &BatchRecord) -> bool {
@@ -7190,22 +7341,32 @@ impl Engine {
     /// Retire a range that was not archived and is gone with its source:
     /// counted as a refused replay, reported, and SUPERSEDED, which
     /// `vtopctl audit-coverage` judges as a failed range. A failed write
-    /// leaves the row as it was, and the next start reports it again.
-    async fn retire_replaced(&self, rec: &BatchRecord, summary: &mut RecoverySummary) {
-        self.count_refused_replay(&rec.source_type, &rec.progress_start);
-        summary.not_handed_back.push(rec.source_type.clone());
-        let range = ProgressMarker::spanning(&rec.progress_start, &rec.progress_end).range_token();
-        tracing::error!(
-            batch_id = %rec.batch_id,
-            source = %rec.source_name,
-            range = %range,
-            "batch {} (range {range} of {}) was not archived, and its topic was deleted and \
-             recreated since. It is gone with the old topic, unless it was read shortly after \
-             that: it is then of the new topic, which is read from its beginning. It is retired, \
-             so this line is not repeated",
-            rec.batch_id,
-            rec.source_name,
-        );
+    /// leaves the row as it was, and the next start reports it again. `said`
+    /// holds the ranges reported so far.
+    async fn retire_replaced(
+        &self,
+        rec: &BatchRecord,
+        said: &mut FailedRanges,
+        summary: &mut RecoverySummary,
+    ) {
+        for lost in said.first_seen(&rec.progress_start, &rec.progress_end) {
+            self.count_refused_replay(&rec.source_type, &lost);
+            summary.not_handed_back.push(rec.source_type.clone());
+            let range = lost.range_token();
+            tracing::error!(
+                batch_id = %rec.batch_id,
+                source = %rec.source_name,
+                range = %range,
+                "batch {} (range {range} of {}) was not archived, and its topic was deleted and \
+                 recreated since. It will not be re-read: it is gone with the old topic, unless it \
+                 was read shortly after that, when it is of the new topic, which is read from its \
+                 beginning. A later batch can have archived it, or a part of it, before that: \
+                 `vtopctl audit-coverage` lists as a hole only what is missing. The batch is \
+                 retired, so this line is not repeated",
+                rec.batch_id,
+                rec.source_name,
+            );
+        }
         match self.retire_superseded(rec).await {
             Ok(()) => {
                 summary.superseded += 1;
@@ -8737,6 +8898,14 @@ pub(crate) fn other_topic_incarnation(a: &ProgressMarker, b: &ProgressMarker) ->
     }
 }
 
+/// Whether two markers are of the same unit, and of content that is not proven
+/// to be another's: one rewind reads the ranges of both again, or neither.
+fn same_content(a: &ProgressMarker, b: &ProgressMarker) -> bool {
+    unit_key(a) == unit_key(b)
+        && !proven_other(generation_of(a).as_ref(), generation_of(b).as_ref())
+        && !other_topic_incarnation(a, b)
+}
+
 /// One past where a range ends within its unit, in the unit
 /// `SourceAdapter::committed_through` answers in: a byte offset, or for
 /// Kafka the offset after the last one read (`end_offset` is inclusive).
@@ -9161,6 +9330,27 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
          for that source in the log: if a record is longer than `max_bytes`, set the limit back \
          to what it was when the range failed. If there is none and the source is Kafka, raise \
          `source_poll_wait_ms`"
+    )
+}
+
+/// How many of the partitions that wait [`partitions_waiting_note`] names.
+const MAX_WAITING_NAMED: usize = 20;
+
+/// What `process-once` says when it did not read Kafka partitions, because
+/// where to start in them is not known yet. Like [`files_left_note`], it does
+/// not quote the line that ends a drain.
+pub(crate) fn partitions_waiting_note(waiting: &[String]) -> String {
+    let named = waiting.len().min(MAX_WAITING_NAMED);
+    let mut names = waiting[..named].join(", ");
+    if waiting.len() > named {
+        names.push_str(&format!(" and {} more", waiting.len() - named));
+    }
+    format!(
+        "{} Kafka partition(s) or recreated topic(s) are not read yet and may hold records that \
+         are not archived: \
+         {names}. The log says why, at WARN. Do not delete their topics. Run process-once again \
+         until a run finds nothing to archive, or use `run`",
+        waiting.len()
     )
 }
 
@@ -11950,6 +12140,7 @@ mod tests {
                     }),
                     bytes: 0,
                     superseded: false,
+                    not_read_again: false,
                     failure_handled: false,
                     task: Some(task),
                     result: None,
@@ -13580,6 +13771,11 @@ mod tests {
     /// `vtop_source_replay_refused_total` for one tenant's file sources, read
     /// back through the registry as a scrape would.
     fn refused_so_far(tenant: &str) -> u64 {
+        refused_replays(tenant, "file")
+    }
+
+    /// The same for the sources of one type.
+    fn refused_replays(tenant: &str, source_type: &str) -> u64 {
         let mx = telemetry::init().unwrap();
         mx.registry
             .gather()
@@ -13593,7 +13789,7 @@ mod tests {
                     .any(|l| l.name() == "tenant" && l.value() == tenant)
                     && labels
                         .iter()
-                        .any(|l| l.name() == "source_type" && l.value() == "file")
+                        .any(|l| l.name() == "source_type" && l.value() == source_type)
             })
             .map_or(0, |m| m.get_counter().get_value() as u64)
     }
@@ -15979,12 +16175,17 @@ mod tests {
     /// drained must not hold it, or the script stops at the first run.
     #[test]
     fn the_lines_that_say_a_backlog_is_not_drained_do_not_hold_the_line_that_says_it_is() {
+        let waiting = |n| -> String {
+            let names: Vec<String> = (0..n).map(|p| format!("t[{p}]")).collect();
+            partitions_waiting_note(&names)
+        };
         for note in [
             files_left_note(7),
             sources_not_read_note(7, 0),
             sources_not_read_note(7, 3),
             ranges_not_handed_back_note(7),
             ranges_unfinished_note(7),
+            waiting(7),
             sources_read_in_part_note(7),
             batches_not_committed_note(7),
         ] {
@@ -15992,6 +16193,9 @@ mod tests {
             assert!(!note.contains("no records available"), "{note}");
         }
         assert!(ranges_unfinished_note(7).contains("raise `source_poll_wait_ms`"));
+        assert!(waiting(2).contains("archived: t[0], t[1]. The log"));
+        assert!(waiting(20).contains("t[19]. The log"));
+        assert!(waiting(21).contains("t[19] and 1 more. The log"));
         assert!(!sources_not_read_note(7, 0).contains("DEBUG"));
         assert!(sources_not_read_note(7, 3).contains("3 of them"));
         assert!(!sources_not_read_note(100, 0).contains("at most"));
@@ -17609,6 +17813,57 @@ mod tests {
             !buf.continues(&kafka(None, 0, 0)),
             "within one log a later read starts higher"
         );
+    }
+
+    /// The brokers name another id for the topic and then the first one again
+    /// while a window of it is still buffered. The topic is read from its
+    /// beginning once more, under the id the window has. Joined, the window
+    /// would claim the range 100 to 9.
+    #[test]
+    fn a_kafka_window_is_not_continued_by_a_read_from_below_it() {
+        for id in [Some("a"), None] {
+            let read = |start: i64, end: i64| {
+                let marker = |start_offset, end_offset| ProgressMarker::Kafka {
+                    topic: "t".into(),
+                    partition: 0,
+                    start_offset,
+                    end_offset,
+                    consumer_group: "g".into(),
+                    topic_id: id.map(str::to_owned),
+                };
+                ReadResult {
+                    records: vec![b"x".to_vec(); (end - start + 1) as usize],
+                    progress_start: marker(start, start),
+                    progress_end: marker(start, end),
+                    first_timestamp: None,
+                    last_timestamp: None,
+                    verbatim: false,
+                }
+            };
+            let src = DiscoveredSource {
+                source_type: SourceType::Kafka,
+                source_name: "t".into(),
+                format: vtop_core::types::TelemetryFormat::Raw,
+            };
+            let mut buf = PendingBuffer::new("t", src, BatchLimits::default());
+            buf.append(read(100, 109));
+            assert!(
+                buf.continues(&read(110, 119).progress_start),
+                "{id:?}: the next read of the log"
+            );
+            assert!(
+                buf.continues(&read(130, 139).progress_start),
+                "{id:?}: compaction leaves gaps"
+            );
+            assert!(
+                !buf.continues(&read(0, 9).progress_start),
+                "{id:?}: the topic read from its beginning again"
+            );
+            assert!(
+                !buf.continues(&read(109, 119).progress_start),
+                "{id:?}: a record the window already holds"
+            );
+        }
     }
 
     /// A stop request fed by the test instead of the process's signals, so
@@ -19621,6 +19876,344 @@ mod tests {
             vec![kafka_range(Some("new"), 10, 14)]
         );
         assert!(engine.recorded.is_empty(), "nothing waits for a re-read");
+    }
+
+    /// A source that hands out the reads a test gives it, one list a pass.
+    struct ScriptedSource {
+        source_type: SourceType,
+        reads: Arc<std::sync::Mutex<VecDeque<Vec<ReadResult>>>>,
+        /// The topic with the id `old` was deleted and created again.
+        replaced: Arc<std::sync::atomic::AtomicBool>,
+        /// It refuses to read anything again.
+        refuses: bool,
+    }
+
+    impl ScriptedSource {
+        fn is_gone(&self, marker: &ProgressMarker) -> bool {
+            RecreatedInFlight::is_old(marker) && self.replaced.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for ScriptedSource {
+        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+            Ok(vec![DiscoveredSource {
+                source_type: self.source_type.clone(),
+                source_name: "t".into(),
+                format: vtop_core::types::TelemetryFormat::Raw,
+            }])
+        }
+        async fn read_batch_candidates(
+            &mut self,
+            _source: &DiscoveredSource,
+            _max_records: usize,
+            _max_bytes: usize,
+            _max_wait: Duration,
+        ) -> Result<Vec<ReadResult>, VtopError> {
+            Ok(self.reads.lock().unwrap().pop_front().unwrap_or_default())
+        }
+        async fn commit_progress(&mut self, _marker: &ProgressMarker) -> Result<(), VtopError> {
+            Ok(())
+        }
+        async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            if self.refuses || self.is_gone(marker) {
+                return Err(VtopError::Source("test: rewind refused".into()));
+            }
+            Ok(())
+        }
+        fn source_replaced(&self, marker: &ProgressMarker) -> bool {
+            self.is_gone(marker)
+        }
+        fn source_type(&self) -> SourceType {
+            self.source_type.clone()
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// An engine over a [`ScriptedSource`], which uploads one batch at a time,
+    /// in the order they were read, to a store that fails the first `fails`.
+    struct ScriptedEngine {
+        engine: Engine,
+        reads: Arc<std::sync::Mutex<VecDeque<Vec<ReadResult>>>>,
+        replaced: Arc<std::sync::atomic::AtomicBool>,
+        tenant: String,
+        source_type: SourceType,
+    }
+
+    impl ScriptedEngine {
+        async fn new(
+            dir: &std::path::Path,
+            tenant: &str,
+            source_type: SourceType,
+            refuses: bool,
+            fails: usize,
+        ) -> Self {
+            telemetry::init().unwrap();
+            let mut cfg = file_config(
+                dir.join("work").to_str().unwrap(),
+                &format!("sqlite://{}", dir.join("state.db").display()),
+                Vec::new(),
+                "mock",
+            );
+            cfg.engine.tenant = tenant.to_owned();
+            cfg.batching.max_records = 10;
+            cfg.batching.max_batch_age_seconds = 3_600;
+            cfg.batching.max_concurrent_batches = 1;
+            cfg.sources.file = None;
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            let store = vtop_upload::MockBackend::new().with_throttled_manifest_puts(fails);
+            engine.backend = Arc::new(store);
+            let reads: Arc<std::sync::Mutex<VecDeque<Vec<ReadResult>>>> = Arc::default();
+            let replaced: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+            let source = ScriptedSource {
+                source_type: source_type.clone(),
+                reads: Arc::clone(&reads),
+                replaced: Arc::clone(&replaced),
+                refuses,
+            };
+            engine
+                .adapters
+                .insert(source_type.clone(), Box::new(source));
+            Self {
+                engine,
+                reads,
+                replaced,
+                tenant: tenant.to_owned(),
+                source_type,
+            }
+        }
+
+        /// One pass that reads the ranges, first and last position of each.
+        fn next_pass_reads(&self, ranges: &[(i64, i64)]) {
+            let read = |&(start, end): &(i64, i64)| ReadResult {
+                records: (start..=end)
+                    .map(|n| format!("r{n}").into_bytes())
+                    .collect(),
+                progress_start: self.marker(start, start),
+                progress_end: self.marker(start, end),
+                first_timestamp: None,
+                last_timestamp: None,
+                verbatim: false,
+            };
+            let reads = ranges.iter().map(read).collect();
+            self.reads.lock().unwrap().push_back(reads);
+        }
+
+        fn marker(&self, start: i64, end: i64) -> ProgressMarker {
+            let (start_byte, end_byte) = (start.unsigned_abs(), end.unsigned_abs() + 1);
+            match self.source_type {
+                SourceType::Kafka => kafka_range(Some("old"), start, end),
+                SourceType::File => ProgressMarker::File {
+                    path: "t".into(),
+                    inode: Some(1),
+                    start_byte,
+                    end_byte,
+                    file_size: 100,
+                    mtime: String::new(),
+                    ctime: None,
+                    prefix_digest: None,
+                    content_fingerprint: None,
+                    tail_fingerprint: None,
+                },
+                _ => ProgressMarker::SyslogSpool {
+                    spool_id: "s".into(),
+                    path: "t".into(),
+                    inode: Some(1),
+                    start_byte,
+                    end_byte,
+                    received_time_start: None,
+                    received_time_end: None,
+                    file_size: None,
+                    content_fingerprint: None,
+                },
+            }
+        }
+
+        /// Passes until `n` rows of the ledger are in `state`, and some more,
+        /// for the engine to act on it. A failed row is `REPLAY_REQUIRED` too.
+        async fn pass_until(&mut self, state: BatchState, n: usize) {
+            for _ in 0..200 {
+                let rows = self.engine.store.list_batches().await.unwrap();
+                let is = |row: &&BatchRecord| match state {
+                    BatchState::Failed => {
+                        matches!(row.state, BatchState::Failed | BatchState::ReplayRequired)
+                    }
+                    _ => row.state == state,
+                };
+                if rows.iter().filter(is).count() >= n {
+                    return self.passes(3).await;
+                }
+                self.passes(1).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("the ledger never had {n} rows in {state:?}");
+        }
+
+        async fn passes(&mut self, n: usize) {
+            for _ in 0..n {
+                let _ = self.engine.run_source(self.source_type.clone(), true).await;
+            }
+        }
+
+        fn refused(&self) -> u64 {
+            refused_replays(&self.tenant, self.source_type.as_str())
+        }
+    }
+
+    /// The `range` of each ERROR line that contains `phrase`.
+    fn ranges_named(logs: &CapturedLogs, phrase: &str) -> Vec<String> {
+        let lines = logs.lines().into_iter();
+        lines
+            .filter(|line| line.contains("ERROR") && line.contains(phrase))
+            .map(|line| {
+                let range = line.split(" range=").nth(1).unwrap_or("no range");
+                range.split(' ').next().unwrap_or_default().to_owned()
+            })
+            .collect()
+    }
+
+    const TOPIC_GONE: &str = "was to be read again, and its topic was deleted and recreated";
+
+    /// Three windows fail and the one above them is archived. Only the lowest
+    /// was named when the topic was recreated before they were read again.
+    #[tokio::test]
+    async fn each_failed_window_of_a_recreated_topic_is_named_and_counted() {
+        let (logs, _guard) = CapturedLogs::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut topic =
+            ScriptedEngine::new(dir.path(), "gone-each", SourceType::Kafka, false, 3).await;
+        topic.next_pass_reads(&[(0, 9), (10, 19), (20, 29), (30, 39)]);
+        topic.pass_until(BatchState::Failed, 3).await;
+        topic.pass_until(BatchState::Verified, 1).await;
+        assert!(ranges_named(&logs, TOPIC_GONE).is_empty(), "precondition");
+
+        topic.replaced.store(true, Ordering::SeqCst);
+        topic.passes(5).await;
+        assert_eq!(
+            ranges_named(&logs, TOPIC_GONE),
+            ["p0-0-9", "p0-10-19", "p0-20-29"],
+            "each window that failed, once, and not the archived one"
+        );
+        assert_eq!(topic.refused(), 3);
+    }
+
+    /// A window of 30 records fails, and is read again in smaller batches. The
+    /// first commits, and the topic is recreated before the rest is read: the
+    /// first batch had the whole window forgotten.
+    #[tokio::test]
+    async fn the_rest_of_a_failed_window_is_named_when_a_part_of_it_was_archived() {
+        let (logs, _guard) = CapturedLogs::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut topic =
+            ScriptedEngine::new(dir.path(), "gone-rest", SourceType::Kafka, false, 1).await;
+        topic.next_pass_reads(&[(0, 29)]);
+        topic.pass_until(BatchState::Failed, 1).await;
+        topic.next_pass_reads(&[(0, 9)]);
+        topic.pass_until(BatchState::SourceCommitted, 1).await;
+        assert!(ranges_named(&logs, TOPIC_GONE).is_empty(), "precondition");
+
+        topic.replaced.store(true, Ordering::SeqCst);
+        topic.passes(5).await;
+        assert_eq!(
+            ranges_named(&logs, TOPIC_GONE),
+            ["p0-10-29"],
+            "the part that is not archived"
+        );
+        assert_eq!(topic.refused(), 1);
+    }
+
+    /// The first part of a failed window was read again and is buffered when
+    /// the topic is recreated. It is archived, so it is not named as lost.
+    #[tokio::test]
+    async fn what_was_read_again_before_the_topic_was_recreated_is_not_named_as_lost() {
+        let (logs, _guard) = CapturedLogs::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut topic =
+            ScriptedEngine::new(dir.path(), "gone-buffered", SourceType::Kafka, false, 1).await;
+        topic.next_pass_reads(&[(0, 29)]);
+        topic.pass_until(BatchState::Failed, 1).await;
+        topic.engine.config.batching.max_records = 100;
+        topic.next_pass_reads(&[(0, 9)]);
+        let buffered = topic.engine.run_source(SourceType::Kafka, false).await;
+        assert!(buffered.unwrap().is_empty(), "precondition: nothing sealed");
+
+        topic.replaced.store(true, Ordering::SeqCst);
+        topic.pass_until(BatchState::SourceCommitted, 1).await;
+        let rows = topic.engine.store.list_batches().await.unwrap();
+        let archived = rows
+            .iter()
+            .find(|row| row.state == BatchState::SourceCommitted)
+            .unwrap();
+        assert_eq!(
+            unit_range(archived),
+            (0, 10),
+            "precondition: the part is archived"
+        );
+        assert_eq!(ranges_named(&logs, TOPIC_GONE), ["p0-10-29"]);
+        assert_eq!(topic.refused(), 1);
+    }
+
+    /// Two attempts of one range fail, so the ledger has two rows of it. The
+    /// start after the topic was recreated retires both and names it once.
+    #[tokio::test]
+    async fn a_start_names_a_lost_range_once_however_often_it_failed() {
+        let (logs, _guard) = CapturedLogs::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut topic =
+            ScriptedEngine::new(dir.path(), "gone-start", SourceType::Kafka, false, 2).await;
+        for attempt in 1..=2 {
+            topic.next_pass_reads(&[(0, 9)]);
+            topic.pass_until(BatchState::Failed, attempt).await;
+        }
+        drop(topic);
+
+        let mut topic =
+            ScriptedEngine::new(dir.path(), "gone-start", SourceType::Kafka, false, 0).await;
+        topic.replaced.store(true, Ordering::SeqCst);
+        let summary = topic.engine.recover().await.unwrap();
+        assert_eq!(summary.superseded, 2, "both rows are retired: {summary:?}");
+        assert_eq!(ranges_named(&logs, "was not archived"), ["p0-0-9"]);
+        assert_eq!((topic.refused(), summary.not_handed_back.len()), (1, 1));
+    }
+
+    /// A file or a spool whose source refuses to read a failed range again: the
+    /// windows above it that fail too are lost as well. Only the lowest was
+    /// named and counted, while the engine runs and at the next start.
+    #[tokio::test]
+    async fn each_failed_window_of_a_refused_file_is_named_and_counted() {
+        const REFUSED: &str = "it will not be re-read";
+        for source_type in [SourceType::File, SourceType::SyslogSpool] {
+            let (logs, _guard) = CapturedLogs::start();
+            let dir = tempfile::tempdir().unwrap();
+            let tenant = format!("refused-{}", source_type.as_str());
+            let kind = source_type.clone();
+            let mut file = ScriptedEngine::new(dir.path(), &tenant, kind, true, 3).await;
+            file.next_pass_reads(&[(0, 9), (10, 19), (20, 29), (30, 39)]);
+            file.pass_until(BatchState::Failed, 3).await;
+            file.pass_until(BatchState::Verified, 1).await;
+            let failed = ["b0-10", "b10-20", "b20-30"];
+            assert_eq!(ranges_named(&logs, REFUSED), failed, "{tenant}");
+            assert_eq!(file.refused(), 3, "{tenant}");
+            // The start finds the object of the archived window where it was.
+            let store = Arc::clone(&file.engine.backend);
+            drop(file);
+            drop(_guard);
+
+            let (logs, _guard) = CapturedLogs::start();
+            let kind = source_type.clone();
+            let mut file = ScriptedEngine::new(dir.path(), &tenant, kind, true, 0).await;
+            file.engine.backend = store;
+            let summary = file.engine.recover().await.unwrap();
+            let mut named = ranges_named(&logs, REFUSED);
+            named.sort();
+            assert_eq!(named, failed, "{tenant}, at a start");
+            assert_eq!(summary.not_handed_back.len(), 3, "{summary:?}");
+            assert_eq!(file.refused(), 6, "{tenant}, at a start");
+        }
     }
 
     /// #782: a rewind that starts above a HELD start of the same unit is

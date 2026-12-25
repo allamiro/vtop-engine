@@ -28,6 +28,11 @@
 #            while the engine is stopped, and the broker does not answer while
 #            it starts: neither the ids nor the group's offsets are known then.
 #            Runs alone, after the others, because it freezes the broker.
+#   failed   batches of the old topic fail (the work directory cannot be
+#            written), so their range waits to be read again when the topic is
+#            deleted. It is lost with it: the running engine must say so at once
+#            and count it, and must not store records of the new topic as that
+#            range
 #   epoch    as away, after a broker restart, so the old topic's leader epoch
 #            is above the new one's. Runs alone, after the others.
 #   skipped  an older release (RECREATED_OLD_VTOPCTL) skips the beginning of
@@ -208,6 +213,14 @@ says() { # text: wait for one line with it in the engine's log
   local until=$((SECONDS + WAIT))
   until grep -q "$1" "$LOG"; do [ $SECONDS -lt $until ] || fail "the engine did not say: $1"; sleep 0.1; done
 }
+# Longer than the 30 seconds after which the engine asks for the id again: a
+# request that was under way when the engine was stopped has timed out.
+more_failures() { # lines; or the engine named the loss before
+  local until=$((SECONDS + WAIT))
+  until [ "$(grep -c 'its range was handed back to the source' "$LOG")" -ge "$1" ] || grep -q 'was to be read again, and its topic' "$LOG"; do
+    [ $SECONDS -lt $until ] || fail "SETUP: no batch failed again"; sleep 0.1
+  done
+}
 committed_to_the_end() {
   local until=$((SECONDS + 60)) lag
   while :; do
@@ -229,6 +242,11 @@ covered() { # topic-id
   { grep -F "(topic id $1)" "$ROOT/audit.txt" || true; } | sed -n 's/.* over \[0, \([0-9]*\)).*/\1/p' | awk '{end += $1} END {print end + 0}'
 }
 
+lost_is_named() {
+  if audit; then cat "$ROOT/audit.txt"; fail "audit-coverage passes over the lost range"; fi
+  grep -q 'hole \[20, 30): failed and never re-archived' "$ROOT/audit.txt" || { cat "$ROOT/audit.txt"; fail "audit-coverage does not name the lost range"; }
+}
+
 # After the new topic is archived: what must hold whatever happened.
 settled() { # prefix records end-offset
   local copies id code=0 until=$((SECONDS + WAIT))
@@ -242,7 +260,7 @@ settled() { # prefix records end-offset
   audit || code=$?
   cat "$ROOT/audit.txt"
   if [ "$code" != 0 ]; then
-    case "$NAME" in busy | twice) ;; *) fail "audit-coverage exits $code" ;; esac
+    case "$NAME" in busy | failed | twice) ;; *) fail "audit-coverage exits $code" ;; esac
     if grep -qF "$id" <<<"$(grep '^FAIL' "$ROOT/audit.txt")"; then fail "audit-coverage fails for the new topic"; fi
     if grep 'hole \[' "$ROOT/audit.txt" | grep -v 'failed and never re-archived' >&2; then fail "audit-coverage names another hole than what was lost with the old topic"; fi
     say "audit-coverage names what was lost with the deleted topic, and nothing else"
@@ -252,7 +270,7 @@ settled() { # prefix records end-offset
   produce later 5; archived later 5
   [ "$(stored later | wc -l)" = 5 ] || fail "later records were archived more than once"
   [ "$(stored "$1" | wc -l)" = "$copies" ] || fail "a restart archived records of the new topic again"
-  if grep -q 'deleted and recreated since' "$LOG"; then fail "a later start calls the topic recreated again"; fi
+  if grep -q 'WARN.*deleted and recreated since' "$LOG"; then fail "a later start calls the topic recreated again"; fi
   stop
 }
 
@@ -274,6 +292,24 @@ scenario() {
   fi
 
   case "$NAME" in
+    failed)
+      # An engine that has just asked for the id asks by itself in a minute.
+      stop; start
+      local ready_by=$((SECONDS + WAIT))
+      until curl -sf --max-time 2 "127.0.0.1:$PORT/metrics" >/dev/null; do
+        kill -0 "$PID" 2>/dev/null || fail "SETUP: engine exited before serving metrics"
+        [ $SECONDS -lt $ready_by ] || fail "SETUP: metrics unavailable after ${WAIT}s"
+        sleep 0.2
+      done
+      sleep 2
+      chmod -R a-w "$ROOT/work"
+      produce lost 10; says 'its range was handed back to the source'
+      local old_id; old_id=$(topic_id)
+      kill -STOP "$PID"; recreate new 200
+      # What it had read of the range before the delete fails once more, so
+      # only a read of the topic as it is now is left.
+      local failures; failures=$(grep -c 'its range was handed back to the source' "$LOG")
+      kill -CONT "$PID"; more_failures $((failures + 2)); chmod -R u+w "$ROOT/work" ;;
     away | epoch | skipped)
       kill -STOP "$PID"; recreate new 200; kill -CONT "$PID" ;;
     trickle)
@@ -347,10 +383,21 @@ scenario() {
       says 'WARN.*was deleted and recreated (its id changed)'
       curl -sf "127.0.0.1:$PORT/metrics" | grep -E '^vtop_kafka_partition_events_total\{.*recreated_or_truncated.* [1-9]' || fail "the change was not counted" ;;
   esac
+  if [ "$NAME" = failed ]; then
+    says 'ERROR.*a failed range of .* was to be read again, and its topic was deleted and recreated first.*range=p0-20-29'
+    curl -sf "127.0.0.1:$PORT/metrics" | grep -E '^vtop_source_replay_refused_total\{.*"kafka".* 1$' || fail "the lost range was not counted once"
+    [ "$(stored lost | wc -l)" = 0 ] || fail "SETUP: the failed range was archived before the delete"
+    [ "$(stored new | wc -l)" = 200 ] || fail "records of the new topic were archived as the old one's: $(stored new | wc -l) copies"
+    [ "$(covered "$old_id")" = 20 ] || { cat "$ROOT/audit.txt"; fail "the audit does not find the old topic archived up to 20"; }
+    lost_is_named
+  fi
   settled "$prefix" "$records" "$end"
+  if [ "$NAME" = failed ]; then
+    lost_is_named # and still once the start that settled made has retired it
+  fi
   case "$NAME" in
     stopped | killed | twice | late) ;;
-    *) [ "$(grep -c 'WARN.*was deleted and recreated (its id changed)' "$ROOT/engine-1.log")" = 1 ] || fail "the engine did not say it once" ;;
+    *) [ "$(cat "$ROOT"/engine-*.log | grep -c 'WARN.*was deleted and recreated (its id changed)')" = 1 ] || fail "the engine did not say it once" ;;
   esac
   say "passed"
 }
@@ -358,12 +405,12 @@ scenario() {
 # ---- All of them -----------------------------------------------------------
 
 if [ $# -eq 0 ]; then
-  set -- away trickle burst busy stopped killed twice late epoch
+  set -- away trickle burst busy failed stopped killed twice late epoch
   [ -z "${RECREATED_OLD_VTOPCTL:-}" ] || set -- "$@" skipped
 fi
 for name in "$@"; do
   case "$name" in
-    away | trickle | burst | busy | stopped | killed | twice | late | epoch) ;;
+    away | trickle | burst | busy | failed | stopped | killed | twice | late | epoch) ;;
     skipped) [ -x "${RECREATED_OLD_VTOPCTL:-}" ] || die "skipped needs RECREATED_OLD_VTOPCTL" ;;
     *) die "no scenario $name" ;;
   esac
