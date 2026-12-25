@@ -24,7 +24,6 @@ jobs:
           --health-retries 10
     env:
       CARGO_TERM_COLOR: never
-      SERVICE: ${{ job.services.postgres.id }}
       VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
       VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
     steps:
@@ -32,6 +31,8 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test -p vtop-state --features postgres,test-support --test pg_battery --locked --no-fail-fast
       - name: without the time filter the battery fails
+        env:
+          SERVICE: ${{ job.services.postgres.id }}
         run: |
           docker exec "$SERVICE" psql -U vtop -d postgres -c 'DROP DATABASE vtop WITH (FORCE)' -c 'CREATE DATABASE vtop'
           python3 - <<'E'
