@@ -1358,7 +1358,7 @@ impl ArchivedEnd {
 /// The newest committed row of one file at one path, as recovery reads it
 /// from the ledger (#748): what [`FileSource::recognise_rotated`] looks for
 /// a rotated file's archived end in.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedFile {
     /// The path the file was archived under.
     pub path: String,
@@ -1533,7 +1533,7 @@ fn named_on_device(path: &str, dev: u64) -> bool {
 /// filter can be tested apart from the proof, which would reject most of
 /// what a looser filter let through (#967).
 fn copied_rows<'r>(
-    committed: &'r [CommittedFile],
+    committed: impl IntoIterator<Item = &'r CommittedFile>,
     path: &'r str,
     inode: u64,
     len: u64,
@@ -1542,7 +1542,7 @@ fn copied_rows<'r>(
     // In this order: what the row says, then the file's first page, and only
     // then a look at the row's path - so a matched file that is no copy
     // costs no file access per row.
-    committed.iter().filter(move |row| {
+    committed.into_iter().filter(move |row| {
         let end = row.archived.end_byte;
         row.path != path
             && row.archived.inode.is_some_and(|other| other != inode)
@@ -1574,38 +1574,75 @@ struct CopyOf {
     digest: PrefixDigest,
 }
 
-/// Whether `file` holds exactly the bytes `of` archived below its end (#748),
-/// and if so the chain at that end, to carry on from. Blocking: it reads
+impl CopyOf {
+    /// What `row` holds the file `inode` to; `None` when it carries too little.
+    fn of(row: &CommittedFile, inode: u64) -> Option<Self> {
+        let end = row.archived.end_byte;
+        Some(Self {
+            inode,
+            end,
+            min_len: end.max(row.observed_size.unwrap_or(0)),
+            content: row.archived.content.clone()?,
+            tail: continuity::Tail {
+                end,
+                fingerprint: row.archived.tail.clone()?,
+            },
+            digest: row.prefix.clone()?,
+        })
+    }
+
+    /// Whether `file` has the two pages, by [`continuity::proves`] with the
+    /// file's own inode. Cheap, and nearly every file that is no copy fails it.
+    fn has_pages(&self, file: &std::fs::File) -> bool {
+        let identity = continuity::Identity {
+            inode: self.inode,
+            contents: &[&self.content],
+            tails: &[&self.tail],
+            min_len: self.min_len,
+        };
+        continuity::proves(file, &identity)
+    }
+}
+
+/// A proven copy: how far the bytes of it are archived.
+struct ProvenCopy {
+    /// The digest of the archived bytes, to carry on from.
+    chain: PrefixChain,
+    /// The page that ends there.
+    tail: Option<ContentFingerprint>,
+}
+
+/// Whether `file` holds exactly the bytes that were read below `of`'s end
+/// (#748), and if so how far they are archived by `ranges`, the committed
+/// ranges of the file `of` is a row of ([`ArchivedRanges`]). Blocking: it reads
 /// every byte below the end, so it runs on the blocking pool.
 ///
-/// The two pages first ([`continuity::proves`], with the file's own inode):
-/// cheap, and they turn away nearly every file that is not a copy. Then every
+/// The two pages first ([`CopyOf::has_pages`]). Then every
 /// byte below the end is hashed as the reads that archived them hashed them
 /// ([`PrefixChain`]) and compared with the row's digest: a file with the same
 /// first page and the same page at the end but other bytes between them is
 /// not the copy. Last, the file must still be what it was when the hash
 /// began - the same length, mtime and ctime - so a copy still being written
 /// is read from byte 0. Anything unknown answers no.
-fn prove_copy(file: &std::fs::File, of: &CopyOf, path: &str) -> Option<PrefixChain> {
+fn prove_copy(
+    file: &std::fs::File,
+    of: &CopyOf,
+    ranges: Vec<Archived>,
+    path: &str,
+) -> Option<ProvenCopy> {
     use std::io::{Read, Seek};
     let before = file.metadata().ok()?;
-    if !continuity::proves(
-        file,
-        &continuity::Identity {
-            inode: of.inode,
-            contents: &[&of.content],
-            tails: &[&of.tail],
-            min_len: of.min_len,
-        },
-    ) {
+    if !of.has_pages(file) {
         return None;
     }
     let mut reader = file;
     reader.seek(std::io::SeekFrom::Start(0)).ok()?;
     let mut chain = PrefixChain::new();
+    let mut reach = Reach::of(ranges);
     let mut buf = vec![0u8; 1 << 20];
     while chain.pos() < of.end {
-        let left = of.end - chain.pos();
+        reach.at(&chain);
+        let left = reach.next_end().unwrap_or(of.end).min(of.end) - chain.pos();
         let want = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
         match reader.read(&mut buf[..want]) {
             Ok(0) => return None,
@@ -1614,6 +1651,13 @@ fn prove_copy(file: &std::fs::File, of: &CopyOf, path: &str) -> Option<PrefixCha
             Err(_) => return None,
         }
     }
+    reach.at(&chain);
+    if chain.digest() != of.digest {
+        return None;
+    }
+    let archived = reach.end()?;
+    let page = archived.pos().min(ContentFingerprint::MAX_LEN as u64);
+    let tail = continuity::read_at_most(file, archived.pos() - page, page).ok()?;
     // A test's write while the file is being hashed.
     #[cfg(test)]
     run_read_hook(path);
@@ -1632,7 +1676,10 @@ fn prove_copy(file: &std::fs::File, of: &CopyOf, path: &str) -> Option<PrefixCha
         && after.len() == before.len()
         && known_and_equal(before.modified().ok(), after.modified().ok())
         && known_and_equal(ctime_of(&before), ctime_of(&after));
-    (unchanged && chain.digest() == of.digest).then_some(chain)
+    unchanged.then(|| ProvenCopy {
+        chain: archived,
+        tail: ContentFingerprint::of_tail(&tail),
+    })
 }
 
 /// A file [`FileSource::recognise_rotated`] resumed at the end of what was
@@ -1925,9 +1972,11 @@ impl FileSource {
     /// its own seed. Returns what it resumed and, when a file is no longer as
     /// it was when `wanted` was made, the rows to read for what it left
     /// undecided. Those are every row, so a second call leaves nothing.
+    /// `ranges` are what [`WantedRows::archived_ranges`] asked for.
     pub async fn recognise(
         &mut self,
         wanted: &WantedRows,
+        ranges: &ArchivedRanges,
     ) -> (Vec<Recognised>, Option<WantedRows>) {
         let mut recognised = Vec::new();
         if wanted.left.is_none() {
@@ -1945,7 +1994,7 @@ impl FileSource {
                 }
             }
         }
-        let (copies, undecided) = self.recognise_copies(&wanted.kept, wanted).await;
+        let (copies, undecided) = self.recognise_copies(&wanted.kept, wanted, ranges).await;
         recognised.extend(copies);
         if undecided.is_empty() {
             return (recognised, None);
@@ -2146,6 +2195,10 @@ impl FileSource {
     ///   hashed to the row's digest ([`PrefixChain`]), and the file unchanged
     ///   while it was hashed.
     ///
+    /// It is resumed where the committed `ranges` of the original stop reaching
+    /// from byte 0 without a gap, which can be below the row's end: a range
+    /// that was lost there may still be in the copy ([`archived`]).
+    ///
     /// The cost is one sequential read of the file up to the row's end, on
     /// the blocking pool, once per such file and restart, and only for a file
     /// that has passed every cheap test above. A resumed file is then never
@@ -2156,6 +2209,9 @@ impl FileSource {
     /// gives. A row written before the digest proves nothing: its copy is
     /// read from byte 0, as before.
     ///
+    /// Only the newest row of each file is here. A copy of what a file held
+    /// before that is looked for next ([`Self::recognise_replaced`]).
+    ///
     /// With them, the paths nothing was decided for, because `committed` may
     /// lack a row their file is like: it does not start as it did when
     /// `wanted` was made, or came since.
@@ -2163,9 +2219,11 @@ impl FileSource {
         &mut self,
         committed: &[CommittedFile],
         wanted: &WantedRows,
+        ranges: &ArchivedRanges,
     ) -> (Vec<Recognised>, std::collections::HashSet<String>) {
         let mut recognised = Vec::new();
         let mut undecided = std::collections::HashSet::new();
+        let by_head = ByHead::of(committed);
         for Unnamed {
             path, inode, len, ..
         } in self.unnamed_files()
@@ -2181,8 +2239,8 @@ impl FileSource {
                 undecided.insert(path);
                 continue;
             }
-            let rows: Vec<&CommittedFile> =
-                copied_rows(committed, &path, inode, len, &head).collect();
+            let alike = by_head.starting(&head).into_iter().map(|n| &committed[n]);
+            let rows: Vec<&CommittedFile> = copied_rows(alike, &path, inode, len, &head).collect();
             let [row] = rows.as_slice() else {
                 if rows.len() > 1 {
                     tracing::info!(
@@ -2196,67 +2254,66 @@ impl FileSource {
                 }
                 continue;
             };
-            let (Some(content), Some(tail), Some(digest)) =
-                (&row.archived.content, &row.archived.tail, &row.prefix)
-            else {
+            let Some(of) = CopyOf::of(row, inode) else {
                 continue;
             };
-            let end = row.archived.end_byte;
-            let of = CopyOf {
-                inode,
-                end,
-                min_len: end.max(row.observed_size.unwrap_or(0)),
-                content: content.clone(),
-                tail: continuity::Tail {
-                    end,
-                    fingerprint: tail.clone(),
-                },
-                digest: digest.clone(),
-            };
-            let proving = path.clone();
-            let proven =
-                tokio::task::spawn_blocking(move || prove_copy(&file, &of, &proving)).await;
-            let Ok(Some(chain)) = proven else {
+            let end = of.end;
+            let (proving, archived) = (path.clone(), ranges.below(row));
+            let proving = move || prove_copy(&file, &of, archived, &proving);
+            let Ok(Some(copy)) = tokio::task::spawn_blocking(proving).await else {
                 tracing::debug!(
                     path = %path,
                     from_path = %row.path,
                     "{path} starts like the file archived under {} but is not proven to hold \
-                     its first {end} bytes; it is read from byte 0",
+                     its first {end} bytes, or its first byte is not proven to be archived; it is \
+                     read from byte 0",
                     row.path
                 );
                 continue;
             };
-            self.seed_committed_from(
-                &path,
-                end,
-                Some(inode),
-                row.observed_size,
-                Some(content.clone()),
-                Some(tail.clone()),
-            );
-            if let Some(cursor) = self.cursors.get_mut(&path) {
-                cursor.prefix = Some(PrefixState::Hashed(chain));
-            }
-            tracing::info!(
-                path = %path,
-                from_path = %row.path,
-                inode,
-                archived_bytes = end,
-                "resuming {path} at byte {end}: it is a copy of the file archived under {} up to \
-                 that byte (every byte below it hashes to the digest that file's committed row \
-                 recorded, and {} no longer holds them), made while the engine was stopped; its \
-                 first {end} bytes are not archived again",
-                row.path,
-                row.path
-            );
-            let from_path = row.path.clone();
-            recognised.push(Recognised {
-                path,
-                from_path,
-                end_byte: end,
-            });
+            recognised.push(self.resume_copy(path.clone(), inode, row, copy));
         }
         (recognised, undecided)
+    }
+
+    /// Resume the file `inode` at `path`, a proven copy of what was read up to
+    /// the end of `row`, at the end of what is archived of that.
+    fn resume_copy(
+        &mut self,
+        path: String,
+        inode: u64,
+        row: &CommittedFile,
+        copy: ProvenCopy,
+    ) -> Recognised {
+        let end = copy.chain.pos();
+        self.seed_committed_from(
+            &path,
+            end,
+            Some(inode),
+            row.observed_size,
+            row.archived.content.clone(),
+            copy.tail,
+        );
+        if let Some(cursor) = self.cursors.get_mut(&path) {
+            cursor.prefix = Some(PrefixState::Hashed(copy.chain));
+        }
+        tracing::info!(
+            path = %path,
+            from_path = %row.path,
+            inode,
+            archived_bytes = end,
+            "resuming {path} at byte {end}: it is a copy of the file archived under {} up to \
+             that byte (every byte below it hashes to the digests that file's committed rows \
+             recorded, and {} no longer holds them), made while the engine was stopped; its \
+             first {end} bytes are not archived again",
+            row.path,
+            row.path
+        );
+        Recognised {
+            path,
+            from_path: row.path.clone(),
+            end_byte: end,
+        }
     }
 
     /// Seed a committed byte offset (used by the replay engine on startup).
@@ -7309,13 +7366,20 @@ fn inode_of(md: &std::fs::Metadata) -> Option<u64> {
     }
 }
 
+mod archived;
 mod follow;
+mod replaced;
+pub use archived::ArchivedRanges;
+use archived::{Archived, ByHead, Reach};
+pub use replaced::{ReplacedContent, WantedContents};
 #[cfg(all(test, unix))]
 mod follow_tests;
 #[cfg(all(test, unix))]
 mod pass_as_it_was;
 #[cfg(all(test, unix))]
 mod pass_tests;
+#[cfg(all(test, unix))]
+mod replaced_tests;
 
 #[cfg(test)]
 mod tests {
@@ -18159,7 +18223,9 @@ mod tests {
             Some((rows, wanted)) => {
                 let renamed = fs.recognise_rotated(&rows, &wanted);
                 assert_eq!(renamed, Some(vec![]), "nothing here is renamed");
-                let (copies, undecided) = fs.recognise_copies(&rows, &wanted).await;
+                let (copies, undecided) = fs
+                    .recognise_copies(&rows, &wanted, &ArchivedRanges::whole(&rows))
+                    .await;
                 assert!(undecided.is_empty(), "nothing changed: {undecided:?}");
                 copies
             }
@@ -18673,6 +18739,11 @@ mod tests {
 
     /// Every row of `committed`, wanted or not.
     #[cfg(unix)]
+    /// Everything below each row that was picked is archived.
+    fn archived_whole(wanted: &WantedRows) -> ArchivedRanges {
+        ArchivedRanges::whole(&wanted.kept)
+    }
+
     fn every_row(committed: &[CommittedFile]) -> WantedRows {
         WantedRows {
             kept: committed.to_vec(),
@@ -18800,18 +18871,22 @@ mod tests {
                 continue;
             };
             dropped += committed.len() - rows.len();
-            let (of_all, none) = whole.recognise(&every_row(&committed)).await;
+            let (of_all, none) = {
+                let every = every_row(&committed);
+                whole.recognise(&every, &archived_whole(&every)).await
+            };
             assert!(none.is_none(), "every row was there");
-            let (mut of_kept, again) = fs.recognise(&wanted).await;
+            let (mut of_kept, again) = fs.recognise(&wanted, &archived_whole(&wanted)).await;
             if let Some(mut wanted) = again {
                 read_again += 1;
                 // Would the rows at hand have come to the same?
                 let mut hasty = seeded_from(&pattern, &committed, false);
                 let at_hand = every_row(&rows);
-                changed_an_answer += usize::from(hasty.recognise(&at_hand).await.0 != of_all);
+                let (of_hand, _) = hasty.recognise(&at_hand, &archived_whole(&at_hand)).await;
+                changed_an_answer += usize::from(of_hand != of_all);
                 wanted.keep(committed.iter().cloned());
                 assert_eq!(wanted.kept.len(), committed.len());
-                let (rest, none) = fs.recognise(&wanted).await;
+                let (rest, none) = fs.recognise(&wanted, &archived_whole(&wanted)).await;
                 assert!(none.is_none(), "round {round}: every row was there");
                 of_kept.extend(rest);
             }
@@ -18865,7 +18940,7 @@ mod tests {
         assert_eq!(rows.len(), 1, "one byte is enough to be looked for");
         assert!(!wanted.every, "the empty files do not count");
         let mut other = seeded_from(&p("*.log"), &committed, false);
-        let (found, again) = other.recognise(&wanted).await;
+        let (found, again) = other.recognise(&wanted, &archived_whole(&wanted)).await;
         assert!(again.is_none(), "nothing is left to decide: {again:?}");
         let found: Vec<(String, u64)> = found.into_iter().map(|f| (f.path, f.end_byte)).collect();
         assert_eq!(found, [(p("copy-of-a.log"), 1)]);
@@ -18873,11 +18948,11 @@ mod tests {
         std::fs::write(p("empty0.log"), "one\ntwo\n").unwrap();
         // Another file renamed over one of them.
         std::fs::rename(p("a.log.kept"), p("empty1.log")).unwrap();
-        let (mut found, again) = fs.recognise(&wanted).await;
+        let (mut found, again) = fs.recognise(&wanted, &archived_whole(&wanted)).await;
         let mut wanted = again.expect("two files have grown");
         assert!(wanted.every);
         wanted.keep(committed.iter().cloned());
-        let (rest, none) = fs.recognise(&wanted).await;
+        let (rest, none) = fs.recognise(&wanted, &archived_whole(&wanted)).await;
         assert!(none.is_none());
         found.extend(rest);
         let mut found: Vec<(String, u64)> =
@@ -18908,7 +18983,7 @@ mod tests {
             let (rows, wanted) = picked(&fs, &committed).unwrap();
             assert_eq!(wanted.every, new > MAX_TOLD_APART);
             assert_eq!(rows.len(), new);
-            let (renamed, again) = fs.recognise(&wanted).await;
+            let (renamed, again) = fs.recognise(&wanted, &archived_whole(&wanted)).await;
             assert_eq!((renamed.len(), again.is_none()), (new, true));
             for n in 0..new {
                 std::fs::remove_file(p(format!("b{n}"))).unwrap();

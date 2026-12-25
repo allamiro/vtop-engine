@@ -20,7 +20,9 @@ use chrono::Utc;
 use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
-use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, LostWhileLeft, PassLimit};
+use vtop_adapters::file_source::{
+    ArchivedEnd, ArchivedRanges, CommittedFile, LostWhileLeft, PassLimit, ReplacedContent,
+};
 use vtop_adapters::warn_limit::{Said, WarnLimiter};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
@@ -7784,7 +7786,26 @@ impl Engine {
                         Ok(())
                     })
                     .await?;
-                (_, wanted) = fs.recognise(&picked).await;
+                let mut ranges = picked.archived_ranges(fs);
+                read_ranges(self.store.as_ref(), &mut ranges).await?;
+                (_, wanted) = fs.recognise(&picked, &ranges).await;
+            }
+            // A copy whose original has archived new content since: the row
+            // that proves it is behind the original's newest one.
+            if let Some(mut wanted) = fs.wanted_contents() {
+                let keep = &mut |content: vtop_state::ReplacedContent| {
+                    wanted.keep(ReplacedContent {
+                        row: committed_file(content.cursor),
+                        replaced_at: content.replaced_at,
+                    });
+                    Ok(())
+                };
+                self.store
+                    .for_each_replaced_content(SourceType::File, keep)
+                    .await?;
+                let mut ranges = wanted.archived_ranges(fs);
+                read_ranges(self.store.as_ref(), &mut ranges).await?;
+                fs.recognise_replaced(wanted, &ranges).await;
             }
         }
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
@@ -9271,6 +9292,22 @@ fn read_to_the_end(
         return false;
     }
     records < batching.max_records as u64 && size.saturating_sub(from) <= batching.max_bytes as u64
+}
+
+/// Read the committed ranges of the files that `ranges` asks for.
+async fn read_ranges(store: &dyn StateStore, ranges: &mut ArchivedRanges) -> Result<(), VtopError> {
+    let paths = ranges.paths();
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let keep = &mut |row: vtop_state::CommittedRange| {
+        let range = (row.start_byte, row.end_byte);
+        ranges.keep(&row.path, row.inode, range, &row.prefix_digest);
+        Ok(())
+    };
+    store
+        .for_each_committed_range(SourceType::File, &paths, keep)
+        .await
 }
 
 /// What the file source looks for a renamed or copied file in (#748).
@@ -14527,6 +14564,25 @@ mod tests {
                 change();
             }
             Ok(())
+        }
+        async fn for_each_replaced_content(
+            &self,
+            source_type: SourceType,
+            visit: &mut vtop_state::ReplacedContentVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.inner
+                .for_each_replaced_content(source_type, visit)
+                .await
+        }
+        async fn for_each_committed_range(
+            &self,
+            source_type: SourceType,
+            paths: &[String],
+            visit: &mut vtop_state::CommittedRangeVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.inner
+                .for_each_committed_range(source_type, paths, visit)
+                .await
         }
         async fn committed_kafka_offsets(
             &self,

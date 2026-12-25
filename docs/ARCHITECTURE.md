@@ -854,8 +854,8 @@ Limits, stated plainly:
     hashed with SHA-256 in 64 KiB blocks, each block's hash chained to the
     one before, and the digest at a position covers the chain value after
     the last whole block, the bytes after it and the position itself. After
-    the renamed files, the source resumes a matched file at the end `E` of a
-    committed row of another path (`FileSource::recognise_copies`) only when:
+    the renamed files, the source resumes a matched file by a row that ends at
+    `E`, a committed row of another path (`FileSource::recognise_copies`) only when:
     its path's cursor does not already name its inode; exactly one row
     passes the cheap tests (another path and another inode, the row carries
     both pages and the digest, the file is at least `E` long and at least as
@@ -867,7 +867,22 @@ Limits, stated plainly:
     hash is one sequential read of the file up to `E`, on the blocking pool,
     once per such file and restart, only for a file that passed the cheap
     tests; a resumed file is not read below `E`, so it costs no more than
-    the re-read it saves. Each resumed copy is logged at INFO, naming both
+    the re-read it saves.
+
+    The digest says which bytes were read below `E`, not that they were
+    archived. A batch can fail and its range be cut away with the file before
+    it is read again, while a later batch of the same content is committed. The
+    copy still holds that range. So the source also reads the committed ranges
+    of the original (`StateStore::for_each_committed_range`) and resumes the
+    copy where they stop reaching from byte 0 without a gap, which is `E` when
+    nothing is missing (`ArchivedRanges`). A range `[s, e)` counts only if its
+    own digest is the one of the copy at `e`: the copy then holds in `[s, e)`
+    the bytes that batch read and committed. The order of the rows is not used,
+    and a range without a digest does not count. All of it is one pass over the
+    copy. In the releases v0.12.0 to v0.12.13 the copy was resumed at `E`, and
+    such a range was skipped.
+
+    Each resumed copy is logged at INFO, naming both
     paths and the byte, and its archive is split across two audit units as
     for a rename: (old path, old inode) holds `[0, E)` and (new path, new
     inode) holds `[E, end)`. The truncated original is read from byte 0, as
@@ -877,6 +892,24 @@ Limits, stated plainly:
     below (`copytruncate` is racy by nature): its seed proves it, so the
     original resumes at `E`, and because its row's path still holds those
     bytes the copy is not resumed and is read from byte 0.
+
+    A copy that is archived to its end has nothing to read, so it gets no row
+    of its own, and the next commit of the original puts a row of new content
+    in front of the one that proved it. So for the files that are still not
+    named the engine then looks at what each file held before
+    (`StateStore::for_each_replaced_content`, `FileSource::recognise_replaced`):
+    the last committed row of each earlier content of a path and inode, which
+    is a row whose successor begins below its end. The proof is the one above,
+    every byte below the row's end included, and so is the resume. Two files
+    can hold the same bytes without one being a copy of the other, so two more
+    rules apply: the file was last written no later than the first row of the
+    next content was created, and one row resumes one file. Of several rows
+    that prove a file, the one with the highest end is taken. Which row is
+    offered cannot lose anything: where the copy is resumed is decided by the
+    committed ranges below that end, as above. What is left is a separate file
+    that starts with the same bytes, written before that time: those bytes are
+    in the archive once. The restart position, the recognition of renamed files and
+    the report of a rename do not use these rows.
 
     Keeping the digest costs one SHA-256 pass over every byte the file
     source reads, and per cursor a hash state and a position. A restart
@@ -894,9 +927,19 @@ Limits, stated plainly:
     files are kept: a row of its inode, or a row whose first page the file
     starts with. A file whose newest row has no inode (an early release wrote
     it) is not named by its seed either, until its next batch is committed.
-    Each read takes time with the number of batches in the ledger. The source
-    patterns are matched once at a start with no such file, three times at one
-    with, and four times if one of them changes meanwhile.
+    If such a file is still not named after that, the earlier contents are read
+    from the ledger, once, and only the rows that start like one of those files
+    are kept, never more than 8,192 at a time. When a file starts like one of
+    the rows, the committed ranges of that row's file are read as well, at most
+    524,288 for all files, 48 bytes each. Each read takes time with the number
+    of batches in the ledger. @@TIMES@@ The source patterns are matched once at a
+    start with no such file, and a few times more at one with.
+
+    A copy with nothing new gets no row, so all of these reads are made for it
+    and it is hashed up to its end at every start, for as long as a pattern
+    matches it. With more than 64 such copies, the newest committed row of every
+    file ever archived is held in memory while they are compared. A rotation to
+    names that no pattern matches costs none of this.
 
     The file is looked at again when it is decided on. If its inode, for a
     rename, or its first page, for a copy, is not one the rows were picked
@@ -908,6 +951,10 @@ Limits, stated plainly:
     before. With more than 64 new files every row is held from the second read
     on. The engine says so at INFO (`recognition_reads_every_row`), with the
     reason.
+  - **Read again in part**, from the first range that the ledger does not
+    prove to be archived: a copy whose original lost a range, or had one read
+    again while a batch above it was already made (a range that is read again is
+    recorded without a digest), or has more committed ranges than are held.
   - **Still a re-read from byte 0** (a duplicate, never a hole): a
     `copytruncate` copy made while the engine runs (recognition is a startup
     step); a copy whose row has no digest (every row written before #748, and
@@ -916,9 +963,13 @@ Limits, stated plainly:
     was seen to be; a copy two or more rows could be of; a copy that changed
     while it was hashed (still being written); a plain copy whose original
     still holds the archived bytes, which is a source of its own, as an alias
-    is; a copy resumed at its end with nothing new to read, which commits no
-    row of its own, so a later restart, once the original's newer rows have
-    replaced the row that proved it, reads it again; a row written before the
+    is; a copy of an earlier content that was written to after the original's
+    next content was first archived, or whose row another file with the same
+    bytes was resumed by, or, with more than 64 new files, whose row was read
+    when the file was shorter than 4 KiB, or, with more than 8,192 rows that
+    start alike, whose row is not among the 4,096 replaced last; a copy whose
+    original has no committed range from byte 0, because it was renamed after
+    its first bytes were archived or those rows were pruned; a row written before the
     fingerprints (#578, #620); a row that history pruning removed; any file
     under `delete_after_commit`, where recognition (of renamed files and of
     copies) and the running handover are all off because a file already

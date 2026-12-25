@@ -12,7 +12,8 @@
 //! Cargo feature and implements the exact same trait.
 
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedRange,
+    ReplacedContent, VerificationClass,
 };
 use crate::sqlite_store::SqliteStateStore;
 use async_trait::async_trait;
@@ -192,6 +193,13 @@ pub type BatchVisitor<'a> = dyn FnMut(BatchRecord) -> Result<(), VtopError> + Se
 /// What [`StateStore::for_each_committed_path`] gives each path's files to.
 pub type CommittedPathVisitor<'a> =
     dyn FnMut(Vec<CommittedCursor>) -> Result<(), VtopError> + Send + 'a;
+
+/// What [`StateStore::for_each_replaced_content`] gives each row to.
+pub type ReplacedContentVisitor<'a> =
+    dyn FnMut(ReplacedContent) -> Result<(), VtopError> + Send + 'a;
+
+/// What [`StateStore::for_each_committed_range`] gives each range to.
+pub type CommittedRangeVisitor<'a> = dyn FnMut(CommittedRange) -> Result<(), VtopError> + Send + 'a;
 
 /// A durable, replay-safe ledger of batch state transitions.
 ///
@@ -385,6 +393,47 @@ pub trait StateStore: Send + Sync {
             }
             visit(files)?;
         }
+        Ok(())
+    }
+
+    /// The last committed row of each content that a file (a path and an
+    /// inode) held before its present one, in no order. `copytruncate` keeps
+    /// the inode, so [`StateStore::committed_cursors_by_file`] answers with the
+    /// newest content alone, and a copy of an older one has nothing to be
+    /// recognised by. Never a row that one answers with as the file's newest,
+    /// and never a place to resume the file at its own path from.
+    ///
+    /// A content is taken to end where the next committed row of the file, by
+    /// `(created_at, batch_id)`, begins below its end. A range that was read
+    /// again ends one too: then two rows of one content are answered. Rows
+    /// that cannot prove a copy ([`ReplacedContent`]) are left out, and
+    /// history pruning removes these rows like any other.
+    ///
+    /// Read a row at a time, for the reasons and with the rules of
+    /// [`StateStore::for_each_committed_path`]. The default answers nothing,
+    /// which costs a duplicate; a store that wraps another forwards it.
+    async fn for_each_replaced_content(
+        &self,
+        _source_type: SourceType,
+        _visit: &mut ReplacedContentVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        Ok(())
+    }
+
+    /// The range of every committed row of the files at `paths`, in no order.
+    /// The digest in a row is of what was READ below its end. Only the ranges
+    /// themselves tell what of that was ARCHIVED: one that failed and could not
+    /// be read again leaves a gap under the rows above it. A row without an
+    /// inode or a digest is left out.
+    ///
+    /// Read a row at a time, as [`StateStore::for_each_replaced_content`], with
+    /// the same default and the same rule for a store that wraps another.
+    async fn for_each_committed_range(
+        &self,
+        _source_type: SourceType,
+        _paths: &[String],
+        _visit: &mut CommittedRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
         Ok(())
     }
 

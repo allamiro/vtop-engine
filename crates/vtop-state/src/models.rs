@@ -372,6 +372,65 @@ pub struct CommittedCursor {
     pub passed_over: Option<u64>,
 }
 
+/// The last committed row of what a file held before its present content
+/// ([`crate::StateStore::for_each_replaced_content`]). It does not say that all
+/// below its end is archived: a range below can have been lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedContent {
+    /// The row. It names an inode and has both fingerprints and the digest:
+    /// without them it proves no copy. Not read, and `None` or false here:
+    /// the times, the counts, `beside_failed` and `passed_over`.
+    pub cursor: CommittedCursor,
+    /// When the next committed row of the file was created, which began below
+    /// the end of this one. What this row archived was gone from the file by
+    /// then.
+    pub replaced_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The range of a committed row, and what tells which bytes it archived
+/// ([`crate::StateStore::for_each_committed_range`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedRange {
+    pub path: String,
+    pub inode: u64,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    /// Of every byte of the file below `end_byte`.
+    pub prefix_digest: vtop_core::types::PrefixDigest,
+}
+
+impl CommittedRange {
+    pub(crate) fn of(
+        path: Option<String>,
+        inode: Option<String>,
+        range: (Option<i64>, Option<i64>),
+        prefix: Option<String>,
+    ) -> Option<Self> {
+        Some(Self {
+            path: path?,
+            inode: inode?.parse().ok()?,
+            start_byte: range.0?.try_into().ok()?,
+            end_byte: range.1?.try_into().ok()?,
+            prefix_digest: parse_prefix_digest(&prefix?)?,
+        })
+    }
+}
+
+impl ReplacedContent {
+    pub(crate) fn of(cursor: Option<CommittedCursor>, replaced_at: Option<String>) -> Option<Self> {
+        let cursor = cursor?;
+        let replaced_at = chrono::DateTime::parse_from_rfc3339(&replaced_at?).ok()?;
+        let proves = cursor.inode.is_some()
+            && cursor.content_fingerprint.is_some()
+            && cursor.tail_fingerprint.is_some()
+            && cursor.prefix_digest.is_some();
+        proves.then(|| Self {
+            cursor,
+            replaced_at: replaced_at.with_timezone(&chrono::Utc),
+        })
+    }
+}
+
 /// Where the ledger says a Kafka partition resumes, for one consumer group and
 /// one incarnation of the topic (#614): the highest end offset any committed
 /// batch of that incarnation reached.

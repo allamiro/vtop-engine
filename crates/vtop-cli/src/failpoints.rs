@@ -358,6 +358,23 @@ pub(crate) mod wrap {
         ) -> Result<(), VtopError> {
             self.0.for_each_committed_path(source_type, visit).await
         }
+        async fn for_each_replaced_content(
+            &self,
+            source_type: SourceType,
+            visit: &mut vtop_state::ReplacedContentVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.0.for_each_replaced_content(source_type, visit).await
+        }
+        async fn for_each_committed_range(
+            &self,
+            source_type: SourceType,
+            paths: &[String],
+            visit: &mut vtop_state::CommittedRangeVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            self.0
+                .for_each_committed_range(source_type, paths, visit)
+                .await
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_batches().await
         }

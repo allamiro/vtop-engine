@@ -28,9 +28,12 @@
 
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedRange,
+    ReplacedContent, VerificationClass,
 };
-use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
+use crate::store::{
+    BatchVisitor, CommittedPathVisitor, CommittedRangeVisitor, ReplacedContentVisitor, StateStore,
+};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
@@ -1098,6 +1101,82 @@ impl StateStore for PgStateStore {
         }
         if !files.is_empty() {
             visit(files)?;
+        }
+        Ok(())
+    }
+
+    async fn for_each_replaced_content(
+        &self,
+        source_type: SourceType,
+        visit: &mut ReplacedContentVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        // See the SQLite implementation. The markers are read again by the
+        // primary key.
+        let mut rows = sqlx::query(
+            "WITH committed AS ( \
+                 SELECT progress_end_json::jsonb ->> 'path' AS path, \
+                        progress_end_json::jsonb ->> 'inode' AS inode, \
+                        (progress_start_json::jsonb ->> 'start_byte')::bigint AS began, \
+                        (progress_end_json::jsonb ->> 'end_byte')::bigint AS ended, \
+                        created_at, batch_id \
+                 FROM batches WHERE state = $1 AND source_type = $2 \
+             ), followed AS ( \
+                 SELECT batch_id, ended, LEAD(began) OVER of_file AS next_began, \
+                        LEAD(created_at) OVER of_file AS replaced_at \
+                 FROM committed \
+                 WINDOW of_file AS (PARTITION BY path, inode ORDER BY created_at, batch_id) \
+             ) \
+             SELECT b.progress_end_json::jsonb ->> 'path' AS path, \
+                    b.progress_end_json::jsonb ->> 'inode' AS inode, \
+                    f.ended AS end_byte, \
+                    (b.progress_end_json::jsonb ->> 'file_size')::bigint AS file_size, \
+                    b.progress_end_json::jsonb ->> 'content_fingerprint' AS content, \
+                    b.progress_end_json::jsonb ->> 'tail_fingerprint' AS tail, \
+                    b.progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
+                    NULL::text AS mtime, NULL::text AS ctime, NULL::bigint AS records, \
+                    NULL::bigint AS read_from, NULL::boolean AS beside_failed, \
+                    f.replaced_at AS replaced_at \
+             FROM followed f JOIN batches b ON b.batch_id = f.batch_id \
+             WHERE f.next_began < f.ended",
+        )
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(source_type.as_str())
+        .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            let replaced = ReplacedContent::of(committed_cursor_of(&row), row.get("replaced_at"));
+            if let Some(replaced) = replaced {
+                visit(replaced)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn for_each_committed_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut CommittedRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        let mut rows = sqlx::query(
+            "SELECT progress_end_json::jsonb ->> 'path' AS path, \
+                    progress_end_json::jsonb ->> 'inode' AS inode, \
+                    (progress_start_json::jsonb ->> 'start_byte')::bigint AS began, \
+                    (progress_end_json::jsonb ->> 'end_byte')::bigint AS ended, \
+                    progress_end_json::jsonb ->> 'prefix_digest' AS prefix \
+             FROM batches WHERE state = $1 AND source_type = $2 \
+               AND progress_end_json::jsonb ->> 'path' = ANY($3)",
+        )
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(source_type.as_str())
+        .bind(paths)
+        .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            let range = (row.get("began"), row.get("ended"));
+            let range =
+                CommittedRange::of(row.get("path"), row.get("inode"), range, row.get("prefix"));
+            if let Some(range) = range {
+                visit(range)?;
+            }
         }
         Ok(())
     }
