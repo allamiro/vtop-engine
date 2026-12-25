@@ -3352,6 +3352,58 @@ async fn the_marker_of_a_transaction_is_not_a_lost_record() {
     assert_eq!((read[0].0, lost), (11, 0), "{read:?}");
 }
 
+/// Audit K7: a producer begins a transaction and hangs. Nothing behind its
+/// first record is given to the engine, whoever wrote it, and the broker names
+/// that offset as the end of the log: `process-once` said there was nothing
+/// left, and `run` said nothing. Both name the partition now, and when the
+/// transaction ends everything is read.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_transaction_that_stays_open_is_named_and_what_is_behind_it_read_later() {
+    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+    let (topic, _cleanup) = fresh_topic("open_transaction", 3).await;
+    let cfg = kafka_cfg(&bootstrap(), &unique_group("open-transaction"));
+    let mut adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+    adapter.look_for_open_transactions_every(std::time::Duration::from_secs(1));
+    let to = |last: i64| move |read: &[(i64, i64)], _| read.last().is_some_and(|r| r.1 >= last);
+    read_ten_at_a_time(&mut adapter, &topic, to(2)).await;
+    let none = || (Vec::<String>::new(), Vec::<String>::new());
+    assert_eq!(adapter.transactions_open(), none());
+
+    let mut client = build_client_config(&kafka_cfg(&bootstrap(), "vtop-it-producer")).unwrap();
+    client.set("transactional.id", &topic);
+    let hanging: BaseProducer = client.create().expect("producer");
+    let limit = std::time::Duration::from_secs(30);
+    hanging.init_transactions(limit).expect("transactions");
+    hanging.begin_transaction().unwrap();
+    let record = BaseRecord::<(), str>::to(&topic).payload("CEF:0|VTOP|IT|1.0|1|Open|3|");
+    hanging.send(record).expect("enqueue produce");
+    hanging.flush(limit).expect("flush");
+    produce(&topic, 5);
+
+    let counted = || {
+        let mx = vtop_core::telemetry::init().unwrap();
+        let events = &mx.kafka_partition_events_total;
+        events.with_label_values(&["open_transaction"]).get()
+    };
+    let before = counted();
+    for pass in 0.. {
+        let read = read_pass(&mut adapter, &[kafka_source(&topic)]).await;
+        assert_eq!(read, [0], "a record of an open transaction, or behind it");
+        if counted() > before {
+            break;
+        }
+        assert!(pass < 60, "the partition is not named");
+    }
+    let named = (vec![format!("{topic}[0]")], vec![]);
+    assert_eq!(adapter.transactions_open(), named);
+
+    hanging.commit_transaction(limit).expect("commit");
+    let (read, lost) = read_ten_at_a_time(&mut adapter, &topic, to(8)).await;
+    assert_eq!((read[0].0, lost), (3, 0), "{read:?}");
+    assert_eq!(adapter.transactions_open(), none());
+}
+
 /// Delete the records of partition 0 of `topic` below `offset`.
 async fn delete_below(topic: &str, offset: i64) {
     use rdkafka::admin::{AdminClient, AdminOptions};

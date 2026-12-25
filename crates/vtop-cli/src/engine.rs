@@ -4668,6 +4668,23 @@ impl Engine {
         None
     }
 
+    /// The Kafka partitions of `source_type` with a transaction that is open
+    /// now, from which on nothing is read (audit K7), and those that no broker
+    /// said it of. Asks the brokers. Empty for a file or spool.
+    pub fn transactions_open(&mut self, source_type: &SourceType) -> (Vec<String>, Vec<String>) {
+        #[cfg(feature = "kafka")]
+        if let Some(kafka) = self
+            .adapters
+            .get_mut(source_type)
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<KafkaSource>())
+        {
+            return kafka.transactions_open();
+        }
+        #[cfg(not(feature = "kafka"))]
+        let _ = source_type;
+        Default::default()
+    }
+
     /// The Kafka partitions of `source_type` that the last pass over their
     /// topic did not read, because where to start in them is not known, or
     /// whether their topic is still the one a failed range was read from.
@@ -9744,18 +9761,49 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
     )
 }
 
-/// How many of the partitions that wait [`partitions_waiting_note`] names.
+/// How many partitions [`partitions_waiting_note`], [`transactions_open_note`]
+/// and [`transactions_unknown_note`] name.
 const MAX_WAITING_NAMED: usize = 20;
+
+fn first_named(partitions: &[String]) -> String {
+    let named = partitions.len().min(MAX_WAITING_NAMED);
+    let mut names = partitions[..named].join(", ");
+    if partitions.len() > named {
+        names.push_str(&format!(" and {} more", partitions.len() - named));
+    }
+    names
+}
+
+/// What `process-once` says when transactions are open in the source. Like
+/// [`files_left_note`], it does not quote the line that ends a drain.
+pub(crate) fn transactions_open_note(partitions: &[String]) -> String {
+    format!(
+        "{} Kafka partition(s) hold a transaction that is still open: {}. Nothing from its first \
+         record on is archived, records of other producers included. Do not delete their topics. \
+         Run process-once again when it has ended. If its producer is gone, end it: see \
+         VtopKafkaTransactionOpen in the runbooks",
+        partitions.len(),
+        first_named(partitions)
+    )
+}
+
+/// What `process-once` says when the brokers did not answer whether there are
+/// such transactions. Like [`files_left_note`], it does not quote the line that
+/// ends a drain.
+pub(crate) fn transactions_unknown_note(partitions: &[String]) -> String {
+    format!(
+        "{} Kafka partition(s) may hold more than was read: the brokers did not say whether a \
+         transaction is open in them: {}. Do not delete their topics. Run process-once again",
+        partitions.len(),
+        first_named(partitions)
+    )
+}
 
 /// What `process-once` says when it did not read Kafka partitions, because
 /// where to start in them is not known yet. Like [`files_left_note`], it does
 /// not quote the line that ends a drain.
 pub(crate) fn partitions_waiting_note(waiting: &[String]) -> String {
-    let named = waiting.len().min(MAX_WAITING_NAMED);
-    let mut names = waiting[..named].join(", ");
-    if waiting.len() > named {
-        names.push_str(&format!(" and {} more", waiting.len() - named));
-    }
+    let names = first_named(waiting);
     format!(
         "{} Kafka partition(s) or recreated topic(s) are not read yet and may hold records that \
          are not archived: \
@@ -16890,6 +16938,8 @@ mod tests {
             ranges_not_handed_back_note(7),
             ranges_unfinished_note(7),
             waiting(7),
+            transactions_open_note(&["t[0]"; 7].map(str::to_owned)),
+            transactions_unknown_note(&["t[0]"; 7].map(str::to_owned)),
             sources_read_in_part_note(7),
             batches_not_committed_note(7),
         ] {
@@ -16898,6 +16948,8 @@ mod tests {
         }
         assert!(ranges_unfinished_note(7).contains("raise `source_poll_wait_ms`"));
         assert!(waiting(2).contains("archived: t[0], t[1]. The log"));
+        let one = transactions_open_note(&["t[4]".to_owned()]);
+        assert!(one.contains("still open: t[4]. Nothing"), "{one}");
         assert!(waiting(20).contains("t[19]. The log"));
         assert!(waiting(21).contains("t[19] and 1 more. The log"));
         assert!(!sources_not_read_note(7, 0).contains("DEBUG"));

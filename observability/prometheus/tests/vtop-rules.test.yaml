@@ -1205,6 +1205,32 @@ tests:
   - eval_time: 46m
     alertname: VtopKafkaPartitionUnreadable
     exp_alerts: []
+- name: 'VtopKafkaTransactionOpen: fires soon after one is counted, and stops when it has ended'
+  interval: 1m
+  input_series:
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="open_transaction"}
+    values: '_x10 1x4 2x4 3x4 4x4 5x4 6x4 7x4 8x80'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-2:9090",event="open_transaction"}
+    values: '0x90'
+  alert_rule_test:
+  - eval_time: 14m
+    alertname: VtopKafkaTransactionOpen
+    exp_alerts: []
+  - eval_time: 18m
+    alertname: VtopKafkaTransactionOpen
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        event: open_transaction
+      exp_annotations:
+        summary: 'An open transaction holds up a Kafka partition engine-1:9090 reads'
+        description: 'A transaction in the partition has been open for over 20 minutes. Kafka gives a consumer nothing from its first record on, whoever wrote it, so nothing behind it is archived, and the topic''s retention goes on. No read fails, and the consumer group shows no lag that names it. The WARN line "a kafka partition is not read past a transaction that stays open" names the topic and the partition. If the producer is gone, end the transaction: the runbook says how.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatransactionopen'
+  - eval_time: 80m
+    alertname: VtopKafkaTransactionOpen
+    exp_alerts: []
 - name: 'VtopKafkaTopicRecreated: fires on the first event, when the series first appears, for the engine that saw it'
   interval: 1m
   input_series:

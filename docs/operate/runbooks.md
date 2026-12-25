@@ -761,6 +761,50 @@ kafka-console-consumer.sh --bootstrap-server BROKER --topic TOPIC \
 
 **When it is safe to ignore.** Never: the partition is not archived.
 
+## VtopKafkaTransactionOpen
+
+**What it means.** A transaction in a Kafka partition has been open for over 20 minutes.
+By default a broker lets none be open for longer than 15. Kafka gives a
+consumer nothing from its first record on, records of other producers included, and names
+that offset as the end of the log. So the consumer group shows no lag.
+
+**What the engine already did.** It archived everything before that offset. It reads the
+rest, without a restart, as soon as the transaction ends. `process-once` names such a
+partition too, at once.
+
+**What to check.** The WARN line `a kafka partition is not read past a transaction that
+stays open` names the topic, the partition, up to where it is read (`read_to`) and the end
+of the log. Then ask the broker who holds it (Kafka 3.0 or later; on a cluster that asks
+for a login, add `--command-config FILE` before the subcommand):
+
+```bash
+kafka-transactions.sh --bootstrap-server BROKER describe-producers --topic TOPIC --partition PARTITION
+kafka-transactions.sh --bootstrap-server BROKER list
+```
+
+The producer to look for has a number under `CurrentTransactionStartOffset`. With several,
+it is the one with the lowest.
+
+**What to do.**
+
+- **The producer runs, and its transactions are long.** Nothing: the records come when it
+  commits. Its `transaction.timeout.ms` must be well below the topic's retention. Over 20
+  minutes takes a raised `transaction.max.timeout.ms` on the broker. If you did that on
+  purpose, silence the alert: it cannot tell your transactions from one that hangs.
+- **The producer hangs or is gone.** Start it again with the same `transactional.id`: that
+  ends the old transaction. The broker does it too, after `transaction.timeout.ms`.
+- **Nobody ends it, and the broker does not either.** End it by hand, once you are sure
+  that its producer is gone: `abort` also discards the records of one that still runs. No
+  consumer is given the records of an aborted transaction, so they are not archived. All
+  other records behind it are. START_OFFSET is its `CurrentTransactionStartOffset`:
+
+    ```bash
+    kafka-transactions.sh --bootstrap-server BROKER abort --topic TOPIC --partition PARTITION --start-offset START_OFFSET
+    ```
+
+**When it is safe to ignore.** Only while the topic's retention is much longer than the
+transaction. What retention removes behind an open transaction was never read.
+
 ## VtopKafkaTopicRecreated
 
 **What it means.** A topic the engine reads was deleted and created again, or its
