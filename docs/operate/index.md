@@ -93,6 +93,15 @@ archive is complete, then the procedures you will need less often.
 
     [:octicons-arrow-right-24: Disaster recovery](disaster-recovery.md)
 
+-   **Get the data back from the bucket**
+
+    ---
+
+    Files, spools and Kafka partitions in their original order, from the
+    objects and manifests alone.
+
+    [:octicons-arrow-right-24: Restore](restore.md)
+
 -   **A replica's disk was lost**
 
     ---
