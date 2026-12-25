@@ -1,0 +1,29 @@
+name: scratch small fixes 0.12
+on:
+  push:
+    branches: [scratch/small-0.12]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "fmt, naming, clippy", os: ubuntu-24.04, run: "cargo fmt --all --check && scripts/check-naming.sh && cargo clippy -p vtop-adapters -p vtop-cli --features vtop-adapters/kafka --all-targets --locked -- -D warnings" }
+          - { name: "vtop-adapters (Linux)", os: ubuntu-24.04, run: "cargo test -p vtop-adapters --features kafka --locked" }
+          - { name: "vtop-adapters (macOS)", os: macos-15, run: "cargo test -p vtop-adapters --lib --locked" }
+          - { name: "vtop-cli with failpoints", os: ubuntu-24.04, run: "cargo test -p vtop-cli --features failpoints --locked" }
+          - { name: "live Kafka 4.4.0", os: ubuntu-24.04, run: "bash scripts/kafka-broker.sh up apache/kafka:4.4.0 && bash scripts/kafka-broker.sh seed && VTOP_TEST_KAFKA=localhost:9092 cargo test -p vtop-cli --test integration_kafka_to_minio --locked -- --ignored" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.run }}
