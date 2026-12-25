@@ -86,6 +86,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
@@ -416,7 +417,10 @@ def readback(directory: str, records: int, prefix: str) -> dict:
         if name.endswith(".gz"):
             data = gzip.decompress(data)
         elif name.endswith(".zst"):
-            raise SystemExit(f"{path}: zstd objects are not decoded here; run the sweep with gzip")
+            done = subprocess.run(["zstd", "-dcq"], input=data, capture_output=True, check=False)
+            if done.returncode:
+                raise SystemExit(f"{path}: {done.stderr.decode(errors='replace').strip()}")
+            data = done.stdout
         objects += 1
         for line in data.decode("utf-8", errors="replace").splitlines():
             token = line.split(" ", 1)[0]
