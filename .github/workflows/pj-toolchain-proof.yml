@@ -1,0 +1,69 @@
+name: pinned toolchain and cosign install (throwaway)
+on:
+  push:
+    branches: [scratch/pj-toolchain-proof]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet pyyaml
+      - run: mv .github/workflows/pj-toolchain-proof.yml "$RUNNER_TEMP/"
+      - run: python3 scripts/check-toolchain-pin.py && python3 scripts/check-action-pins.py && bash scripts/check-naming.sh
+      - run: python3 -m unittest discover -s scripts/tests -p 'test_*.py' 2>&1 | tail -15; exit "${PIPESTATUS[0]}"
+  rust:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: rustfmt, clippy
+      - run: rustc --version | grep -q '^rustc 1\.101\.0 ' && cargo clippy --version
+  cosign:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      # As in release.yml: the shared steps come from a second checkout beside an older tree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: v0.12.13
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-source
+          sparse-checkout: /.github/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.workflow-source/.github/actions/install-cosign
+      - run: test "$(command -v cosign)" = "$HOME/.cosign/cosign" && cosign version
+  install-fails:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: sed -i 's#/sigstore/cosign/releases/#/sigstore/cosign/no-such-path/#' .github/actions/install-cosign/install.sh && grep -q no-such-path .github/actions/install-cosign/install.sh
+      - id: bad
+        continue-on-error: true
+        uses: ./.github/actions/install-cosign
+      - name: The install failed, and cosign is not there
+        env:
+          OUTCOME: ${{ steps.bad.outcome }}
+        run: |
+          test "$OUTCOME" = failure
+          test ! -e "$HOME/.cosign/cosign"
+          ! command -v cosign
