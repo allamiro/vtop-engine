@@ -84,6 +84,11 @@ throttles, failed batches) and logged.
   `vtop_upload_throttled_total` and `vtop_stage_duration_seconds{stage}`: which
   stage is failing or slow. A slow `state_write` stage points at the state
   store.
+- The WARN line *source commits keep failing or do not answer*: the batches are
+  archived and verified, and only the source does not take the commit. For Kafka,
+  look at the group coordinator and the consumer group's ACLs. Reading and
+  archiving go on, and the batches are committed when the source answers again. Do
+  not restart the engine meanwhile: it can then archive them a second time.
 - See [Data is not moving, or is missing](troubleshooting.md#data-is-not-moving-or-is-missing).
 
 **What to do.** Fix the stage that is failing: the object store, its

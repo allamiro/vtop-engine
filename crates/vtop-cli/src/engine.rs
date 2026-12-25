@@ -56,6 +56,21 @@ use crate::verification_mode::{self, Recheck};
 /// fast. Renewal-per-transition can shorten this later if needed.
 const LEASE_TTL_SECS: i64 = 600;
 
+/// After how long of source commits that fail a pass makes no more of them. A
+/// Kafka commit can wait 45 s for a group coordinator that is gone, and each
+/// batch has one: with ten of them, reading stood still for minutes in every
+/// pass. Now for two at most: the batches of the pass and those of earlier
+/// passes have this time each, or a source with new batches in every pass would
+/// never come to the earlier ones. The batches left stay VERIFIED for the next
+/// pass. They do not hold reading back: an engine that goes on archiving loses
+/// nothing to the source's retention.
+const COMMIT_WAITS_PER_PASS: Duration = Duration::from_secs(5);
+
+/// The same for recovery, for each type of source: files are not to wait for a
+/// group coordinator. A batch it leaves is read again after the start, and then
+/// archived twice, so it waits for longer.
+const COMMIT_WAITS_IN_RECOVERY: Duration = Duration::from_secs(120);
+
 /// How many file sources with new data one read pass may hold between read
 /// and settlement, counting those already buffered or in flight (#736).
 ///
@@ -3570,6 +3585,13 @@ pub struct Engine {
     /// later pass of its source type ([`Engine::settle_verified`]). Before,
     /// only the next restart looked at them again.
     unsettled: Vec<Unsettled>,
+    /// How long the source commits that failed have taken of each type of
+    /// source in this pass, or in recovery: see [`COMMIT_WAITS_PER_PASS`].
+    commit_waits: HashMap<SourceType, Duration>,
+    /// [`COMMIT_WAITS_PER_PASS`], or less in a test.
+    commit_waits_per_pass: Duration,
+    /// [`COMMIT_WAITS_IN_RECOVERY`], or less in a test.
+    commit_waits_in_recovery: Duration,
     /// Windows handed back to their sources and not yet read again (#626):
     /// a drained window that covers exactly one of these is sealed at the
     /// instant the earlier attempt recorded, so it names the same key.
@@ -4234,6 +4256,9 @@ impl Engine {
             last_ledger_prune: None,
             last_multipart_sweep: None,
             unsettled: Vec::new(),
+            commit_waits: HashMap::new(),
+            commit_waits_per_pass: COMMIT_WAITS_PER_PASS,
+            commit_waits_in_recovery: COMMIT_WAITS_IN_RECOVERY,
             recorded: RecordedWindows::default(),
             failed_ranges: FailedRanges::default(),
             seal_clock: Arc::new(Utc::now),
@@ -4664,6 +4689,7 @@ impl Engine {
         };
         self.sources_not_read = 0;
         self.lost_while_left = LostWhileLeft::default();
+        self.commit_waits.remove(&source_type);
         // Rows left uncommitted by EARLIER passes are re-checked after this
         // one (#624): after, so a held-back range is settled by the pass whose
         // re-read committed past it; only earlier ones, so a commit that has
@@ -4724,21 +4750,63 @@ impl Engine {
         source_type: &SourceType,
         count: usize,
     ) {
+        // A time of its own: see [`COMMIT_WAITS_PER_PASS`].
+        self.commit_waits.remove(source_type);
         let mut earlier = Vec::new();
-        let mut kept = Vec::new();
+        let mut later = Vec::new();
         for row in std::mem::take(&mut self.unsettled) {
             if &row.source_type == source_type && earlier.len() < count {
                 earlier.push(row);
             } else {
-                kept.push(row);
+                later.push(row);
             }
         }
+        let (mut put_off, mut tried) = (Vec::new(), Vec::new());
         for row in earlier {
+            if self.commits_have_waited(&*adapter, self.commit_waits_per_pass) {
+                put_off.push(row);
+                continue;
+            }
+            let started = Instant::now();
             if !self.settle_one(adapter, &row).await {
-                kept.push(row);
+                self.a_commit_failed_after(source_type, started.elapsed());
+                tried.push(row);
             }
         }
-        self.unsettled = kept;
+        if !put_off.is_empty() {
+            self.say_commits_are_put_off(source_type);
+        }
+        // Those not tried come first the next time: a row this engine can
+        // never commit (of another consumer group) keeps none of them back.
+        put_off.append(&mut later);
+        put_off.append(&mut tried);
+        self.unsettled = put_off;
+    }
+
+    /// Whether the commits to the server of `adapter` that failed have used up
+    /// `share`.
+    fn commits_have_waited(&self, adapter: &dyn SourceAdapter, share: Duration) -> bool {
+        let waited = self.commit_waits.get(&adapter.source_type());
+        adapter.commit_asks_a_server() && waited.is_some_and(|waited| *waited >= share)
+    }
+
+    fn a_commit_failed_after(&mut self, source_type: &SourceType, time: Duration) {
+        *self.commit_waits.entry(source_type.clone()).or_default() += time;
+    }
+
+    fn say_commits_are_put_off(&self, source_type: &SourceType) {
+        let key = source_type.to_string();
+        if let Some(suppressed) = self.key_notices.admit("commits_put_off", &key) {
+            tracing::warn!(
+                %source_type,
+                waited_seconds = self.commit_waits.get(source_type).map(Duration::as_secs),
+                suppressed,
+                "source commits keep failing or do not answer, so the rest of the archived batches \
+                 wait for the next pass. They are verified and not lost, and reading goes on. A \
+                 restart now can archive them a second time. For Kafka, check the group coordinator \
+                 and the consumer group's ACLs; the reason is in the line of each failed commit"
+            );
+        }
     }
 
     /// Settle one row; `true` when it needs no more attention (committed, or
@@ -4859,7 +4927,9 @@ impl Engine {
         // and the adapter's own bookkeeping (a window's earlier ranges, a
         // file waiting for `delete_after_commit`) sees the commit it expects.
         if let Err(e) = adapter.commit_progress(&rec.progress_end).await {
-            tracing::warn!(batch_id = %rec.batch_id, error = %e, "source commit still failing; retried after the next pass");
+            if let Some(suppressed) = self.key_notices.admit("commit_failing", &rec.source_name) {
+                tracing::warn!(batch_id = %rec.batch_id, source_name = %rec.source_name, suppressed, error = %e, "source commit still failing; retried after the next pass");
+            }
             return false;
         }
         self.failed_ranges
@@ -6100,10 +6170,27 @@ impl Engine {
                     ));
                     outcomes.push(Pipeline::hold_verified(v));
                 }
+                Some(Ok(VerifyStep::Verified(v)))
+                    if self.commits_have_waited(&*adapter, self.commit_waits_per_pass) =>
+                {
+                    self.failed_ranges.archived(&window.start, &window.end);
+                    self.unsettled.push(Unsettled::commit_failed(
+                        &v.batch_id,
+                        source_type,
+                        window.source(),
+                    ));
+                    self.say_commits_are_put_off(source_type);
+                    outcomes.push(Pipeline::hold_verified(v));
+                }
                 Some(Ok(VerifyStep::Verified(v))) => {
                     let batch_id = v.batch_id.clone();
                     self.failed_ranges.archived(&window.start, &window.end);
-                    match self.pipeline().commit_verified(adapter, v).await {
+                    let started = Instant::now();
+                    let committed = self.pipeline().commit_verified(adapter, v).await;
+                    if !matches!(&committed, Ok(outcome) if outcome.committed) {
+                        self.a_commit_failed_after(source_type, started.elapsed());
+                    }
+                    match committed {
                         Ok(outcome) => {
                             // The source commit failed: the row stays
                             // VERIFIED, and a later pass retries it (#624).
@@ -7114,6 +7201,7 @@ impl Engine {
         // commits it once the source has caught up. A lower range whose replay
         // decision could not be recorded holds it back too, though nothing
         // rewinds for it (#639).
+        self.commit_waits.clear();
         for (rec, recheck) in verified {
             let commit_span = spans::recovery_commit(&recovery_span, &rec, recheck.as_str());
             // Its object was just checked. An earlier attempt at the range
@@ -7655,6 +7743,16 @@ impl Engine {
                 return Ok(());
             }
         };
+        let adapter = self.adapters.get(&rec.source_type);
+        if adapter.is_some_and(|adapter| {
+            self.commits_have_waited(adapter.as_ref(), self.commit_waits_in_recovery)
+        }) {
+            summary.still_pending += 1;
+            self.unsettled
+                .push(Unsettled::recovered_commit_failed(rec, recheck));
+            self.say_commits_are_put_off(&rec.source_type);
+            return Ok(());
+        }
         if let Some(adapter) = self.adapters.get_mut(&rec.source_type) {
             failpoints::hit(failpoints::BEFORE_SOURCE_COMMIT);
             // The end marker is of the batch's last read. The whole range
@@ -7665,10 +7763,13 @@ impl Engine {
                 }
                 _ => rec.progress_end.clone(),
             };
+            let started = Instant::now();
             let commit = adapter.commit_progress(&range).await;
             if commit.is_ok() {
                 self.failed_ranges
                     .committed_row(&**adapter, &rec.progress_end);
+            } else {
+                self.a_commit_failed_after(&rec.source_type, started.elapsed());
             }
             match (commit, &copy) {
                 (Ok(()), Some(copy)) => {
@@ -17014,6 +17115,214 @@ mod tests {
         assert_gap_free("commit retried", &archived_ranges(&engine).await, len);
         let after = engine.run_source(SourceType::File, true).await.unwrap();
         assert!(after.is_empty(), "nothing is read again: {after:?}");
+    }
+
+    /// Delegates to the real adapter, but the source commits whose marker
+    /// names `refused` wait and then fail, as Kafka's do while the group has no
+    /// coordinator.
+    struct SlowFailingCommits {
+        inner: Box<dyn SourceAdapter>,
+        asks_a_server: bool,
+        wait: Duration,
+        refused: Arc<std::sync::Mutex<Option<&'static str>>>,
+        tried: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for SlowFailingCommits {
+        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+            self.inner.discover_sources().await
+        }
+        async fn read_batch_candidates(
+            &mut self,
+            source: &DiscoveredSource,
+            max_records: usize,
+            max_bytes: usize,
+            max_wait: Duration,
+        ) -> Result<Vec<ReadResult>, VtopError> {
+            self.inner
+                .read_batch_candidates(source, max_records, max_bytes, max_wait)
+                .await
+        }
+        async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            let (name, refused) = (format!("{marker:?}"), *self.refused.lock().unwrap());
+            self.tried.lock().unwrap().push(name.clone());
+            if refused.is_some_and(|refused| name.contains(refused)) {
+                tokio::time::sleep(self.wait).await;
+                return Err(VtopError::Source("test: no group coordinator".into()));
+            }
+            self.inner.commit_progress(marker).await
+        }
+        fn commit_asks_a_server(&self) -> bool {
+            self.asks_a_server
+        }
+        async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            self.inner.replay_from_marker(marker).await
+        }
+        fn committed_through(&self, marker: &ProgressMarker) -> Option<i128> {
+            self.inner.committed_through(marker)
+        }
+        fn source_type(&self) -> SourceType {
+            self.inner.source_type()
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self.inner.as_any_mut()
+        }
+    }
+
+    /// Audit K11: with no group coordinator each commit waits for 45 s, and a
+    /// pass tried every batch it had not committed. One pass now tries until
+    /// its share of the time is used, the next goes on with the others, and
+    /// all are committed once a commit works. New batches that keep failing do
+    /// not keep the earlier ones from it.
+    #[tokio::test]
+    async fn commits_that_wait_and_fail_do_not_hold_a_pass_up_for_each_batch() {
+        const FILES: usize = 6;
+        let of = SourceType::File;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        for n in 0..FILES {
+            std::fs::write(src.join(format!("{n}.log")), "line 1\n").unwrap();
+        }
+        let cfg = restart_config(dir.path(), &src.join("*.log"), &of);
+        let mut engine = just_started(&cfg, Arc::new(vtop_upload::MockBackend::new())).await;
+        let share = Duration::from_millis(50);
+        engine.commit_waits_per_pass = share;
+        let refused = Arc::new(std::sync::Mutex::new(Some("")));
+        let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = engine.adapters.remove(&of).unwrap();
+        let slow = SlowFailingCommits {
+            inner,
+            asks_a_server: true,
+            wait: share,
+            refused: refused.clone(),
+            tried: tried.clone(),
+        };
+        engine.adapters.insert(of.clone(), Box::new(slow));
+
+        // Every batch is archived and verified, whatever its commit does.
+        for pass in 0..500 {
+            tried.lock().unwrap().clear();
+            engine.run_source(of.clone(), true).await.unwrap();
+            let tries = tried.lock().unwrap().len();
+            assert!(tries <= 2, "pass {pass} waited for {tries} commits");
+            if engine.unsettled.len() == FILES {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert_eq!(engine.unsettled.len(), FILES);
+
+        // The ones not tried yet come first.
+        tried.lock().unwrap().clear();
+        for _ in 0..FILES {
+            engine.run_source(of.clone(), true).await.unwrap();
+        }
+        let mut each = std::mem::take(&mut *tried.lock().unwrap());
+        assert_eq!(each.len(), FILES, "one commit for each pass: {each:?}");
+        each.sort();
+        each.dedup();
+        assert_eq!(each.len(), FILES, "every batch had its turn: {each:?}");
+
+        // A batch that is new in a pass uses up the time of that pass. An
+        // earlier one has its turn all the same.
+        std::fs::write(src.join("new.log"), "line 1\n").unwrap();
+        let mut both = false;
+        for _ in 0..500 {
+            tried.lock().unwrap().clear();
+            engine.run_source(of.clone(), true).await.unwrap();
+            let tries = tried.lock().unwrap().clone();
+            if tries.iter().any(|name| name.contains("new.log")) {
+                both = tries.iter().any(|name| !name.contains("new.log"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(both, "{:?}", tried.lock().unwrap());
+
+        // Only that one goes on failing.
+        *refused.lock().unwrap() = Some("new.log");
+        for _ in 0..3 {
+            engine.run_source(of.clone(), true).await.unwrap();
+        }
+        assert_eq!(engine.unsettled.len(), 1, "{:?}", engine.unsettled);
+        assert_eq!(committed_ranges(&engine).await, [(0, 7); FILES]);
+    }
+
+    /// The same at a start, where a source that does not take its commits keeps
+    /// back only its own: the files beside it are committed, and not read and
+    /// archived a second time.
+    #[tokio::test]
+    async fn at_a_start_commits_that_wait_hold_up_only_their_own_kind_of_source() {
+        const EACH: usize = 3;
+        let (file, spool) = (SourceType::File, SourceType::SyslogSpool);
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = restart_config(dir.path(), &dir.path().join("files/*.log"), &file);
+        cfg.sources.syslog_spool = Some(vtop_core::config::SyslogSpoolConfig {
+            enabled: true,
+            paths: vec![dir.path().join("spools/*.log").display().to_string()],
+        });
+        for of in ["files", "spools"] {
+            std::fs::create_dir(dir.path().join(of)).unwrap();
+            for n in 0..EACH {
+                let path = dir.path().join(of).join(format!("{n}.log"));
+                std::fs::write(path, "<13>Oct 11 22:14:15 host app: line 1\n").unwrap();
+            }
+        }
+        let share = Duration::from_millis(50);
+        let tried = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail = |engine: &mut Engine, of: &SourceType, asks_a_server: bool| {
+            let slow = SlowFailingCommits {
+                inner: engine.adapters.remove(of).unwrap(),
+                asks_a_server,
+                wait: share,
+                refused: Arc::new(std::sync::Mutex::new(Some(""))),
+                tried: tried.clone(),
+            };
+            engine.adapters.insert(of.clone(), Box::new(slow));
+        };
+        let store = Arc::new(vtop_upload::MockBackend::new());
+        let mut engine = just_started(&cfg, store.clone()).await;
+        for of in [&spool, &file] {
+            fail(&mut engine, of, true);
+            for _ in 0..500 {
+                engine.run_source(of.clone(), true).await.unwrap();
+                let left = engine.unsettled.iter().filter(|row| row.source_type == *of);
+                if left.count() == EACH {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+        assert_eq!(engine.unsettled.len(), 2 * EACH, "all are VERIFIED");
+        drop(engine);
+
+        let mut engine = Engine::new(cfg.clone(), StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.backend = store.clone();
+        engine.commit_waits_in_recovery = share;
+        fail(&mut engine, &spool, true);
+        tried.lock().unwrap().clear();
+        engine.recover().await.unwrap();
+        assert_eq!(tried.lock().unwrap().len(), 1, "one spool was tried");
+        assert_eq!(engine.unsettled.len(), EACH, "{:?}", engine.unsettled);
+        assert!(engine.unsettled.iter().all(|row| row.source_type == spool));
+        assert_eq!(committed_ranges(&engine).await.len(), EACH, "the files");
+        drop(engine);
+
+        // A commit that asks no server is not put off, however long others have
+        // taken: it can also move the place where reading goes on.
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        engine.backend = store;
+        engine.commit_waits_in_recovery = share;
+        fail(&mut engine, &spool, false);
+        tried.lock().unwrap().clear();
+        engine.recover().await.unwrap();
+        assert_eq!(tried.lock().unwrap().len(), EACH, "every spool was tried");
     }
 
     /// #627, the other direction, and why it is not taken: had the running
