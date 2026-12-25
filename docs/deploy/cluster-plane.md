@@ -161,6 +161,40 @@ The ports the Helm chart uses for each plane:
 | 9400 | Native produce and fetch |
 | 9500 | `/metrics`, `/healthz`, `/readyz` (unauthenticated) |
 
+### Keep the clocks of all nodes in step
+
+Run a time service (NTP or chrony) on every metadata and data node, and alert
+when it stops. A lease request carries the time of the node that asks. The
+metadata leader refuses it if that time differs from its own by more than one
+second. A lease longer than 20 seconds allows a twentieth of the lease instead,
+and one shorter than 10 seconds a tenth of it.
+
+- One data node with a wrong clock cannot take or keep a lease. The others can.
+- **If the clock of the metadata leader is wrong, no node can.** Every range is
+  without a leader one lease later, and each node logs a clock error as if its
+  own clock were wrong. If all of them report about the same difference, look at
+  the metadata leader (`vtop_meta_raft_state{state="leader"}` is 1 there). Put
+  its clock right, or stop that process: another voter then leads.
+
+No acknowledged record is lost by this.
+
+### Renew the certificates in time
+
+A node reads its certificates once, at its start. A file that is renewed on disk
+changes nothing until the node is restarted, and nothing warns before a
+certificate ends. Metadata requests make a new TLS connection each time, so they
+fail as soon as a certificate has ended, and the leases run out after that. If
+all certificates were made on one day, they end on one day, and the whole
+cluster stops.
+
+- Watch the end date outside VTOP, for example with
+  `openssl x509 -enddate -noout -in <cert>`, and renew weeks before it.
+- To renew, replace the files and restart one node at a time. Wait until each is
+  ready before the next.
+- To change the CA, first add the new CA to every node's `ca` file, which can
+  hold several, and restart them one by one. Then replace the certificates the
+  same way, and remove the old CA last.
+
 ### The Kafka gateway
 
 The gateway is a `kafka:` block in a data node's config. A leader, a
@@ -199,7 +233,13 @@ GitHub-hosted runner (2 vCPUs, every process on one host)
 A leader that stalls past its lease and comes back acknowledges nothing and
 refuses by name (scenario 32).
 
-Known limits. A group's membership is held in memory by each gateway, so after
+Known limits. An idempotent producer can send 2,147,483,647 records to one
+partition in one session. The next ones are refused with `INVALID_RECORD`, and
+the application gets them back as failed: a Kafka broker would count on from 0,
+the gateway does not. At 10,000 records a second to one partition that is 2.5
+days. Restart such a producer before that, or give it a new session.
+
+A group's membership is held in memory by each gateway, so after
 a failover the members rejoin; committed offsets are on the metadata plane and
 survive. Measured (scenario 33, same conditions): a stock consumer group, the
 same process, read on 13.0 s to 14.4 s after the kill from its committed
