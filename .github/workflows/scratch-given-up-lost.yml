@@ -1,0 +1,29 @@
+name: mutants of lost_range.rs with the tests of the engine (throwaway)
+on:
+  push:
+    branches: ["scratch/given-up-lost-*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  lost-range:
+    name: lost_range.rs, tested by the every-source table of vtop-cli
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-mutants
+      - run: |
+          cargo mutants --package vtop-adapters --file crates/vtop-adapters/src/lost_range.rs --list
+          cargo mutants --package vtop-adapters --file crates/vtop-adapters/src/lost_range.rs --test-package vtop-cli --no-default-features --timeout 300 --no-shuffle -- --lib -- source_matrix | tail -60 || true
+      - run: python3 scripts/mutants-gate.py --report-only --outcomes mutants.out/outcomes.json --title "lost_range.rs with the tests of vtop-cli"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: given-up-mut-lost
+          path: mutants.out
+          retention-days: 14

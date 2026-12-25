@@ -1,0 +1,53 @@
+name: mutants of the given-up range change (throwaway)
+on:
+  push:
+    branches: ["scratch/given-up-mutants-*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  mutants:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: new-files, args: "--package vtop-adapters --file crates/vtop-adapters/src/file_source/missing.rs --file crates/vtop-adapters/src/lost_range.rs --file crates/vtop-adapters/src/continuity.rs --file crates/vtop-adapters/src/rotated.rs" }
+          - { name: file-source, args: "--package vtop-adapters --in-diff /tmp/fix.diff --file crates/vtop-adapters/src/file_source.rs" }
+          - { name: state-and-core, args: "--package vtop-state --package vtop-core --in-diff /tmp/fix.diff" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-mutants
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: how many there are
+        run: |
+          git diff 8f71647c5c7035be55e7e32bcb5cc06fa8aab620 HEAD -- crates > /tmp/fix.diff
+          for f in file_source.rs file_source/missing.rs lost_range.rs continuity.rs rotated.rs; do
+            cargo mutants --package vtop-adapters --file crates/vtop-adapters/src/$f --colors never --list > /tmp/$(basename $f).txt
+            echo "$f: $(wc -l < /tmp/$(basename $f).txt) mutants"
+          done
+      - name: test them
+        env:
+          ARGS: ${{ matrix.args }}
+        run: |
+          # shellcheck disable=SC2086
+          time cargo mutants $ARGS --timeout 300 --no-shuffle | tail -80 || true
+          cp /tmp/file_source.rs.txt mutants.out/all-file-source.txt
+      - if: always()
+        run: python3 scripts/mutants-gate.py --report-only --outcomes mutants.out/outcomes.json --title "${{ matrix.name }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: given-up-mut-${{ matrix.name }}
+          path: mutants.out
+          retention-days: 14
