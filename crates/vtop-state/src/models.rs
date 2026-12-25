@@ -373,6 +373,95 @@ pub struct CommittedCursor {
     pub passed_over: Option<u64>,
 }
 
+/// The last committed row of what a file held before its present content
+/// ([`crate::StateStore::for_each_replaced_content`]). It does not say that all
+/// below its end is archived: a range below can have been lost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedContent {
+    pub batch_id: String,
+    /// The row. It names an inode and has both fingerprints and the digest:
+    /// without them it proves no copy. Not read, and `None` or false here:
+    /// the times, the counts, `beside_failed` and `passed_over`.
+    pub cursor: CommittedCursor,
+    /// When the next committed row of the file was created, which began below
+    /// the end of this one. What this row archived was gone from the file by
+    /// then.
+    pub replaced_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// What a row says of the file its batch was read from
+/// ([`crate::StateStore::for_each_file_range`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRange {
+    pub batch_id: String,
+    pub path: String,
+    /// `None` for a row that recorded no inode.
+    pub inode: Option<u64>,
+    pub start_byte: u64,
+    pub end_byte: u64,
+    /// Whether the row is SOURCE_COMMITTED. In every other state, SUPERSEDED
+    /// too, its batch did not archive the range as far as the ledger knows.
+    pub committed: bool,
+    /// The file's first page as the read saw it.
+    pub content_fingerprint: Option<ContentFingerprint>,
+    /// Of every byte of the file below `end_byte`.
+    pub prefix_digest: Option<vtop_core::types::PrefixDigest>,
+}
+
+/// The columns of [`FileRange`] as both stores read them.
+pub(crate) struct FileRangeColumns {
+    pub batch_id: String,
+    pub path: String,
+    pub inode: Option<String>,
+    pub start: Option<i64>,
+    pub end: Option<i64>,
+    pub state: String,
+    pub content: Option<String>,
+    pub prefix: Option<String>,
+}
+
+impl From<FileRangeColumns> for FileRange {
+    /// What cannot be read is taken for the most that it can be: a range that
+    /// was not archived, of the whole file.
+    fn from(row: FileRangeColumns) -> Self {
+        let byte = |at: Option<i64>| at.and_then(|at| u64::try_from(at).ok());
+        let range = byte(row.start).zip(byte(row.end));
+        let (start_byte, end_byte) = range.unwrap_or((0, u64::MAX));
+        let content = row.content.as_deref();
+        let prefix = row.prefix.as_deref();
+        Self {
+            batch_id: row.batch_id,
+            path: row.path,
+            inode: row.inode.and_then(|inode| inode.parse().ok()),
+            start_byte,
+            end_byte,
+            committed: row.state == vtop_core::state_machine::BatchState::SourceCommitted.as_str(),
+            content_fingerprint: content.and_then(parse_content_fingerprint),
+            prefix_digest: prefix.and_then(parse_prefix_digest),
+        }
+    }
+}
+
+impl ReplacedContent {
+    pub(crate) fn of(
+        batch_id: String,
+        cursor: Option<CommittedCursor>,
+        replaced_at: Option<String>,
+    ) -> Option<Self> {
+        let cursor = cursor?;
+        let replaced_at = chrono::DateTime::parse_from_rfc3339(&replaced_at?).ok()?;
+        let proves = cursor.inode.is_some()
+            && cursor.content_fingerprint.is_some()
+            && cursor.tail_fingerprint.is_some()
+            && cursor.prefix_digest.is_some();
+        proves.then(|| Self {
+            batch_id,
+            cursor,
+            replaced_at: replaced_at.with_timezone(&chrono::Utc),
+        })
+    }
+}
+
 /// Where the ledger says a Kafka partition resumes, for one consumer group and
 /// one incarnation of the topic (#614): the highest end offset any committed
 /// batch of that incarnation reached.
