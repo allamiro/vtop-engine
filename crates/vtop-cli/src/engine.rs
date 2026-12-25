@@ -1282,6 +1282,10 @@ impl<'a> Pipeline<'a> {
                 if let Some(mx) = telemetry::metrics() {
                     let l = [tenant.as_str(), source.source_type.as_str(), format.extension()];
                     mx.failed_total.with_label_values(&l).inc();
+                    // At 0 until the stream commits: a rule sees a counter
+                    // rise, not one that begins at 1, and the alert on a stream
+                    // that only fails has to end with its first commit.
+                    let _ = mx.commits_total.with_label_values(&l);
                     mx.batches_total
                         .with_label_values(&[l[0], l[1], l[2], BatchState::Failed.as_str()])
                         .inc();
@@ -8038,6 +8042,9 @@ impl Engine {
                 if let Err(e) = self.run_source(st.clone(), false).await {
                     tracing::error!(error = %e, source_type = %st, "process cycle error");
                 }
+            }
+            if let Some(mx) = telemetry::metrics() {
+                mx.last_cycle_timestamp_seconds.set(Utc::now().timestamp());
             }
             self.failure_streak = next_failure_streak(
                 self.failure_streak,
@@ -15387,6 +15394,9 @@ mod tests {
             .unwrap();
         let store = Arc::new(vtop_upload::MockBackend::new());
         engine.backend = store.clone();
+        let mx = telemetry::init().unwrap();
+        mx.last_cycle_timestamp_seconds.set(0);
+        let started = Utc::now().timestamp();
         let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
         let driver = async {
             while !store
@@ -15394,6 +15404,9 @@ mod tests {
                 .iter()
                 .any(|uri| uri.ends_with(".manifest.json"))
             {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            while mx.last_cycle_timestamp_seconds.get() < started {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             stop.send("test-stop").unwrap();
@@ -16714,6 +16727,39 @@ mod tests {
             commits,
             "commits_total ran ahead of verified_total: the settled row's verification was not counted"
         );
+    }
+
+    /// A stream whose first batch fails has a commit counter, at 0, so that
+    /// its first commit is a rise that VtopStreamNotCommitting can see.
+    #[tokio::test]
+    async fn a_stream_that_only_failed_has_a_commit_counter_at_zero() {
+        let tenant = "failed-before-a-commit";
+        let commits = || {
+            let text = telemetry::init().unwrap().encode().unwrap();
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("vtop_commits_total{") && l.contains(tenant));
+            line.map(|l| l.rsplit(' ').next().unwrap().to_owned())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("in.log");
+        std::fs::write(&input, "line 1\n").unwrap();
+        let mut cfg = restart_config(dir.path(), &input, &SourceType::File);
+        cfg.engine.tenant = tenant.into();
+        let store = Arc::new(vtop_upload::MockBackend::new());
+        store.set_failing_put_containing(Some("/"));
+        let mut engine = just_started(&cfg, store.clone()).await;
+        rows_after(1, &mut engine, &SourceType::File).await;
+        assert_eq!(commits().as_deref(), Some("0"));
+        store.set_failing_put_containing(None);
+        passes_until_committed(
+            "the store is back",
+            &mut engine,
+            &SourceType::File,
+            &[(0, 7)],
+        )
+        .await;
+        assert_eq!(commits().as_deref(), Some("1"));
     }
 
     /// Counts the source commits that reach the real adapter.

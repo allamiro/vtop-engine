@@ -20,6 +20,13 @@
 #   verification_window          10m      VtopVerificationFailures
 #   no_commits_quiet_window      10m      VtopNoCommits (no commit in this window...)
 #   no_commits_hold              20m      VtopNoCommits (...held this long: 30 min in all)
+#   engine_job                   vtop-engine  VtopEngineDown (the scrape job of the engines)
+#   engine_down_hold             10m      VtopEngineDown
+#   no_cycle_age                 30m      VtopEngineNotCycling (no pass over the sources finished...)
+#   no_cycle_hold                15m      VtopEngineNotCycling (...held this long; a start's recovery fits in it)
+#   failing_window               10m      VtopStreamNotCommitting, VtopBatchesKeepFailing (a failed batch in this window...)
+#   stream_not_committing_hold   30m      VtopStreamNotCommitting (...with no commit of the stream, held this long)
+#   keep_failing_hold            2h       VtopBatchesKeepFailing (...at every check for this long)
 #   replay_rate_window           15m      VtopReplayRateSpike
 #   replay_rate_floor            0.01/s   VtopReplayRateSpike (about 9 replays in 15 min)
 #   replay_baseline_window       6h       VtopReplayRateSpike
@@ -130,6 +137,73 @@ groups:
           summary: "No batch committed for 30 minutes on {{ $labels.instance }} while data is waiting"
           description: "The engine has batches in memory but has not committed one for 30 minutes, so nothing is being archived and source progress is not moving. Check the engine's WARN and ERROR lines and vtopctl status for where batches stop (upload, verify or the state store)."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopnocommits"
+
+      # The engine's own metrics are gone when it is, so no other rule about it
+      # can fire. `up` is Prometheus's: set the matcher to the job that scrapes
+      # your engines. A target that service discovery no longer lists has no
+      # `up` at all, which this cannot tell from an engine that was removed.
+      - alert: VtopEngineDown
+        expr: |
+          up{job="vtop-engine"} == 0
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "Engine {{ $labels.instance }} has not answered a scrape for 10 minutes"
+          description: "The engine is stopped, ends at each start, or cannot be reached. Nothing is archived while it is down, and its sources go on rotating and expiring. Read the last lines of its log: an engine that ends at a start says why in its last ERROR line."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopenginedown"
+
+      # An engine that answers scrapes and archives nothing: a pass that hangs
+      # (a source on a hard mount whose server is gone), or one that ends and
+      # starts again and again before it gets to its first pass. The newest
+      # value in 6 hours is read, so a new process that has finished no pass
+      # yet does not start the wait again; its own value is 0 until then. `up`
+      # leaves out an instance that is no longer scraped, such as a pod that
+      # was replaced. One pass over a large backlog on a slow link can take
+      # longer than this, but it commits meanwhile.
+      - alert: VtopEngineNotCycling
+        expr: |
+          time() - max_over_time(vtop_last_cycle_timestamp_seconds[6h]) > 1800
+          and on (job, instance) up
+          unless on (job, instance)
+          sum by (job, instance) (increase(vtop_commits_total[30m])) > 0
+        for: 15m
+        labels:
+          severity: page
+        annotations:
+          summary: "Engine {{ $labels.instance }} has finished no pass over its sources for over 30 minutes"
+          description: "The engine is up at least some of the time, but it has finished no pass and committed nothing. Either one source blocks it, such as a file on a network mount whose server is gone, and then every other source waits too, or it ends at each start. Check the mounts under the source paths, how often the process has started, and its last ERROR line."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopenginenotcycling"
+
+      # One stream that fails while others commit. VtopNoCommits looks at the
+      # whole engine, and VtopReplayRateSpike at a change of the rate, so a
+      # stream that always fails is quiet in both after about two hours. A
+      # failed batch is tried again within a minute or so.
+      - alert: VtopStreamNotCommitting
+        expr: |
+          increase(vtop_failed_total[10m]) > 0
+          unless on (job, instance, tenant, source_type, format)
+          increase(vtop_commits_total[10m]) > 0
+        for: 30m
+        labels:
+          severity: page
+        annotations:
+          summary: "{{ $labels.tenant }}/{{ $labels.source_type }}/{{ $labels.format }} on {{ $labels.instance }} has only failed batches for 30 minutes"
+          description: "Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines \"batch failed\" of the stream: a bucket, key or prefix that only this stream uses is the usual cause."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting"
+
+      # The same inside one stream: a file or partition that fails for ever
+      # beside others that commit.
+      - alert: VtopBatchesKeepFailing
+        expr: |
+          increase(vtop_failed_total[10m]) > 0
+        for: 2h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Batches of {{ $labels.tenant }}/{{ $labels.source_type }}/{{ $labels.format }} on {{ $labels.instance }} have kept failing for 2 hours"
+          description: "A batch failed in every 10 minutes for 2 hours. It can be one file or partition that fails every time, and what follows it there is not archived. Read the ERROR lines \"batch failed\": the same source in each of them is the one to look at."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopbatcheskeepfailing"
 
       # Batches marked REPLAY_REQUIRED and re-read from source, well above
       # both a floor and this stream's own recent rate. The baseline window

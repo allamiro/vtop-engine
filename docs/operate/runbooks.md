@@ -96,6 +96,96 @@ a store you have taken down for maintenance, and the alert is silenced for
 that window. An idle source does not fire this alert: with nothing arriving,
 `vtop_inflight_batches` stays at zero.
 
+## VtopEngineDown
+
+**What it means.** Prometheus has not been able to scrape the engine for 10
+minutes. It is stopped, it ends at each start, or its metrics address cannot be
+reached. Nothing is archived while it is down.
+
+**What the engine already did.** What it had committed is safe. A batch that was
+under way is finished or read again at the next start.
+
+**What to check.** Is the process running, and how often has it started
+(`systemctl status`, `kubectl describe pod`)? An engine that ends at a start says
+why in its last ERROR line. If it runs, can Prometheus reach its metrics address?
+
+**What to do.** Fix the reason and start it. Do it before the rotation or
+retention of its sources removes data. If the ERROR line says that a state-store
+request `did not complete within` its limit at each start, the ledger is larger
+than that limit allows: raise `engine.state_store_timeout_seconds` (a read of the
+whole ledger gets ten times the value), and see `engine.ledger_retention_days`.
+
+**What it does not see.** An engine whose target has gone from service discovery,
+such as a deployment scaled to zero, has no `up` series. The rule names the job
+`vtop-engine`: change it if yours has another name.
+
+**When it is safe to ignore.** During a planned stop.
+
+## VtopEngineNotCycling
+
+**What it means.** The engine answers scrapes, at least some of the time, but it
+has finished no pass over its sources for over 30 minutes and has committed
+nothing. There are two usual reasons:
+
+- one source blocks the pass. Sources are visited one after another, and a read
+  from a hard-mounted network file system whose server is gone waits without a
+  limit. Every other source then waits too, Kafka included;
+- the process ends and starts again before its first pass is finished.
+
+**What the engine already did.** Nothing: it is waiting, or not running long
+enough. `/healthz` can still answer.
+
+**What to check.**
+
+- The mounts under the source paths: does `ls` on each of them return?
+- How often the process has started, and its last ERROR line.
+- A start on a large ledger: recovery is still reading if the log has no ERROR
+  line and the process uses CPU or disk.
+
+**What to do.** Bring the mount back; the engine goes on by itself. If it cannot
+come back, take its path out of the configuration and restart. A process that
+waits for a hard mount does not react to a normal stop and has to be killed,
+which loses nothing: what was not committed is read again.
+
+**When it is safe to ignore.** While one start works through a large ledger, or
+one pass through a backlog that has not committed its first batch yet.
+
+## VtopStreamNotCommitting
+
+**What it means.** Batches of one stream (tenant, source type and format) have
+failed for 30 minutes and none has committed. Other streams of the engine can be
+fine, so [VtopNoCommits](#vtopnocommits) stays quiet.
+
+**What the engine already did.** It committed nothing for the failed batches,
+handed their ranges back to the source, and goes on trying.
+
+**What to check.** The ERROR lines `batch failed` of the stream. With a template in
+`upload.bucket` or `upload.prefix`, a bucket, key or permission that only this
+stream uses is the usual cause.
+
+**What to do.** Fix the cause. The engine archives what the source still holds, with
+no restart. Do it before the source's own rotation or retention removes the data.
+
+**When it is safe to ignore.** Never for long: nothing of the stream is archived.
+
+## VtopBatchesKeepFailing
+
+**What it means.** A batch of the stream has failed in every 10 minutes for 2
+hours, also if other batches of it commit. It can be one file or partition that
+fails every time. What follows it there is not archived.
+
+**What the engine already did.** As for
+[VtopStreamNotCommitting](#vtopstreamnotcommitting).
+
+**What to check.** The ERROR lines `batch failed`: do they name one source, or all of
+them? One source points at that file or partition, and all of them at the store or
+the network.
+
+**What to do.** Fix the cause before the source removes the data.
+
+**When it is safe to ignore.** While a store that is known to be throttled or
+partly down recovers, if the sources keep their data long enough.
+
 ## VtopReplayRateSpike
 
 **What it means.** Batches of one stream are being marked `REPLAY_REQUIRED`

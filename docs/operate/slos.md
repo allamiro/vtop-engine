@@ -11,6 +11,10 @@ section in [Alert runbooks](runbooks.md) says what to do.
 |---|---|---|---|---|
 | Verification failures | Zero tolerated | Any 10 minutes, and a series that first appears non-zero | `vtop_verification_failures_total` | [VtopVerificationFailures](runbooks.md#vtopverificationfailures) (page) |
 | Commit freshness | An engine holding data commits a batch at least every 30 minutes | 10 minutes without a commit, held for 20 | `vtop_commits_total`, `vtop_inflight_batches` | [VtopNoCommits](runbooks.md#vtopnocommits) (page) |
+| Engine up | Every engine answers its scrapes | Held for 10 minutes | `up` (Prometheus) | [VtopEngineDown](runbooks.md#vtopenginedown) (page) |
+| Sources visited | A pass over all sources finishes at least every 30 minutes, or batches commit meanwhile | 30 minutes, held for 15 | `vtop_last_cycle_timestamp_seconds`, `vtop_commits_total` | [VtopEngineNotCycling](runbooks.md#vtopenginenotcycling) (page) |
+| Every stream commits | No stream with failed batches and no commit | 10 minutes, held for 30 | `vtop_failed_total`, `vtop_commits_total` | [VtopStreamNotCommitting](runbooks.md#vtopstreamnotcommitting) (page) |
+| No lasting failure inside a stream | No 2 hours with a failed batch in every 10 minutes | 10 minutes, held for 2 hours | `vtop_failed_total` | [VtopBatchesKeepFailing](runbooks.md#vtopbatcheskeepfailing) (ticket) |
 | Replay rate | Below 0.01 replays per second per stream, or below three times the stream's own rate over the previous 6 hours | 15 minutes | `vtop_replay_required_total` | [VtopReplayRateSpike](runbooks.md#vtopreplayratespike) (ticket) |
 | Source lag | Kafka consumer lag of the engine's group not rising for more than 30 minutes | 15-minute slope, held for 30 | `kafka_consumergroup_lag` (kafka-exporter, not the engine) | [VtopSourceLagGrowing](runbooks.md#vtopsourcelaggrowing) (ticket) |
 | Retention loss | Zero records lost to source retention | Any 15 minutes | `vtop_retention_lost_records_total` | [VtopRetentionLoss](runbooks.md#vtopretentionloss) (page) |
