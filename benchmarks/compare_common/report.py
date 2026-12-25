@@ -55,6 +55,11 @@ class Metric(NamedTuple):
     # False for a display-only metric (a tuned result drawn beside the defaults): charted and tabled,
     # never in the scoreboard or the ahead/level/behind sentences (#744 rule 14).
     ranked: bool = True
+    # Another column: the figure is `column` as a percentage of it, so that runs of different sizes compare.
+    share_of: str = ""
+    # True for a count that holds whether or not the tool kept up with the rate it was offered (records archived
+    # twice): a row that is not `sustained` then has a figure here, while its latency stays a stub.
+    unsustained: bool = False
 
 
 class Chart(NamedTuple):
@@ -133,13 +138,15 @@ def value(rows: Sequence[dict[str, str]], kind: schema.Kind, metric: Metric, gro
     for row in selected:
         if row["status"] != "ok":
             stubs.append(row["status"])
-        elif row.get("sustained", "") == "false":
+        elif row.get("sustained", "") == "false" and not metric.unsustained:
             stubs.append("not sustained")
         elif getattr(kind, "unusable", None) and kind.unusable(row):
             stubs.append(kind.unusable(row))
             kind_reason = stubs[-1]
-        elif row.get(metric.column, "") == "":
+        elif row.get(metric.column, "") == "" or (metric.share_of and not float(row.get(metric.share_of) or 0)):
             stubs.append("not measured")
+        elif metric.share_of:
+            usable.append(100.0 * float(row[metric.column]) / float(row[metric.share_of]))
         else:
             usable.append(float(row[metric.column]))
     if not usable:

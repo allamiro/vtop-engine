@@ -8,8 +8,11 @@ name: spool comparison (VTOP, Vector, Fluent Bit)
 # `smoke` (the default, and the nightly run: every tool, tiny data, the
 # generator's rotations, the checker and one rotation kill end to end),
 # `hosted-crash` (crash-K1..K3, 9 kills per kind per tool), `hosted-rotation`
-# (crash-K4-rotation and down-while-rotating in both rotation styles) or
-# `hosted-spool` (both of these on VTOP's Syslog-spool source, VTOP alone). Each
+# (crash-K4-rotation and down-while-rotating in both rotation styles),
+# `hosted-spool` (both of these on VTOP's Syslog-spool source, VTOP alone) or
+# `hosted-live` (live-check on both sources: the generator beside each tool at a
+# small fixed rate, and at a rate no generator can write; the job fails unless
+# `compare_common.assert_live` finds the first `ok` and the second refused). Each
 # tool gets 1 CPU, as #748 asks of a hosted run.
 #
 # WHAT IT IS NOT. A hosted runner is valid for correctness metrics only (gaps,
@@ -25,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "smoke, hosted-crash, hosted-rotation or hosted-spool"
+        description: "smoke, hosted-crash, hosted-rotation, hosted-spool or hosted-live"
         required: false
         default: "smoke"
   schedule:
@@ -35,8 +38,9 @@ on:
 permissions:
   contents: read
 
+# A manual run is hours long and has a group of its own: the nightly smoke, or another manual run, must not cancel it.
 concurrency:
-  group: spool-compare-${{ github.ref }}
+  group: spool-compare-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 # Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
@@ -53,8 +57,8 @@ jobs:
       - name: The plan input is one a hosted runner is valid for
         run: |
           case "${PLAN}" in
-            smoke|hosted-crash|hosted-rotation|hosted-spool) ;;
-            *) echo "::error::plan must be smoke, hosted-crash, hosted-rotation or hosted-spool, got '${PLAN}'"; exit 1 ;;
+            smoke|hosted-crash|hosted-rotation|hosted-spool|hosted-live) ;;
+            *) echo "::error::plan must be smoke, hosted-crash, hosted-rotation, hosted-spool or hosted-live, got '${PLAN}'"; exit 1 ;;
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -75,16 +79,36 @@ jobs:
             --no-disk-probe --run-id "spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" --max-hours 5 \
             2>&1 | tee "${RUNNER_TEMP}/spool-run.log"
 
+      # run.py exits 0 on a complete run whatever its rows say (README "Known limits").
+      - name: The low rate was offered and the impossible one refused
+        if: env.PLAN == 'hosted-live'
+        working-directory: benchmarks
+        run: |
+          python3 -m compare_common.assert_live \
+            "spool_compare/results/spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
       - name: Upload the run directory
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spool-compare-${{ inputs.plan || 'smoke' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # This run's directory, not the committed runs beside it, and not the bucket snapshots the checker read.
           path: |
-            benchmarks/spool_compare/results/
+            benchmarks/spool_compare/results/spool-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}/
+            !benchmarks/spool_compare/results/spool-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}/logs/*/snap-*/**
             ${{ runner.temp }}/spool-run.log
           if-no-files-found: warn
           retention-days: 30
+
+      # What the tools stored, to read when a job failed: large, so apart and kept for a few days only.
+      - name: Upload the bucket snapshots of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: spool-compare-snapshots-${{ inputs.plan || 'smoke' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmarks/spool_compare/results/spool-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}/logs/*/snap-*/
+          if-no-files-found: ignore
+          retention-days: 5
 
       - name: Leave no lab behind
         if: always()

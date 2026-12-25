@@ -8,6 +8,9 @@ Cells (#746 "Cells"):
   records/s, MiB/s, CPU, RSS, requests per GiB;
 - `live` (performance): a producer at a fixed fraction of the slowest tool's
   drain rate; time to store-visible and time to source-committed;
+- `live-check` (correctness): the same load at a small fixed rate on any host,
+  for its counts and for the refusal of a rate the producer cannot write
+  (`compare_common.capacity`); it reports no latency;
 - `crash-K1..K3` (correctness): three `kill -9` per run through the S3 tap
   (K1, K2) or at a seeded time (K3); gaps, duplicates, torn and orphan objects;
 - `verify-fault` (correctness): the tap flips a bit in one read-back in ten
@@ -33,6 +36,7 @@ from compare_common import schema
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRASH_CELLS = ("crash-K1", "crash-K2", "crash-K3")
+LIVE_CELLS = ("live", "live-check")  # a producer runs beside the tool
 CELLS = {
     "smoke": "correctness",
     "drain": "performance",
@@ -41,6 +45,7 @@ CELLS = {
     "crash-K2": "correctness",
     "crash-K3": "correctness",
     "verify-fault": "correctness",
+    "live-check": "correctness",
 }
 
 
@@ -74,6 +79,7 @@ REQUIRED = {
     "crash-K2": CHECK_COLUMNS + CRASH_COLUMNS,
     "crash-K3": CHECK_COLUMNS + CRASH_COLUMNS,
     "verify-fault": CHECK_COLUMNS + FAULT_COLUMNS,
+    "live-check": CHECK_COLUMNS + LIVE_COLUMNS[:3],
 }
 
 
@@ -96,7 +102,7 @@ def check_row(row: dict[str, str]) -> list[str]:
         if bad:
             problems.append(f"a smoke row with {bad} is not ok: a smoke that does not read back every record "
                             "byte-exact refuses the tool")
-    if row["cell"] == "live" and row.get("sustained") not in ("true", "false"):
+    if row["cell"] in LIVE_CELLS and row.get("sustained") not in ("true", "false"):
         problems.append(f"sustained is {row.get('sustained')!r}, not true or false")
     if row["cell"] in CRASH_CELLS and not missing and int(float(row["kills"])) < 1:
         problems.append("a crash row with no kill")

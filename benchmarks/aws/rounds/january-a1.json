@@ -4,7 +4,7 @@
     746,
     748
   ],
-  "about": "Files and syslog spool to object storage at full size: the drains, then VTOP's crash and rotation cells. The Kafka outage, recreated-topic and latency stages go after these when their plans are merged.",
+  "about": "Files and syslog spool to object storage at full size. Drain both sources, exercise spool crash and rotation, then measure live latency on both sources.",
   "instance_type": "c6i.4xlarge",
   "root_gib": 30,
   "data_gib": 200,
@@ -30,32 +30,30 @@
       "name": "drain",
       "kind": "spool",
       "plan": "jan-drain-spool",
-      "minutes": 240,
+      "minutes": 270,
       "sources": [
         "file",
         "syslog-spool"
-      ],
-      "pending": true
+      ]
     },
     {
       "name": "spool-correct",
       "kind": "spool",
       "plan": "jan-spool-correct",
-      "minutes": 180,
+      "minutes": 192,
       "sources": [
         "syslog-spool"
-      ],
-      "pending": true
+      ]
     },
     {
-      "name": "files-correct",
+      "name": "live",
       "kind": "spool",
-      "plan": "jan-files-correct-vtop",
-      "minutes": 180,
+      "plan": "jan-live",
+      "minutes": 348,
       "sources": [
-        "file"
-      ],
-      "pending": true
+        "file",
+        "syslog-spool"
+      ]
     }
   ]
 }
