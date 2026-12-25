@@ -28,7 +28,8 @@
 
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+    unreadable_row, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
+    VerificationClass,
 };
 use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
 use async_trait::async_trait;
@@ -849,6 +850,32 @@ impl StateStore for PgStateStore {
         Ok(ids)
     }
 
+    async fn batches_held_by_others(
+        &self,
+        owner: &str,
+        now: &str,
+    ) -> Result<Vec<HeldByAnother>, VtopError> {
+        let now = crate::store::normalize_rfc3339_utc("now", now)?;
+        let rows = sqlx::query(
+            "SELECT owner, COUNT(*) AS batches, MAX(lease_expires_at) AS lease_until \
+             FROM batches WHERE state NOT IN ($1, $2) \
+             AND owner <> $3 AND lease_expires_at > $4 GROUP BY owner ORDER BY owner",
+        )
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(BatchState::Superseded.as_str())
+        .bind(owner)
+        .bind(now)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let held = rows.into_iter().map(|row| HeldByAnother {
+            owner: row.get("owner"),
+            batches: row.get::<i64, _>("batches").unsigned_abs(),
+            lease_until: row.get("lease_until"),
+        });
+        Ok(held.collect())
+    }
+
     async fn newest_object_uris(
         &self,
         under: Option<&str>,
@@ -1467,8 +1494,14 @@ impl StateStore for PgStateStore {
     }
 }
 
+/// The row as a record. An error names the row: a start reads every open row
+/// at once, and one that cannot be read ends it.
 fn row_to_record(row: sqlx::postgres::PgRow) -> Result<BatchRecord, VtopError> {
     let batch_id: String = row.get("batch_id");
+    decode_row(&row, batch_id.clone()).map_err(|e| unreadable_row(&batch_id, &e))
+}
+
+fn decode_row(row: &sqlx::postgres::PgRow, batch_id: String) -> Result<BatchRecord, VtopError> {
     let sealed_at = crate::models::sealed_at_column(row.get("sealed_at"), &batch_id);
     let source_type_s: String = row.get("source_type");
     let format_s: String = row.get("format");
