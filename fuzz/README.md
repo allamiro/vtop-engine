@@ -154,21 +154,42 @@ the tests missed, and fails below `MUTANTS_MIN_SCORE`, set in the job.
 `detect.rs` and `batch.rs` stay in the report-only job.
 
 The nightly workflow mutates the verify, recovery and file-continuity code in
-`vtop-upload`, `vtop-adapters` and `vtop-state`, one job per crate:
+`vtop-upload`, `vtop-adapters` and `vtop-state`. The table groups jobs by
+source and gate.
 
 | Leg | Files | Measured (nightly, then this change) | Nightly |
 |---|---|---|---|
 | `vtop-state` (recovery: claims, fences, the ledger) | `store.rs`, `fence.rs`, `sqlite_store.rs` | 0.786, 0.763, 0.831, then 0.929, 0.947, 0.944 | **gated** at 0.87, 0.89, 0.89 |
 | `vtop-upload` (verify) | `base.rs`, `multipart.rs` | 0.641, 0.708, then 0.982, 1.000 | **gated** at 0.93, 0.95 |
 | `vtop-adapters` (file continuity) | `continuity.rs`, `rotated.rs`, `file_source.rs` | 0.759, 0.765, 0.741, then 0.963, 0.971, 0.975 | **gated** at 0.91, 0.92, 0.92 |
+| `vtop-adapters-spool` (syslog spools) | `syslog_spool_source.rs` | not yet | report only |
+| `vtop-adapters-kafka-0` to `-3` (Kafka, with its feature) | `kafka_source.rs`, shared by four jobs | not yet; what the source does against a broker is tested in `ci.yml`, not by these mutants | report only |
 
 A gated leg fails the nightly run when any of its files scores below its own
 threshold (`scripts/mutants-gate.py --file-min-score FILE=SCORE`), and lists
 every mutant the tests missed. A pull request that changes the nightly
-workflow runs every gated leg in full.
+workflow runs every gated leg in full; of a report-only leg it lists the
+mutants and builds the tests.
 
-The `vtop-adapters` mutants still alive after the tests (17 of 626 in the
-last full run, none excluded) are ones no test can tell from the original:
+For `vtop-adapters`, one leg runs `continuity.rs` and `rotated.rs`, and five
+legs run a fifth of the mutants of `file_source.rs` each (cargo-mutants'
+`--shard k/5 --sharding round-robin`). A shard only reports its score. When
+the legs are done, the job `mutation (gated) vtop-adapters-file-source` puts
+all five outcomes together and gates the file on its score over all of them,
+with the threshold in the table. It refuses unless every mutant that
+`cargo mutants --list` prints for the file was tested exactly once
+(`scripts/mutants-gate.py --all-mutants`), so a missing or unfinished shard
+fails the night.
+
+A trial with three file shards took 206, 132 and 149 minutes. The 996
+mutants included 89 that did not compile. Of the 907 viable ones, 834 were
+caught, 59 survived and 14 timed out. That score of 0.919515 missed the
+0.92 gate. After two assertions were added, five shards took 78 to 122
+minutes each and scored 0.928: 842 of the 907 viable mutants were caught, 52
+survived and 13 timed out.
+
+The original `vtop-adapters` campaign left 17 of 626 mutants alive, with
+none excluded. Examples include
 a bound on an elapsed time (`<` for `<=`), a value assigned that was already
 there, a buffer size, a guard that only skips a re-read of the same bytes, a
 fallback that fails with the same error as the check it follows, an error

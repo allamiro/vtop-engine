@@ -8874,6 +8874,11 @@ mod tests {
         // A file left unread is untouched: its cursor has not moved, and the
         // next pass starts with the first of them.
         assert!(fs.left_files_unread());
+        assert_eq!(
+            fs.deferred_last_pass(),
+            &[4, 5, 6, 7, 8, 9],
+            "the engine needs the original indices of all six files it must revisit"
+        );
         let resume = fs
             .pass_resume
             .clone()
@@ -18640,6 +18645,22 @@ mod tests {
             std::mem::size_of::<Waiting>() <= 32,
             "there is one for each waiting file"
         );
+    }
+
+    /// On a large backlog the list of file identities is expensive. A pass
+    /// with nothing waiting must neither reserve that list nor fill it.
+    #[test]
+    fn only_a_pass_with_waiting_files_tracks_every_identity() {
+        let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
+        let mut first = fs.start_waiting(1000);
+        let found = Waiting::known(Some((1, 2)), 3);
+        fs.note_waiting("a", &PassOutcome::Deferred, Some(found), &mut first);
+        assert_eq!(first.found.capacity(), 0);
+        fs.waiting = 1;
+        let mut next = fs.start_waiting(1000);
+        assert!(next.found.capacity() >= 1000);
+        fs.note_waiting("a", &PassOutcome::Deferred, Some(found), &mut next);
+        assert_eq!(next.found.len(), 1);
     }
 
     /// A file renamed before its turn to a name a pattern matches is read

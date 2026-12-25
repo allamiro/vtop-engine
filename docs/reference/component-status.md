@@ -153,7 +153,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: shares the file source's continuity code but has the thinnest evidence of the three sources.
 - **Tests and CI:** `crates/vtop-adapters/src/syslog_spool_source.rs`; the e2e smoke archives a seeded spool. No live test delivers through rsyslog or syslog-ng. The engine crash sweep's `sqlite-spool` leg kills the engine at every failpoint on a spool source.
-- **Open criteria:** a line whose time is RFC 3164 (no year or zone) gives the marker no time; A1, as for the file source. The crash sweep's spool leg, on SQLite, has no second fault and one batch in flight; another fails two batches in a store outage at the default width, and no nightly has run it yet (A2 is partial in the release gate, held by #741).
+- **Open criteria:** a line whose time is RFC 3164 (no year or zone) gives the marker no time; A1, as for the file source. The crash sweep's spool leg, on SQLite, has no second fault and one batch in flight. Four more are new, and no nightly has run them yet: a store outage, a full disk, a PostgreSQL ledger, and two batches that fail in a store outage at the default width (A2 is partial in the release gate, held by #741).
 - **Data-safety bugs:** four, shared with the file source: #558 and #578 labelled, #891 found in a pull request, all fixed; #1134 found in a pull request, fixed in part.
 - **Docs:** `README.md` and `when-to-use.md` describe it as reading spool files a collector has written, and say data lost before the spool is out of reach.
 
