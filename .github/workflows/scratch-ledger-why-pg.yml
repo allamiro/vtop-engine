@@ -1,0 +1,44 @@
+name: ledger why, PostgreSQL (throwaway)
+on:
+  push:
+    branches: ["scratch/ledger-why-pg"]
+permissions:
+  contents: read
+jobs:
+  pg:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      CARGO_TERM_COLOR: never
+      SERVICE: ${{ job.services.postgres.id }}
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test -p vtop-state --features postgres,test-support --test pg_battery --locked --no-fail-fast
+      - name: without the time filter the battery fails
+        run: |
+          docker exec "$SERVICE" psql -U vtop -d postgres -c 'DROP DATABASE vtop WITH (FORCE)' -c 'CREATE DATABASE vtop'
+          python3 - <<'E'
+          p="crates/vtop-state/src/pg_store.rs"; s=open(p).read()
+          a='sql.push_bind(least);'; assert s.count(a)==1
+          s=s.replace(a,'sql.push_bind(least.replace("20", "00"));'); open(p,"w").write(s)
+          E
+          if cargo test -p vtop-state --features postgres,test-support --test pg_battery --locked > red.log 2>&1; then echo "it passed"; exit 1; fi
+          grep -A8 panicked red.log
+          grep -q 'filter-' red.log
