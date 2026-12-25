@@ -206,6 +206,13 @@ impl StateStore for Recorder {
     async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
         self.inner.batch_ids_newest_first().await
     }
+    async fn batch_ids_matching(
+        &self,
+        filter: &vtop_state::BatchFilter,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>, VtopError> {
+        self.inner.batch_ids_matching(filter, limit).await
+    }
     async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
         self.inner.batches_by_ids(batch_ids).await
     }

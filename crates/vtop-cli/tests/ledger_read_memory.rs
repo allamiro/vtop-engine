@@ -134,12 +134,14 @@ async fn compare() {
         std::fs::write(&cursor, at_the_end).unwrap();
         peak(&ledger, args)
     };
-    let commands: [(&[&str], u64); 8] = [
+    let commands: [(&[&str], u64); 9] = [
         // Counts, nothing a row.
         (&["status"], 400),
         // The ids.
         (&["list-batches"], 700),
         (&["--json", "list-batches"], 700),
+        // The same, of a filter that passes every row.
+        (&["list-batches", "--state", "source_committed"], 700),
         // A row in short, its file's name, and the file's report.
         (&["audit-coverage"], 1_200),
         (&["--json", "audit-coverage"], 1_200),

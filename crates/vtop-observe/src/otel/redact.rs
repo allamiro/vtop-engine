@@ -72,7 +72,9 @@ fn redact_hex(message: &str) -> String {
     out
 }
 
-fn redact_key_ids(message: &str) -> String {
+/// The last of what [`redact`] does, for a message whose URLs and digests an
+/// operator needs.
+pub fn redact_key_ids(message: &str) -> String {
     let bytes = message.as_bytes();
     let mut out = String::with_capacity(message.len());
     let mut i = 0;
