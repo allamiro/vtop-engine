@@ -15,7 +15,7 @@ use crate::models::{
     parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
     VerificationClass,
 };
-use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
+use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore, ABOVE_EVERY_TIME};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -951,6 +951,18 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                                AND b.tid = r.tid \
              WHERE r.rn = 1";
 
+/// A page of a path's committed rows, the newest first
+/// ([`StateStore::committed_batches_of_path`]). The path's expression is the one
+/// `idx_batches_commit_newest` has.
+const BATCHES_OF_PATH: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    " FROM batches WHERE state = ? AND source_type = ? \
+     AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ? \
+     AND (created_at, batch_id) < (?, ?) \
+     ORDER BY created_at DESC, batch_id DESC LIMIT ?"
+);
+
 /// Every row, newest first: one statement, so one instant of the ledger.
 const LIST_BATCHES: &str = concat!(
     "SELECT ",
@@ -1563,6 +1575,27 @@ impl StateStore for SqliteStateStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
+        rows.into_iter().map(row_to_record).collect()
+    }
+
+    async fn committed_batches_of_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        below: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let (created_at, batch_id) = below.unzip();
+        let rows = sqlx::query(BATCHES_OF_PATH)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .bind(path)
+            .bind(created_at.unwrap_or(ABOVE_EVERY_TIME))
+            .bind(batch_id.unwrap_or_default())
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
         rows.into_iter().map(row_to_record).collect()
     }
 
@@ -3240,6 +3273,28 @@ mod tests {
             "{:?}",
             report.problems
         );
+    }
+
+    /// A page of a path's rows is a seek, whatever the ledger holds.
+    #[tokio::test]
+    async fn a_page_of_a_paths_rows_is_read_from_the_commit_newest_index() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "EXPLAIN QUERY PLAN {BATCHES_OF_PATH}"
+        )))
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind("file")
+        .bind("/a.log")
+        .bind(ABOVE_EVERY_TIME)
+        .bind("")
+        .bind(500u32)
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        let plan: Vec<String> = rows.iter().map(|row| row.get("detail")).collect();
+        assert_eq!(plan.len(), 1, "one seek and no sort: {plan:?}");
+        assert!(plan[0].contains("idx_batches_commit_newest"), "{plan:?}");
+        assert!(plan[0].contains("created_at"), "{plan:?}");
     }
 
     // The prune successor probe must resolve through idx_batches_commit_newest;
