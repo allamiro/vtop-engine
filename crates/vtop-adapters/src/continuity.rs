@@ -32,7 +32,9 @@
 
 use std::io::Read;
 use std::num::NonZeroU16;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use chrono::{DateTime, Utc};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use vtop_core::types::ContentFingerprint;
 
@@ -369,6 +371,50 @@ pub(crate) async fn open_regular_async(path: &std::path::Path) -> std::io::Resul
         .map(tokio::fs::File::from_std)
 }
 
+/// A file's mtime; `None` when the filesystem reports none, or one that
+/// chrono cannot hold (past the year 262142, as microseconds passed for
+/// seconds give). `DateTime::from` panics on such a time, which would stop
+/// the engine at every pass and every start until the file is found.
+pub(crate) fn modified(md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
+    in_utc(md.modified().ok()?)
+}
+
+fn in_utc(at: SystemTime) -> Option<DateTime<Utc>> {
+    match at.duration_since(UNIX_EPOCH) {
+        Ok(after) => {
+            DateTime::from_timestamp(i64::try_from(after.as_secs()).ok()?, after.subsec_nanos())
+        }
+        Err(e) => {
+            let before = e.duration();
+            let secs = i64::try_from(before.as_secs()).ok()?.checked_neg()?;
+            match before.subsec_nanos() {
+                0 => DateTime::from_timestamp(secs, 0),
+                nanos => DateTime::from_timestamp(secs.checked_sub(1)?, 1_000_000_000 - nanos),
+            }
+        }
+    }
+}
+
+/// Paths whose lines a test makes unreadable from an offset on.
+#[cfg(test)]
+pub(crate) static UNREADABLE_FROM: std::sync::Mutex<Vec<(String, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// What reading a line at `pos` of `path` gives in a test: `read`, or an I/O
+/// error at and past the offset set in [`UNREADABLE_FROM`].
+#[cfg(test)]
+pub(crate) fn or_unreadable(
+    path: &str,
+    pos: u64,
+    read: std::io::Result<usize>,
+) -> std::io::Result<usize> {
+    let unreadable = UNREADABLE_FROM.lock().unwrap();
+    match unreadable.iter().find(|(p, _)| p == path) {
+        Some((_, from)) if pos >= *from => Err(std::io::Error::other("Input/output error")),
+        _ => read,
+    }
+}
+
 /// The file now at `path` - its metadata and first bytes, through ONE open
 /// descriptor - for judging a commit or a rewind against it. `None` when it
 /// cannot be opened or read.
@@ -664,6 +710,28 @@ impl Generations {
 mod tests {
     use super::*;
     use std::io::Write;
+    use std::time::Duration;
+
+    /// The same instant as chrono's own conversion wherever that has one, and
+    /// `None`, not a panic, where it has none.
+    #[test]
+    fn a_time_chrono_cannot_hold_is_no_time() {
+        for at in [
+            UNIX_EPOCH,
+            UNIX_EPOCH + Duration::new(1_798_000_000, 123_456_789),
+            UNIX_EPOCH - Duration::new(1, 0),
+            UNIX_EPOCH - Duration::new(3, 250_000_000),
+        ] {
+            assert_eq!(in_utc(at), Some(DateTime::<Utc>::from(at)));
+        }
+        let absurd = Duration::from_secs(1_770_000_000_000_000);
+        for at in [
+            UNIX_EPOCH.checked_add(absurd),
+            UNIX_EPOCH.checked_sub(absurd),
+        ] {
+            assert_eq!(in_utc(at.expect("the platform holds it")), None);
+        }
+    }
 
     /// A FIFO swapped in at a source's path is refused, not waited for: an
     /// ordinary open of one with no writer never returns.

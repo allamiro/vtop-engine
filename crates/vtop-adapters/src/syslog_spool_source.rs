@@ -699,14 +699,7 @@ impl SyslogSpoolSource {
         SpoolSeen {
             inode: inode_of(md),
             file_size: md.len(),
-            mtime: md
-                .modified()
-                .ok()
-                .map(|t| {
-                    let dt: chrono::DateTime<chrono::Utc> = t.into();
-                    dt.to_rfc3339()
-                })
-                .unwrap_or_default(),
+            mtime: continuity::modified(md).map_or_else(String::new, |at| at.to_rfc3339()),
             content: None,
         }
     }
@@ -859,10 +852,16 @@ impl SyslogSpoolSource {
                 .unwrap_or(u64::MAX)
                 .saturating_add(1);
             let mut line = Vec::new();
-            let n = (&mut reader)
-                .take(limit)
-                .read_until(b'\n', &mut line)
-                .await?;
+            let read = (&mut reader).take(limit).read_until(b'\n', &mut line).await;
+            #[cfg(test)]
+            let read = continuity::or_unreadable(path, pos, read);
+            let n = match read {
+                Ok(n) => n,
+                // As in `FileSource::read_opened`: the good lines are
+                // returned, and the next read reports the error.
+                Err(_) if !records.is_empty() => break,
+                Err(e) => return Err(e.into()),
+            };
             if n > remaining {
                 if records.is_empty() {
                     return Err(VtopError::Source(format!(
@@ -2668,6 +2667,72 @@ mod tests {
             spool.cursors[&path].read_byte, 3,
             "the stale commit must leave the cursor where the restart put it"
         );
+    }
+
+    /// A place that cannot be read (a bad sector) does not keep back the lines
+    /// before it: they are returned, the next read reports the error, and once
+    /// the place reads again nothing is missing or read twice.
+    #[tokio::test]
+    async fn the_lines_before_an_unreadable_place_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut source = SyslogSpoolSource::new(vec![path.clone()]);
+        continuity::UNREADABLE_FROM
+            .lock()
+            .unwrap()
+            .push((path.clone(), 8));
+        let lines = |reads: Vec<ReadResult>| -> Vec<Vec<u8>> {
+            reads.into_iter().flat_map(|read| read.records).collect()
+        };
+        let good = source
+            .read_batch_candidates(&spool_source(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(lines(good), [b"one".to_vec(), b"two".to_vec()]);
+        for _ in 0..2 {
+            let error = source
+                .read_batch_candidates(&spool_source(&path), 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Input/output error"), "{error}");
+        }
+        continuity::UNREADABLE_FROM
+            .lock()
+            .unwrap()
+            .retain(|(p, _)| *p != path);
+        let rest = source
+            .read_batch_candidates(&spool_source(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(lines(rest), [b"three".to_vec()]);
+    }
+
+    /// A file whose mtime no date can hold is read like any other. It used to
+    /// panic the engine. On tmpfs, which keeps such a time; ext4 does not.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_with_an_absurd_mtime_is_read() {
+        let absurd = Duration::from_secs(1_770_000_000_000_000);
+        let at = std::time::SystemTime::UNIX_EPOCH + absurd;
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\n").unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), at);
+        let mut source = SyslogSpoolSource::new(vec![path.clone()]);
+        let read = source
+            .read_batch_candidates(&spool_source(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(read[0].records, [b"one".to_vec()]);
+        source.commit_progress(&read[0].progress_end).await.unwrap();
+        let again = source
+            .read_batch_candidates(&spool_source(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(again.iter().all(|read| read.records.is_empty()));
     }
 
     /// The spool twin of the file test (review of #564): a truncation found
