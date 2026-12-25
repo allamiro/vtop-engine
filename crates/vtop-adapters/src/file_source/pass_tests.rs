@@ -87,6 +87,7 @@ fn cursor_text(cursor: &FileCursor) -> String {
         rare,
         prefix,
         waiting,
+        archived_before,
     } = cursor;
     let digest = prefix.as_ref().map(|prefix| match prefix {
         PrefixState::Hashed(chain) => format!("{:?}", chain.digest()),
@@ -94,7 +95,7 @@ fn cursor_text(cursor: &FileCursor) -> String {
     });
     format!(
         "{read_byte} {committed_byte} {confirmed_for:?} {seen:?} {generations:?} {rare:?} \
-         {digest:?} {waiting:?}"
+         {digest:?} {waiting:?} {archived_before}"
     )
 }
 

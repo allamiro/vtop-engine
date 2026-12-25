@@ -99,6 +99,7 @@ pub async fn run_all(store: &dyn StateStore) {
     committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store).await;
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
+    committed_batches_of_a_path_are_read_a_page_at_a_time(store).await;
     reads_a_row_or_a_page_at_a_time_give_the_whole_list(store).await;
     the_newest_object_uris_are_the_committed_ones_of_a_bucket(store).await;
     // Last: it claims every claimable row on the shared store.
@@ -2000,6 +2001,119 @@ pub async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
             .is_empty(),
         "a digest no row has finds nothing"
     );
+}
+
+/// The committed rows of one path, the newest first, each once whatever the
+/// size of a page, also where two were created at the same time. Not a row that
+/// is only VERIFIED, and not one of another path or source type. A row is of
+/// the path its marker names, whatever its source name. Public for the trait's
+/// default, as the test above.
+pub async fn committed_batches_of_a_path_are_read_a_page_at_a_time(store: &dyn StateStore) {
+    let at = |second: u32| format!("2026-01-01T00:00:{second:02}.000000000+00:00");
+    for (id, source_type, name, path, second, to) in [
+        (
+            "of-1",
+            SourceType::File,
+            "/of.log",
+            "/of.log",
+            1,
+            "committed",
+        ),
+        (
+            "of-2",
+            SourceType::File,
+            "a name",
+            "/of.log",
+            2,
+            "committed",
+        ),
+        (
+            "of-3",
+            SourceType::File,
+            "/of.log",
+            "/of.log",
+            2,
+            "committed",
+        ),
+        (
+            "of-4",
+            SourceType::File,
+            "/of.log",
+            "/of.log",
+            3,
+            "committed",
+        ),
+        (
+            "of-5",
+            SourceType::File,
+            "/of.log",
+            "/of.log",
+            4,
+            "verified",
+        ),
+        (
+            "of-6",
+            SourceType::File,
+            "/of.log",
+            "/of.log.1",
+            5,
+            "committed",
+        ),
+        (
+            "of-7",
+            SourceType::SyslogSpool,
+            "/of.log",
+            "/of.log",
+            6,
+            "committed",
+        ),
+    ] {
+        let mut row = sample_record(id);
+        let marker = |end: u64| ProgressMarker::File {
+            path: path.into(),
+            inode: Some(7),
+            start_byte: 0,
+            end_byte: end,
+            file_size: 10,
+            mtime: String::new(),
+            content_fingerprint: None,
+            tail_fingerprint: None,
+            ctime: None,
+            prefix_digest: None,
+        };
+        (row.progress_start, row.progress_end) = (marker(0), marker(10));
+        row.source_type = source_type;
+        row.source_name = name.into();
+        row.created_at = at(second);
+        store.save_batch_state(&row).await.unwrap();
+        for state in LEGAL_WALK {
+            if to == "verified" && state == BatchState::SourceCommitted {
+                break;
+            }
+            let patch = BatchPatch::default();
+            store.update_batch_state(id, state, &patch).await.unwrap();
+        }
+    }
+    for limit in [1, 2, 3, 100] {
+        let mut found: Vec<String> = Vec::new();
+        let mut below: Option<(String, String)> = None;
+        loop {
+            let page = store
+                .committed_batches_of_path(
+                    SourceType::File,
+                    "/of.log",
+                    below.as_ref().map(|(at, id)| (at.as_str(), id.as_str())),
+                    limit,
+                )
+                .await
+                .unwrap();
+            assert!(page.len() <= limit as usize, "a page of {limit}");
+            let Some(last) = page.last() else { break };
+            below = Some((last.created_at.clone(), last.batch_id.clone()));
+            found.extend(page.into_iter().map(|row| row.batch_id));
+        }
+        assert_eq!(found, ["of-4", "of-3", "of-2", "of-1"], "pages of {limit}");
+    }
 }
 
 /// #77: recovery seeds byte-offset cursors from a store-side aggregate, so

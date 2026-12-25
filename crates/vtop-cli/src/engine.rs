@@ -3493,6 +3493,10 @@ impl WidthController {
     }
 }
 
+/// How long one run of [`Engine::process_once`] waits for the store's answers
+/// about files that are due to be deleted.
+const ARCHIVES_OF_A_RUN: Duration = Duration::from_secs(600);
+
 /// A spawned task that is cancelled when its handle is dropped.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
@@ -3575,6 +3579,11 @@ pub struct Engine {
     /// Last committed-history prune attempt (#128); pruning is idle-cycle
     /// only and rate-limited, so a busy pipeline never pays for it.
     last_ledger_prune: Option<std::time::Instant>,
+    /// The store is being asked for the archive of files that are due to be
+    /// deleted ([`Engine::ask_for_archives`]).
+    archive_check: Option<crate::archive_check::Check>,
+    /// Until when this run of [`Engine::process_once`] waits for the answers.
+    archives_until: Option<Instant>,
     /// Last abandoned-multipart sweep (#668). Failed uploads keep their
     /// sessions for the replay now, so a long-running engine sweeps every
     /// [`Engine::multipart_sweep_interval`], not only at startup.
@@ -4254,6 +4263,8 @@ impl Engine {
             cycle_had_commit: false,
             failure_streak: 0,
             last_ledger_prune: None,
+            archive_check: None,
+            archives_until: None,
             last_multipart_sweep: None,
             unsettled: Vec::new(),
             commit_waits: HashMap::new(),
@@ -4517,6 +4528,7 @@ impl Engine {
         let mut read_on = std::collections::HashSet::new();
         self.files_left = 0;
         self.sources_not_read = 0;
+        self.archives_until = Some(Instant::now() + ARCHIVES_OF_A_RUN);
         loop {
             self.left = Some(LeftBehind::default());
             let result = self.run_source(source_type.clone(), true).await;
@@ -4573,6 +4585,7 @@ impl Engine {
             );
             self.only = Some(next);
         }
+        self.archives_until = None;
         self.sources_not_read = not_read;
         // Renamed before its turn to a name the run did not have in its list:
         // the next run finds it there.
@@ -5022,6 +5035,112 @@ impl Engine {
         }
     }
 
+    /// Ask the store for the archive of the files that are due to be deleted
+    /// and that an earlier process archived a part of, and give the answers to
+    /// the file source, which deletes or keeps them
+    /// ([`FileSource::archive_answered`]).
+    ///
+    /// One round of questions runs at a time, beside the read passes. A pass
+    /// waits a second for the round it starts, so that a store that answers at
+    /// once needs no second pass. One of [`Engine::process_once`] goes on until
+    /// every file is asked for or the time of the run is over
+    /// (`archives_until`), since no other pass may follow.
+    async fn ask_for_archives(&mut self, adapter: &mut dyn SourceAdapter) {
+        const WAIT: Duration = Duration::from_secs(1);
+        let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() else {
+            return;
+        };
+        if self.shutting_down {
+            if let Some(mut check) = self.archive_check.take() {
+                self.tell_of_archives(&mut check);
+            }
+            return;
+        }
+        let now = Instant::now();
+        let mut until = self.archives_until.unwrap_or(now);
+        loop {
+            let mut check = match self.archive_check.take() {
+                Some(check) => check,
+                None => {
+                    let due = files.archives_to_ask(crate::archive_check::FILES_PER_ROUND);
+                    if due.is_empty() {
+                        break;
+                    }
+                    if self.archives_until.is_none() {
+                        until = now + WAIT;
+                    }
+                    let (store, backend) = (Arc::clone(&self.store), Arc::clone(&self.backend));
+                    crate::archive_check::Check::start(store, backend, due)
+                }
+            };
+            let over = check.hand_over(files, until).await;
+            // Of a round that goes on it is said at its end, for all its files.
+            if over || self.archives_until.is_some() {
+                self.tell_of_archives(&mut check);
+            }
+            if !over {
+                self.archive_check = Some(check);
+                if self.archives_until.is_some() {
+                    tracing::info!(
+                        "process-once: the store did not answer for every file that is due to be \
+                         deleted within {} s; the others are kept, and asked for by the next run",
+                        ARCHIVES_OF_A_RUN.as_secs()
+                    );
+                }
+                break;
+            }
+            if let Some(e) = check.failure().await {
+                tracing::error!(
+                    error = %e,
+                    "asking the store for the archive of files that are due to be deleted ended \
+                     abnormally; they are kept, and asked for again on the next pass"
+                );
+                break;
+            }
+            if self.archives_until.is_none() || check.gave_up() {
+                break;
+            }
+        }
+        // No pass may follow one of process-once.
+        let more = files.missing_unnamed(self.archives_until.is_some());
+        if more > 0 {
+            tracing::warn!(
+                event = "archive_missing",
+                files = more,
+                "{more} more file(s) are not deleted: the ledger has them as archived, but \
+                 something of each archive is gone from the store, so the file can be the only \
+                 copy and is KEPT. Only the first files are named, in the lines before; with \
+                 RUST_LOG=debug every one is, and `vtopctl scrub` names every object that is \
+                 missing. So many can mean a lost bucket, a lifecycle rule or a wrong `upload` \
+                 setting: check that first"
+            );
+        }
+    }
+
+    /// Say which files have no answer about their archive, and why the first has
+    /// none.
+    fn tell_of_archives(&self, check: &mut crate::archive_check::Check) {
+        if check.why.is_some() {
+            if let Some(suppressed) = self.key_notices.admit("archive_unknown", "") {
+                let why = check.why.take().unwrap_or_default();
+                let files = std::mem::take(&mut check.untold);
+                tracing::warn!(
+                    event = "archive_unknown",
+                    files,
+                    suppressed,
+                    "{files} file(s) that an earlier run archived are not deleted yet: whether the \
+                     store still has all their objects is not known (the first: {why}); they are \
+                     kept, and it is asked again, after twice the pause each time, at most an \
+                     hour. Nothing to do unless this repeats: then see that the engine can reach \
+                     the store and may list the bucket (without that permission S3 does not say \
+                     that an object is missing). The upload backend can be the reason too: a \
+                     command backend cannot say that an object is missing, so a file whose \
+                     objects are gone stays until you remove it"
+                );
+            }
+        }
+    }
+
     async fn run_cycle(
         &mut self,
         adapter: &mut dyn SourceAdapter,
@@ -5160,6 +5279,8 @@ impl Engine {
                 .collect();
             files.limit_next_pass(Some(file_room), continuing);
         }
+        // The pass deletes the files the store has answered for.
+        self.ask_for_archives(adapter).await;
         let read_started = Instant::now();
         match adapter
             .read_all_batch_candidates(

@@ -242,6 +242,14 @@ next start). Once a store answers, the engine writes new batches, but it has no
 way to know that committed batches' objects are gone, and it never re-reads a
 committed range.
 
+**With a file source and `delete_after_commit`, stop the engine first and set it
+to `false`.** The files that are still there can be the only copy. The engine
+deletes a file it has archived since its start as soon as the file's quiet period
+is over, and does not ask the store again. For a file that was archived before the
+start it does ask, and keeps it if an object or a manifest is gone
+(`archive_missing` in its log). Releases to v0.12.13 never ask: started over an
+empty bucket, they delete every file the ledger has as archived.
+
 **What the engine cannot rebuild.** What the source no longer holds.
 
 ### Steps

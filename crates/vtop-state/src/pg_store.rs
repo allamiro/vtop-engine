@@ -31,7 +31,7 @@ use crate::models::{
     unreadable_row, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
     VerificationClass,
 };
-use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
+use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore, ABOVE_EVERY_TIME};
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
@@ -663,6 +663,18 @@ impl PgStateStore {
     }
 }
 
+/// A page of a path's committed rows, the newest first
+/// ([`StateStore::committed_batches_of_path`]). The path's expression is the one
+/// `idx_batches_commit_newest` has.
+const BATCHES_OF_PATH: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    " FROM batches WHERE state = $1 AND source_type = $2 \
+     AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
+     AND (created_at, batch_id) < ($4, $5) \
+     ORDER BY created_at DESC, batch_id DESC LIMIT $6"
+);
+
 /// Every row, newest first: one statement, so one instant of the ledger.
 const LIST_BATCHES: &str = concat!(
     "SELECT ",
@@ -1290,6 +1302,27 @@ impl StateStore for PgStateStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
+        rows.into_iter().map(row_to_record).collect()
+    }
+
+    async fn committed_batches_of_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        below: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let (created_at, batch_id) = below.unzip();
+        let rows = sqlx::query(BATCHES_OF_PATH)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .bind(path)
+            .bind(created_at.unwrap_or(ABOVE_EVERY_TIME))
+            .bind(batch_id.unwrap_or_default())
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
         rows.into_iter().map(row_to_record).collect()
     }
 

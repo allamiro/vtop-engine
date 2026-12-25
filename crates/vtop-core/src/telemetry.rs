@@ -162,7 +162,7 @@ pub const SERVER_SIDE_ENCRYPTION_MODES: [&str; 3] = ["none", "sse-s3", "sse-kms"
 /// `deleted`, `deleted_unchecked` (deleted under `delete_without_open_check`
 /// with no lease to prove no process had it open), or why
 /// `delete_after_commit` kept a fully archived file.
-pub const FILE_DELETE_OUTCOMES: [&str; 18] = [
+pub const FILE_DELETE_OUTCOMES: [&str; 20] = [
     "deleted",
     "deleted_unchecked",
     "appended",
@@ -181,6 +181,8 @@ pub const FILE_DELETE_OUTCOMES: [&str; 18] = [
     "stale_commit",
     "leftover_archived",
     "opened_at_unlink",
+    "archive_missing",
+    "archive_unknown",
 ];
 
 /// The engine's metric set. Cheap to clone (all fields are `Arc` internally).

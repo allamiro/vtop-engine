@@ -83,7 +83,13 @@ store, with a SQLite or PostgreSQL ledger. The native cluster plane
 - [ ] Kafka sources: `sources.kafka.security_protocol` is `ssl` or
       `sasl_ssl` unless the broker is on loopback.
 - [ ] File sources: `sources.file.delete_after_commit` stays `false` for the
-      pilot, so the source keeps what it handed over.
+      pilot, so the source keeps what it handed over. When you turn it on
+      later, the engine deletes the files it has archived meanwhile as well,
+      after it has asked the store for the objects of every batch the ledger
+      still has of them, also under the name a file had before it was renamed
+      or copied. Batches pruned from the ledger are not asked for. Releases to v0.12.13 do
+      not ask: check first that the bucket still has them (`vtopctl scrub`),
+      above all with a lifecycle rule on it.
 - [ ] Secret files pass the permission check `vtopctl validate` runs
       ([Secret files and their permissions](secrets.md)), and
       `security.allow_loose_secret_permissions` is not set.

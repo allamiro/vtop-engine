@@ -30,6 +30,8 @@ use vtop_core::types::{
     ContentFingerprint, PrefixDigest, ProgressMarker, SourceType, TelemetryFormat,
 };
 
+pub use same_bytes::{FirstPage, SameBytes};
+
 /// Per-file read/commit cursor.
 #[derive(Debug, Clone, Default)]
 struct FileCursor {
@@ -64,6 +66,11 @@ struct FileCursor {
     /// (#736); taken when the path is read, or found gone. Boxed: a cursor
     /// with nothing waiting pays a pointer.
     waiting: Option<Box<Waiting>>,
+    /// An earlier process archived a part of the cursor's file, so the store
+    /// is asked for its archive before it is deleted: see [`StoreAnswer`].
+    /// Known only with `delete_after_commit`. Not in [`Rare`]: every file ever
+    /// archived has a cursor after a restart.
+    archived_before: bool,
 }
 
 /// What a cursor has only for a while, or never. Boxed, so that the cursor of
@@ -93,6 +100,9 @@ struct Rare {
     /// may be: see [`FileSource::seed_stopped_short`]. Cleared as `handed_on`
     /// is.
     stopped_short: bool,
+    /// With [`FileCursor::archived_before`], what the store said last; `None`
+    /// before it was asked.
+    store_answer: Option<StoreAnswer>,
 }
 
 impl FileCursor {
@@ -148,6 +158,35 @@ impl FileCursor {
         self.set_handed_on(false);
         self.set_settled(None);
         self.set_stopped_short(false);
+        self.archived_before = false;
+        self.set_store_answer(None);
+    }
+
+    fn store_answer(&self) -> Option<StoreAnswer> {
+        self.rare.as_ref()?.store_answer
+    }
+
+    fn set_store_answer(&mut self, answer: Option<StoreAnswer>) {
+        self.set_rare(answer.is_some(), |rare| rare.store_answer = answer);
+    }
+
+    /// Whether the file is archived as far as the store was to be asked: it
+    /// said lately that everything is there, or all is of this process.
+    fn archive_is_there(&self) -> bool {
+        !self.archived_before || self.store_answer().is_some_and(StoreAnswer::is_there)
+    }
+
+    /// Since when the store is to be asked for the file's archive, if it is:
+    /// `never` if it was not asked before.
+    fn ask_since(&self, never: Instant) -> Option<Instant> {
+        if self.archive_is_there() {
+            return None;
+        }
+        match self.store_answer() {
+            None => Some(never),
+            Some(StoreAnswer::AskAgain { from, .. }) => (Instant::now() >= from).then_some(from),
+            Some(StoreAnswer::There(at)) => Some(at),
+        }
     }
 
     /// Change [`Self::rare`]. The box is made only for something to keep in
@@ -163,6 +202,7 @@ impl FileCursor {
             && !rare.handed_on
             && rare.settled.is_none()
             && !rare.stopped_short
+            && rare.store_answer.is_none()
         {
             self.rare = None;
         }
@@ -323,6 +363,69 @@ struct DeleteCandidate {
     /// it open, the rename aside fails, an operation failed) has been
     /// reported at warn/info already; repeats are logged at debug.
     told: bool,
+}
+
+/// What the store said when it was asked for everything the ledger has of a
+/// file, before a delete.
+///
+/// Every object and manifest was in the store when its batch was committed,
+/// and the ledger says no more than that. Since then a lifecycle rule can have
+/// expired them, or the bucket is gone and an empty one has its name: the file
+/// is then the only copy. So a file that an earlier process archived a part of
+/// is deleted only when the store says that all of it is there. What this
+/// process commits it has just verified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoreAnswer {
+    /// Nothing that a delete can go by: it is asked again from then on, and
+    /// after twice the pause if it has no answer then either.
+    AskAgain { from: Instant, pause: Duration },
+    /// It has everything. It was asked from then on.
+    There(Instant),
+}
+
+/// For how long the store's answer is taken for a delete, from when it was
+/// first asked about the file. A check that takes longer gives no answer.
+pub const STORE_ANSWER_HOLDS: Duration = Duration::from_secs(3_600);
+
+/// The longest pause before a store that gave no answer about a file is asked
+/// again. Some never give one: a command backend cannot say that an object is
+/// missing.
+const LONGEST_PAUSE: Duration = Duration::from_secs(3_600);
+
+/// Files whose archive is gone that are named one by one, within
+/// [`MISSING_NAMED_FOR`]. A lost bucket would otherwise be a line for every
+/// file.
+const MISSING_NAMED: usize = 5;
+const MISSING_NAMED_FOR: Duration = Duration::from_secs(3_600);
+
+impl StoreAnswer {
+    fn is_there(self) -> bool {
+        matches!(self, StoreAnswer::There(at) if at.elapsed() < STORE_ANSWER_HOLDS)
+    }
+}
+
+/// A file that is due to be deleted once the store has answered for it: see
+/// [`FileSource::archives_to_ask`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveQuestion {
+    pub path: String,
+    pub inode: u64,
+    /// The file's length, all of which is committed.
+    pub end_byte: u64,
+}
+
+/// The answer to an [`ArchiveQuestion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveAnswer {
+    /// The store has every object and manifest of it that the ledger names.
+    There,
+    /// It does not. In words, what is wrong with which one.
+    Missing(String),
+    /// It did not say for each of them.
+    Unknown,
+    /// It was not asked, or not for all of them: it gave no answer for too many
+    /// other files.
+    Skipped,
 }
 
 /// The ctime of a file, `(seconds, nanoseconds)`; `None` without one.
@@ -1033,6 +1136,11 @@ pub struct FileSource {
     /// How long a fully archived file must stay unwritten before
     /// `delete_after_commit` removes it (#619, see [`DeleteCandidate`]).
     delete_quiet: Duration,
+    /// Files whose archive is gone: how many were named at WARN since when, and
+    /// how many it has not told of yet ([`Self::missing_unnamed`]).
+    missing_named: usize,
+    missing_named_since: Option<Instant>,
+    missing_unnamed: usize,
     /// Runs after the delete decision and before the file is moved aside, so
     /// a test can append exactly in the gap #619 (A) describes.
     #[cfg(test)]
@@ -1764,6 +1872,9 @@ impl FileSource {
             pass_no: 0,
             lost_while_left: LostWhileLeft::default(),
             delete_quiet: DEFAULT_DELETE_QUIET,
+            missing_named: 0,
+            missing_named_since: None,
+            missing_unnamed: 0,
             #[cfg(test)]
             before_delete: None,
             #[cfg(test)]
@@ -2340,6 +2451,11 @@ impl FileSource {
         tail: Option<ContentFingerprint>,
     ) {
         self.seed_committed(path, committed_byte);
+        if self.delete_after_commit && committed_byte > 0 {
+            if let Some(cursor) = self.cursors.get_mut(path) {
+                cursor.archived_before = true;
+            }
+        }
         if inode.is_some() || observed_size.is_some() || content.is_some() || tail.is_some() {
             // The size feeds the truncation test; the unknown mtime keeps
             // `can_skip` false, so a seeded cursor always reads first.
@@ -2505,6 +2621,133 @@ impl FileSource {
         }));
     }
 
+    /// The files whose delete waits only for the store's answer about their
+    /// archive, at most `limit`, the one that has waited longest first.
+    pub fn archives_to_ask(&self, limit: usize) -> Vec<ArchiveQuestion> {
+        if !self.delete_after_commit {
+            return Vec::new();
+        }
+        let mut due: Vec<(Instant, ArchiveQuestion)> = self
+            .cursors
+            .iter()
+            .filter_map(|(path, cursor)| {
+                let candidate = cursor.delete_candidate()?;
+                if candidate.since.elapsed() < self.delete_quiet {
+                    return None;
+                }
+                let since = cursor.ask_since(candidate.since)?;
+                let question = ArchiveQuestion {
+                    path: path.clone(),
+                    inode: candidate.inode?,
+                    end_byte: candidate.end_byte,
+                };
+                Some((since, question))
+            })
+            .collect();
+        due.sort_by(|a, b| (a.0, &a.1.path).cmp(&(b.0, &b.1.path)));
+        due.truncate(limit);
+        due.into_iter().map(|(_, question)| question).collect()
+    }
+
+    /// The store's answer about the archive of the file `asked` names, which it
+    /// was asked for from `began` on. If all is there the file is deleted, by
+    /// the checks of any other delete, which come after this. If something is
+    /// missing it is kept, and asked for again only when more of it was
+    /// committed, or at the next start. If the store did not answer it is asked
+    /// again, each time after twice the pause. A file that was skipped was not
+    /// asked for: it waits half the first pause each time, so that files without
+    /// an answer do not hold up the ones behind them.
+    pub fn archive_answered(
+        &mut self,
+        asked: &ArchiveQuestion,
+        answer: ArchiveAnswer,
+        began: Instant,
+    ) {
+        let first_pause = self
+            .delete_quiet
+            .clamp(Duration::from_secs(1), Duration::from_secs(60));
+        let path = asked.path.as_str();
+        // Another file is at the path by now, or no delete is due any more.
+        let Some(cursor) = self.cursors.get_mut(path).filter(|cursor| {
+            let candidate = cursor.delete_candidate();
+            cursor.archived_before
+                && candidate
+                    .is_some_and(|c| c.inode == Some(asked.inode) && c.end_byte >= asked.end_byte)
+        }) else {
+            return;
+        };
+        let now = Instant::now();
+        cursor.set_store_answer(Some(match &answer {
+            // What was committed since it was asked for, this process did.
+            ArchiveAnswer::There => StoreAnswer::There(began),
+            ArchiveAnswer::Missing(_) => StoreAnswer::AskAgain {
+                from: now,
+                pause: Duration::ZERO,
+            },
+            ArchiveAnswer::Unknown | ArchiveAnswer::Skipped => {
+                let last = match cursor.store_answer() {
+                    Some(StoreAnswer::AskAgain { pause, .. }) => pause,
+                    _ => Duration::ZERO,
+                };
+                let (wait, pause) = if answer == ArchiveAnswer::Skipped {
+                    (first_pause / 2, last)
+                } else {
+                    let pause = (last * 2).clamp(first_pause, LONGEST_PAUSE);
+                    (pause, pause)
+                };
+                StoreAnswer::AskAgain {
+                    from: now + wait,
+                    pause,
+                }
+            }
+        }));
+        match answer {
+            ArchiveAnswer::There | ArchiveAnswer::Skipped => {}
+            ArchiveAnswer::Unknown => count_delete_decision("archive_unknown"),
+            ArchiveAnswer::Missing(what) => {
+                cursor.set_delete_candidate(None);
+                let since = self.missing_named_since;
+                if since.is_none_or(|since| now.duration_since(since) >= MISSING_NAMED_FOR) {
+                    self.missing_named_since = Some(now);
+                    self.missing_named = 0;
+                }
+                let level = if self.missing_named < MISSING_NAMED {
+                    self.missing_named += 1;
+                    tracing::Level::WARN
+                } else {
+                    self.missing_unnamed += 1;
+                    tracing::Level::DEBUG
+                };
+                self.notify(
+                    "archive_missing",
+                    level,
+                    path,
+                    Some(asked.inode),
+                    asked.end_byte,
+                    format!(
+                        "not deleting {path}: the ledger has all its {} bytes as archived, but \
+                         {what}, so the file can be the only copy and is KEPT. If the objects \
+                         were removed on purpose (by a lifecycle rule, say), remove the file by \
+                         hand. Otherwise bring them back, or copy the file to a new name that a \
+                         source pattern matches, which archives it again. The store is asked \
+                         again at the next start",
+                        asked.end_byte
+                    ),
+                );
+            }
+        }
+    }
+
+    /// How many files were kept because their archive is gone and not named at
+    /// WARN, since this was last asked. None while there are files to ask for,
+    /// so that they are told in one line, unless this is the `last` time.
+    pub fn missing_unnamed(&mut self, last: bool) -> usize {
+        if self.missing_unnamed == 0 || !last && !self.archives_to_ask(1).is_empty() {
+            return 0;
+        }
+        std::mem::take(&mut self.missing_unnamed)
+    }
+
     /// Two names of one file due in the same pass: our descriptor on it goes to
     /// one of the deletes. They run side by side, and a lease taken through the
     /// same descriptor twice would tell neither of the other.
@@ -2529,8 +2772,9 @@ impl FileSource {
         if !self.delete_after_commit {
             return None;
         }
-        let candidate = self.cursors.get(path)?.delete_candidate()?.clone();
-        if candidate.since.elapsed() < self.delete_quiet {
+        let cursor = self.cursors.get(path)?;
+        let candidate = cursor.delete_candidate()?.clone();
+        if candidate.since.elapsed() < self.delete_quiet || !cursor.archive_is_there() {
             return None;
         }
         // Our own descriptor on this file, if we keep one (#621), for the
@@ -7363,6 +7607,7 @@ mod follow_tests;
 mod pass_as_it_was;
 #[cfg(all(test, unix))]
 mod pass_tests;
+mod same_bytes;
 
 #[cfg(test)]
 mod tests {
@@ -11969,6 +12214,284 @@ mod tests {
         assert_eq!(next[0].records, vec![b"two".to_vec()]);
     }
 
+    /// The store has everything it is asked for.
+    fn the_store_has_all(fs: &mut FileSource) {
+        for asked in fs.archives_to_ask(usize::MAX) {
+            fs.archive_answered(&asked, ArchiveAnswer::There, Instant::now());
+        }
+    }
+
+    /// A source over the file at `path` as after a restart, with the delete on
+    /// and no quiet period: the file, if it is the one of `row`, is due.
+    #[cfg(unix)]
+    fn restarted_over(path: &str, row: &Row) -> FileSource {
+        let mut fs = FileSource::new(vec![path.to_owned()], TelemetryFormat::Raw, true)
+            .with_delete_quiet_period(Duration::ZERO)
+            .with_delete_without_open_check(!cfg!(target_os = "linux"));
+        fs.seed_committed_from(
+            path,
+            row.end,
+            row.inode,
+            Some(row.size),
+            row.content.clone(),
+            row.tail.clone(),
+        );
+        fs.arm_delete_from_seed(path, Some(&row.mtime), row.ctime.as_deref());
+        fs
+    }
+
+    /// One read pass over `path`, everything it read committed. The engine makes
+    /// no batch of a read without a record.
+    #[cfg(unix)]
+    async fn read_and_commit(fs: &mut FileSource, path: &str) {
+        let reads = fs
+            .read_batch_candidates(&src(path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        for read in reads.iter().filter(|read| !read.records.is_empty()) {
+            fs.commit_progress(&read.progress_end).await.unwrap();
+        }
+    }
+
+    /// The ledger's word that an earlier process archived a file is not enough
+    /// to delete it: the store must say that it has the objects still.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_an_earlier_process_archived_is_deleted_only_when_the_store_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let row = archived_row(&path).await;
+        let asked = ArchiveQuestion {
+            path: path.clone(),
+            inode: row.inode.unwrap(),
+            end_byte: 8,
+        };
+
+        let mut fs = restarted_over(&path, &row);
+        read_and_commit(&mut fs, &path).await;
+        assert!(Path::new(&path).exists(), "deleted before it was asked for");
+        assert_eq!(fs.archives_to_ask(9), std::slice::from_ref(&asked));
+        assert!(fs.archives_to_ask(0).is_empty());
+
+        // No answer: kept, and asked for again, but not at once.
+        fs.archive_answered(&asked, ArchiveAnswer::Unknown, Instant::now());
+        read_and_commit(&mut fs, &path).await;
+        assert!(Path::new(&path).exists(), "deleted without an answer");
+        assert!(fs.archives_to_ask(9).is_empty());
+        std::thread::sleep(Duration::from_millis(1_100));
+        assert_eq!(fs.archives_to_ask(9), std::slice::from_ref(&asked));
+
+        // An answer about another file, or about more than is committed.
+        for (inode, end_byte) in [(asked.inode + 1, 8), (asked.inode, 9)] {
+            let other = ArchiveQuestion {
+                inode,
+                end_byte,
+                ..asked.clone()
+            };
+            fs.archive_answered(&other, ArchiveAnswer::There, Instant::now());
+        }
+        read_and_commit(&mut fs, &path).await;
+        assert!(
+            Path::new(&path).exists(),
+            "deleted on another file's answer"
+        );
+
+        fs.archive_answered(&asked, ArchiveAnswer::There, Instant::now());
+        assert!(fs.archives_to_ask(9).is_empty(), "it has been answered");
+        read_and_commit(&mut fs, &path).await;
+        assert!(!Path::new(&path).exists(), "the store has all of it");
+
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let row = archived_row(&path).await;
+        let mut fs = restarted_over(&path, &row);
+        let missing = decisions("archive_missing");
+        for asked in fs.archives_to_ask(9) {
+            let what = "the store says that s3://b/x does not exist";
+            fs.archive_answered(&asked, ArchiveAnswer::Missing(what.into()), Instant::now());
+        }
+        read_and_commit(&mut fs, &path).await;
+        assert!(Path::new(&path).exists(), "the file can be the only copy");
+        assert!(
+            fs.archives_to_ask(9).is_empty(),
+            "not before the next start"
+        );
+        assert!(decisions("archive_missing") > missing);
+        for said in [
+            "s3://b/x does not exist",
+            "is KEPT",
+            "remove the file by hand",
+        ] {
+            assert!(notice(&fs, said), "{said}: {:?}", fs.notices);
+        }
+    }
+
+    /// The answer is as old as the first question about the file, not as the
+    /// moment it is handed over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_answer_counts_from_when_the_store_was_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\n").unwrap();
+        let row = archived_row(&path).await;
+        let mut fs = restarted_over(&path, &row);
+        let asked = fs.archives_to_ask(9);
+        let began = Instant::now().checked_sub(STORE_ANSWER_HOLDS).unwrap();
+        fs.archive_answered(&asked[0], ArchiveAnswer::There, began);
+        read_and_commit(&mut fs, &path).await;
+        assert!(Path::new(&path).exists(), "deleted on an old answer");
+        assert_eq!(fs.archives_to_ask(9), asked, "it is asked again");
+    }
+
+    /// A store that never gives an answer is asked less and less.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_pause_after_no_answer_doubles_up_to_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\n").unwrap();
+        let row = archived_row(&path).await;
+        let mut fs = restarted_over(&path, &row);
+        let asked = fs.archives_to_ask(9).remove(0);
+        let unanswered = |fs: &mut FileSource| {
+            fs.archive_answered(&asked, ArchiveAnswer::Unknown, Instant::now());
+            match fs.cursors[&path].store_answer() {
+                Some(StoreAnswer::AskAgain { pause, .. }) => pause.as_secs(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let pauses: Vec<u64> = (0..14).map(|_| unanswered(&mut fs)).collect();
+        assert_eq!(pauses[..4], [1, 2, 4, 8]);
+        assert_eq!(pauses[11..], [2_048, 3_600, 3_600]);
+        // An answer ends that.
+        fs.archive_answered(&asked, ArchiveAnswer::There, Instant::now());
+        assert_eq!(unanswered(&mut fs), 1);
+        // A file that a round left out waits too, or the next round would come
+        // at once, but never longer, however often it is left out: it is asked
+        // for before the ones that had no answer.
+        for _ in 0..14 {
+            let before = Instant::now();
+            fs.archive_answered(&asked, ArchiveAnswer::Skipped, Instant::now());
+            let Some(StoreAnswer::AskAgain { from, pause: now }) = fs.cursors[&path].store_answer()
+            else {
+                panic!("no pause");
+            };
+            assert_eq!(
+                now,
+                Duration::from_secs(1),
+                "the pause of the last question"
+            );
+            let waits = from.duration_since(before);
+            assert!(waits < now, "{waits:?}");
+            assert!(waits >= Duration::from_millis(500), "{waits:?}");
+            assert_eq!(fs.archives_to_ask(9), [], "not at once");
+        }
+    }
+
+    /// The first files whose archive is gone are named, within an hour, and the
+    /// others counted for one line once all were asked for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn of_many_files_whose_archive_is_gone_a_few_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut fs = FileSource::new(
+            vec![dir.path().join("*.log").to_string_lossy().into_owned()],
+            TelemetryFormat::Raw,
+            true,
+        )
+        .with_delete_quiet_period(Duration::ZERO);
+        for n in 0..MISSING_NAMED + 3 {
+            let path = dir.path().join(format!("{n}.log"));
+            let path = path.to_string_lossy().into_owned();
+            std::fs::write(&path, "one\n").unwrap();
+            let row = archived_row(&path).await;
+            let (content, tail) = (row.content.clone(), row.tail.clone());
+            fs.seed_committed_from(&path, row.end, row.inode, Some(row.size), content, tail);
+            fs.arm_delete_from_seed(&path, Some(&row.mtime), row.ctime.as_deref());
+        }
+        let mut asked = fs.archives_to_ask(usize::MAX);
+        assert_eq!(asked.len(), MISSING_NAMED + 3);
+        let last = asked.pop().unwrap();
+        for file in &asked {
+            let answer = ArchiveAnswer::Missing("it does not exist".into());
+            fs.archive_answered(file, answer, Instant::now());
+        }
+        assert_eq!(fs.missing_unnamed(false), 0, "one is still to be asked for");
+        assert_eq!(fs.missing_unnamed(true), 2, "unless none follows");
+        // An hour later there is another loss: it is named.
+        assert_eq!(fs.missing_named, MISSING_NAMED);
+        fs.missing_named_since = Instant::now().checked_sub(MISSING_NAMED_FOR);
+        let answer = ArchiveAnswer::Missing("it does not exist".into());
+        fs.archive_answered(&last, answer, Instant::now());
+        assert_eq!((fs.missing_named, fs.missing_unnamed(false)), (1, 0));
+    }
+
+    /// The store's answer does not stand for the file: what is done to it
+    /// between the answer and the delete is seen by the delete's own checks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_changed_after_the_stores_answer_is_kept() {
+        for change in ["rewritten", "appended to", "replaced"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.log").to_string_lossy().into_owned();
+            std::fs::write(&path, "one\ntwo\n").unwrap();
+            let row = archived_row(&path).await;
+            let mut fs = restarted_over(&path, &row);
+            the_store_has_all(&mut fs);
+            // No clock tick may hide the change.
+            std::thread::sleep(Duration::from_millis(20));
+            let now: &[u8] = match change {
+                "rewritten" => b"one\nTWO\n",
+                "appended to" => b"one\ntwo\nthree\n",
+                _ => b"another file\n",
+            };
+            if change == "replaced" {
+                let new = dir.path().join("new");
+                std::fs::write(&new, now).unwrap();
+                std::fs::rename(&new, &path).unwrap();
+            } else {
+                let mut file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.write_all(now).unwrap();
+            }
+            let _ = fs
+                .read_batch_candidates(&src(&path), 100, 1 << 20, Duration::ZERO)
+                .await;
+            assert_eq!(std::fs::read(&path).ok().as_deref(), Some(now), "{change}");
+        }
+    }
+
+    /// A file that an earlier process archived a part of and this one the
+    /// rest: the store is asked for all of it. Once it has answered, what this
+    /// process commits after that needs no other answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_continued_after_a_restart_is_asked_for_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        let append = |text: &str| {
+            let mut file = std::fs::File::options().append(true).open(&path).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        };
+        std::fs::write(&path, "one\n").unwrap();
+        let row = archived_row(&path).await;
+        append("two\n");
+        let mut fs = restarted_over(&path, &row);
+        assert!(fs.archives_to_ask(9).is_empty(), "no delete is due yet");
+        read_and_commit(&mut fs, &path).await;
+        assert!(Path::new(&path).exists(), "deleted before it was asked for");
+        let asked = fs.archives_to_ask(9);
+        assert_eq!(asked[0].end_byte, 8, "all of it, not only the new part");
+
+        // A line is committed while the store is being asked.
+        append("three\n");
+        read_and_commit(&mut fs, &path).await;
+        assert!(Path::new(&path).exists());
+        fs.archive_answered(&asked[0], ArchiveAnswer::There, Instant::now());
+        read_and_commit(&mut fs, &path).await;
+        assert!(!Path::new(&path).exists(), "the store has all of it");
+    }
+
     /// The wait is in memory, so a restart inside it would leave a fully
     /// archived file on disk forever: nothing new is ever committed for it.
     /// The seed restarts the wait - but only from a row that names the inode
@@ -12020,6 +12543,8 @@ mod tests {
         );
         after.arm_delete_from_seed(&path, Some(&mtime), read[0].progress_end.ctime());
         std::thread::sleep(quiet * 2);
+        the_store_has_all(&mut legacy);
+        the_store_has_all(&mut after);
 
         legacy
             .read_batch_candidates(&src(&path), 100, 1 << 20, Duration::ZERO)
@@ -12146,6 +12671,7 @@ mod tests {
         // under test here, and a tail would also catch this rewrite.
         after.seed_committed_from(&path, committed, Some(inode), Some(16_400), content, None);
         after.arm_delete_from_seed(&path, Some(&mtime), read[0].progress_end.ctime());
+        the_store_has_all(&mut after);
         let reads = after
             .read_batch_candidates(&src(&path), 1_000, 1 << 20, Duration::ZERO)
             .await
@@ -12448,6 +12974,7 @@ mod tests {
                 tail,
             );
             after.arm_delete_from_seed(&path, Some(&mtime), read[0].progress_end.ctime());
+            the_store_has_all(&mut after);
             let _ = after
                 .read_batch_candidates(&src(&path), 1_000, 1 << 20, Duration::ZERO)
                 .await;
@@ -12535,6 +13062,7 @@ mod tests {
             tail_fingerprint,
         );
         after.arm_delete_from_seed(&path, Some(&mtime), marker.ctime());
+        the_store_has_all(&mut after);
         let _ = after
             .read_batch_candidates(&src(&path), 10_000, 1 << 20, Duration::ZERO)
             .await;
@@ -12683,6 +13211,8 @@ mod tests {
             after.cursors[&path].delete_candidate().is_some(),
             "a row with no ctime arms the delete, as before"
         );
+        std::thread::sleep(quiet * 2);
+        the_store_has_all(&mut after);
         pass_after(&mut after, &path, quiet).await;
         assert!(
             !Path::new(&path).exists(),

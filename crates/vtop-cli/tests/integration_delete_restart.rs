@@ -10,11 +10,14 @@
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use vtop_cli::testkit::file_config;
 use vtop_cli::Engine;
 use vtop_core::config::{StreamsConfig, VtopConfig};
-use vtop_core::types::SourceType;
+use vtop_core::types::{ProgressMarker, SourceType};
+use vtop_upload::{HeadFault, MockBackend};
 
 /// Three pages of lines, so a rewrite in the middle touches neither the
 /// first page nor the page below the end, which the fingerprints cover.
@@ -91,4 +94,206 @@ async fn a_rewrite_that_sets_the_mtime_back_while_the_engine_is_down_is_kept_aft
         "rewritten between the pages while the engine was down, mtime set back, and deleted \
          after recovery: the seed did not hold the file to the ctime the batch read"
     );
+}
+
+/// An engine over `input` in one file mode, batches of 50 lines unless a file
+/// is one batch.
+async fn engine(dir: &Path, input: &Path, whole_file: bool, delete: bool) -> Engine {
+    let mut cfg = config(dir, input, 0);
+    cfg.batching.max_records = if whole_file { 1000 } else { 50 };
+    let file = cfg.sources.file.as_mut().unwrap();
+    file.whole_file = whole_file;
+    file.delete_after_commit = delete;
+    let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+        .await
+        .unwrap();
+    engine.recover().await.unwrap();
+    engine
+}
+
+/// Read passes enough for a delete that is due.
+async fn passes(engine: &mut Engine) {
+    for _ in 0..3 {
+        engine.process_once(SourceType::File).await.unwrap();
+    }
+}
+
+/// The object and the manifest of every committed batch, in the order the
+/// file was read.
+async fn archived(engine: &Engine, dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let mut rows = engine.store.list_batches().await.unwrap();
+    rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let store = dir.join("store");
+    let at = |uri: &Option<String>| store.join(uri.as_deref().unwrap().replace("s3://", ""));
+    rows.iter()
+        .map(|row| (at(&row.object_uri), at(&row.manifest_uri)))
+        .collect()
+}
+
+/// A file archived with the delete off, and the delete turned on at a later
+/// start: it is deleted when the store still has every object and manifest of
+/// it, and kept when one is gone.
+#[tokio::test]
+async fn a_file_whose_archive_is_gone_is_kept_when_the_delete_is_turned_on() {
+    let mut wrong = Vec::new();
+    for whole_file in [false, true] {
+        for gone in ["nothing", "the store", "a manifest", "the first object"] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = write_input(dir.path());
+            let content = std::fs::read(&input).unwrap();
+            let mut first = engine(dir.path(), &input, whole_file, false).await;
+            passes(&mut first).await;
+            let batches = archived(&first, dir.path()).await;
+            assert_eq!(batches.len(), if whole_file { 1 } else { 3 }, "archived");
+            drop(first);
+            let (object, manifest) = &batches[0];
+            assert!(object.exists() && manifest.exists(), "{batches:?}");
+            match gone {
+                "the store" => std::fs::remove_dir_all(dir.path().join("store")).unwrap(),
+                "a manifest" => std::fs::remove_file(manifest).unwrap(),
+                "the first object" => std::fs::remove_file(object).unwrap(),
+                _ => {}
+            }
+
+            let mut second = engine(dir.path(), &input, whole_file, true).await;
+            passes(&mut second).await;
+            let left = std::fs::read(&input).ok();
+            let expected = (gone != "nothing").then_some(content);
+            if left != expected {
+                let left = left.map(|bytes| bytes.len());
+                wrong.push(format!(
+                    "whole_file={whole_file}, {gone} gone: left is {left:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A store that does not answer, or refuses to: the file is kept, and deleted
+/// once the store says that it has everything.
+#[tokio::test]
+async fn a_file_is_kept_while_the_store_does_not_say_whether_it_has_its_archive() {
+    for whole_file in [false, true] {
+        for fault in [HeadFault::Throttled, HeadFault::Refused] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = write_input(dir.path());
+            let mut first = engine(dir.path(), &input, whole_file, false).await;
+            passes(&mut first).await;
+            drop(first);
+
+            let mut second = engine(dir.path(), &input, whole_file, true).await;
+            let silent = Arc::new(MockBackend::new().with_head_fault(fault));
+            let store = std::mem::replace(&mut second.backend, silent);
+            passes(&mut second).await;
+            assert!(input.exists(), "{fault:?}, whole_file={whole_file}");
+
+            second.backend = store;
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            passes(&mut second).await;
+            assert!(!input.exists(), "{fault:?}, whole_file={whole_file}");
+        }
+    }
+}
+
+/// A file that grew while the engine was stopped, with the delete on from the
+/// start: the part archived before the stop is asked for as well.
+#[tokio::test]
+async fn a_file_continued_after_a_restart_is_kept_when_its_first_part_is_gone() {
+    for gone in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_input(dir.path());
+        let mut first = engine(dir.path(), &input, false, false).await;
+        passes(&mut first).await;
+        let batches = archived(&first, dir.path()).await;
+        drop(first);
+        let mut file = std::fs::File::options().append(true).open(&input).unwrap();
+        writeln!(file, "one more").unwrap();
+        drop(file);
+        if gone {
+            std::fs::remove_file(&batches[0].0).unwrap();
+        }
+        let mut second = engine(dir.path(), &input, false, true).await;
+        passes(&mut second).await;
+        let all = archived(&second, dir.path()).await;
+        assert_eq!(all.len(), batches.len() + 1, "the new line is archived");
+        assert_eq!(input.exists(), gone);
+    }
+}
+
+/// How a file came to its name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Moved {
+    RenamedWhileStopped,
+    RenamedWhileRunning,
+    CopiedWhileStopped,
+}
+
+/// A file that was archived in part under another name, and read on from there
+/// after it was renamed or copied (`copytruncate`), with the delete off. When
+/// the delete is turned on, the part under the other name is asked for as well.
+#[tokio::test]
+async fn a_renamed_or_copied_file_is_kept_when_what_was_archived_before_that_is_gone() {
+    let mut wrong = Vec::new();
+    for whole_file in [false, true] {
+        for moved in [
+            Moved::RenamedWhileStopped,
+            Moved::RenamedWhileRunning,
+            Moved::CopiedWhileStopped,
+        ] {
+            for gone in [false, true] {
+                let case = format!("whole_file={whole_file}, {moved:?}, first object gone: {gone}");
+                let dir = tempfile::tempdir().unwrap();
+                let log = write_input(dir.path());
+                let archived_first = std::fs::metadata(&log).unwrap().len();
+                let pattern = dir.path().join("app.log*");
+                let mut first = engine(dir.path(), &pattern, whole_file, false).await;
+                passes(&mut first).await;
+                let (object, _) = archived(&first, dir.path()).await.remove(0);
+
+                let to = dir.path().join("app.log.1");
+                let running = if moved == Moved::RenamedWhileRunning {
+                    Some(first)
+                } else {
+                    drop(first);
+                    None
+                };
+                if moved == Moved::CopiedWhileStopped {
+                    std::fs::copy(&log, &to).unwrap();
+                    std::fs::write(&log, "new lines\n").unwrap();
+                } else {
+                    std::fs::rename(&log, &to).unwrap();
+                }
+                let mut file = std::fs::File::options().append(true).open(&to).unwrap();
+                writeln!(file, "one more").unwrap();
+                drop(file);
+                let mut second = match running {
+                    Some(first) => first,
+                    None => engine(dir.path(), &pattern, whole_file, false).await,
+                };
+                passes(&mut second).await;
+                let rows = second.store.list_batches().await.unwrap();
+                let own: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.source_name == to.to_string_lossy())
+                    .collect();
+                assert_eq!(own.len(), 1, "{case}: read on, not from byte 0");
+                let ProgressMarker::File { start_byte, .. } = own[0].progress_start else {
+                    panic!("{case}: a file marker");
+                };
+                assert_eq!(start_byte, archived_first, "{case}");
+                drop(second);
+
+                if gone {
+                    std::fs::remove_file(&object).unwrap();
+                }
+                let mut third = engine(dir.path(), &pattern, whole_file, true).await;
+                passes(&mut third).await;
+                if to.exists() != gone {
+                    wrong.push(case);
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "deleted or kept wrongly: {wrong:#?}");
 }
