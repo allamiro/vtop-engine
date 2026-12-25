@@ -1,0 +1,78 @@
+name: scratch archive root
+on:
+  push:
+    branches: [scratch/archive-root]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  linux:
+    name: upload and vtop-cli tests (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: cargo fmt --all --check && scripts/check-naming.sh
+      - run: cargo clippy -p vtop-upload -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-upload --locked
+      - run: cargo test -p vtop-cli --locked --features failpoints
+        if: always()
+  mount:
+    name: a real mount, lost and back (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: cargo build -p vtop-cli --locked
+      - run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/archive "$RUNNER_TEMP/lab/in"; sudo chown "$USER" /mnt/archive
+          truncate -s 64M "$RUNNER_TEMP/disk.img"; mkfs.ext4 -q "$RUNNER_TEMP/disk.img"
+          mnt() { sudo mount -o loop "$RUNNER_TEMP/disk.img" /mnt/archive; sudo chown "$USER" /mnt/archive; }
+          L=$RUNNER_TEMP/lab; sudo chown -R "$USER" "$L"; V=$PWD/target/debug/vtopctl
+          cat > "$L/c.yaml" <<C
+          engine: { name: lab, tenant: default, state_store: "sqlite://$L/state.db", work_dir: $L/work, log_level: INFO }
+          batching: { max_records: 100, max_bytes: 1048576, max_batch_age_seconds: 1 }
+          compression: { type: gzip }
+          checksum: { algorithm: sha256 }
+          sources:
+            file: { enabled: true, paths: ["$L/in/*.log"], format: raw, delete_after_commit: true, delete_quiet_seconds: 0 }
+          upload: { backend: localfs, bucket: lab, local_path: /mnt/archive }
+          C
+          mnt; "$V" --help >/dev/null
+          "$V" run --config "$L/c.yaml" > "$L/run.log" 2>&1 & pid=$!
+          echo one > "$L/in/a.log"
+          for i in $(seq 60); do [ -e "$L/in/a.log" ] || break; sleep 1; done; [ ! -e "$L/in/a.log" ]
+          sudo umount -l /mnt/archive
+          echo two > "$L/in/b.log"; sleep 25
+          [ -e "$L/in/b.log" ]; [ -z "$(ls -A /mnt/archive)" ]
+          kill $pid; wait $pid || true
+          # A start without the disk is refused, with nothing created.
+          if timeout 30 "$V" run --config "$L/c.yaml" > "$L/start.log" 2>&1; then exit 1; fi
+          grep -q 'not mounted' "$L/start.log"; [ -z "$(ls -A /mnt/archive)" ]
+          mnt; "$V" run --config "$L/c.yaml" > "$L/run2.log" 2>&1 & pid=$!
+          for i in $(seq 90); do [ -e "$L/in/b.log" ] || break; sleep 1; done; kill $pid || true
+          [ ! -e "$L/in/b.log" ]
+          find /mnt/archive -name '*.gz' -exec zcat {} + | sort | tee "$L/got"; [ "$(cat "$L/got")" = "$(printf 'one\ntwo')" ]
+      - if: always()
+        run: tail -n 40 "$RUNNER_TEMP"/lab/*.log
+  without:
+    name: without the change the engine tests fail
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: |
+          set -o pipefail
+          git fetch -q --depth=1 origin main
+          git checkout -q FETCH_HEAD -- crates/vtop-upload/src crates/vtop-cli/src
+          if cargo test -p vtop-cli --locked --test archive_not_mounted 2>&1 | tee t.log; then exit 1; fi
+          grep -q '0 passed; 2 failed' t.log
