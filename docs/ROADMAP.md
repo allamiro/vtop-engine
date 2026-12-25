@@ -2294,6 +2294,37 @@ A patch release on `release/v0.12.x`, cut from v0.12.12 with one fix for the arc
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.12 reads everything this release leaves behind. The faults are then back, and its audit again counts the old topic's ranges for the new one's.
 
+## v0.12.14 — a copytruncate copy keeps what the original lost, and zstd topics are read
+
+A patch release on `release/v0.12.x`, cut from v0.12.13 with three fixes for the archive engine: PRs #1205, #1208 and #1213 (#1203 and #1211 are the same changes for `main`; there the copy fix comes in a wider form, in a pull request of its own). VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v01213-to-v01214).
+
+- **File sources whose logs are rotated with `copytruncate`: search the log for `it will not be re-read`.** If a line names such a file, a range of it can be missing from the archive although a copy of the file still holds it. The upgrade does not bring back a range that an earlier release already skipped.
+- **A Kafka topic compressed with zstd is read from the start of this release on.** Until then a pass that met one ended with an error, and other topics waited with it. If you excluded such topics, take the exclusion out.
+
+**Fixes.**
+
+- **A copy left by `copytruncate` is resumed where the archived ranges of the original stop (PR #1208).** In v0.12.0 to v0.12.13 a copy was resumed at the end of the newest archived batch of the original. If a batch below that one had failed, and the file had been copied and truncated before it was read again, only the copy still held that range, and it was skipped there. The engine now goes on at the first byte that is not proven to be archived. What was archived above it is archived twice. File source only, with `whole_file` or without.
+- **One bad file stops no more than itself (PR #1205).** A file with a modification time that no calendar has (microseconds given for seconds, on btrfs, tmpfs, ZFS or NFSv4) ended the engine at every pass and at every start. It is now read like a file without a time. A disk sector that cannot be read kept back the good lines before it; they are now archived, and the next read reports the error. File and syslog spool sources; with `whole_file` only the first of the two.
+- **The released binaries read Kafka topics that are compressed with zstd (PR #1213).** gzip, snappy and lz4 worked before.
+- **Evidence.** The tests of each fix on this line: the [copy](https://github.com/allamiro/vtop-engine/actions/runs/51788647840), and the [bad file and zstd](https://github.com/allamiro/vtop-engine/actions/runs/51787903494), the second with the live Kafka suite of this line. They fail without the change; for the last two that was shown on `main` (PRs #1203 and #1211).
+- **Not run:** this release on AWS.
+
+**Known open in v0.12.14.** These are not fixed in this release.
+
+- **With the `localfs` backend, an archive disk that is not mounted is not noticed.** The engine creates its directory in the empty mount point and archives there. With `delete_after_commit` the sources are then deleted. Have the service depend on the mount (`RequiresMountsFor=` in systemd). A fix is planned for the next patch release (PR #1212).
+- **A follower whose cut of its log fails, for example on an I/O error, can acknowledge records that it does not hold.** Cluster plane only. Restart a data node after an error of its log's disk. A fix is planned for the next patch release.
+- **A copy of a file that began again with the same bytes can still be resumed too high**, when nothing but those bytes had been archived of it and a batch of them failed without a row in the ledger. [Known limitations](reference/limitations.md#known-limitations) has the details.
+- **One Kafka partition whose records cannot be decoded ends the pass for every topic**, and the error does not name it.
+- **The rest of the list for [v0.12.13](#v01213--a-kafka-topic-that-is-deleted-and-created-again-is-read-from-its-beginning) is unchanged**, with the workarounds given there: the cases in which a recreated Kafka topic is not seen, `auto_offset_reset: latest`, files and spools that are renamed to a name no pattern matches, spools that are replaced in place or rotated while uploads fail, and paths that are left out without a line.
+
+**Upgrading from v0.12.13.** Replace the binaries or the image, in any order. No config key, format, ledger schema, frame, default or feature level changes, and no marker. Only the archive engine behaves differently. The image's `latest` tag moves to 0.12.14. From v0.12.12 or earlier, read the notes of every release in between first: with a Kafka source, v0.12.13 asks for `vtopctl audit-coverage` before the upgrade, v0.12.7 has a step that a PostgreSQL ledger needs before the first start, and every data node (`vtop-node`) must be upgraded, because until a range's leader runs v0.12.8 or later, repeated leader changes can lose an acknowledged record. The Helm chart is 0.7.21: nothing in it changed but the versions. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v01213-to-v01214).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.13.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.13 reads everything this release leaves behind. The faults are then back.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and

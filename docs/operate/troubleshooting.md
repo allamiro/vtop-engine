@@ -456,7 +456,7 @@ epoch.
 **It prints `expires_at_ms=never`.** This is an *administrative lease*: an
 operator's program gave the range to this node, with no end. `vtopctl`
 has no command for that. The node does not lead again by itself, and no other
-replica may take over. This holds up to v0.12.13 and on `main`. It was read in
+replica may take over. This holds up to v0.12.14 and on `main`. It was read in
 the code, not run.
 
 - **Cause.** The restarted node reports its promotion a second time, metadata
