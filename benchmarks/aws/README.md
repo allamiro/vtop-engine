@@ -34,10 +34,22 @@ answers name the account's instances and buckets: do not paste them into an issu
 
 ## January comparison schedule
 
-The times include plan cooldowns. The queue needs 20 minutes in reserve to start the final stage.
-The first round (`january-a1`) runs drain, spool crash and rotation, and the live measurements for both
-sources. The second (`january-a2`) pairs Kafka correctness with file crash and rotation. A slow stage can still
-cause the queue to skip a later one.
+Launch in this order. A stage that a round has no time for is skipped, so each round has its most important stage first.
+
+| round | hours | at worst, USD | stages, in order | what VTOP reads |
+|---|---|---|---|---|
+| `january-a1` | 18 | 14.17 | kills and rotation; store outage; Kafka kills with read-back; the topic made again | syslog spool; then Kafka |
+| `january-a2` | 16 | 12.73 | kills and rotation: Fluent Bit and Vector, then VTOP | file |
+| `january-a3` | 16 | 13.04 | drain; live; live at a 5 s batch age | file and syslog spool; the batch age on Kafka |
+
+**The short form of `january-a1`** runs its first two stages: `--hours 8 --stop-after 2`, 7.07 at worst. Give
+`--stop-after` at the launch. Without it the queue goes on after stage 2 with whatever still fits: Kafka under kills (438
+minutes) does not, but the topic made again (138) does when the first two end about 90 minutes early, and it then
+runs to the end of the 8 hours. After the download, `verify` lists the two stages that did not run as `MISSING`, and
+teardown wants them named: `--without archive-v01214-correct,archive-v01214-recreated-topic`.
+
+The times include the plans' cooldowns. The queue needs 20 minutes in reserve to start the last stage. A slow stage can
+still cause the queue to skip a later one.
 
 ## Seven-day cluster soak
 

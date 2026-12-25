@@ -1,0 +1,60 @@
+{
+  "name": "january-a3",
+  "issues": [
+    746,
+    748
+  ],
+  "about": "Speed: the drain and the live cell on files and a syslog spool, and the live cell on Kafka at a 5 s batch age.",
+  "instance_type": "c6i.4xlarge",
+  "root_gib": 30,
+  "data_gib": 200,
+  "swap_gib": 32,
+  "hours": 16,
+  "min_hours": 13,
+  "extras_usd": 1.35,
+  "gate": {
+    "minutes": 45,
+    "stages": [
+      {
+        "kind": "archive",
+        "plan": "smoke"
+      },
+      {
+        "kind": "spool",
+        "plan": "smoke"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "name": "drain",
+      "kind": "spool",
+      "plan": "jan-drain-spool",
+      "minutes": 270,
+      "sources": [
+        "file",
+        "syslog-spool"
+      ]
+    },
+    {
+      "name": "live",
+      "kind": "spool",
+      "plan": "jan-live",
+      "minutes": 348,
+      "sources": [
+        "file",
+        "syslog-spool"
+      ]
+    },
+    {
+      "name": "live-age",
+      "kind": "archive",
+      "plan": "jan-live-age",
+      "minutes": 156,
+      "sources": [
+        "kafka"
+      ],
+      "assert": "archive_compare.assert_age"
+    }
+  ]
+}
