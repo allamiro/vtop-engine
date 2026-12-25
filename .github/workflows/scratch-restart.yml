@@ -1,0 +1,60 @@
+name: broker restart loop (throwaway)
+on:
+  push:
+    branches: [scratch/kafka-restart-1]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  CARGO_TERM_COLOR: never
+jobs:
+  loop:
+    name: broker restarts (${{ matrix.source }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [base, change]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - if: matrix.source == 'base'
+        run: git checkout e7d3720f -- crates/vtop-adapters/src/kafka_source.rs
+      - run: cargo build --locked -p vtop-cli --bin vtopctl --features failpoints,postgres
+      - run: cp target/debug/vtopctl plain-vtopctl
+      # The same with the client library's own log.
+      - run: |
+          sed -i 's|^    cc.set("enable.auto.commit", "false");|&\n    cc.set("debug", "broker,metadata,cgrp,admin");|' crates/vtop-adapters/src/kafka_source.rs
+          grep -n '"debug"' crates/vtop-adapters/src/kafka_source.rs
+          cargo build --locked -p vtop-cli --bin vtopctl --features failpoints,postgres
+          git checkout HEAD -- crates/vtop-adapters/src/kafka_source.rs
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
+      - run: bash .github/scratch/restart_loop.sh ./plain-vtopctl 15 plain
+      - run: RUST_LOG=info,librdkafka=debug bash .github/scratch/restart_loop.sh target/debug/vtopctl 12 debug
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loop-${{ matrix.source }}
+          path: |
+            loop/**/*.log
+            loop-*.txt
+      - if: always()
+        run: bash scripts/kafka-broker.sh logs 2>&1 | tail -n 60; bash scripts/kafka-broker.sh down
