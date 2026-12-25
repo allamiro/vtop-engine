@@ -17,7 +17,7 @@
 //! incomplete. The worst case is a range archived twice, never a lost one.
 
 use crate::models::{BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset};
-use crate::store::StateStore;
+use crate::store::{FileRangeVisitor, StateStore};
 use async_trait::async_trait;
 use std::future::Future;
 use std::time::Duration;
@@ -171,6 +171,20 @@ impl StateStore for DeadlineStore {
             "committed_cursors_by_file",
             self.scan,
             self.inner.committed_cursors_by_file(source_type),
+        )
+        .await
+    }
+
+    async fn for_each_file_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        self.within(
+            "for_each_file_range",
+            self.scan,
+            self.inner.for_each_file_range(source_type, paths, visit),
         )
         .await
     }
@@ -374,6 +388,14 @@ mod tests {
         ) -> Result<Vec<CommittedCursor>, VtopError> {
             never!()
         }
+        async fn for_each_file_range(
+            &self,
+            _: SourceType,
+            _: &[String],
+            _: &mut FileRangeVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            never!()
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             never!()
         }
@@ -461,6 +483,12 @@ mod tests {
         expired(
             store.committed_cursors_by_file(SourceType::File).await,
             "committed_cursors_by_file",
+        );
+        expired(
+            store
+                .for_each_file_range(SourceType::File, &[], &mut |_| Ok(()))
+                .await,
+            "for_each_file_range",
         );
         expired(store.list_batches().await, "list_batches");
         expired(

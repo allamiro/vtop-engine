@@ -194,6 +194,16 @@ impl StateStore for Recorder {
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
         self.inner.newest_created_at().await
     }
+    async fn for_each_file_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut vtop_state::FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        self.inner
+            .for_each_file_range(source_type, paths, visit)
+            .await
+    }
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.inner.list_batches().await
     }

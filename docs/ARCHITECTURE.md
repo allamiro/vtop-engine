@@ -848,8 +848,9 @@ Limits, stated plainly:
     hashed with SHA-256 in 64 KiB blocks, each block's hash chained to the
     one before, and the digest at a position covers the chain value after
     the last whole block, the bytes after it and the position itself. After
-    the renamed files, the source resumes a matched file at the end `E` of a
-    committed row of another path (`FileSource::recognise_copies`) only when:
+    the renamed files, the source takes a matched file for a copy up to the end
+    `E` of a committed row of another path (`FileSource::likely_copies`,
+    `prove_copy`) only when:
     its path's cursor does not already name its inode; exactly one row
     passes the cheap tests (another path and another inode, the row carries
     both pages and the digest, the file is at least `E` long and at least as
@@ -872,6 +873,40 @@ Limits, stated plainly:
     original resumes at `E`, and because its row's path still holds those
     bytes the copy is not resumed and is read from byte 0.
 
+    The digest says which bytes were read below `E`, not that they were
+    archived. A batch can fail and its range be cut away with the file before it
+    is read again, while a later batch of the same content is committed. The copy
+    still holds that range. So a copy is resumed where the archived ranges of the
+    original stop reaching from byte 0 without a gap, which is `E` when nothing
+    is missing (`FileSource::resume_copies`, `file_source/archived.rs`). For that
+    a start reads all rows of the original's path
+    (`StateStore::for_each_file_range`), before recovery changes any, and only
+    when a file passes the cheap tests above. The rows of its inode are gone
+    through from the newest one back:
+
+    - a committed range counts if the digest in its own row is that of the copy
+      at the range's end. The digest is of the bytes as they were read, so the
+      copy then holds in the range what the batch archived. Of the bytes below
+      the range it says nothing; they need a range of their own;
+    - the first committed row that does not match ends the walk. It is of other
+      bytes, from before an earlier truncation, or has no digest, and so nothing
+      older is used;
+    - a row that was not committed, in any state, was read where an older
+      content may have been read before. Of the rows before it, only those that
+      end at or below its start count. A row whose first page the copy does not
+      have is of other content and is passed over.
+
+    The last two matter when two contents of a file begin with the same bytes,
+    such as a header: what was archived of the older one is not taken for a range
+    that the newer one lost. The rows cannot show it when nothing but those bytes
+    was archived of the older content and the newer one's batch failed before it
+    had a row; that looks like one file that grew. One WARN names the copy and
+    the first gap. The rows stay as they are, so a start that is stopped before the
+    copy's first batch is committed changes nothing for the next one. A start
+    holds at most 262,144 of these rows, the newest ones; a copy that needs older
+    ones is read from byte 0. In v0.12.0 to v0.12.13 the copy was resumed at `E`,
+    and a range below it that was not archived was skipped.
+
     Keeping the digest costs one SHA-256 pass over every byte the file
     source reads, and per cursor a hash state and a position. A restart
     carries a file's digest on from its committed row: the first read from
@@ -885,11 +920,12 @@ Limits, stated plainly:
     `copytruncate` copy made while the engine runs (recognition is a startup
     step); a copy whose row has no digest (every row written before #748, and
     those of a cursor that does not know every byte below its position, as
-    above); a partial copy, shorter than the row's end or than the original
-    was seen to be; a copy two or more rows could be of; a copy that changed
-    while it was hashed (still being written); a plain copy whose original
-    still holds the archived bytes, which is a source of its own, as an alias
-    is; a copy resumed at its end with nothing new to read, which commits no
+    above); what is in a copy above the first range that is not proven to be
+    archived, as above; a partial copy, shorter than the row's end or than the
+    original was seen to be; a copy two or more rows could be of; a copy that
+    changed while it was hashed (still being written); a plain copy whose
+    original still holds the archived bytes, which is a source of its own, as an
+    alias is; a copy resumed at its end with nothing new to read, which commits no
     row of its own, so a later restart, once the original's newer rows have
     replaced the row that proved it, reads it again; a row written before the
     fingerprints (#578, #620); a row that history pruning removed; any file
