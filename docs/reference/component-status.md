@@ -105,13 +105,15 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register for v0.12.14. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 10 rows found and
-fixed in pull requests, the most recent found on 2026-12-25 (#1208, in the file source);
+against the register for v0.12.15. "Data-safety bugs" counts the rows of the
+[data-safety register](data-safety-register.md): 24 labelled issues and 12 rows found and
+fixed in pull requests, the most recent found on 2026-12-25 (#1208, in the file source, #1212, in the
+local directory backend, and #1220, in broker replication);
 before it, #1189 on 2026-12-24 and #1174 on 2026-12-23 (both in the Kafka source) and two found on
 2026-12-22 (#1134, in the engine's restart position, and #1142, in broker replication
 and promotion); before them, #1030 on 2026-12-08 (in the file source) and #937 and #957
-on 2026-11-23. Every one is fixed, #1208, #1189 and #1134 in part. With #1208 a
+on 2026-11-23. Every one is fixed, #1212, #1208, #1189 and #1134 in part. With #1212 a disk
+that is missing at an engine's first start is not noticed. With #1208 a
 copy of a file that began again with the same bytes can still be resumed too high. With #1189 a broker that
 gives no topic ids still hides a recreated topic, and [known
 limitations](limitations.md) names the other cases. With #1134 a PostgreSQL ledger that
@@ -130,7 +132,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders.
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-25 in the file source, in the register's last row; the engine's own most recent is the clock set back, found on 2026-12-22); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); A3 engine soak, whose 72-hour run passed on AWS (21 of 21 checks) but whose record is not yet committed to the repository; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-25 in the file source, the local directory backend and broker replication, in the register's last three rows; the engine's own most recent is the clock set back, found on 2026-12-22); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); A3 engine soak, whose 72-hour run passed on AWS (21 of 21 checks) but whose record is not yet committed to the repository; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** seven in the engine: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests, all fixed; #1134, a clock set back, found in a pull request, fixed in part. It reaches all three sources.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -170,6 +172,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview` today and at 1.0, re-decided under D7 on 2026-12-09 (it was `experimental` before): each object and manifest is written to a staging name, fsynced and renamed into place, its checksum sidecar is written and fsynced at its final path, and then the directory is fsynced, along with any directory the write created, before the write is reported done (PR #827; the directory syncs are real on Unix, which every release target is, and a no-op elsewhere), so verification reads what a power loss would keep (`crates/vtop-upload/src/localfs_backend.rs`). A power-loss test checks it against a model of what the disk keeps (PR #869), since no CI runner can drop its page cache. Preview here means it is meant for local and air-gapped archives, used as every preview component is, with the source data retained and a scheduled scrub. It does not promise durability beyond what the filesystem and device give an `fsync`, support on a network or FUSE filesystem, immutability or retention (`upload.object_lock` is refused for it at config load), encryption by VTOP (`upload.server_side_encryption` is refused) or a resumable large write (each object is one file).
 - **Tests and CI:** unit tests in `localfs_backend.rs`, among them the sync-order and failed-sync tests and the `power_loss` model tests (a new object survives once the put returns; a replaced one is old or new at every crash point; without the directory syncs the model loses the object); the restore drill (`scripts/restore-drill.sh`, the `restore drill (sqlite)` job) and the manifest and ledger compatibility scripts archive to it; the release workflow runs a file-to-local-directory round trip and a scrub on Debian 12, Ubuntu 22.04 and AlmaLinux 8.
 - **Open criteria:** the power-loss test is a model, not a power cut on real hardware; no engine crash-sweep leg archives to it (its legs use MinIO); and the write cost of the syncs (PR #827) is not measured. `production` is not the 1.0 scope for it (D7).
+- **Data-safety bugs:** one: #1212, an archive disk that is not mounted, found in a pull request, fixed in part.
 - **Docs:** README: "for local or air-gapped storage"; `limitations.md`: "available", with the fsync order and the power-loss model test.
 
 ### Command-line upload backends (`awscli`, `s3cmd`, `minio`)
@@ -257,7 +260,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had four data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
 - **Open criteria:** A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
-- **Data-safety bugs:** four: #449, #611 and #641 labelled and fixed, and #1142 found and fixed in a pull request, unless a replica's disk was replaced or restored from an older copy.
+- **Data-safety bugs:** five: #449, #611 and #641 labelled and fixed, and two found and fixed in pull requests: #1142, unless a replica's disk was replaced or restored from an older copy, and #1220.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
 ### Replicated broker (`vtop-broker`)
