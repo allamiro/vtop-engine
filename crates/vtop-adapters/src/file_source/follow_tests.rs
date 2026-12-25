@@ -951,6 +951,143 @@ async fn a_start_says_what_is_not_archived_of_a_file_renamed_while_stopped() {
     assert_eq!((said.len(), count), (0, 0), "{said:?}");
 }
 
+/// A crash can leave the last batch of a file VERIFIED and not committed, and
+/// the file renamed. Recovery commits it from the ledger, with nothing to read
+/// again: those bytes are archived, and the start must not ask for them to be
+/// copied and archived twice. What lies above that batch, or below it with no
+/// batch of its own, is still said.
+#[tokio::test]
+async fn a_start_counts_what_recovery_committed_of_a_file_renamed_since() {
+    for (mode, whole) in MODES {
+        // What is archived before the batch, what is written after it, and
+        // the bytes that are not archived then.
+        for (floor, later, unarchived) in [("one\n", "", 0), ("one\n", "four\n", 5), ("", "", 4)] {
+            let mut run = Run::new(whole, &["app.log"]);
+            run.archived("app.log", "one\n").await;
+            let at = run.at("app.log");
+            let inode = inode_at(&at);
+            append(&at, "two\n");
+            assert_eq!(run.pass().await, ["two"]);
+            let verified = run.reads.remove(0).progress_end;
+            assert_eq!(
+                range(&verified).2,
+                4,
+                "{mode}: the batch starts after \"one\""
+            );
+            append(&at, later);
+
+            // The next process: the ledger's committed rows, then recovery.
+            run.fs = FileSource::with_mode(vec![at.clone()], TelemetryFormat::Raw, false, whole);
+            std::fs::rename(&at, run.at("app.log.1")).unwrap();
+            std::fs::write(&at, "fresh\n").unwrap();
+            run.fs.seed_committed_from(
+                &at,
+                floor.len() as u64,
+                Some(inode),
+                Some(4),
+                ContentFingerprint::of(b"one\n"),
+                ContentFingerprint::of_tail(floor.as_bytes()),
+            );
+            run.fs.commit_progress(&verified).await.unwrap();
+
+            let (events, _guard) = Events::capture();
+            run.fs.report_left_behind();
+            let said: Vec<String> = events
+                .all()
+                .into_iter()
+                .filter(|(level, _)| *level <= tracing::Level::WARN)
+                .map(|(_, message)| message)
+                .collect();
+            let case = format!("{mode}, {floor:?} then {later:?}: {said:?}");
+            assert_eq!(run.fs.take_left_behind(), said.len(), "{case}");
+            if unarchived == 0 {
+                assert!(said.is_empty(), "{case}");
+            } else {
+                assert_eq!(said.len(), 1, "{case}");
+                if !floor.is_empty() {
+                    assert!(
+                        said[0].contains(&format!("{unarchived} bytes of ")),
+                        "{case}"
+                    );
+                    assert!(said[0].contains("up to byte 8"), "{case}");
+                }
+            }
+            run.lines.clear();
+            run.settle().await;
+            assert_eq!(run.lines, ["fresh"], "{case}");
+            assert_eq!(run.fs.take_left_behind(), 0, "{case}: said once");
+        }
+    }
+}
+
+/// The batch recovery committed was the first of its file: no committed row
+/// told the start of the file, and what was written after the batch is said.
+#[tokio::test]
+async fn a_start_counts_a_first_batch_recovery_committed_of_a_file_renamed_since() {
+    for (mode, whole) in MODES {
+        for (later, unarchived) in [("", 0), ("two\n", 4)] {
+            let mut run = Run::new(whole, &["app.log"]);
+            let at = run.at("app.log");
+            std::fs::write(&at, "one\n").unwrap();
+            assert_eq!(run.pass().await, ["one"]);
+            let verified = run.reads.remove(0).progress_end;
+            append(&at, later);
+            run.fs = FileSource::with_mode(vec![at.clone()], TelemetryFormat::Raw, false, whole);
+            std::fs::rename(&at, run.at("app.log.1")).unwrap();
+            std::fs::write(&at, "fresh\n").unwrap();
+            run.fs.commit_progress(&verified).await.unwrap();
+
+            let (events, _guard) = Events::capture();
+            run.fs.report_left_behind();
+            let said = events
+                .all()
+                .into_iter()
+                .filter(|(_, message)| message.contains("app.log.1 are not archived"))
+                .filter(|(_, message)| message.contains(&format!("{unarchived} bytes of ")))
+                .count();
+            let expected = usize::from(unarchived > 0);
+            assert_eq!(said, expected, "{mode}, {later:?}");
+            assert_eq!(run.fs.take_left_behind(), expected, "{mode}, {later:?}");
+            run.lines.clear();
+            run.settle().await;
+            assert_eq!(run.lines, ["fresh"], "{mode}, {later:?}");
+        }
+    }
+}
+
+/// The same commit when the batch's own inode is still at the path, cut back to
+/// what was archived before the batch and written on differently: the position
+/// is not moved, so nothing of the new content is skipped, and what was
+/// archived before is not archived again.
+#[tokio::test]
+async fn a_recovered_commit_does_not_move_past_a_rewrite_of_the_same_file() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        run.archived("app.log", "one\n").await;
+        let at = run.at("app.log");
+        let inode = inode_at(&at);
+        append(&at, "two\n");
+        assert_eq!(run.pass().await, ["two"]);
+        let verified = run.reads.remove(0).progress_end;
+        run.fs = FileSource::with_mode(vec![at.clone()], TelemetryFormat::Raw, false, whole);
+        std::fs::write(&at, "one\nNEW\nthree\n").unwrap();
+        assert_eq!(inode_at(&at), inode);
+        run.fs.seed_committed_from(
+            &at,
+            4,
+            Some(inode),
+            Some(4),
+            ContentFingerprint::of(b"one\n"),
+            ContentFingerprint::of_tail(b"one\n"),
+        );
+        run.fs.commit_progress(&verified).await.unwrap();
+        run.fs.report_left_behind();
+        run.lines.clear();
+        run.settle().await;
+        assert_eq!(run.lines, ["NEW", "three"], "{mode}");
+    }
+}
+
 /// A file that cannot be found is said so when another is at its path, or
 /// when it was seen longer than what is archived of it. One that is gone with
 /// its path and was archived whole was cleaned up.

@@ -6687,6 +6687,10 @@ impl SourceAdapter for FileSource {
                 "committed batch belongs to a file that was rotated or truncated since it was read; \
                  the archive has it, the read position is left on the current file"
             );
+            // No in-process record: recovery, before the first read.
+            if generation == continuity::Settled::Unknown && current_inode != *marker_inode {
+                self.recovered_of_departed(marker);
+            }
         }
 
         if self.delete_after_commit {

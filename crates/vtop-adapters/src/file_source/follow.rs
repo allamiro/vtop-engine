@@ -534,6 +534,52 @@ impl FileSource {
         }
     }
 
+    /// Recovery committed the range `start..end` of `path`'s file `inode`,
+    /// which is not at the path any more. Nothing reads that range again, so
+    /// nothing else tells the cursor, which the committed rows alone placed at
+    /// the start: without this, [`Self::report_left_behind`] said of archived
+    /// bytes that they are not, and to archive them again.
+    ///
+    /// Only for a range that joins what is archived of the same file: past a
+    /// gap, the bytes in it are still to be reported. A path with no committed
+    /// row takes the file from the marker, if the range is its first.
+    pub(super) fn recovered_of_departed(&mut self, marker: &ProgressMarker) {
+        let ProgressMarker::File {
+            path,
+            start_byte,
+            end_byte,
+            inode: Some(inode),
+            file_size,
+            content_fingerprint,
+            tail_fingerprint,
+            ..
+        } = marker
+        else {
+            return;
+        };
+        let Some(tail) = continuity::Tail::at(*end_byte, tail_fingerprint.clone()) else {
+            return;
+        };
+        let Some(cursor) = self.cursors.get_mut(path) else {
+            return;
+        };
+        if cursor.committed_byte < *start_byte || cursor.committed_byte >= *end_byte {
+            return;
+        }
+        let seen = cursor.seen.get_or_insert_with(|| FileIdentity {
+            inode: Some(*inode),
+            file_size: 0,
+            mtime: None,
+            ctime: None,
+            pages: continuity::Pages::new(content_fingerprint.as_ref(), None),
+        });
+        if seen.inode != Some(*inode) {
+            return;
+        }
+        seen.file_size = seen.file_size.max(*file_size);
+        self.departed_to(path, *inode, *end_byte, Some(&tail));
+    }
+
     /// `path`'s cursor is about to restart on another file. If no descriptor
     /// was kept on the one it leaves, what is unread of that one can only be
     /// reported ([`Self::report_unheld`]).

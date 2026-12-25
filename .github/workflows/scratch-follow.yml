@@ -23,6 +23,45 @@ jobs:
       - run: cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
       - if: ${{ !cancelled() }}
         run: cargo test -p vtop-adapters --lib --locked --no-fail-fast
+  without:
+    name: without the recovery change, the new tests fail
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/vtop-adapters/src/file_source.rs")
+          t = p.read_text()
+          call = "self.recovered_of_departed(marker);"
+          assert t.count(call) == 1
+          p.write_text(t.replace(call, ""))
+          PY
+          status=0
+          cargo test -p vtop-adapters --lib --locked --no-fail-fast -- follow_tests 2>&1 | tee out.log || status=$?
+          test "$status" = 101
+          for name in a_start_counts_what_recovery_committed_of_a_file_renamed_since \
+                      a_start_counts_a_first_batch_recovery_committed_of_a_file_renamed_since; do
+            grep -F "$name ... FAILED" out.log
+          done
+          test "$(grep -c ' ... FAILED$' out.log)" = 2
+          # The guard: a file still at its path must not be moved.
+          git checkout -- crates
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/vtop-adapters/src/file_source.rs")
+          t = p.read_text()
+          guard = " && current_inode != *marker_inode {"
+          assert t.count(guard) == 1
+          p.write_text(t.replace(guard, " {"))
+          PY
+          status=0
+          cargo test -p vtop-adapters --lib --locked --no-fail-fast -- a_recovered_commit_does_not_move_past 2>&1 | tee guard.log || status=$?
+          test "$status" = 101
+          grep -F "a_recovered_commit_does_not_move_past_a_rewrite_of_the_same_file ... FAILED" guard.log
   engine:
     needs: adapters
     if: ${{ !cancelled() }}
@@ -59,6 +98,7 @@ jobs:
 
   kafka:
     needs: engine
+    if: ${{ !cancelled() }}
     name: Kafka source regression suite (Linux)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
