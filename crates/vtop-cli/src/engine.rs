@@ -4848,6 +4848,8 @@ impl Engine {
             tracing::warn!(batch_id = %rec.batch_id, error = %e, "source commit still failing; retried after the next pass");
             return false;
         }
+        self.failed_ranges
+            .committed_row(&*adapter, &rec.progress_end);
         failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
         if let Some(copy) = copy {
             return match self.retire_committed_copy(&rec, &copy).await {
@@ -7100,6 +7102,10 @@ impl Engine {
         // rewinds for it (#639).
         for (rec, recheck) in verified {
             let commit_span = spans::recovery_commit(&recovery_span, &rec, recheck.as_str());
+            // Its object was just checked. An earlier attempt at the range
+            // can have a failed row, noted by the scan above.
+            self.failed_ranges
+                .archived(&rec.progress_start, &rec.progress_end);
             if rewinds.holds_back(&rec.progress_start) && !self.source_replaced(&rec) {
                 spans::decide(&commit_span, "held_back");
                 tracing::warn!(
@@ -7127,8 +7133,6 @@ impl Engine {
                 scanned.push(RecordedWindow::held_above_replay(&rec));
                 self.recorded
                     .remember(RecordedWindow::held_above_replay(&rec));
-                self.failed_ranges
-                    .archived(&rec.progress_start, &rec.progress_end);
                 self.unsettled
                     .push(Unsettled::held_back(&rec, at_hold, recheck));
                 continue;
@@ -7179,11 +7183,15 @@ impl Engine {
                             ranges.push(range);
                         }
                     }
-                    if ranges.is_empty() {
+                    if source_type == SourceType::Kafka {
+                        // Less what a VERIFIED row archived of them.
+                        let of_marker = |of: &ProgressMarker| same_content(marker, of);
+                        let lost = self.failed_ranges.take_lost(of_marker, &[]);
+                        ranges = lost.iter().map(ProgressMarker::range_token).collect();
+                    } else if ranges.is_empty() {
                         ranges.push(marker.range_token());
                     }
                     self.recorded.forget(marker);
-                    self.failed_ranges.forget(marker);
                     for range in ranges {
                         self.count_refused_replay(&source_type, marker);
                         tracing::error!(
@@ -7643,7 +7651,12 @@ impl Engine {
                 }
                 _ => rec.progress_end.clone(),
             };
-            match (adapter.commit_progress(&range).await, &copy) {
+            let commit = adapter.commit_progress(&range).await;
+            if commit.is_ok() {
+                self.failed_ranges
+                    .committed_row(&**adapter, &rec.progress_end);
+            }
+            match (commit, &copy) {
                 (Ok(()), Some(copy)) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     match self.retire_committed_copy(rec, copy).await {
@@ -20238,6 +20251,11 @@ mod tests {
         replaced: Arc<std::sync::atomic::AtomicBool>,
         /// It refuses to read anything again.
         refuses: bool,
+        /// It refuses every commit.
+        refuses_commits: Arc<std::sync::atomic::AtomicBool>,
+        /// The first range handed back shows that the topic was replaced.
+        replaced_at_replay: Arc<std::sync::atomic::AtomicBool>,
+        committed: Option<i128>,
     }
 
     impl ScriptedSource {
@@ -20264,10 +20282,22 @@ mod tests {
         ) -> Result<Vec<ReadResult>, VtopError> {
             Ok(self.reads.lock().unwrap().pop_front().unwrap_or_default())
         }
-        async fn commit_progress(&mut self, _marker: &ProgressMarker) -> Result<(), VtopError> {
+        async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            if self.refuses_commits.load(Ordering::SeqCst) {
+                return Err(VtopError::Source("test: commit refused".into()));
+            }
+            if !self.is_gone(marker) {
+                self.committed = self.committed.max(Some(end_position(marker)));
+            }
             Ok(())
         }
+        fn committed_through(&self, marker: &ProgressMarker) -> Option<i128> {
+            self.committed.filter(|_| !self.is_gone(marker))
+        }
         async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+            if self.replaced_at_replay.load(Ordering::SeqCst) {
+                self.replaced.store(true, Ordering::SeqCst);
+            }
             if self.refuses || self.is_gone(marker) {
                 return Err(VtopError::Source("test: rewind refused".into()));
             }
@@ -20290,6 +20320,8 @@ mod tests {
         engine: Engine,
         reads: Arc<std::sync::Mutex<VecDeque<Vec<ReadResult>>>>,
         replaced: Arc<std::sync::atomic::AtomicBool>,
+        refuses_commits: Arc<std::sync::atomic::AtomicBool>,
+        replaced_at_replay: Arc<std::sync::atomic::AtomicBool>,
         tenant: String,
         source_type: SourceType,
     }
@@ -20321,11 +20353,16 @@ mod tests {
             engine.backend = Arc::new(store);
             let reads: Arc<std::sync::Mutex<VecDeque<Vec<ReadResult>>>> = Arc::default();
             let replaced: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+            let refuses_commits: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+            let replaced_at_replay: Arc<std::sync::atomic::AtomicBool> = Arc::default();
             let source = ScriptedSource {
                 source_type: source_type.clone(),
                 reads: Arc::clone(&reads),
                 replaced: Arc::clone(&replaced),
                 refuses,
+                refuses_commits: Arc::clone(&refuses_commits),
+                replaced_at_replay: Arc::clone(&replaced_at_replay),
+                committed: None,
             };
             engine
                 .adapters
@@ -20334,6 +20371,8 @@ mod tests {
                 engine,
                 reads,
                 replaced,
+                refuses_commits,
+                replaced_at_replay,
                 tenant: tenant.to_owned(),
                 source_type,
             }
@@ -20530,6 +20569,125 @@ mod tests {
         assert_eq!(summary.superseded, 2, "both rows are retired: {summary:?}");
         assert_eq!(ranges_named(&logs, "was not archived"), ["p0-0-9"]);
         assert_eq!((topic.refused(), summary.not_handed_back.len()), (1, 1));
+    }
+
+    /// The engine after a stop that left `failed` rows for those ranges, and
+    /// then a VERIFIED row for `archived`, whose source commit failed. It has
+    /// not recovered yet.
+    async fn stopped_before_the_commit(
+        dir: &std::path::Path,
+        tenant: &str,
+        failed: &[(i64, i64)],
+        archived: (i64, i64),
+    ) -> ScriptedEngine {
+        let kafka = SourceType::Kafka;
+        let mut topic = ScriptedEngine::new(dir, tenant, kafka.clone(), false, failed.len()).await;
+        topic.engine.config.batching.max_records = 100;
+        topic.refuses_commits.store(true, Ordering::SeqCst);
+        for (n, range) in failed.iter().enumerate() {
+            topic.next_pass_reads(&[*range]);
+            topic.pass_until(BatchState::Failed, n + 1).await;
+        }
+        topic.next_pass_reads(&[archived]);
+        topic.pass_until(BatchState::Verified, 1).await;
+        // The start finds the object where it was.
+        let store = Arc::clone(&topic.engine.backend);
+        drop(topic);
+        let mut topic = ScriptedEngine::new(dir, tenant, kafka, false, 0).await;
+        topic.engine.backend = store;
+        topic
+    }
+
+    /// A start commits a VERIFIED row over offsets that failed before, and then
+    /// the topic is recreated. The offsets of the row were named and counted
+    /// as lost. Only those that are not archived are.
+    #[tokio::test]
+    async fn a_range_a_start_commits_is_not_named_when_its_topic_is_recreated() {
+        type Case = (
+            &'static str,
+            &'static [(i64, i64)],
+            (i64, i64),
+            &'static [&'static str],
+        );
+        let cases: [Case; 4] = [
+            ("same", &[(0, 9)], (0, 9), &[]),
+            ("part", &[(0, 29)], (0, 9), &["p0-10-29"]),
+            ("above", &[(0, 9), (10, 19)], (0, 9), &["p0-10-19"]),
+            // Held back at the start, above a range that is read again.
+            ("below", &[(0, 9), (10, 19)], (10, 19), &["p0-0-9"]),
+        ];
+        // The commit at the start fails too, and stays so, in the second round.
+        for commits in [true, false] {
+            for (case, failed, archived, lost) in cases {
+                let tenant = format!("gone-recovered-{case}-{commits}");
+                let case = format!("{case}, commits: {commits}");
+                let (logs, _guard) = CapturedLogs::start();
+                let dir = tempfile::tempdir().unwrap();
+                let mut topic =
+                    stopped_before_the_commit(dir.path(), &tenant, failed, archived).await;
+                topic.refuses_commits.store(!commits, Ordering::SeqCst);
+                let summary = topic.engine.recover().await.unwrap();
+                let held = lost == ["p0-0-9"];
+                assert_eq!(
+                    summary.committed,
+                    usize::from(commits && !held),
+                    "{case}: {summary:?}"
+                );
+                if commits && lost.is_empty() {
+                    let kept = &topic.engine.failed_ranges;
+                    assert!(kept.is_empty(), "{case}: nothing is kept: {kept:?}");
+                }
+
+                topic.replaced.store(true, Ordering::SeqCst);
+                topic.passes(5).await;
+                assert_eq!(ranges_named(&logs, TOPIC_GONE), lost, "{case}");
+                assert_eq!(topic.refused(), lost.len() as u64, "{case}");
+                let kept = &topic.engine.failed_ranges;
+                assert!(kept.is_empty(), "{case}: nothing is kept: {kept:?}");
+            }
+        }
+    }
+
+    /// The source refuses the commit at the start and accepts it in a later
+    /// pass. Nothing is kept of the range then.
+    #[tokio::test]
+    async fn a_range_committed_after_the_start_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = [(0, 9)];
+        let mut topic =
+            stopped_before_the_commit(dir.path(), "kept-until-commit", &failed, (0, 9)).await;
+        topic.refuses_commits.store(true, Ordering::SeqCst);
+        topic.engine.recover().await.unwrap();
+        let kept = &topic.engine.failed_ranges;
+        assert!(!kept.is_empty(), "precondition: it can be read again");
+
+        topic.refuses_commits.store(false, Ordering::SeqCst);
+        topic.pass_until(BatchState::SourceCommitted, 1).await;
+        let kept = &topic.engine.failed_ranges;
+        assert!(kept.is_empty(), "nothing is kept: {kept:?}");
+    }
+
+    /// The start itself learns that the topic was recreated, when it hands a
+    /// failed range back. A VERIFIED row above that range is committed then,
+    /// and the failed attempt at the same offsets is not named.
+    #[tokio::test]
+    async fn a_start_that_finds_the_topic_recreated_names_only_what_is_not_archived() {
+        let (logs, _guard) = CapturedLogs::start();
+        let dir = tempfile::tempdir().unwrap();
+        let failed = [(0, 9), (10, 19), (20, 29)];
+        let mut topic =
+            stopped_before_the_commit(dir.path(), "gone-at-start", &failed, (10, 19)).await;
+        topic.replaced_at_replay.store(true, Ordering::SeqCst);
+        let summary = topic.engine.recover().await.unwrap();
+        assert_eq!(summary.committed, 1, "{summary:?}");
+        assert_eq!(
+            ranges_named(&logs, "could not hand an incomplete range back"),
+            ["p0-0-9", "p0-20-29"]
+        );
+        assert_eq!((topic.refused(), summary.not_handed_back.len()), (2, 2));
+        topic.passes(5).await;
+        assert!(ranges_named(&logs, TOPIC_GONE).is_empty(), "named once");
+        assert_eq!(topic.refused(), 2);
     }
 
     /// A file or a spool whose source refuses to read a failed range again: the

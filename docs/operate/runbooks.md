@@ -279,8 +279,8 @@ truncated, replaced or rewritten in place, or rotated away and then removed,
 compressed or truncated before the re-read. For a Kafka source: the topic was
 deleted and created again before the re-read
 ([VtopKafkaTopicRecreated](#vtopkafkatopicrecreated)). That range is missing from
-the archive. The one exception is a Kafka range named at a start: see the check
-below.
+the archive. The one exception is a range named at a start, which a later batch can
+have archived: see the check below.
 
 **What the engine already did.** It counted the range in
 `vtop_source_replay_refused_total` and logged an ERROR with the path or topic. It did
@@ -289,7 +289,8 @@ not archive anything in place of the missing range.
 **What to check.** The ERROR lines: one for each range, with the topic or path and
 `range`. When it was the re-read of a file that failed, the line has only the path,
 and the WARN line `its range was handed back` before it has the byte the range
-starts at. For a file, whole-file or syslog spool source these lines are the sure sign:
+starts at. For a file, whole-file or syslog spool source these lines are the sure sign,
+except at a start (next paragraph):
 [`vtopctl audit-coverage`](scrub-and-audit.md#coverage-audit) does not always
 show the range as lost. For Kafka, the audit decides, with one exception: if the
 WARN line `the brokers do not agree on the id of the kafka topic` follows the ERROR
@@ -298,6 +299,19 @@ a start, `was not archived, and its topic was deleted and recreated since`, can 
 later batch had archived; the audit lists as a `hole` only what is missing. A file
 that is removed after its range was handed back, and before it is read again, can be
 missed while the engine runs. The next start then logs the line and counts the range.
+
+For a file, whole-file or syslog spool source, the line `recovery could not hand an
+incomplete range back to its source` can name a range that a later batch archived
+before the file was deleted or replaced. Every start then repeats it. The `start`
+field of the line has the path and the inode. Look for the line of `vtopctl
+audit-coverage` with the same path and inode. If it is not marked `skip`, its
+`committed range(s) over [a, b)` covers the whole range, and no `hole` below it
+touches the range, the range is in the archive. If there is no such line, or
+several for that inode, treat the range as lost. `vtopctl list-batches` does not
+decide it: only its `--json` output has the range, inside `batch_id` (for example
+`b0-8192`), and it does not have the inode.
+
+What the audit reports for a range that is lost:
 
 - For a Kafka topic that was deleted and created again it reports a `hole`, once
   the ledger shows that the topic is gone.
@@ -313,9 +327,11 @@ exists. Then look at how files are rotated: a rotation that removes or
 truncates a file before the engine has archived it loses data on every failed
 batch.
 
-**When it is safe to ignore.** Only for that Kafka line at a start, and only if
+**When it is safe to ignore.** For that Kafka line at a start, only if
 `vtopctl audit-coverage` shows no `hole` for the range under the old topic's id and
-the log has no `the brokers do not agree` line for that topic.
+the log has no `the brokers do not agree` line for that topic. For a file,
+whole-file or syslog spool range named at a start, only if the audit shows it as
+archived, as described above.
 Otherwise never: a range is missing from the archive.
 
 ## VtopRecoveryLedgerWriteFailed
