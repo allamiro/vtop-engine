@@ -1702,6 +1702,8 @@ pub struct KafkaSource {
     /// misses a topic (a lagging broker) must not make it look new when it
     /// comes back (review of #675).
     gone_since: HashMap<String, Instant>,
+    /// Says which topics the brokers no longer list.
+    topics: crate::topics::Topics,
     /// The partition lists the last `discover_sources` saw, handed to the
     /// next read pass so it re-checks partition counts without a request of
     /// its own (#675 follow-up).
@@ -1803,6 +1805,7 @@ impl KafkaSource {
             has_commit: HashSet::new(),
             born_deferred: HashMap::new(),
             gone_since: HashMap::new(),
+            topics: Default::default(),
             discovered: std::sync::Mutex::new(None),
             warnings: WarnLimiter::default(),
         })
@@ -2952,6 +2955,8 @@ impl KafkaSource {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let allowed: Vec<&String> = topics.iter().filter(|t| self.topic_allowed(t)).collect();
+        self.topics.in_the_ledger(allowed.into_iter());
         self.refresh_topic_ids(&topics);
         let mut own: Vec<ResumePoint> = Vec::new();
         let mut from_beginning: BTreeMap<String, Vec<i32>> = BTreeMap::new();
@@ -3829,10 +3834,13 @@ impl KafkaSource {
 
     /// Drop per-topic state for topics that no longer exist, so a broker that
     /// churns through many short-lived topics does not grow the caches
-    /// without bound.
+    /// without bound. Says which topics are gone.
     pub fn prune_partition_cache(&mut self, live_topics: &[String]) {
         let live: std::collections::HashSet<&str> =
             live_topics.iter().map(|s| s.as_str()).collect();
+        for _ in 0..self.topics.listed(&live) {
+            count_partition_event("not_listed");
+        }
         self.partitions.retain(&live);
         self.not_started
             .retain(|(topic, _)| live.contains(topic.as_str()));
@@ -8755,6 +8763,27 @@ mod tests {
             Some(100),
             "another group's range was committed as this group's progress"
         );
+    }
+
+    /// Audit K6: the engine's list of live topics is what says that a topic of
+    /// the ledger is gone, except one the patterns leave out.
+    #[test]
+    fn a_topic_of_the_ledger_that_is_not_listed_is_said_unless_it_is_excluded() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+        cfg.topic_exclude_regex = "^old".into();
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        src.resume_points(
+            ["old-orders", "orders"].map(|topic| answer(topic, 0, "vtop-engine", None, 9, Some(9))),
+        );
+        let (_, lines) = logged(|| src.prune_partition_cache(&[]));
+        let line = one_line(&lines, "do not list");
+        assert!(line.contains("do not list: orders."), "{line}");
+        assert!(!line.contains("old-orders"), "{line}");
+        one_line(&lines, "no kafka topic to read");
+        let (_, lines) = logged(|| src.prune_partition_cache(&[]));
+        assert!(lines.is_empty(), "said once: {lines:#?}");
     }
 
     #[test]

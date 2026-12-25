@@ -1130,8 +1130,8 @@ tests:
         instance: engine-1:9090
         source_type: file
       exp_annotations:
-        summary: '2 pattern(s) of the file source on engine-1:9090 have matched no file for 30 minutes'
-        description: 'No file matches them, so nothing is archived for them, and no read fails: there is nothing to read. A log disk that is not mounted looks like this, and so do a renamed directory, a misspelled path and an application that has not written yet. The WARN line "source pattern matches no file" or "source pattern no longer matches any file" names each pattern and says whether its directory exists. Bring the files back or correct the pattern. The engine looks again on every pass and needs no restart when files appear.'
+        summary: '2 pattern(s) of the file source on engine-1:9090 have matched nothing for 30 minutes'
+        description: 'No file or topic matches them, so nothing is archived for them, and no read fails: there is nothing to read. A log disk that is not mounted looks like this, and so do a renamed directory, a misspelled path and an application that has not written yet. The WARN line "source pattern matches no file" or "source pattern no longer matches any file" names each pattern and says whether its directory exists. For kafka, the brokers list no topic that the two topic patterns allow. Bring the files back or correct the pattern. The engine looks again on every pass and needs no restart when files appear.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcepatternempty'
 - name: 'VtopSourcePatternEmpty: quiet when the files come back within the hold'
   interval: 1m
@@ -1141,6 +1141,38 @@ tests:
   alert_rule_test:
   - eval_time: 50m
     alertname: VtopSourcePatternEmpty
+    exp_alerts: []
+- name: 'VtopKafkaTopicNotListed: fires when the series first appears and for a later topic, for an hour each, and not for other events'
+  interval: 1m
+  input_series:
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="not_listed"}
+    values: '_x10 1x200 2x200'
+  - series: vtop_kafka_partition_events_total{job="vtop-engine",instance="engine-1:9090",event="grew"}
+    values: '0x10 5x400'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopKafkaTopicNotListed
+    exp_alerts: []
+  - eval_time: 12m
+    alertname: VtopKafkaTopicNotListed
+    exp_alerts: &not_listed
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        event: not_listed
+      exp_annotations:
+        summary: 'A Kafka topic engine-1:9090 reads is no longer listed by the brokers'
+        description: 'The topic was deleted, or the engine''s principal may no longer describe it. Nothing more is read of it, no read fails, and what was not read yet is not in the archive. The WARN line "the brokers no longer list kafka topic(s) this engine reads" names the topic. If it still exists, give the principal Describe and Read on it again before its retention removes the unread records: the engine then goes on where it was. If it was deleted on purpose, nothing has to be done.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkatopicnotlisted'
+  - eval_time: 150m
+    alertname: VtopKafkaTopicNotListed
+    exp_alerts: []
+  - eval_time: 215m
+    alertname: VtopKafkaTopicNotListed
+    exp_alerts: *not_listed
+  - eval_time: 300m
+    alertname: VtopKafkaTopicNotListed
     exp_alerts: []
 - name: 'VtopKafkaTopicRecreated: fires on the first event, when the series first appears, for the engine that saw it'
   interval: 1m
