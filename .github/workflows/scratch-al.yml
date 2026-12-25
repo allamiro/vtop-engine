@@ -1,0 +1,35 @@
+name: scratch alerts
+on:
+  push:
+    branches: [scratch/alerts-2]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  rules:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: |
+          IMG=$(grep -oE 'prom/prometheus@sha256:[0-9a-f]{64}' .github/workflows/ci.yml | head -1)
+          for c in "check rules vtop-rules.yaml" "test rules tests/vtop-rules.test.yaml"; do
+            docker run --rm -v "$PWD/observability/prometheus:/r:ro" -w /r --entrypoint promtool "$IMG" $c
+          done
+          cmp observability/prometheus/vtop-rules.yaml helm/vtop/files/vtop-rules.yaml
+  engine:
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - cargo fmt --all --check && scripts/check-naming.sh && cargo clippy -p vtop-core -p vtop-cli --all-targets --locked -- -D warnings
+          - cargo test -p vtop-core -p vtop-cli --locked --features vtop-cli/failpoints
+          - bash scripts/update-surface-snapshots.sh && git diff --exit-code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part }}
