@@ -275,10 +275,6 @@ class Lab(lab.ToolLives):
         name = self.container()
         return bool(name) and bool(lab.container_exit(name)["running"])
 
-    def kill(self) -> float:
-        docker_api.kill(self.container())
-        return time.time()
-
     def stop_tool(self) -> None:
         self.compose("stop", "-t", "30", self.system)
         self.end_of_life()  # a restart forgets how this life ended

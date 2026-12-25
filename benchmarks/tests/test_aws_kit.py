@@ -280,6 +280,18 @@ def test_a_stage_whose_cells_have_a_judge_is_judged(cells, judge):
     assert judged and all(stage.get("assert") == judge for stage in judged)
 
 
+def test_the_stages_that_kill_vtop_on_a_file_or_a_spool_say_where_the_kills_came():
+    alone = [stage for name in JANUARY for stage in kit.committed_round(name)["stages"] if stage["kind"] == "spool"
+             and plans_of("spool")[stage["plan"]]["systems"] == ["vtop"]]
+    drained = [stage for stage in alone if {cell["cell"] for cell in plans_of("spool")[stage["plan"]]["cells"]} == {
+        "smoke", "drain"}]
+    judged = [stage for stage in alone if stage not in drained]
+    assert {source for stage in judged for source in stage["sources"]} == {"file", "syslog-spool"}
+    assert all(stage["assert"] == "spool_compare.assert_kill_points" for stage in judged)
+    assert [stage["assert"] for stage in drained] == ["spool_compare.assert_drained"]
+    assert not any(stage.get("must_pass") for stage in alone)           # what fails is a result, and the queue goes on
+
+
 def a_round(**changes):
     data = {"name": "r", "issues": [1], "about": "a test", "instance_type": "c6i.4xlarge", "root_gib": 30,
             "data_gib": 200, "hours": 18, "min_hours": 7, "extras_usd": 1.35,

@@ -16,8 +16,11 @@ import json
 import os
 import re
 import subprocess
+import time
 from collections.abc import Sequence
 from typing import Any
+
+from compare_common import docker_api, runner
 
 BENCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.dirname(BENCH)
@@ -146,6 +149,18 @@ class ToolLives:
             raise RuntimeError("missing container OOMKilled status")
         self.memory_kills += state["oom_killed"]
         return state
+
+    def kill(self) -> float:
+        """Kill the tool; when that was. A tool that is gone by itself by then has failed: that is its own result, and
+        the run goes on with the next row. Docker's other answers are the harness's own fault."""
+        name = self.container()
+        try:
+            docker_api.kill(name)
+        except docker_api.DockerError as exc:
+            if container_exit(name)["running"]:
+                raise
+            raise runner.ToolFailed("the tool had exited by itself when the harness came to kill it") from exc
+        return time.time()
 
     def exit_note(self) -> str:
         """The tool's state at the end of the run, for the row's note; '' when there is no container to ask."""

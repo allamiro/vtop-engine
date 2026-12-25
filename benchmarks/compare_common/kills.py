@@ -34,12 +34,13 @@ from __future__ import annotations
 import csv
 import os
 import random
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 from compare_common import checker, schema
 
 KINDS = ("K1", "K2", "K3", "K4")
+READS = {"K1": "n_range", "K2": "n_range", "K3": "seconds_range", "K4": "seconds_range"}
 
 
 class KillPoint(NamedTuple):
@@ -71,6 +72,14 @@ def schedule(seed: int, kind: str, run: int, kills_per_run: int = 3, *, n_range:
             window = rng.randint(*window_ms_range)
         out.append(KillPoint(kind, run, index, n, at, window))
     return out
+
+
+def unread(cell: str, params: Mapping[str, Any]) -> list[str]:
+    """The ranges among a cell's parameters that its kill kind does not read. Such a one says nothing, and hides that
+    the range that counts was left at its default."""
+    kind = cell.split("-")[1] if cell.startswith("crash-") else ""
+    return [name for name in ("n_range", "seconds_range", "window_ms_range")
+            if name in params and name != READS.get(kind)]
 
 
 KILLS_COLUMNS = ("run_id", "system", "profile", "cell", "repetition", "index", "kind", "trigger", "n",
