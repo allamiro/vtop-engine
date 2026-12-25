@@ -423,6 +423,29 @@ pub trait StateStore: Send + Sync {
         Ok(rows.into_iter().map(|row| row.batch_id).collect())
     }
 
+    /// The object URIs of the newest `limit` committed batches, newest first:
+    /// all of them, or those that begin with `under`. The database goes over
+    /// the whole ledger, and hands over no more than `limit` rows of one
+    /// column.
+    async fn newest_object_uris(
+        &self,
+        under: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, VtopError> {
+        let limit = limit as usize;
+        let mut uris = Vec::new();
+        self.for_each_batch(&mut |row| {
+            if let (BatchState::SourceCommitted, Some(uri)) = (row.state, row.object_uri) {
+                if uris.len() < limit && under.is_none_or(|under| uri.starts_with(under)) {
+                    uris.push(uri);
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(uris)
+    }
+
     /// The rows with these ids, in no particular order. An id with no row is
     /// left out: a prune may have deleted it since the caller read the id.
     async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {

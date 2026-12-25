@@ -849,6 +849,25 @@ impl StateStore for PgStateStore {
         Ok(ids)
     }
 
+    async fn newest_object_uris(
+        &self,
+        under: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, VtopError> {
+        sqlx::query_scalar(
+            "SELECT object_uri FROM batches \
+             WHERE state = $1 AND object_uri IS NOT NULL \
+             AND ($2::text IS NULL OR substr(object_uri, 1, length($2::text)) = $2::text) \
+             ORDER BY created_at DESC LIMIT $3",
+        )
+        .bind(BatchState::SourceCommitted.to_string())
+        .bind(under)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
     async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
         let rows = sqlx::query(concat!(
             "SELECT ",
