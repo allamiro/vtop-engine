@@ -26,7 +26,9 @@ use vtop_core::telemetry;
 use vtop_core::types::ProgressMarker;
 use vtop_state::BatchRecord;
 
-use crate::engine::{end_position, proven_other, start_position, unit_key};
+use crate::engine::{
+    end_position, generation_of, other_topic_incarnation, proven_other, start_position, unit_key,
+};
 
 /// How many recorded windows one source unit keeps. A window is forgotten
 /// when a window at or above its start is drained, so the records of a unit
@@ -74,7 +76,9 @@ pub(crate) struct RecordedWindow {
     /// (or was still on the wire when the range below failed). Recorded so
     /// its re-read is cut where it was and names the object it already has,
     /// rather than being cut again by the thresholds into windows of its own
-    /// that duplicate it; reported as such, not as a failure.
+    /// that duplicate it; reported as such, not as a failure. One that was on
+    /// the wire can have failed since: what is lost when a topic is recreated
+    /// is told by [`crate::failed_ranges`], not by this.
     pub(crate) above_replay: bool,
 }
 
@@ -142,8 +146,8 @@ impl RecordedWindow {
             && start_position(&self.start) == start_position(start)
             && end_position(&self.end) == end_position(end)
             && !proven_other(
-                self.start.content_fingerprint(),
-                start.content_fingerprint(),
+                generation_of(&self.start).as_ref(),
+                generation_of(start).as_ref(),
             )
             // The bytes ending at the window's end (#620): a file rewritten
             // or replaced at the same inode, shorter than a page, agrees with
@@ -197,10 +201,9 @@ impl RecordedWindows {
     pub(crate) fn remember(&mut self, mut window: RecordedWindow) {
         let unit = self.by_unit.entry(unit_key(&window.start)).or_default();
         let start = start_position(&window.start);
-        if let Some(i) = unit
-            .iter()
-            .position(|(_, w)| start_position(&w.start) == start)
-        {
+        if let Some(i) = unit.iter().position(|(_, w)| {
+            start_position(&w.start) == start && !other_topic_incarnation(&w.start, &window.start)
+        }) {
             let (_, earlier) = unit.remove(i);
             self.total -= 1;
             if earlier.same_window(&window) {
@@ -266,11 +269,33 @@ impl RecordedWindows {
         };
         let position = start_position(start);
         let before = unit.len();
-        unit.retain(|(_, w)| start_position(&w.start) != position);
+        unit.retain(|(_, w)| {
+            start_position(&w.start) != position || other_topic_incarnation(&w.start, start)
+        });
         self.total -= before - unit.len();
         if unit.is_empty() {
             self.by_unit.remove(&key);
         }
+    }
+
+    /// Take out the windows `gone` picks: no re-read will rebuild them.
+    pub(crate) fn take_where(
+        &mut self,
+        gone: impl Fn(&RecordedWindow) -> bool,
+    ) -> Vec<RecordedWindow> {
+        let mut taken = Vec::new();
+        self.by_unit.retain(|_, unit| {
+            unit.retain(|(_, window)| {
+                let take = gone(window);
+                if take {
+                    taken.push(window.clone());
+                }
+                !take
+            });
+            !unit.is_empty()
+        });
+        self.total -= taken.len();
+        taken
     }
 
     /// The recorded window a drained window from `start` to `end` rebuilds,
@@ -314,7 +339,10 @@ impl RecordedWindows {
             .find(|w| {
                 w.bounded
                     && start_position(&w.start) == position
-                    && !proven_other(w.start.content_fingerprint(), start.content_fingerprint())
+                    && !proven_other(
+                        generation_of(&w.start).as_ref(),
+                        generation_of(start).as_ref(),
+                    )
             })
             .map(|w| end_position(&w.end))
     }
@@ -430,6 +458,17 @@ pub(crate) fn note_rebuilt(
         .unwrap_or_else(|| "unknown".to_owned());
     let recorded_digest = window.digest.as_deref().unwrap_or("unknown");
     let history = window.history();
+    // The range is the same whatever `differs` says. The bytes are known to be
+    // only where both attempts have a digest: a source can hold other content
+    // at the same positions by now.
+    let cut = if window.digest.is_some() && digest.is_some() {
+        format!("rebuilt exactly as first cut ({records} records)")
+    } else {
+        format!(
+            "read over the same range ({records} records; whether they are the same as first cut \
+             was not checked, because no digest of both attempts is recorded)"
+        )
+    };
     match differs {
         None if !key_is_derived => tracing::info!(
             event = "replay_key_fallback",
@@ -440,8 +479,8 @@ pub(crate) fn note_rebuilt(
             key,
             records,
             sealed_at = %sealed_at,
-            "range {range} of {source} {history} and was rebuilt exactly as first cut \
-             ({records} records) and sealed at the instant first recorded ({sealed_at}), but \
+            "range {range} of {source} {history} and was {cut} \
+             and sealed at the instant first recorded ({sealed_at}), but \
              its derived key could not be used, so it was written under {key}, a second object \
              (nothing is lost); the object_key_fallback or object_key_per_attempt event for \
              this batch says why and what to do"
@@ -449,15 +488,10 @@ pub(crate) fn note_rebuilt(
         None => {
             // What can be said of the object depends on whether the ledger
             // recorded the earlier attempt's digest.
-            let object = if window.digest.is_some() {
+            let object = if window.digest.is_some() && digest.is_some() {
                 "the object the earlier attempt uploaded, with the same bytes"
-            } else if window.above_replay {
-                // A window still on the wire when the range below it failed
-                // has no digest in memory, but may well have uploaded.
-                "the key the earlier attempt used, or would have used, for the same bytes"
             } else {
-                "the key the earlier attempt would have used for the same bytes (it recorded no \
-                 upload)"
+                "the object for the bytes read this time"
             };
             tracing::info!(
                 event = "replay_rebuilt",
@@ -469,8 +503,8 @@ pub(crate) fn note_rebuilt(
                 records,
                 sealed_at = %sealed_at,
                 recorded_digest,
-                "range {range} of {source} {history} and was read again: it was rebuilt \
-                 exactly as first cut ({records} records) and sealed at the instant first \
+                "range {range} of {source} {history} and was read again: it was {cut} \
+                 and sealed at the instant first \
                  recorded ({sealed_at}), so under `partitioning.time_source: seal` it is filed \
                  under the same hour and names {object}: {key}; nothing to do"
             )
@@ -793,5 +827,41 @@ mod tests {
         );
         assert_eq!(windows.bounded_end(&kafka(1, 0, 0)), None);
         assert!(windows.unbind("events", Some(1), 0, 20).is_none());
+    }
+
+    /// The windows of a deleted topic and of the one created in its place can
+    /// start at the same offset. They are two windows, and those of the old
+    /// topic can be taken out alone.
+    #[test]
+    fn a_recreated_topics_windows_are_not_the_old_ones() {
+        let kafka = |id: &str, start: i64, end: i64| ProgressMarker::Kafka {
+            topic: "events".into(),
+            partition: 0,
+            start_offset: start,
+            end_offset: end,
+            consumer_group: "g".into(),
+            topic_id: Some(id.into()),
+        };
+        let mut windows = RecordedWindows::default();
+        for id in ["old", "new"] {
+            windows.remember(RecordedWindow {
+                start: kafka(id, 0, 0),
+                end: kafka(id, 0, 19),
+                sealed_at: None,
+                digest: None,
+                object_uri: None,
+                batch_id: Some(id.into()),
+                record_count: Some(20),
+                bounded: false,
+                above_replay: false,
+            });
+        }
+        assert_eq!(windows.len(), 2);
+        let taken = windows.take_where(|w| w.batch_id.as_deref() == Some("old"));
+        assert_eq!(taken.len(), 1);
+        assert_eq!(windows.len(), 1);
+        assert!(windows
+            .take(&kafka("old", 0, 0), &kafka("old", 0, 19))
+            .is_none());
     }
 }

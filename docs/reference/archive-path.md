@@ -147,8 +147,8 @@ and prints the batches that settled and these lines before the error; with
 
 An empty array does not mean that nothing is left. When something is, the log
 has one WARN event with the counts in `sources_not_read`,
-`ranges_not_handed_back`, `ranges_unfinished`, `files_left`,
-`sources_read_in_part` and `batches_not_committed`.
+`ranges_not_handed_back`, `ranges_unfinished`, `partitions_waiting`,
+`files_left`, `sources_read_in_part` and `batches_not_committed`.
 
 It cannot report what its patterns do not reach, and prints `no records
 available` all the same: a directory that the engine may not list or enter, a
@@ -157,10 +157,12 @@ a stale network mount), a share that is not mounted. Nor does it report a last
 line with no newline yet.
 
 For Kafka the line says less: one poll got no record within
-`batching.source_poll_wait_ms`. A slow broker, or a partition left out for now
-(a WARN in the log), looks the same. Nor can a run that archived records tell
-whether the topic has more. Whether a topic is drained is told by the
-lag of the consumer group (`sources.kafka.consumer_group`), as
+`batching.source_poll_wait_ms`. A slow broker looks the same. A partition left
+out for now does not: `process-once` names it (`are not read yet`) instead of
+printing the line, exits 0, and the log has a WARN with the reason. Nor can a
+run that archived records tell whether the topic has more. Whether a topic is
+drained is told by the lag of the consumer group
+(`sources.kafka.consumer_group`), as
 [`VtopSourceLagGrowing`](../operate/runbooks.md#vtopsourcelaggrowing) reads it.
 
 ## Format detection

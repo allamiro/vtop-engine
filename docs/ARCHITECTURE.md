@@ -255,8 +255,8 @@ is a real and silent condition.
 (#614):
 
 - **From the ledger** — when the ledger holds a committed batch for the
-  partition (this topic, partition and consumer group) AND the broker reports
-  a committed offset for the group on that partition. The partition resumes
+  partition (this topic, partition and consumer group), except in the two cases
+  below. The partition resumes
   after the highest last offset of the committed batches of the topic's
   current id (the broker's UUID for it, which the progress marker records and
   a recreated topic does not keep), whatever the group's committed offset
@@ -266,9 +266,15 @@ is a real and silent condition.
   which row is newest (#714); a SQLite ledger an earlier release wrote across
   such a step resumes at the lower of the row created last and the row written
   last. A partition whose committed batches are
-  all of another id is a recreated topic and is not resumed from them. The
-  ledger decides, not the group's offset, because the offset commit carries
-  no group generation, so Kafka accepts it from an
+  all of another id is a recreated topic: it is read from the beginning of its
+  log, not from them and not from the group's offset (see below). So is a
+  partition whose committed batches have no id, when a batch of another
+  partition of the topic has another id than the current one: nothing tells
+  which topic they are of. Where every batch of the topic has the current id or
+  none, they are used. An engine that starts while the broker does not give the
+  id resumes after the newest batch, and decides this again with the first id
+  it gets. The ledger decides, not the group's offset, because the offset
+  commit carries no group generation, so Kafka accepts it from an
   engine whose claim on the batch has moved on, and only the ledger's commit
   is fenced. The group's offset is still committed, for lag monitoring, and a
   restart moves it up to the ledger's position when it is behind.
@@ -287,16 +293,33 @@ is a real and silent condition.
   with the highest the rows below are history. A truncation to an offset below
   the oldest row retention kept is not seen. The adapter also reports a
   truncation it sees (`recreated_or_truncated`).
-- **From `Offset::Stored`** — every other partition: a fresh store, no
-  committed batch yet, a group with no committed offset for the partition
-  (deleting a topic deletes its group offsets, and a batch recorded without a
-  topic id cannot tell a recreated topic from the old one), a topic whose
-  committed batches are all of another topic id (it was recreated), or a
-  broker that could not be asked for
-  the group's offsets at startup. librdkafka resolves it from the group's
-  committed offset, or from `auto.offset.reset` when there is none. In the
-  last case the ledger is not consulted for that run, and the protection
-  against a stale engine's commit does not apply to it.
+- **From `Offset::Stored`** — every other partition. librdkafka resolves it
+  from the group's committed offset, or from `auto.offset.reset` when there is
+  none. These are a fresh store, a partition with no committed batch yet, and,
+  only where `auto.offset.reset` is not `latest`:
+  - a group with no committed offset for the partition. The partition is read
+    from the start of its log, and records still in it are archived again.
+    Deleting the group is how an operator asks for that; deleting a topic
+    deletes its group offsets too;
+  - a broker that could not be asked for the group's offset, when no batch of
+    the partition has a topic id: nothing then tells whether the topic was
+    recreated. The protection against a stale engine's commit does not apply to
+    that run.
+
+  Under `latest` both would start at the end of the log and skip what was
+  written while the engine was down, so the ledger is used. That holds while the
+  log still reaches back to the ledger's position: if retention has removed it,
+  Kafka answers out of range, and `latest` goes on at the end of the log.
+
+  Where the ledger is used without an offset of the group to compare it with, the
+  engine first asks where the partition's log ends. If that is below the ledger's
+  position, the topic was recreated or its log was cut short, and the partition is
+  read from its beginning. If the partition's leader does not answer, the
+  partition is not read yet and is asked about again. Each leader is asked by
+  itself and gets a share of the time, so the partitions of the others are read
+  meanwhile. The partition left
+  out is named in a WARN line with the reason and how long it has waited, and
+  counted as `start_deferred`.
 
 While running, the partition list changes in ways a restart never sees, and
 `latest` must not skip what arrived meanwhile (#675):
@@ -321,15 +344,43 @@ While running, the partition list changes in ways a restart never sees, and
   them.
 - **A failed partition lookup**, or a topic answer carrying an error other
   than "unknown topic", serves the topic's last known list.
-- **A deleted and recreated topic** (fewer partitions than before, a topic that
-  lists partitions again after listing none, or an end offset below the
-  position held) is reported, not acted on while the process runs: offsets
-  alone cannot tell a recreate from a truncated log. What the process archives
-  is recorded under the topic's id, asked for again every minute, so the next
-  restart resumes the new topic from its own rows.
-  Where the new log is shorter than the old position, the broker answers out
-  of range and `auto.offset.reset` applies; where it already reaches past it,
-  the records below are skipped without an error, which the warning says.
+- **A deleted and recreated topic** is read from its beginning, whatever the
+  group's offset and `auto.offset.reset` say. The engine tells it by the topic
+  id, which it asks for every minute, and at once when offsets or partitions
+  suggest it (fewer partitions than before, a topic that lists partitions again
+  after listing none, or an end offset below the position held). Offsets alone
+  cannot tell a recreated topic from a truncated log, and a new log that is
+  already longer than the old position answers that position without an error.
+  When the id changed, the engine forgets every position of the old topic,
+  leaves the topic for five seconds so that brokers which have not learned of
+  the new one do not serve the old log, takes a new consumer, asks for the id
+  again, and starts each partition at the first offset its log holds. What it
+  read of the new log before that is recorded under the old id and archived
+  again (a duplicate, never a gap). A range of the old topic that is still in
+  flight is archived and settles without a source commit; one that failed is
+  gone with the topic, and is reported and retired (SUPERSEDED).
+  A failed range is never read again on an id that is up to a minute old: the
+  offsets of the new log would be archived as that range, and the loss would
+  have no name. The engine asks for the id before it reads the range, and once
+  more before it keeps what it read, because the topic can be recreated in
+  between. Only the id the range was read under lets it go on. If another one is
+  given before the read, the range is given up, and reported at the end of that
+  pass with every other failed range of the topic, each less what was archived of
+  it. If it is given after the read, what was read is dropped and the next pass
+  asks again. A broker that lags can then still name the old topic while the
+  partition's leader serves the new log, so as long as the range waits, its own id
+  counts only when it is given twice, 30 seconds apart. That does not hold for a
+  range given up before the read, for it no longer waits: the engine takes the old
+  id back when it is given twice while the new topic is not read yet, and once
+  more after that, in about 20 seconds
+  ([limitations](reference/limitations.md)). With no answer, no id, or the id of an older
+  topic, the partition is not read (`start_deferred`) and the engine asks again
+  after 30 seconds; other partitions are read. `process-once` names each partition
+  that waits and does not print `no records available`. A range recorded without a
+  topic id is read again without this check.
+  Without a topic id (a broker before Kafka 2.8, or one that refuses to say) the
+  engine keeps its position, and the records of the new log below it are skipped:
+  see [VtopKafkaTopicRecreated](operate/runbooks.md#vtopkafkatopicrecreated).
 
 Each of these logs what happened, what the engine did and what the operator
 should check, with the topic, partition and offsets as fields, and counts in
@@ -1433,14 +1484,14 @@ On startup, the `replay` module inspects `vtop-state` and maps each incomplete b
 
    | `event` | Level | `result` | Condition and action |
    |---|---|---|---|
-   | `replay_rebuilt` | info | `exact` | the window covers exactly the recorded range and was sealed at the recorded instant, so it names the same derived key, and the key decision used it (with `recorded_digest`, or `unknown` when the earlier attempt recorded no upload); its bytes match the object the earlier attempt uploaded, where the ledger recorded one |
+   | `replay_rebuilt` | info | `exact` | the window covers exactly the recorded range and was sealed at the recorded instant, so it names the same derived key, and the key decision used it (with `recorded_digest`, or `unknown` when the earlier attempt recorded no upload); its bytes match the object the earlier attempt uploaded, where the ledger recorded one. Without a digest of both attempts the range is all that is compared, and the line says that the bytes were not |
    | `replay_key_fallback` | info | `fallback` | the window covers exactly the recorded range with the same bytes, but the key decision fell back to the attempt key (an `object_key_fallback` or `object_key_per_attempt` event for the same batch says why), so a second object is written; the counter for the reason is `vtop_object_key_decisions_total` |
    | `replay_bound_refused` | warn | `refused` | the re-read could not stop at the recorded end (the reason is a field); it reads to the current end as before, so a second object may be written; rate-limited per source with a `suppressed` count; find what rewrote or truncated the source, and run `vtopctl audit-coverage` |
    | `replay_bound_too_large` | warn | `too_large` | the range is over 4x the current limits and is not bounded; raise the limits back or accept a second object |
    | `replay_window_dropped` | warn | `dropped_at_stop` | the engine stopped inside a rebuild; the partial window was dropped, and the next start reads the range again; nothing to do |
    | `replay_bytes_differ` | warn | `bytes_differ` | the window covers exactly the recorded range, but its digest differs from the object the earlier attempt uploaded (the row's `object_sha256`); the batch is written under its own key and the earlier object is left untouched; nothing to do if compression, format or checksum settings changed since, otherwise run `vtopctl scrub` |
 
-   Each is reported once the batch is VERIFIED, so an attempt that fails again (a store outage) is not counted. A window whose row recorded no seal instant (a row from before v0.10.0) is not reported unless its digest differs: it was sealed when it was read again. The earlier digest is the one the ledger recorded with `OBJECT_UPLOADED`. A failed attempt that put its object and then lost that write (a crash, or a ledger fault) records none, so a rebuild of it is judged on its range alone and counted `exact`, its event saying `recorded_digest: unknown`.
+   Each is reported once the batch is VERIFIED, so an attempt that fails again (a store outage) is not counted. A window whose row recorded no seal instant (a row from before v0.10.0) is not reported unless its digest differs: it was sealed when it was read again. The earlier digest is the one the ledger recorded with `OBJECT_UPLOADED`. A failed attempt that put its object and then lost that write (a crash, or a ledger fault) records none, so a rebuild of it is judged on its range alone and counted `exact`, its event saying `recorded_digest: unknown` and that the records were not compared.
 
    **What stays per attempt, and why.** The `batch_id` keeps its stamp and random suffix: it names the ledger row and the manifest (`{batch_id}.manifest.json`). A ledger row is one attempt: a FAILED or `REPLAY_REQUIRED` row and the row of the replay that succeeded are both kept, and a unique id per attempt keeps their transitions and claims apart (`batch_id` is the primary key of both stores). A manifest is per attempt for the same reason: it carries the `batch_id`, its own `created_at` and the self-hash and version id its row pinned (#135), so one attempt's manifest written over another's would break the pinned row's binding. Several manifests can therefore name one object, and they are always attempts at one unit's range with the same bytes, so a reader can dedupe them by the object URI. Batches of different units never share an object.
 

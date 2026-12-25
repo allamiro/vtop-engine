@@ -1428,6 +1428,49 @@ async fn a_replay_whose_bytes_differ_from_the_uploaded_object_says_so_and_overwr
     );
 }
 
+/// The failed attempt uploaded nothing, so no digest is there to compare with,
+/// and the file changed under the range where its two fingerprints cannot see
+/// it. The range is the same; the message must not say that the records are.
+#[tokio::test]
+async fn a_rebuild_with_no_digest_to_compare_does_not_claim_the_same_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("app.log");
+    write_lines(&input, "app", 1000);
+    let backend = Arc::new(MockBackend::new().with_throttled_puts(1));
+    let tenant = "no-digest";
+    let mut cfg = config(dir.path(), "state.db", std::slice::from_ref(&input));
+    cfg.engine.tenant = tenant.into();
+    let mut e = engine(cfg, &backend).await;
+    let (logs, _guard) = Logs::capture();
+    let exact_before = rebuilds(tenant, "exact");
+    let first = e.process_once(SourceType::File).await.unwrap();
+    assert_eq!(first.len(), 1, "{first:?}");
+    let row = e.store.get_batch(&first[0].batch_id).await.unwrap();
+    assert_eq!(row.unwrap().object_sha256, None, "nothing was uploaded");
+
+    let mut bytes = std::fs::read(&input).unwrap();
+    let middle = bytes.len() / 2;
+    assert!(middle > 4096, "between the two pages: {middle}");
+    let digit = bytes[middle..].iter().position(u8::is_ascii_digit).unwrap() + middle;
+    bytes[digit] = if bytes[digit] == b'0' { b'1' } else { b'0' };
+    std::fs::write(&input, &bytes).unwrap();
+
+    let second = e.process_once(SourceType::File).await.unwrap();
+    assert!(second.len() == 1 && second[0].committed, "{second:?}");
+    assert_eq!(rebuilds(tenant, "exact"), exact_before + 1);
+    let rebuilt = logs.one("replay_rebuilt", &second[0].batch_id);
+    assert_eq!(text(&rebuilt, "recorded_digest"), "unknown");
+    let message = text(&rebuilt, "message");
+    assert!(
+        message.contains("read over the same range (1000 records; whether they are the same as")
+            && message.contains("was not checked, because no digest")
+            && message.contains("the object for the bytes read this time")
+            && !message.contains("same bytes")
+            && !message.contains("exactly as first cut"),
+        "{message}"
+    );
+}
+
 /// #626: the window is rebuilt exactly and sealed in its first hour, so it
 /// names the failed attempt's key, but the object there no longer verifies
 /// (damaged while the batch waited). The key decision falls back to the
