@@ -295,6 +295,22 @@ is a real and silent condition.
   with the highest the rows below are history. A truncation to an offset below
   the oldest row retention kept is not seen. The adapter also reports a
   truncation it sees (`recreated_or_truncated`).
+- **Under `latest`, from where the group started it** — a partition with no
+  committed batch and no offset of a batch in the group. The end of the log is
+  another one at each start, so the engine asks for it once, reads from there
+  and commits it as the group's offset before anything is archived. The offset's
+  metadata says that it is a start and names the topic id. It is no progress:
+  a rewind, the loss counters and `audit-coverage` never take what is below it
+  for archived. It is committed again every 10 minutes, since a broker forgets
+  the offsets of a group without members, and a failed commit is tried again
+  after one. It is written only over nothing or over a start that is no lower.
+  So of two engines that start the group together the lower start wins, and an
+  offset that a batch or an operator put there stays. The engine then reads on
+  from where it is, and a restart begins at that offset unless the ledger has a
+  batch by then. A partition for which the group has nothing begins at the
+  beginning of its log if the group has read the topic before (it has an
+  offset for another partition, or the ledger a batch), or if the topic id is
+  not the one the start names; else at the end.
 - **From `Offset::Stored`** — every other partition. librdkafka resolves it
   from the group's committed offset, or from `auto.offset.reset` when there is
   none. These are a fresh store, a partition with no committed batch yet, and,
