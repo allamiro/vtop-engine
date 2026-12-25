@@ -374,6 +374,24 @@ pub trait StateStore: Send + Sync {
     /// All batches, newest first.
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
 
+    /// The object URIs of the newest `limit` committed batches, newest first:
+    /// all of them, or those that begin with `under`. The database goes over
+    /// the whole ledger, and hands over no more than `limit` rows of one
+    /// column.
+    async fn newest_object_uris(
+        &self,
+        under: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, VtopError> {
+        let rows = self.list_batches().await?.into_iter();
+        Ok(rows
+            .filter(|row| row.state == BatchState::SourceCommitted)
+            .filter_map(|row| row.object_uri)
+            .filter(|uri| under.is_none_or(|under| uri.starts_with(under)))
+            .take(limit as usize)
+            .collect())
+    }
+
     /// Batches that have entered the store but reached neither terminal state
     /// (`SOURCE_COMMITTED`, `SUPERSEDED`) — the recovery work-list.
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;

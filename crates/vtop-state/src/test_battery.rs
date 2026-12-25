@@ -99,6 +99,7 @@ pub async fn run_all(store: &dyn StateStore) {
     every_row_of_a_file_gives_its_range_newest_first(store).await;
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
+    the_newest_object_uris_are_the_committed_ones_of_a_bucket(store).await;
     // Last: it claims every claimable row on the shared store.
     a_superseded_row_is_terminal_and_never_recovery_work(store).await;
 }
@@ -648,6 +649,58 @@ pub async fn every_read_path_returns_whole_rows(store: &dyn StateStore) {
         .committed_batches_with_digest(SourceType::Kafka, "app_events", "reads-digest")
         .await
         .unwrap();
+}
+
+/// The newest objects of one bucket, or of all, for finding out whether an
+/// archive is where the ledger says.
+async fn the_newest_object_uris_are_the_committed_ones_of_a_bucket(store: &dyn StateStore) {
+    for (at, id, uri, to) in [
+        (3, "uri-old", "s3://uris/a", BatchState::SourceCommitted),
+        (5, "uri-new", "s3://uris/b", BatchState::SourceCommitted),
+        (4, "uri-near", "s3://uris-2/c", BatchState::SourceCommitted),
+        // Uploaded, not committed: the newest of all.
+        (6, "uri-open", "s3://uris/d", BatchState::ObjectUploaded),
+    ] {
+        let mut row = sample_record(id);
+        // A topic of its own: other checks look at the shared one.
+        let marker = ProgressMarker::Kafka {
+            topic: "uris".into(),
+            partition: 0,
+            start_offset: at,
+            end_offset: at,
+            consumer_group: "vtop-engine".into(),
+            topic_id: None,
+        };
+        row.source_name = "uris".into();
+        (row.progress_start, row.progress_end) = (marker.clone(), marker);
+        row.created_at = format!("2020-02-0{at}T00:00:00+00:00");
+        store.save_batch_state(&row).await.unwrap();
+        for state in LEGAL_WALK {
+            let patch = BatchPatch {
+                object_uri: (state == BatchState::ObjectUploaded).then(|| uri.to_owned()),
+                ..Default::default()
+            };
+            store.update_batch_state(id, state, &patch).await.unwrap();
+            if state == to {
+                break;
+            }
+        }
+    }
+    let newest = |under: Option<&'static str>, limit| async move {
+        store.newest_object_uris(under, limit).await.unwrap()
+    };
+    assert_eq!(
+        newest(Some("s3://uris/"), 10).await,
+        ["s3://uris/b", "s3://uris/a"]
+    );
+    assert_eq!(newest(Some("s3://uris/"), 1).await, ["s3://uris/b"]);
+    // The text as it is, not a pattern.
+    assert!(newest(Some("s3://uri_/"), 10).await.is_empty());
+    let all = newest(None, 100_000).await;
+    let ours: Vec<&String> = all.iter().filter(|uri| uri.contains("//uris")).collect();
+    assert_eq!(ours, ["s3://uris/b", "s3://uris-2/c", "s3://uris/a"]);
+    assert_eq!(newest(None, 1).await, all[..1]);
+    store.mark_failed("uri-open", "done with").await.unwrap();
 }
 
 /// The verified rows [`verification_class_before_restart`] leaves, and the

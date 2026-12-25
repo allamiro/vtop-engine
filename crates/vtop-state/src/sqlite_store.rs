@@ -1200,6 +1200,27 @@ impl StateStore for SqliteStateStore {
         .await
     }
 
+    async fn newest_object_uris(
+        &self,
+        under: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, VtopError> {
+        // NOT INDEXED: by the index over the state it would look up nearly
+        // every row of the table one by one.
+        sqlx::query_scalar(
+            "SELECT object_uri FROM batches NOT INDEXED \
+             WHERE state = ?1 AND object_uri IS NOT NULL \
+             AND (?2 IS NULL OR substr(object_uri, 1, length(?2)) = ?2) \
+             ORDER BY created_at DESC LIMIT ?3",
+        )
+        .bind(BatchState::SourceCommitted.to_string())
+        .bind(under)
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
     async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {
         let Some(held) = self.fence.held(batch_id) else {
             return Ok(false);
