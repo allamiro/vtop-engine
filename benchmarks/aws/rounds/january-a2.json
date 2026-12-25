@@ -1,0 +1,52 @@
+{
+  "name": "january-a2",
+  "issues": [
+    746,
+    748
+  ],
+  "about": "A Kafka topic to object storage at full size (crash and fault cells, three tools), then the latency of files and a syslog spool at a steady rate.",
+  "instance_type": "c6i.4xlarge",
+  "root_gib": 30,
+  "data_gib": 200,
+  "swap_gib": 32,
+  "hours": 15,
+  "min_hours": 10,
+  "extras_usd": 1.0,
+  "gate": {
+    "minutes": 45,
+    "stages": [
+      {
+        "kind": "archive",
+        "plan": "smoke"
+      },
+      {
+        "kind": "spool",
+        "plan": "smoke"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "name": "correct",
+      "kind": "archive",
+      "plan": "jan-kafka-correct",
+      "minutes": 390,
+      "sources": [
+        "kafka"
+      ],
+      "assert": "archive_compare.assert_readback",
+      "pending": true
+    },
+    {
+      "name": "live",
+      "kind": "spool",
+      "plan": "jan-live",
+      "minutes": 325,
+      "sources": [
+        "file",
+        "syslog-spool"
+      ],
+      "pending": true
+    }
+  ]
+}
