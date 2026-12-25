@@ -71,7 +71,8 @@ fn path(name: &str) -> PathBuf {
 /// What a start of a data node opens.
 fn start(env: &Env, format: SegmentFormatConfig) -> Result<InProcessFollower, String> {
     let (set, _) = open_segments(env, Path::new(DIR), first_segment(format), &range())?;
-    let floor = CommittedFloorFile::open_in(env, path("committed-floor"));
+    let floor = CommittedFloorFile::open_in(env, path("committed-floor"))
+        .map_err(|error| error.to_string())?;
     let node = InProcessFollower::new(
         Uuid::from_u128(1),
         set,
@@ -543,6 +544,150 @@ fn a_crash_during_a_repair_does_not_look_like_lost_segment_files() {
                 panic!("the repaired node must start ({context}): {error}")
             });
             assert_eq!(node.next_offset(), 5, "{context}");
+        }
+    }
+}
+
+const TRUNCATE_MARKER: &str = "range.truncate-intent";
+
+fn fail_once(op: u64) -> FaultPlan {
+    FaultPlan::FailOp {
+        op,
+        kind: std::io::ErrorKind::Other,
+    }
+}
+
+/// The operations of a start on `disk`, and what it ends in.
+fn operations_of_a_start(
+    sim: &SimStorage,
+    disk: &vtop_log::sim::SimDiskState,
+    format: SegmentFormatConfig,
+) -> (Vec<TraceEntry>, Result<u64, String>) {
+    sim.restore(disk);
+    let started = start(&sim.env(SEED), format).map(|node| node.next_offset());
+    (sim.trace(), started)
+}
+
+/// A power loss inside a cut, then a start whose read of the cut's marker
+/// fails. If the node started all the same, it would take records behind the
+/// ones the cut removes, and lose them at the next start.
+#[test]
+fn a_node_does_not_start_on_a_cut_whose_marker_it_could_not_read() {
+    for format in FORMATS {
+        let (sim, env) = new_disk();
+        let node = start(&env, format).unwrap();
+        for offset in 0..5 {
+            append(&node, offset).unwrap();
+        }
+        cut(&node, 2).unwrap();
+        let trace = sim.trace();
+        let published = trace
+            .iter()
+            .find(|entry| {
+                entry.kind == TraceKind::Rename
+                    && entry.path.to_string_lossy().contains(TRUNCATE_MARKER)
+            })
+            .expect("the cut writes a marker");
+        // After the rename and the sync of the directory.
+        let (sim, env) = interrupted(Fault::PowerLossBefore(published.index + 2), |env| {
+            let node = start(env, format)?;
+            for offset in 0..5 {
+                append(&node, offset)?;
+            }
+            cut(&node, 2)
+        });
+        assert!(env.storage.exists(&path(TRUNCATE_MARKER)).unwrap());
+        let disk = sim.snapshot();
+        let (trace, _) = operations_of_a_start(&sim, &disk, format);
+        let read = trace
+            .iter()
+            .find(|entry| entry.kind == TraceKind::ReadFile && entry.path == path(TRUNCATE_MARKER))
+            .expect("a start reads the marker");
+        for mark_stored in [false, true] {
+            sim.restore(&disk);
+            sim.set_fault(fail_once(read.index));
+            let started = start(&sim.env(SEED), format);
+            sim.set_fault(FaultPlan::None);
+            let mut held = 2;
+            match started {
+                Ok(node) => {
+                    held = node.next_offset() + 1;
+                    append(&node, held - 1).unwrap();
+                    if mark_stored {
+                        mark(&node, held).unwrap();
+                        node.quiesce().unwrap();
+                    }
+                }
+                Err(error) => assert!(error.contains(TRUNCATE_MARKER), "{error}"),
+            }
+            sim.crash();
+            sim.reboot();
+            let node = start(&sim.env(SEED), format).unwrap_or_else(|error| {
+                panic!("acknowledged up to {held}, mark stored: {mark_stored}: {error}")
+            });
+            assert!(
+                node.next_offset() >= held,
+                "this replica acknowledged records up to {held}, mark stored: {mark_stored}, and \
+                 starts with a log that ends at {}",
+                node.next_offset()
+            );
+        }
+    }
+}
+
+/// The mark is read more than once at a start. Whichever read fails, a log
+/// that ends below it does not start, and a whole one keeps it.
+#[test]
+fn a_mark_that_cannot_be_read_is_not_taken_for_an_absent_one() {
+    for format in FORMATS {
+        let (sim, env) = new_disk();
+        let node = start(&env, format).unwrap();
+        for offset in 0..2 {
+            append(&node, offset).unwrap();
+        }
+        drop(node);
+        let mut short = sim.snapshot();
+        let node = start(&env, format).unwrap();
+        for offset in 2..5 {
+            append(&node, offset).unwrap();
+        }
+        mark(&node, 4).unwrap();
+        node.quiesce().unwrap();
+        drop(node);
+        let whole = sim.snapshot();
+        let stored = whole.files[&path("committed-floor")].clone();
+        short.files.insert(path("committed-floor"), stored);
+
+        let (trace, refused) = operations_of_a_start(&sim, &short, format);
+        assert!(refused.unwrap_err().contains("ends at offset 2"));
+        for entry in &trace {
+            sim.restore(&short);
+            sim.set_fault(fail_once(entry.index));
+            if let Ok(node) = start(&sim.env(SEED), format) {
+                panic!(
+                    "{format:?}: a log that ends at {} started below its mark of 4 (failed: \
+                     {entry:?})",
+                    node.next_offset()
+                );
+            }
+        }
+
+        let (trace, started) = operations_of_a_start(&sim, &whole, format);
+        assert_eq!(started, Ok(5));
+        for entry in &trace {
+            let context = format!("{format:?}, failed: {entry:?}");
+            sim.restore(&whole);
+            sim.set_fault(fail_once(entry.index));
+            let Ok(node) = start(&sim.env(SEED), format) else {
+                continue;
+            };
+            sim.set_fault(FaultPlan::None);
+            assert!(
+                cut(&node, 2).is_err(),
+                "cut acknowledged records ({context})"
+            );
+            let floor = CommittedFloorFile::open_in(&sim.env(SEED), path("committed-floor"));
+            assert_eq!(floor.unwrap().floor(), 4, "{context}");
         }
     }
 }
