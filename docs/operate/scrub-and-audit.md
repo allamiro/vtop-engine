@@ -137,7 +137,8 @@ object (a per-attempt key, different bytes, a fallback key) instead of reusing
 it. `vtopctl scrub` reads committed rows only and `--check-storage` probes
 committed objects only, so nothing else sees it. The audit reports it from the
 ledger and the prune digests, with no listing of the bucket and no store
-request, so it needs no `s3:ListBucket`.
+request, so it needs no `s3:ListBucket`. What the scrub and `--check-storage`
+need is in the [read-only policy](../SECURITY_MODEL.md#s3-policies-to-copy).
 
 An object is reported when a FAILED, REPLAY_REQUIRED or SUPERSEDED row
 recorded it as uploaded and no row in OBJECT_UPLOADED, MANIFEST_UPLOADED,

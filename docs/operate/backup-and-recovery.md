@@ -20,12 +20,15 @@ needs doing by hand, and the source still holds every range that was not
 committed. The full table is on
 [How it works](../concepts/how-it-works.md#what-happens-when-something-fails).
 
-To run recovery as a one-shot command, for every incomplete batch or for one:
+To run recovery as a one-shot command, with the engine stopped:
 
 ```bash
 vtopctl replay --config /etc/vtop/config.yaml
-vtopctl replay --batch-id <batch_id> --config /etc/vtop/config.yaml
 ```
+
+It covers every batch that is not finished. `--batch-id <batch_id>` does not limit
+it to one: it prints that batch's state first. The command reads no source. A range
+it sets to be read again is archived by the next `vtopctl run` or `process-once`.
 
 ## What to back up
 

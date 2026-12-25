@@ -12,7 +12,7 @@ resumes from the ledger. If you have not archived anything yet, do
 | Item | Notes |
 |---|---|
 | `vtopctl` | From the [release binaries](../install/binaries.md) or the [container image](../install/container.md). |
-| A bucket and credentials | Grant only what the backend needs: [security model §5](../SECURITY_MODEL.md#5-object-storage-permissions-and-least-privilege). |
+| A bucket and credentials | Grant only what the backend needs: [policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy). |
 | A state directory | Holds the SQLite ledger. Create the directory; the database file is created on first start. Durable: back it up. |
 | A work directory | `engine.work_dir`, staging for batches in flight, created if missing. Scratch. |
 

@@ -94,14 +94,14 @@ unlocked objects, so it offers no warn-only mode.
 ## Identities and permissions
 
 The runtime identity needs what `s3_native` always needs (see
-[SECURITY_MODEL.md §5.1](SECURITY_MODEL.md#51-per-backend-least-privilege)),
-plus:
+[SECURITY_MODEL.md §5.1](SECURITY_MODEL.md#51-per-backend-least-privilege),
+which also has a [policy to copy](SECURITY_MODEL.md#s3-policies-to-copy)), plus:
 
 | Permission | Why |
 |---|---|
 | `s3:PutObjectRetention` | To set a retention on a write. S3: "To set a retention period, you must have the `s3:PutObjectRetention` permission." |
 | `s3:GetObjectRetention` | `HeadObject` returns `x-amz-object-lock-mode` and `x-amz-object-lock-retain-until-date` "only if the requester has the `s3:GetObjectRetention` permission". Without it every batch fails as `missing`. |
-| `s3:GetObjectVersion` | To read the exact version written. |
+| `s3:GetObjectVersion` | To read the exact version written. Needed on every bucket with versioning, also without this profile. |
 | `s3:GetBucketObjectLockConfiguration` | The bucket check. |
 | `s3:GetBucketVersioning` | `upload.require_object_versioning`, which the profile requires. |
 | `s3:PutObjectLegalHold`, `s3:GetObjectLegalHold` | Only with `legal_hold: true`. Without it the engine sends no legal-hold header at all, because S3 checks `s3:PutObjectLegalHold` whenever the header is present. |
