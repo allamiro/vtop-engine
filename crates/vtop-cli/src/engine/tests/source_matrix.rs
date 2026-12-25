@@ -44,6 +44,9 @@
 //! ```
 
 use super::*;
+
+mod owed;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -147,11 +150,15 @@ scenarios! {
     /// A batch fails while its file cannot be opened, for [`CROWD`] files at
     /// once.
     CrowdUnreadableAtHandBack => many_failed_ranges_whose_files_cannot_be_opened_once,
+    /// A batch fails while its file cannot be opened and is not held open, and
+    /// what was read above it is committed. The file can be opened again when
+    /// the engine is started next.
+    CommittedPastWhileUnreadable => a_failed_range_committed_past_while_its_file_was_closed,
     /// A batch fails, the engine stops, its file is renamed to a name no
     /// pattern matches, and cannot be opened while the engine starts.
     RotatedAndUnreadableAtStart => a_failed_range_whose_rotated_file_cannot_be_opened_at_a_start,
-    /// One read of a file that was renamed away fails while a failed range is
-    /// read again from it.
+    /// The reads of a file that was renamed away fail while a failed range is
+    /// read again from it, for as long as its descriptor is kept.
     ReadErrorOnReRead => a_failed_range_whose_file_fails_one_read,
     /// A batch fails and the engine stops; the next one stops again once it
     /// has recovered and before it has read anything.
@@ -232,6 +239,9 @@ scenarios! {
 /// More files than the file source keeps descriptors on (128).
 const CROWD: usize = 130;
 
+/// The file of the scenarios that need one.
+const APP: &str = "app.log";
+
 /// What a scenario saw. Groups of lines are named as the scenario wrote them;
 /// "failed (2 of 130)" is two lines of the group `failed`.
 /// The WARN and ERROR lines that are more than the ordinary course of a batch
@@ -285,7 +295,6 @@ impl Told {
         match self {
             Told::GivenUp => &[
                 "it will not be re-read",
-                "found the file a failed range was rotated to, but every descriptor",
                 "and its topic was deleted and recreated",
             ],
             Told::Removed => &["retention removed records this source had not read"],
@@ -336,6 +345,7 @@ const ROUTINE: &[&str] = &[
     "batch failed",
     "its range was handed back to the source and will be re-read",
     "recovered: REPLAY_REQUIRED",
+    "recovered: FAILED (its file is read on from within its range",
     "rewound for replay",
     "file rotated away since the range was read; the range is re-read",
     "has left its path; re-reading the range",
@@ -343,7 +353,28 @@ const ROUTINE: &[&str] = &[
     "is VERIFIED, but an earlier range of the same source failed",
     "is waiting for the source to commit past it",
     "read does not continue the buffered window",
+    // Of a range whose file cannot be opened now, or was committed past.
+    "not given up: the engine tries again, at least once a minute",
+    "are not given up: the engine tries again, at least once a minute",
+    "The engine reads them again and archives them, and tries again if that fails",
+    // Of a file that was renamed away and does not answer.
+    "could not re-read a failed range from the file it was rotated to",
+    "source read failed; skipping this cycle",
 ];
+
+/// Whether `line` says that a write waited over two seconds, and under ten, for
+/// a connection to the ledger. The batches of [`CROWD`] files end together, and
+/// a SQLite ledger has one connection for the writes that must last: they
+/// queue for it, and on a slow disk the last ones wait that long. (The line does
+/// not name the pool, so that is an inference.)
+fn is_queue_for_the_ledger(line: &str) -> bool {
+    let waited = line
+        .contains("acquired connection, but time to acquire exceeded slow threshold")
+        .then(|| line.split_once("acquired_after_secs="))
+        .flatten()
+        .and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<f64>().ok());
+    waited.is_some_and(|seconds| seconds < 10.0)
+}
 
 /// What the engine told its operator. A line that is neither [`ROUTINE`] nor
 /// [`Told`] is kept whole, so a cell that says nothing of it fails.
@@ -469,11 +500,6 @@ const BROKER_AWAY: &str = "a range is handed back by setting the partition's cur
                            until then the partition waits, and a line says so. The waiting is \
                            tested in the adapter, with no broker away here";
 const AS_CUT: &str = "the failed range is rebuilt as first cut";
-/// Files only. Of 130 rows still to be read again, a start hands back 128, and
-/// which ones is chance: the rows of ranges read again from a renamed file stay
-/// as they are, so a later start may or may not choose the two that are missing.
-const ONE_RUN: &str = "not looked at after another restart, whose result is chance";
-
 const PAGE_IN_BOTH: &str = "the first page is in the old content and in the new, once in each";
 
 const NOTHING_THERE: &str = "process-once found nothing, with records waiting";
@@ -481,8 +507,6 @@ const NOTHING_THERE: &str = "process-once found nothing, with records waiting";
 const FILE_DROPPED: &str = "a range handed back to a file not held is dropped when the file is \
                             renamed first: a line names the file and the byte, and the range is \
                             not counted as refused";
-const NO_ROOM: &str =
-    "a failed range whose file is found is given up when 128 others are read again";
 const SPOOL_DROPPED: &str = "a spool range handed back is dropped when its file is renamed or \
                              replaced first, and the engine says that nothing is lost until it \
                              is started again";
@@ -539,7 +563,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                     .told(Told::ReadFromStart)
                     .told(Told::NotAsCut)
                     .told(Told::LetGo)
-                    .note(ONE_RUN),
+                    .then_told(Told::LetGo),
             ),
             WholeFile => gap(
                 FILE_DROPPED,
@@ -548,21 +572,15 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                     .told(Told::LeftBehind)
                     .told(Told::ReadFromStart)
                     .told(Told::LetGo)
-                    .note(ONE_RUN),
+                    .then_told(Told::LetGo),
             ),
             SyslogSpool => gap(SPOOL_DROPPED, dropped(130)),
             Kafka => NotApplicable(NO_PATHS),
         },
         CrowdRenamedWhileStopped => match source {
             // The 128 are read to their ends: none of them is left behind.
-            File | WholeFile => gap(
-                NO_ROOM,
-                Outcome::once()
-                    .lost(&["failed (2 of 130)"])
-                    .refused(2)
-                    .told(Told::LetGo)
-                    .note(ONE_RUN),
-            ),
+            // Two of them wait for a descriptor.
+            File | WholeFile => Runs(Outcome::once().told(Told::LetGo).then_told(Told::LetGo)),
             SyslogSpool => gap(
                 "a spool range is not looked for under the name its file was renamed to",
                 Outcome::once()
@@ -588,41 +606,21 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             Kafka => NotApplicable(NO_PATHS),
         },
         // The file has grown by the time it is read again.
-        UnreadableAtHandBack | DirectoryClosedAtHandBack => match source {
-            File | WholeFile => Runs(Outcome::once()),
-            SyslogSpool => gap(
-                "a spool that cannot be opened once is taken for one that is gone",
-                Outcome::once().lost_for_good(&["failed"]).refused(1),
-            ),
-            Kafka => NotShown(BROKER_AWAY),
-        },
-        CrowdUnreadableAtHandBack => match source {
-            File | WholeFile => gap(
-                "a file not held that cannot be opened once is taken for one that is gone",
-                Outcome::once()
-                    .lost_for_good(&["failed (2 of 130)"])
-                    .refused(2),
-            ),
-            SyslogSpool => gap(
-                "a spool that cannot be opened once is taken for one that is gone",
-                Outcome::once().lost_for_good(&["failed"]).refused(130),
-            ),
+        UnreadableAtHandBack
+        | DirectoryClosedAtHandBack
+        | CrowdUnreadableAtHandBack
+        | CommittedPastWhileUnreadable => match source {
+            File | WholeFile | SyslogSpool => Runs(Outcome::once()),
             Kafka => NotShown(BROKER_AWAY),
         },
         RotatedAndUnreadableAtStart => match source {
-            File | WholeFile => gap(
-                "a rotated file that cannot be opened at a start is given up for that run",
-                Outcome::once().lost(&["failed"]).refused(1),
-            ),
+            File | WholeFile => Runs(Outcome::once()),
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
         },
         ReadErrorOnReRead => match source {
-            File | WholeFile => NotShown(
-                "a failed read of a file renamed to a name no pattern matches is tried again for \
-                 an hour; under a name a pattern matches, one gives the range up. No file system \
-                 here can be made to fail a read",
-            ),
+            // The descriptor is given up, and the file is found by its inode.
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
         },
@@ -796,11 +794,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
         },
         // The file source has the old file open and archives the range from it.
         ReplacedAfterHandBack => match source {
-            File | WholeFile => gap(
-                "a false alarm: the row of a range archived from a file that is gone stays \
-                 failed, and the next start counts it as given up",
-                Outcome::once().told(Told::ReadFromStart).then_refused(1),
-            ),
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
             SyslogSpool => gap(SPOOL_DROPPED, dropped(1)),
             // The engine asks for the topic's id before it reads the range
             // again. The next start finds the row, says the same once more, and
@@ -920,7 +914,8 @@ struct Rig {
     source: Source,
     dir: tempfile::TempDir,
     cfg: VtopConfig,
-    engine: Option<Engine>,
+    /// Boxed: it is large, and the frame of `observe` has room for each rig.
+    engine: Option<Box<Engine>>,
     store: Arc<GatedObjects>,
     /// Every line written that has to be archived, by group.
     written: Vec<(&'static str, String)>,
@@ -928,6 +923,8 @@ struct Rig {
     /// How much of `logs`, and of the count of refused ranges, a look has
     /// already told of.
     seen: (usize, u64),
+    /// Its files are [`CROWD`], and their batches end together.
+    crowd: bool,
     _capturing: tracing::subscriber::DefaultGuard,
     #[cfg(feature = "kafka")]
     topics: live::Topics,
@@ -997,6 +994,7 @@ impl Rig {
             written: Vec::new(),
             logs,
             seen: (0, 0),
+            crowd: false,
             _capturing,
             #[cfg(feature = "kafka")]
             topics,
@@ -1015,7 +1013,7 @@ impl Rig {
         .unwrap();
         engine.backend = self.store.clone();
         Box::pin(engine.recover()).await.unwrap();
-        self.engine = Some(engine);
+        self.engine = Some(Box::new(engine));
     }
 
     fn stop(&mut self) {
@@ -1084,8 +1082,10 @@ impl Rig {
     /// settled, or not at all; the last thing before it returns, every one of
     /// them has failed and been handed back.
     async fn fail_batches(&mut self, batches: usize, change: Option<Box<dyn FnOnce() + '_>>) {
-        assert_eq!(self.failed_rows().await, 0, "the first failure of the rig");
+        let failed = self.failed_rows().await;
         let before = self.rows().await.len();
+        // The gate of an earlier call is open, and the first one counts.
+        self.store.gates.lock().unwrap().clear();
         for _ in 0..batches {
             self.store.refuse_once("");
         }
@@ -1117,7 +1117,7 @@ impl Rig {
         .expect("the batches were not sealed and settled");
         assert_eq!(
             self.failed_rows().await,
-            batches,
+            failed + batches,
             "every batch of the pass failed"
         );
     }
@@ -1219,7 +1219,7 @@ impl Rig {
             let mut told = Told::ALL.iter().filter(|told| has(told.phrases()));
             if let Some(told) = told.next() {
                 heard.told.insert(*told);
-            } else if !has(ROUTINE) {
+            } else if !has(ROUTINE) && !(self.crowd && is_queue_for_the_ledger(line)) {
                 heard.other.push(line.clone());
             }
         }
@@ -1289,6 +1289,7 @@ impl Scenario {
             UnreadableAtHandBack
                 | DirectoryClosedAtHandBack
                 | CrowdUnreadableAtHandBack
+                | CommittedPastWhileUnreadable
                 | RotatedAndUnreadableAtStart
         )
     }
@@ -1333,7 +1334,7 @@ fn nth(n: usize) -> String {
 async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
     let tag = format!("{scenario:?}-{fault}");
     let none = |_: &mut VtopConfig| {};
-    const APP: &str = "app.log";
+    let two_lines = |cfg: &mut VtopConfig| cfg.batching.max_records = 2;
     match scenario {
         Scenario::RenamedWhileUploading | Scenario::RenamedToMatchedName => {
             let pattern = match scenario {
@@ -1366,6 +1367,7 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
         Scenario::CrowdRenamedAfterHandBack | Scenario::CrowdRenamedWhileStopped => {
             let stopped = scenario == Scenario::CrowdRenamedWhileStopped;
             let mut rig = Rig::new(source, &tag, &["app-*.log"], none).await;
+            rig.crowd = true;
             for n in 0..CROWD {
                 rig.write(&nth(n), "failed", 1).await;
             }
@@ -1383,11 +1385,7 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             if stopped {
                 rig.start().await;
             }
-            if source == Source::SyslogSpool {
-                return rig.outcome().await;
-            }
-            rig.settle().await;
-            rig.look().await.note(ONE_RUN)
+            rig.outcome().await
         }
         Scenario::UnreadableAtHandBack
         | Scenario::DirectoryClosedAtHandBack
@@ -1397,6 +1395,7 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
                 _ => 1,
             };
             let mut rig = Rig::new(source, &tag, &["app-*.log"], none).await;
+            rig.crowd = files == CROWD;
             for n in 0..files {
                 rig.write(&nth(n), "failed", 1).await;
             }
@@ -1416,6 +1415,22 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
                 rig.write(&nth(n), "later", 1).await;
             }
             rig.outcome().await
+        }
+        Scenario::CommittedPastWhileUnreadable => {
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| cfg.batching.max_records = 2).await;
+            Box::pin(rig.leave_behind(APP, "failed", 2, "above", fault)).await;
+            // That the file cannot be read meanwhile is said too.
+            let mut before = rig.heard();
+            before.other.retain(|l| !l.contains("skipping this cycle"));
+            rig.stop();
+            let_in(&rig.path(APP));
+            rig.start().await;
+            rig.write(APP, "new", 2).await;
+            let mut outcome = rig.outcome().await;
+            outcome.heard.refused += before.refused;
+            outcome.heard.told.append(&mut before.told);
+            outcome.heard.other.append(&mut before.other);
+            outcome
         }
         Scenario::RotatedAndUnreadableAtStart => {
             let mut rig = Rig::new(source, &tag, &[APP], none).await;
@@ -1543,74 +1558,9 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
         | Scenario::CopyOverALostRangeUnfinished => {
             let matched = scenario == Scenario::CopyOverALostRangeUnfinished;
             let pattern = if matched { "app.log*" } else { APP };
-            let mut rig = Rig::new(source, &tag, &[pattern], |cfg| {
-                cfg.batching.max_records = 2;
-            })
-            .await;
-            // The second batch is on the wire, and the last line waits for more
-            // until it has failed. A batch that is made before that is held
-            // back, and not committed. Each line is read by itself: a read of a
-            // whole file is one record.
-            let second = "app_log-b40-80";
-            let gate = rig.store.gate(second);
-            rig.store.refuse_once(second);
-            let deadline = Instant::now() + Duration::from_secs(60);
-            let groups = ["archived", "archived", "failed", "failed", "above"];
-            for (n, group) in groups.into_iter().enumerate() {
-                rig.write(APP, group, 1).await;
-                while rig.rows().await.len() < n.div_ceil(2)
-                    || rig.engine().pending.values().all(|b| b.is_empty()) != (n % 2 == 1)
-                {
-                    assert!(Instant::now() < deadline, "line {n} is not read");
-                    let _ = Box::pin(rig.engine().run_source(source.source_type(), false)).await;
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            }
-            if fault {
-                for _ in 0..1_000 {
-                    rig.store.refuse_once("app_log_1");
-                }
-                std::fs::copy(rig.path(APP), rig.path("app.log.1")).unwrap();
-                let file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(rig.path(APP))
-                    .unwrap();
-                file.set_len(0).unwrap();
-            }
-            gate.add_permits(1_000_000);
-            let failed = |row: &BatchRecord| {
-                matches!(row.state, BatchState::Failed | BatchState::ReplayRequired)
-            };
-            // Failed, and settled by the engine. The copy goes on failing.
-            let file = format!("{}|", rig.path(APP).display());
-            let of_the_file = |batch: &InFlight| batch.unit.contains(&file);
-            while !rig.rows().await.iter().any(failed)
-                || rig.engine().inflight.values().flatten().any(of_the_file)
-            {
-                assert!(Instant::now() < deadline, "the second batch has not failed");
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                let _ = Box::pin(rig.engine().run_source(source.source_type(), false)).await;
-            }
-            rig.settle().await;
-            let ends = |row: &BatchRecord| end_position(&row.progress_end);
-            let rows = rig.rows().await;
-            let committed = |row: &&BatchRecord| row.state == BatchState::SourceCommitted;
-            assert_eq!(rows.iter().filter(committed).map(ends).max(), Some(100));
-            if fault {
-                assert!(rig.lines_lost().await.contains(&"failed".to_owned()));
-            }
-            if scenario != Scenario::CopyOverALostRange {
-                rig.write(APP, "new", 2).await;
-                rig.settle().await;
-            }
-            rig.stop();
-            rig.store.refused.lock().unwrap().clear();
-            let paths = vec![rig.path("app.log*").to_string_lossy().into_owned()];
-            if let Some(spool) = &mut rig.cfg.sources.syslog_spool {
-                spool.paths = paths;
-            } else {
-                rig.cfg.sources.file.as_mut().unwrap().paths = paths;
-            }
+            let replaced = scenario != Scenario::CopyOverALostRange;
+            let mut rig = Rig::new(source, &tag, &[pattern], two_lines).await;
+            Box::pin(rig.lose_a_range(replaced, fault)).await;
             rig.start().await;
             if scenario == Scenario::CopyOverALostRange {
                 rig.write(APP, "new", 2).await;
@@ -1934,11 +1884,195 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             }
             rig.outcome().await
         }
-        Scenario::ReadErrorOnReRead | Scenario::SeekFails => unreachable!("no cell of it runs"),
+        Scenario::ReadErrorOnReRead => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "failed", 2).await;
+            let path = rig.path(APP);
+            rig.fail_batches(1, Some(Box::new(move || rotate(&path))))
+                .await;
+            if fault {
+                rig.files()
+                    .expect("a file source")
+                    .fail_rereads(1, Duration::ZERO);
+            }
+            rig.write(APP, "new", 2).await;
+            rig.outcome().await
+        }
+        Scenario::SeekFails => unreachable!("no cell of it runs"),
     }
 }
 
 impl Rig {
+    /// Keep no descriptor on a file, as one more than the source holds has it.
+    fn hold_no_file(&mut self) {
+        if let Some(files) = self.files() {
+            files.hold_at_most(0);
+        }
+    }
+
+    /// Descriptors are kept again, on what is read from now on.
+    fn make_room(&mut self) {
+        if let Some(files) = self.files() {
+            files.hold_at_most(8);
+        }
+    }
+
+    fn files(&mut self) -> Option<&mut FileSource> {
+        let files = self.engine().adapters.get_mut(&SourceType::File)?;
+        files.as_any_mut().downcast_mut::<FileSource>()
+    }
+
+    /// The first two lines of a file are archived, the next two fail while the
+    /// file is copied and truncated, and the last one is archived. The engine is
+    /// stopped, and its patterns match the copy from now on. `replaced` when new
+    /// lines of the file were archived before that. For batches of two lines.
+    async fn lose_a_range(&mut self, replaced: bool, fault: bool) {
+        let source_type = self.source.source_type();
+        let rig = self;
+        // The second batch is on the wire, and the last line waits for more
+        // until it has failed. A batch that is made before that is held
+        // back, and not committed. Each line is read by itself: a read of a
+        // whole file is one record.
+        let second = "app_log-b40-80";
+        let gate = rig.store.gate(second);
+        rig.store.refuse_once(second);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let groups = ["archived", "archived", "failed", "failed", "above"];
+        for (n, group) in groups.into_iter().enumerate() {
+            rig.write(APP, group, 1).await;
+            while rig.rows().await.len() < n.div_ceil(2)
+                || rig.engine().pending.values().all(|b| b.is_empty()) != (n % 2 == 1)
+            {
+                assert!(Instant::now() < deadline, "line {n} is not read");
+                let _ = Box::pin(rig.engine().run_source(source_type.clone(), false)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if fault {
+            for _ in 0..1_000 {
+                rig.store.refuse_once("app_log_1");
+            }
+            std::fs::copy(rig.path(APP), rig.path("app.log.1")).unwrap();
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(rig.path(APP))
+                .unwrap();
+            file.set_len(0).unwrap();
+        }
+        gate.add_permits(1_000_000);
+        let failed = |row: &BatchRecord| {
+            matches!(row.state, BatchState::Failed | BatchState::ReplayRequired)
+        };
+        // Failed, and settled by the engine. The copy goes on failing.
+        let file = format!("{}|", rig.path(APP).display());
+        let of_the_file = |batch: &InFlight| batch.unit.contains(&file);
+        while !rig.rows().await.iter().any(failed)
+            || rig.engine().inflight.values().flatten().any(of_the_file)
+        {
+            assert!(Instant::now() < deadline, "the second batch has not failed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = Box::pin(rig.engine().run_source(source_type.clone(), false)).await;
+        }
+        rig.settle().await;
+        let ends = |row: &BatchRecord| end_position(&row.progress_end);
+        let rows = rig.rows().await;
+        let committed = |row: &&BatchRecord| row.state == BatchState::SourceCommitted;
+        assert_eq!(rows.iter().filter(committed).map(ends).max(), Some(100));
+        if fault {
+            assert!(rig.lines_lost().await.contains(&"failed".to_owned()));
+        }
+        if replaced {
+            rig.write(APP, "new", 2).await;
+            rig.settle().await;
+        }
+        rig.stop();
+        rig.store.refused.lock().unwrap().clear();
+        let paths = vec![rig.path("app.log*").to_string_lossy().into_owned()];
+        if let Some(spool) = &mut rig.cfg.sources.syslog_spool {
+            spool.paths = paths;
+        } else {
+            rig.cfg.sources.file.as_mut().unwrap().paths = paths;
+        }
+    }
+
+    /// `lines` lines of `group` are a batch that fails while `name` cannot be
+    /// opened, and one line of `above`, read before that, is committed. The
+    /// file stays closed. `lines` is what the engine seals a batch at. Without
+    /// `fault` the file stays open.
+    async fn leave_behind(
+        &mut self,
+        name: &str,
+        group: &'static str,
+        lines: usize,
+        above: &'static str,
+        fault: bool,
+    ) {
+        self.hold_no_file();
+        let failed = self.failed_rows().await;
+        let gate = self.fail_next();
+        let rows = self.rows().await.len();
+        for _ in 0..lines {
+            self.write(name, group, 1).await;
+            self.pass_unforced().await;
+        }
+        assert_eq!(self.rows().await.len(), rows + 1, "{group}: one batch");
+        let closes = fault.then(|| self.path(name));
+        self.commit_past(name, above, failed, gate, closes).await;
+        if fault {
+            let lost = self.lines_lost().await;
+            assert!(lost.iter().any(|g| g == group), "{group} failed: {lost:?}");
+        }
+    }
+
+    /// The next put is refused, once the gate returned is opened.
+    fn fail_next(&mut self) -> Arc<tokio::sync::Semaphore> {
+        // The gate of an earlier call is open, and the first one counts.
+        self.store.gates.lock().unwrap().clear();
+        self.store.refuse_once("");
+        self.store.gate("")
+    }
+
+    async fn pass_unforced(&mut self) {
+        let source_type = self.source.source_type();
+        let _ = Box::pin(self.engine().run_source(source_type, false)).await;
+    }
+
+    /// Read one line of `above`, lock `closes`, let the batch that waits at
+    /// `gate` fail, one more than `failed`, and commit the line.
+    async fn commit_past(
+        &mut self,
+        name: &str,
+        above: &'static str,
+        failed: usize,
+        gate: Arc<tokio::sync::Semaphore>,
+        closes: Option<PathBuf>,
+    ) {
+        let rows = self.rows().await.len();
+        self.write(name, above, 1).await;
+        self.pass_unforced().await;
+        assert_eq!(self.rows().await.len(), rows, "{above}: buffered");
+        if let Some(path) = &closes {
+            lock_out(path);
+        }
+        gate.add_permits(1_000_000);
+        self.passes_until("the batch failed", |rows| {
+            let is_failed = |r: &&BatchRecord| {
+                matches!(r.state, BatchState::Failed | BatchState::ReplayRequired)
+            };
+            rows.iter().filter(is_failed).count() > failed
+        })
+        .await;
+        while self.engine().inflight.values().any(|q| !q.is_empty()) {
+            self.pass_unforced().await;
+        }
+        let source_type = self.source.source_type();
+        let _ = Box::pin(self.engine().run_source(source_type, true)).await;
+        if closes.is_some() {
+            let lost = self.lines_lost().await;
+            assert!(!lost.iter().any(|g| g == above), "{above}: {lost:?}");
+        }
+    }
+
     /// Unforced passes until the ledger's rows are as `done` wants them.
     async fn passes_until(&mut self, what: &str, done: impl Fn(&[BatchRecord]) -> bool) {
         let source_type = self.source.source_type();

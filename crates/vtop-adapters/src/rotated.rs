@@ -39,6 +39,7 @@
 //! their ranges are committed too. See `file_source::follow`.
 
 use crate::continuity::{self, Identity, Tail};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use vtop_core::types::ContentFingerprint;
@@ -155,15 +156,24 @@ impl HeldFile {
         self.touched = Instant::now();
     }
 
-    /// Whether this descriptor still reaches the file a range was read from.
-    pub fn proves(
+    /// Whether this descriptor still reaches the file a range was read from,
+    /// as [`proves`] tests it; an error when it does not answer.
+    pub fn judge(
         &self,
         content: &ContentFingerprint,
         size_when_read: u64,
         start: u64,
         tail: Option<&Tail>,
-    ) -> bool {
-        proves(&self.file, self.inode, content, size_when_read, start, tail)
+    ) -> std::io::Result<bool> {
+        continuity::judge(
+            &self.file,
+            &Identity {
+                inode: self.inode,
+                contents: &[content],
+                tails: tail.as_slice(),
+                min_len: size_when_read.max(start),
+            },
+        )
     }
 }
 
@@ -372,15 +382,8 @@ fn search(
     start: u64,
     tail: Option<&Tail>,
 ) -> Option<(PathBuf, std::fs::File)> {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
-    let dir = Path::new(path)
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // Inode numbers are per filesystem, and a rename never crosses one.
-    let dev = std::fs::metadata(dir).ok()?.dev();
-    candidates(dir, patterns, inode, dev)
+    named(path, patterns, inode)
+        .ok()?
         .into_iter()
         .find_map(|candidate| {
             let file = continuity::open_regular(&candidate).ok()?;
@@ -388,40 +391,109 @@ fn search(
         })
 }
 
-/// The paths [`search`] opens: the entries of `dir` and the files the
-/// source's `patterns` match that are regular files with the range's `inode`
-/// on `dir`'s filesystem (`dev`), each path once, the directory's own first.
-///
-/// [`proves`] makes the final decision; this keeps the search from opening
-/// anything else (a FIFO, a file of another inode, a file on another
-/// filesystem). Since `open_regular` stopped blocking on a FIFO (#938), an
-/// extra open no longer shows in what [`find`] returns, so this filter is
-/// tested on its own.
-#[cfg(unix)]
-fn candidates(dir: &std::path::Path, patterns: &[String], inode: u64, dev: u64) -> Vec<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-    let same_file = |md: &std::fs::Metadata| md.is_file() && md.ino() == inode && md.dev() == dev;
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.take(MAX_SCAN).flatten() {
-            if entry.metadata().is_ok_and(|md| same_file(&md)) {
-                candidates.push(entry.path());
-            }
+/// Where the file `inode` that was read at `path` may be now: the names in its
+/// directory and those the source's `patterns` match that are regular files of
+/// that inode. An error when the directory cannot be looked at.
+pub(crate) fn named(path: &str, patterns: &[String], inode: u64) -> std::io::Result<Vec<PathBuf>> {
+    Names::default().of(path, patterns, inode)
+}
+
+/// What [`named`] looks through: the entries of the directories asked about
+/// and the files the patterns match, listed at the first question. Kept for
+/// several questions, it is as old as that: a file can have been renamed since.
+#[derive(Debug, Default)]
+pub(crate) struct Names {
+    /// By device and inode.
+    dirs: HashMap<PathBuf, HashMap<(u64, u64), Vec<PathBuf>>>,
+    matched: Option<HashMap<(u64, u64), Vec<PathBuf>>>,
+}
+
+impl Names {
+    /// Whether nothing was listed yet.
+    pub(crate) fn is_unread(&self) -> bool {
+        self.dirs.is_empty() && self.matched.is_none()
+    }
+
+    pub(crate) fn of(
+        &mut self,
+        path: &str,
+        patterns: &[String],
+        inode: u64,
+    ) -> std::io::Result<Vec<PathBuf>> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            use std::path::Path;
+            let dir = Path::new(path)
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            // Inode numbers are per filesystem, and a rename never crosses one.
+            let dev = std::fs::metadata(dir)?.dev();
+            Ok(self.candidates(dir, patterns, inode, dev))
+        }
+        // Without inode numbers nothing can be the file.
+        #[cfg(not(unix))]
+        {
+            let _ = (path, patterns, inode);
+            Ok(Vec::new())
         }
     }
-    for pattern in patterns {
-        let Ok(matches) = glob::glob(pattern) else {
-            continue;
-        };
-        for found in matches.flatten() {
-            if std::fs::metadata(&found).is_ok_and(|md| same_file(&md))
-                && !candidates.contains(&found)
-            {
-                candidates.push(found);
+
+    /// The paths [`search`] opens: the entries of `dir` and the files the
+    /// source's `patterns` match that are regular files with the range's
+    /// `inode` on `dir`'s filesystem (`dev`), each path once, the directory's
+    /// own first.
+    ///
+    /// [`proves`] makes the final decision; this keeps the search from opening
+    /// anything else (a FIFO, a file of another inode, a file on another
+    /// filesystem). Since `open_regular` stopped blocking on a FIFO (#938), an
+    /// extra open no longer shows in what [`find`] returns, so this filter is
+    /// tested on its own.
+    #[cfg(unix)]
+    fn candidates(
+        &mut self,
+        dir: &std::path::Path,
+        patterns: &[String],
+        inode: u64,
+        dev: u64,
+    ) -> Vec<PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        if !self.dirs.contains_key(dir) {
+            let mut listed: HashMap<_, Vec<PathBuf>> = HashMap::new();
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.take(MAX_SCAN).flatten() {
+                    if let Some(md) = entry.metadata().ok().filter(std::fs::Metadata::is_file) {
+                        let of = listed.entry((md.dev(), md.ino())).or_default();
+                        of.push(entry.path());
+                    }
+                }
+            }
+            self.dirs.insert(dir.to_owned(), listed);
+        }
+        let matched = self.matched.get_or_insert_with(|| {
+            let mut listed: HashMap<_, Vec<PathBuf>> = HashMap::new();
+            for found in patterns.iter().filter_map(|p| glob::glob(p).ok()).flatten() {
+                let Ok(found) = found else { continue };
+                if let Some(md) = std::fs::metadata(&found).ok().filter(|md| md.is_file()) {
+                    let of = listed.entry((md.dev(), md.ino())).or_default();
+                    if !of.contains(&found) {
+                        of.push(found);
+                    }
+                }
+            }
+            listed
+        });
+        let of = &(dev, inode);
+        let in_dir = self.dirs.get(dir).and_then(|listed| listed.get(of));
+        let mut candidates = in_dir.cloned().unwrap_or_default();
+        for found in matched.get(of).into_iter().flatten() {
+            if !candidates.contains(found) {
+                candidates.push(found.clone());
             }
         }
+        candidates
     }
-    candidates
 }
 
 #[cfg(test)]
@@ -590,13 +662,13 @@ mod tests {
         let (rotated, inode, dev) = rotated_among_others(dir.path());
 
         assert_eq!(
-            candidates(dir.path(), &[], inode, dev),
+            Names::default().candidates(dir.path(), &[], inode, dev),
             vec![rotated],
             "only the rotated file: not the other file, the subdirectory or the FIFO"
         );
         // The device alone keeps out a file that has the inode and is regular.
         assert_eq!(
-            candidates(dir.path(), &[], inode, dev.wrapping_add(1)),
+            Names::default().candidates(dir.path(), &[], inode, dev.wrapping_add(1)),
             Vec::<PathBuf>::new(),
             "nothing is on another device"
         );
@@ -608,7 +680,7 @@ mod tests {
         let unused = inodes.iter().copied().max().unwrap().wrapping_add(1);
         assert!(!inodes.contains(&unused), "{unused} is an entry's inode");
         assert_eq!(
-            candidates(dir.path(), &[], unused, dev),
+            Names::default().candidates(dir.path(), &[], unused, dev),
             Vec::<PathBuf>::new(),
             "no entry has inode {unused}"
         );
@@ -622,7 +694,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (rotated, inode, dev) = rotated_among_others(dir.path());
         let patterns = [dir.path().join("*").to_string_lossy().into_owned()];
-        assert_eq!(candidates(dir.path(), &patterns, inode, dev), vec![rotated]);
+        assert_eq!(
+            Names::default().candidates(dir.path(), &patterns, inode, dev),
+            vec![rotated]
+        );
     }
 
     /// A file a pattern matches is a candidate only when it is the file.
@@ -644,7 +719,7 @@ mod tests {
         let dev = std::fs::metadata(&search).unwrap().dev();
         let patterns = [elsewhere.join("*").to_string_lossy().into_owned()];
         assert_eq!(
-            candidates(&search, &patterns, inode, dev),
+            Names::default().candidates(&search, &patterns, inode, dev),
             Vec::<PathBuf>::new()
         );
     }
@@ -665,7 +740,7 @@ mod tests {
         let dev = std::fs::metadata(dir.path()).unwrap().dev();
         let patterns = [old.join("*").to_string_lossy().into_owned()];
         assert_eq!(
-            candidates(dir.path(), &patterns, inode, dev),
+            Names::default().candidates(dir.path(), &patterns, inode, dev),
             vec![linked, moved]
         );
     }

@@ -8,15 +8,15 @@ use std::sync::Mutex;
 
 /// A source over files in a directory of its own, what its passes returned,
 /// and what of that is not committed.
-struct Run {
-    dir: tempfile::TempDir,
-    fs: FileSource,
-    max_records: usize,
-    reads: Vec<ReadResult>,
-    lines: Vec<String>,
+pub(super) struct Run {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) fs: FileSource,
+    pub(super) max_records: usize,
+    pub(super) reads: Vec<ReadResult>,
+    pub(super) lines: Vec<String>,
 }
 
-fn lines_of(read: &ReadResult) -> Vec<String> {
+pub(super) fn lines_of(read: &ReadResult) -> Vec<String> {
     let text = read.records.iter().map(|r| String::from_utf8_lossy(r));
     // A whole file is one record.
     text.flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
@@ -37,22 +37,22 @@ fn range(marker: &ProgressMarker) -> (String, Option<u64>, u64, u64) {
     (path.clone(), *inode, *start_byte, *end_byte)
 }
 
-fn append(path: &str, text: &str) {
+pub(super) fn append(path: &str, text: &str) {
     let mut options = std::fs::OpenOptions::new();
     let mut file = options.create(true).append(true).open(path).unwrap();
     file.write_all(text.as_bytes()).unwrap();
 }
 
-fn inode_at(path: &str) -> u64 {
+pub(super) fn inode_at(path: &str) -> u64 {
     inode_of(&std::fs::metadata(path).unwrap()).unwrap()
 }
 
 impl Run {
-    fn new(whole: bool, patterns: &[&str]) -> Self {
+    pub(super) fn new(whole: bool, patterns: &[&str]) -> Self {
         Self::with(whole, patterns, false)
     }
 
-    fn with(whole: bool, patterns: &[&str], delete: bool) -> Self {
+    pub(super) fn with(whole: bool, patterns: &[&str], delete: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let patterns = patterns
             .iter()
@@ -69,18 +69,18 @@ impl Run {
         }
     }
 
-    fn at(&self, name: &str) -> String {
+    pub(super) fn at(&self, name: &str) -> String {
         self.dir.path().join(name).display().to_string()
     }
 
     /// One pass as the engine makes it: a discovery, and a read of what it
     /// found. The lines it returned.
-    async fn pass(&mut self) -> Vec<String> {
+    pub(super) async fn pass(&mut self) -> Vec<String> {
         let sources = self.fs.discover_sources().await.unwrap();
         self.pass_over(&sources).await
     }
 
-    async fn pass_over(&mut self, sources: &[DiscoveredSource]) -> Vec<String> {
+    pub(super) async fn pass_over(&mut self, sources: &[DiscoveredSource]) -> Vec<String> {
         let report = self
             .fs
             .read_all_batch_candidates(sources, self.max_records, 1 << 20, Duration::ZERO)
@@ -98,14 +98,14 @@ impl Run {
         got
     }
 
-    async fn commit(&mut self) {
+    pub(super) async fn commit(&mut self) {
         for read in std::mem::take(&mut self.reads) {
             self.fs.commit_progress(&read.progress_end).await.unwrap();
         }
     }
 
     /// Read `text` at `path` and commit it.
-    async fn archived(&mut self, name: &str, text: &str) {
+    pub(super) async fn archived(&mut self, name: &str, text: &str) {
         std::fs::write(self.at(name), text).unwrap();
         self.pass().await;
         self.commit().await;
@@ -113,7 +113,7 @@ impl Run {
     }
 
     /// Pass and commit until three passes in a row return nothing.
-    async fn settle(&mut self) {
+    pub(super) async fn settle(&mut self) {
         let mut idle = 0;
         for _ in 0..100 {
             idle = if self.pass().await.is_empty() {
@@ -130,7 +130,7 @@ impl Run {
     }
 }
 
-const MODES: [(&str, bool); 2] = [("lines", false), ("whole files", true)];
+pub(super) const MODES: [(&str, bool); 2] = [("lines", false), ("whole files", true)];
 
 /// The fault: `app.log` is read and committed, gets two more lines, and is
 /// renamed to a name no pattern matches; a new `app.log` is started. The two

@@ -759,6 +759,7 @@ async fn ledger_batch(
     let now = chrono::Utc::now().to_rfc3339();
     store
         .save_batch_state(&vtop_state::BatchRecord {
+            resume: None,
             batch_id: id.into(),
             tenant: "default".into(),
             source_type: vtop_core::types::SourceType::Kafka,
@@ -1125,6 +1126,7 @@ async fn recovering_an_older_verified_batch_does_not_move_the_group_offset_back(
         let now = chrono::Utc::now().to_rfc3339();
         store
             .save_batch_state(&vtop_state::BatchRecord {
+                resume: None,
                 batch_id: "b-0-9".into(),
                 tenant: "default".into(),
                 source_type: SourceType::Kafka,
@@ -3428,6 +3430,7 @@ async fn a_held_back_kafka_range_is_settled_without_a_restart_and_never_moves_th
         let now = chrono::Utc::now().to_rfc3339();
         store
             .save_batch_state(&vtop_state::BatchRecord {
+                resume: None,
                 batch_id: "b-10-19".into(),
                 tenant: "default".into(),
                 source_type: SourceType::Kafka,
