@@ -250,7 +250,7 @@ engine's `/metrics` over the pilot; see [Metrics and alerts](monitoring.md).
 | Batches committed on a size-only check | | `sum(increase(vtop_verification_backend_limited_total[<D>d]))`. Expected `0`. |
 | Records lost to source retention | | `sum(increase(vtop_retention_lost_records_total[<D>d]))`. |
 | Ranges a source refused to hand back | | `sum(increase(vtop_source_replay_refused_total[<D>d]))`. |
-| Batches failed, and replays | | `sum(increase(vtop_failed_total[<D>d]))` and `sum(increase(vtop_replay_required_total[<D>d]))`. |
+| Batches failed, and replays | | `sum(increase(vtop_failed_total[<D>d]))`, `sum(increase(vtop_batch_errors_total[<D>d]))` and `sum(increase(vtop_replay_required_total[<D>d]))`. |
 | Ranges recovery held, by reason | | `sum by (reason) (increase(vtop_recovery_held_total[<D>d]))`. |
 | Source read errors | | `sum(increase(vtop_source_read_errors_total[<D>d]))`. |
 | Manifest MAC checks not `ok` | | `sum by (result) (increase(vtop_manifest_authentications_total{result!="ok"}[<D>d]))`. |

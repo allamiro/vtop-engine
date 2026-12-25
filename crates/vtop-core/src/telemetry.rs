@@ -247,6 +247,11 @@ pub struct Metrics {
     /// sustained rate means work is being repeated.
     pub replay_required_total: IntCounterVec,
     pub failed_total: IntCounterVec,
+    /// Batches that ended in an error before they were VERIFIED and are not
+    /// `FAILED`: whether the store holds them is not known, or the ledger did
+    /// not take a write. Their ranges are read again like those of a failed
+    /// batch. No batch is in this counter and in `failed_total`.
+    pub batch_errors_total: IntCounterVec,
 
     /// VERIFIED batches whose stored manifest recovery found to be from a
     /// newer release than this engine reads (#671): left VERIFIED for an
@@ -625,6 +630,11 @@ impl Metrics {
             "Batches that reached the FAILED state",
             labels3(),
         )?;
+        let batch_errors_total = cv(
+            "batch_errors_total",
+            "Batches that ended in an error before they were VERIFIED without reaching the FAILED state: the store did not answer or refused the request that verifies them, or the ledger did not take a write. Their ranges are read again. The ERROR line \"batch ended in an error before it was VERIFIED\" names each",
+            labels3(),
+        )?;
         let records_total = cv(
             "records_total",
             "Telemetry records archived; derive records/sec with rate() in PromQL",
@@ -828,6 +838,7 @@ impl Metrics {
             object_lock_checks_total,
             replay_required_total,
             failed_total,
+            batch_errors_total,
             recovery_unsupported_manifest_total,
             recovery_held_total,
             recovery_rewinds_lowered_total,

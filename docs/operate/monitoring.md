@@ -51,6 +51,7 @@ These carry the commit rule:
 | `vtop_source_read_errors_total` | A source that cannot be read. |
 | `vtop_last_cycle_timestamp_seconds` | When the engine last finished a pass over its sources. It stands still while one source blocks it. |
 | `vtop_replay_required_total`, `vtop_failed_total` | Work repeated, batches failed. |
+| `vtop_batch_errors_total` | Batches that ended in an error before they were verified without becoming `failed`: the store did not answer or refused the request that verifies them, or the ledger did not take a write. Their ranges are read again. A batch is counted here or in `vtop_failed_total`, not in both. |
 | `vtop_stage_duration_seconds{stage}`, `vtop_batch_duration_seconds` | Where time goes, per stage and end to end. |
 | `vtop_upload_throttled_total`, `vtop_upload_width` | The object store asking for less concurrency, and the width in flight. |
 | `vtop_sealed_batches_in_flight` | Batches sealed and not yet settled: uploading, verifying, or verified and waiting for a batch sealed before them to settle. It stays at or below the upload width plus the windows one pass seals; pinned there while `vtop_commits_total` stops rising is a store that does not answer. |
@@ -79,8 +80,8 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 | [VtopNoCommits](runbooks.md#vtopnocommits) | page | No commit for 30 minutes while `vtop_inflight_batches` shows data waiting |
 | [VtopEngineDown](runbooks.md#vtopenginedown) | page | `up` of the job `vtop-engine` is 0 for 10 minutes. Set the job's name to yours. It does not see a target that service discovery no longer lists |
 | [VtopEngineNotCycling](runbooks.md#vtopenginenotcycling) | page | `vtop_last_cycle_timestamp_seconds` over 30 minutes old, with no commit in 30 minutes, held for 15: a source blocks the engine, or it ends at each start |
-| [VtopStreamNotCommitting](runbooks.md#vtopstreamnotcommitting) | page | `vtop_failed_total` of a stream rises in every 10 minutes for 30 minutes, and the stream commits nothing |
-| [VtopBatchesKeepFailing](runbooks.md#vtopbatcheskeepfailing) | ticket | `vtop_failed_total` of a stream rises in every 10 minutes for 2 hours, also when the stream commits |
+| [VtopStreamNotCommitting](runbooks.md#vtopstreamnotcommitting) | page | `vtop_failed_total` or `vtop_batch_errors_total` of a stream rises in every 10 minutes for 30 minutes, and the stream commits nothing |
+| [VtopBatchesKeepFailing](runbooks.md#vtopbatcheskeepfailing) | ticket | `vtop_failed_total` or `vtop_batch_errors_total` of a stream rises in every 10 minutes for 2 hours, also when the stream commits |
 | [VtopReplayRateSpike](runbooks.md#vtopreplayratespike) | ticket | `vtop_replay_required_total` above 0.01/s and above three times its 6-hour rate |
 | [VtopSourceLagGrowing](runbooks.md#vtopsourcelaggrowing) | ticket | `kafka_consumergroup_lag` (kafka-exporter) rising for 30 minutes |
 | [VtopSizeOnlyVerification](runbooks.md#vtopsizeonlyverification) | ticket | `vtop_verification_mode{mode="size_only"} == 1` |

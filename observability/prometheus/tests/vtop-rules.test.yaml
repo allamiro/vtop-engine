@@ -287,7 +287,7 @@ tests:
         format: jsonl
       exp_annotations:
         summary: 'other/file/jsonl on engine-1:9090 has only failed batches for 30 minutes'
-        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" of the stream: a bucket, key or prefix that only this stream uses is the usual cause.'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" and "batch ended in an error before it was VERIFIED" of the stream: a bucket, key or prefix that only this stream uses, or a permission it lacks there, is the usual cause.'
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
   - eval_time: 500m
     alertname: VtopStreamNotCommitting
@@ -301,7 +301,7 @@ tests:
         format: jsonl
       exp_annotations:
         summary: 'other/file/jsonl on engine-1:9090 has only failed batches for 30 minutes'
-        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" of the stream: a bucket, key or prefix that only this stream uses is the usual cause.'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" and "batch ended in an error before it was VERIFIED" of the stream: a bucket, key or prefix that only this stream uses, or a permission it lacks there, is the usual cause.'
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
 - name: 'VtopStreamNotCommitting: fires for a stream with no commit since the start'
   interval: 1m
@@ -321,7 +321,7 @@ tests:
         format: jsonl
       exp_annotations:
         summary: 'default/file/jsonl on engine-1:9090 has only failed batches for 30 minutes'
-        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" of the stream: a bucket, key or prefix that only this stream uses is the usual cause.'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" and "batch ended in an error before it was VERIFIED" of the stream: a bucket, key or prefix that only this stream uses, or a permission it lacks there, is the usual cause.'
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
 - name: 'VtopStreamNotCommitting: quiet for a stream that also commits, and for failures that end after 15 minutes'
   interval: 1m
@@ -351,6 +351,101 @@ tests:
   - eval_time: 35m
     alertname: VtopStreamNotCommitting
     exp_alerts: []
+# Without s3:GetObject the store takes the object and refuses the request that
+# verifies it. The batch does not become FAILED, so vtop_failed_total is absent.
+- name: 'VtopStreamNotCommitting: fires without s3:GetObject, where no batch becomes FAILED, beside a stream that commits'
+  interval: 1m
+  input_series:
+  - series: vtop_batch_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="other",source_type="kafka",format="jsonl"}
+    values: '0+1x130'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-1:9090",tenant="other",source_type="kafka",format="jsonl"}
+    values: '0x130'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x130'
+  alert_rule_test:
+  - eval_time: 25m
+    alertname: VtopStreamNotCommitting
+    exp_alerts: []
+  - eval_time: 45m
+    alertname: VtopStreamNotCommitting
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: other
+        source_type: kafka
+        format: jsonl
+      exp_annotations:
+        summary: 'other/kafka/jsonl on engine-1:9090 has only failed batches for 30 minutes'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" and "batch ended in an error before it was VERIFIED" of the stream: a bucket, key or prefix that only this stream uses, or a permission it lacks there, is the usual cause.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
+  - eval_time: 110m
+    alertname: VtopBatchesKeepFailing
+    exp_alerts: []
+  - eval_time: 125m
+    alertname: VtopBatchesKeepFailing
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: other
+        source_type: kafka
+        format: jsonl
+      exp_annotations:
+        summary: 'Batches of other/kafka/jsonl on engine-1:9090 have kept failing for 2 hours'
+        description: 'A batch failed in every 10 minutes for 2 hours. It can be one file or partition that fails every time, and what follows it there is not archived. Read the ERROR lines "batch failed" and "batch ended in an error before it was VERIFIED": the same source in each of them is the one to look at.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopbatcheskeepfailing
+- name: 'VtopStreamNotCommitting: goes on when the permission is given and the batches then fail for another reason'
+  interval: 1m
+  input_series:
+  - series: vtop_batch_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x20 20x60'
+  - series: vtop_failed_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0x20 0+1x60'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0x80'
+  alert_rule_test:
+  - eval_time: 45m
+    alertname: VtopStreamNotCommitting
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+      exp_annotations:
+        summary: 'default/file/jsonl on engine-1:9090 has only failed batches for 30 minutes'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" and "batch ended in an error before it was VERIFIED" of the stream: a bucket, key or prefix that only this stream uses, or a permission it lacks there, is the usual cause.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
+- name: 'VtopStreamNotCommitting: ends when the permission is given and the stream commits'
+  interval: 1m
+  input_series:
+  - series: vtop_batch_errors_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0+1x40 40x40'
+  - series: vtop_commits_total{job="vtop-engine",instance="engine-1:9090",tenant="default",source_type="file",format="jsonl"}
+    values: '0x40 0+1x40'
+  alert_rule_test:
+  - eval_time: 39m
+    alertname: VtopStreamNotCommitting
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+        tenant: default
+        source_type: file
+        format: jsonl
+      exp_annotations:
+        summary: 'default/file/jsonl on engine-1:9090 has only failed batches for 30 minutes'
+        description: 'Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines "batch failed" and "batch ended in an error before it was VERIFIED" of the stream: a bucket, key or prefix that only this stream uses, or a permission it lacks there, is the usual cause.'
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting
+  - eval_time: 45m
+    alertname: VtopStreamNotCommitting
+    exp_alerts: []
 - name: 'VtopBatchesKeepFailing: fires after 2 hours of failures beside commits of the same stream, and not before'
   interval: 1m
   input_series:
@@ -374,7 +469,7 @@ tests:
         format: jsonl
       exp_annotations:
         summary: 'Batches of default/file/jsonl on engine-1:9090 have kept failing for 2 hours'
-        description: 'A batch failed in every 10 minutes for 2 hours. It can be one file or partition that fails every time, and what follows it there is not archived. Read the ERROR lines "batch failed": the same source in each of them is the one to look at.'
+        description: 'A batch failed in every 10 minutes for 2 hours. It can be one file or partition that fails every time, and what follows it there is not archived. Read the ERROR lines "batch failed" and "batch ended in an error before it was VERIFIED": the same source in each of them is the one to look at.'
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopbatcheskeepfailing
 - name: 'VtopBatchesKeepFailing: quiet when failures stop for a while'
   interval: 1m

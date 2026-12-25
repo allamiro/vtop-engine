@@ -963,18 +963,25 @@ impl<'a> Pipeline<'a> {
         read: &ReadResult,
         stream: Option<&StreamConfig>,
     ) -> vtop_core::types::TelemetryFormat {
-        match stream.map(|s| s.format.clone()) {
-            Some(f) => f,
-            None => {
-                let detected = vtop_core::detect::detect_batch(&read.records);
-                tracing::info!(
-                    source = %source.source_name,
-                    format = %detected,
-                    "format_detected"
-                );
-                detected
-            }
+        let format = Self::format_of(read, stream);
+        if stream.is_none() {
+            tracing::info!(
+                source = %source.source_name,
+                format = %format,
+                "format_detected"
+            );
         }
+        format
+    }
+
+    fn format_of(
+        read: &ReadResult,
+        stream: Option<&StreamConfig>,
+    ) -> vtop_core::types::TelemetryFormat {
+        stream.map_or_else(
+            || vtop_core::detect::detect_batch(&read.records),
+            |s| s.format.clone(),
+        )
     }
 
     /// The ledger row a window is born with: BATCHING, over the range it
@@ -3705,6 +3712,9 @@ struct InFlight {
     /// The id its ledger row was written under when it was queued, for the
     /// line that names it if it ends in an error.
     batch_id: Option<String>,
+    /// Its tenant and format, for the counter of batches that end in an error.
+    tenant: String,
+    format: &'static str,
     /// The window's uncompressed bytes, held in memory until it settles.
     bytes: usize,
     /// A window of the same unit sealed BEFORE this one did not reach
@@ -5842,11 +5852,15 @@ impl Engine {
                 });
                 let bytes = read.records.iter().map(Vec::len).sum();
                 let unit = unit_key(&window.start);
+                let tenant = owned.pipeline().window_tenant(stream.as_ref());
+                let format_of = |read| Pipeline::format_of(read, stream.as_ref()).extension();
                 if unrecorded_units.contains(&unit) {
                     queue.push_back(InFlight {
                         unit,
                         window,
                         batch_id: None,
+                        tenant,
+                        format: format_of(&read),
                         bytes,
                         superseded: false,
                         not_read_again: false,
@@ -5877,6 +5891,8 @@ impl Engine {
                             unit: unit_key(&window.start),
                             window,
                             batch_id: None,
+                            tenant,
+                            format: format_of(&read),
                             bytes,
                             superseded: false,
                             not_read_again: false,
@@ -5888,6 +5904,10 @@ impl Engine {
                     }
                 };
                 let batch_id = recorded.as_ref().map(|row| row.batch_id.clone());
+                let format = match &recorded {
+                    Some(row) => row.format.extension(),
+                    None => format_of(&read),
+                };
                 let owned = owned.clone();
                 let slots = Arc::clone(&self.upload_slots);
                 let slot_debt = Arc::clone(&self.upload_slots_debt);
@@ -5917,6 +5937,8 @@ impl Engine {
                     unit: unit_key(&window.start),
                     window,
                     batch_id,
+                    tenant,
+                    format,
                     bytes,
                     superseded: false,
                     not_read_again: false,
@@ -6215,6 +6237,13 @@ impl Engine {
             if let Some(Err(e)) = &queue[i].result {
                 // The pass returns the first error only, and without the batch
                 // it belongs to. A batch that is `FAILED` has said so itself.
+                if let Some(mx) = telemetry::metrics() {
+                    let entry = &queue[i];
+                    let l = [entry.tenant.as_str(), source_type.as_str(), entry.format];
+                    mx.batch_errors_total.with_label_values(&l).inc();
+                    // At 0 until the stream commits, as for a `FAILED` batch.
+                    let _ = mx.commits_total.with_label_values(&l);
+                }
                 let batch_id = queue[i].batch_id.as_deref();
                 let (source, range) = (window.source(), window.range());
                 let error = crate::batch_list::redact_error(&e.to_string());
@@ -12600,6 +12629,8 @@ mod tests {
                         above_replay: false,
                     }),
                     batch_id: None,
+                    tenant: "default".into(),
+                    format: "log",
                     bytes: 0,
                     superseded: false,
                     not_read_again: false,
@@ -21143,6 +21174,29 @@ mod tests {
         fn refused(&self) -> u64 {
             refused_replays(&self.tenant, self.source_type.as_str())
         }
+
+        /// The value of `vtop_<name>` for this tenant and source type, if the
+        /// series is there. All its records have one format.
+        fn counted(&self, name: &str) -> Option<u64> {
+            let mx = telemetry::init().unwrap();
+            let wanted = [
+                ("tenant", self.tenant.as_str()),
+                ("source_type", self.source_type.as_str()),
+            ];
+            mx.registry
+                .gather()
+                .iter()
+                .filter(|family| family.name() == format!("vtop_{name}"))
+                .flat_map(|family| family.get_metric().iter())
+                .find(|metric| {
+                    let has = |(name, value): &(&str, &str)| {
+                        let mut labels = metric.get_label().iter();
+                        labels.any(|l| l.name() == *name && l.value() == *value)
+                    };
+                    wanted.iter().all(has)
+                })
+                .map(|metric| metric.get_counter().get_value() as u64)
+        }
     }
 
     /// The `range` of each ERROR line that contains `phrase`.
@@ -21172,6 +21226,8 @@ mod tests {
                 ScriptedEngine::new(dir.path(), "failed-line", source_type, false, 1).await;
             scripted.next_pass_reads(&[(0, 9)]);
             scripted.pass_until(BatchState::Failed, 1).await;
+            assert_eq!(scripted.counted("failed_total"), Some(1), "{name}");
+            assert_eq!(scripted.counted("batch_errors_total"), None, "{name}");
             let line = logs.line("batch failed");
             for part in [
                 "ERROR",
@@ -21207,6 +21263,9 @@ mod tests {
             let phrase = "batch ended in an error before it was VERIFIED";
             assert_eq!(ranges_named(&logs, phrase), ranges, "{name}: each, once");
             assert!(ranges_named(&logs, "batch failed").is_empty(), "{name}");
+            assert_eq!(scripted.counted("batch_errors_total"), Some(2), "{name}");
+            assert_eq!(scripted.counted("failed_total"), None, "{name}");
+            assert_eq!(scripted.counted("commits_total"), Some(0), "{name}");
             let lines = logs.lines();
             for row in scripted.engine.store.list_batches().await.unwrap() {
                 let line = lines
@@ -21247,6 +21306,7 @@ mod tests {
 
             let phrase = "batch ended in an error before it was VERIFIED";
             assert_eq!(ranges_named(&logs, phrase).len(), 100, "{name}");
+            assert_eq!(scripted.counted("batch_errors_total"), Some(150), "{name}");
             let rest = logs.line("more batches ended in an error");
             for part in ["ERROR", "unnamed=50", &format!("source_type=\"{name}\"")] {
                 assert!(rest.contains(part), "{part:?} in {rest}");
@@ -21312,6 +21372,8 @@ mod tests {
                 assert!(line.contains(part), "{name}: {part:?} in {line}");
             }
             assert!(ranges_named(&logs, "batch failed").is_empty(), "{name}");
+            assert_eq!(scripted.counted("batch_errors_total"), Some(1), "{name}");
+            assert_eq!(scripted.counted("failed_total"), None, "{name}");
         }
     }
 

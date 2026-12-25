@@ -185,9 +185,11 @@ groups:
       # whole engine, and VtopReplayRateSpike at a change of the rate, so a
       # stream that always fails is quiet in both after about two hours. A
       # failed batch is tried again within a minute or so.
+      # vtop_batch_errors_total has the batches that end in an error without
+      # becoming FAILED, such as those the store does not let the engine verify.
       - alert: VtopStreamNotCommitting
         expr: |
-          increase(vtop_failed_total[10m]) > 0
+          (increase(vtop_failed_total[10m]) > 0 or increase(vtop_batch_errors_total[10m]) > 0)
           unless on (job, instance, tenant, source_type, format)
           increase(vtop_commits_total[10m]) > 0
         for: 30m
@@ -195,20 +197,20 @@ groups:
           severity: page
         annotations:
           summary: "{{ $labels.tenant }}/{{ $labels.source_type }}/{{ $labels.format }} on {{ $labels.instance }} has only failed batches for 30 minutes"
-          description: "Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines \"batch failed\" of the stream: a bucket, key or prefix that only this stream uses is the usual cause."
+          description: "Batches of this stream fail and none commits, while other streams may be fine. Nothing of it is archived, and its source goes on rotating or expiring. Read the ERROR lines \"batch failed\" and \"batch ended in an error before it was VERIFIED\" of the stream: a bucket, key or prefix that only this stream uses, or a permission it lacks there, is the usual cause."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopstreamnotcommitting"
 
       # The same inside one stream: a file or partition that fails for ever
       # beside others that commit.
       - alert: VtopBatchesKeepFailing
         expr: |
-          increase(vtop_failed_total[10m]) > 0
+          increase(vtop_failed_total[10m]) > 0 or increase(vtop_batch_errors_total[10m]) > 0
         for: 2h
         labels:
           severity: ticket
         annotations:
           summary: "Batches of {{ $labels.tenant }}/{{ $labels.source_type }}/{{ $labels.format }} on {{ $labels.instance }} have kept failing for 2 hours"
-          description: "A batch failed in every 10 minutes for 2 hours. It can be one file or partition that fails every time, and what follows it there is not archived. Read the ERROR lines \"batch failed\": the same source in each of them is the one to look at."
+          description: "A batch failed in every 10 minutes for 2 hours. It can be one file or partition that fails every time, and what follows it there is not archived. Read the ERROR lines \"batch failed\" and \"batch ended in an error before it was VERIFIED\": the same source in each of them is the one to look at."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopbatcheskeepfailing"
 
       # Batches marked REPLAY_REQUIRED and re-read from source, well above

@@ -2,6 +2,7 @@
 vtop_audit_events_total counter action,outcome
 vtop_audit_write_failures_total counter sink
 vtop_batch_duration_seconds histogram format,source_type,tenant
+vtop_batch_errors_total counter format,source_type,tenant
 vtop_batches_total counter format,source_type,state,tenant
 vtop_bucket_versioning_paused gauge
 vtop_bucket_versioning_paused_batches_total counter format,source_type,tenant

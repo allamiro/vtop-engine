@@ -83,6 +83,7 @@ fn populated() -> String {
         .with_label_values(&[l[0], l[1]])
         .inc_by(0);
     m.failed_total.with_label_values(&l).inc_by(0);
+    m.batch_errors_total.with_label_values(&l).inc_by(0);
     m.records_total.with_label_values(&l).inc_by(10);
     m.bytes_in_total.with_label_values(&l).inc_by(100);
     m.bytes_out_total.with_label_values(&l).inc_by(30);
