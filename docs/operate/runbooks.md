@@ -483,7 +483,9 @@ all of them. Usual reasons:
   search is named and counted, also one that holds no `app.log`: the engine cannot
   know. So is a link that points to itself, or to a single file below a closed
   directory: the engine cannot know what is behind it;
-- a mount that is gone, or a disk with read errors;
+- a mount that is gone, or a disk with read errors (the lines before a place
+  that cannot be read are archived; not those of a file read whole, or of a
+  range that failed before and is read again to its end);
 - one record longer than `batching.max_bytes`, or, in whole-file mode, a file
   over it;
 - a Kafka cluster that cannot be reached, an access rule that refuses the topic or
