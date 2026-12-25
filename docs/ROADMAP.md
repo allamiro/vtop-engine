@@ -2635,6 +2635,18 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **Nothing to configure.** With more than 64 new files, or one that changes
     during the start, every row is held as before. The engine says so at INFO
     (`recognition_reads_every_row`).
+- **A local archive whose disk is not mounted is not written into.** With
+  `backend: localfs` the engine archived into the empty mount point,
+  committed, and with `delete_after_commit` deleted the source file. Now it
+  keeps a file `.vtop-archive` in the bucket's directory, and writes nothing
+  while that file is missing.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **The first start puts the file into an existing archive**, once it finds
+    one of the newest 100 objects of the ledger there. If they were all moved
+    away, the engine does not start and says what to do:
+    `touch <local_path>/<bucket>/.vtop-archive`.
+  - **Nothing to configure.** An older engine ignores the file.
 
 ---
 

@@ -1212,6 +1212,22 @@ pub trait UploadBackend: Send + Sync {
         Ok(())
     }
 
+    /// Whether `bucket` is known to be the place this backend archives to.
+    /// `false`: it cannot be told from an empty stand-in, and
+    /// [`UploadBackend::mark_bucket`] decides before anything is written. An
+    /// error: it was, and is not now. Only `localfs` has such a doubt: a path
+    /// is still a directory when its disk is not mounted.
+    async fn is_marked(&self, _bucket: &str) -> Result<bool, VtopError> {
+        Ok(true)
+    }
+
+    /// Mark `bucket` as the place this backend archives to. `archived` names
+    /// the newest objects the ledger has there: if there are some and none of
+    /// them is found, the bucket is refused.
+    async fn mark_bucket(&self, _bucket: &str, _archived: &[String]) -> Result<(), VtopError> {
+        Ok(())
+    }
+
     fn backend_name(&self) -> &'static str;
 
     fn supports_checksum_verification(&self) -> bool;

@@ -537,6 +537,12 @@ pub(crate) mod wrap {
         async fn ensure_bucket(&self, bucket: &str) -> Result<(), VtopError> {
             self.0.ensure_bucket(bucket).await
         }
+        async fn is_marked(&self, bucket: &str) -> Result<bool, VtopError> {
+            self.0.is_marked(bucket).await
+        }
+        async fn mark_bucket(&self, bucket: &str, archived: &[String]) -> Result<(), VtopError> {
+            self.0.mark_bucket(bucket, archived).await
+        }
         fn backend_name(&self) -> &'static str {
             self.0.backend_name()
         }

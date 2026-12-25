@@ -17,6 +17,7 @@ entrypoint or the chart prints. Build and library-loading errors are on
 | `kafka.bootstrap_servers must not be empty when kafka is enabled` | List at least one broker. |
 | `upload.command_binary must be an explicit absolute path for the ... backend` | The `awscli`, `s3cmd` and `minio` backends never search PATH. Give the client's absolute path. |
 | `localfs backend requires upload.local_path` | Set `upload.local_path`. |
+| `... holds none of the last ... objects that the ledger says were archived there, and no marker file .vtop-archive` | The disk or share under `upload.local_path` is probably not mounted: mount it. For a new disk, see [A local archive on its own disk](../configure/reference.md#a-local-archive-on-its-own-disk). |
 | `stream "...": checksum.algorithm is none but upload.require_strong_verification is true` | A stream cannot lower the global verification floor. Use `sha256` or `blake3` for that stream. |
 | `vtop-engine: /data/work is not writable by uid 10001; fix the volume ownership` | Container image only. The data volume is owned by root; see [Container image](../install/container.md#run-the-engine). |
 
