@@ -26,7 +26,9 @@ const SAVES: [u64; 2] = [5, 9];
 /// Returns the acknowledged floors — the saves whose fsync completed.
 fn run_workload(env: &Env) -> Vec<u64> {
     let mut acked = Vec::new();
-    let mut file = CommittedFloorFile::open_in(env, FLOOR_PATH);
+    let Ok(mut file) = CommittedFloorFile::open_in(env, FLOOR_PATH) else {
+        return acked;
+    };
     for floor in SAVES {
         if file.save(floor).is_err() {
             return acked;
@@ -71,7 +73,7 @@ fn a_floor_write_interrupted_at_every_boundary_reads_as_old_value_or_absent_neve
         assert!(sim.has_crashed(), "{context}");
         sim.reboot();
 
-        let recovered = CommittedFloorFile::open_in(&env, FLOOR_PATH);
+        let recovered = CommittedFloorFile::open_in(&env, FLOOR_PATH).unwrap();
         assert_eq!(
             recovered.floor(),
             acked.last().copied().unwrap_or(0),
@@ -86,7 +88,9 @@ fn a_floor_write_interrupted_at_every_boundary_reads_as_old_value_or_absent_neve
         file.save(next)
             .unwrap_or_else(|error| panic!("saving after recovery must work ({context}): {error}"));
         assert_eq!(
-            CommittedFloorFile::open_in(&env, FLOOR_PATH).floor(),
+            CommittedFloorFile::open_in(&env, FLOOR_PATH)
+                .unwrap()
+                .floor(),
             next,
             "the post-recovery save must be durable ({context})"
         );
@@ -117,7 +121,9 @@ fn a_floor_write_interrupted_at_every_boundary_reads_as_old_value_or_absent_neve
             assert!(sim.has_crashed(), "{context}");
             sim.reboot();
 
-            let floor = CommittedFloorFile::open_in(&env, FLOOR_PATH).floor();
+            let floor = CommittedFloorFile::open_in(&env, FLOOR_PATH)
+                .unwrap()
+                .floor();
             assert_floor_was_actually_saved(floor, &context);
             assert!(
                 floor >= acked.last().copied().unwrap_or(0),

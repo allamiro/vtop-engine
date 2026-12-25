@@ -156,16 +156,16 @@ impl StartupCatalog {
                 // Validated here so a caller reading only the catalog knows
                 // whether the marker can be acted on, but never acted on
                 // here: discovery is read-only, and finishing a truncation
-                // deletes segments.
-                let decoded = env
+                // deletes segments. A failed read is an error and no
+                // quarantine: it does not say that the marker is damaged.
+                let bytes = env
                     .storage
                     .read(&entry.path)
                     .map_err(|source| LogError::Io {
                         path: entry.path.clone(),
                         source,
-                    })
-                    .and_then(|bytes| TruncateIntent::decode(&bytes));
-                match decoded {
+                    })?;
+                match TruncateIntent::decode(&bytes) {
                     Ok(_) => truncate_intent = Some(entry.path),
                     Err(error) => quarantined.push(QuarantinedArtifacts {
                         paths: vec![entry.path],
@@ -176,15 +176,14 @@ impl StartupCatalog {
             }
             if classification.kind == ArtifactKind::RetentionIntent {
                 // Same read-only validation as the truncation marker above.
-                let decoded = env
+                let bytes = env
                     .storage
                     .read(&entry.path)
                     .map_err(|source| LogError::Io {
                         path: entry.path.clone(),
                         source,
-                    })
-                    .and_then(|bytes| RetentionIntent::decode(&bytes));
-                match decoded {
+                    })?;
+                match RetentionIntent::decode(&bytes) {
                     Ok(_) => retention_intent = Some(entry.path),
                     Err(error) => quarantined.push(QuarantinedArtifacts {
                         paths: vec![entry.path],
