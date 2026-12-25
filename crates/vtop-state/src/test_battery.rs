@@ -83,6 +83,7 @@ pub async fn run_all(store: &dyn StateStore) {
     max_committed_end_bytes_aggregates_in_store(store).await;
     committed_cursors_never_mix_the_offsets_of_two_files(store).await;
     committed_cursors_carry_the_newest_rows_content_fingerprint(store).await;
+    committed_cursors_tell_a_read_beside_a_failed_window(store).await;
     committed_cursors_carry_the_newest_rows_prefix_digest(store).await;
     committed_kafka_offsets_of_rows_with_no_topic_id_are_the_newest_row_of_each_partition_and_group(
         store,
@@ -2104,6 +2105,104 @@ async fn committed_cursors_carry_the_newest_rows_prefix_digest(store: &dyn State
     }
 }
 
+/// The cursor of a file says when a window of it that failed ends where the
+/// newest committed row's last read began or ended: that read stopped at a
+/// recorded end, or went on after one, and not at the end of the file.
+async fn committed_cursors_tell_a_read_beside_a_failed_window(store: &dyn StateStore) {
+    let file = |path: &str, inode: u64, start: u64, end: u64| ProgressMarker::File {
+        path: path.into(),
+        inode: Some(inode),
+        start_byte: start,
+        end_byte: end,
+        file_size: 100,
+        mtime: String::new(),
+        ctime: None,
+        content_fingerprint: None,
+        tail_fingerprint: None,
+        prefix_digest: None,
+    };
+    let p = BatchPatch::default();
+    // The path of a committed [20, 30), the window that failed (its path, inode
+    // and range), the state its row went on to, and whether the cursor says so.
+    let cases = [
+        ("/bf-end.log", Some(("/bf-end.log", 1, 20, 30)), None, true),
+        (
+            "/bf-start.log",
+            Some(("/bf-start.log", 1, 10, 20)),
+            None,
+            true,
+        ),
+        (
+            "/bf-retired.log",
+            Some(("/bf-retired.log", 1, 20, 30)),
+            Some(BatchState::Superseded),
+            true,
+        ),
+        (
+            "/bf-replay.log",
+            Some(("/bf-replay.log", 1, 20, 30)),
+            Some(BatchState::ReplayRequired),
+            true,
+        ),
+        ("/bf-none.log", None, None, false),
+        (
+            "/bf-below.log",
+            Some(("/bf-below.log", 1, 0, 10)),
+            None,
+            false,
+        ),
+        (
+            "/bf-inode.log",
+            Some(("/bf-inode.log", 2, 20, 30)),
+            None,
+            false,
+        ),
+        (
+            "/bf-path.log",
+            Some(("/bf-other.log", 1, 20, 30)),
+            None,
+            false,
+        ),
+    ];
+    for (path, failed, then, _) in cases {
+        if let Some((of, inode, start, end)) = failed {
+            let mut r = sample_record(&format!("failed-{path}"));
+            r.source_type = SourceType::File;
+            r.progress_start = file(of, inode, start, start);
+            r.progress_end = file(of, inode, start, end);
+            store.save_batch_state(&r).await.unwrap();
+            store.mark_failed(&r.batch_id, "refused").await.unwrap();
+            if let Some(then) = then {
+                store
+                    .update_batch_state(&r.batch_id, then, &p)
+                    .await
+                    .unwrap();
+            }
+        }
+        let mut r = sample_record(&format!("committed-{path}"));
+        r.source_type = SourceType::File;
+        r.progress_start = file(path, 1, 20, 20);
+        r.progress_end = file(path, 1, 20, 30);
+        store.save_batch_state(&r).await.unwrap();
+        for st in LEGAL_WALK {
+            store.update_batch_state(&r.batch_id, st, &p).await.unwrap();
+        }
+    }
+    for (query, rows) in [
+        ("by path", store.committed_cursors(SourceType::File).await),
+        (
+            "by file",
+            store.committed_cursors_by_file(SourceType::File).await,
+        ),
+    ] {
+        let rows = rows.unwrap();
+        for (path, .., beside) in cases {
+            let cursor = rows.iter().find(|c| c.path == path).unwrap();
+            assert_eq!(cursor.beside_failed, beside, "{query}: {path}");
+        }
+    }
+}
+
 /// #578: the restart cursor carries the content fingerprint (and, for a
 /// spool, the length) the NEWEST committed row recorded - read out of the
 /// stored JSON by both backends - and a newest row from before the field
@@ -2117,7 +2216,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
     let file = |end: u64, content: Option<ContentFingerprint>| ProgressMarker::File {
         path: "/fp.log".into(),
         inode: Some(9),
-        start_byte: 0,
+        start_byte: end - 1,
         end_byte: end,
         file_size: end,
         // Carried to the seed for the deferred delete (#619): the newest's.
@@ -2162,6 +2261,8 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
     ] {
         let mut r = sample_record(id);
         r.source_type = source_type;
+        // The newest row's own, not an older one's.
+        r.record_count = (id == "fp-3").then_some(7);
         r.progress_start = marker.clone();
         r.progress_end = marker;
         store.save_batch_state(&r).await.unwrap();
@@ -2183,6 +2284,9 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             tail_fingerprint: tail(5000),
             observed_ctime: Some("2026-01-01T00:00:01.000005000+00:00".into()),
             prefix_digest: None,
+            batch_records: Some(7),
+            read_from: Some(4999),
+            beside_failed: false,
             passed_over: None,
         })
     );
@@ -2202,6 +2306,9 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             tail_fingerprint: None,
             observed_ctime: None,
             prefix_digest: None,
+            batch_records: None,
+            read_from: Some(0),
+            beside_failed: false,
             passed_over: None,
         }),
         "the newest row predates the fields: unknown, not an older row's values"
@@ -2451,6 +2558,9 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
         tail_fingerprint: None,
         observed_ctime: None,
         prefix_digest: None,
+        batch_records: None,
+        read_from: Some(0),
+        beside_failed: false,
         passed_over: None,
     };
     assert_eq!(
@@ -2614,6 +2724,9 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         tail_fingerprint: None,
         observed_ctime: None,
         prefix_digest: None,
+        batch_records: None,
+        read_from: Some(0),
+        beside_failed: false,
         passed_over: None,
     };
     assert_eq!(
@@ -2678,6 +2791,9 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
             tail_fingerprint: None,
             observed_ctime: None,
             prefix_digest: None,
+            batch_records: None,
+            read_from: Some(0),
+            beside_failed: false,
             passed_over: None,
         }],
         "the spool answers with the newest inode and that inode's maximum"
@@ -2935,6 +3051,9 @@ async fn prune_preserves_cursor_seeds_and_bounds_deletion(store: &dyn StateStore
     let seeds = || async {
         let mut seeds = store.committed_cursors(SourceType::File).await.unwrap();
         seeds.sort_by(|a, b| a.path.cmp(&b.path));
+        // Not where a read starts, but whether a report is a warning: it
+        // goes with the superseded row it was told by.
+        seeds.iter_mut().for_each(|c| c.beside_failed = false);
         seeds
     };
     let seeds_before = seeds().await;
