@@ -153,8 +153,12 @@ librdkafka producer and under the JVM client of Apache Kafka 4.4.0, in the
 split and the co-located `vtop-node node` shape, with every acknowledged record
 read back once and in order. With release binaries and the chart's 15 s lease
 they resumed 12.5 s to 15.9 s after the kill, and a consumer group (scenario 33)
-read on from its committed offset 13.0 s to 14.4 s after it. That is one
-GitHub-hosted runner (2 vCPUs, every process on one host); it is not a
+read on from its committed offset 13.0 s to 14.4 s after it. The ranges were
+nearly empty, and the time
+[grows with what a range retains](docs/LIVE_CHAOS_VALIDATION.md#the-time-grows-with-the-retained-range),
+from v0.13.0 by about 4 s (1 KiB records) to 10 s (100-byte records) for each
+GiB on a 4-vCPU runner, and by twice that before. The failover times are from one
+GitHub-hosted runner (2 vCPUs, every process on one host); they are not a
 comparison with Kafka's numbers above
 ([details](docs/LIVE_CHAOS_VALIDATION.md#kafka-clients-and-a-failover-751)).
 Data and the full report: [kafka-failover.md](docs/benchmarks/kafka-failover.md).
@@ -335,10 +339,13 @@ The limits that matter most when evaluating it:
   chart's 15 s lease, producers resumed 12.5 s to 15.9 s after a leader kill,
   in the split and the co-located `vtop-node node` shape, and a consumer group
   read on 13.0 s to 14.4 s after it
-  ([measurements](docs/LIVE_CHAOS_VALIDATION.md#release-binaries-and-the-charts-lease)).
-  That is one host class only: a GitHub-hosted runner with every process on
-  it. A group's membership is not carried across a failover; its members
-  rejoin.
+  ([measurements](docs/LIVE_CHAOS_VALIDATION.md#release-binaries-and-the-charts-lease)),
+  with nearly empty ranges. From v0.13.0 each GiB a range holds adds about 4 s
+  (1 KiB records) to 10 s (100-byte records) on a 4-vCPU runner, and twice that
+  before.
+  The failover times are from one host class only: a GitHub-hosted runner with
+  every process on it. A group's membership is not carried across a failover;
+  its members rejoin.
 - **Not built yet:** public-key manifest signatures. **Not measured yet:**
   a million files archived to their end. The committed runs reach 300,000
   files; the one that tried a million (v0.12.0-rc.4) ran out of memory

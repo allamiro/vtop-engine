@@ -322,6 +322,9 @@ time. The election it forces (300 to 600 ms) is inside the lease's lapse, which
 dominates. With the 6 s lease and debug binaries (ci.yml, one run) the same
 shape resumed in 6.2 s (librdkafka) and 5.7 s (JVM, both strategies).
 
+These ranges held next to nothing. With more in the range it takes longer:
+[the time grows with the retained range](#the-time-grows-with-the-retained-range).
+
 **A paused leader (scenario 32).** In every run the old leader, resumed after
 60.9 s to 70.8 s stopped, read the Produce queued in its socket before its
 lease agent had demoted it, tried to append, found no quorum (the replicas had
@@ -370,6 +373,43 @@ Not covered: group state carried across a failover (it is not, by design; the
 members rejoin), exactly-once consumption (that needs transactions, out of
 scope), a second host class, and a consumer of a co-located cluster (33 runs
 split only).
+
+### The time grows with the retained range
+
+A node reads and hashes every record of a range before it serves it: at its
+start, and at every change of role. A takeover therefore takes the time above
+**plus** the time to open the range on the new leader. Nothing reads from or
+writes to the range until then.
+
+| Range | Records | Read from | before | From v0.13.0 |
+|---|---|---|---:|---:|
+| 1 GiB in 5 segments | 954,000 of 1 KiB | disk | 8.4 s | 4.4 s |
+| | | memory | 8.0 s | 4.0 s |
+| 1 GiB in 5 segments | 5,316,000 of 100 bytes | disk | 20.9 s | 10.6 s |
+| | | memory | 20.6 s | 10.2 s |
+| 4 GiB in 5 segments | 3,814,500 of 1 KiB | disk | 33.3 s | 17.3 s |
+| | | memory | 31.8 s | 15.8 s |
+| 4 GiB in one open segment | 3,814,500 of 1 KiB | disk | 33.1 s | 17.2 s |
+| | | memory | 31.7 s | 15.8 s |
+| 24 GiB in 25 segments | 22,886,500 of 1 KiB | disk | 207.5 s | 103.7 s |
+
+**Conditions.** Median of three opens each (24 GiB: mean of two), run 51828233636.
+One GitHub-hosted `ubuntu-24.04` runner (4 vCPUs of an Intel Xeon Platinum
+8573C, 16 GB of memory), whose disk read 250 MB/s. Only the opening of the range
+was timed, with release builds and segment format v2: `main` before and after the
+change that reads a range once instead of twice, on the same files. "Disk" is
+with the page cache dropped before each open, "memory" is the open right after
+it. No failover was timed with a large range.
+
+So count on 4 s for each GiB of 1 KiB records and 10 s for each GiB of 100-byte
+records on such a host, at any segment size. A faster disk helps little: the
+range already in memory took nearly as long, because one thread hashes it.
+`retention.max_total_bytes` bounds what a range holds and with it this time.
+
+From v0.13.0 a node logs `opening range ...` with the bytes and the segments when
+the range holds 256 MiB or more, and `range ... is open` with the time it took.
+It does so at its start and at a change of role. When it reads the range again to
+heal the log after a failed write or a failed cut, it logs neither line.
 
 ## Group commit on (#752)
 
