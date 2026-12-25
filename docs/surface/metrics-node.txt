@@ -32,6 +32,7 @@ vtop_broker_group_commit_split_groups_total counter
 vtop_broker_group_commit_sync_nanoseconds_total counter
 vtop_broker_group_commits_total counter
 vtop_broker_held_fencing_epoch gauge range,topic
+vtop_broker_journal_fill_ratio gauge journal,range,topic
 vtop_broker_lease_active gauge range,topic
 vtop_broker_local_committed_offset gauge range,topic
 vtop_broker_log_failing gauge operation,range,topic

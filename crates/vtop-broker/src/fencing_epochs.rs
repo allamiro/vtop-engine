@@ -134,7 +134,7 @@ use crate::kept_dispute::KeptDisputeFile;
 use crate::{BrokerError, BrokerResult};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use vtop_log::env::{Env, OpenMode, StorageFile};
@@ -188,6 +188,8 @@ pub struct EpochHistoryHealth {
     /// ([`FencingEpochJournal::refresh`]), read here without its lock: the
     /// append path costs two atomic loads while all is well.
     behind: Arc<AtomicBool>,
+    /// How many epochs the attached journal holds, kept and read the same way.
+    entries: Arc<AtomicU64>,
     /// The episode being waited out, if any was reported.
     waiting: Mutex<Option<WaitingWrite>>,
     /// When the owed write was last tried; `None` if not yet.
@@ -313,6 +315,11 @@ impl EpochHistoryHealth {
         self.behind.load(Ordering::SeqCst) && !self.broken.load(Ordering::SeqCst)
     }
 
+    /// How many epochs the journal holds. One atomic load.
+    pub(crate) fn entries(&self) -> u64 {
+        self.entries.load(Ordering::SeqCst)
+    }
+
     /// Whether a record may be appended: no write is owed, and a broken
     /// history says so on disk already. Atomic loads only.
     pub(crate) fn may_append(&self) -> bool {
@@ -353,6 +360,7 @@ impl EpochHistoryHealth {
         log: LogView,
         first: Option<u64>,
     ) {
+        journal.held = Arc::clone(&self.entries);
         journal.attach(Arc::clone(&self.behind));
         journal.owe(Owed {
             first,
@@ -694,7 +702,7 @@ const ENTRY_BYTES: usize = 16;
 /// perfectly valid local history, fail to encode it, and report "unknown" to
 /// every peer forever. Sharing the constant makes "locally recoverable" imply
 /// "transmittable" by construction instead of by coincidence.
-const MAX_ENTRIES: usize = vtop_protocol::MAX_REPLICA_EPOCH_STARTS;
+pub(crate) const MAX_ENTRIES: usize = vtop_protocol::MAX_REPLICA_EPOCH_STARTS;
 
 /// What comparing two replicas' lineages established (#240).
 ///
@@ -891,6 +899,8 @@ pub struct FencingEpochJournal {
     /// Whether a write is owed, for the [`EpochHistoryHealth`] of the replica
     /// that holds the journal.
     behind: Option<Arc<AtomicBool>>,
+    /// How many entries it holds, for the same reader.
+    held: Arc<AtomicU64>,
     /// Only for a file on the real filesystem.
     handle: Option<Arc<JournalHandle>>,
     /// The disk is known to have the file: this handle created it or wrote it
@@ -1023,6 +1033,7 @@ impl FencingEpochJournal {
                 lineage_unsettled: false,
                 owed: None,
                 behind: None,
+                held: Arc::default(),
                 handle: None,
                 confirmed: created.is_ok(),
                 dispute_gate: false,
@@ -1134,6 +1145,7 @@ impl FencingEpochJournal {
             lineage_unsettled: false,
             owed: None,
             behind: None,
+            held: Arc::default(),
             handle: None,
             confirmed: left.journal,
             dispute_gate,
@@ -1178,13 +1190,15 @@ impl FencingEpochJournal {
         self.unsettled || self.lineage_unsettled || self.owed.is_some()
     }
 
-    /// Publish whether a write is owed, and what the next handle finds whole.
+    /// Publish whether a write is owed, how many entries there are, and what
+    /// the next handle finds whole.
     /// Called after every change to what says so.
     fn refresh(&self) {
         let is_behind = self.is_behind();
         if let Some(behind) = &self.behind {
             behind.store(is_behind, Ordering::SeqCst);
         }
+        self.held.store(self.entries.len() as u64, Ordering::SeqCst);
         if let Some(handle) = &self.handle {
             handle
                 .journal_whole
@@ -1509,6 +1523,7 @@ impl FencingEpochJournal {
             epoch,
             start_offset,
         });
+        self.refresh();
         Ok(())
     }
 
@@ -1577,6 +1592,7 @@ impl FencingEpochJournal {
             return Err(Self::io(&self.path, source));
         }
         self.entries.truncate(keep);
+        self.refresh();
         Ok(dropped)
     }
 

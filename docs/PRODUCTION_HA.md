@@ -1841,9 +1841,18 @@ Short procedures now; expand into a full ops runbook before go-live.
   one; a promotion that proves its lineage without one retires it.
   Everything else is still checked: the named replica must hold the
   boundary the answers prove, a majority must be at or below it (otherwise
-  the refusal names the replica that holds more - attest that one instead),
-  and a published watermark still never regresses. Other replicas stand
-  aside for the named one.
+  the refusal names the replica that holds more), and a published watermark
+  still never regresses. Other replicas stand aside for the named one.
+
+  **Which replica to name.** The one that led last: the holder of the last
+  epoch that `vtopctl meta transitions` lists as `established`, if it still has
+  the disk it led with. Skip a line that also says `ATTESTED`, unless the other
+  replicas were rebuilt from that leader afterwards: it can lack acknowledged
+  records. Any other holder there has them all. Do not name another
+  one because it has a higher offset, also when a refusal names it: an old
+  leader can hold records that were never acknowledged, and lack others that
+  were. If the last leader's disk is gone, see steps 1 and 2 of
+  [the way back from a full epoch history](operate/runbooks.md#vtopjournalnearlyfull).
 
   **What it can lose.** Every record the named replica does not hold. That
   includes records only other replicas hold above its tail, and records
