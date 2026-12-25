@@ -77,6 +77,23 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// [`sha256_bytes`] of the first bytes of `data`, for each of `lens`, which go
+/// up. Every byte is hashed once. Stops at a length `data` does not have.
+pub fn sha256_of_prefixes(data: &[u8], lens: impl IntoIterator<Item = usize>) -> Vec<String> {
+    let mut hasher = Sha256::new();
+    let mut at = 0;
+    let mut digests = Vec::new();
+    for len in lens {
+        let Some(next) = data.get(at..len) else {
+            break;
+        };
+        hasher.update(next);
+        at = len;
+        digests.push(hex::encode(hasher.clone().finalize()));
+    }
+    digests
+}
+
 /// Compute the lowercase hex BLAKE3 of an in-memory byte slice.
 pub fn blake3_bytes(data: &[u8]) -> String {
     blake3::hash(data).to_hex().to_string()
@@ -278,6 +295,13 @@ impl PrefixChain {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn the_digests_of_prefixes_are_those_of_the_bytes() {
+        let bytes = b"one\ntwo\n";
+        let want = [0, 3, 3, 8].map(|len| sha256_bytes(&bytes[..len]));
+        assert_eq!(sha256_of_prefixes(bytes, [0, 3, 3, 8, 9]), want);
+    }
 
     /// #748: a prefix digest by its definition, over the whole prefix at
     /// once: `C(0)` the label's hash, `C(i) = SHA-256(C(i-1) || block i)`,

@@ -97,6 +97,8 @@ pub async fn run_all(store: &dyn StateStore) {
     a_truncated_log_under_one_topic_id_falls_back_to_the_newest_row(store).await;
     claims_respect_live_leases_and_take_over_expired_ones(store).await;
     committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store).await;
+    each_content_a_file_held_before_is_answered_by_its_last_committed_row(store).await;
+    every_row_of_a_file_gives_its_range_newest_first(store).await;
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
     committed_batches_of_a_path_are_read_a_page_at_a_time(store).await;
@@ -675,7 +677,7 @@ fn text(row: &BatchRecord) -> String {
 /// `list_batches` gives. Rows with an equal `created_at` have no defined
 /// order on PostgreSQL, so the order is compared by that column here; the
 /// SQLite tests hold it to the row.
-async fn reads_a_row_or_a_page_at_a_time_give_the_whole_list(store: &dyn StateStore) {
+pub async fn reads_a_row_or_a_page_at_a_time_give_the_whole_list(store: &dyn StateStore) {
     // A failed row, so that not every row looks alike, and ids that a
     // database collation may order differently from their bytes.
     for id in ["Page-B", "page-a", "page_C", "page-\u{e9}"] {
@@ -745,7 +747,7 @@ async fn reads_a_row_or_a_page_at_a_time_give_the_whole_list(store: &dyn StateSt
 
 /// The newest objects of one bucket, or of all, for finding out whether an
 /// archive is where the ledger says.
-async fn the_newest_object_uris_are_the_committed_ones_of_a_bucket(store: &dyn StateStore) {
+pub async fn the_newest_object_uris_are_the_committed_ones_of_a_bucket(store: &dyn StateStore) {
     for (at, id, uri, to) in [
         (3, "uri-old", "s3://uris/a", BatchState::SourceCommitted),
         (5, "uri-new", "s3://uris/b", BatchState::SourceCommitted),
@@ -2111,6 +2113,7 @@ pub async fn committed_batches_of_a_path_are_read_a_page_at_a_time(store: &dyn S
             let Some(last) = page.last() else { break };
             below = Some((last.created_at.clone(), last.batch_id.clone()));
             found.extend(page.into_iter().map(|row| row.batch_id));
+            assert!(found.len() < 8, "the pages do not end: {found:?}");
         }
         assert_eq!(found, ["of-4", "of-3", "of-2", "of-1"], "pages of {limit}");
     }
@@ -2577,7 +2580,9 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
 /// the newest committed batch of each (path, inode) - the newest, not the
 /// furthest, exactly as the per-path cursor (a `copytruncate` keeps the inode)
 /// - each path's rows together and newest first, nothing uncommitted.
-async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: &dyn StateStore) {
+pub async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(
+    store: &dyn StateStore,
+) {
     let marker = |path: &str, inode: Option<u64>, end: u64| ProgressMarker::File {
         path: path.into(),
         inode,
@@ -2762,6 +2767,287 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
             want("/at.log", Some(41), 50),
         ]
     );
+}
+
+/// The end marker of a read of `path` that carries all that proves a copy.
+pub(crate) fn provable_file_marker(path: &str, inode: u64, start: u64, end: u64) -> ProgressMarker {
+    let mut bytes = vtop_core::checksum::PrefixChain::new();
+    bytes.update(b"one\n");
+    let page = vtop_core::types::ContentFingerprint::of(b"one\n");
+    ProgressMarker::File {
+        path: path.into(),
+        inode: Some(inode),
+        start_byte: start,
+        end_byte: end,
+        file_size: end,
+        mtime: String::new(),
+        content_fingerprint: page.clone(),
+        tail_fingerprint: page,
+        ctime: None,
+        prefix_digest: Some(bytes.digest()),
+    }
+}
+
+/// `copytruncate` keeps the inode, so what a file held before is behind its
+/// newest row. `for_each_replaced_content` answers with the last committed row
+/// of each such content and when the next one was read, and with no row that
+/// is the file's newest, was not committed, or proves nothing.
+async fn each_content_a_file_held_before_is_answered_by_its_last_committed_row(
+    store: &dyn StateStore,
+) {
+    let without = |marker: ProgressMarker, field: &str| {
+        let mut json = serde_json::to_value(marker).unwrap();
+        json.as_object_mut().unwrap().remove(field);
+        serde_json::from_value::<ProgressMarker>(json).unwrap()
+    };
+    let p = BatchPatch::default();
+    // The path, inode and range of each row, in the order they were read, and
+    // whether it was committed.
+    let rows = [
+        ("/rc.log", 7, 0, 10, true),
+        ("/rc.log", 7, 10, 30, true),
+        ("/rc.log", 7, 0, 8, true),
+        ("/rc.log", 7, 0, 50, true),
+        ("/rc.log", 7, 50, 60, true),
+        // Read, and never committed: it replaced nothing that is known.
+        ("/rc.log", 7, 0, 20, false),
+        // Another file at the path, and that inode at another path.
+        ("/rc.log", 8, 0, 40, true),
+        ("/rc-other.log", 7, 0, 5, true),
+        // [10, 20) failed and was read again: 30 is not the end of a content.
+        ("/rc-again.log", 7, 0, 10, true),
+        ("/rc-again.log", 7, 20, 30, true),
+        ("/rc-again.log", 7, 10, 20, true),
+        ("/rc-again.log", 7, 20, 30, true),
+        // [10, 20) failed and was lost. 40 is the end of a content all the same.
+        ("/rc-gap.log", 7, 0, 10, true),
+        ("/rc-gap.log", 7, 10, 20, false),
+        ("/rc-gap.log", 7, 20, 40, true),
+        ("/rc-gap.log", 7, 0, 5, true),
+        // Rows that prove no copy.
+        ("/rc-inode.log", 7, 0, 10, true),
+        ("/rc-inode.log", 7, 0, 5, true),
+        ("/rc-content_fingerprint.log", 7, 0, 10, true),
+        ("/rc-content_fingerprint.log", 7, 0, 5, true),
+        ("/rc-tail_fingerprint.log", 7, 0, 10, true),
+        ("/rc-tail_fingerprint.log", 7, 0, 5, true),
+        ("/rc-prefix_digest.log", 7, 0, 10, true),
+        ("/rc-prefix_digest.log", 7, 0, 5, true),
+    ];
+    let created = |n: usize| format!("2020-01-01T00:00:{n:02}Z");
+    for (n, (path, inode, start, end, commit)) in rows.into_iter().enumerate() {
+        let marker = |end| {
+            let marker = provable_file_marker(path, inode, start, end);
+            let field = path.trim_start_matches("/rc-").trim_end_matches(".log");
+            match field {
+                "inode" | "content_fingerprint" | "tail_fingerprint" | "prefix_digest" => {
+                    without(marker, field)
+                }
+                _ => marker,
+            }
+        };
+        // The end marker is of the batch's last read, which began later.
+        let mut last_read = marker(end);
+        if let ProgressMarker::File { start_byte, .. } = &mut last_read {
+            *start_byte = end - 1;
+        }
+        let mut r = sample_record(&format!("rc-{n}"));
+        r.source_type = SourceType::File;
+        r.source_name = path.into();
+        r.progress_start = marker(start);
+        r.progress_end = last_read;
+        r.created_at = created(n);
+        store.save_batch_state(&r).await.unwrap();
+        if commit {
+            for st in LEGAL_WALK {
+                store.update_batch_state(&r.batch_id, st, &p).await.unwrap();
+            }
+        } else {
+            store.mark_failed(&r.batch_id, "refused").await.unwrap();
+        }
+    }
+    let mut got = Vec::new();
+    let keep = &mut |row: crate::ReplacedContent| {
+        if row.cursor.path.starts_with("/rc") {
+            got.push(row);
+        }
+        Ok(())
+    };
+    let read = store.for_each_replaced_content(SourceType::File, keep);
+    read.await.unwrap();
+    got.sort_by_key(|row| row.replaced_at);
+    let want = |path: &str, end: u64, next: usize| {
+        let ProgressMarker::File {
+            inode,
+            content_fingerprint,
+            tail_fingerprint,
+            prefix_digest,
+            ..
+        } = provable_file_marker(path, 7, 0, end)
+        else {
+            unreachable!()
+        };
+        crate::ReplacedContent {
+            batch_id: format!("rc-{}", next - 1),
+            cursor: CommittedCursor {
+                path: path.into(),
+                inode,
+                end_byte: end,
+                observed_size: Some(end),
+                content_fingerprint,
+                observed_mtime: None,
+                tail_fingerprint,
+                observed_ctime: None,
+                prefix_digest,
+                batch_records: None,
+                read_from: None,
+                beside_failed: false,
+                passed_over: None,
+            },
+            replaced_at: created(next).parse().unwrap(),
+        }
+    };
+    assert_eq!(
+        got,
+        [
+            want("/rc.log", 30, 2),
+            want("/rc.log", 8, 3),
+            want("/rc-again.log", 30, 10),
+            want("/rc-gap.log", 40, 15),
+        ]
+    );
+    // The visitor's error ends it.
+    let mut seen = 0;
+    let stop = &mut |_| {
+        seen += 1;
+        Err(vtop_core::errors::VtopError::Other("test: enough".into()))
+    };
+    let stopped = store.for_each_replaced_content(SourceType::File, stop);
+    let stopped = stopped.await.unwrap_err().to_string();
+    assert_eq!((seen, stopped.contains("test: enough")), (1, true));
+    // A spool's rows carry no digest.
+    let none = &mut |row| panic!("a spool row proves no copy: {row:?}");
+    let spools = store.for_each_replaced_content(SourceType::SyslogSpool, none);
+    spools.await.unwrap();
+}
+
+/// What is archived of a file is told by all its rows, whatever their state
+/// (#748): the start of the first read, the end of the last one, and what
+/// tells which bytes they were.
+async fn every_row_of_a_file_gives_its_range_newest_first(store: &dyn StateStore) {
+    let page = vtop_core::types::ContentFingerprint::of(b"one\n");
+    let mut chain = vtop_core::checksum::PrefixChain::new();
+    chain.update(b"one\n");
+    let digest = chain.digest();
+    let marker = |path: &str, inode, start, end, known: bool| ProgressMarker::File {
+        path: path.into(),
+        inode,
+        start_byte: start,
+        end_byte: end,
+        file_size: end,
+        mtime: String::new(),
+        content_fingerprint: page.clone().filter(|_| known),
+        tail_fingerprint: None,
+        ctime: None,
+        prefix_digest: known.then(|| digest.clone()),
+    };
+    // Above i64::MAX, which a JSON number of a database can lose.
+    let large = u64::MAX - 1;
+    let rows = [
+        (
+            "fr-1",
+            "/fr.log",
+            Some(7),
+            0,
+            10,
+            BatchState::SourceCommitted,
+        ),
+        ("fr-2", "/fr.log", Some(7), 10, 20, BatchState::Superseded),
+        ("fr-3", "/fr.log", None, 20, 30, BatchState::Failed),
+        ("fr-4", "/fr.log", Some(large), 0, 5, BatchState::Batching),
+        (
+            "fr-5",
+            "/fr-b'\"]}.log",
+            Some(7),
+            0,
+            8,
+            BatchState::SourceCommitted,
+        ),
+        (
+            "fr-6",
+            "/fr-not.log",
+            Some(7),
+            0,
+            9,
+            BatchState::SourceCommitted,
+        ),
+    ];
+    let p = BatchPatch::default();
+    for (n, (id, path, inode, start, end, state)) in rows.into_iter().enumerate() {
+        let mut r = sample_record(id);
+        r.source_type = SourceType::File;
+        r.source_name = path.into();
+        r.progress_start = marker(path, inode, start, end - 1, false);
+        // The end marker is of the batch's last read, which began later.
+        r.progress_end = marker(path, inode, end - 1, end, id != "fr-4");
+        r.created_at = format!("2020-01-01T00:00:{n:02}Z");
+        store.save_batch_state(&r).await.unwrap();
+        match state {
+            BatchState::SourceCommitted => {
+                for st in LEGAL_WALK {
+                    store.update_batch_state(id, st, &p).await.unwrap();
+                }
+            }
+            BatchState::Failed | BatchState::Superseded => {
+                store.mark_failed(id, "refused").await.unwrap();
+                if state == BatchState::Superseded {
+                    store.update_batch_state(id, state, &p).await.unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+    let paths = ["/fr.log", "/fr-b'\"]}.log", "/fr-none.log"].map(String::from);
+    let mut got = Vec::new();
+    let keep = &mut |row: crate::FileRange| {
+        got.push(row);
+        Ok(())
+    };
+    let read = store.for_each_file_range(SourceType::File, &paths, keep);
+    read.await.unwrap();
+    let want = rows.into_iter().rev().skip(1);
+    let want: Vec<_> = want
+        .map(
+            |(id, path, inode, start_byte, end_byte, state)| crate::FileRange {
+                batch_id: id.into(),
+                path: path.into(),
+                inode,
+                start_byte,
+                end_byte,
+                committed: state == BatchState::SourceCommitted,
+                content_fingerprint: page.clone().filter(|_| id != "fr-4"),
+                prefix_digest: (id != "fr-4").then(|| digest.clone()),
+            },
+        )
+        .collect();
+    assert_eq!(got, want);
+    for (source_type, paths) in [
+        (SourceType::File, &[][..]),
+        (SourceType::SyslogSpool, &paths[..]),
+    ] {
+        let none = &mut |row| panic!("nothing was asked for: {row:?}");
+        let read = store.for_each_file_range(source_type, paths, none);
+        read.await.unwrap();
+    }
+    // The visitor's error ends it.
+    let mut seen = 0;
+    let stop = &mut |_| {
+        seen += 1;
+        Err(vtop_core::errors::VtopError::Other("test: enough".into()))
+    };
+    let stopped = store.for_each_file_range(SourceType::File, &paths, stop);
+    let stopped = stopped.await.unwrap_err().to_string();
+    assert_eq!((seen, stopped.contains("test: enough")), (1, true));
 }
 
 /// #558: a restart seeds each file's cursor from the ledger. The ledger's
@@ -2980,7 +3266,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
 /// live engine's in-flight batches must NEVER transfer; a dead engine's must
 /// transfer wholesale once its lease expires; committed rows are never
 /// claimable.
-async fn claims_respect_live_leases_and_take_over_expired_ones(store: &dyn StateStore) {
+pub async fn claims_respect_live_leases_and_take_over_expired_ones(store: &dyn StateStore) {
     let past = "2000-01-01T00:00:00+00:00".to_string();
     let future = "2100-01-01T00:00:00+00:00".to_string();
     let now = "2050-01-01T00:00:00+00:00";
