@@ -1426,6 +1426,26 @@ impl StateStore for PgStateStore {
         rows.into_iter().map(row_to_record).collect()
     }
 
+    async fn list_incomplete_batches_of(
+        &self,
+        source_type: SourceType,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        // Ranges and not NOT IN, which no index answers.
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            batch_columns!(),
+            " FROM batches WHERE (state < $1 OR (state > $1 AND state < $2) OR state > $2) \
+              AND source_type = $3 ORDER BY created_at ASC"
+        ))
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(BatchState::Superseded.as_str())
+        .bind(source_type.as_str())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        rows.into_iter().map(row_to_record).collect()
+    }
+
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.query_records(
             concat!(

@@ -3611,6 +3611,8 @@ pub struct Engine {
     /// The store is being asked for the archive of files that are due to be
     /// deleted ([`Engine::ask_for_archives`]).
     archive_check: Option<crate::archive_check::Check>,
+    /// The files that were not deleted, to say how many they are.
+    kept_files: crate::archive_check::KeptFiles,
     /// Until when this run of [`Engine::process_once`] waits for the answers.
     archives_until: Option<Instant>,
     /// Last abandoned-multipart sweep (#668). Failed uploads keep their
@@ -4295,6 +4297,7 @@ impl Engine {
             failure_streak: 0,
             last_ledger_prune: None,
             archive_check: None,
+            kept_files: Default::default(),
             archives_until: None,
             last_multipart_sweep: None,
             unsettled: Vec::new(),
@@ -5132,9 +5135,8 @@ impl Engine {
             return;
         };
         if self.shutting_down {
-            if let Some(mut check) = self.archive_check.take() {
-                self.tell_of_archives(&mut check);
-            }
+            self.archive_check = None;
+            self.tell_of_kept_files(true);
             return;
         }
         let now = Instant::now();
@@ -5154,12 +5156,7 @@ impl Engine {
                     crate::archive_check::Check::start(store, backend, due)
                 }
             };
-            let over = check.hand_over(files, until).await;
-            // Of a round that goes on it is said at its end, for all its files.
-            if over || self.archives_until.is_some() {
-                self.tell_of_archives(&mut check);
-            }
-            if !over {
+            if !check.hand_over(files, until, &mut self.kept_files).await {
                 self.archive_check = Some(check);
                 if self.archives_until.is_some() {
                     tracing::info!(
@@ -5182,7 +5179,11 @@ impl Engine {
                 break;
             }
         }
-        // No pass may follow one of process-once.
+        // Of a round that goes on it is said at its end, for all its files. No
+        // pass may follow one of process-once.
+        if self.archive_check.is_none() || self.archives_until.is_some() {
+            self.tell_of_kept_files(self.archives_until.is_some());
+        }
         let more = files.missing_unnamed(self.archives_until.is_some());
         if more > 0 {
             tracing::warn!(
@@ -5198,27 +5199,38 @@ impl Engine {
         }
     }
 
-    /// Say which files have no answer about their archive, and why the first has
-    /// none.
-    fn tell_of_archives(&self, check: &mut crate::archive_check::Check) {
-        if check.why.is_some() {
-            if let Some(suppressed) = self.key_notices.admit("archive_unknown", "") {
-                let why = check.why.take().unwrap_or_default();
-                let files = std::mem::take(&mut check.untold);
-                tracing::warn!(
-                    event = "archive_unknown",
-                    files,
-                    suppressed,
-                    "{files} file(s) that an earlier run archived are not deleted yet: whether the \
-                     store still has all their objects is not known (the first: {why}); they are \
-                     kept, and it is asked again, after twice the pause each time, at most an \
-                     hour. Nothing to do unless this repeats: then see that the engine can reach \
-                     the store and may list the bucket (without that permission S3 does not say \
-                     that an object is missing). The upload backend can be the reason too: a \
-                     command backend cannot say that an object is missing, so a file whose \
-                     objects are gone stays until you remove it"
-                );
-            }
+    /// Say how many files are kept because a range of them is not archived, and
+    /// how many without an answer about their archive, and why the first is. At
+    /// most once a minute, unless it is the `last` chance to.
+    fn tell_of_kept_files(&mut self, last: bool) {
+        if let Some((files, first)) = self.kept_files.range_open.next_line(last) {
+            tracing::warn!(
+                event = "archive_range_open",
+                files,
+                "{files} file(s) are not deleted: a batch that failed or is not finished read a \
+                 part of each, and no committed batch that was made after it holds that part, so \
+                 it can be missing from the archive (the first: {first}). The files are kept, and \
+                 looked at again, after twice the pause each time, at most an hour; with \
+                 RUST_LOG=debug each one is named at each look. If another engine has the batch \
+                 and does not run any more, restart this engine after that claim has run out: a \
+                 start then takes the batch over. If this line comes back after that, copy the \
+                 file to a new name that a source pattern matches, which archives all of it again, \
+                 and remove the old one by hand"
+            );
+        }
+        if let Some((files, why)) = self.kept_files.unknown.next_line(last) {
+            tracing::warn!(
+                event = "archive_unknown",
+                files,
+                "{files} file(s) that an earlier run archived are not deleted yet: whether the \
+                 store still has all their objects is not known (the first: {why}); they are kept, \
+                 and it is asked again, after twice the pause each time, at most an hour. Nothing \
+                 to do unless this repeats: then see that the engine can reach the store and may \
+                 list the bucket (without that permission S3 does not say that an object is \
+                 missing). The upload backend can be the reason too: a command backend cannot say \
+                 that an object is missing, so a file whose objects are gone stays until you \
+                 remove it"
+            );
         }
     }
 
@@ -15674,6 +15686,12 @@ mod tests {
         }
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.inner.list_incomplete_batches().await
+        }
+        async fn list_incomplete_batches_of(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.inner.list_incomplete_batches_of(source_type).await
         }
         async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.inner.list_failed_batches().await
