@@ -1,0 +1,30 @@
+name: scratch open once
+on:
+  push:
+    branches: [scratch/open-once]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  proof:
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: fmt, clippy, tests, without the change, and against the code below it
+            run: set -o pipefail; cargo fmt --all --check && cargo clippy -p vtop-log -p vtop-broker -p vtop-node -p vtop-cli --all-targets --locked -- -D warnings && cargo test -p vtop-log -p vtop-broker -p vtop-node -p vtop-cli --locked --no-fail-fast 2>&1 | tee out.txt | grep -E '^test result|FAILED|panicked|^error|Running|open_report|open_reads_once'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
+      - if: ${{ !cancelled() }}
+        run: bash .github/without.sh
