@@ -1,0 +1,43 @@
+name: scratch leader disk
+on:
+  push:
+    branches: [scratch/leader-disk]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+  PROMETHEUS_IMAGE: prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2 # v3.15.1
+jobs:
+  linux:
+    name: ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - cargo fmt --all --check && scripts/check-naming.sh && cargo clippy -p vtop-broker -p vtop-node --all-targets --locked -- -D warnings
+          - cargo test -p vtop-broker -p vtop-node --locked
+          - bash .github/without.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 3 }
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part }}
+  rules:
+    name: alert rules, runbooks and docs checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 3 }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.12" }
+      - run: cmp observability/prometheus/vtop-rules.yaml helm/vtop/files/vtop-rules.yaml
+      - run: docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /rules --entrypoint promtool "$PROMETHEUS_IMAGE" check rules vtop-rules.yaml
+      - run: docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /rules --entrypoint promtool "$PROMETHEUS_IMAGE" test rules tests/vtop-rules.test.yaml
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r observability/prometheus/requirements.txt
+      - run: python scripts/check-alert-runbooks.py
+      - run: python scripts/check-format-registry.py
