@@ -1,0 +1,26 @@
+name: scratch long ledger
+on:
+  push:
+    branches: [scratch/long-ledger-2]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  linux:
+    name: ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - cargo fmt --all --check && scripts/check-naming.sh && cargo clippy -p vtop-state -p vtop-cli --all-targets --locked -- -D warnings
+          - cargo test -p vtop-state --locked
+          - cargo test -p vtop-cli --locked --features failpoints
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part }}
