@@ -97,6 +97,7 @@ jobs:
           cargo build --locked -p vtop-cli --bin vtopctl
       - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
       - run: |
+          set -o pipefail
           if DAMAGED_WAIT=75 bash scripts/kafka-damaged-batch.sh target/debug/vtopctl 2>&1 | tee without.log; then
             echo "it passed without the change"; exit 1
           fi
@@ -127,6 +128,7 @@ jobs:
           cargo build --locked -p vtop-cli --bin vtopctl
       - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
       - run: |
+          set -o pipefail
           if DAMAGED_WAIT=75 bash scripts/kafka-damaged-batch.sh target/debug/vtopctl 2>&1 | tee without.log; then
             echo "it passed without the change"; exit 1
           fi
