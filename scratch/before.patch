@@ -1,0 +1,712 @@
+diff --git a/crates/vtop-adapters/src/kafka_source.rs b/crates/vtop-adapters/src/kafka_source.rs
+index d03dbf9c..f0d6bc8c 100644
+--- a/crates/vtop-adapters/src/kafka_source.rs
++++ b/crates/vtop-adapters/src/kafka_source.rs
+@@ -1456,81 +1456,6 @@ struct HandedBack {
+     /// When the broker is to be asked for the topic's id. The partition is not
+     /// read until the answer is `topic_id`, which makes this `None`.
+     ask_at: Option<Instant>,
+-    /// Whether the broker has named another topic since.
+-    named: Named,
+-}
+-
+-impl HandedBack {
+-    /// Take the broker's `answer` to an ask for the topic's id: the id, no id
+-    /// for a topic it describes, no word of the topic, or a failed request.
+-    /// `retired` are the ids of older topics of this name. Returns why the
+-    /// partition has to wait, or `None` where it may be read and where a new
+-    /// id was given, which the next pass acts on.
+-    fn judge<'e>(
+-        &mut self,
+-        answer: Result<Option<Option<&str>>, &'e str>,
+-        retired: Option<&HashSet<String>>,
+-        now: Instant,
+-    ) -> Option<&'e str> {
+-        self.ask_at = Some(now + TOPIC_ID_RETRY);
+-        let id = match answer {
+-            Ok(Some(Some(id))) => id,
+-            Ok(Some(None)) => {
+-                return Some(
+-                    "it knows the topic and gave no id for it, as a broker before Kafka 2.8 does",
+-                );
+-            }
+-            Ok(None) => {
+-                return Some(
+-                    "it did not describe the topic: it does not list it, or the engine's \
+-                     principal may not describe it",
+-                );
+-            }
+-            Err(e) => return Some(e),
+-        };
+-        if id == self.topic_id {
+-            let since = match self.named {
+-                Named::Another => now,
+-                Named::OwnSince(at) if now < at + TOPIC_ID_RETRY => at,
+-                Named::Own | Named::OwnSince(_) => {
+-                    self.named = Named::Own;
+-                    self.ask_at = None;
+-                    return None;
+-                }
+-            };
+-            self.named = Named::OwnSince(since);
+-            self.ask_at = Some(since + TOPIC_ID_RETRY);
+-            return Some(
+-                "it gave the topic another id before and gives the range's again now, which \
+-                 counts only once it is given a second time",
+-            );
+-        }
+-        if retired.is_some_and(|ids| ids.contains(id)) {
+-            return Some(
+-                "it gave the id of an older topic of this name: it has not learned of the later \
+-                 one yet",
+-            );
+-        }
+-        self.named = Named::Another;
+-        self.ask_at = Some(now);
+-        None
+-    }
+-}
+-
+-/// Which id the broker gave a topic with a range to read again, as far as it
+-/// is not simply the range's own.
+-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+-enum Named {
+-    /// No other one.
+-    Own,
+-    /// Another one, that is not an older topic's: the topic was recreated. Not
+-    /// every broker has to know it yet. One that lags still answers with the
+-    /// range's id, while the partition's leader already serves the new log.
+-    Another,
+-    /// The range's again since then, first at this instant. One such answer
+-    /// proves nothing. A second one [`TOPIC_ID_RETRY`] later is believed, so
+-    /// that a single wrong answer does not stop the partition for good.
+-    OwnSince(Instant),
+ }
+ 
+ /// A topic found recreated that is not read yet.
+@@ -1632,14 +1557,8 @@ pub struct KafkaSource {
+     /// the topic was recreated since, its records would be archived as that
+     /// range, and nothing would name the range as lost. So the broker is asked
+     /// before the range is read, and once more before what was read is kept,
+-    /// because the topic can be recreated in between. Neither answer says which
+-    /// log the leader serves: see [`Named::Another`].
++    /// because the topic can be recreated in between.
+     handed_back: HashMap<(String, i32), HandedBack>,
+-    /// What the last pass over each topic left out of the assignment, because
+-    /// where it starts is not known yet. `None` for a recreated topic whose
+-    /// partitions are not listed yet. See [`KafkaSource::partitions_waiting`].
+-    not_started: BTreeSet<(String, Option<i32>)>,
+-    /// Answers a test gives in the broker's place, the next one first.
+     #[cfg(test)]
+     scripted_ids: std::collections::VecDeque<HashMap<String, Option<String>>>,
+     /// Windows a read could not rebuild as cut, for the engine to count.
+@@ -1759,7 +1678,6 @@ impl KafkaSource {
+             paused: Vec::new(),
+             cuts: HashMap::new(),
+             handed_back: HashMap::new(),
+-            not_started: BTreeSet::new(),
+             #[cfg(test)]
+             scripted_ids: std::collections::VecDeque::new(),
+             refused_cuts: Vec::new(),
+@@ -2080,63 +1998,16 @@ impl KafkaSource {
+         }
+     }
+ 
+-    /// The partitions that are not read yet, as `topic[partition]`: where to
+-    /// start in them is not known, or whether their topic is still the one a
+-    /// range handed back was read from. A recreated topic whose partitions are
+-    /// not listed yet is named alone. Finding no records says nothing about
+-    /// any of them.
+-    pub fn partitions_waiting(&self) -> Vec<String> {
+-        let ranges = self.handed_back.iter();
+-        let mut waiting: BTreeSet<(&str, Option<i32>)> = ranges
+-            .filter(|(_, range)| range.ask_at.is_some())
+-            .map(|((topic, partition), _)| (topic.as_str(), Some(*partition)))
+-            .collect();
+-        let not_started = self.not_started.iter();
+-        waiting.extend(not_started.map(|(topic, partition)| (topic.as_str(), *partition)));
+-        let name = |(topic, partition): (&str, Option<i32>)| match partition {
+-            Some(partition) => format!("{topic}[{partition}]"),
+-            None => topic.to_owned(),
+-        };
+-        waiting.into_iter().map(name).collect()
+-    }
+-
+-    /// Remember which of the partitions `listed` for `sources` are not in
+-    /// `assigned`.
+-    fn note_not_started(
+-        &mut self,
+-        sources: &[DiscoveredSource],
+-        listed: &[Vec<i32>],
+-        assigned: &[(String, i32)],
+-    ) {
+-        let assigned: HashSet<(&str, i32)> =
+-            assigned.iter().map(|(t, p)| (t.as_str(), *p)).collect();
+-        for (source, partitions) in sources.iter().zip(listed) {
+-            let topic = &source.source_name;
+-            self.not_started.retain(|(of, _)| of != topic);
+-            if self.switching.contains_key(topic) {
+-                self.not_started.insert((topic.clone(), None));
+-                continue;
+-            }
+-            let left_out = partitions
+-                .iter()
+-                .filter(|p| !assigned.contains(&(topic.as_str(), **p)));
+-            self.not_started
+-                .extend(left_out.map(|p| (topic.clone(), Some(*p))));
+-        }
+-    }
+-
+-    /// Before a pass reads: ask for the ids of the topics with a range to read
+-    /// again, where that is due. Also of one the pass does not read, because
+-    /// the broker does not list it: its range waits, and that is said. A topic
+-    /// found recreated here is not read, and the engine names the range as lost
+-    /// at the end of the same pass.
+-    fn confirm_handed_back(&mut self) {
++    /// Before `topics` are read: ask for the ids of those with a range to read
++    /// again, where that is due. A topic found recreated here is not read, and
++    /// the engine names the range as lost at the end of the same pass.
++    fn confirm_handed_back(&mut self, topics: &[String]) {
+         let now = Instant::now();
+         let due = |range: &HandedBack| range.ask_at.is_some_and(|at| now >= at);
+         let ask: BTreeSet<&String> = self
+             .handed_back
+             .iter()
+-            .filter(|(_, range)| due(range))
++            .filter(|((topic, _), range)| due(range) && topics.contains(topic))
+             .map(|((topic, _), _)| topic)
+             .collect();
+         let ask: Vec<String> = ask.into_iter().cloned().collect();
+@@ -2160,12 +2031,10 @@ impl KafkaSource {
+ 
+     /// Whether the ranges to read again of the topics in `asked` may be read,
+     /// or kept once read: only where `answers` give the id they were read
+-    /// under, and give it twice if another one was given before
+-    /// ([`Named::OwnSince`]). Any other partition waits. An answer that did not
+-    /// come says nothing, and neither does the id of an older topic, from a
+-    /// broker that has not learned of this one: both are asked for again a
+-    /// little later. A new id is asked for again by the next pass, which acts
+-    /// on it.
++    /// under. Any other partition waits. An answer that did not come says
++    /// nothing, and neither does the id of an older topic, from a broker that
++    /// has not learned of this one: both are asked for again a little later.
++    /// A new id is asked for again by the next pass, which acts on it.
+     fn judge_handed_back(
+         &mut self,
+         asked: &[String],
+@@ -2174,14 +2043,20 @@ impl KafkaSource {
+         let now = Instant::now();
+         let of_asked = |((topic, _), _): &(&(String, i32), &mut HandedBack)| asked.contains(topic);
+         for ((topic, partition), range) in self.handed_back.iter_mut().filter(of_asked) {
+-            let answer = match answers {
+-                Ok(answers) => Ok(answers.get(topic).map(Option::as_deref)),
+-                Err(e) => Err(e.as_str()),
++            let given = match answers {
++                Ok(answers) => answers.get(topic).cloned().flatten(),
++                Err(_) => None,
+             };
++            if given.as_ref() == Some(&range.topic_id) {
++                range.ask_at = None;
++                continue;
++            }
+             let retired = self.topic_ids.retired.get(topic);
+-            let Some(why) = range.judge(answer, retired, now) else {
++            if given.is_some_and(|id| !retired.is_some_and(|ids| ids.contains(&id))) {
++                range.ask_at = Some(now);
+                 continue;
+-            };
++            }
++            range.ask_at = Some(now + TOPIC_ID_RETRY);
+             count_partition_event("start_deferred");
+             let subject = format!("handed-back:{topic}:{partition}");
+             if let Some(suppressed) = self.warnings.allow(&subject, now) {
+@@ -2189,15 +2064,14 @@ impl KafkaSource {
+                     topic = %topic,
+                     partition,
+                     topic_id = %range.topic_id,
+-                    why,
++                    why = answers.as_ref().err().map_or("no answer for this topic", String::as_str),
+                     suppressed,
+                     retry_secs = TOPIC_ID_RETRY.as_secs(),
+                     "a kafka partition with a failed range to read again is not read yet: the \
+-                     broker did not confirm that the topic is still the one the range was read \
++                     broker did not say whether the topic is still the one the range was read \
+                      from (see why). If it was deleted and recreated, its records would be \
+                      archived as that range. The engine asks again after retry_secs, skips \
+-                     nothing and reads every other partition. If this repeats, check the \
+-                     brokers and see VtopKafkaTopicRecreated in the runbooks"
++                     nothing and reads every other partition. Check the brokers if this repeats"
+                 );
+             }
+         }
+@@ -3792,8 +3666,6 @@ impl KafkaSource {
+         let live: std::collections::HashSet<&str> =
+             live_topics.iter().map(|s| s.as_str()).collect();
+         self.partitions.retain(&live);
+-        self.not_started
+-            .retain(|(topic, _)| live.contains(topic.as_str()));
+         self.warnings.retain_topics(&live);
+         // Per-partition start state is kept through a grace period (review
+         // of #675): a listing that misses a topic once (a lagging broker)
+@@ -4577,7 +4449,7 @@ impl SourceAdapter for KafkaSource {
+         // The ids of the topics this pass reads are what its markers carry
+         // (so a restart can tell a recreated topic from the old one).
+         let pass_topics: Vec<String> = sources.iter().map(|s| s.source_name.clone()).collect();
+-        self.confirm_handed_back();
++        self.confirm_handed_back(&pass_topics);
+         self.refresh_topic_ids(&pass_topics);
+         self.finish_switches(&pass_topics);
+         // A metadata failure for ONE topic must not abort the pass for the
+@@ -4744,7 +4616,6 @@ impl SourceAdapter for KafkaSource {
+                 }
+             }
+         }
+-        self.note_not_started(sources, &partitions_by_source, &assignment_set);
+         // Nothing to assign (no sources, every topic is partitionless, or
+         // every partition waits for its start):
+         // return without polling. The serial path never waited in this case,
+@@ -5087,21 +4958,8 @@ impl SourceAdapter for KafkaSource {
+             let answers = self.describe_topics(&ask);
+             self.judge_handed_back(&ask, &answers);
+             for (idx, p, key) in read_again {
+-                let range = &self.handed_back[&key];
+-                if range.ask_at.is_none() {
+-                    continue;
+-                }
+-                acc.discard(idx, p);
+-                if range.named == Named::Another {
+-                    tracing::warn!(
+-                        topic = %key.0,
+-                        partition = key.1,
+-                        topic_id = %range.topic_id,
+-                        "a failed range of this kafka partition was read again, and the broker \
+-                         then gave the topic another id: it was deleted and recreated. What was \
+-                         read is dropped and not archived as that range. The partition is not \
+-                         read yet: the engine asks for the id again at the next pass"
+-                    );
++                if self.handed_back[&key].ask_at.is_some() {
++                    acc.discard(idx, p);
+                 }
+             }
+         }
+@@ -5572,17 +5430,10 @@ impl SourceAdapter for KafkaSource {
+                 if let Some(id) = topic_id {
+                     let through = cur.last_read_offset.unwrap_or(-1).max(*start_offset);
+                     let waiting = self.handed_back.get(&key).map(|range| range.through);
+-                    // What the broker said of the topic holds for this range
+-                    // too, whichever partition it was said for.
+-                    let of_topic = |((of, _), range): &(&(String, i32), &HandedBack)| {
+-                        of == topic && range.topic_id == *id
+-                    };
+-                    let other = self.handed_back.iter().find(of_topic);
+                     let range = HandedBack {
+                         topic_id: id.clone(),
+                         through: waiting.unwrap_or(-1).max(through),
+                         ask_at: Some(Instant::now()),
+-                        named: other.map_or(Named::Own, |(_, range)| range.named),
+                     };
+                     self.handed_back.insert(key, range);
+                 }
+@@ -7533,136 +7384,6 @@ mod tests {
+         assert_eq!(src.position(&tp("t", 0)), Some(0));
+     }
+ 
+-    /// Once another id was given, the range's own counts only when it is given
+-    /// twice, [`TOPIC_ID_RETRY`] apart: one wrong answer does not stop the
+-    /// partition for good. What says nothing in between changes nothing, and
+-    /// another id starts it again. Each answer that keeps the partition
+-    /// waiting has its own reason.
+-    #[test]
+-    fn after_another_id_the_ranges_own_counts_when_given_twice() {
+-        let retired = HashSet::from(["older".to_owned()]);
+-        let mut range = HandedBack {
+-            topic_id: "own".into(),
+-            through: 9,
+-            ask_at: Some(Instant::now()),
+-            named: Named::Own,
+-        };
+-        let start = Instant::now();
+-        let id = |id| Ok(Some(Some(id)));
+-        type Answer = Result<Option<Option<&'static str>>, &'static str>;
+-        // At which second, the answer, when to ask again, and the reason.
+-        let again = "another id before";
+-        let steps: [(u64, Answer, Option<u64>, Option<&str>); 13] = [
+-            (0, id("own"), None, None),
+-            (1, id("new"), Some(1), None),
+-            (2, id("own"), Some(32), Some(again)),
+-            (12, id("own"), Some(32), Some(again)),
+-            (13, Ok(Some(None)), Some(43), Some("gave no id for it")),
+-            (14, Ok(None), Some(44), Some("did not describe the topic")),
+-            (15, Err("timed out"), Some(45), Some("timed out")),
+-            (16, id("older"), Some(46), Some("the id of an older topic")),
+-            (20, id("new"), Some(20), None),
+-            (33, id("own"), Some(63), Some(again)),
+-            (62, id("own"), Some(63), Some(again)),
+-            (63, id("own"), None, None),
+-            (64, id("own"), None, None),
+-        ];
+-        let at = |seconds| start + Duration::from_secs(seconds);
+-        for (now, answer, ask, why) in steps {
+-            let said = range.judge(answer, Some(&retired), at(now));
+-            assert_eq!(range.ask_at, ask.map(at), "{answer:?}");
+-            assert_eq!(said.is_some(), why.is_some(), "{said:?}");
+-            assert!(said.unwrap_or("").contains(why.unwrap_or("")), "{said:?}");
+-        }
+-    }
+-
+-    /// Another id given for the topic holds for each of its ranges, also one
+-    /// handed back later, and every partition of it is named as waiting.
+-    #[tokio::test]
+-    async fn a_range_handed_back_after_another_id_waits_like_the_others() {
+-        let given = |id: &str| Ok(HashMap::from([("t".to_owned(), Some(id.to_owned()))]));
+-        let topics = ["t".to_owned()];
+-        let mut src = source_of_a_recreated_topic();
+-        for partition in 0..3 {
+-            src.start_at_beginning(&tp("t", partition), 0);
+-        }
+-        let of = |partition| offsets_in(partition, Some("inc-2"), 5, 5);
+-        src.replay_from_marker(&of(0)).await.unwrap();
+-        src.judge_handed_back(&topics, &given("inc-3"));
+-        for result in src.replay_from_markers(&[of(0), of(1)]).await {
+-            result.unwrap();
+-        }
+-        src.judge_handed_back(&topics, &given("inc-2"));
+-        assert_eq!(src.partitions_waiting(), ["t[0]", "t[1]"]);
+-        for range in src.handed_back.values_mut() {
+-            range.named = Named::Own;
+-        }
+-        src.judge_handed_back(&topics, &given("inc-2"));
+-        assert!(src.partitions_waiting().is_empty());
+-    }
+-
+-    /// The way out the runbook gives for a broker that never names the topic
+-    /// again: a consumer group that was never used, with `earliest`. It is not
+-    /// asked about the old group's range, and reads the log from its start.
+-    #[tokio::test]
+-    async fn a_new_consumer_group_reads_a_range_that_waits_for_an_id() {
+-        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+-        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+-        cluster.create_topic("t", 1, 1).unwrap();
+-        let mut cfg = cfg();
+-        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+-        let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+-        for _ in 0..20 {
+-            let record = BaseRecord::<(), str>::to("t").partition(0);
+-            producer.send(record.payload("x")).unwrap();
+-        }
+-        producer.flush(Duration::from_secs(10)).unwrap();
+-        let topic = DiscoveredSource {
+-            source_type: SourceType::Kafka,
+-            source_name: "t".into(),
+-            format: TelemetryFormat::Raw,
+-        };
+-        let committed = |topic_id| LedgerResume {
+-            topic: "t",
+-            partition: 0,
+-            consumer_group: "vtop-engine",
+-            topic_id,
+-            end_offset: 9,
+-            newest_end: Some(9),
+-        };
+-        let mut new_group = cfg.clone();
+-        new_group.consumer_group = "never-used".into();
+-        // The mock does not answer when it is asked for ids. A broker before
+-        // Kafka 2.8 answers, and gives none.
+-        let runs = [(&cfg, 0), (&new_group, 20)];
+-        let runs = runs.map(|(cfg, expect)| [(cfg, expect, 0), (cfg, expect, 100)]);
+-        for (cfg, expect, answers) in runs.into_iter().flatten() {
+-            let mut src = KafkaSource::new(cfg.clone(), TelemetryFormat::Raw).unwrap();
+-            let no_id = HashMap::from([("t".to_owned(), None)]);
+-            src.scripted_ids.extend(vec![no_id; answers]);
+-            src.seed_committed_from_ledger([committed(Some("inc-1"))]);
+-            let range = offsets_of(Some("inc-1"), 10, 10);
+-            src.replay_from_marker(&range).await.unwrap();
+-            let mut read = Vec::new();
+-            for _ in 0..if expect == 0 { 5 } else { 30 } {
+-                let wait = Duration::from_secs(1);
+-                let report = src
+-                    .read_all_batch_candidates(std::slice::from_ref(&topic), 1000, 1 << 20, wait)
+-                    .await
+-                    .unwrap();
+-                for batch in report.outcomes.into_iter().flat_map(|o| o.result.unwrap()) {
+-                    read.push(batch.progress_start.clone());
+-                    assert_eq!(batch.records.len(), 20, "from the start of the log");
+-                }
+-                if !read.is_empty() {
+-                    break;
+-                }
+-            }
+-            assert_eq!(read.len(), usize::from(expect > 0), "{read:?}");
+-            assert_eq!(src.partitions_waiting().is_empty(), expect > 0);
+-        }
+-    }
+-
+     /// Everything read before the hand-back is to be read again, and what the
+     /// engine bounds; a range that waits is not forgotten for a later one. A
+     /// topic known to be another one drops them all.
+diff --git a/crates/vtop-cli/src/commands.rs b/crates/vtop-cli/src/commands.rs
+index ecd63188..d00709a3 100644
+--- a/crates/vtop-cli/src/commands.rs
++++ b/crates/vtop-cli/src/commands.rs
+@@ -767,9 +767,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
+             };
+             // What this run knows it did not archive: files it could not go on
+             // to, sources it could not read, ranges that failed earlier and
+-            // that a source refused to give again or gave only in part, Kafka
+-            // partitions whose start is not known yet, and batches that
+-            // failed. Said after the batches, where it is not
++            // that a source refused to give again or gave only in part, and
++            // batches that failed. Said after the batches, where it is not
+             // scrolled away by them, and as one event for whoever reads the
+             // log.
+             let left = engine.files_left_for_next_run();
+@@ -780,7 +779,6 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
+                 .filter(|of| **of == source_type)
+                 .count();
+             let unfinished = engine.ranges_unfinished(&source_type);
+-            let waiting = engine.partitions_waiting(&source_type);
+             let in_part = engine.sources_read_in_part(&source_type);
+             let uncommitted = outcomes.iter().filter(|o| !o.committed).count();
+             let mut notes = Vec::new();
+@@ -800,9 +798,6 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
+             if unfinished > 0 {
+                 notes.push(crate::engine::ranges_unfinished_note(unfinished));
+             }
+-            if !waiting.is_empty() {
+-                notes.push(crate::engine::partitions_waiting_note(&waiting));
+-            }
+             if uncommitted > 0 {
+                 notes.push(crate::engine::batches_not_committed_note(uncommitted));
+             }
+@@ -814,7 +809,6 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
+                     sources_read_in_part = in_part,
+                     ranges_not_handed_back = refused,
+                     ranges_unfinished = unfinished,
+-                    partitions_waiting = waiting.len(),
+                     batches_not_committed = uncommitted,
+                     "process-once did not archive everything it knows of"
+                 );
+diff --git a/crates/vtop-cli/src/coverage/ledger_scan.rs b/crates/vtop-cli/src/coverage/ledger_scan.rs
+index 6194c5fa..09e704a9 100644
+--- a/crates/vtop-cli/src/coverage/ledger_scan.rs
++++ b/crates/vtop-cli/src/coverage/ledger_scan.rs
+@@ -9,8 +9,8 @@
+ //!
+ //! The verdict does not change with it. A unit's generations, its holes and
+ //! its unproven stretches depend on that unit's own rows and on their order.
+-//! One fact is shared across Kafka partitions: which topic id their topic and
+-//! group read last ([`topics_read_last`]). The rows are sorted by unit first and by creation second,
++//! One fact is shared across Kafka partitions: the last id seen for their
++//! topic and group. The rows are sorted by unit first and by creation second,
+ //! and [`audit_unit`] judges one unit after the other.
+ 
+ use std::collections::{HashMap, HashSet};
+@@ -160,68 +160,6 @@ fn topic_id(record: &BatchRecord) -> Option<&str> {
+     }
+ }
+ 
+-/// For each topic and consumer group, the [`hash128`] of the id the topic has
+-/// now, as far as the rows tell: the one the engine began to read last. A topic
+-/// id belongs to every partition of the topic, and the new topic can have fewer
+-/// of them, or some that are still empty, so the rows of all partitions are
+-/// looked at together. `ranges` are sorted by unit and then by creation.
+-///
+-/// It is not the id of the row created last. A row is created when its batch is
+-/// sealed, and one of the old topic can be sealed after the first of the new.
+-///
+-/// An id begins with its first row. It begins again when brokers that lag have
+-/// named another id meanwhile: the engine then reads the topic from its
+-/// beginning, so a row starts below what its partition has committed under that
+-/// id. A batch sealed late does not, for it goes on from there. A row without
+-/// an id does not say which topic exists, and is left out.
+-///
+-/// One case the rows cannot tell: a batch sealed late that is the first row of
+-/// its id in any partition. Its topic is then taken for the newer one.
+-fn topics_read_last<'u>(
+-    units: &'u [(Unit, u32)],
+-    ranges: &[RowRange],
+-) -> HashMap<(&'u str, &'u str), u128> {
+-    // Per id: its first row, and the last one it began again with.
+-    type Began = (Order, Option<Order>);
+-    let mut topics: HashMap<(&str, &str), HashMap<u128, Began>> = HashMap::new();
+-    // How far the partition at hand is committed under each id.
+-    let mut committed: HashMap<u128, u64> = HashMap::new();
+-    let mut partition = None;
+-    for row in ranges.iter().filter(|row| row.has_content) {
+-        let Unit::Kafka {
+-            topic,
+-            consumer_group,
+-            ..
+-        } = &units[row.unit as usize].0
+-        else {
+-            continue;
+-        };
+-        if partition.replace(row.unit) != Some(row.unit) {
+-            committed.clear();
+-        }
+-        let through = committed.entry(row.content).or_default();
+-        let again = (row.start < *through).then(|| row.order());
+-        if row.state == BatchState::SourceCommitted {
+-            *through = (*through).max(row.end);
+-        }
+-        let ids = topics
+-            .entry((topic.as_str(), consumer_group.as_str()))
+-            .or_default();
+-        let (first, last) = ids.entry(row.content).or_insert((row.order(), None));
+-        *first = (*first).min(row.order());
+-        *last = (*last).max(again);
+-    }
+-    let read_last = |ids: HashMap<u128, Began>| {
+-        let ids = ids.into_iter();
+-        ids.max_by_key(|(_, (first, again))| again.unwrap_or(*first))
+-            .map(|(id, _)| id)
+-    };
+-    topics
+-        .into_iter()
+-        .filter_map(|(topic, ids)| Some((topic, read_last(ids)?)))
+-        .collect()
+-}
+-
+ /// Judge each incarnation of a recreated topic's partition by itself, and
+ /// where it begins: the offsets of a new topic begin at 0, and a release that
+ /// did not start it there went on where it stood in the old one.
+@@ -374,7 +312,27 @@ impl RowRanges {
+         ranges.sort_unstable_by_key(|range| (range.unit, range.order()));
+         stretches.sort_unstable_by_key(|stretch| (stretch.unit, stretch.order));
+ 
+-        let read_last = topics_read_last(&units, &ranges);
++        // A topic id belongs to every partition of the topic. The new
++        // topic can have fewer partitions, or some that are still empty,
++        // so their rows alone cannot show that the old topic is gone.
++        // Compare creation order, because the rows are grouped by unit.
++        let mut latest = HashMap::new();
++        for row in ranges.iter().filter(|row| row.has_content) {
++            if let Unit::Kafka {
++                topic,
++                consumer_group,
++                ..
++            } = &units[row.unit as usize].0
++            {
++                let entry = latest
++                    .entry((topic, consumer_group))
++                    .or_insert((row.order(), row.content));
++                if row.order() > entry.0 {
++                    *entry = (row.order(), row.content);
++                }
++            }
++        }
++
+         let mut ranges = ranges.into_iter().peekable();
+         let mut stretches = stretches.into_iter().peekable();
+         let mut reports = Vec::new();
+@@ -431,7 +389,7 @@ impl RowRanges {
+             {
+                 let ids = &incarnations.ids;
+                 if !ids.is_empty() {
+-                    let last = read_last[&(topic.as_str(), consumer_group.as_str())];
++                    let (_, last) = latest[&(topic, consumer_group)];
+                     let current = ids.iter().position(|id| *id == last).map(index);
+                     if ids.len() > 1 || current.is_none() {
+                         reports.extend(audit_incarnations(unit, found, current, |number| {
+@@ -443,15 +401,7 @@ impl RowRanges {
+             }
+             for (number, (rows, unproven)) in found {
+                 let unit = unit.clone().at_generation(number);
+-                let mut report = audit_unit(unit, rows, &unproven);
+-                // Of a topic with one id, named where a range of it failed.
+-                if let Some(report) = report.as_mut().filter(|r| !r.failed_holes.is_empty()) {
+-                    if let Some(id) = incarnations.ids.first() {
+-                        let id = topic_ids.get(id).cloned();
+-                        report.unit = report.unit.clone().of_topic_id(id);
+-                    }
+-                }
+-                reports.extend(report);
++                reports.extend(audit_unit(unit, rows, &unproven));
+             }
+         }
+         reports
+diff --git a/crates/vtop-cli/src/engine.rs b/crates/vtop-cli/src/engine.rs
+index 2d7c686e..2c38b9f9 100644
+--- a/crates/vtop-cli/src/engine.rs
++++ b/crates/vtop-cli/src/engine.rs
+@@ -4574,24 +4574,6 @@ impl Engine {
+             .count()
+     }
+ 
+-    /// The Kafka partitions of `source_type` that the last pass over their
+-    /// topic did not read, because where to start in them is not known, or
+-    /// whether their topic is still the one a failed range was read from.
+-    /// Finding no records says nothing about them. Empty for a file or spool.
+-    pub fn partitions_waiting(&mut self, source_type: &SourceType) -> Vec<String> {
+-        #[cfg(feature = "kafka")]
+-        if let Some(kafka) = self
+-            .adapters
+-            .get_mut(source_type)
+-            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<KafkaSource>())
+-        {
+-            return kafka.partitions_waiting();
+-        }
+-        #[cfg(not(feature = "kafka"))]
+-        let _ = source_type;
+-        Vec::new()
+-    }
+-
+     /// How many files or spools held more than the last read of them took in
+     /// (`max_records`, `max_bytes`), after [`Self::process_once`]: it reads
+     /// each once, so the rest is for the next run. 0 for Kafka, whose poll
+@@ -9189,27 +9171,6 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
+     )
+ }
+ 
+-/// How many of the partitions that wait [`partitions_waiting_note`] names.
+-const MAX_WAITING_NAMED: usize = 20;
+-
+-/// What `process-once` says when it did not read Kafka partitions, because
+-/// where to start in them is not known yet. Like [`files_left_note`], it does
+-/// not quote the line that ends a drain.
+-pub(crate) fn partitions_waiting_note(waiting: &[String]) -> String {
+-    let named = waiting.len().min(MAX_WAITING_NAMED);
+-    let mut names = waiting[..named].join(", ");
+-    if waiting.len() > named {
+-        names.push_str(&format!(" and {} more", waiting.len() - named));
+-    }
+-    format!(
+-        "{} Kafka partition(s) or recreated topic(s) are not read yet and may hold records that \
+-         are not archived: \
+-         {names}. The log says why, at WARN. Do not delete their topics. Run process-once again \
+-         until a run finds nothing to archive, or use `run`",
+-        waiting.len()
+-    )
+-}
+-
+ /// What `process-once` says when sources could not be read. Like
+ /// [`files_left_note`], it does not quote the line that ends a drain.
+ ///
+@@ -16021,17 +15982,12 @@ mod tests {
+     /// drained must not hold it, or the script stops at the first run.
+     #[test]
+     fn the_lines_that_say_a_backlog_is_not_drained_do_not_hold_the_line_that_says_it_is() {
+-        let waiting = |n| -> String {
+-            let names: Vec<String> = (0..n).map(|p| format!("t[{p}]")).collect();
+-            partitions_waiting_note(&names)
+-        };
+         for note in [
+             files_left_note(7),
+             sources_not_read_note(7, 0),
+             sources_not_read_note(7, 3),
+             ranges_not_handed_back_note(7),
+             ranges_unfinished_note(7),
+-            waiting(7),
+             sources_read_in_part_note(7),
+             batches_not_committed_note(7),
+         ] {
+@@ -16039,9 +15995,6 @@ mod tests {
+             assert!(!note.contains("no records available"), "{note}");
+         }
+         assert!(ranges_unfinished_note(7).contains("raise `source_poll_wait_ms`"));
+-        assert!(waiting(2).contains("archived: t[0], t[1]. The log"));
+-        assert!(waiting(20).contains("t[19]. The log"));
+-        assert!(waiting(21).contains("t[19] and 1 more. The log"));
+         assert!(!sources_not_read_note(7, 0).contains("DEBUG"));
+         assert!(sources_not_read_note(7, 3).contains("3 of them"));
+         assert!(!sources_not_read_note(100, 0).contains("at most"));

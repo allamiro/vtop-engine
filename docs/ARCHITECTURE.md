@@ -361,6 +361,20 @@ While running, the partition list changes in ways a restart never sees, and
   again (a duplicate, never a gap). A range of the old topic that is still in
   flight is archived and settles without a source commit; one that failed is
   gone with the topic, and is reported and retired (SUPERSEDED).
+  A failed range is never read again on an id that is up to a minute old: the
+  offsets of the new log would be archived as that range, and the loss would
+  have no name. The engine asks for the id before it reads the range, and once
+  more before it keeps what it read, because the topic can be recreated in
+  between. Only the id the range was read under lets it go on. If another one is
+  given before the read, the range is reported at the end of that pass. If it is
+  given after the read, what was read is dropped and the next pass asks again. A
+  broker that lags can then still name the old topic while the partition's leader
+  serves the new log, so from then on the range's own id counts only when it is
+  given twice, 30 seconds apart. With no answer, no id, or the id of an older
+  topic, the partition is not read (`start_deferred`) and the engine asks again
+  after 30 seconds; other partitions are read. `process-once` names each partition
+  that waits and does not print `no records available`. A range recorded without a
+  topic id is read again without this check.
   Without a topic id (a broker before Kafka 2.8, or one that refuses to say) the
   engine keeps its position, and the records of the new log below it are skipped:
   see [VtopKafkaTopicRecreated](operate/runbooks.md#vtopkafkatopicrecreated).
@@ -1488,14 +1502,14 @@ On startup, the `replay` module inspects `vtop-state` and maps each incomplete b
 
    | `event` | Level | `result` | Condition and action |
    |---|---|---|---|
-   | `replay_rebuilt` | info | `exact` | the window covers exactly the recorded range and was sealed at the recorded instant, so it names the same derived key, and the key decision used it (with `recorded_digest`, or `unknown` when the earlier attempt recorded no upload); its bytes match the object the earlier attempt uploaded, where the ledger recorded one |
+   | `replay_rebuilt` | info | `exact` | the window covers exactly the recorded range and was sealed at the recorded instant, so it names the same derived key, and the key decision used it (with `recorded_digest`, or `unknown` when the earlier attempt recorded no upload); its bytes match the object the earlier attempt uploaded, where the ledger recorded one. Without a digest of both attempts the range is all that is compared, and the line says that the bytes were not |
    | `replay_key_fallback` | info | `fallback` | the window covers exactly the recorded range with the same bytes, but the key decision fell back to the attempt key (an `object_key_fallback` or `object_key_per_attempt` event for the same batch says why), so a second object is written; the counter for the reason is `vtop_object_key_decisions_total` |
    | `replay_bound_refused` | warn | `refused` | the re-read could not stop at the recorded end (the reason is a field); it reads to the current end as before, so a second object may be written; rate-limited per source with a `suppressed` count; find what rewrote or truncated the source, and run `vtopctl audit-coverage` |
    | `replay_bound_too_large` | warn | `too_large` | the range is over 4x the current limits and is not bounded; raise the limits back or accept a second object |
    | `replay_window_dropped` | warn | `dropped_at_stop` | the engine stopped inside a rebuild; the partial window was dropped, and the next start reads the range again; nothing to do |
    | `replay_bytes_differ` | warn | `bytes_differ` | the window covers exactly the recorded range, but its digest differs from the object the earlier attempt uploaded (the row's `object_sha256`); the batch is written under its own key and the earlier object is left untouched; nothing to do if compression, format or checksum settings changed since, otherwise run `vtopctl scrub` |
 
-   Each is reported once the batch is VERIFIED, so an attempt that fails again (a store outage) is not counted. A window whose row recorded no seal instant (a row from before v0.10.0) is not reported unless its digest differs: it was sealed when it was read again. The earlier digest is the one the ledger recorded with `OBJECT_UPLOADED`. A failed attempt that put its object and then lost that write (a crash, or a ledger fault) records none, so a rebuild of it is judged on its range alone and counted `exact`, its event saying `recorded_digest: unknown`.
+   Each is reported once the batch is VERIFIED, so an attempt that fails again (a store outage) is not counted. A window whose row recorded no seal instant (a row from before v0.10.0) is not reported unless its digest differs: it was sealed when it was read again. The earlier digest is the one the ledger recorded with `OBJECT_UPLOADED`. A failed attempt that put its object and then lost that write (a crash, or a ledger fault) records none, so a rebuild of it is judged on its range alone and counted `exact`, its event saying `recorded_digest: unknown` and that the records were not compared.
 
    **What stays per attempt, and why.** The `batch_id` keeps its stamp and random suffix: it names the ledger row and the manifest (`{batch_id}.manifest.json`). A ledger row is one attempt: a FAILED or `REPLAY_REQUIRED` row and the row of the replay that succeeded are both kept, and a unique id per attempt keeps their transitions and claims apart (`batch_id` is the primary key of both stores). A manifest is per attempt for the same reason: it carries the `batch_id`, its own `created_at` and the self-hash and version id its row pinned (#135), so one attempt's manifest written over another's would break the pinned row's binding. Several manifests can therefore name one object, and they are always attempts at one unit's range with the same bytes, so a reader can dedupe them by the object URI. Batches of different units never share an object.
 

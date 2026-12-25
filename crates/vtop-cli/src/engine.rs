@@ -4574,6 +4574,24 @@ impl Engine {
             .count()
     }
 
+    /// The Kafka partitions of `source_type` that the last pass over their
+    /// topic did not read, because where to start in them is not known, or
+    /// whether their topic is still the one a failed range was read from.
+    /// Finding no records says nothing about them. Empty for a file or spool.
+    pub fn partitions_waiting(&mut self, source_type: &SourceType) -> Vec<String> {
+        #[cfg(feature = "kafka")]
+        if let Some(kafka) = self
+            .adapters
+            .get_mut(source_type)
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<KafkaSource>())
+        {
+            return kafka.partitions_waiting();
+        }
+        #[cfg(not(feature = "kafka"))]
+        let _ = source_type;
+        Vec::new()
+    }
+
     /// How many files or spools held more than the last read of them took in
     /// (`max_records`, `max_bytes`), after [`Self::process_once`]: it reads
     /// each once, so the rest is for the next run. 0 for Kafka, whose poll
@@ -6226,6 +6244,12 @@ impl Engine {
                 .span_bytes()
                 .is_some_and(|n| n > cap.saturating_mul(limits.1 as u64));
             if records_over || bytes_over {
+                // Skipping the cut keeps memory bounded. Kafka still needs
+                // the end to guard every read against a replacement topic.
+                #[cfg(feature = "kafka")]
+                if let Some(kafka) = adapter.as_any_mut().downcast_mut::<KafkaSource>() {
+                    kafka.guard_replay_through(&window.end);
+                }
                 let (tenant, format) = self.replay_labels(&adapter.source_type(), window.source());
                 crate::rebuild::note_too_large(
                     &window,
@@ -6346,8 +6370,9 @@ impl Engine {
                 source = window.source(),
                 range = %window.range(),
                 "a failed range of {} was to be read again, and its topic was deleted and \
-                 recreated first. It is gone with the old topic, unless it was read shortly \
-                 after that: it is then of the new topic, which is read from its beginning",
+                 recreated first. It will not be re-read: it is gone with the old topic, unless \
+                 it was read shortly after that, when it is of the new topic, which is read from \
+                 its beginning",
                 window.source()
             );
         }
@@ -7200,9 +7225,9 @@ impl Engine {
             source = %rec.source_name,
             range = %range,
             "batch {} (range {range} of {}) was not archived, and its topic was deleted and \
-             recreated since. It is gone with the old topic, unless it was read shortly after \
-             that: it is then of the new topic, which is read from its beginning. It is retired, \
-             so this line is not repeated",
+             recreated since. It will not be re-read: it is gone with the old topic, unless it \
+             was read shortly after that, when it is of the new topic, which is read from its \
+             beginning. It is retired, so this line is not repeated",
             rec.batch_id,
             rec.source_name,
         );
@@ -9161,6 +9186,27 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
          for that source in the log: if a record is longer than `max_bytes`, set the limit back \
          to what it was when the range failed. If there is none and the source is Kafka, raise \
          `source_poll_wait_ms`"
+    )
+}
+
+/// How many of the partitions that wait [`partitions_waiting_note`] names.
+const MAX_WAITING_NAMED: usize = 20;
+
+/// What `process-once` says when it did not read Kafka partitions, because
+/// where to start in them is not known yet. Like [`files_left_note`], it does
+/// not quote the line that ends a drain.
+pub(crate) fn partitions_waiting_note(waiting: &[String]) -> String {
+    let named = waiting.len().min(MAX_WAITING_NAMED);
+    let mut names = waiting[..named].join(", ");
+    if waiting.len() > named {
+        names.push_str(&format!(" and {} more", waiting.len() - named));
+    }
+    format!(
+        "{} Kafka partition(s) or recreated topic(s) are not read yet and may hold records that \
+         are not archived: \
+         {names}. The log says why, at WARN. Do not delete their topics. Run process-once again \
+         until a run finds nothing to archive, or use `run`",
+        waiting.len()
     )
 }
 
@@ -15975,12 +16021,17 @@ mod tests {
     /// drained must not hold it, or the script stops at the first run.
     #[test]
     fn the_lines_that_say_a_backlog_is_not_drained_do_not_hold_the_line_that_says_it_is() {
+        let waiting = |n| -> String {
+            let names: Vec<String> = (0..n).map(|p| format!("t[{p}]")).collect();
+            partitions_waiting_note(&names)
+        };
         for note in [
             files_left_note(7),
             sources_not_read_note(7, 0),
             sources_not_read_note(7, 3),
             ranges_not_handed_back_note(7),
             ranges_unfinished_note(7),
+            waiting(7),
             sources_read_in_part_note(7),
             batches_not_committed_note(7),
         ] {
@@ -15988,6 +16039,9 @@ mod tests {
             assert!(!note.contains("no records available"), "{note}");
         }
         assert!(ranges_unfinished_note(7).contains("raise `source_poll_wait_ms`"));
+        assert!(waiting(2).contains("archived: t[0], t[1]. The log"));
+        assert!(waiting(20).contains("t[19]. The log"));
+        assert!(waiting(21).contains("t[19] and 1 more. The log"));
         assert!(!sources_not_read_note(7, 0).contains("DEBUG"));
         assert!(sources_not_read_note(7, 3).contains("3 of them"));
         assert!(!sources_not_read_note(100, 0).contains("at most"));
