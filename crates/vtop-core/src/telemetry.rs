@@ -420,8 +420,10 @@ pub struct Metrics {
     /// `new_partition_from_beginning`, `start_deferred` (where a partition
     /// starts could not be established; asked again), `pinned_before_renewal`
     /// and `recreated_or_truncated`. The last one is the one to alert on: the
-    /// ledger cannot tell a recreated topic from the old one. Labelled by
-    /// event only, a fixed set; the topic and partition are in the log line
+    /// ledger cannot tell a recreated topic from the old one. And, once per
+    /// topic, what its records have that the archive does not keep:
+    /// `not_kept_null`, `not_kept_newline`, `not_kept_key` and
+    /// `not_kept_headers`. Labelled by event only, a fixed set; the topic and partition are in the log line
     /// beside it.
     pub kafka_partition_events_total: IntCounterVec,
 
@@ -658,7 +660,7 @@ impl Metrics {
         )?;
         let kafka_partition_events_total = cv(
             "kafka_partition_events_total",
-            "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, pinned_before_renewal, recreated_or_truncated",
+            "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, pinned_before_renewal, recreated_or_truncated; and, once per topic, what its records have that the archive does not keep: not_kept_null, not_kept_newline, not_kept_key, not_kept_headers",
             vec!["event"],
         )?;
         let audit_events_total = cv(

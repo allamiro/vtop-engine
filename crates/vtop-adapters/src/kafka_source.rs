@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
-use rdkafka::message::Message;
+use rdkafka::message::{Headers, Message};
 use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::Offset;
 use regex::Regex;
@@ -1621,6 +1621,9 @@ pub struct KafkaSource {
     /// Deliberately NOT pruned with dead topics: observed loss stays owed
     /// even if its topic died. BTreeMap so delivery order is deterministic.
     pending_lost: BTreeMap<String, u64>,
+    /// What each topic's records had that the archive does not keep, as far as
+    /// it has been said: once for each in the life of the process.
+    said_not_kept: HashMap<String, BTreeSet<NotKept>>,
     /// Partitions paused mid-pass (topic hit its budget); resumed at the
     /// start of the next pass.
     paused: Vec<(String, i32)>,
@@ -1722,6 +1725,32 @@ pub struct KafkaSource {
 const PARTITION_CACHE_TTL: Duration = Duration::from_secs(300);
 
 impl KafkaSource {
+    /// Say once per topic what of its records the archive does not keep.
+    /// Returns whether it was news.
+    fn say_not_kept(
+        &mut self,
+        topic: &str,
+        what: NotKept,
+        (partition, offset): (i32, i64),
+    ) -> bool {
+        let said = self.said_not_kept.entry(topic.to_owned()).or_default();
+        if !said.insert(what) {
+            return false;
+        }
+        count_partition_event(what.event());
+        tracing::warn!(
+            event = what.event(),
+            topic,
+            partition,
+            offset,
+            "topic {topic}: {} (first seen at partition {partition}, offset {offset}). The archive \
+             holds the values of the records, one after the other, each ended by a newline: do not \
+             let the topic expire if you need more than that back",
+            what.what()
+        );
+        true
+    }
+
     /// How many times this adapter has (re)assigned its partitions, each a
     /// restart of every partition's fetcher. For tests: a pass that fills its
     /// budget must not cause one.
@@ -1756,6 +1785,7 @@ impl KafkaSource {
             last_retention_check: None,
             reported_lost_through: HashMap::new(),
             pending_lost: BTreeMap::new(),
+            said_not_kept: HashMap::new(),
             paused: Vec::new(),
             cuts: HashMap::new(),
             handed_back: HashMap::new(),
@@ -3833,6 +3863,7 @@ impl KafkaSource {
         self.stored_since.retain(|(topic, _), _| keep(topic));
         self.pin_deferred.retain(|(topic, _), _| keep(topic));
         self.has_commit.retain(|(topic, _)| keep(topic));
+        self.said_not_kept.retain(|topic, _| keep(topic));
         self.born_deferred.retain(|(topic, _), _| keep(topic));
         // The loss bookmark tracks a broker-side fact, so it lives exactly as
         // long as the broker-side subject: a topic absent from live metadata
@@ -4128,6 +4159,54 @@ fn partition_ids_from_answer(
 /// added in between is assigned from its beginning when nothing is committed
 /// for it, so the interval bounds how late it is read, not what is read.
 const PARTITION_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// What a record has that its line in the archive does not. The archive of a
+/// topic is the values of its records, each ended by a newline, so nothing
+/// read from it can tell these apart again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum NotKept {
+    /// No value at all (a tombstone), which an empty value looks like.
+    Null,
+    /// A newline in the value: one record becomes several lines, or one at the
+    /// end of the value is taken for the one that ends the line.
+    Newline,
+    Key,
+    Headers,
+}
+
+impl NotKept {
+    fn event(self) -> &'static str {
+        match self {
+            Self::Null => "not_kept_null",
+            Self::Newline => "not_kept_newline",
+            Self::Key => "not_kept_key",
+            Self::Headers => "not_kept_headers",
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            Self::Null => "records without a value (tombstones) are archived as empty lines",
+            Self::Newline => {
+                "values that contain a newline are archived as they are, so one record is \
+                 several lines, or its last newline is taken for the end of the line"
+            }
+            Self::Key => "record keys are not archived",
+            Self::Headers => "record headers are not archived",
+        }
+    }
+
+    fn of(value: Option<&[u8]>, key: bool, headers: bool) -> impl Iterator<Item = Self> {
+        [
+            (value.is_none(), Self::Null),
+            (value.is_some_and(|v| v.contains(&b'\n')), Self::Newline),
+            (key, Self::Key),
+            (headers, Self::Headers),
+        ]
+        .into_iter()
+        .filter_map(|(lost, what)| lost.then_some(what))
+    }
+}
 
 /// Count one partition-list event (#675), when metrics are on.
 fn count_partition_event(event: &str) {
@@ -4961,6 +5040,9 @@ impl SourceAdapter for KafkaSource {
         // sticky assignment there would continue after the rejected record.
         let mut must_reassign = false;
         let mut poll_source_failed = false;
+        // The first record of each topic that has something the archive does
+        // not keep, by what it is.
+        let mut not_kept: BTreeMap<(usize, NotKept), (i32, i64)> = BTreeMap::new();
         let deadline = std::time::Instant::now() + max_wait;
         // Cursors are only advanced AFTER the loop, so failing the whole pass
         // below abandons nothing: every accumulated offset is re-read on the
@@ -5015,6 +5097,11 @@ impl SourceAdapter for KafkaSource {
                             if let Some(ts_ms) = msg.timestamp().to_millis() {
                                 acc.note_timestamp(idx, msg.partition(), ts_ms);
                             }
+                            let headers = msg.headers().is_some_and(|h| h.count() > 0);
+                            for what in NotKept::of(msg.payload(), msg.key().is_some(), headers) {
+                                let at = (msg.partition(), msg.offset());
+                                not_kept.entry((idx, what)).or_insert(at);
+                            }
                         }
                         // A record left over the budget (or past a rebuilt
                         // window's end, #626) is NOT a reason to re-assign:
@@ -5058,6 +5145,9 @@ impl SourceAdapter for KafkaSource {
                 },
             )
         };
+        for ((idx, what), at) in not_kept {
+            self.say_not_kept(&sources[idx].source_name, what, at);
+        }
         match polled {
             Ok(PollPass {
                 transport_errors: 0,
@@ -5697,6 +5787,24 @@ impl SourceAdapter for KafkaSource {
 mod tests {
 
     use super::*;
+
+    /// What an archive of lines cannot give back is said once per topic.
+    #[test]
+    fn what_the_archive_does_not_keep_of_a_record_is_said_once() {
+        let of = |value, key, headers| NotKept::of(value, key, headers).collect::<Vec<_>>();
+        assert!(of(Some(b"{}"), false, false).is_empty());
+        assert!(of(Some(b""), false, false).is_empty());
+        assert_eq!(of(None, true, false), [NotKept::Null, NotKept::Key]);
+        for value in ["a\n", "a\nb", "\n"] {
+            let not_kept = of(Some(value.as_bytes()), false, true);
+            assert_eq!(not_kept, [NotKept::Newline, NotKept::Headers], "{value:?}");
+        }
+        let mut source = KafkaSource::new(cfg(), TelemetryFormat::Jsonl).unwrap();
+        assert!(source.say_not_kept("a", NotKept::Key, (0, 1)));
+        assert!(!source.say_not_kept("a", NotKept::Key, (0, 2)));
+        assert!(source.say_not_kept("a", NotKept::Null, (0, 3)));
+        assert!(source.say_not_kept("b", NotKept::Key, (0, 1)));
+    }
 
     fn tp(topic: &str, partition: i32) -> (String, i32) {
         (topic.to_string(), partition)
