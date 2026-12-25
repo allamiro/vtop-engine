@@ -1346,11 +1346,11 @@ fill at about the same time.
 **What to do.**
 
 - **The disk is full.** Free space on the data directory, but do not delete files
-  of the range. No restart is needed on a leader: the next write goes through.
-  If a follower still exports `append` 1 some minutes after there is room, while
-  the leader takes writes, restart that follower. A write that failed in the middle
-  of a group leaves it refusing each append as `ahead of expected_base_offset ...
-  but not durable`, and only a restart ends that. It needs no rebuild.
+  of the range. No restart is needed: a leader goes on with the next write, a
+  follower with the next records from the leader. A follower older than v0.13.0
+  can stay out after a write that failed in the middle of a group. It then refuses
+  each append as `ahead of expected_base_offset ... but not durable`. Restart that
+  follower. It needs no rebuild.
 - **The leader's disk is failing.** Stop that node. Where the replicas elect their
   leader (candidates with a `lease` block), another one takes over. Before you
   stop it, check that the other replicas run, are connected
