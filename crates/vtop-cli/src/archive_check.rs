@@ -108,8 +108,9 @@ impl Check {
                     from,
                     to,
                     "the store was not asked for a part of {path}, the first of it bytes {from} \
-                     to {to}: no committed row in the ledger was found for it, as after pruning. \
-                     The store has what the ledger names of the file, so it can be deleted"
+                     to {to}: no committed row in the ledger was found for it. It was pruned, or \
+                     these bytes were never archived. The store has what the ledger names of the \
+                     file, so it can be deleted"
                 );
             }
             files.archive_answered(&answered.question, answered.answer, answered.began);
@@ -842,6 +843,7 @@ mod tests {
             progress_start: marker(from, from),
             // A batch of several reads ends with the marker of the last one.
             progress_end: marker(to - 1, to),
+            resume: None,
             object_uri: None,
             manifest_uri: None,
             object_sha256: None,
