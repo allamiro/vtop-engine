@@ -2659,7 +2659,6 @@ async fn run_candidate(
     // of scheduling margin (review), not a whole lease.
     let agent_drain = std::time::Duration::from_secs(5)
         .max(std::time::Duration::from_millis(lease.renew_interval_ms).saturating_mul(3));
-    let mut agent_task = tokio::spawn(agent.run(release_lease_rx));
 
     // --- the Kafka gateway, built once (#751) -------------------------------
     // Over a bridge slot and an offset slot that are empty while this node
@@ -2882,9 +2881,32 @@ async fn run_candidate(
         role_flag.store(0, std::sync::atomic::Ordering::Relaxed);
     };
 
+    // For a role that ends. The directory has no owner then, so an error here
+    // is fatal, and leaves through the drain like the others: the node may
+    // still hold the lease, or hold it again.
+    let follow_again = || -> Result<Arc<InProcessFollower>, String> {
+        let reopen = || {
+            let creation = RangeCreation::from_config(&config);
+            let (set, _) = open_range(&config.data_dir, config.segment_id, &range, roll, creation)?;
+            let epochs = ProducerEpochJournal::open(config.data_dir.join("epochs"))
+                .map_err(|error| error.to_string())?;
+            build_follower(set, epochs)
+        };
+        let follower = reopen().map_err(|error| {
+            format!("the range could not be opened again to follow, so the node stops: {error}")
+        })?;
+        install_follower(&follower);
+        Ok(follower)
+    };
+
     let initial = build_follower(set, epochs)?;
     install_follower(&initial);
     let mut phase = Phase::Following(initial);
+
+    // Only now, with everything open that a start opens: a node that ends
+    // before this has never asked for the lease. From here on no error may
+    // return past the drain below, which is what hands the lease back.
+    let mut agent_task = tokio::spawn(agent.run(release_lease_rx));
 
     let mut native_task_done = false;
     // A fatal plane failure, carried out of the loop instead of returned from
@@ -3076,19 +3098,13 @@ async fn run_candidate(
                                             );
                                             stand_down.raise();
                                             publisher.set_target(None);
-                                            let (set, _) = open_range(
-                                                &config.data_dir,
-                                                config.segment_id,
-                                                &range,
-                                                roll,
-                                                RangeCreation::from_config(&config),
-                                            )?;
-                                            let epochs = ProducerEpochJournal::open(
-                                                config.data_dir.join("epochs"),
-                                            )
-                                            .map_err(|error| error.to_string())?;
-                                            let follower = build_follower(set, epochs)?;
-                                            install_follower(&follower);
+                                            let follower = match follow_again() {
+                                                Ok(follower) => follower,
+                                                Err(error) => {
+                                                    fatal = Some(error);
+                                                    break 'supervisor;
+                                                }
+                                            };
                                             phase = Phase::Following(follower);
                                             vtop_meta::stdout_line!(
                                                 "data_node_role_changed role=follower \
@@ -3191,19 +3207,13 @@ async fn run_candidate(
                                 );
                             }
                             drop(built);
-                            let (set, _) =
-                                open_range(
-                                &config.data_dir,
-                                config.segment_id,
-                                &range,
-                                roll,
-                                RangeCreation::from_config(&config),
-                            )?;
-                            let epochs =
-                                ProducerEpochJournal::open(config.data_dir.join("epochs"))
-                                    .map_err(|error| error.to_string())?;
-                            let follower = build_follower(set, epochs)?;
-                            install_follower(&follower);
+                            let follower = match follow_again() {
+                                Ok(follower) => follower,
+                                Err(error) => {
+                                    fatal = Some(error);
+                                    break 'supervisor;
+                                }
+                            };
                             phase = Phase::Following(follower);
                             vtop_meta::stdout_line!(
                                 "data_node_role_changed role=follower node={} \
@@ -3308,18 +3318,13 @@ async fn run_candidate(
                             vtop_meta::stderr_line!("post-demotion commit failed; recovery will handle it: {error}");
                         }
                         drop(broker);
-                        let (set, _) =
-                            open_range(
-                                &config.data_dir,
-                                config.segment_id,
-                                &range,
-                                roll,
-                                RangeCreation::from_config(&config),
-                            )?;
-                        let epochs = ProducerEpochJournal::open(config.data_dir.join("epochs"))
-                            .map_err(|error| error.to_string())?;
-                        let follower = build_follower(set, epochs)?;
-                        install_follower(&follower);
+                        let follower = match follow_again() {
+                            Ok(follower) => follower,
+                            Err(error) => {
+                                fatal = Some(error);
+                                break 'supervisor;
+                            }
+                        };
                         vtop_meta::stdout_line!(
                             "data_node_role_changed role=follower node={}",
                             config.node_uuid
@@ -3349,7 +3354,13 @@ async fn run_candidate(
     // crash-equivalent either way — a produce acks only after fsync, so
     // anything an abort interrupts was never acknowledged — while a range
     // nobody can serve is a range nobody else can take.
-    if fatal.is_some() {
+    if let Some(error) = &fatal {
+        // Said now and not only at the end: the drain can take a while, and a
+        // process that is killed in it would leave no reason behind.
+        vtop_meta::stderr_line!(
+            "node {} stops on this error, and hands the lease of its range back first: {error}",
+            config.node_uuid
+        );
         // NOT READY BEFORE NOT SERVING (review, #410). A fatal exit while
         // FOLLOWING left the flag at 0, and 0 answers /readyz with Ready
         // unconditionally — so for the whole fatal drain the orchestrator
@@ -3429,8 +3440,7 @@ async fn run_candidate(
         Phase::Leading { broker, .. } => Some(broker.quiesce()),
         Phase::Transitioning => None,
     };
-    let _ = release_lease.send(true);
-    let _ = tokio::time::timeout(agent_drain, &mut agent_task).await;
+    hand_the_lease_back(&release_lease, &mut agent_task, agent_drain).await;
     match committed {
         Some(Ok(committed)) => vtop_meta::stdout_line!(
             "data_node_stopped role=candidate node={} committed={committed}",
@@ -3450,6 +3460,27 @@ async fn run_candidate(
         return Err(error);
     }
     Ok(())
+}
+
+/// Tell the lease agent of a candidate to hand the lease back and end, and wait
+/// for that until `limit`.
+///
+/// The agent limits each of its calls to metadata, so with metadata that does
+/// not answer it gives up by itself, normally before `limit`. The limit is for
+/// an agent that does not get that far: one that waits for a lock, say, which
+/// an append holds over its fsync on a disk that stopped answering.
+async fn hand_the_lease_back(
+    release: &tokio::sync::watch::Sender<bool>,
+    agent: &mut tokio::task::JoinHandle<()>,
+    limit: Duration,
+) {
+    let _ = release.send(true);
+    if tokio::time::timeout(limit, agent).await.is_err() {
+        vtop_meta::stderr_line!(
+            "warning: the lease agent did not end within {limit:?}, so the node stops without \
+             it. If the lease was not handed back, it runs out on its deadline"
+        );
+    }
 }
 
 /// The configured value, when it is a NAME worth looking up again.
@@ -4840,6 +4871,8 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
 }
 
 #[cfg(test)]
+mod candidate_drain_tests;
+#[cfg(test)]
 mod certificate_tests;
 #[cfg(test)]
 mod inherited_report_tests;
@@ -6136,15 +6169,8 @@ mod stream_wait_tests {
         (addr, stop)
     }
 
-    /// [`live_follower`], and the follower itself, for a test that reads
-    /// what reached its log.
-    async fn live_follower_with_log(
-        dir: &Path,
-    ) -> (
-        std::net::SocketAddr,
-        tokio::sync::oneshot::Sender<()>,
-        Arc<InProcessFollower>,
-    ) {
+    /// The follower [`live_follower`] serves.
+    pub(super) fn follower_of_the_live_peer(dir: &Path) -> Arc<InProcessFollower> {
         let (set, _) = open_range(
             dir,
             Uuid::from_u128(0xE1),
@@ -6154,7 +6180,7 @@ mod stream_wait_tests {
         )
         .unwrap();
         let epochs = ProducerEpochJournal::open(dir.join("epochs")).unwrap();
-        let follower = Arc::new(
+        Arc::new(
             InProcessFollower::new(
                 LIVE_PEER,
                 set,
@@ -6165,7 +6191,19 @@ mod stream_wait_tests {
                 ClusterCommittedOffset::new(0),
             )
             .unwrap(),
-        );
+        )
+    }
+
+    /// [`live_follower`], and the follower itself, for a test that reads
+    /// what reached its log.
+    async fn live_follower_with_log(
+        dir: &Path,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::oneshot::Sender<()>,
+        Arc<InProcessFollower>,
+    ) {
+        let follower = follower_of_the_live_peer(dir);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
