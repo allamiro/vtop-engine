@@ -1,0 +1,68 @@
+name: scratch kafka next (throwaway)
+on:
+  push:
+    branches: [scratch/kafka-next]
+permissions:
+  contents: read
+jobs:
+  check:
+    name: ${{ matrix.what }}, both changes together
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [checks, take-outs]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-scratchkafka-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - if: matrix.what == 'checks'
+        run: cargo fmt --all --check
+      - if: matrix.what == 'checks'
+        run: cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+      - if: matrix.what == 'checks'
+        run: |
+          set -o pipefail
+          cargo test -p vtop-adapters --features kafka --locked --lib --no-fail-fast | tee /tmp/all
+          grep -c 'kafka_source::' /tmp/all
+      - name: each fix taken out, and its test fails
+        if: matrix.what == 'take-outs'
+        run: |
+          F=crates/vtop-adapters/src/kafka_source.rs
+          O=crates/vtop-adapters/src/stepped_over.rs
+          out() { # name, file, python replacement (old, new), test
+            cp "$2" /tmp/keep
+            python3 -I - "$2" "$3" "$4" <<'P'
+          import sys
+          p, a, b = sys.argv[1:]
+          s = open(p).read()
+          assert s.count(a) == 1, (s.count(a), a)
+          open(p, "w").write(s.replace(a, b))
+          P
+            if cargo test -p vtop-adapters --features kafka --locked --lib -- "$5" >/tmp/log 2>&1; then
+              echo "SURVIVED: $1"; tail -20 /tmp/log; exit 1
+            fi
+            grep -q "test result: FAILED" /tmp/log || { echo "NOT A TEST FAILURE: $1"; tail -40 /tmp/log; exit 1; }
+            echo "caught: $1"
+            cp /tmp/keep "$2"
+          }
+          out "first step noted" $F 'self.stepped_over.note(key, expected, first);' '' one_offset_before_the_first_record
+          out "begun over" $F ' || self.begun_over.get(key) == Some(&position)' '' one_offset_before_the_first_record
+          out "one line" $F 'self.warnings.allow(&subject, Instant::now()) else {
+                              return;' 'Some(0u64) else {
+                              return;' many_steps_of_one_offset
+          out "not kept said" $O '(count + 1, lowest.min(from))' '(count, lowest.min(from))' of_equal_steps_the_lowest
+          out "lowest kept" $O 'Reverse(from))' 'Reverse(-from))' of_equal_steps_the_lowest
