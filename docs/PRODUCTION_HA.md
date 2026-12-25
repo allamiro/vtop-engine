@@ -553,6 +553,9 @@ instances never recover the same batch. Required before fleet mode.
 - keep ACTIVE, FAILED, REPLAY_REQUIRED, and recent SOURCE_COMMITTED rows hot;
 - delete old SUPERSEDED rows (#567: handed-back ranges the source has since
   committed past) on age alone - none is ever a restart cursor;
+- keep the SOURCE_COMMITTED rows of a file or spool that overlap a FAILED or
+  REPLAY_REQUIRED row of the same path and inode, until that row is closed: they
+  show whether the failed range is archived;
 - delete old SOURCE_COMMITTED rows incrementally, always retaining the
   per-path NEWEST committed row (by `(created_at, batch_id)`, which an engine
   never lets go backwards when the host's clock does, #714) so recovery cursor seeding

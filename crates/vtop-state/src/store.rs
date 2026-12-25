@@ -12,8 +12,8 @@
 //! Cargo feature and implements the exact same trait.
 
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, HeldByAnother,
-    ReplacedContent, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver, FileRange,
+    HeldByAnother, ReplacedContent, VerificationClass,
 };
 use crate::sqlite_store::SqliteStateStore;
 use async_trait::async_trait;
@@ -416,7 +416,9 @@ pub trait StateStore: Send + Sync {
     ///
     /// A content is taken to end where the next committed row of the file, by
     /// `(created_at, batch_id)`, begins below its end. A range that was read
-    /// again ends one too: then two rows of one content are answered. Rows
+    /// again ends one too: then two rows of one content are answered. One that
+    /// was archived below the position of its file ([`BatchRecord::resume`]) is
+    /// passed over: it ends nothing. Rows
     /// that cannot prove a copy ([`ReplacedContent`]) are left out, and
     /// history pruning removes these rows like any other.
     ///
@@ -432,6 +434,7 @@ pub trait StateStore: Send + Sync {
     }
 
     /// What every row, in any state, of the files at `paths` says of its range,
+    /// but for those with a [`BatchRecord::resume`], which have no digest,
     /// newest first by `(created_at, batch_id)`. Only read, and a row at a
     /// time: a file can have a hundred thousand of them.
     ///
@@ -449,6 +452,53 @@ pub trait StateStore: Send + Sync {
         _visit: &mut FileRangeVisitor<'_>,
     ) -> Result<(), VtopError> {
         Ok(())
+    }
+
+    /// Of the committed rows of one file, the source `path` and `inode`: the
+    /// newest, and those that overlap `range` (bytes). Recovery asks it before
+    /// it retires a range that failed: only rows that hold the range show that
+    /// it was archived since, not a position above it.
+    ///
+    /// The default reads the whole ledger; the SQL stores ask for the path's
+    /// rows, and a store that wraps another forwards it.
+    async fn committed_over(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<CommittedOver, VtopError> {
+        let span = |marker: &ProgressMarker| match marker {
+            ProgressMarker::File {
+                path,
+                inode,
+                start_byte,
+                end_byte,
+                ..
+            }
+            | ProgressMarker::SyslogSpool {
+                path,
+                inode,
+                start_byte,
+                end_byte,
+                ..
+            } => Some((path.clone(), *inode, *start_byte, *end_byte)),
+            ProgressMarker::Kafka { .. } => None,
+        };
+        let mut rows = self.list_batches().await?;
+        rows.retain(|row| {
+            row.state == BatchState::SourceCommitted
+                && row.source_type == source_type
+                && span(&row.progress_end).is_some_and(|(of, i, ..)| of == path && i == Some(inode))
+        });
+        rows.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+        let newest = rows.last().cloned().into_iter().collect();
+        rows.retain(|row| {
+            let from = span(&row.progress_start).map(|(_, _, start, _)| start);
+            let to = span(&row.progress_end).map(|(_, _, _, end)| end);
+            from.is_some_and(|from| from < range.end) && to.is_some_and(|to| to > range.start)
+        });
+        Ok(CommittedOver { newest, over: rows })
     }
 
     /// All batches, newest first.
