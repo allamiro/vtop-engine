@@ -1991,6 +1991,12 @@ impl StateStore for PrunedAfterTheScan {
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         unreachable!("not a question of the scrub's")
     }
+    async fn list_incomplete_batches_of(
+        &self,
+        _: SourceType,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        unreachable!("not a question of the scrub's")
+    }
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         unreachable!("not a question of the scrub's")
     }
