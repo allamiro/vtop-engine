@@ -1,0 +1,61 @@
+name: a file with an open range is not deleted, merged with the given-up range (throwaway)
+on:
+  push:
+    branches: ["scratch/delete-owned-merge-*"]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  quick:
+    name: the whole vtop-cli suite of the merge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: bash scripts/check-naming.sh
+      - id: check
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-cli --no-default-features --features postgres --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres --lib --locked --no-fail-fast -- archive_check source_matrix::deleted
+      - name: the engine's test on PostgreSQL
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          python3 .github/scratch/table_on_postgres.py
+          cargo test -p vtop-cli --no-default-features --features postgres --lib --locked -- source_matrix::deleted --nocapture 2>&1 | tee table.log
+          grep -c 'matrix ledger: PostgreSQL' table.log
+          git checkout -q -- crates
+      - name: the whole vtop-cli suite, SQLite and PostgreSQL
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        env:
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+          VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
