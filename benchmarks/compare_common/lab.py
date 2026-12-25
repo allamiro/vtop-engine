@@ -124,7 +124,12 @@ def compose(project: str, files: Sequence[str], *args: str, env: dict[str, str] 
 
 
 def container_exit(name: str) -> dict[str, Any]:
-    state = json.loads(sh(["docker", "inspect", name]).stdout)[0]["State"]
+    try:
+        state = json.loads(sh(["docker", "inspect", name]).stdout)[0]["State"]
+    except (ValueError, LookupError, TypeError) as exc:
+        raise RuntimeError("unreadable container state") from exc
+    if not isinstance(state, dict) or not isinstance(state.get("Running"), bool):
+        raise RuntimeError("missing container state")
     return {"running": state.get("Running"), "exit_code": state.get("ExitCode"), "error": state.get("Error", ""),
             "oom_killed": state.get("OOMKilled")}
 
@@ -134,9 +139,9 @@ def exit_note(name: str) -> str:
     one that gave up by itself both just "exited"."""
     try:
         state = container_exit(name) if name else {}
-    except (OSError, subprocess.SubprocessError, ValueError, LookupError):
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, LookupError):
         state = {}
-    if not state:
+    if not state or not isinstance(state["oom_killed"], bool):
         return "its container's state could not be read"
     if state["running"]:
         return "its container is still running"

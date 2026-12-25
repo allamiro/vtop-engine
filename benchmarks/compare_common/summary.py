@@ -99,7 +99,8 @@ USE_CASES: tuple[UseCase, ...] = (
                       "archive", ("records", "mib")),
          SummaryChart("summary-a-cost", "(a) CPU and store requests per GiB archived",
                       "CPU-seconds from the tool container's cgroup counters; PUT and GET from the store's own "
-                      "request counters. VTOP reads objects back by design.",
+                      "request counters. VTOP reads objects back by design. PUT per GiB is not on an equal footing: "
+                      "each tool closes an object at 32 MiB, and each counts other bytes (the drain's page has them).",
                       "archive", ("cpu", "put", "get")),
          SummaryChart("summary-a-latency", "(a) Time until a record is in the store",
                       "A producer at half the slowest tool's median drain rate; p99 per record, two clocks: visible "
@@ -310,7 +311,8 @@ def metric_table(m: Measured, metric: creport.Metric) -> str:
     for group in creport.groups(m.rows, kind, metric):
         line = [m.spec.group_label(group[0], dict(zip(kind.variant_columns, group[1])))]
         for system in m.systems:
-            line.append(_fmt(creport.value(m.rows, kind, metric, group, system, m.profiles[system]), metric))
+            line.append(_fmt(creport.value(m.rows, kind, metric, group, system,
+                                           creport.profile_in(m.rows, group[0], system, m.profiles)), metric))
         for system, profile in extra:
             line.append(_fmt(creport.value(m.rows, kind, metric, group, system, profile), metric))
         body.append(line)

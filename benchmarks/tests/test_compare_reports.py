@@ -51,6 +51,31 @@ def test_the_fixture_run_draws_every_chart_and_the_page(kind, tmp_path):
             assert re.search(rf"^\| {re.escape(creport.md_cell(metric.label))} \|", page, re.M), metric.label
 
 
+def test_a_cell_that_ran_another_profile_is_drawn_and_ranked_in_that_one(tmp_path):
+    """The full plan's fault cells run `strong-small` and its like only, and drew as `no row` whatever they found."""
+    from archive_compare import fixture
+    from archive_compare.report import REPORT
+
+    run = fixture.write_run(str(tmp_path), plan_name="full")
+    fixture.update_rows(run, "vector", "store-outage", gaps="7")
+    creport.build(run, REPORT, str(tmp_path), doc_path=str(tmp_path / "page.md"), img_dir=str(tmp_path / "img"))
+    page = (tmp_path / "page.md").read_text()
+    assert "no row" not in page.split("## Scoreboard", 1)[1].split("\n## ", 1)[0]
+    assert "In `store-outage`: " in page and "`strong-small`" in page and "the only profile that cell ran" in page
+    rows, env = schema.load_run(run, REPORT.kind)
+    systems = env["plan"]["systems"]
+    profiles = {s: creport.primary_profile(env["plan"], s) for s in systems}
+    lost = next(m for c in REPORT.charts if c.name == "archive-outside-fault" for m in c.metrics if m.id == "lost")
+    drawn = [creport.value(rows, REPORT.kind, lost, group, s, creport.profile_in(rows, group[0], s, profiles))
+             for group in creport.groups(rows, REPORT.kind, lost) for s in systems]
+    assert drawn and all(v.summary is not None for v in drawn), drawn
+    assert any(v.summary.median >= 7 for v in drawn), "the recorded loss is not in the chart"
+    # A cell in which a system ran its primary profile, or two others, is not touched.
+    assert creport.profile_in(rows, "drain", "vtop", profiles) == "strong"
+    two = [{"cell": "x", "system": "vtop", "profile": p} for p in ("a", "b")]
+    assert creport.profile_in(two, "x", "vtop", profiles) == "strong"
+
+
 def test_secondary_profiles_appear_in_the_tables_and_not_in_the_charts_or_ranking(tmp_path):
     # Review of #906: the full plan runs vtop/verify-off and vector/disk-buffer; their values are in the
     # tables as columns of their own, and the scoreboard still ranks primary profiles only.
@@ -298,3 +323,20 @@ def test_a_corrected_run_says_so_on_its_page_and_on_the_summary():
         assert page.index(corrections.note(run_id)) < page.index("## Scoreboard") < page.index("![")
         assert corrections.note(run_id) in summary_text
     assert corrections.note("a-run-without-one") == ""
+
+
+def test_a_chart_of_a_column_that_older_live_runs_did_not_fill_is_left_out_and_named(tmp_path):
+    from archive_compare import fixture
+    from archive_compare.report import REPORT
+
+    title = "Objects written at a steady rate"
+    for name, blank in (("new", False), ("old", True)):
+        run = fixture.write_run(str(tmp_path / name), plan_name="dec-live")
+        if blank:
+            for system in ("connect-lenses", "vtop", "vector"):
+                fixture.update_rows(run, system, "live", objects="", object_size_p50_bytes="")
+        page = tmp_path / name / "page.md"
+        creport.build(run, REPORT, str(tmp_path), doc_path=str(page), img_dir=str(tmp_path / name / "img"))
+        text = page.read_text()
+        assert (f"## {title}" in text) is not blank and ("| object size p50, bytes |" in text) is not blank
+        assert (title in text.split("Not run in this plan, so not drawn: ")[1].split("\n")[0]) is blank

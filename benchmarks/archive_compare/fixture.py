@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 
-from archive_compare.kind import KIND, LIVE_CELLS, REQUIRED
+from archive_compare.kind import KIND, LIVE_CELLS, LOSS_CELLS, REQUIRED
 from compare_common import plan as plans
 from compare_common import runner, schema
 
@@ -38,7 +38,8 @@ def environment(run_id: str, plan_name: str = "full", host_class: str = "dedicat
 
 
 def metrics(item: plans.Planned) -> dict:
-    rate = RATE[item.system] * (1.3 if item.profile == "verify-off" else 1.0) * (1 + 0.01 * item.repetition)
+    speedup = 1.3 if item.profile == "verify-off" else 1.0
+    rate = RATE.get(item.system, 20000.0) * speedup * (1 + 0.01 * item.repetition)
     size = int(item.variant["record_size"])
     out = {column: "" for column in REQUIRED[item.cell]}
     records = int(item.params.get("records", 100000))
@@ -56,6 +57,8 @@ def metrics(item: plans.Planned) -> dict:
                     "compression_ratio": "4.0"})
     elif item.cell in LIVE_CELLS:
         out.update({"offered_rate": "12500", "achieved_rate": "12500", "sustained": "true",
+                    "objects": 90 if item.profile == "age5" else 9,
+                    "object_size_p50_bytes": 8_000_000, "object_size_p99_bytes": 9_000_000,
                     "visible_p50_ms": "30000", "visible_p99_ms": "61000", "committed_p50_ms": "31000",
                     "committed_p99_ms": "62000"})
     elif item.cell.startswith("crash"):
@@ -65,6 +68,8 @@ def metrics(item: plans.Planned) -> dict:
         out.update({"corrupted_objects": 3, "corrupted_read_back": 3 if item.system == "vtop" else 0,
                     "corrupted_noticed": 3 if item.system == "vtop" else 0,
                     "corrupted_committed_past": 0 if item.system == "vtop" else 3})
+    elif item.cell in LOSS_CELLS:
+        out["note"] = "the fault was met (fixture)"
     return out
 
 

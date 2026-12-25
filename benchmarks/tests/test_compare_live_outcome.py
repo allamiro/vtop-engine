@@ -10,6 +10,7 @@ import json
 import os
 import re
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -53,7 +54,11 @@ def _archive_lab(tmp_path, monkeypatch, left):
     tool = archive_run.Lab("p", "vtop", "c", cell="live", vtop_image="i", tap=False, logs=str(tmp_path), cpus="1",
                            memory="1g", partitions=3)
     asked = []
-    monkeypatch.setattr(tool, "compose", lambda *args, **kw: asked.append(args))
+    def compose(*args, **kw):
+        asked.append(args)
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(tool, "compose", compose)
 
     def produce(argv, timeout, topic=archive_run.TOPIC):
         asked.append((dict(zip(argv[1::2], argv[2::2])), topic))
@@ -320,7 +325,13 @@ def test_a_failed_row_says_how_the_tools_container_ended(monkeypatch, tmp_path):
         tool = type("Tool", (), {name: (lambda self, *a, **k: None) for name in (
             "down", "up_base", "gen", "save_logs", "backlog", "end_offsets")})()
         tool.container = lambda: "oom"
-        monkeypatch.setattr(module, "Lab", lambda *args, _tool=tool, **kw: _tool)
+        if kind == "archive":
+            tool.memory_kills = 0
+            tool.end_of_life = module.Lab.end_of_life.__get__(tool)
+            tool.exit_note = module.Lab.exit_note.__get__(tool)
+            monkeypatch.setattr(module, "Lab", lambda *args, _tool=tool, **kw: _tool)
+        else:
+            monkeypatch.setattr(module, "Lab", lambda *args, _tool=tool, **kw: _tool)
         driver = module.Runner(type("Args", (), {"tool_cpus": "2", "tool_memory": "2g"})(),
                                FIXTURES[kind].environment("r"), str(tmp_path), "")
 
@@ -331,7 +342,9 @@ def test_a_failed_row_says_how_the_tools_container_ended(monkeypatch, tmp_path):
         if kind == "archive":
             monkeypatch.setattr(driver, "ensure_images", lambda system: None)
         item = next(item for item in plans.schedule(_plan(kind, "smoke"), kinds.get(kind)) if item.system == "vtop")
-        with pytest.raises(runner.ToolFailed, match=r"quiescence \(its container exited 137, OOMKilled true\)"):
+        why = (r"quiescence; tool at the end: exit code 137, killed for memory 1x" if kind == "archive"
+               else r"quiescence \(its container exited 137, OOMKilled true\)")
+        with pytest.raises(runner.ToolFailed, match=why):
             driver.execute(item)
 
 
@@ -494,3 +507,20 @@ def test_the_live_chart_shows_the_lines_archived_twice_even_for_a_tool_that_did_
     assert shown(p99).stub == "not sustained" and shown(p99, sustained="true").summary.median == 9.0
     assert shown(twice, records_expected="0").stub == "not measured"
     assert shown(twice, status="refused", note="x").stub == "refused"
+
+
+def test_failed_container_inspection_does_not_hide_the_original_failure(monkeypatch):
+    def gone(*args, **kwargs):
+        raise RuntimeError("inspect failed")
+
+    monkeypatch.setattr(lab, "sh", gone)
+    assert "could not be read" in lab.exit_note("gone")
+
+
+@pytest.mark.parametrize("reply", ["[]", "not json", '[{"State": {"Running": false, "ExitCode": 137}}]'])
+def test_partial_container_state_is_not_proof_of_no_memory_kill(monkeypatch, tmp_path, reply):
+    monkeypatch.setattr(lab, "sh", lambda *args, **kw: SimpleNamespace(stdout=reply))
+    tool, _ = _archive_lab(tmp_path, monkeypatch, None)
+    monkeypatch.setattr(tool, "container", lambda: "gone")
+    assert "could not be read" in lab.exit_note("gone")
+    assert "not known" in archive_run._state_of(tool)

@@ -12,8 +12,9 @@ spec (its metrics, charts and fixed text) and this module draws it:
   is drawn and labelled;
 - colours from the family order (`colours.series`), one per system, never by
   rank; each system is drawn in its PRIMARY profile (the first the plan lists
-  for it). Other profiles, VTOP's labelled `verify-off` among them, are in the
-  tables, never as a second bar of the same colour;
+  for it), or, in a cell that ran it in one other profile only, in that one, and
+  the page says so. Other profiles, VTOP's labelled `verify-off` among them, are
+  in the tables, never as a second bar of the same colour;
 - a table of the same numbers under every chart;
 - the scoreboard (#744 section 5.3): for every metric and group, the best
   system, its value, VTOP's value and VTOP's ratio to the best, with VTOP's row
@@ -67,6 +68,7 @@ class Chart(NamedTuple):
     title: str
     subtitle: str  # `{name}` stands for the run's own plan parameter (`fill_params`)
     metrics: tuple[Metric, ...]  # one panel each
+    needs_value: bool = False  # left out when no row holds any of it (a column that older runs did not fill)
 
 
 class Report(NamedTuple):
@@ -104,6 +106,12 @@ def fill_params(text: str, plans: Sequence[dict[str, Any]]) -> str:
     return re.sub(r"\{(\w+)\}", filled, text)
 
 
+def has_value(chart: Chart, rows: Sequence[dict[str, str]]) -> bool:
+    """False for a chart that `needs_value` when no row of its cells holds one: not drawn, and not ranked."""
+    return not chart.needs_value or any(row.get(metric.column) for metric in chart.metrics for row in rows
+                                        if row["cell"] in metric.cells)
+
+
 def primary_profile(plan: dict[str, Any], system: str) -> str:
     profiles = (plan.get("profiles") or {}).get(system) or []
     if not profiles:
@@ -114,6 +122,21 @@ def primary_profile(plan: dict[str, Any], system: str) -> str:
     if not profiles:
         raise schema.RunRefused(f"the plan names no profile for {system}")
     return profiles[0]
+
+
+def profile_in(rows: Sequence[dict[str, str]], cell: str, system: str, profiles: dict[str, str]) -> str:
+    """The profile that stands for `system` in `cell`: its primary one, or the only other one the cell ran. The
+    full plan runs its fault cells with small objects (`strong-small`), and they drew as `no row`."""
+    ran = {row["profile"] for row in rows if row["cell"] == cell and row["system"] == system}
+    return profiles[system] if profiles[system] in ran or len(ran) != 1 else ran.pop()
+
+
+def stand_ins(rows: Sequence[dict[str, str]], cells: Sequence[str], systems: Sequence[str],
+              profiles: dict[str, str]) -> dict[str, dict[str, str]]:
+    """For each cell in which another profile stands for a system's primary one: {system: that profile}."""
+    found = {cell: {s: p for s in systems if (p := profile_in(rows, cell, s, profiles)) != profiles[s]}
+             for cell in cells}
+    return {cell: other for cell, other in found.items() if other}
 
 
 def groups(rows: Sequence[dict[str, str]], kind: schema.Kind, metric: Metric) -> list[tuple[str, tuple[str, ...]]]:
@@ -176,7 +199,8 @@ def table(rows, kind, metric, systems, profiles, group_label) -> list[list[str]]
     for group in groups(rows, kind, metric):
         line = [group_label(group[0], dict(zip(kind.variant_columns, group[1])))]
         for system in systems:
-            line.append(format_value(value(rows, kind, metric, group, system, profiles[system]), metric))
+            line.append(format_value(value(rows, kind, metric, group, system,
+                                           profile_in(rows, group[0], system, profiles)), metric))
         for system, profile in extra:
             line.append(format_value(value(rows, kind, metric, group, system, profile), metric))
         out.append(line)
@@ -213,7 +237,8 @@ def scoreboard(rows, kind, metrics: Sequence[Metric], systems: Sequence[str], pr
     for metric in metrics:
         for group in groups(rows, kind, metric):
             label = group_label(group[0], dict(zip(kind.variant_columns, group[1])))
-            values = {system: value(rows, kind, metric, group, system, profiles[system]) for system in systems}
+            values = {system: value(rows, kind, metric, group, system, profile_in(rows, group[0], system, profiles))
+                      for system in systems}
             measured = {system: v.summary.median for system, v in values.items() if v.summary is not None}
             vtop = values.get("vtop")
             vtop_value = measured.get("vtop")
@@ -366,7 +391,7 @@ def draw_chart(plt, chart: Chart, rows, kind, systems, profiles, names, group_la
         stubs = []
         for gi, group in enumerate(group_list):
             for si, system in enumerate(systems):
-                v = value(rows, kind, metric, group, system, profiles[system])
+                v = value(rows, kind, metric, group, system, profile_in(rows, group[0], system, profiles))
                 x = gi + (si - (n - 1) / 2) * bar
                 if v.summary is None:
                     stubs.append((x, v.stub))
@@ -401,7 +426,10 @@ def draw_chart(plt, chart: Chart, rows, kind, systems, profiles, names, group_la
         ax.tick_params(length=0)
         if index == 0:
             handles = [plt.Rectangle((0, 0), 1, 1, color=palette[s]) for s in systems]
-            ax.legend(handles, [f"{names[s]} ({profiles[s]})" for s in systems], loc="upper left",
+            drawn = list(dict.fromkeys(g[0] for m in chart.metrics for g in groups(rows, kind, m)))
+            shown = {s: list(dict.fromkeys(profile_in(rows, cell, s, profiles) for cell in drawn)) or [profiles[s]]
+                     for s in systems}
+            ax.legend(handles, [f"{names[s]} ({' or '.join(shown[s])})" for s in systems], loc="upper left",
                       bbox_to_anchor=(0, 1.22), ncol=len(systems), fontsize=7.5)
     fig.text(0.012, 0.012, kfooter.wrap(footer, 150), fontsize=5.5, color=INK_2, ha="left", va="bottom")
     paths = []
@@ -439,7 +467,7 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     doc_path = doc_path or (own and own.doc) or os.path.join(repo, "docs", "benchmarks", f"{spec.doc_name}.md")
     img_dir = img_dir or (own and own.img_dir) or os.path.join(repo, "docs", "benchmarks", spec.img_dir)
     footer = footer_text(env, systems, reg, rows)
-    metrics = [m for chart in spec.charts for m in chart.metrics if m.ranked]
+    metrics = [m for chart in spec.charts for m in chart.metrics if m.ranked and has_value(chart, rows)]
     scores = scoreboard(rows, kind, metrics, systems, profiles, spec.group_label)
     plt = setup_matplotlib(f"vtop-{kind.name}-compare")
     os.makedirs(img_dir, exist_ok=True)
@@ -452,7 +480,8 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     # A plan may not run every cell (the hosted plans run the correctness cells only): a chart none of whose
     # cells ran is left out and named, not drawn empty with a table that has no rows.
     charts = [chart._replace(subtitle=fill_params(chart.subtitle, [plan])) for chart in spec.charts]
-    drawn = [chart for chart in charts if any(groups(rows, kind, metric) for metric in chart.metrics)]
+    drawn = [chart for chart in charts if any(groups(rows, kind, metric) for metric in chart.metrics)
+             and has_value(chart, rows)]
     skipped = [chart.title for chart in charts if chart not in drawn]
     for chart in drawn:
         written += draw_chart(plt, chart, rows, kind, systems, profiles, names, spec.group_label, footer, img_dir)
@@ -469,8 +498,9 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
                    "" if s.ratio is None else f"{s.ratio:.2f}", s.standing] for s in scores]
     others = [r for r in rows if r["status"] != "ok"]
     other_rows = [[r["system"], r["profile"], r["cell"], r["repetition"], r["status"], r["note"]] for r in others]
-    secondary = [f"{names[s]} `{p}`" for s in systems
-                 for p in sorted({r["profile"] for r in rows if r["system"] == s}) if p != profiles[s]]
+    ranked_cells = list(dict.fromkeys(cell for chart in drawn for m in chart.metrics for cell in m.cells))
+    instead = stand_ins(rows, ranked_cells, systems, profiles)
+    secondary = [f"{names[s]} `{p}`" for s, p in extra if not any(p == other.get(s) for other in instead.values())]
     text = [
         f"{GENERATED_MARK} from {rel_csv}. Do not edit; regenerate. -->",
         f"# {spec.title}",
@@ -496,6 +526,8 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
         "## Scoreboard",
         "",
         "Each system in its primary profile: " + ", ".join(f"{names[s]} `{profiles[s]}`" for s in systems) + "."
+        + "".join(f" In `{cell}`: " + ", ".join(f"{names[s]} `{p}`" for s, p in other.items())
+                  + ", the only profile that cell ran." for cell, other in instead.items())
         + (" Other profiles (" + ", ".join(secondary) + ") are in the tables as secondary columns and in the "
            "CSV, and are not charted or ranked." if secondary else ""),
         "",
