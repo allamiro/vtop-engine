@@ -184,6 +184,47 @@ async fn read_returns_records_from_a_non_empty_topic() {
     }
 }
 
+/// A topic is read whatever it is compressed with. The broker compresses here
+/// (`compression.type` of the topic), so the test does not depend on what the
+/// client that writes was built with.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_topic_is_read_with_every_compression_codec() {
+    for codec in ["gzip", "snappy", "lz4", "zstd"] {
+        let topic = fresh_topic_name(codec);
+        let _cleanup = create_topic_with(&topic, &[("compression.type", codec)]).await;
+        produce(&topic, 50);
+        let mut adapter = KafkaSource::new(
+            kafka_cfg(&bootstrap(), &unique_group(codec)),
+            TelemetryFormat::Cef,
+        )
+        .unwrap();
+        let mut read = Vec::new();
+        for _ in 0..5 {
+            let reads = through_warm_up!(
+                codec,
+                adapter
+                    .read_batch_candidates(
+                        &kafka_source(&topic),
+                        50 - read.len(),
+                        1 << 20,
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+            );
+            read.extend(reads.into_iter().flat_map(|read| read.records));
+            if read.len() == 50 {
+                break;
+            }
+        }
+        assert_eq!(read.len(), 50, "{codec}");
+        for (i, record) in read.iter().enumerate() {
+            let start = format!("CEF:0|VTOP|IT|1.0|{i}|");
+            assert!(record.starts_with(start.as_bytes()), "{codec}, record {i}");
+        }
+    }
+}
+
 /// A pass that fills its BYTE budget leaves the record that did not fit
 /// unkept; the next pass reads on from it WITHOUT re-assigning the partition.
 /// (A record budget, or bytes landing exactly on the budget, stop the pass
@@ -643,17 +684,22 @@ fn fresh_topic_name(tag: &str) -> String {
 /// Create the single-partition topic `topic`; it is deleted when the
 /// returned guard is dropped.
 async fn create_topic(topic: &str) -> TopicCleanup {
+    create_topic_with(topic, &[]).await
+}
+
+async fn create_topic_with(topic: &str, settings: &[(&str, &str)]) -> TopicCleanup {
     use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
 
     let admin: AdminClient<_> = build_client_config(&kafka_cfg(&bootstrap(), "vtop-it-admin"))
         .unwrap()
         .create()
         .expect("admin client");
+    let mut new = NewTopic::new(topic, 1, TopicReplication::Fixed(1));
+    for (key, value) in settings {
+        new = new.set(key, value);
+    }
     admin
-        .create_topics(
-            &[NewTopic::new(topic, 1, TopicReplication::Fixed(1))],
-            &AdminOptions::new(),
-        )
+        .create_topics(&[new], &AdminOptions::new())
         .await
         .expect("create_topics call failed")
         .pop()

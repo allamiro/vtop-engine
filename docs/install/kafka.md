@@ -14,6 +14,10 @@ against, what "tested" covers, and what is not tested.
   mechanisms PLAIN, SCRAM-SHA-256 and SCRAM-SHA-512.
 - **One broker that is not Apache Kafka:** Redpanda, smoke-tested (see
   below).
+- **Compressed topics:** gzip, snappy, lz4 and zstd. Releases up to v0.12.13
+  cannot read zstd: a pass that meets a zstd batch ends with an error and
+  reads nothing from any topic. On those releases, exclude such topics
+  (`topic_exclude_regex`).
 
 Anything outside this is either listed under "Not tested" or not claimed.
 

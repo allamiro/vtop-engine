@@ -47,8 +47,9 @@ http-body = "1"
 # and the binaries load no OpenSSL at run time. SASL PLAIN, SCRAM and
 # OAUTHBEARER are built into librdkafka. Only Kerberos (GSSAPI) needs Cyrus
 # SASL, which is the opt-in `kafka-gssapi` feature. Set OPENSSL_NO_VENDOR=1 to
-# link the system OpenSSL instead.
-rdkafka = { version = "0.40", features = ["cmake-build", "ssl-vendored"] }
+# link the system OpenSSL instead. `zstd` is what reads a topic compressed with
+# it; librdkafka has gzip, snappy and lz4 without a feature.
+rdkafka = { version = "0.40", features = ["cmake-build", "ssl-vendored", "zstd"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-smithy-runtime-api = "1"
 aws-smithy-types = "1"
