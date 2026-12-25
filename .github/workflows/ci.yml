@@ -445,6 +445,9 @@ jobs:
               # (#599): it runs as root against a device-mapper device, so a
               # slip in it is not a test failure but a damaged filesystem.
               - 'benchmarks/kafka_compare/crash/*.sh'
+              # The AWS benchmark host's queue: a slip in it costs money or a
+              # round's results, and nobody is signed in to see it.
+              - 'benchmarks/aws/*.sh'
               - '.github/workflows/**'
 
             # `scripts/live-chaos/run-all.sh`. The harness drives real
@@ -1690,7 +1693,7 @@ jobs:
             scripts/kafka-recreated-topic.sh \
             scripts/update-surface-snapshots.sh \
             scripts/s3-lab.sh docker/s3-servers/init/bootstrap.sh \
-            benchmarks/kafka_compare/crash/*.sh
+            benchmarks/kafka_compare/crash/*.sh benchmarks/aws/*.sh
 
       # `-P scripts/live-chaos/scenarios` resolves the scenarios' dynamic
       # `source "$(dirname …)/../lib.sh"`. Without it every scenario reports
@@ -2399,15 +2402,38 @@ jobs:
             exit 1
           fi
 
-      # The harness must keep working where PyYAML is absent - that fallback is
-      # the whole reason load_scenario() has two code paths - so prove the suite
-      # passes without it too, rather than assuming. The PyYAML-specific tests
-      # live in their own module and skip themselves; everything else must still
-      # run and pass.
-      - name: pytest without PyYAML (fallback parser path)
+  # The harness must keep working where PyYAML is absent - that fallback is
+  # the whole reason load_scenario() has two code paths - so prove the suite
+  # passes without it too, rather than assuming. The PyYAML-specific tests
+  # live in their own module and skip themselves; everything else must still
+  # run and pass. A job of its own, beside `benchmarks`: one pass takes 5 to
+  # 6.5 minutes, and two in a row do not fit into 10.
+  benchmarks-no-yaml:
+    name: benchmarks (pytest without PyYAML)
+    needs: changes
+    if: needs.changes.outputs.benchmarks == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: benchmarks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pytest, and no PyYAML
         run: |
-          pip uninstall -y pyyaml
-          python -m pytest
+          pip install --disable-pip-version-check pytest
+          if python -c 'import yaml' 2> /dev/null; then
+            echo "::error::PyYAML is installed here, so this job would repeat the benchmarks job."
+            exit 1
+          fi
+
+      - name: pytest without PyYAML (fallback parser path)
+        run: python -m pytest
 
   # The whole stack, assembled and asserted end to end. Unit and integration
   # tests never run the real compose lab, which is exactly how the Kafka
