@@ -1,6 +1,7 @@
 //! Persisted row models for the state store.
 
 use serde::{Deserialize, Serialize};
+use vtop_core::errors::VtopError;
 use vtop_core::manifest::VtopManifest;
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType, TelemetryFormat};
@@ -493,6 +494,25 @@ impl BatchPatch {
             verification_class: None,
         }
     }
+}
+
+/// The error for a ledger row that cannot be read as a batch.
+pub(crate) fn unreadable_row(batch_id: &str, error: &VtopError) -> VtopError {
+    VtopError::State(format!(
+        "ledger row {batch_id} cannot be read: {error}. It was changed by hand, or the ledger \
+         is damaged: restore the ledger from its backup, or put right this row"
+    ))
+}
+
+/// Open batches that a start leaves alone, because another engine name holds
+/// them under a lease that has not run out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldByAnother {
+    /// The `engine.name` of the holder.
+    pub owner: String,
+    pub batches: u64,
+    /// When the last of these leases runs out (RFC3339).
+    pub lease_until: String,
 }
 
 #[cfg(test)]

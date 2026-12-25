@@ -42,7 +42,7 @@ Default column means the key is unset unless you set it.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `name` | **Required** | Engine name. |
+| `name` | **Required** | Engine name. The ledger notes it as the owner of each open batch. After a change right behind a crash, the first start leaves the batches of the old name alone until their lease has run out (10 minutes), and a WARN line says from when a restart recovers them. |
 | `tenant` | `default` | Tenant used for sources no stream maps. |
 | `state_store` | **Required** | The ledger. A SQLite URL inline (`"sqlite:///data/state/vtop-state.db"`), or for PostgreSQL a secret reference: `{ env: VTOP_STATE_STORE }` or `{ file: /run/secrets/vtop-state-store }`. An inline `postgres://` URL is refused. PostgreSQL also needs a build with `--features postgres`. A `file:` reference, and a SQLite ledger with its `-wal` and `-shm` files, that other local users can reach is refused at startup ([Secret files](../operate/secrets.md)); a new ledger is created `0600`. |
 | `work_dir` | **Required** | Staging directory for batches in flight. Created if missing. Scratch. |

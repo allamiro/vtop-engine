@@ -16,7 +16,9 @@
 //! batch is recorded VERIFIED, and recovery re-reads rows it finds
 //! incomplete. The worst case is a range archived twice, never a lost one.
 
-use crate::models::{BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset};
+use crate::models::{
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
+};
 use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
 use async_trait::async_trait;
 use std::future::Future;
@@ -303,6 +305,19 @@ impl StateStore for DeadlineStore {
             "newest_object_uris",
             self.scan,
             self.inner.newest_object_uris(under, limit),
+        )
+        .await
+    }
+
+    async fn batches_held_by_others(
+        &self,
+        owner: &str,
+        now: &str,
+    ) -> Result<Vec<HeldByAnother>, VtopError> {
+        self.within(
+            "batches_held_by_others",
+            self.scan,
+            self.inner.batches_held_by_others(owner, now),
         )
         .await
     }
@@ -661,6 +676,12 @@ mod tests {
         assert_expired(
             store.newest_object_uris(None, 1).await,
             "newest_object_uris",
+        );
+        assert_expired(
+            store
+                .batches_held_by_others("e", "2026-01-01T00:00:00Z")
+                .await,
+            "batches_held_by_others",
         );
         assert_expired(store.batches_by_ids(&["b".into()]).await, "batches_by_ids");
         assert_expired(
