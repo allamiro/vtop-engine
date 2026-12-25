@@ -1,0 +1,59 @@
+name: mutants of the renamed-file change (throwaway)
+on:
+  push:
+    branches: [scratch/follow-8-mutants]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  mutants:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      max-parallel: 7
+      matrix:
+        include:
+          - { name: file_source-0, args: "--package vtop-adapters --in-diff /tmp/fix.diff --file crates/vtop-adapters/src/file_source.rs --shard 0/6 --sharding round-robin" }
+          - { name: file_source-1, args: "--package vtop-adapters --in-diff /tmp/fix.diff --file crates/vtop-adapters/src/file_source.rs --shard 1/6 --sharding round-robin" }
+          - { name: file_source-2, args: "--package vtop-adapters --in-diff /tmp/fix.diff --file crates/vtop-adapters/src/file_source.rs --shard 2/6 --sharding round-robin" }
+          - { name: file_source-3, args: "--package vtop-adapters --in-diff /tmp/fix.diff --file crates/vtop-adapters/src/file_source.rs --shard 3/6 --sharding round-robin" }
+          - { name: file_source-4, args: "--package vtop-adapters --in-diff /tmp/fix.diff --file crates/vtop-adapters/src/file_source.rs --shard 4/6 --sharding round-robin" }
+          - { name: file_source-5, args: "--package vtop-adapters --in-diff /tmp/fix.diff --file crates/vtop-adapters/src/file_source.rs --shard 5/6 --sharding round-robin" }
+          - { name: rotated, args: "--package vtop-adapters --file crates/vtop-adapters/src/rotated.rs" }
+          - { name: sqlite_store, args: "--package vtop-state --in-diff /tmp/fix.diff --file crates/vtop-state/src/sqlite_store.rs" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-mutants
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: how many there are
+        run: |
+          git diff dd9d5b81 HEAD -- crates > /tmp/fix.diff
+          for f in file_source.rs file_source/follow.rs rotated.rs; do
+            cargo mutants --package vtop-adapters --file crates/vtop-adapters/src/$f --colors never --list > /tmp/$(basename $f).txt
+            echo "$f: $(wc -l < /tmp/$(basename $f).txt) mutants"
+          done
+      - name: test them
+        env:
+          ARGS: ${{ matrix.args }}
+        run: |
+          # shellcheck disable=SC2086
+          time cargo mutants $ARGS --timeout 300 --no-shuffle | tail -80 || true
+          cp /tmp/file_source.rs.txt mutants.out/all-file-source.txt
+      - if: always()
+        run: python3 scripts/mutants-gate.py --report-only --outcomes mutants.out/outcomes.json --title "${{ matrix.name }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: follow-mut-${{ matrix.name }}
+          path: mutants.out
+          retention-days: 14
