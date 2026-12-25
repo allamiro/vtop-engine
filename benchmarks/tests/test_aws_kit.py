@@ -209,6 +209,64 @@ def test_a_committed_round_is_valid_and_its_plans_exist_or_are_marked_pending(na
         assert exists or stage.get("pending"), f"{name}: no plan {stage['plan']}"
 
 
+JANUARY = ("january-a1", "january-a2", "regions", "january-a3", "737-class2", "737-class1")
+
+
+def worst(name):
+    data = kit.committed_round(name)
+    hourly = guard.hourly_usd("us-east-1", data["instance_type"], data["root_gib"] + data["data_gib"])
+    return guard.worst_usd(data["hours"], hourly, data["extras_usd"] + guard.evidence_usd(kit.evidence_rows(data)))
+
+
+def plans_of(kind):
+    with open(os.path.join(kit.BENCH, os.path.dirname(kit.place(kind)[1]), "plans.json"), encoding="utf-8") as handle:
+        return json.load(handle)["plans"]
+
+
+def test_every_january_plan_is_in_exactly_one_round():
+    """A plan that is in no round is never run, and nobody notices before the month is over."""
+    asked = [(stage["kind"], stage["plan"]) for name in JANUARY for stage in kit.committed_round(name)["stages"]]
+    wanted = [(kind, plan) for kind in ("archive", "spool", "region") for plan in plans_of(kind)
+              if plan.startswith("jan-")]
+    assert len(wanted) == 13 and sorted(one for one in asked if one[1].startswith("jan-")) == sorted(wanted)
+
+
+def test_the_january_rounds_fit_in_a_month_and_the_readme_says_what_they_cost():
+    costs = {name: worst(name) for name in JANUARY}
+    assert sum(costs.values()) <= guard.LIMITS["month"] < sum(costs.values()) + worst("link-four-tools")
+    with open(os.path.join(KIT, "README.md"), encoding="utf-8") as handle:
+        text = handle.read()
+    for name in (*JANUARY, "link-four-tools", "soak-7d"):
+        assert f"`{name}`" in text and re.search(rf"\b{worst(name):.2f}\b", text), f"{name}: {worst(name):.2f}"
+    besides = sum(costs[name] for name in JANUARY[:3]) + worst("soak-7d")
+    for money in (sum(costs.values()), sum(costs.values()) + worst("link-four-tools"), besides):
+        assert f"{money:.2f}" in text
+
+
+@pytest.mark.parametrize("name", JANUARY)
+def test_a_stage_names_the_sources_that_its_plan_reads(name):
+    """The rows of a file say nothing about a syslog spool: a round names each source, and `verify` holds it to that."""
+    for stage in kit.committed_round(name)["stages"]:
+        if stage["kind"] == "archive":
+            assert stage["sources"] == ["kafka"]
+        elif stage["kind"] == "spool":
+            read = {variant["source"] for cell in plans_of("spool")[stage["plan"]]["cells"]
+                    for variant in cell["variants"]}
+            assert set(stage["sources"]) == read, stage["name"]
+
+
+@pytest.mark.parametrize("cells, judge", [
+    ({"store-outage", "recreated-topic"}, "archive_compare.assert_no_loss"),
+    ({"verify-fault"}, "archive_compare.assert_readback"),
+    ({"rename-while-running"}, "spool_compare.assert_unmatched")])
+def test_a_stage_whose_cells_have_a_judge_is_judged(cells, judge):
+    """`run.py` exits 0 on any complete run, so a loss or a NO RESULT shows only in the judge's answer."""
+    judged = [stage for name in JANUARY for stage in kit.committed_round(name)["stages"]
+              if stage["kind"] in ("archive", "spool")
+              and cells & {cell["cell"] for cell in plans_of(stage["kind"])[stage["plan"]]["cells"]}]
+    assert judged and all(stage.get("assert") == judge for stage in judged)
+
+
 def a_round(**changes):
     data = {"name": "r", "issues": [1], "about": "a test", "instance_type": "c6i.4xlarge", "root_gib": 30,
             "data_gib": 200, "hours": 18, "min_hours": 7, "extras_usd": 1.35,

@@ -34,11 +34,29 @@ answers name the account's instances and buckets: do not paste them into an issu
 
 ## January comparison schedule
 
-The times include plan cooldowns. The queue needs 20 minutes in reserve to start the final stage.
-The first round (`january-a1`) runs drain, spool crash and rotation, and the live measurements for both
-sources. The second (`january-a2`) pairs Kafka correctness with file crash and rotation. The two
-host-class rounds allow 225 minutes per failover profile. With the full 60-minute gate that leaves
-25 minutes at the end of each round. A slow stage can still cause the queue to skip a later one.
+Launch in this order. A stage that a round has no time for is skipped, so each round has its most important stage first.
+
+| round | hours | at worst, USD | stages, in order | what VTOP reads |
+|---|---|---|---|---|
+| `january-a1` | 18 | 14.17 | kills and rotation; store outage; Kafka kills with read-back; the topic made again | syslog spool; then Kafka |
+| `january-a2` | 16 | 12.73 | kills and rotation: Fluent Bit and Vector, then VTOP | file |
+| `regions` | 12 | 9.06 | uploads to four regions, limited links, kills | whole file |
+| `january-a3` | 21 | 16.67 | drain; live; live at a 5 s batch age; the renamed log | file and syslog spool; the batch age on Kafka |
+| `737-class2`, `737-class1` | 19 each | 7.74 and 14.29 | throughput and failover beside Kafka; whole-file egress | cluster; whole file |
+
+Together 74.65 at worst. That fits in one month's limit of 80 only when nothing else is spent in the month.
+
+- **`link-four-tools`** (48 hours, 11.19) does not fit beside them: 85.84. It belongs in another month.
+- **`soak-7d`** (176 hours, 38.46) does not fit beside them either, and all of them together pass the total limit of
+  100. To run it in the same month, leave out `january-a3` and both `737` rounds: 74.41 with `january-a1`, `january-a2` and
+  `regions`.
+- **The renamed log** is the last stage of `january-a3` because an engine up to v0.12.13 loses the unread lines of a
+  renamed file, a [known limitation](../../docs/reference/limitations.md), and the stage would only measure that again.
+  With such an engine, end the round before it: `watch.py ... --stop-after 3`.
+
+The times include the plans' cooldowns. The queue needs 20 minutes in reserve to start the last stage. The two `737`
+rounds allow 225 minutes per failover profile, which leaves 25 minutes at the end when the gate takes its full hour. A
+slow stage can still cause the queue to skip a later one.
 
 ## Seven-day cluster soak
 

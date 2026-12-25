@@ -4,13 +4,13 @@
     746,
     748
   ],
-  "about": "Kafka crash and fault cells for three tools, followed by full-size file crash and rotation for VTOP. The file stage runs here so both rounds have room for the cooldowns.",
+  "about": "Files under kills and rotation at full size: Fluent Bit and Vector with the revised settings, then VTOP on the same cells.",
   "instance_type": "c6i.4xlarge",
   "root_gib": 30,
   "data_gib": 200,
   "swap_gib": 32,
-  "hours": 15,
-  "min_hours": 10,
+  "hours": 16,
+  "min_hours": 12,
   "extras_usd": 1.0,
   "gate": {
     "minutes": 45,
@@ -27,14 +27,13 @@
   },
   "stages": [
     {
-      "name": "correct",
-      "kind": "archive",
-      "plan": "jan-kafka-correct",
-      "minutes": 438,
+      "name": "files-correct-others",
+      "kind": "spool",
+      "plan": "jan-files-correct-others",
+      "minutes": 582,
       "sources": [
-        "kafka"
-      ],
-      "assert": "archive_compare.assert_readback"
+        "file"
+      ]
     },
     {
       "name": "files-correct",
