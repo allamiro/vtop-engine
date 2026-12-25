@@ -49,9 +49,9 @@ pub use fault::{
     FaultInjectingReplicaSet, FollowerNetworkFault, NetworkFaultPlan, PendingDeliveryStats,
 };
 pub use network::{
-    address_now, certificate_names_node, CatchUpRead, FlowControlConfig, LeaderLineage,
-    LeaderLineageSnapshot, NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler,
-    ReplicaPeerServer, ReplicaStatusClient, ReplicaTlsMaterial,
+    address_now, beside_the_runtime, certificate_names_node, CatchUpRead, FlowControlConfig,
+    LeaderLineage, LeaderLineageSnapshot, NetworkFollowerConfig, NetworkedReplicaSet,
+    ReplicaPeerHandler, ReplicaPeerServer, ReplicaStatusClient, ReplicaTlsMaterial,
 };
 pub use transfer::{LeaderSegmentTransferHandler, SegmentTransferClient, TransferredPrefix};
 pub use version::{ClusterFeatureLevel, PeerVersion, ReplicaVersionPolicy};

@@ -1250,6 +1250,13 @@ start it. If its disk was lost, replaced or restored from a copy, keep it
 stopped: follow [a replica's disk was lost](lost-replica-disk.md).
 If [VtopEpochHistoryBroken](#vtopepochhistorybroken) names it, go there.
 
+If the leader logs `nothing came back for ...`, the follower took the
+connection and stopped answering: its process or its disk hangs, or the network
+between the two drops packets. The leader closes such a stream after about 10
+seconds and opens a new one. Releases before v0.13.0 went on counting that
+follower as connected, for up to about 15 minutes if the network was the cause
+and without an end if the process hung.
+
 If `vtop_broker_epoch_history_write_pending` is 1 on the follower or on the
 leader, that node waits for its disk, a full one usually. Free space there and
 wait; rebuild nothing

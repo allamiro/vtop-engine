@@ -47,7 +47,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::inherited::Rival;
-use vtop_broker::replication::InProcessFollower;
+use vtop_broker::replication::{beside_the_runtime, InProcessFollower};
 use vtop_meta::AdminClient;
 use vtop_observe::ReadinessGate;
 
@@ -265,8 +265,11 @@ impl LeaseWatcher {
                         );
                     }
                     // The holder first (R8): see `observe_holder`.
-                    self.publisher.observe_holder(epoch, holder);
-                    self.publisher.promote(epoch, None, &[]);
+                    // An append holds the lock both need over its write.
+                    beside_the_runtime(|| {
+                        self.publisher.observe_holder(epoch, holder);
+                        self.publisher.promote(epoch, None, &[]);
+                    });
                     published = Some(epoch);
                     if let Some(gate) = ready.take() {
                         gate.mark_ready();
@@ -283,7 +286,7 @@ impl LeaseWatcher {
                             fencing_epoch = epoch,
                             "range lease released; follower is fenced until a new grant"
                         );
-                        self.publisher.demote(epoch);
+                        beside_the_runtime(|| self.publisher.demote(epoch));
                     }
                     // A leaderless range is a real answer: this follower now
                     // knows it serves nothing, which is a state it can report.
@@ -304,7 +307,7 @@ impl LeaseWatcher {
                         "lease watch round failed; follower fails closed until it can read again"
                     );
                     if let Some(epoch) = published {
-                        self.publisher.suspend(epoch);
+                        beside_the_runtime(|| self.publisher.suspend(epoch));
                     }
                     // Also with no grant to suspend: after a restart it refuses
                     // its leader's writes until the first answer.
