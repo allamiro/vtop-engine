@@ -269,6 +269,13 @@ def test_a_stage_whose_cells_have_a_judge_is_judged(cells, judge):
     assert judged and all(stage.get("assert") == judge for stage in judged)
 
 
+def test_the_stages_that_kill_vtop_on_a_file_or_a_spool_say_where_the_kills_came():
+    judged = [stage for name in JANUARY for stage in kit.committed_round(name)["stages"] if stage["kind"] == "spool"
+              and plans_of("spool")[stage["plan"]]["systems"] == ["vtop"]]
+    assert {source for stage in judged for source in stage["sources"]} == {"file", "syslog-spool"}
+    assert all(stage["assert"] == "spool_compare.assert_kill_points" and not stage.get("must_pass") for stage in judged)
+
+
 def a_round(**changes):
     data = {"name": "r", "issues": [1], "about": "a test", "instance_type": "c6i.4xlarge", "root_gib": 30,
             "data_gib": 200, "hours": 18, "min_hours": 7, "extras_usd": 1.35,

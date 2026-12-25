@@ -33,7 +33,8 @@
       "minutes": 192,
       "sources": [
         "syslog-spool"
-      ]
+      ],
+      "assert": "spool_compare.assert_kill_points"
     },
     {
       "name": "store-outage",

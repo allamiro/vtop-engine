@@ -15,7 +15,7 @@ import pytest
 
 from archive_compare import check_bucket, producer
 from archive_compare import run as archive_run
-from compare_common import checker, environment, kills, kinds, lab, row_evidence, runner, schema
+from compare_common import checker, docker_api, environment, kills, kinds, lab, row_evidence, runner, schema
 from compare_common import plan as plans
 from link_compare import run as link_run
 from link_compare.kind import judge_readback
@@ -540,6 +540,43 @@ def test_a_kill_cell_keeps_what_it_was_counted_from_and_says_what_each_kill_came
         ["0", "12", "60"] if kind == "archive" else [""] * 3)
     assert {(one["source"], one["rotation"], one["record_size"]) for one in rows} == {
         (source, variant.get("rotation", ""), str(variant.get("record_size", "")))}
+
+
+@pytest.mark.parametrize("module, kind, variant, cell", [
+    (archive_run, "archive", {"record_size": 100}, "crash-K3"),
+    (spool_run, "spool", {"source": "file", "rotation": "rename"}, "crash-K3"),
+    (spool_run, "spool", {"source": "syslog-spool", "rotation": "rename"}, "crash-K4-rotation")])
+def test_a_kill_of_a_tool_that_is_gone_already_is_a_failed_row_and_the_next_row_runs(module, kind, variant, cell,
+                                                                                   tmp_path, monkeypatch):
+    class Gone(_KilledTool):
+        kill = lab.ToolLives.kill
+
+    driver = _driver(module, kind, tmp_path, monkeypatch, Gone)
+
+    def refuse(name):
+        raise docker_api.DockerError(f"POST /containers/{name}/kill: HTTP 409: container is not running")
+
+    monkeypatch.setattr(docker_api, "kill", refuse)
+    alive = {"exit_code": 0, "error": "", "oom_killed": False, "running": True}
+    monkeypatch.setattr(lab, "container_exit", lambda name: alive)
+    item = plans.Planned("vtop", "strong", cell, 1, variant, {"records": 60}, "correctness")
+    with pytest.raises(docker_api.DockerError):  # Docker's own trouble is not the tool's result
+        driver.execute(item)
+    killed = []
+    with monkeypatch.context() as patch:
+        patch.setattr(docker_api, "kill", killed.append)
+        assert Gone(driver.tag, False).kill() == lab.time.time() and killed == ["c"]
+    monkeypatch.setattr(lab, "container_exit", lambda name: {**alive, "running": False, "exit_code": 78})
+    env, spec = driver.env, kinds.get(kind)
+    plan = plans.select(plans.load_plans(os.path.join(os.path.dirname(module.__file__), "plans.json")), "smoke")
+    env["plan"] = {**plan, "systems": ["vtop"], "cells": [
+        {"cell": cell, "repetitions": 2, "minutes_per_run": 1, "variants": [{**variant, "records": 60}],
+         "params": {"kill_seed": 1}}]}
+    outcome = _run(str(tmp_path), spec, env, driver.execute)
+    rows = schema.read_rows(str(tmp_path / f"{kind}.csv"), spec)
+    assert outcome.done == 2 and [row["status"] for row in rows] == ["failed", "failed"]
+    assert all("the tool had exited by itself when the harness came to kill it" in row["note"]
+               and "78" in row["note"] for row in rows)
 
 
 def test_kills_are_never_added_to_a_table_with_other_columns(tmp_path):

@@ -364,10 +364,6 @@ class Lab(lab.ToolLives):
         """A directory of the tool's container, running or not, copied into the existing directory `target`."""
         lab.sh(["docker", "cp", f"{self.container()}:{path}/.", target], timeout=600)
 
-    def kill(self) -> float:
-        docker_api.kill(self.container())
-        return time.time()
-
     def restart_tool(self) -> float:
         self.compose("start", self.service)
         return time.time()

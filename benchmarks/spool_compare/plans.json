@@ -279,7 +279,7 @@
       ]
     },
     "hosted-spool": {
-      "_comment": "A GitHub-hosted runner (workflow_dispatch): the cells of hosted-crash and hosted-rotation on VTOP's Syslog-spool source, which they run on its File source only. VTOP alone: the other tools read both directories with the same input. Correctness only.",
+      "_comment": "A GitHub-hosted runner (workflow_dispatch): the cells of hosted-crash and hosted-rotation on VTOP's Syslog-spool source, which they run on its File source only. VTOP alone: the other tools read both directories with the same input. Correctness only. The 20 files make at least 20 objects and 20 manifests, so three kills at the 12th PUT are reachable.",
       "host_class": "hosted",
       "systems": [
         "vtop"
@@ -323,8 +323,8 @@
             "kills_per_run": 3,
             "kill_seed": 748,
             "n_range": [
-              1,
-              3
+              3,
+              12
             ]
           }
         },
@@ -345,8 +345,8 @@
             "kills_per_run": 3,
             "kill_seed": 748,
             "n_range": [
-              1,
-              3
+              3,
+              12
             ]
           }
         },
@@ -366,9 +366,9 @@
             "seed": 748,
             "kills_per_run": 3,
             "kill_seed": 748,
-            "n_range": [
-              1,
-              3
+            "seconds_range": [
+              2.0,
+              3.5
             ]
           }
         },
@@ -612,7 +612,7 @@
       ]
     },
     "full-spool": {
-      "_comment": "The dedicated Linux host: the kill and rotation cells `full` runs on VTOP's File source only, at the same sizes, on its Syslog-spool source. VTOP alone, as in hosted-spool; `full` itself holds the drain and the live cell of a syslog spool.",
+      "_comment": "The dedicated Linux host: the kill and rotation cells `full` runs on VTOP's File source only, at the same sizes, on its Syslog-spool source. VTOP alone, as in hosted-spool; `full` itself holds the drain and the live cell of a syslog spool. The backlog makes at least 36 objects and 36 manifests, so three kills at the 20th PUT are reachable; with 8 batches on the wire one is archived by the 17th at the latest.",
       "host_class": "dedicated",
       "systems": [
         "vtop"
@@ -656,8 +656,8 @@
             "kills_per_run": 3,
             "kill_seed": 748,
             "n_range": [
-              2,
-              8
+              6,
+              20
             ]
           }
         },
@@ -678,8 +678,8 @@
             "kills_per_run": 3,
             "kill_seed": 748,
             "n_range": [
-              2,
-              8
+              6,
+              20
             ]
           }
         },
@@ -694,11 +694,15 @@
             }
           ],
           "params": {
-            "records": 1500000,
+            "records": 6000000,
             "rotate_bytes": 67108864,
             "seed": 748,
             "kills_per_run": 3,
-            "kill_seed": 748
+            "kill_seed": 748,
+            "seconds_range": [
+              4.0,
+              7.0
+            ]
           }
         },
         {
@@ -898,7 +902,7 @@
       ]
     },
     "jan-spool-correct": {
-      "_comment": "January 2027, the dedicated host: full-spool's kills and rotations at full size on VTOP's Syslog-spool source.",
+      "_comment": "January 2027, the dedicated host: full-spool's kills and rotations at full size on VTOP's Syslog-spool source. The backlog makes at least 36 objects and 36 manifests, so three kills at the 20th PUT are reachable; with 8 batches on the wire one is archived by the 17th at the latest.",
       "host_class": "dedicated",
       "expected_rows": 22,
       "cooldown_seconds": 60,
@@ -945,8 +949,8 @@
             "kills_per_run": 3,
             "kill_seed": 748,
             "n_range": [
-              2,
-              8
+              6,
+              20
             ]
           }
         },
@@ -967,8 +971,8 @@
             "kills_per_run": 3,
             "kill_seed": 748,
             "n_range": [
-              2,
-              8
+              6,
+              20
             ]
           }
         },
@@ -983,11 +987,15 @@
             }
           ],
           "params": {
-            "records": 1500000,
+            "records": 6000000,
             "rotate_bytes": 67108864,
             "seed": 748,
             "kills_per_run": 3,
-            "kill_seed": 748
+            "kill_seed": 748,
+            "seconds_range": [
+              4.0,
+              7.0
+            ]
           }
         },
         {

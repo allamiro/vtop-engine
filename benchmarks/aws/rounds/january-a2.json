@@ -42,7 +42,8 @@
       "minutes": 192,
       "sources": [
         "file"
-      ]
+      ],
+      "assert": "spool_compare.assert_kill_points"
     }
   ]
 }

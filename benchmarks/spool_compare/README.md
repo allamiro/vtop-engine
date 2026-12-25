@@ -57,6 +57,34 @@ tools read both with the same input) and `rotation` (`rename`, `copytruncate`). 
 `full` run on both sources for every tool. The crash and rotation cells of `hosted-crash`, `hosted-rotation` and
 `full` run on `file`; `hosted-spool` and `full-spool` run them on `syslog-spool`, for VTOP alone.
 
+**Where the kills of a spool run fall.** A kill before the first archived line says nothing about lines that the engine
+holds for done. The hosted run of v0.11.1 had only such kills: K1 and K2 came at the 1st to 3rd PUT, and K3 and K4 before
+the first batch was old enough. VTOP has 8 batches on the wire, and each sends its object, then its manifest, and keeps
+its place until both are verified. So the first 8 PUTs can all be objects, and by the 17th at least one batch is
+archived. `full-spool` and `jan-spool-correct` draw N from 6 to 20, `hosted-spool`, with fewer files, from 3 to 12.
+
+K3 goes by time after each start. By default that is 5 to 40 seconds, and a VTOP that has all lines archived by then is
+killed with nothing to do. A hosted run had its 1,600,000 lines of the spool archived 1.3 to 6.6 s after the start, and
+its first K3 kills came at 22.6 to 31.4 s. `hosted-spool` now draws from 2 to 3.5 s. `full-spool` and
+`jan-spool-correct` have 6,000,000 lines and draw from 4 to 7 s: their batches are twice as large, 8 of them are
+compressed at once on two CPUs, and on the dedicated host the first of such batches was committed 3.3 to 3.4 s after the
+start (v0.12.7, on files; the spool was not measured there). Work that is archived is not done again, so the three kills
+of a run add up. At the measured speed they still leave lines to archive after the third.
+
+`python3 -m spool_compare.assert_kill_points <run>` (from `benchmarks/`) judges all this. It exits 1 when a VTOP row
+lost or spoilt a line. It exits 3 when such a row has no result, or when one of K1, K2 and K3 has no kill with some of
+the lines archived and some not. In the last case the rows stay valid.
+
+These keep their kill points:
+
+- **The plans that compare tools** (`hosted-crash`, `full`, `jan-files-correct-*`), since every tool gets the same
+  schedule. Fluent Bit and Vector write no manifests, and three kills at the 20th PUT would not be reached. K3 has its
+  default of 5 to 40 s there, which falls into the drain of the slower tools and, for VTOP, after its last line at these
+  sizes. So the check says `NOT SHOWN` for K3 of `jan-files-correct-vtop`.
+- **K4**, everywhere. In the hosted run VTOP had archived every line written so far at each K4 kill. So the cell tested
+  the rotation and the lines written while the tool was down, not a rotation with unread lines. The check prints K4 and
+  does not judge it.
+
 **A live cell is refused when its generator cannot write the rate.** Before the tool starts, the runner runs the
 generator flat out for five seconds (the same writer, line size, rotation and volume, in a directory no tool reads)
 and measures the last four. A rate above 0.8 of that is a `refused` row that names both figures; an accepted row

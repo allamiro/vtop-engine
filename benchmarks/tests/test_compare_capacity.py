@@ -16,7 +16,7 @@ import pytest
 from archive_compare import commits, producer
 from archive_compare import fixture as archive_fixture
 from archive_compare import run as archive_run
-from compare_common import assert_live, capacity, checker, environment, kinds, runner, schema
+from compare_common import assert_live, capacity, checker, environment, kills, kinds, runner, schema
 from compare_common import plan as plans
 from spool_compare import fixture as spool_fixture
 from spool_compare import generator
@@ -455,6 +455,28 @@ def test_a_plan_narrowed_by_tools_no_longer_states_the_whole_plans_rows():
     assert whole == _plan("spool", "jan-live")
 
 
+# A published run recorded this plan with a range that K3 does not read, and `reproduce` compares the two.
+RECORDED_SO = {("spool", "hosted-crash", "crash-K3"): ["n_range"]}
+
+
+@pytest.mark.parametrize("kind", ["archive", "spool"])
+def test_a_plan_gives_a_cell_no_range_that_its_kind_of_kill_does_not_read(kind):
+    """`hosted-spool` gave K3 an `n_range`. It read like a setting, and the seconds were left at their default."""
+    found = {(kind, name, cell["cell"]): unread
+             for name, plan in plans.load_plans(_path(kind, "plans.json"))["plans"].items() for cell in plan["cells"]
+             if (unread := kills.unread(cell["cell"], cell.get("params", {})))}
+    assert found == {key: names for key, names in RECORDED_SO.items() if key[0] == kind}
+
+
+@pytest.mark.parametrize("cell, params, unread", [
+    ("crash-K1", {"n_range": [1, 3], "kill_seed": 1}, []), ("crash-K2", {"seconds_range": [1, 2]}, ["seconds_range"]),
+    ("crash-K3", {"n_range": [1, 3], "seconds_range": [1, 2]}, ["n_range"]),
+    ("crash-K4-rotation", {"seconds_range": [1, 2]}, []), ("crash-K4-rotation", {"n_range": [1, 3]}, ["n_range"]),
+    ("drain", {"n_range": [1, 3], "seconds_range": [1, 2]}, ["n_range", "seconds_range"])])
+def test_a_range_that_a_kill_does_not_read_is_named(cell, params, unread):
+    assert kills.unread(cell, params) == unread
+
+
 def _shape(cell, *without):
     return {key: value for key, value in cell.items() if key not in ("minutes_per_run", *without)}
 
@@ -468,8 +490,8 @@ def test_the_january_cells_are_the_full_plans_at_the_full_plans_sizes():
     drain, = _cells(_plan("spool", "jan-drain-spool"), "drain")
     assert _shape(drain) == _shape(_cells(full, "drain")[0])
     archive = _plan("archive", "full")
-    kills = ("crash-K1", "crash-K2", "crash-K3")
-    assert _cells(_plan("archive", "jan-kafka-correct"), *kills) == _cells(archive, *kills)
+    crashes = ("crash-K1", "crash-K2", "crash-K3")
+    assert _cells(_plan("archive", "jan-kafka-correct"), *crashes) == _cells(archive, *crashes)
     fault, = _cells(_plan("archive", "jan-kafka-correct"), "verify-fault")
     again, = _cells(_plan("archive", "verify-readback"), "verify-fault")
     assert _shape(fault, "profiles") == _shape(again)
