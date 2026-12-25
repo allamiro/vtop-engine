@@ -22,6 +22,276 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.12 to v0.12.13
+
+> **With a Kafka source, three things to do before the upgrade:**
+>
+> - **Run `vtopctl audit-coverage` and keep what it prints.** Run it again after the first
+>   start. It can fail on a ledger that passed before (step 1).
+> - **If you plan to move to another Kafka cluster with the same ledger, read step 2
+>   first.** The engine reads every topic there from its beginning, whatever offsets the
+>   consumer group has.
+> - **A script that runs `process-once` until it prints `no records available` needs a
+>   limit on its runs** (step 5).
+>
+> **Any source:** `vtop_source_replay_refused_total` can rise by more than one for one
+> event (step 3).
+
+A patch release with one fix for the archive engine's Kafka source (PR #1189). PR #1194
+changes no behaviour. The cluster plane is unchanged. There is no config, format, schema,
+frame, default or feature-level step, no marker, and no one-way change. Engines and nodes
+can be upgraded in any order. The image's `latest` tag moves to 0.12.13. The Helm chart is
+0.7.20: nothing in it changed but the versions.
+
+> **Coming from v0.12.10 or earlier with a Kafka source,** the audit before the upgrade
+> has a second reason: failed uploads could leave a hole. See the notes for
+> [v0.12.11](#upgrading-from-v01210-to-v01211). Steps that bring such records back while
+> Kafka still has them are in
+> [Troubleshooting on `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/operate/troubleshooting.md#kafka-records-that-are-missing-from-the-archive).
+>
+> **Coming from v0.12.7 or earlier with data nodes (`vtop-node`), upgrade every data
+> node:** until a range's leader runs v0.12.8 or later, repeated leader changes can lose
+> an acknowledged record. If you run only the archive engine, this does not concern you.
+> In both cases follow the steps for every release in between, as the notes for
+> [v0.12.10](#upgrading-from-v0129-to-v01210) say.
+
+1. **Run the coverage audit before the upgrade and after it** (Kafka sources). The engine
+    can go on running: the command only reads the ledger and the prune digests.
+
+    ```bash
+    vtopctl audit-coverage --config /etc/vtop/config.yaml
+    ```
+
+    It can exit 1 where it passed before, and a job that runs it can turn red. The upgrade
+    loses nothing: the audit now judges a topic that was deleted and created again apart
+    from the old one, by its topic id. What you can see:
+
+    - `hole [0, N): the topic was deleted and recreated ...`. An earlier release skipped the
+      first records of the new topic. The engine does not read them again by itself, but
+      names them at every start in a WARN line,
+      `records of the kafka topic ... are probably missing from the archive`. While the
+      topic still holds them, the
+      [runbook](runbooks.md#vtopkafkatopicrecreated) has steps that archive them with a
+      second engine. Look at the topic's retention first.
+    - `hole [A, B): failed and never re-archived`, under the old topic's id. A batch of the
+      old topic failed, and the topic was deleted before the range was read again. It was
+      listed as pending before, or not at all. The records are not always missing: a range
+      that was read in the minute before the engine found the change can be of the new
+      topic, and is then archived under the new id. The ledger cannot tell the two apart.
+      Recover the range from another copy if you have one.
+    - `part`, with `not judged [0, N)`. The new topic's ranges begin above 0, and not where
+      the old one's end. Retention can leave the same picture. This alone does not fail the
+      audit.
+
+    A `hole` stays in the audit, also after you brought the records back, and there is no
+    setting that marks it as dealt with. Keep a note of it and compare later runs with that
+    note. The JSON output has two new optional fields: `topic_id` in the unit, and
+    `recreated_hole`.
+
+2. **The same ledger with another Kafka cluster is read from the beginning.** A topic has
+    another id on every cluster, so every topic of a mirror looks deleted and created
+    again, if the ledger holds its id (recorded since v0.10.3). Nothing is lost, but all that the new cluster holds is archived again, also
+    where somebody set the group's offsets by hand. Up to v0.12.12 the group's offsets
+    there decided. To go on at a chosen offset, before the move: let the engine finish the
+    old cluster, stop it, set a `consumer_group` that was never used, set that group's
+    offsets on the new cluster, and start. The
+    [runbook](runbooks.md#vtopkafkatopicrecreated) has the commands. They were not tried
+    with two clusters.
+
+3. **More ranges are named and counted as lost** (all sources). Each failed range that its
+    source will not give again is named and counted, not only the lowest one. There is one
+    ERROR line and one count in `vtop_source_replay_refused_total` for each. Before, only
+    the lowest failed range of a partition, file or spool was named, so the counter can
+    now rise by more than one for one event. The alert `VtopSourceReplayRefused` fires on
+    any rise, as before. An alert of your own with a higher threshold can need a new one.
+
+    - The next start names and counts a lost Kafka range once more. It can also name one
+      that a later batch had archived: `vtopctl audit-coverage` lists only what is missing.
+    - A file that is removed after its range was handed back can be named only at the next
+      start.
+    - **`VtopSourceReplayRefused` can page at a start after the upgrade although nothing new
+      was lost.** That is when the ledger still has a failed batch of a topic that was
+      deleted and created again. The start names that batch once and retires it. Run
+      `vtopctl audit-coverage`: only a `hole` for that range under the old topic's id means
+      that records are missing.
+
+4. **A Kafka partition can wait, without an end.** A failed range is read again only while
+    the broker still names the topic it was read from. If the broker does not confirm the
+    topic, because it does not answer, gives no id or no longer has the topic, the
+    partition with the failed range is not read. Nothing is skipped and every other
+    partition is read, but the topic's retention goes on. A WARN line,
+    `a kafka partition with a failed range to read again is not read yet`, gives the reason
+    in `why`, and `vtop_kafka_partition_events_total{event="start_deferred"}` rises. **No
+    alert that is shipped fires on it.** Set one on a rise that goes on for some minutes. If
+    the broker will never give the id again, for example because the topic was deleted for
+    good, a restart does not help: the
+    [runbook](runbooks.md#vtopkafkatopicrecreated) has the way out.
+
+5. **`process-once` does not call a waiting partition drained.** It prints
+    `Kafka partition(s) or recreated topic(s) are not read yet` and names them, in place of
+    `no records available`. The exit code is still 0. A script that repeats the command
+    until it sees the old line needs a limit on its runs: with a failed batch of a topic
+    that was deleted for good, the old line never comes.
+
+6. **With `auto_offset_reset: latest`, deleting the consumer group no longer skips the
+    backlog.** The engine reads on from where its ledger has the partition committed. To
+    start at the end of the log, use a `consumer_group` that was never used. This holds
+    while the log still reaches back to the ledger's position (see "Known open"). Records
+    that an earlier release skipped this way are not read again. `vtopctl audit-coverage`
+    lists them as a `gap`, which does not fail the audit, because compaction leaves such
+    gaps too. With `earliest` nothing changes:
+    the partition is read from the start of its log.
+
+7. **A recreated topic is read from its beginning, whatever `auto_offset_reset` says.** You
+    need not stop the engine or restart it for that, if the broker gives topic ids (Kafka
+    2.8 or later, and the engine's principal may describe the topic). What the engine read
+    of the new topic before it found the change, up to about a minute, is archived twice. A
+    topic that was recreated shortly before the old release stopped can be read once more
+    from its beginning. **Before you delete a topic, let the engine archive what is left in
+    it:** what was not archived goes with it.
+
+8. **Log lines.** These are new, or changed, for the Kafka source. An alert on WARN can fire
+    for them.
+
+    | Level | The line says | What to do |
+    |---|---|---|
+    | WARN | `the kafka topic ... was deleted and recreated (its id changed)`, or `... since the engine last committed these partitions` at a start | nothing: the new topic is read from its beginning |
+    | WARN | `records of the kafka topic ... are probably missing from the archive`, at every start | an earlier release skipped them: see step 1 |
+    | WARN | `the log of this kafka partition ends below where the ledger has it committed` | check the topic's other partitions if the topic was recreated |
+    | WARN | `a kafka partition is not read yet`, `a kafka partition to be read from the beginning of its log is not read yet`, `the recreated kafka topic ... is not read yet` | nothing is skipped. If it repeats, check the leader or coordinator that the line names |
+    | WARN | `a kafka partition with a failed range to read again is not read yet`, with the reason in `why` | nothing is skipped. If it repeats, check the brokers. If the topic was deleted for good, see step 4 |
+    | WARN | `a failed range of this kafka partition was read again, and the broker then gave the topic another id` | nothing: what was read is dropped, and another of these lines follows |
+    | WARN | `a broker names an id of the kafka topic ... that the engine takes for an older topic's`, and `the brokers do not agree on the id of the kafka topic` | look for a broker that has lost contact with its controller |
+    | WARN | `the consumer group has no committed offset for this partition` and `could not ask the broker for the consumer group's committed offset`: they now say which position is used | with `latest`, nothing: the ledger is used |
+    | ERROR | `a failed range of ... was to be read again, and its topic was deleted and recreated first`, one line for each range, with the offsets that are not archived in `range` | recover the range from another copy if you have one. Step 1 has the case where its records are archived under the new id |
+    | ERROR | a failed batch `was not archived, and its topic was deleted and recreated since`, at a start: the batch is retired | nothing is left to read again. `vtopctl audit-coverage` lists as a hole what is missing. A range that a later batch archived is not missing |
+    | INFO | `no kafka offset committed: the range is archived and verified, and was read from the topic as it was before it was deleted and recreated`, `kafka partition is read from the beginning of its log`, and `the ledger holds ranges of the kafka topic ... from before it was deleted and recreated` | nothing |
+
+    `could not hand a failed range back to its source; it will not be re-read` (ERROR, every
+    source) is not new, but now comes once for each range, with `range`, and not only for the
+    lowest one. The same holds at a start for `recovery could not hand an incomplete range
+    back to its source; it will not be re-read`.
+
+**What was fixed.** Three faults of the Kafka source, in releases up to v0.12.12:
+
+- A topic was deleted and created again. The engine kept its position in the old topic, and
+  skipped the records of the new one below it as soon as the new log was longer.
+- With `auto_offset_reset: latest`, a start that found no offset of the consumer group began
+  at the end of the log. What was written since the last commit was never read.
+- A batch failed, and its topic was deleted and created again before the range was read
+  again. The engine read those offsets from the new topic. The ledger and the manifest then
+  name the old topic's range over records of the new topic, the lost range was reported
+  nowhere, and the audit takes it for archived. **A ledger does not show where this
+  happened.** If you know that a topic was recreated while batches were failing, compare the
+  archive of that time with the producers or another copy.
+
+**Which sources.**
+
+- **Kafka:** had the three faults, fixed here. A Kafka source has no files.
+- **File, whole files and syslog spool:** do not have them. They number their bytes by the
+  file, not by a name that can be given to other content, and have no group offset. A spool
+  that is replaced by one with the same inode number and the same first 4,096 bytes is still
+  open, see below. Step 3 changes what they log and count.
+
+**Tested, and only read in the code.**
+
+- Tested on a live Kafka broker (4.3.1): a topic recreated while the engine runs, is
+  stopped, or was killed; a failed range of such a topic; a group that was deleted, with
+  `latest` and `earliest`; a partition that waits while another topic is read. The first two
+  faults were also tested on three brokers, the third on one only
+  ([run](https://github.com/allamiro/vtop-engine/actions/runs/51489402364),
+  [run](https://github.com/allamiro/vtop-engine/actions/runs/51720569802)). The v0.12.12
+  binary skipped the first 200 records of a recreated topic: this release's audit fails on
+  that ledger and names the range.
+- Tested with a stand-in for the broker or the source: what `process-once` prints and its
+  exit code, the way out with a new consumer group, and one ERROR line and one count for
+  each lost range of Kafka, files and spools. Whole files share the code of files and were
+  not tried on their own.
+- Only read in the code: the move to another cluster, a broker before Kafka 2.8, and the
+  last two faults in a released binary. They were seen on this release's code without the
+  fix.
+- Not run: this change on AWS.
+
+**Known open in v0.12.13.**
+
+- **A recreated Kafka topic can still lose its first records without an error** where the
+  engine cannot see the change: a broker that gives no topic ids (before Kafka 2.8, or when
+  the engine's principal may not describe the topic), and a topic recreated while the engine
+  was stopped when every range the ledger holds of it was recorded without an id. There,
+  stop the engine before you recreate the topic, then read the new topic with a consumer
+  group that was never used and a ledger of its own. A broker that still serves the old log
+  more than 5 seconds after the engine found the new topic can give records of the old topic
+  that are archived as the new one's.
+- **A failed range can still be read from the new topic** if brokers go on naming the old
+  topic while the partition's leader already serves the new log, if the engine restarts in
+  between (also from one `process-once` to the next), or if the range was recorded without a
+  topic id. Its records are then archived as the old topic's range.
+- **The audit can pass although a failed range is lost.** For Kafka, that is when a broker
+  names the old topic again after the running engine gave the range up. The log then has the
+  ERROR line `its topic was deleted and recreated first`, and after it the WARN
+  `the brokers do not agree on the id of the kafka topic`: go by the ERROR line. For files,
+  whole files and spools, it is when the file is gone and no later range of it was archived:
+  go by the ERROR line `it will not be re-read` and the alert `VtopSourceReplayRefused`.
+- **An archived Kafka range can be named as lost.** This is rare: the engine was killed after
+  a batch was verified and before its commit, an earlier try of the same range had failed,
+  and the topic was recreated soon after the start.
+  `vtopctl audit-coverage` lists only what is missing.
+- **With `auto_offset_reset: latest`, a Kafka source can still skip records that are in the
+  topic,** when retention has removed the position that the engine wants to read from, while
+  it was stopped or before it read a failed batch again. It then goes on at the end of the
+  log. Use `earliest`, the default.
+- **A consumer group whose offset is above the end of the log,** for example after an unclean
+  leader election, is not compared with the log. With `latest` the engine goes on at the end
+  of the log, and a range whose upload fails is then not read again.
+- **A range without a topic id that was verified, but whose Kafka commit failed before the
+  topic was recreated,** is committed at the next start. That can put the old position back,
+  so that records of the new topic are skipped.
+- **A file or syslog spool that is renamed to a name no pattern matches is not followed.**
+  What the engine had not read by the rename is missing from the archive, and so is what a
+  writer still adds to the old file afterwards. This holds for file, whole-file and syslog
+  spool sources, as in earlier releases. While the engine runs and has caught up, the gap is
+  what was written since its last read, about one `batching.idle_poll_interval_ms` (2 s by
+  default). With a backlog, after a stop, or between two `process-once` runs, it is
+  everything that was not read yet.
+    - How it shows: hardly at all. No metric counts it, and `process-once` still exits 0. A
+      WARN, `file replaced (inode A -> B); the new file is read from byte 0`, comes at every
+      such rotation and does not say that lines were lost.
+    - What to do: have a pattern match the names your logs are rotated to, and use names that
+      do not change after the rename, such as logrotate's `dateext`. Do not compress or
+      delete a rotated file before the engine has read it. The file source then goes on where
+      it was; a renamed spool is read again from its start, so its lines are archived twice.
+      If lines are missing already and the old file still exists, add such a pattern and
+      restart the engine.
+    - The v0.12.10 and v0.12.12 notes say that the file source follows a renamed file. That is
+      so only if a pattern matches the new name. File and whole-file sources do read a failed
+      batch again from the renamed file, unless more than 128 files have one at once.
+- **A syslog spool that is replaced, or cut short and written again in place, can lose its
+  beginning to the archive,** as in earlier releases. If the new content has the same inode
+  number and the same first 4,096 bytes, and is long enough, the engine goes on at the old
+  position. The beginning of the new content, up to that position, is skipped without an
+  error. The sure way to avoid it is to put no constant header of 4 KiB or more at the start
+  of spools.
+- **A syslog spool that is rotated while the object store refuses batches can lose the lines
+  of a failed batch,** as in v0.12.12. If the spool was renamed before the batch is read
+  again, and no pattern matches the new name, the lines are missing. The same happens if the
+  engine may not open the spool or its directory at the moment the batch fails. Do not rotate
+  spools while `vtop_failed_total` rises. How it shows, how to get the lines archived
+  afterwards, and what `copytruncate` does to files, whole files and spools are in the notes
+  for [v0.12.12](#upgrading-from-v01211-to-v01212).
+- **Some paths are still left out without a log line:** a name that is not valid UTF-8, and
+  two cases behind a `**` in a pattern.
+  [Known limitations](../reference/limitations.md#known-limitations) names them.
+- **The rest of the list for [v0.12.10](#upgrading-from-v0129-to-v01210) is unchanged:** a
+  syslog spool that is renamed while it is being archived, an engine that is killed again and
+  again before its batches are due, an empty SQLite ledger, a replica's lost disk, a range
+  that stays without a leader, an older copy of the metadata nodes' directories, and a crash
+  in the middle of a segment roll.
+
+**Downgrade.** Only what the
+[compatibility matrix](../reference/compatibility.md#downgrade) records for the
+previous release. v0.12.12 reads everything this release leaves behind. The
+faults are then back, and its audit again counts the old topic's ranges for the new one's.
+
 ## Upgrading from v0.12.11 to v0.12.12
 
 > **With a file, whole-file or syslog spool source, the log can name directories that
