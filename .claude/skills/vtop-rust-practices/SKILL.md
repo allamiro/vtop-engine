@@ -9,10 +9,10 @@ Ground truth for this repo, checked against the tree: workspace `edition = "2021
 
 ## Toolchain: two compilers, one tree
 
-The code must compile warning-free on the **MSRV (1.94.1)** *and* on **current stable**. Those disagree over time:
-- A std API that is deprecated on stable may have its replacement only on a newer toolchain than the MSRV (`Atomic*::fetch_update` -> `try_update` was exactly this). Do not `#[allow(deprecated)]` it away and do not adopt the newer API; write the small portable form (a compare-exchange loop) and say why in a comment.
+The code must compile warning-free on the **MSRV (1.94.1)** *and* on the **pinned release** CI and `release.yml` build with (`.github/rust-toolchain.toml`, raised to each new stable by its own pull request). Those disagree over time:
+- A std API that is deprecated on the pinned release may have its replacement only on a newer toolchain than the MSRV (`Atomic*::fetch_update` -> `try_update` was exactly this). Do not `#[allow(deprecated)]` it away and do not adopt the newer API; write the small portable form (a compare-exchange loop) and say why in a comment.
 - Dependency bumps can change struct shapes (syn 3.0.6 moved `ItemTrait::auto_token` under `modifiers: TraitModifiers`, which broke `vtop-upload`'s trait-declaration guard on the lib-test build). Build the tests (`--all-targets`), not just the lib, on the MSRV.
-- Before pushing Rust: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo check --workspace --all-targets --locked` on the MSRV. With no local toolchain, run them in `rust:1.94.1` and `rust:latest` containers. CI and `docker/Dockerfile` install `cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config`, which is more than a default build needs since #677 (next section); use that list in a container so the result matches CI.
+- Before pushing Rust: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo check --workspace --all-targets --locked` on the MSRV. With no local toolchain, run them in `rust:1.94.1` and `rust:<pinned version>` containers. CI and `docker/Dockerfile` install `cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config`, which is more than a default build needs since #677 (next section); use that list in a container so the result matches CI.
 
 ## Native dependencies: portable by default (#677, #679)
 
@@ -73,7 +73,7 @@ A default build must not depend on what the host happens to have installed, and 
 
 ## Review checklist
 
-- [ ] Compiles warning-free on MSRV and stable, tests included?
+- [ ] Compiles warning-free on the MSRV and the pinned release, tests included?
 - [ ] Any new `unsafe`, `allow`, `unwrap`/`expect`/indexing on external input?
 - [ ] Every external await has a deadline; every spawn is bounded; shutdown path defined?
 - [ ] Errors keep their variants and name their cause; no result silently dropped where it decides safety?

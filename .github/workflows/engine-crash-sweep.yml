@@ -12,9 +12,9 @@ name: engine crash sweep
 #                      ones named
 #   pull_request       the five commit-boundary points on the SQLite + Kafka
 #                      leg, and only when the engine, the ledger, the upload
-#                      path, the adapters or the harness change (55 s
-#                      measured locally, after the build); on every leg when
-#                      this file changes
+#                      path, the adapters, the pinned Rust or the harness
+#                      change (55 s measured locally, after the build); on
+#                      every leg when this file changes
 #
 # The legs (issue 725: "SQLite and PostgreSQL, Kafka and file sources, and
 # with a store outage and ENOSPC"). Each is the same script with different
@@ -112,6 +112,9 @@ jobs:
           filters: |
             sweep:
               - '.github/workflows/engine-crash-sweep.yml'
+              # A new Rust release can fail this workflow's own clippy step.
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - 'scripts/live-chaos/engine/**'
               - 'scripts/live-chaos/lib.sh'
               - 'scripts/dr-drill/fault-proxy.py'
@@ -204,9 +207,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - name: The default features, release.yml and the Dockerfile leave failpoints out
         run: bash scripts/check-failpoints-absent.sh
 
@@ -250,9 +251,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       # Restore only, from the kafka-integration job's entry: the same
       # dependencies in the same profile, so only vtop-cli and rustix

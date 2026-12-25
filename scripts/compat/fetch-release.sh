@@ -103,6 +103,8 @@ download() {
 # v2 cannot read it and would report every release as unverifiable.
 require_cosign_3() {
   local major
+  command -v "$COSIGN" > /dev/null 2>&1 \
+    || fail "$COSIGN is not installed, so no signature was checked"
   major="$("$COSIGN" version 2>&1 | sed -n 's/^GitVersion:[[:space:]]*v\{0,1\}\([0-9][0-9]*\)\..*/\1/p' | head -n 1)"
   [[ "$major" =~ ^[0-9]+$ && "$major" -ge 3 ]] \
     || fail "$COSIGN is not cosign v3 or later (the releases' bundles need it): '${major:-unknown}'"

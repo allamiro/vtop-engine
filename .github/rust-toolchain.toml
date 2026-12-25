@@ -1,0 +1,16 @@
+# The Rust release that CI and the release workflow build with.
+#
+# This is the only place that states it. Every workflow gets it through
+# .github/actions/setup-rust, and scripts/check-toolchain-pin.py fails a
+# workflow that installs or uses a floating channel instead.
+#
+# It is in .github/ and not in the repository root on purpose. rustup obeys a
+# rust-toolchain.toml in the directory it runs in or any parent, so a file in
+# the root would make every contributor download this release, and would make
+# the MSRV job build with it instead of `rust-version` in Cargo.toml.
+#
+# Raise it in a pull request of its own. Dependabot opens one for each new
+# stable release (.github/dependabot.yml); by hand, change the line below.
+# Fixes for new lints or deprecations go into the same pull request.
+[toolchain]
+channel = "1.101.0"

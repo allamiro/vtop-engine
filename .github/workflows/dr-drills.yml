@@ -82,9 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
 
       # Restore only, from the kafka-integration job's entry, as the engine
       # crash sweep does: the same dependencies in the same profile, so only

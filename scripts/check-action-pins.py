@@ -13,7 +13,10 @@ reference names, must therefore be one of:
     reviewer and dependabot can read it; the check requires only that the
     comment is there);
   - `./path`: a workflow or action in this repository, pinned by the
-    checkout; the action it names is read too, and must exist;
+    checkout; the action it names is read too, and must exist. A path under
+    `./.workflow-source/` is the same file of the commit the workflow itself
+    comes from: an earlier step of the job must check that commit out there
+    (release.yml does, because it builds the tree of a tag);
   - `docker://image@sha256:<64 hex>`: an image by digest, not by tag.
 
 Every `uses` key is found by parsing the YAML, so a flow mapping
@@ -112,6 +115,29 @@ def node_problem(lines: list[str], node) -> str | None:
     return None
 
 
+WORKFLOW_SOURCE = "./.workflow-source/"
+
+
+def workflow_source_problems(document) -> list[str]:
+    """The `./.workflow-source/` steps with no earlier checkout of the workflow's own commit."""
+    problems = []
+    jobs = document.get("jobs") if isinstance(document, dict) else None
+    for name, job in (jobs if isinstance(jobs, dict) else {}).items():
+        fetched = False
+        for step in (job.get("steps") if isinstance(job, dict) else None) or []:
+            if not isinstance(step, dict):
+                continue
+            uses, given = str(step.get("uses", "")), step.get("with") or {}
+            if uses.startswith("actions/checkout@") and given.get("path") == ".workflow-source":
+                fetched = given.get("ref") == "${{ github.workflow_sha }}" and "repository" not in given
+            if uses.startswith(WORKFLOW_SOURCE) and not fetched:
+                problems.append(
+                    f"job {name}: `uses: {uses}` has no earlier checkout of "
+                    "`${{ github.workflow_sha }}` into .workflow-source"
+                )
+    return problems
+
+
 def check_file(root: pathlib.Path, file: pathlib.Path) -> tuple[list[str], list[str], int]:
     """The problems in one file, the local `./` references it makes, and its `uses` count."""
     rel = file.relative_to(root)
@@ -123,7 +149,7 @@ def check_file(root: pathlib.Path, file: pathlib.Path) -> tuple[list[str], list[
     lines = text.splitlines()
     nodes = [n for doc in docs if doc is not None for n in uses_nodes(doc)]
 
-    problems: list[str] = []
+    problems = [f"{rel}: {p}" for doc in yaml.safe_load_all(text) for p in workflow_source_problems(doc)]
     local: list[str] = []
     for node in nodes:
         problem = node_problem(lines, node)
@@ -146,6 +172,8 @@ def workflow_files(root: pathlib.Path) -> list[pathlib.Path]:
 
 def resolve_local(root: pathlib.Path, ref: str) -> pathlib.Path | None:
     """The file a `./path` reference runs: a workflow file, or an action's metadata."""
+    if ref.startswith(WORKFLOW_SOURCE):
+        ref = ref[len(WORKFLOW_SOURCE):]
     target = (root / ref).resolve()
     if target.is_file():
         return target

@@ -1,6 +1,6 @@
 """Checks on .github/workflows/release.yml that keep the release job honest.
 
-Two rules, each a property of the workflow text:
+Three rules, each a property of the workflow text:
 
 * No build cache is restored into the release workflow. A cache entry can be
   written by any job that runs on the default branch, and a release restores
@@ -9,6 +9,10 @@ Two rules, each a property of the workflow text:
 * No `run:` script has a value from an earlier job, a step output, a
   dispatch input or event data interpolated into it. Those go through `env:`
   and are read as shell variables, so their text is never parsed as script.
+* The shared steps (the pinned Rust, the cosign installer) come from the
+  commit the workflow file itself comes from, checked out under
+  .workflow-source (scripts/check-action-pins.py checks that checkout). A dry
+  run of an older tag checks out a tree that does not have them.
 
 Standard library only. Run from the repository root:
 
@@ -63,6 +67,15 @@ def interpolations(text: str):
     ]
 
 
+def shared_steps_of_the_tag(text: str):
+    """Local steps taken from the checked-out tag instead of .workflow-source."""
+    return [
+        (number, line.strip())
+        for number, line in enumerate(text.split("\n"), start=1)
+        if re.match(r"\s*(?:- )?uses: \./(?!\.workflow-source/)", line)
+    ]
+
+
 def cache_uses(text: str):
     return [
         (number, line.strip())
@@ -101,10 +114,23 @@ class ReleaseWorkflowHardening(unittest.TestCase):
             len(cache_uses("          cache-from: type=gha,scope=x\n")), 1
         )
         self.assertEqual(cache_uses("      # actions/cache is not used here\n"), [])
+        self.assertEqual(
+            len(shared_steps_of_the_tag("      - uses: ./.github/actions/setup-rust\n")), 1
+        )
+        self.assertEqual(
+            shared_steps_of_the_tag("        uses: ./.workflow-source/.github/actions/x\n"), []
+        )
 
     def test_no_build_cache_is_restored_into_the_release(self):
         found = cache_uses(RELEASE.read_text())
         self.assertEqual(found, [], f"release.yml restores a build cache: {found}")
+
+    def test_the_shared_steps_come_from_the_workflows_own_commit(self):
+        text = RELEASE.read_text()
+        self.assertEqual(text.count("uses: ./.workflow-source/.github/actions/setup-rust"), 3)
+        self.assertEqual(text.count("uses: ./.workflow-source/.github/actions/install-cosign"), 2)
+        found = shared_steps_of_the_tag(text)
+        self.assertEqual(found, [], f"release.yml takes a shared step from the tag's tree: {found}")
 
     def test_no_run_script_interpolates_text_from_outside_the_file(self):
         found = interpolations(RELEASE.read_text())

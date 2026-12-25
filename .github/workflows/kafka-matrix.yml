@@ -209,9 +209,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       # Restore only: the kafka-integration job in ci.yml saves this key on
       # main for the same test binary. A miss builds from scratch, which is
       # slower and still correct.

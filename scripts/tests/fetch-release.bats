@@ -104,6 +104,14 @@ reseal() {
     [ ! -e "$WORK/cosign-args" ]
 }
 
+@test "a missing cosign is named as a missing tool, not as a failed signature" {
+    make_release vtop-node vtopctl
+    COSIGN="$WORK/no-such-cosign" run bash "$FETCH" "$TAG" "$CACHE" "$TARGET"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no-such-cosign is not installed, so no signature was checked"* ]]
+    [[ "$output" != *"does not verify"* ]]
+}
+
 @test "a cosign that does not say its version is refused" {
     make_release vtop-node vtopctl
     export FAKE_COSIGN_VERSION=unknown

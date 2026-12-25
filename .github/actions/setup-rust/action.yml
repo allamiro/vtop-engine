@@ -1,0 +1,48 @@
+name: Set up the pinned Rust
+description: >-
+  Install the Rust release that .github/rust-toolchain.toml names, the one
+  place that states it, and make it the default for the job.
+
+inputs:
+  components:
+    description: Extra components, separated by commas (rustfmt, clippy, llvm-tools-preview)
+    required: false
+    default: ''
+  targets:
+    description: Extra target triples, separated by commas
+    required: false
+    default: ''
+
+outputs:
+  version:
+    description: The Rust release installed
+    value: ${{ steps.pin.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read the pinned Rust version
+      id: pin
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(bash "$GITHUB_ACTION_PATH/read-version.sh" "$GITHUB_ACTION_PATH/../../rust-toolchain.toml")"
+        echo "pinned Rust: $version"
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: ${{ steps.pin.outputs.version }}
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
+    # The action above does not fail when it cannot set the default, and a
+    # rust-toolchain file in the repository root would override the default.
+    # Either way the job would build with another compiler and not say so.
+    - name: The job builds with the pinned Rust
+      shell: bash
+      env:
+        PINNED: ${{ steps.pin.outputs.version }}
+      run: |
+        set -euo pipefail
+        active="$(rustc --version)"
+        [[ "$active" == "rustc $PINNED "* ]] \
+          || { echo "::error::rustc here is '$active', not the pinned $PINNED"; exit 1; }

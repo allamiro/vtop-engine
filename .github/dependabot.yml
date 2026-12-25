@@ -30,8 +30,12 @@ updates:
     # major bump arrives as its own PR and gets a deliberate review.
 
   # ---- GitHub Actions (pinned action versions) ----------------------------
+  # "/" reads .github/workflows only; the shared steps in .github/actions name
+  # actions too.
   - package-ecosystem: github-actions
-    directory: "/"
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: weekly
       day: monday
@@ -48,6 +52,24 @@ updates:
         update-types:
           - minor
           - patch
+
+  # ---- Rust release (.github/rust-toolchain.toml) --------------------------
+  # One pull request for each new stable release, on its own: the release that
+  # CI and release.yml build with. Its CI shows which new lints or
+  # deprecations the code has to answer, while main stays green on the old
+  # release. The pinned nightly of the fuzz jobs and the MSRV
+  # (`rust-version` in Cargo.toml) are not in that file and move by hand.
+  - package-ecosystem: rust-toolchain
+    directory: "/.github"
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 1
+    labels:
+      - dependencies
+      - ci
+    commit-message:
+      prefix: "ci"
 
   # ---- Container base images (docker/Dockerfile) --------------------------
   # NOTE: the `docker` ecosystem scans Dockerfiles ONLY. It covers the builder and

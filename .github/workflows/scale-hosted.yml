@@ -142,11 +142,8 @@ jobs:
             echo "label=unreleased-${COMMIT:0:12}" >> "$GITHUB_OUTPUT"
           fi
 
-      # cosign v3: the releases' Sigstore bundles need it (fetch-release.sh).
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: ./.github/actions/install-cosign
         if: inputs.release != ''
-        with:
-          cosign-release: 'v3.0.2'
 
       - name: Fetch and verify the release's archive
         if: inputs.release != '' && inputs.ledger == 'sqlite'
@@ -178,6 +175,9 @@ jobs:
           docker cp "$id:/usr/local/bin/vtopctl" vtopctl
           docker rm "$id" > /dev/null
           echo "release image $pinned" > source.txt
+
+      - uses: ./.github/actions/setup-rust
+        if: inputs.commit != ''
 
       - name: Build the commit
         if: inputs.commit != ''

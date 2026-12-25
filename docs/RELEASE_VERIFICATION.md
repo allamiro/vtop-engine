@@ -138,23 +138,22 @@ inputs per target:
 | Target | Build environment |
 |---|---|
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | The `quay.io/pypa/manylinux2014_<arch>` image named by digest in the `build_image` field of the `binaries` matrix (CentOS 7, glibc 2.17, gcc 10), with `perl-core` and `libcurl-devel` installed, run natively on that architecture |
-| `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | The `rust:1-alpine` image named by digest in the same field, with `build-base cmake perl linux-headers curl-dev` installed, `LIBZ_SYS_STATIC=1` set, and the Rust version the workflow resolved installed with `rustup`, run natively on that architecture |
+| `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | The `rust:1-alpine` image named by digest in the same field, with `build-base cmake perl linux-headers curl-dev` installed, `LIBZ_SYS_STATIC=1` set, and the pinned Rust version installed with `rustup`, run natively on that architecture |
 | `aarch64-apple-darwin`, `x86_64-apple-darwin` | The `macos-15` and `macos-15-intel` runners, Kitware's `cmake` named by version and SHA-256 in `MACOS_CMAKE_VERSION` and `MACOS_CMAKE_SHA256` at the top of `release.yml`, `MACOSX_DEPLOYMENT_TARGET=11.0`. Up to v0.12.8, `cmake` came from Homebrew |
 
-The Rust version is the `stable` the run installed; the job's `inputs.txt`
-(in the `repro-report-<target>` artifact) and the log of the `build <target>`
-job both print it, so build with that version, not with whatever `stable` is
-today.
+The Rust version is the one `.github/rust-toolchain.toml` names at the tag. A
+tag without that file (v0.12.13 and earlier) was built with the `stable` of the
+day. For every release the job's `inputs.txt` (in the `repro-report-<target>`
+artifact) and the log of the `build <target>` job print the version, so build
+with that one.
 
 ### When a rebuild differs
 
 A difference is documented, not hidden: the job summary lists both hashes, the
 versions the rebuild used, and, for a Linux binary, the compiler version
-recorded inside each copy. Three build inputs are not pinned yet, and each can
+recorded inside each copy. Two build inputs are not pinned yet, and each can
 change a binary without any change to the source:
 
-- **The Rust toolchain.** The workflow installs `stable`, which moves every six
-  weeks. A rebuild after a new stable release uses a newer compiler.
 - **The distribution packages in the Linux build images.** The manylinux2014
   and Alpine images are pinned by digest; the packages installed into them
   (`perl-core` and `libcurl-devel` on CentOS 7, `build-base`, `cmake`, `perl`,
@@ -163,6 +162,7 @@ change a binary without any change to the source:
 - **The macOS runner image.** Xcode and the SDK change with the runner image.
   Up to v0.12.8, so did cmake, which came from Homebrew.
 
+For a tag without `.github/rust-toolchain.toml`, the Rust version is a third.
 Cargo dependencies are not on this list: `--locked` builds use the versions in
 `Cargo.lock`. If a run shows drift, the fix is to pin the input in
 `release.yml`, for both the `binaries` job and the `reproduce` job.

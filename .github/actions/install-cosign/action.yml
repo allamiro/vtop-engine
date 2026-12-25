@@ -1,0 +1,12 @@
+name: Install cosign
+description: >-
+  Install the pinned cosign and put it on PATH, trying a failed download
+  again. When it cannot be installed the step fails and says so, so the job
+  stops before any signature check. Never use it with continue-on-error.
+
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned cosign
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/install.sh"

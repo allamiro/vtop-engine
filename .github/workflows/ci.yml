@@ -103,7 +103,8 @@ jobs:
               - 'docker/**'
               - '.dockerignore'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
               # Read by build-and-test's history steps (#728): the checker
               # that judges the sweep's histories, and the patches that must
@@ -120,7 +121,7 @@ jobs:
             # that cares, and these lists cannot silently go stale. Verify one
             # with `cargo tree -p <crate> -e normal`.
             #
-            # Each filter also carries `.cargo/**` and `rust-toolchain*`: those
+            # Each filter also carries `.cargo/**` and the pinned Rust: those
             # change the flags, target, and linker every one of these commands
             # compiles with, so a job that ignored them could pass on a build
             # configuration it never used.
@@ -156,7 +157,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
 
             # The live S3 tests (#722) of vtop-upload and vtop-cli against the
@@ -185,7 +187,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
 
             # The PostgreSQL legs (postgres-matrix.yml, #723): the battery
@@ -218,7 +221,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
 
             # The fuzz crate's closure (`cargo tree --manifest-path
@@ -244,7 +248,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
 
             # The gate script and its test: the gated mutation job runs the
@@ -416,6 +421,9 @@ jobs:
               # The check that no shipped build carries the failpoints
               # feature (#725), listed here and in the shellcheck step.
               - 'scripts/check-failpoints-absent.sh'
+              # The shared steps' scripts: every signature check and every
+              # Rust build starts with one.
+              - '.github/actions/**'
               - 'scripts/update-surface-snapshots.sh'
               - 'scripts/tests/**'
               # The test-progress runner: developer tooling, but shell that people
@@ -475,7 +483,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
             upgrade:
               # The on-disk format contract (#291): any crate change can move
@@ -486,12 +495,14 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - 'scripts/upgrade-compat.sh'
               - 'scripts/live-chaos/gen-certs.sh'
               # The metadata rolling upgrade (#554) runs the chaos harness.
               - 'scripts/live-chaos/lib.sh'
               - 'scripts/live-chaos/scenarios/22-meta-rolling-upgrade.sh'
+              - '.github/actions/install-cosign/**'
               - '.github/workflows/ci.yml'
             # `cargo clippy -p vtop-adapters` and `cargo test -p vtop-adapters
             # --lib` on macOS (#619). The closure is vtop-adapters + vtop-core
@@ -503,7 +514,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/ci.yml'
             # The SQLite ledger's backup and restore drill (#734): an engine,
             # the ledger it writes, and the audit and scrub that read the
@@ -519,7 +531,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - 'scripts/restore-drill.sh'
               - 'docs/operate/backup-and-recovery.md'
               - '.github/workflows/ci.yml'
@@ -543,7 +556,8 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.cargo/**'
-              - 'rust-toolchain*'
+              - '.github/rust-toolchain.toml'
+              - '.github/actions/setup-rust/**'
               - 'benchmarks/scale/**'
               - 'benchmarks/compare_common/hostmeta.py'
               - '.github/workflows/ci.yml'
@@ -559,9 +573,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: rustfmt, clippy
 
       # librdkafka (cmake-build feature) builds from source. It needs cmake + a
@@ -1688,6 +1701,7 @@ jobs:
             scripts/kafka-recreated-topic.sh \
             scripts/update-surface-snapshots.sh \
             scripts/s3-lab.sh docker/s3-servers/init/bootstrap.sh \
+            .github/actions/*/*.sh \
             benchmarks/kafka_compare/crash/*.sh
 
       # `-P scripts/live-chaos/scenarios` resolves the scenarios' dynamic
@@ -1811,6 +1825,17 @@ jobs:
         run: python -m unittest discover -s scripts/tests -p 'test_check_action_pins.py' -v
       - name: every workflow action is pinned to a commit SHA
         run: python scripts/check-action-pins.py
+      # One Rust release for every workflow, named in .github/rust-toolchain.toml:
+      # a floating `stable` turned main, the release branch and the crash sweep
+      # red on the day a new release came out. Here for the reason above.
+      - name: the Rust pin check can fail for each floating toolchain
+        run: python -m unittest discover -s scripts/tests -p 'test_check_toolchain_pin.py' -v
+      - name: every workflow builds with the pinned Rust
+        run: python scripts/check-toolchain-pin.py
+      # A failed download is tried again, and one that keeps failing stops the
+      # job before any signature check and says that the tool is missing.
+      - name: the cosign installer retries, and never passes without the pinned cosign
+        run: python -m unittest discover -s scripts/tests -p 'test_install_cosign.py' -v
       # The decision dependabot-merge.yml merges by (which update is minor or
       # patch, when checks count as passed, one issue per pull request). Here
       # as well as in that workflow's own path-filtered dry run, so the rules
@@ -1872,9 +1897,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -2021,9 +2044,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -2155,9 +2176,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -2173,11 +2192,7 @@ jobs:
       - name: Build HEAD vtopctl
         run: cargo build -p vtop-cli --no-default-features --bin vtopctl
 
-      # cosign v3: releases are signed in the new Sigstore bundle format
-      # (see compat.yml).
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.0.2'
+      - uses: ./.github/actions/install-cosign
 
       # The newest PUBLISHED final release, whatever tag is newest: a tag
       # whose release is still being built has no archive to run yet.
@@ -2244,9 +2259,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: clippy
 
       - name: Cache cargo registry and target
@@ -2312,9 +2326,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: ./.github/actions/setup-rust
         with:
-          toolchain: stable
           components: llvm-tools-preview
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
@@ -2554,9 +2567,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -2601,9 +2612,7 @@ jobs:
       # failed-baseline runs refused) before trusting it with a real one.
       - name: Test the gate script
         run: python3 -m unittest discover -s scripts/tests -p 'test_mutants_gate.py' -v
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-mutants
@@ -2653,9 +2662,7 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-mutants
@@ -2902,9 +2909,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       # The upgrade-compat job's key: the same `vtopctl` build, so a hit costs a
       # relink and this job adds no cache entry of its own.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2949,9 +2954,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       # The upgrade-compat job's key, as the restore drill uses: the same
       # `vtopctl` build, so a hit costs a relink and adds no cache entry.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -3048,9 +3051,7 @@ jobs:
       - if: steps.gate.outputs.enabled == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - if: steps.gate.outputs.enabled == 'true'
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+        uses: ./.github/actions/setup-rust
       - if: steps.gate.outputs.enabled == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

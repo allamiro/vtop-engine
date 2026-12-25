@@ -75,10 +75,18 @@ jobs:
           # default branch, so a dry-run validates the real release ref.
           ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      # The shared steps of the commit this workflow file comes from, not of the
+      # tag: a dry run of an older tag checks out a tree without them.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          toolchain: stable
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-source
+          sparse-checkout: /.github/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.workflow-source/.github/actions/setup-rust
+        with:
           components: rustfmt, clippy
 
       # No build cache here. A release is rare, and a cache restored into it
@@ -215,7 +223,7 @@ jobs:
             build_image: quay.io/pypa/manylinux2014_aarch64@sha256:c2995cae5e2d433fbe757d1466486727b3edd68ba644cd60df253365f35fda9e
           # rust:1-alpine (Alpine 3.24), a multi-arch index; Docker picks the
           # runner's arch. The image's own Rust is not used: the build
-          # installs the version the toolchain step below resolved, so every
+          # installs the version the toolchain step below installed, so every
           # archive comes from the same compiler.
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
@@ -261,10 +269,17 @@ jobs:
         shell: bash
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      # The shared steps, as in the `verify` job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          toolchain: stable
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-source
+          sparse-checkout: /.github/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.workflow-source/.github/actions/setup-rust
+        with:
           targets: ${{ matrix.target }}
 
       - name: Install build dependencies (macOS)
@@ -385,7 +400,7 @@ jobs:
           BUILD_IMAGE: ${{ matrix.build_image }}
         run: |
           set -euo pipefail
-          # The exact version the toolchain step resolved for the other legs.
+          # The pinned version, as the toolchain step installed it.
           rust_version="$(rustc --version | awk '{ print $2 }')"
           docker run --rm \
             -e TARGET -e CARGO_TERM_COLOR -e RUST_BACKTRACE -e CARGO_INCREMENTAL -e SOURCE_DATE_EPOCH \
@@ -859,7 +874,6 @@ jobs:
   # Known drift, by design not pinned yet (a difference below is expected to
   # come from one of these; the job prints each one's version so a run can be
   # read without rebuilding):
-  #   - the Rust toolchain: `stable` moves every six weeks;
   #   - the distribution packages installed into the build image (manylinux2014:
   #     perl-core and libcurl-devel from CentOS 7's vault; Alpine: build-base,
   #     cmake, perl, linux-headers and curl-dev; both images are pinned by
@@ -934,10 +948,17 @@ jobs:
           name: ${{ env.BUNDLE_NAME }}-${{ matrix.target }}
           path: original
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      # The shared steps, as in the `verify` job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          toolchain: stable
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-source
+          sparse-checkout: /.github/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Install Rust toolchain
+        uses: ./.workflow-source/.github/actions/setup-rust
+        with:
           targets: ${{ matrix.target }}
 
       # The `binaries` job's script, which says why.
@@ -1031,7 +1052,7 @@ jobs:
           mkdir -p repro
           echo "image: $BUILD_IMAGE" > repro/inputs.txt
           echo "SOURCE_DATE_EPOCH: $SOURCE_DATE_EPOCH" >> repro/inputs.txt
-          # The exact version the toolchain step resolved for the other legs.
+          # The pinned version, as the toolchain step installed it.
           rust_version="$(rustc --version | awk '{ print $2 }')"
           docker run --rm \
             -e TARGET -e CARGO_TERM_COLOR -e RUST_BACKTRACE -e CARGO_INCREMENTAL -e SOURCE_DATE_EPOCH \
@@ -1122,7 +1143,7 @@ jobs:
             echo '```'
             if [ "$differ" = 1 ]; then
               echo
-              echo "**Drift.** The rebuild differs. Unpinned inputs that can cause it: the Rust toolchain (\`stable\`), the distribution packages installed into the build image (manylinux2014 or Alpine), and the macOS runner image (Xcode and the SDK). Details:"
+              echo "**Drift.** The rebuild differs. Unpinned inputs that can cause it: the distribution packages installed into the build image (manylinux2014 or Alpine), and the macOS runner image (Xcode and the SDK). Details:"
               echo
               echo '```'
               cat repro/differences.txt
@@ -1376,8 +1397,16 @@ jobs:
           fi
           echo "index annotated with source=$source_annotation"
 
+      # The shared steps, as in the `verify` job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-source
+          sparse-checkout: /.github/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        uses: ./.workflow-source/.github/actions/install-cosign
 
       - name: Sign manifest (keyless)
         run: |
@@ -1541,8 +1570,16 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # The shared steps, as in the `verify` job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .workflow-source
+          sparse-checkout: /.github/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - name: Install cosign
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        uses: ./.workflow-source/.github/actions/install-cosign
 
       - name: Sign binary archives (keyless)
         shell: bash

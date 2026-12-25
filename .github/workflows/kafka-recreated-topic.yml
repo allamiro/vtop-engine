@@ -66,9 +66,7 @@ jobs:
       KAFKA_BROKER_NAME: vtop-kafka-broker
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       # Restore only, the key the kafka-integration job saves on main. A miss
       # builds from scratch, which is slower and still correct.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

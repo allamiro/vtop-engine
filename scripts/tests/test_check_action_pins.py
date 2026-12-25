@@ -151,6 +151,25 @@ class ActionPins(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertIn("names no workflow or action", out)
 
+    def test_a_step_from_the_workflows_own_commit_needs_that_checkout(self):
+        def fetch(ref="${{ github.workflow_sha }}", path=".workflow-source", more=""):
+            return (f"      - uses: actions/checkout@{SHA} # v7\n        with:\n"
+                    f"          ref: {ref}\n          path: {path}\n{more}")
+        use = "      - uses: ./.workflow-source/.github/actions/x\n"
+        self.assertEqual(self.file_problems(step(fetch() + use)), ([], 2))
+        for text in (step(use), step(use + fetch()), step(fetch(ref="main") + use), step(fetch(path="other") + use),
+                     step(fetch(more="          repository: someone/else\n") + use),
+                     step(fetch()) + "  b:\n    steps:\n" + use):
+            with self.subTest(text=text):
+                problems, _ = self.file_problems(text)
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("has no earlier checkout", problems[0])
+        # The action it runs is read, and must exist, in this tree.
+        root = pathlib.Path(".")
+        self.assertIsNone(MOD.resolve_local(root, "./.workflow-source/.github/actions/no-such"))
+        self.assertEqual(MOD.resolve_local(REPO, "./.workflow-source/.github/actions/setup-rust"),
+                         REPO / ".github/actions/setup-rust/action.yml")
+
     def test_a_new_workflow_with_a_tag_fails_the_check(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

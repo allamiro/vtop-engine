@@ -81,6 +81,28 @@ night.
 
 To keep a dependabot pull request from merging, label it `do-not-merge`.
 
+### The Rust version
+
+CI and the release workflow build with one Rust release, named in
+`.github/rust-toolchain.toml` and nowhere else. A new stable release changes
+nothing until a pull request raises that line. Dependabot opens one on the
+Monday after a release; it merges like any other minor update once its checks
+are green. If new lints fail in it, fix them in that pull request.
+
+The file is not in the repository root on purpose, so your own `cargo` keeps
+the toolchain you use. To get exactly CI's result, name the version:
+
+```bash
+v=$(bash .github/actions/setup-rust/read-version.sh .github/rust-toolchain.toml)
+rustup toolchain install "$v" --profile minimal --component clippy,rustfmt
+cargo +"$v" clippy --workspace --all-targets --locked -- -D warnings
+```
+
+Two other versions are separate and move by hand: the oldest Rust the
+workspace supports (`rust-version` in `Cargo.toml`, built by the `msrv` job)
+and the dated nightly of the fuzz jobs. `scripts/check-toolchain-pin.py`
+fails a workflow that uses `stable` or any other unpinned toolchain.
+
 ## What CI expects
 
 The pull request must be green before it merges. Locally, the checks that fail

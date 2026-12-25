@@ -159,6 +159,8 @@ class Classify(unittest.TestCase):
              "dependabot/docker_compose/grafana/grafana-13.4.0"),
             ("ci: bump actions/checkout from v7.0.0 to v7.0.1", "dependabot/github_actions/x"),
             ("deps: bump rand from 0.9.1 to 0.9.2", "dependabot/cargo/rand-0.9.2"),
+            ("ci: bump rust-toolchain from 1.101.0 to 1.102.0 in /.github",
+             "dependabot/rust_toolchain/dot-github/rust-toolchain-1.102.0"),
             ("docker: bump rust from `4b1d0c4` to `b5a6170` in /docker", "dependabot/docker/docker/rust"),
         ]:
             with self.subTest(title=title):

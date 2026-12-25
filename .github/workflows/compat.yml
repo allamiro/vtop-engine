@@ -47,7 +47,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
-      - 'rust-toolchain*'
+      - '.github/rust-toolchain.toml'
+      - '.github/actions/**'
       - 'scripts/compat/**'
       - 'scripts/manifest-compat.sh'
       - 'scripts/ledger-compat.sh'
@@ -61,7 +62,8 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
-      - 'rust-toolchain*'
+      - '.github/rust-toolchain.toml'
+      - '.github/actions/**'
       - 'scripts/compat/**'
       - 'scripts/manifest-compat.sh'
       - 'scripts/ledger-compat.sh'
@@ -158,9 +160,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -203,12 +203,11 @@ jobs:
           name: compat-head-bin
           path: head
       - run: chmod +x head/vtopctl head/vtop-node
-      # cosign v3: releases are signed in the new Sigstore bundle format,
-      # which cosign v2 cannot read (fetch-release.sh refuses a v2). Pinned
-      # here rather than left to the installer's default.
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.0.2'
+      # Only a cell that downloads a release checks a signature. When cosign
+      # cannot be installed the cell stops here and the table says so.
+      - uses: ./.github/actions/install-cosign
+        id: cosign
+        if: matrix.source == 'release'
       # A published release's assets never change, so the download is cached
       # by tag; fetch-release.sh checks a cached copy again on every run.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -228,6 +227,8 @@ jobs:
       # A cell whose old binary needs the `postgres` feature builds the
       # release's tag from source with it: the published archives lack it.
       # The tag is this repository's own, built with its own lockfile.
+      - uses: ./.github/actions/setup-rust
+        if: matrix.source == 'build'
       - name: Build the release's tag with the postgres feature
         id: build-tag
         if: matrix.source == 'build'
@@ -274,7 +275,7 @@ jobs:
           DIRECTION: ${{ matrix.direction }}
           EXPECT: ${{ matrix.expect }}
           AGE: ${{ matrix.age }}
-          OUTCOME: ${{ job.status }}
+          OUTCOME: ${{ steps.cosign.outcome == 'failure' && 'not run (cosign was not installed)' || job.status }}
         run: |
           set -euo pipefail
           mkdir -p result
@@ -360,9 +361,7 @@ jobs:
           name: compat-head-bin
           path: head
       - run: chmod +x head/vtopctl head/vtop-node
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.0.2'
+      - uses: ./.github/actions/install-cosign
       # The newest patch of each of the last `minors` released minors, oldest
       # first (select_cells.py's own rule for which releases the cells run).
       - name: Fetch and check the releases to roll through
@@ -466,9 +465,7 @@ jobs:
           --health-start-period 20s
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      - uses: ./.github/actions/setup-rust
       # Restore only, from the kafka-integration job's entry, as the engine
       # crash sweep does: no new entry in an Actions cache already over its
       # limit.
@@ -537,10 +534,8 @@ jobs:
           [[ -n "$tag" ]] || { echo "::error::no release $MINORS minor(s) back"; exit 1; }
           echo "swapping from: $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: ./.github/actions/install-cosign
         if: matrix.backend == 'sqlite'
-        with:
-          cosign-release: 'v3.0.2'
       - name: Fetch and check the release
         id: fetch
         if: matrix.backend == 'sqlite'

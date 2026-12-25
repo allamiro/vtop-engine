@@ -129,10 +129,10 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # A release's image is verified against release.yml at its tag before
-      # the run (soak_driver.py --cosign); the version release.yml signs with.
+      # the run (soak_driver.py --cosign).
       - name: Install cosign
         if: inputs.release_tag != ''
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        uses: ./.github/actions/install-cosign
 
       # Read-only use of the image job's cache entry: no cache of this
       # workflow's own is written. Not needed when a release is soaked.
@@ -255,7 +255,7 @@ jobs:
       # the run says it is not a release's gate evidence.
       - name: Install cosign
         if: inputs.release_tag != ''
-        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        uses: ./.github/actions/install-cosign
       - name: Build the engine image (no release given)
         if: inputs.release_tag == ''
         run: |
