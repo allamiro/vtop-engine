@@ -10,7 +10,8 @@
 //!
 //! The audit reads the ledger (and, for rows pruned since, the digests the
 //! prune wrote before deleting them), groups committed ranges by SOURCE UNIT
-//! (one Kafka topic-partition under one consumer group, one file or spool
+//! (one Kafka topic-partition under one consumer group and, once the topic was
+//! deleted and recreated, one incarnation of it; one file or spool
 //! file at one inode - and, within that, one content generation) and
 //! reports per unit:
 //!
@@ -30,6 +31,10 @@
 //!   is not a failure.
 //! - **pending**: failed or in-flight ranges at or above the last committed
 //!   point - the source will read them again, so they are not holes yet.
+//!   Not where a Kafka topic was deleted and recreated since: a failed range
+//!   of the old topic is a failed hole wherever it is, because nothing can
+//!   read it again. A retired first batch counts even if the replacement
+//!   topic is empty and has left no ledger row.
 //! - **duplicates**: bytes/offsets archived more than once. Expected under
 //!   at-least-once delivery, and counted so a sudden rise is visible.
 //!
@@ -40,6 +45,12 @@
 //!   from the ledger and the digests only: no listing, no store request, and
 //!   never a delete. An object whose ledger row a power loss rolled back is
 //!   in no row, so this cannot find it.
+//!
+//! - **recreated topics**: a topic's new incarnation begins at offset 0, so
+//!   one whose first committed range begins higher is not passed. Where the
+//!   old incarnation ended exactly there, the engine went on at its old
+//!   position and skipped what is below: a finding. Elsewhere it is said that
+//!   the start is not judged, since retention leaves the same shape.
 //!
 //! What it cannot see: anything before a unit's first committed range (a
 //! tail started mid-file, a group that began at a later offset, history
@@ -65,6 +76,16 @@ pub enum Unit {
         topic: String,
         partition: i32,
         consumer_group: String,
+        /// Which incarnation of the topic, when the ledger holds ranges of
+        /// more than one: a topic deleted and created again keeps its name
+        /// and numbers its offsets from zero, so the old topic's ranges
+        /// would cover what is missing of the new one. A row without an id
+        /// counts to the incarnation read when it was created. Absent for a
+        /// topic with one incarnation, unless the unit has a failed hole: the
+        /// id is what tells a range that went with its topic from one that can
+        /// still be looked for.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        topic_id: Option<String>,
     },
     File {
         path: String,
@@ -108,7 +129,8 @@ impl Unit {
         !matches!(self, Unit::Kafka { .. })
     }
 
-    /// The same file or spool at another content generation; Kafka as is.
+    /// The same file or spool at another content generation; Kafka as is
+    /// ([`Unit::of_topic_id`]).
     fn at_generation(self, generation: u32) -> Unit {
         match self {
             Unit::File { path, inode, .. } => Unit::File {
@@ -132,6 +154,14 @@ impl Unit {
         }
     }
 
+    /// The same Kafka partition in the incarnation `id` of its topic.
+    fn of_topic_id(mut self, id: Option<String>) -> Unit {
+        if let Unit::Kafka { topic_id, .. } = &mut self {
+            *topic_id = id;
+        }
+        self
+    }
+
     /// A file or spool row without an inode (a legacy marker, or a platform
     /// without inodes) cannot be told from another file that lived at the
     /// same path, so ranges from different files would be judged as one
@@ -152,7 +182,14 @@ impl std::fmt::Display for Unit {
                 topic,
                 partition,
                 consumer_group,
-            } => write!(f, "kafka {topic}[{partition}] group {consumer_group}"),
+                topic_id,
+            } => {
+                write!(f, "kafka {topic}[{partition}] group {consumer_group}")?;
+                match topic_id {
+                    Some(id) => write!(f, " (topic id {id})"),
+                    None => Ok(()),
+                }
+            }
             Unit::File {
                 path,
                 inode: i,
@@ -251,6 +288,7 @@ pub fn unit_ranges(record: &BatchRecord) -> Vec<(Unit, u64, u64)> {
                     topic: topic.clone(),
                     partition: *partition,
                     consumer_group: consumer_group.clone(),
+                    topic_id: None,
                 },
                 start,
                 end,
@@ -550,6 +588,12 @@ pub struct UnitReport {
     /// read (see [`rotation_unproven`]). Reported, never a finding - a window
     /// that simply read the new file more than once looks the same.
     pub unproven: Vec<Hole>,
+    /// The offsets below the first committed one of a recreated Kafka topic,
+    /// when that is exactly where the topic's earlier incarnation was
+    /// committed to: a release that did not start the new topic from its
+    /// beginning went on there. A finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recreated_hole: Option<Hole>,
     /// Bytes/offsets archived more than once.
     pub duplicated: u64,
     /// Why the unit was not judged (its holes are then not looked for), or
@@ -558,11 +602,30 @@ pub struct UnitReport {
 }
 
 impl UnitReport {
+    /// The report of a unit nothing of which is committed.
+    fn nothing_committed(unit: Unit) -> UnitReport {
+        UnitReport {
+            committed: 0,
+            audited_from: 0,
+            committed_through: 0,
+            failed_holes: Vec::new(),
+            unexplained_holes: Vec::new(),
+            pending: Vec::new(),
+            unproven: Vec::new(),
+            recreated_hole: None,
+            duplicated: 0,
+            not_judged: None,
+            unit,
+        }
+    }
+
     /// Whether this unit shows lost data: a failed range never re-archived,
-    /// or (for contiguous sources) a stretch nothing archived.
+    /// (for contiguous sources) a stretch nothing archived, or the start of a
+    /// recreated Kafka topic.
     pub fn has_findings(&self) -> bool {
         self.not_judged.is_none()
             && (!self.failed_holes.is_empty()
+                || self.recreated_hole.is_some()
                 || (self.unit.contiguous() && !self.unexplained_holes.is_empty()))
     }
 }
@@ -591,10 +654,28 @@ pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> 
     let mut generations = Generations::default();
     let mut units: BTreeMap<Unit, Vec<Row>> = BTreeMap::new();
     let mut unproven: BTreeMap<Unit, Vec<(u64, u64)>> = BTreeMap::new();
+    let mut partitions: BTreeMap<Unit, Incarnations> = BTreeMap::new();
+    let mut read_last = TopicsReadLast::default();
     for record in &records {
         for (unit, start, end) in unit_ranges(record) {
             if end <= start {
                 continue; // an empty read covers nothing
+            }
+            let row = Row {
+                batch_id: record.batch_id.clone(),
+                state: record.state,
+                start,
+                end,
+            };
+            if matches!(unit, Unit::Kafka { .. }) {
+                if let Some(id) = topic_id(record) {
+                    read_last.place(&unit, id, &row);
+                }
+                partitions
+                    .entry(unit)
+                    .or_default()
+                    .place(topic_id(record), row);
+                continue;
             }
             let (size, content) = observed(record, &unit);
             let unit = generations.place(unit, size, content, end);
@@ -606,12 +687,7 @@ pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> 
             if unit.generation() > 0 && start > 0 && !units.contains_key(&unit) {
                 unproven.entry(unit.clone()).or_default().push((0, start));
             }
-            units.entry(unit).or_default().push(Row {
-                batch_id: record.batch_id.clone(),
-                state: record.state,
-                start,
-                end,
-            });
+            units.entry(unit).or_default().push(row);
         }
         if record.state == BatchState::SourceCommitted {
             for (unit, start, end) in rotation_unproven(record) {
@@ -624,15 +700,175 @@ pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> 
             }
         }
     }
+    // Kafka partitions first, as the units sort.
+    let mut reports: Vec<UnitReport> = partitions
+        .into_iter()
+        .flat_map(|(unit, incarnations)| {
+            let last = read_last.of(&unit);
+            audit_incarnations(&unit, incarnations, last)
+        })
+        .collect();
     let all: std::collections::BTreeSet<Unit> =
         units.keys().chain(unproven.keys()).cloned().collect();
-    all.into_iter()
-        .filter_map(|unit| {
-            let rows = units.remove(&unit).unwrap_or_default();
-            let stretches = unproven.remove(&unit).unwrap_or_default();
-            audit_unit(unit, rows, &stretches)
-        })
-        .collect()
+    reports.extend(all.into_iter().filter_map(|unit| {
+        let rows = units.remove(&unit).unwrap_or_default();
+        let stretches = unproven.remove(&unit).unwrap_or_default();
+        audit_unit(unit, rows, &stretches)
+    }));
+    reports
+}
+
+/// For each topic and consumer group, the id the topic has now, as far as the
+/// rows tell: the one the engine began to read last. A topic id belongs to every
+/// partition of the topic, and the new topic can have fewer of them, or some
+/// that are still empty, so the rows of all partitions are looked at together.
+///
+/// It is not the id of the row created last. A row is created when its batch is
+/// sealed, and one of the old topic can be sealed after the first of the new.
+///
+/// An id begins with its first row. It begins again when brokers that lag have
+/// named another id meanwhile: the engine then reads the topic from its
+/// beginning, so a row starts below what its partition has committed under that
+/// id. A batch sealed late does not, for it goes on from there. A row without
+/// an id does not say which topic exists, and is left out.
+///
+/// What the rows cannot tell, and the wrong topic is taken for the last one:
+///
+/// - A batch sealed late is the first row of its id in any partition. Its topic
+///   is taken for the newer one.
+/// - A batch sealed late holds a failed range that was read again, below one of
+///   the same topic that was archived and has been committed since. It looks
+///   like a new beginning of its topic.
+/// - An id came back after another one, and no partition has a row under it that
+///   starts below what is committed under it: nothing was, or the log now begins
+///   above that. The other topic stays the last one.
+///
+/// A failed range of the topic that exists is then a hole although it will be
+/// read again, and one of the topic that is gone is pending.
+#[derive(Default)]
+struct TopicsReadLast {
+    /// Per topic and group, the ids in the order they began, the last one last.
+    began: BTreeMap<(String, String), Vec<String>>,
+    /// How far each partition is committed under each id.
+    committed: BTreeMap<(Unit, String), u64>,
+}
+
+impl TopicsReadLast {
+    /// Take a row read from `unit` under `id`, given those created before it.
+    fn place(&mut self, unit: &Unit, id: &str, row: &Row) {
+        let Some(topic) = Self::topic(unit) else {
+            return;
+        };
+        let through = self
+            .committed
+            .entry((unit.clone(), id.to_owned()))
+            .or_default();
+        let again = row.start < *through;
+        if row.state == BatchState::SourceCommitted {
+            *through = (*through).max(row.end);
+        }
+        let began = self.began.entry(topic).or_default();
+        if again {
+            began.retain(|of| of != id);
+        }
+        if !began.iter().any(|of| of == id) {
+            began.push(id.to_owned());
+        }
+    }
+
+    fn of(&self, unit: &Unit) -> Option<&str> {
+        let began = self.began.get(&Self::topic(unit)?)?;
+        began.last().map(String::as_str)
+    }
+
+    fn topic(unit: &Unit) -> Option<(String, String)> {
+        match unit {
+            Unit::Kafka {
+                topic,
+                consumer_group,
+                ..
+            } => Some((topic.clone(), consumer_group.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// The rows of a Kafka partition by the incarnation of the topic they were
+/// read from, in the order of their first rows.
+#[derive(Default)]
+struct Incarnations {
+    /// Each one's topic id; none when no row records one.
+    ids: Vec<String>,
+    rows: BTreeMap<usize, Vec<Row>>,
+    current: usize,
+}
+
+impl Incarnations {
+    /// Add a row, given those created before it. A row without an id (written
+    /// before ids were recorded, or while the broker did not give one) counts
+    /// to the incarnation read then.
+    fn place(&mut self, topic_id: Option<&str>, row: Row) {
+        if let Some(id) = topic_id {
+            self.current = match self.ids.iter().position(|known| known == id) {
+                Some(known) => known,
+                None => {
+                    self.ids.push(id.to_owned());
+                    self.ids.len() - 1
+                }
+            };
+        }
+        self.rows.entry(self.current).or_default().push(row);
+    }
+}
+
+/// The id of the topic a row was read from, if it records one.
+fn topic_id(record: &BatchRecord) -> Option<&str> {
+    match &record.progress_end {
+        ProgressMarker::Kafka { topic_id, .. } => topic_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// Judge each incarnation of a recreated topic's partition by itself, and
+/// where it begins: the offsets of a new topic begin at 0, and a release that
+/// did not start it there went on where it stood in the old one.
+fn audit_incarnations(unit: &Unit, found: Incarnations, last: Option<&str>) -> Vec<UnitReport> {
+    let Incarnations { ids, rows, .. } = found;
+    let current = last.and_then(|id| ids.iter().position(|known| known == id));
+    let recreated = ids.len() > 1 || (!ids.is_empty() && current.is_none());
+    let mut reports: Vec<UnitReport> = Vec::new();
+    for (number, mut rows) in rows {
+        let begins = rows.iter().map(|row| row.start).min().unwrap_or(0);
+        let id = ids.get(number).cloned();
+        let named = recreated.then(|| id.clone()).flatten();
+        let unit = unit.clone().of_topic_id(named);
+        if recreated && Some(number) != current {
+            for row in rows.iter_mut().filter(|row| handed_back(row.state)) {
+                row.state = BatchState::Superseded;
+            }
+        }
+        let Some(mut report) = audit_unit(unit, rows, &[]) else {
+            continue;
+        };
+        // Of a topic with one id, named where a range of it failed.
+        if !report.failed_holes.is_empty() {
+            report.unit = report.unit.of_topic_id(id);
+        }
+        if number > 0 && begins > 0 {
+            let start = Hole {
+                start: 0,
+                end: begins,
+                failed_batches: Vec::new(),
+            };
+            if reports.iter().any(|old| old.committed_through == begins) {
+                report.recreated_hole = Some(start);
+            } else {
+                report.unproven.push(start);
+            }
+        }
+        reports.push(report);
+    }
+    reports
 }
 
 /// Rows merged into disjoint spans, sorted, each with the rows it came from.
@@ -696,8 +932,11 @@ fn handed_back(state: BatchState) -> bool {
     )
 }
 
-/// `None` for a unit with no committed range: there is nothing to tile, and
-/// whatever is pending there will be read from the source's own position.
+/// With no commits, only unplaceable file stretches and retired Kafka
+/// ranges need a report. A pending range alone can still be read again.
+///
+/// `unproven` are stretches of a file or spool; a Kafka unit has none here
+/// (see [`Unit::Kafka`] and [`audit_incarnations`]).
 fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<UnitReport> {
     let committed = spans(
         rows.iter()
@@ -705,23 +944,19 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
     );
     let failed = spans(rows.iter().filter(|row| handed_back(row.state)));
     if committed.is_empty() {
+        // A restart can retire the first batch of a partition before the
+        // replacement topic has any rows. No later read can cover that loss.
+        if matches!(unit, Unit::Kafka { .. }) {
+            let mut report = UnitReport::nothing_committed(unit);
+            report_tail(&mut report, &rows);
+            return (!report.failed_holes.is_empty()).then_some(report);
+        }
         // Known only through a rotation window's unplaceable stretches:
         // nothing to tile, but the stretches are still reported.
         if unproven.is_empty() || !unit.judgeable() {
             return None;
         }
-        let mut report = UnitReport {
-            committed: 0,
-            audited_from: 0,
-            committed_through: 0,
-            failed_holes: Vec::new(),
-            unexplained_holes: Vec::new(),
-            pending: Vec::new(),
-            unproven: Vec::new(),
-            duplicated: 0,
-            not_judged: None,
-            unit,
-        };
+        let mut report = UnitReport::nothing_committed(unit);
         for &(start, end) in unproven {
             for (start, end) in uncovered(start, end, &failed) {
                 report.unproven.push(Hole {
@@ -759,6 +994,7 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
         unexplained_holes: Vec::new(),
         pending: Vec::new(),
         unproven: Vec::new(),
+        recreated_hole: None,
         duplicated,
         not_judged: None,
         unit,
@@ -849,6 +1085,12 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
         .failed_holes
         .first()
         .map_or(audited_from, |hole| hole.start.min(audited_from));
+    report_tail(&mut report, &rows);
+    Some(report)
+}
+
+fn report_tail(report: &mut UnitReport, rows: &[Row]) {
+    let committed_through = report.committed_through;
     // A superseded row above the last commit is not pending - nothing will
     // read it again - and no commit covers it: a failed hole (#567). Merged
     // into spans first, so overlapping retired ranges are one hole naming
@@ -874,7 +1116,6 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
                 end: row.end,
             }),
     );
-    Some(report)
 }
 
 // ---- Prune digest -----------------------------------------------------------
@@ -1443,9 +1684,12 @@ impl AuditReport {
             }
         };
         for unit in &self.units {
+            let recreated = matches!(unit.unit, Unit::Kafka { .. }) && !unit.unproven.is_empty();
             let verdict = match (unit.not_judged, unit.has_findings()) {
                 (Some(_), _) => "skip",
                 (None, true) => "FAIL",
+                // The start of a recreated topic is not judged.
+                (None, false) if recreated => "part",
                 (None, false) => "ok",
             };
             out.push(format!(
@@ -1475,7 +1719,26 @@ impl AuditReport {
                 };
                 out.push(format!("     gap [{}, {}): {why}", hole.start, hole.end));
             }
-            for hole in &unit.unproven {
+            if let Some(hole) = &unit.recreated_hole {
+                out.push(format!(
+                    "     hole [{}, {}): the topic was deleted and recreated, and nothing of the \
+                     new one is recorded below the offset the old one had reached. Its records \
+                     there are missing, or are recorded under the old topic id. Read the topic \
+                     once with a second engine while it still holds them (runbook \
+                     VtopKafkaTopicRecreated). This entry stays after that: the second engine has \
+                     its own ledger, so audit that one too",
+                    hole.start, hole.end
+                ));
+            }
+            for hole in unit.unproven.iter().filter(|_| recreated) {
+                out.push(format!(
+                    "     not judged [{}, {}): the topic was deleted and recreated, and the \
+                     ledger does not say whether the new one had records there (retention may \
+                     have removed them before they were read)",
+                    hole.start, hole.end
+                ));
+            }
+            for hole in unit.unproven.iter().filter(|_| !recreated) {
                 out.push(format!(
                     "     unproven [{}, {}): a stretch a window spanning a rotation may have \
                      read; the ledger does not record whether it did (a skip by a release \
@@ -2273,6 +2536,379 @@ mod tests {
                 failed_batches: vec!["lost".into()]
             }]
         );
+    }
+
+    /// A committed range of topic `t` read under topic id `id`, `minute`
+    /// minutes into the ledger.
+    fn of_topic(id: Option<&str>, minute: u32, start: i64, end: i64) -> BatchRecord {
+        let marker = |end_offset: i64| ProgressMarker::Kafka {
+            topic: "t".into(),
+            partition: 0,
+            start_offset: start,
+            end_offset,
+            consumer_group: "g".into(),
+            topic_id: id.map(str::to_owned),
+        };
+        let name = format!("{}-{minute}", id.unwrap_or("none"));
+        BatchRecord {
+            created_at: format!("2030-01-01T00:{minute:02}:00Z"),
+            ..row(&name, Committed, marker(start), marker(end))
+        }
+    }
+
+    fn printed(units: &[UnitReport]) -> String {
+        AuditReport {
+            units: units.to_vec(),
+            ledger_rows: 1,
+            digest_rows: 0,
+            digest_files: 0,
+            storage: None,
+            orphans: OrphanReport::default(),
+        }
+        .lines()
+        .join("\n")
+    }
+
+    /// A topic deleted and recreated while an older release ran: the old
+    /// topic's ranges covered the offsets the new one was never read at, and
+    /// the partition passed as one tiled range.
+    #[test]
+    fn a_recreated_topic_read_on_at_the_old_position_is_a_finding() {
+        let units = audit([
+            of_topic(Some("old"), 1, 0, 59),
+            of_topic(Some("new"), 2, 60, 79),
+        ]);
+        assert_eq!(units.len(), 2, "one unit per topic id: {units:?}");
+        assert!(!units[0].has_findings(), "{units:?}");
+        assert_eq!(
+            units[1].recreated_hole,
+            Some(Hole {
+                start: 0,
+                end: 60,
+                failed_batches: vec![]
+            })
+        );
+        assert!(units[1].has_findings());
+        let text = printed(&units);
+        for said in ["FAIL", "topic id new", "[0, 60)", "stays after"] {
+            assert!(text.contains(said), "{said} in {text}");
+        }
+    }
+
+    /// Where the new topic begins says nothing if it is not where the old one
+    /// ended: said, and neither passed nor failed.
+    #[test]
+    fn a_recreated_topic_that_begins_elsewhere_is_not_judged_there() {
+        let units = audit([
+            of_topic(Some("old"), 1, 0, 59),
+            of_topic(Some("new"), 2, 70, 79),
+        ]);
+        assert!(!units[1].has_findings(), "{units:?}");
+        assert_eq!(units[1].unproven.len(), 1);
+        let text = printed(&units);
+        assert!(
+            text.contains("part") && text.contains("not judged [0, 70)"),
+            "{text}"
+        );
+    }
+
+    /// A range that failed waits to be read again only while its topic exists.
+    /// Of a topic recreated since it is lost, whether the engine has retired it
+    /// yet or not, and also where nothing else of that topic was archived.
+    #[test]
+    fn a_failed_range_of_a_recreated_topic_is_lost_and_not_pending() {
+        let failed = |id, minute, start, end, state| BatchRecord {
+            state,
+            ..of_topic(Some(id), minute, start, end)
+        };
+        let lost = |start, end, ids: &[&str]| {
+            let failed_batches = ids.iter().map(|id| id.to_string()).collect();
+            vec![Hole {
+                start,
+                end,
+                failed_batches,
+            }]
+        };
+        for state in [Failed, ReplayRequired, Superseded] {
+            let at_the_end = failed("old", 2, 20, 29, state);
+            let id = at_the_end.batch_id.clone();
+            let units = audit([
+                of_topic(Some("old"), 1, 0, 19),
+                at_the_end,
+                of_topic(Some("new"), 3, 0, 9),
+            ]);
+            assert_eq!(units[0].failed_holes, lost(20, 30, &[&id]), "{state:?}");
+            assert_eq!((units[0].committed_through, units.len()), (20, 2));
+            assert!(units[0].pending.is_empty() && !units[1].has_findings());
+
+            let alone = failed("old", 1, 0, 19, state);
+            let id = alone.batch_id.clone();
+            let units = audit([alone, of_topic(Some("new"), 3, 0, 9)]);
+            assert_eq!(units[0].failed_holes, lost(0, 20, &[&id]), "{state:?}");
+            assert!(units[0].has_findings() && !units[1].has_findings());
+            let text = printed(&units);
+            let line = "hole [0, 20): failed and never re-archived";
+            assert!(text.contains(line), "{text}");
+        }
+        // The topic that is read now can still read its own again.
+        for state in [Failed, ReplayRequired] {
+            let units = audit([
+                of_topic(Some("old"), 1, 0, 19),
+                of_topic(Some("new"), 2, 0, 9),
+                failed("new", 3, 10, 19, state),
+            ]);
+            assert!(units.iter().all(|u| !u.has_findings()), "{units:?}");
+            assert_eq!(units[1].pending.len(), 1);
+        }
+    }
+
+    /// A batch is recorded when it is sealed, not when it is read, so one of
+    /// the old topic can be recorded after the first of the new one, also in
+    /// another partition. That does not make the old topic the one that can
+    /// still be read: if the batch failed, it is lost.
+    #[test]
+    fn a_failed_batch_of_the_old_topic_sealed_late_is_lost() {
+        for late in [0, 1] {
+            let of_old = |minute, start, end, state| BatchRecord {
+                state,
+                ..on_partition(of_topic(Some("old"), minute, start, end), late)
+            };
+            let units = audit([
+                of_topic(Some("old"), 1, 0, 19),
+                of_old(2, 0, 19, Committed),
+                of_topic(Some("new"), 3, 0, 9),
+                of_old(4, 20, 29, Failed),
+            ]);
+            let lost: Vec<&UnitReport> = units.iter().filter(|u| u.has_findings()).collect();
+            assert_eq!(lost.len(), 1, "the old topic's range is lost: {units:?}");
+            assert!(lost[0].unit.to_string().contains("topic id old"));
+            assert_eq!(
+                (lost[0].failed_holes[0].start, lost[0].failed_holes[0].end),
+                (20, 30)
+            );
+        }
+    }
+
+    /// The same with the late batch archived, while a range of the new topic
+    /// waits to be read again: that one is not lost.
+    #[test]
+    fn a_batch_of_the_old_topic_sealed_late_does_not_turn_the_new_ones_into_losses() {
+        for late in [0, 1] {
+            let units = audit([
+                on_partition(of_topic(Some("old"), 1, 0, 19), late),
+                of_topic(Some("new"), 2, 0, 9),
+                BatchRecord {
+                    state: Failed,
+                    ..of_topic(Some("new"), 3, 10, 19)
+                },
+                on_partition(of_topic(Some("old"), 4, 20, 29), late),
+            ]);
+            assert!(
+                units.iter().all(|u| !u.has_findings()),
+                "the new topic's range is read again: {units:?}"
+            );
+            assert_eq!(units.iter().map(|u| u.pending.len()).sum::<usize>(), 1);
+        }
+    }
+
+    /// Brokers that lag can name an older topic for a while. Once they agree
+    /// the engine reads the right one from its beginning again, which is what
+    /// shows that it came back. A row without an id says nothing of it.
+    #[test]
+    fn a_topic_read_from_its_beginning_again_is_the_current_one() {
+        let failed = |id, minute, start, end| BatchRecord {
+            state: Failed,
+            ..of_topic(id, minute, start, end)
+        };
+        let before = [
+            of_topic(Some("right"), 1, 0, 19),
+            of_topic(Some("lagging"), 2, 0, 9),
+        ];
+        let waiting = |units: &[UnitReport]| -> Vec<String> {
+            let waiting = units.iter().filter(|u| !u.pending.is_empty());
+            waiting.map(|u| u.unit.to_string()).collect()
+        };
+        // As it stands, the one named last is the one that is read.
+        let mut rows = before.to_vec();
+        rows.push(failed(Some("lagging"), 3, 10, 19));
+        rows.push(failed(None, 4, 20, 29));
+        let units = audit(rows.clone());
+        assert!(units.iter().all(|u| !u.has_findings()), "{units:?}");
+        assert!(waiting(&units)[0].contains("topic id lagging"));
+
+        rows.push(of_topic(Some("right"), 5, 0, 9));
+        rows.push(failed(Some("right"), 6, 20, 29));
+        rows.push(failed(None, 7, 30, 39));
+        let units = audit(rows);
+        assert_eq!(waiting(&units).len(), 1, "{units:?}");
+        assert!(waiting(&units)[0].contains("topic id right"));
+        let lost: Vec<&UnitReport> = units.iter().filter(|u| u.has_findings()).collect();
+        assert_eq!(lost.len(), 1, "{units:?}");
+        assert!(lost[0].unit.to_string().contains("topic id lagging"));
+    }
+
+    /// The runbook tells whoever finds a hole to look at the topic id, so it is
+    /// there also while the ledger holds only one.
+    #[test]
+    fn a_failed_hole_names_the_topic_id_also_when_it_is_the_only_one() {
+        let rows = |id| {
+            [
+                of_topic(id, 1, 0, 9),
+                BatchRecord {
+                    state: Failed,
+                    ..of_topic(id, 2, 10, 19)
+                },
+                of_topic(id, 3, 20, 29),
+            ]
+        };
+        let units = audit(rows(Some("only")));
+        assert_eq!(units.len(), 1);
+        let text = printed(&units);
+        assert!(text.contains("hole [10, 20): failed"), "{text}");
+        assert!(
+            text.contains("topic id only"),
+            "the id is not named: {text}"
+        );
+        let text = printed(&audit(rows(None)));
+        assert!(text.contains("hole [10, 20): failed"), "{text}");
+        assert!(!text.contains("topic id"), "{text}");
+        let whole = audit([of_topic(Some("only"), 1, 0, 9)]);
+        assert!(!printed(&whole).contains("topic id"));
+    }
+
+    fn on_partition(mut row: BatchRecord, p: i32) -> BatchRecord {
+        for marker in [&mut row.progress_start, &mut row.progress_end] {
+            let ProgressMarker::Kafka { partition, .. } = marker else {
+                unreachable!()
+            };
+            *partition = p;
+        }
+        row
+    }
+
+    /// The replacement is empty. Restart learned of it through partition
+    /// zero, but the ledger still contains only the original topic id.
+    #[test]
+    fn a_retired_first_batch_is_lost_before_the_replacement_has_rows() {
+        let committed = of_topic(Some("old"), 1, 0, 9);
+        let retired = BatchRecord {
+            state: Superseded,
+            ..on_partition(of_topic(Some("old"), 2, 0, 9), 1)
+        };
+        let units = audit([committed.clone(), retired.clone()]);
+        assert_eq!(units.len(), 2, "retired partition missing: {units:?}");
+        assert!(!units[0].has_findings());
+        assert_eq!(units[1].committed, 0);
+        assert!(units[1].has_findings());
+        assert_eq!(
+            units[1].failed_holes,
+            vec![Hole {
+                start: 0,
+                end: 10,
+                failed_batches: vec![retired.batch_id.clone()],
+            }]
+        );
+        assert!(printed(&units).contains("hole [0, 10): failed and never re-archived"));
+        for state in [Failed, ReplayRequired] {
+            let pending = BatchRecord {
+                state,
+                ..on_partition(of_topic(Some("old"), 3, 10, 19), 1)
+            };
+            assert_eq!(audit([committed.clone(), pending.clone()]).len(), 1);
+            let mixed = audit([committed.clone(), retired.clone(), pending.clone()]);
+            assert_eq!(mixed[1].failed_holes, units[1].failed_holes);
+            assert_eq!(mixed[1].pending.len(), 1);
+            assert_eq!(mixed[1].pending[0].batch_id, pending.batch_id);
+        }
+    }
+
+    /// The new topic has fewer partitions. None of its rows can share a
+    /// partition with the failed range, but its id still shows that the old
+    /// topic is gone. Visit the partitions in both orders, with the rows
+    /// arriving out of creation order.
+    #[test]
+    fn a_recreated_topic_can_leave_a_failed_range_in_another_partition() {
+        for (old, new) in [(1, 0), (0, 1)] {
+            let committed = on_partition(of_topic(Some("old"), 1, 0, 9), old);
+            let failed = BatchRecord {
+                state: Failed,
+                ..on_partition(of_topic(Some("old"), 2, 10, 19), old)
+            };
+            let current = on_partition(of_topic(Some("new"), 3, 0, 9), new);
+            for prefix in [None, Some(committed)] {
+                let rows = [Some(current.clone()), Some(failed.clone()), prefix];
+                let units = audit(rows.into_iter().flatten());
+                assert_eq!(units.len(), 2, "{units:?}");
+                assert!(!units[new as usize].has_findings(), "{units:?}");
+                let lost = &units[old as usize];
+                assert_eq!(
+                    lost.failed_holes,
+                    vec![Hole {
+                        start: 10,
+                        end: 20,
+                        failed_batches: vec![failed.batch_id.clone()]
+                    }],
+                    "{units:?}"
+                );
+                assert!(lost.pending.is_empty());
+                assert!(lost.unit.to_string().contains("topic id old"));
+            }
+            // A different group uses its own ledger history.
+            let mut other = current;
+            for marker in [&mut other.progress_start, &mut other.progress_end] {
+                if let ProgressMarker::Kafka { consumer_group, .. } = marker {
+                    *consumer_group = "other".into();
+                }
+            }
+            let units = audit([failed, other]);
+            assert_eq!(units.len(), 1, "{units:?}");
+            assert!(!units[0].has_findings());
+        }
+    }
+
+    /// Read from its beginning, a recreated topic passes, and what is missing
+    /// in one of the two is not covered by the other.
+    #[test]
+    fn each_topic_id_is_audited_by_itself() {
+        let units = audit([
+            of_topic(Some("old"), 1, 0, 59),
+            of_topic(Some("new"), 2, 0, 9),
+            of_topic(Some("new"), 3, 30, 79),
+        ]);
+        assert!(units.iter().all(|u| !u.has_findings()), "{units:?}");
+        assert_eq!(units[0].unexplained_holes, vec![]);
+        assert_eq!(units[1].unexplained_holes.len(), 1);
+        assert_eq!(units[1].unproven, vec![]);
+        assert_eq!(units[1].duplicated, 0, "{units:?}");
+    }
+
+    /// Rows without an id, from an older release or while the broker gave
+    /// none, belong to the topic read at that time. With one id in the ledger
+    /// the partition is one unit without an id, as before.
+    #[test]
+    fn rows_without_a_topic_id_belong_to_the_topic_read_then() {
+        let units = audit([
+            of_topic(None, 1, 0, 9),
+            of_topic(Some("one"), 2, 10, 19),
+            of_topic(None, 3, 20, 29),
+        ]);
+        assert_eq!(units.len(), 1, "{units:?}");
+        assert_eq!(units[0].unexplained_holes, vec![]);
+        let json = serde_json::to_string(&units[0]).unwrap();
+        assert!(!json.contains("topic_id"), "{json}");
+        assert!(!json.contains("recreated_hole"), "{json}");
+
+        let units = audit([
+            of_topic(None, 1, 0, 9),
+            of_topic(Some("old"), 2, 10, 19),
+            of_topic(Some("new"), 3, 0, 9),
+            of_topic(None, 4, 10, 19),
+        ]);
+        assert_eq!(units.len(), 2, "{units:?}");
+        for unit in &units {
+            assert_eq!(unit.committed_through, 20, "{units:?}");
+            assert_eq!(unit.duplicated, 0, "{units:?}");
+        }
     }
 
     /// #567: SUPERSEDED says the source committed past a range, not that a

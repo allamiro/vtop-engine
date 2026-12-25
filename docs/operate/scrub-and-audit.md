@@ -48,12 +48,22 @@ vtopctl audit-coverage --config /etc/vtop/config.yaml --check-storage \
 | `--orphans-limit` | List at most this many unreferenced objects (default 200; 0 lists none). The counts and the gauge always cover all of them. |
 | `--orphans-after` | List unreferenced objects after this key: the value the previous page printed. |
 
-For each source unit (a Kafka topic-partition under one consumer group, or a
-file or spool file at one inode), committed ranges must tile. A range that
-failed and was never archived again, or a gap in a file's bytes, is lost data.
-Ranges above the last commit are pending, not holes, and overlaps are counted
-as duplicates. What it can and cannot judge, including file rotation and
-replaced files, is in
+For each source unit (a Kafka topic-partition under one consumer group, or a file or
+spool file at one inode), committed ranges must tile. A range that failed and was never
+archived again, or a gap in a file's bytes, is lost data. Ranges above the last commit
+are pending, not holes, and overlaps are counted as duplicates. A failed range at the
+end of a file or spool is pending also when the file is gone, so the audit can pass over
+a loss ([VtopSourceReplayRefused](runbooks.md#vtopsourcereplayrefused)). A Kafka topic
+that was deleted and recreated is a unit of its own, named with its topic id (as is any
+Kafka unit with a failed range in a hole): ranges of the old topic do not cover a gap in
+the new one, and a failed range of the old topic is a hole, also above its last commit,
+because nothing can read it again.
+If the new topic's ranges begin exactly where the old one's end, its first records
+were skipped, and the audit fails; that entry stays after the records are read with
+a second engine ([VtopKafkaTopicRecreated](runbooks.md#vtopkafkatopicrecreated)). If
+they begin elsewhere above offset 0, the unit is `part`: its start is not judged, and
+that alone does not fail the audit. What the audit can and cannot judge, including
+file rotation and replaced files, is in
 [Production HA §6.6](../PRODUCTION_HA.md#66-ledger-retention--pruning-implemented--incremental-delete-128).
 
 ### Objects no committed row names

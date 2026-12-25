@@ -216,7 +216,7 @@ The Kafka releases the source is tested against are listed in
 | `consumer_group` | `vtop-engine` | Kafka `group.id`. |
 | `topic_include_regex` | `.*` | Topics to read. |
 | `topic_exclude_regex` | `^__.*` | Topics to skip. |
-| `auto_offset_reset` | `earliest` | Kafka `auto.offset.reset` for a partition with no committed offset. |
+| `auto_offset_reset` | `earliest` | Kafka `auto.offset.reset` for a partition with no committed offset. With `latest`, a partition that the ledger has committed ranges of is read on from there instead, also after the consumer group was deleted. To start at the end of the log, use a `consumer_group` that was never used. |
 | `enable_auto_commit` | `false` | Must be `false`; `true` is refused. Offsets are committed only after verification. |
 | `security_protocol` | - | Kafka `security.protocol`. Unset is librdkafka's `plaintext`. Unset, `plaintext` or `sasl_plaintext` with a bootstrap server that is not a loopback address is warned about on every start and by `vtopctl validate` (#732). |
 | `sasl_mechanism` | - | Kafka `sasl.mechanism`. GSSAPI needs a build with `--features kafka-gssapi`. |
