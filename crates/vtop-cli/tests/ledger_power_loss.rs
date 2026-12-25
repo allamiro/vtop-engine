@@ -194,6 +194,17 @@ impl StateStore for Recorder {
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
         self.inner.newest_created_at().await
     }
+    async fn committed_over(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<vtop_state::CommittedOver, VtopError> {
+        self.inner
+            .committed_over(source_type, path, inode, range)
+            .await
+    }
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.inner.list_batches().await
     }

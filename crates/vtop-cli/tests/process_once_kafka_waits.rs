@@ -102,6 +102,7 @@ async fn failed_range(root: &Path, topic_id: Option<&str>) {
         lease_expires_at: None,
         created_at: now.clone(),
         updated_at: now,
+        resume: None,
     };
     store.save_batch_state(&row).await.unwrap();
     store

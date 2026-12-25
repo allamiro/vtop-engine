@@ -13,8 +13,8 @@
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     parse_content_fingerprint, unreadable_row, BatchFilter, BatchPatch, BatchRecord,
-    CommittedCursor, CommittedKafkaOffset, FileRange, FileRangeColumns, HeldByAnother,
-    ReplacedContent, VerificationClass,
+    CommittedCursor, CommittedKafkaOffset, CommittedOver, FileRange, FileRangeColumns,
+    HeldByAnother, ReplacedContent, VerificationClass,
 };
 use crate::store::{
     BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
@@ -336,6 +336,12 @@ CREATE INDEX IF NOT EXISTS idx_audit_events_time ON audit_events(time);
 /// do for every row of an engine that stamps no row below another, this
 /// deletes what it always did. The `+` keeps the probe on its index.
 ///
+/// A committed file or spool row stays while an older row of the same file
+/// that overlaps it is still to be read again: it is what shows the next start
+/// that the range was archived since. The same inode, so that one such row does
+/// not keep the history of every file that lived at the path. It goes once that
+/// row is retired.
+///
 /// A SUPERSEDED row (?4, #567) is deletable on age alone: it is never the
 /// row a restart cursor is read from, so nothing has to survive it.
 macro_rules! prune_predicate_sql {
@@ -440,6 +446,19 @@ macro_rules! prune_predicate_sql {
                       IS json_extract(b.progress_end_json, '$.consumer_group') \
                   AND (n.created_at, n.batch_id) > (b.created_at, b.batch_id) \
                   AND +n.rowid > b.rowid \
+              ) AND NOT EXISTS ( \
+                SELECT 1 FROM batches f \
+                WHERE f.state IN ('failed', 'replay_required') \
+                  AND f.source_type = b.source_type \
+                  AND COALESCE(json_extract(f.progress_end_json, '$.path'), f.source_name) \
+                      = COALESCE(json_extract(b.progress_end_json, '$.path'), b.source_name) \
+                  AND (f.created_at, f.batch_id) < (b.created_at, b.batch_id) \
+                  AND json_extract(f.progress_end_json, '$.inode') \
+                      IS json_extract(b.progress_end_json, '$.inode') \
+                  AND CAST(json_extract(f.progress_start_json, '$.start_byte') AS INTEGER) \
+                    < CAST(json_extract(b.progress_end_json, '$.end_byte') AS INTEGER) \
+                  AND CAST(json_extract(f.progress_end_json, '$.end_byte') AS INTEGER) \
+                    > CAST(json_extract(b.progress_start_json, '$.start_byte') AS INTEGER) \
               ) END))"
     };
 }
@@ -518,7 +537,8 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
     let records: Option<i64> = r.get("records");
     let read_from: Option<i64> = r.get("read_from");
     let beside_failed: Option<i64> = r.get("beside_failed");
-    Some(CommittedCursor {
+    let resume: Option<String> = r.get("resume");
+    let cursor = CommittedCursor {
         path: path?,
         inode: inode.and_then(|i| i.parse().ok()),
         end_byte: end?.max(0) as u64,
@@ -534,7 +554,8 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
         read_from: read_from.and_then(|at| at.try_into().ok()),
         beside_failed: beside_failed == Some(1),
         passed_over: None,
-    })
+    };
+    Some(cursor.resumed(resume.as_deref()))
 }
 
 /// One cursor per path, or per file where the query tells files apart
@@ -989,7 +1010,29 @@ const FILE_RANGES_SQL: &str = "SELECT batch_id, source_name, state, \
         CAST(progress_end_json -> '$.content_fingerprint' AS TEXT) AS content, \
         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix \
      FROM batches WHERE source_type = ? AND source_name IN (SELECT value FROM json_each(?)) \
+       AND progress_end_json -> '$.resume' IS NULL \
      ORDER BY created_at DESC, batch_id DESC";
+
+/// The rows [`StateStore::committed_over`] reads: the newest one of the file by
+/// its creation time, the last one written, and those over the range. The
+/// path's rows by idx_batches_commit_newest, its expressions as the index has
+/// them. The inode as the JSON token, as in `committed_cursors`.
+fn committed_over_where() -> [String; 3] {
+    const OF_FILE: &str = "state = ?1 AND source_type = ?2 \
+         AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3 \
+         AND CAST(progress_end_json -> '$.inode' AS TEXT) = ?4";
+    [
+        format!("{OF_FILE} AND ?5 < ?6 ORDER BY created_at DESC, batch_id DESC LIMIT 1"),
+        // The `+` keeps SQLite from reading every committed row backwards.
+        format!("{OF_FILE} AND ?5 < ?6 ORDER BY +rowid DESC LIMIT 1"),
+        format!(
+            "{OF_FILE} \
+             AND CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) > ?5 \
+             AND CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) < ?6 \
+             ORDER BY created_at, batch_id"
+        ),
+    ]
+}
 
 #[async_trait]
 impl StateStore for SqliteStateStore {
@@ -999,7 +1042,7 @@ impl StateStore for SqliteStateStore {
     async fn save_batch_state(&self, rec: &BatchRecord) -> Result<(), VtopError> {
         crate::store::require_batching_insert(rec)?;
         let ps = serde_json::to_string(&rec.progress_start)?;
-        let pe = serde_json::to_string(&rec.progress_end)?;
+        let pe = rec.progress_end_json()?;
         sqlx::query(
             r#"INSERT INTO batches
                (batch_id, tenant, source_type, source_name, format, state,
@@ -1487,12 +1530,13 @@ impl StateStore for SqliteStateStore {
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
+                        CAST(progress_end_json -> '$.resume' AS TEXT) AS resume, \
                         record_count AS records, \
                         CAST(json_extract(progress_end_json, '$.start_byte') AS INTEGER) AS read_from, \
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
                         read_from, written, MAX(written) OVER (PARTITION BY path) AS last_written, \
                         ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
@@ -1503,7 +1547,7 @@ impl StateStore for SqliteStateStore {
                         CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS end_byte \
                  FROM batches WHERE state IN (?, ?, ?) AND source_type = ? \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, \
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
                     read_from, written, \
                     CASE WHEN (path, inode, end_byte) IN (SELECT path, inode, end_byte FROM again) \
                            OR (path, inode, read_from) IN (SELECT path, inode, end_byte FROM again) \
@@ -1554,12 +1598,13 @@ impl StateStore for SqliteStateStore {
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
+                        CAST(progress_end_json -> '$.resume' AS TEXT) AS resume, \
                         record_count AS records, \
                         CAST(json_extract(progress_end_json, '$.start_byte') AS INTEGER) AS read_from, \
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
                         read_from, written, MAX(written) OVER (PARTITION BY path, inode) AS last_written, \
                         created_at, batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path, inode ORDER BY created_at DESC, batch_id DESC) AS rn \
@@ -1570,7 +1615,7 @@ impl StateStore for SqliteStateStore {
                         CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS end_byte \
                  FROM batches WHERE state IN (?, ?, ?) AND source_type = ? \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, \
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
                     read_from, written, \
                     CASE WHEN (path, inode, end_byte) IN (SELECT path, inode, end_byte FROM again) \
                            OR (path, inode, read_from) IN (SELECT path, inode, end_byte FROM again) \
@@ -1625,6 +1670,7 @@ impl StateStore for SqliteStateStore {
                         CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS ended, \
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
+                   AND progress_end_json -> '$.resume' IS NULL \
              ), followed AS ( \
                  SELECT written, ended, LEAD(began) OVER of_file AS next_began, \
                         LEAD(created_at) OVER of_file AS replaced_at \
@@ -1638,7 +1684,7 @@ impl StateStore for SqliteStateStore {
                     CAST(b.progress_end_json -> '$.content_fingerprint' AS TEXT) AS content, \
                     CAST(b.progress_end_json -> '$.tail_fingerprint' AS TEXT) AS tail, \
                     CAST(b.progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
-                    NULL AS mtime, NULL AS ctime, NULL AS records, NULL AS read_from, \
+                    NULL AS resume, NULL AS mtime, NULL AS ctime, NULL AS records, NULL AS read_from, \
                     NULL AS beside_failed, f.replaced_at AS replaced_at \
              FROM followed f CROSS JOIN batches b ON b.rowid = f.written \
              WHERE f.next_began < f.ended",
@@ -1678,6 +1724,40 @@ impl StateStore for SqliteStateStore {
             }))?;
         }
         Ok(())
+    }
+
+    async fn committed_over(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<CommittedOver, VtopError> {
+        let clamp = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
+        let mut answers = Vec::new();
+        // One snapshot: a row must not be newest in one answer and missing
+        // from the next.
+        let mut read = self.pool.begin().await.map_err(map_sqlx)?;
+        for only in committed_over_where() {
+            let sql = format!("SELECT {} FROM batches WHERE {only}", batch_columns!());
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(source_type.as_str())
+                .bind(path)
+                .bind(inode.to_string())
+                .bind(clamp(range.start))
+                .bind(clamp(range.end))
+                .fetch_all(&mut *read)
+                .await
+                .map_err(map_sqlx)?;
+            let rows: Result<Vec<_>, _> = rows.into_iter().map(row_to_record).collect();
+            answers.push(rows?);
+        }
+        read.rollback().await.map_err(map_sqlx)?;
+        let over = answers.pop().unwrap_or_default();
+        let mut newest = answers.concat();
+        newest.dedup_by(|a, b| a.batch_id == b.batch_id);
+        Ok(CommittedOver { newest, over })
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -2302,6 +2382,7 @@ fn decode_row(row: &sqlx::sqlite::SqliteRow, batch_id: String) -> Result<BatchRe
         state: BatchState::from_str(&state_s)?,
         progress_start: serde_json::from_str::<ProgressMarker>(&ps)?,
         progress_end: serde_json::from_str::<ProgressMarker>(&pe)?,
+        resume: crate::models::resume_in(&pe),
         object_uri: row.get("object_uri"),
         manifest_uri: row.get("manifest_uri"),
         object_sha256: row.get("object_sha256"),
@@ -3599,6 +3680,27 @@ mod tests {
             id_newest.iter().any(|l| l.contains("created_at>?")),
             "the rows-of-no-id probe no longer seeks by creation time:\n{plan}"
         );
+    }
+
+    /// Asked once for each open row of a file at a start: it must read the rows
+    /// of that path only, by one of the two indexes on it. In the order of
+    /// `rowid` alone SQLite walks the rows of every file by idx_batches_state.
+    #[tokio::test]
+    async fn sqlite_reads_what_is_committed_over_a_range_by_its_path() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        for only in committed_over_where() {
+            let sql = format!("EXPLAIN QUERY PLAN SELECT * FROM batches WHERE {only}");
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+            let plan: Vec<String> = rows.iter().map(|row| row.get("detail")).collect();
+            let plan = plan.join("\n");
+            assert!(
+                plan.contains("(state=? AND source_type=? AND <expr>=?"),
+                "{only}:\n{plan}"
+            );
+        }
     }
 
     #[tokio::test]

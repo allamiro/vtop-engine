@@ -97,6 +97,7 @@ async fn state_persists_across_reopen() {
     };
     let now = chrono::Utc::now().to_rfc3339();
     let rec = BatchRecord {
+        resume: None,
         batch_id: "b-survive".into(),
         tenant: "default".into(),
         source_type: SourceType::Kafka,
@@ -194,6 +195,7 @@ async fn recovery_commits_verified_but_uncommitted_batch() {
     );
     let now = chrono::Utc::now().to_rfc3339();
     let rec = BatchRecord {
+        resume: None,
         batch_id: "b-verified".into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -324,6 +326,7 @@ async fn recovery_rejects_same_size_replacement_with_matching_metadata() {
     );
     let now = chrono::Utc::now().to_rfc3339();
     let rec = BatchRecord {
+        resume: None,
         batch_id: batch_id.into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -464,6 +467,7 @@ async fn recovery_rejects_rehashed_manifest_not_bound_to_ledger() {
 
     let now = chrono::Utc::now().to_rfc3339();
     let rec = BatchRecord {
+        resume: None,
         batch_id: batch_id.into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -573,6 +577,7 @@ async fn recovery_refuses_to_commit_when_storage_no_longer_verifies() {
     };
     let now = chrono::Utc::now().to_rfc3339();
     let rec = BatchRecord {
+        resume: None,
         batch_id: "b-stale".into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -694,6 +699,7 @@ async fn recovery_rejects_unsigned_manifest_after_mac_cutover() {
     let manifest_path = unsigned.write_to_file(&work).unwrap();
 
     let rec = BatchRecord {
+        resume: None,
         batch_id: "b-unsigned".into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -820,6 +826,7 @@ async fn recovery_size_check_rejects_replaced_object_without_checksums() {
     );
     let now = chrono::Utc::now().to_rfc3339();
     let mut rec = BatchRecord {
+        resume: None,
         batch_id: "b-size".into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -978,6 +985,7 @@ async fn recovery_resumes_from_the_lowest_incomplete_range_not_the_last_one_visi
             ("b-high", 7, 14, "2026-01-01T00:00:01+00:00"),
         ] {
             let rec = BatchRecord {
+                resume: None,
                 batch_id: id.into(),
                 tenant: "default".into(),
                 source_type: SourceType::File,
@@ -1086,6 +1094,7 @@ async fn recovery_does_not_commit_a_verified_range_above_a_failed_one() {
         2,
     );
     let row = |id: &str, start: u64, end: u64, at: &str| BatchRecord {
+        resume: None,
         batch_id: id.into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -1272,6 +1281,7 @@ async fn recovery_commits_a_verified_range_above_a_failed_row_that_a_retry_alrea
         2,
     );
     let row = |id: &str, start: u64, end: u64, at: &str| BatchRecord {
+        resume: None,
         batch_id: id.into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -1476,6 +1486,7 @@ async fn verified_ledger(
         checksum,
     );
     let row = |id: &str, start: u64, end: u64, at: &str| BatchRecord {
+        resume: None,
         batch_id: id.into(),
         tenant: tenant.into(),
         source_type: SourceType::File,
@@ -1892,6 +1903,7 @@ fn file_row(id: &str, path: &str, inode: Option<u64>, range: (u64, u64), at: &st
         prefix_digest: None,
     };
     BatchRecord {
+        resume: None,
         batch_id: id.into(),
         tenant: "default".into(),
         source_type: SourceType::File,
@@ -2601,6 +2613,7 @@ async fn held_back_row_settles(
         checksum,
     );
     let row = |id: &str, start: u64, end: u64, at: &str| BatchRecord {
+        resume: None,
         batch_id: id.into(),
         tenant: row_tenant.into(),
         source_type: SourceType::File,
