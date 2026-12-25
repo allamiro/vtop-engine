@@ -1,0 +1,32 @@
+name: scratch state defaults (throwaway)
+on:
+  push:
+    branches: [scratch/state-defaults]
+permissions:
+  contents: read
+jobs:
+  mutants:
+    name: store.rs mutants ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0/2", "1/2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-mutants
+      - run: cargo clippy -p vtop-state --all-targets --locked -- -D warnings
+        if: matrix.shard == '0/2'
+      - run: |
+          cargo mutants --package vtop-state --file crates/vtop-state/src/store.rs \
+            --shard ${{ matrix.shard }} --sharding round-robin --timeout 60 --no-shuffle | tail -40 || true
+          python3 scripts/mutants-gate.py --report-only --outcomes mutants.out/outcomes.json \
+            --title "store.rs" --summary /tmp/s
+          cat mutants.out/missed.txt mutants.out/timeout.txt
