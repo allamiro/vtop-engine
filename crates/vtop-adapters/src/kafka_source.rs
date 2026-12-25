@@ -5754,6 +5754,10 @@ impl SourceAdapter for KafkaSource {
     /// which an engine whose claim moved on can still write (#614). Another
     /// group's range is not answered: this group's frontier says nothing
     /// about it.
+    fn commit_asks_a_server(&self) -> bool {
+        true
+    }
+
     fn committed_through(&self, marker: &ProgressMarker) -> Option<i128> {
         let ProgressMarker::Kafka {
             topic, partition, ..

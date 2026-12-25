@@ -328,6 +328,14 @@ pub trait SourceAdapter: Send + Sync {
         None
     }
 
+    /// Whether [`SourceAdapter::commit_progress`] asks a server, which can take
+    /// long to answer or be gone. The engine may put such a commit off when
+    /// others of the source have waited. Any other commit it always makes: at a
+    /// start the file source also learns from it where reading goes on.
+    fn commit_asks_a_server(&self) -> bool {
+        false
+    }
+
     /// Whether what `marker` was read from has been replaced as a whole since,
     /// so that nothing of it can be read again and its positions mean nothing
     /// in what is there now: a Kafka topic that was deleted and recreated. A
