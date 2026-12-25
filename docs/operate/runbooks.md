@@ -1796,13 +1796,25 @@ clears when the last replica goes down.
 ## VtopJournalNearlyFull
 
 **What it means.** Each replica of a range keeps two journals that have a limit.
-Nothing shortens them today, not even a restart. One is more than three quarters
-full. `journal` says which:
+One is more than three quarters full. `journal` says which:
 
 | `journal` | File in `data_dir` | An entry for | Limit | From empty to full | Left when this fires |
 |---|---|---|---|---|---|
 | `epoch_history` | `fencing-epochs` | every change of leader, and every refused attempt to lead | 4,096 | 11 years at one a day, 42 days at four an hour | 2.8 years, 10 days |
-| `producer_epochs` | `epochs` | every producer that starts, and every new epoch of one | 1,198,372 (64 MiB) | 2 years at one a minute, 14 days at one a second | 7 months, 3 days |
+| `producer_epochs` | `epochs` | see below | 1,198,372 (64 MiB) | 2 years at one a minute, 14 days at one a second, if nothing can be removed | 7 months, 3 days |
+
+Nothing shortens `epoch_history`, not even a restart. `producer_epochs` shortens
+itself while the node runs, so this alert means that most of its entries are
+still needed, unless the node's log says `could not be shortened`:
+
+- With `segment_format: v1`, the default, every producer that starts gets an
+  entry. It stays until the log has no record of that producer any more: only the
+  entry says whose the records are. **Without `retention` the log keeps every
+  record, and so the journal every entry.**
+- With `segment_format: v2` only a producer epoch above 0 gets an entry.
+- In both, the newest epoch of a producer stays for ever if it is above 0. It is
+  what refuses the producer's older sessions. The producers of a Kafka client are
+  at epoch 0.
 
 It opens a ticket and does not page, because it usually leaves months. At the
 fast rates it leaves days: find out which it is on the day it fires.
@@ -1811,7 +1823,13 @@ A Kafka client with `enable.idempotence=true`, the default of the Java client, i
 new producer each time it starts. The replicas of a range record the same, so
 they reach a limit at about the same time.
 
-**What the node already did.** Nothing. The range works normally until the limit.
+**What the node already did.** It looked through `epochs` at 70% at the latest,
+and does so again after each quarter of the room that is left, but at least five
+minutes after a time that removed little. From 70% on it also applies `retention`
+every ten seconds, and not only after a write: a range that nobody writes to can
+lose its oldest records then, down to the same bound. When entries have gone, the
+log says `producer epoch journal <path> was shortened`. The range works normally
+until the limit.
 
 **What happens at the limit.**
 
@@ -1832,8 +1850,12 @@ they reach a limit at about the same time.
 **What to check.** How fast it grows, and so how long you have:
 `delta(vtop_broker_journal_fill_ratio[7d])`. For `epoch_history` look at
 [VtopFencingEpochChurn](#vtopfencingepochchurn) and at planned restarts: each
-restart of a leader costs an entry. For `producer_epochs` look for clients that
-start again and again, one producer for each message or job above all.
+restart of a leader costs an entry. For `producer_epochs` look whether the
+range's data nodes have `retention` in their config, and for clients that start
+again and again, one producer for each message or job above all. Then look in the
+node's log for `could not be shortened`: usually the disk refused it, and the line
+says why. It needs room for a second copy of the file, 64 MiB at most, and tries
+again every 5 minutes.
 
 **What to do about `epoch_history`.**
 
@@ -1889,12 +1911,20 @@ you stop anything: `vtopctl meta node-versions --level 8`.
 
 **What to do about `producer_epochs`.**
 
-1. Make the clients keep their producers instead of starting new ones. A Kafka
+1. If the range keeps its records for ever and does not have to, set `retention`
+   on its data nodes, one node at a time. Once the oldest records are gone, the
+   journal shortens itself the next time it is looked through: after a restart, or
+   when a quarter of the room that is left has been used. Leave room in
+   `max_total_bytes` for the producers: each sealed segment has a file with 124
+   bytes or more for each producer the range has ever seen, and these files count.
+2. If it has to keep them, move to a new topic with `segment_format: v2`. There a
+   Kafka client adds no entry.
+3. Make the clients keep their producers instead of starting new ones. A Kafka
    producer with `enable.idempotence=false` adds no entry, but its retries can
    write a record twice.
-2. Rebuild the replicas one at a time, before the limit. `vtopctl node repair`
-   copies the log and not this journal, so a rebuilt replica starts with an empty
-   one. Rebuild the followers first: stop one, then go on as in
+4. As the last resort rebuild the replicas one at a time, before the limit.
+   `vtopctl node repair` copies the log and not this journal, so a rebuilt replica
+   starts with an empty one. Rebuild the followers first: stop one, then go on as in
    [a replica's disk was lost](lost-replica-disk.md#when-a-replicas-disk-is-lost-steps)
    from step 2 on. Go on with the next one when it has caught up and
    `vtop_broker_follower_connected` for it is 1 on the leader and has stayed 1 for
@@ -1909,9 +1939,22 @@ you stop anything: `vtopctl meta node-versions --level 8`.
    On v1 a rebuilt leader also cannot send records from before its rebuild to a
    follower that lacks them: that follower has to be rebuilt as well.
 
-If the limit has been reached already, do the same, and do not change the leader
-before a majority is rebuilt. These steps follow from the code and from tests of its
+If the limit has been reached already, the same steps help, also when no producer
+can write any more. After the restart with `retention` each replica removes old
+records and then entries by itself, whether it is a leader, a follower or the only
+replica. It does that only while its lease is valid. Step 1 makes no room if the
+whole log fits into `max_total_bytes`, or if the producers are all in the newest
+segment, which is never removed. A change of `retention` needs a restart of the
+node, and a full journal can keep the next leader of a v2 range from serving, so
+begin with the followers. These steps follow from the code and from tests of its
 parts. They have not been rehearsed on a cluster.
+
+If a replica's journal is full and stays so with all of this right, look whether
+[VtopRangeLogFailing](#vtoprangelogfailing) fired for it, or its log names a write or
+a read that the disk refused. After one the replica removes neither records nor
+entries until its log takes a write again, and a full journal can keep every write
+out. Fix the disk, then restart the node: it opens the log anew. One node at a time,
+and only while the other replicas are connected.
 
 **When it is safe to ignore.** If the topic is retired before the limit, at the
 rate you measured.
@@ -2182,7 +2225,8 @@ of the range's lease is active again` ends it.
 | `producer_state` | The records fit the bound, and the producer files beside them do not | Raise the bound, or use larger segments |
 
 **What the node already did.** It keeps the records: retention never removes one
-that a majority does not hold. It tries again after each append.
+that a majority does not hold. It tries again after each append, and every ten
+seconds while the range's producer epoch journal is 70% full or more.
 
 **What to check.** The free space on this node's data disk, and how fast it goes
 down. A full disk stops the replica
@@ -2190,9 +2234,10 @@ down. A full disk stops the replica
 
 **What to do.** As in the table. Do not delete segment files by hand.
 
-The value is that of the last retention pass, and a pass runs only after an
-append. On a range without writes the alert therefore stays after the follower has
-caught up. It clears after the next writes.
+The value is that of the last retention pass. On a range without writes no pass
+runs, unless its producer epoch journal is 70% full or more
+([VtopJournalNearlyFull](#vtopjournalnearlyfull)). Without a pass the alert stays
+after the follower has caught up, and clears after the next writes.
 
 **When it is safe to ignore.** With `committed_floor`, when no follower lags any
 more and nobody writes to the range. With `active_segment` or `producer_state`, if
@@ -2206,16 +2251,18 @@ is wrong. More in the
 succeeded for 10 minutes. Old segments stay, and the disk fills.
 
 **What the node already did.** It logged the error and tries again after the next
-append. The records are not affected.
+append, and every ten seconds while the range's producer epoch journal is 70% full
+or more. While it goes on failing, the log repeats the error every five minutes at
+most. The records are not affected.
 
 **What to check.** The error in the node's log. Then the disk (read-only, full, or
 failing) and the permissions of the range's directory.
 
-**What to do.** Fix the cause. The alert clears at the first pass that succeeds,
-which needs a new record on the range.
+**What to do.** Fix the cause. The alert clears at the first pass that succeeds.
+With less than 70% in the journal that needs a new record on the range.
 
 **When it is safe to ignore.** On a range nobody writes to, once the cause is
-fixed: no pass runs, so the last failure stays shown until the next record.
+fixed: the last failure then stays shown until the next record.
 
 ## VtopFollowerBelowCatchUpHorizon
 

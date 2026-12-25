@@ -23,13 +23,13 @@ fn now() -> u64 {
     since.unwrap().as_secs()
 }
 
-struct Files {
+pub(super) struct Files {
     dir: tempfile::TempDir,
     ca: Issuer<'static, KeyPair>,
 }
 
 impl Files {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -42,7 +42,7 @@ impl Files {
         }
     }
 
-    fn of(&self, node: Uuid) -> TlsPaths {
+    pub(super) fn of(&self, node: Uuid) -> TlsPaths {
         let file = |name: String| self.dir.path().join(name);
         TlsPaths {
             ca: file("ca.pem".to_owned()),
@@ -51,7 +51,7 @@ impl Files {
         }
     }
 
-    fn issue(&self, node: Uuid, not_after: u64) {
+    pub(super) fn issue(&self, node: Uuid, not_after: u64) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
         params

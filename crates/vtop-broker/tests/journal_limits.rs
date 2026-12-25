@@ -1,4 +1,4 @@
-//! The two journals of a replica that nothing shortens: how full they are, and
+//! The two journals of a replica that have a limit: how full they are, and
 //! what a full producer epoch journal refuses (#727). What a full epoch
 //! history does to a range is in vtop-node, `wedged_range/full_history.rs`.
 
