@@ -37,9 +37,10 @@
 use crate::config::ObservabilityConfig;
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
-use prometheus::{IntGauge, IntGaugeVec, Opts};
+use prometheus::{GaugeVec, IntGauge, IntGaugeVec, Opts};
 use std::sync::Arc;
 use uuid::Uuid;
+use vtop_broker::journal_fill::JournalFill;
 use vtop_broker::log_health::LogFailing;
 use vtop_broker::memory_budget::BudgetRejectReason;
 use vtop_broker::replication::{
@@ -375,6 +376,28 @@ fn set_log_failing(gauge: &IntGaugeVec, range: &[&str; 2], failing: LogFailing) 
             // there is none.
             None => drop(gauge.remove_label_values(&labels)),
         }
+    }
+}
+
+/// One name, one help text and one label set for all three roles' collectors.
+fn journal_fill_gauge() -> Result<GaugeVec, String> {
+    let name = "broker_journal_fill_ratio";
+    let help = "How full a journal of this replica is, from 0 to 1. Nothing shortens either. \
+                \"epoch_history\" takes an entry for every change of leader (4,096 at most); at 1 \
+                the next one marks it broken. \"producer_epochs\" takes one for every producer \
+                that starts (about 1.2 million); at 1 new producers are refused (#727)";
+    GaugeVec::new(Opts::new(name, help), &["topic", "range", "journal"])
+        .map_err(|error| format!("build {name}: {error}"))
+}
+
+fn set_journal_fill(gauge: &GaugeVec, range: &[&str; 2], fill: JournalFill) {
+    for (journal, ratio) in [
+        ("epoch_history", fill.epoch_history),
+        ("producer_epochs", fill.producer_epochs),
+    ] {
+        gauge
+            .with_label_values(&[range[0], range[1], journal])
+            .set(ratio);
     }
 }
 
@@ -1132,6 +1155,7 @@ pub struct BrokerCollector {
     epoch_history_broken: IntGaugeVec,
     epoch_history_write_pending: IntGaugeVec,
     log_failing: IntGaugeVec,
+    journal_fill: GaugeVec,
 
     follower_gauges: FollowerGauges,
     retention: RetentionGauges,
@@ -1227,6 +1251,7 @@ impl BrokerCollector {
                 &["topic", "range"],
             )?,
             log_failing: log_failing_gauge()?,
+            journal_fill: journal_fill_gauge()?,
             follower_gauges: FollowerGauges::new()?,
             retention: RetentionGauges::new()?,
             scrape: std::sync::Mutex::new(()),
@@ -1341,6 +1366,7 @@ impl BrokerCollector {
             &self.epoch_history_broken,
             &self.epoch_history_write_pending,
             &self.log_failing,
+            &self.journal_fill,
             &self.meta_fencing_epoch,
             &self.lease_active,
             &self.group_commit_last_batch_records,
@@ -1400,6 +1426,7 @@ impl BrokerCollector {
             .with_label_values(&range)
             .set(i64::from(self.broker.epoch_history_write_pending()));
         set_log_failing(&self.log_failing, &range, self.broker.log_failing());
+        set_journal_fill(&self.journal_fill, &range, self.broker.journal_fill());
         let held = self.broker.held_fencing_epoch();
         self.held_fencing_epoch
             .with_label_values(&range)
@@ -1559,6 +1586,7 @@ pub struct FollowerCollector {
     epoch_history_broken: IntGaugeVec,
     epoch_history_write_pending: IntGaugeVec,
     log_failing: IntGaugeVec,
+    journal_fill: GaugeVec,
     retention: RetentionGauges,
     /// Refresh and read-out under one lock, as in `CandidateCollector`: an
     /// overlapping scrape that read no retention snapshot must not reset the
@@ -1613,6 +1641,7 @@ impl FollowerCollector {
                 &["topic", "range"],
             )?,
             log_failing: log_failing_gauge()?,
+            journal_fill: journal_fill_gauge()?,
             retention: RetentionGauges::new()?,
             scrape: std::sync::Mutex::new(()),
         })
@@ -1628,6 +1657,7 @@ impl FollowerCollector {
             &self.epoch_history_broken,
             &self.epoch_history_write_pending,
             &self.log_failing,
+            &self.journal_fill,
         ];
         members.extend(self.retention.members());
         members
@@ -1663,6 +1693,7 @@ impl FollowerCollector {
             .with_label_values(&range)
             .set(i64::from(self.follower.epoch_history_write_pending()));
         set_log_failing(&self.log_failing, &range, self.follower.log_failing());
+        set_journal_fill(&self.journal_fill, &range, self.follower.journal_fill());
         self.retention
             .refresh(&range, self.follower.retention_stats().snapshot());
         self.retention.refresh_log_start(
@@ -1757,6 +1788,12 @@ pub trait ReplicaObservation: Send + Sync {
     /// What the replica's storage refuses now, read as
     /// [`Self::epoch_history_broken`] is.
     fn log_failing(&self) -> Option<LogFailing> {
+        None
+    }
+
+    /// How full the replica's two journals are, read as
+    /// [`Self::epoch_history_broken`] is.
+    fn journal_fill(&self) -> Option<JournalFill> {
         None
     }
 
@@ -1861,6 +1898,10 @@ impl ReplicaObservation for LocalBroker {
     fn log_failing(&self) -> Option<LogFailing> {
         Some(Self::log_failing(self))
     }
+
+    fn journal_fill(&self) -> Option<JournalFill> {
+        Some(Self::journal_fill(self))
+    }
 }
 
 impl ReplicaObservation for InProcessFollower {
@@ -1902,6 +1943,10 @@ impl ReplicaObservation for InProcessFollower {
 
     fn log_failing(&self) -> Option<LogFailing> {
         Some(Self::log_failing(self))
+    }
+
+    fn journal_fill(&self) -> Option<JournalFill> {
+        Some(Self::journal_fill(self))
     }
 }
 
@@ -1950,6 +1995,7 @@ pub struct CandidateCollector {
     follower_gauges: FollowerGauges,
     epoch_history_write_pending: IntGaugeVec,
     log_failing: IntGaugeVec,
+    journal_fill: GaugeVec,
     retention: RetentionGauges,
     /// Serializes refresh-plus-collect (#411 review): the coherent-pair
     /// guarantee on `leading`/`lease_active` holds within one refresh, but
@@ -2033,6 +2079,7 @@ impl CandidateCollector {
                 &["topic", "range"],
             )?,
             log_failing: log_failing_gauge()?,
+            journal_fill: journal_fill_gauge()?,
             follower_gauges: FollowerGauges::new()?,
             retention: RetentionGauges::new()?,
             scrape: std::sync::Mutex::new(()),
@@ -2052,6 +2099,7 @@ impl CandidateCollector {
             &self.epoch_history_broken,
             &self.epoch_history_write_pending,
             &self.log_failing,
+            &self.journal_fill,
         ];
         members.extend(self.follower_gauges.members());
         members.extend(self.retention.members());
@@ -2094,6 +2142,9 @@ impl CandidateCollector {
         }
         if let Some(failing) = self.view.log_failing() {
             set_log_failing(&self.log_failing, &range, failing);
+        }
+        if let Some(fill) = self.view.journal_fill() {
+            set_journal_fill(&self.journal_fill, &range, fill);
         }
         // ONE observation of the role rather than an ownership question
         // followed by three answers, so a transition cannot land in the middle
@@ -4448,6 +4499,70 @@ mod tests {
         assert_eq!(log_failing_of(&registry, "append"), Some(1));
     }
 
+    /// How full the two journals are, in every role a replica can have.
+    #[test]
+    fn every_role_exports_how_full_its_journals_are() {
+        let disks = ReplicaDisks::new();
+        let broker = disks.leader();
+        assert!(takes_a_record(&broker, 1, 0));
+        assert!(takes_a_record(&broker, 2, 0));
+        let view = Arc::clone(&broker) as Arc<dyn ReplicaObservation>;
+        let other = ReplicaDisks::new();
+        let follower = Arc::new(
+            InProcessFollower::new(
+                Uuid::from_u128(0xF1),
+                other.segments(),
+                other.epochs(),
+                test_range(),
+                4,
+                vtop_broker::MetaFencingEpoch::new(4),
+                vtop_broker::replication::ClusterCommittedOffset::new(0),
+            )
+            .unwrap(),
+        );
+        follower.set_fencing_epoch_journal(
+            vtop_broker::fencing_epochs::FencingEpochJournal::open_in(
+                &other.journal.env(0xC6),
+                "/journal/fencing-epochs",
+            )
+            .unwrap(),
+        );
+        let roles: [(Box<dyn Collector>, f64, f64); 3] = [
+            (
+                Box::new(BrokerCollector::new(broker, None, Vec::new()).unwrap()),
+                0.0,
+                2.0,
+            ),
+            (
+                Box::new(CandidateCollector::new(view, &test_range()).unwrap()),
+                0.0,
+                2.0,
+            ),
+            (
+                Box::new(FollowerCollector::new(follower).unwrap()),
+                1.0,
+                0.0,
+            ),
+        ];
+        for (collector, epochs, producers) in roles {
+            let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
+            registry.register(collector).unwrap();
+            let text = scrape(&registry);
+            for (journal, ratio) in [
+                ("epoch_history", epochs / 4_096.0),
+                (
+                    "producer_epochs",
+                    producers / vtop_broker::journal_fill::MAX_PRODUCER_EPOCH_ENTRIES as f64,
+                ),
+            ] {
+                let series = format!(
+                    r#"vtop_broker_journal_fill_ratio{{journal="{journal}",range="00000000-0000-0000-0000-000000000007",topic="telemetry"}} {ratio}"#
+                );
+                assert!(text.lines().any(|line| line == series), "{series}: {text}");
+            }
+        }
+    }
+
     /// A candidate's series follow its role: between two roles the last
     /// answer stands, and a follower takes away the reads the leader had.
     #[test]
@@ -4725,8 +4840,9 @@ mod tests {
         // own counters (#683); its "reason" is already here. "phase" has
         // three values, the produce path's (#752), and "operation" three, what
         // a replica's storage can refuse (#727). "plane" and "part" name a
-        // node's TLS files, six planes with two files each (#727).
-        const BOUNDED: [&str; 13] = [
+        // node's TLS files, six planes with two files each, and "journal" the
+        // two of a replica that have a limit (#727).
+        const BOUNDED: [&str; 14] = [
             "role",
             "node_id",
             "state",
@@ -4740,6 +4856,7 @@ mod tests {
             "operation",
             "plane",
             "part",
+            "journal",
         ];
         let observability = NodeObservability::new("data", "abc").unwrap();
         let report = RecoveryReport {

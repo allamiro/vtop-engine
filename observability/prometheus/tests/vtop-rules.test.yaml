@@ -2078,7 +2078,7 @@ tests:
         range: r1
       exp_annotations:
         summary: Replica data-1:9611 of range r1 (telemetry) lost its epoch history
-        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail. If the range has no leader, or every replica reports this, rebuild nothing: the runbook says what to do."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken
 - name: 'VtopEpochHistoryBroken: quiet while every history is intact'
   interval: 1m
@@ -2344,7 +2344,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail. If the range has no leader, or every replica reports this, rebuild nothing: the runbook says what to do."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
   - eval_time: 303m
     alertname: VtopFollowerDisconnected
@@ -2447,7 +2447,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) went through more than 30 fencing epochs in an hour"
-        description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; a replica that reaches that is shut out until it is repaired. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
+        description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; all replicas reach that together, and the range then has no leader and no replica to repair from. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfencingepochchurn"
   - eval_time: 670m
     alertname: VtopPromotionsRefused
@@ -2479,7 +2479,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail. If the range has no leader, or every replica reports this, rebuild nothing: the runbook says what to do."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
   - eval_time: 884m
     alertname: VtopMetaStateGrowing
@@ -2530,7 +2530,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) went through more than 30 fencing epochs in an hour"
-        description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; a replica that reaches that is shut out until it is repaired. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
+        description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; all replicas reach that together, and the range then has no leader and no replica to repair from. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfencingepochchurn"
   - eval_time: 960m
     alertname: VtopMetaStateGrowing
@@ -2554,7 +2554,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Replica data-3:9613 of range r1 (telemetry) lost its epoch history"
-        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail."
+        description: "This replica's epoch history may have a hole, so it answers every fence and promotion probe with no history: no leader gives it a replication session and no promotion counts it, and the range runs with one replica fewer than configured until it is repaired. Its log has an ERROR line naming the cause. It does not heal by itself, with or without free space: rebuild it from the range's leader, the only replica that serves a repair, with vtopctl node repair --seal-tail. If the range has no leader, or every replica reports this, rebuild nothing: the runbook says what to do."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorybroken"
 - name: "A healthy cluster with a planned fault every hour: 47 epochs in 11 hours, and none of the six alerts"
   interval: 1m
@@ -3766,7 +3766,7 @@ tests:
         range: r1
       exp_annotations:
         summary: "Range r1 (telemetry) went through more than 30 fencing epochs in an hour"
-        description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; a replica that reaches that is shut out until it is repaired. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
+        description: "Leadership of this range is not settling: every new epoch is a leader change or a refused promotion. Each one uses up the replicas' epoch histories, which hold 4,096 entries; all replicas reach that together, and the range then has no leader and no replica to repair from. If VtopPromotionsRefused is firing, fix that first. Otherwise check lease renewals, clock skew and metadata commit latency."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfencingepochchurn"
   - eval_time: 100m
     alertname: VtopRangeShortOfReplicas
@@ -4999,6 +4999,53 @@ tests:
     exp_alerts: []
   - eval_time: 35m
     alertname: VtopEpochHistoryBroken
+    exp_alerts: []
+- name: "VtopJournalNearlyFull: once for a range and journal, whichever replicas are over three quarters"
+  interval: 1m
+  input_series:
+  - series: vtop_broker_journal_fill_ratio{job="vtop-node",instance="data-1:9500",topic="telemetry",range="00000000-0000-0000-0000-000000000007",journal="epoch_history"}
+    values: '0.76x60'
+  - series: vtop_broker_journal_fill_ratio{job="vtop-node",instance="data-2:9500",topic="telemetry",range="00000000-0000-0000-0000-000000000007",journal="epoch_history"}
+    values: '0.77x60'
+  - series: vtop_broker_journal_fill_ratio{job="vtop-node",instance="data-1:9500",topic="telemetry",range="00000000-0000-0000-0000-000000000007",journal="producer_epochs"}
+    values: '0.5x10 1x50'
+  alert_rule_test:
+  - eval_time: 14m
+    alertname: VtopJournalNearlyFull
+    exp_alerts: []
+  - eval_time: 40m
+    alertname: VtopJournalNearlyFull
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        topic: telemetry
+        range: 00000000-0000-0000-0000-000000000007
+        journal: epoch_history
+      exp_annotations:
+        summary: "The epoch_history journal of range 00000000-0000-0000-0000-000000000007 (telemetry) is 77% full"
+        description: "Nothing shortens this journal, and all replicas of the range reach its limit at about the same time. epoch_history grows with every change of leader: once it is full, the next change leaves the range without a leader, and it does not recover by itself. producer_epochs grows with every producer that starts: once it is full, new producers are refused, and the next change of leader can stop the reads too. Look at how fast it grows, stop what makes it grow, and plan the steps in the runbook now, while the range works."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopjournalnearlyfull"
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        topic: telemetry
+        range: 00000000-0000-0000-0000-000000000007
+        journal: producer_epochs
+      exp_annotations:
+        summary: "The producer_epochs journal of range 00000000-0000-0000-0000-000000000007 (telemetry) is 100% full"
+        description: "Nothing shortens this journal, and all replicas of the range reach its limit at about the same time. epoch_history grows with every change of leader: once it is full, the next change leaves the range without a leader, and it does not recover by itself. producer_epochs grows with every producer that starts: once it is full, new producers are refused, and the next change of leader can stop the reads too. Look at how fast it grows, stop what makes it grow, and plan the steps in the runbook now, while the range works."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopjournalnearlyfull"
+- name: "VtopJournalNearlyFull: quiet at three quarters and below"
+  interval: 1m
+  input_series:
+  - series: vtop_broker_journal_fill_ratio{job="vtop-node",instance="data-1:9500",topic="telemetry",range="00000000-0000-0000-0000-000000000007",journal="epoch_history"}
+    values: '0.75x60'
+  - series: vtop_broker_journal_fill_ratio{job="vtop-node",instance="data-1:9500",topic="telemetry",range="00000000-0000-0000-0000-000000000007",journal="producer_epochs"}
+    values: '0+0.01x60'
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: VtopJournalNearlyFull
     exp_alerts: []
 - name: "VtopReplicaSetMismatch: fires for a follower with another set while the leader and every stream are fine, and clears once it has the recorded one"
   interval: 1m
