@@ -572,10 +572,10 @@ away was made. Another store can name its permissions differently.
 | Action | On | Needed for | Without it |
 |---|---|---|---|
 | `s3:PutObject` | `KEYS` | Every object, manifest and receipt, and the create, the parts and the completion of a multipart upload (objects from `upload.multipart_threshold_bytes`, 8 MiB by default) | Nothing is archived. ERROR `batch failed` with `object upload failed: put_object ...` or `create_multipart_upload ...` and `http 403`. |
-| `s3:GetObject` | `KEYS` | The `HeadObject` that verifies each object and manifest, the read-back of a multipart or BLAKE3 object, recovery, `scrub`, `audit-coverage --check-storage`, `verify-manifest` | Nothing is committed. ERROR `process cycle error` with `head_object ... (http 403)`. Each try stores one more object. |
-| `s3:GetObjectVersion` | `KEYS` | Reading a manifest at the version the ledger pinned. **The engine pins a version whenever the bucket has versioning**, also without `upload.require_object_versioning`. `s3:GetObject` does not cover a read that names a version | **With a manifest MAC key**, every batch fails: `batch failed` with `stored manifest download failed: get_object ... (version ...)` and `http 403`. **Without one, archiving works and nothing shows**, until a start after a crash or a scrub: see [below](#a-policy-without-s3getobjectversion). |
-| `s3:ListBucket` | `BUCKET` | No listing is made. It is what makes S3 answer 404, and not 403, for a key that holds nothing | Archiving goes on, with more copies: WARN `object_key_fallback` (`could not be checked: the store refused the request`), and a replay stores its object again. `scrub` reports a missing object as `unreadable`. `delete_after_commit` keeps a file whose archive is gone without being able to say why. |
-| `s3:AbortMultipartUpload` | `KEYS` | Multipart uploads that no replay went on with: aborted at the start and then at most every 15 minutes, once they are older than `upload.multipart_abandon_after_secs` | On AWS the identity that began an upload may abort it by default, unless a policy denies it or a VPC endpoint's policy does not allow it. If it is refused: WARN `multipart_abort_failed`, and the parts are stored and billed until a lifecycle rule (`AbortIncompleteMultipartUpload`) removes them. |
+| `s3:GetObject` | `KEYS` | The `HeadObject` that verifies each object and manifest, the read-back of a multipart or BLAKE3 object, recovery, `scrub`, `audit-coverage --check-storage`, `verify-manifest` | Nothing is committed. The first line is a misleading one: the check of the object's key is refused too, so WARN `object_key_fallback` advises to grant list permission. Then ERROR `process cycle error` with `head_object ... (http 403)`. Each try stores one more object and one more manifest. |
+| `s3:GetObjectVersion` | `KEYS` | Reading a manifest at the version the ledger pinned. **The engine pins a version whenever the bucket has versioning**, also without `upload.require_object_versioning`. `s3:GetObject` does not cover a read that names a version | **With a manifest MAC key**, every batch fails: `batch failed` with `stored manifest download failed: get_object ... (version ...)` and `http 403`. **With `upload.object_lock`** every batch fails too, and the message names `s3:GetObjectRetention`. **Without both, archiving works and nothing shows**, until a start after a crash or a scrub: see [below](#a-policy-without-s3getobjectversion). |
+| `s3:ListBucket` | `BUCKET` | No listing is made. It is what makes S3 answer 404, and not 403, for a key that holds nothing | Archiving goes on, with more copies: WARN `object_key_fallback` (`could not be checked: the store refused the request`), and a replay stores its object again. `scrub` reports a missing object as `unreadable`. `delete_after_commit` keeps a file whose archive is gone without being able to say why. With `manifest.verification_receipts`, recovery does not write a receipt that is missing, and `scrub` reports the receipt as `unreadable`, which is always a finding, and not as `missing`, which is one only with `--require-receipts`. |
+| `s3:AbortMultipartUpload` | `KEYS` | Multipart uploads that nothing goes on with. One that failed and cannot be continued is aborted at once, as is one that was begun without the lock `upload.object_lock` sets, or that the store no longer continues. The others are aborted at the start and then at most every 15 minutes, once they are older than `upload.multipart_abandon_after_secs` | On AWS the identity that began an upload may abort it by default, unless a policy denies it or a VPC endpoint's policy does not allow it. If it is refused: WARN `multipart_abort_failed`, or right after a failed upload WARN `multipart_session_aborted` with `could not abort the failed multipart upload`. The parts then stay stored and billed until a lifecycle rule (`AbortIncompleteMultipartUpload`) removes them. |
 | `s3:GetBucketVersioning` | `BUCKET` | `upload.require_object_versioning` | WARN at the start (`the versioning of bucket X could not be read`), then every batch fails before anything is written (`bucket_versioning_refused`). |
 | `s3:CreateBucket` | `BUCKET` | Only `upload.create_bucket: true` ([§5.2](#52-on-demand-bucket-creation-createbucket-implications)) | `ensure_bucket X failed`; nothing is archived. |
 | `s3:PutObjectRetention`, `s3:GetObjectRetention` | `KEYS` | `upload.object_lock`. The second also for `scrub --check-retention` | Nothing is committed ([the messages](OBJECT_LOCK_DEPLOYMENT.md#what-the-engine-says)). |
@@ -588,23 +588,34 @@ away was made. Another store can name its permissions differently.
 expiry to a lifecycle rule of the bucket. `s3:BypassGovernanceRetention` is never
 used either.
 
-`vtopctl tier copy` (cluster plane) needs `s3:PutObject`, `s3:GetObject` and
-`s3:GetObjectVersion` on the keys of its `--object-uri`, `s3:GetBucketVersioning`
-unless it runs with `--require-versioning false`, and the Object Lock and KMS actions
-above if its `--upload-config` sets them. `tier rehydrate` needs
+`vtopctl tier copy` (cluster plane) needs `s3:PutObject`, `s3:GetObject`,
+`s3:GetObjectVersion` and, for the reasons above, `s3:AbortMultipartUpload` on the keys
+of its `--object-uri`, `s3:GetBucketVersioning` unless it runs with
+`--require-versioning false`, and the Object Lock and KMS actions above if its
+`--upload-config` sets them. `tier rehydrate` needs
 `s3:GetObjectVersion`, and `tier cleanup-abandoned` `s3:AbortMultipartUpload`.
 
 #### A policy without `s3:GetObjectVersion`
 
 Earlier versions of this page left the action out of the `s3_native` row. With a
-bucket that has versioning and no manifest MAC key, the engine archives and commits
-as usual, because a new batch is verified without naming a version. What fails is
-every later read of the pinned manifest:
+bucket that has versioning, two settings make every batch fail at once:
+
+- **A manifest MAC key.** The engine reads the manifest back by its version:
+  `stored manifest download failed: get_object ... (version ...)`.
+- **`upload.object_lock`.** The engine reads the retention of the version it wrote:
+  `the retention of object ... (version ...) could not be read`. The message says to
+  check `s3:GetObjectRetention`. Check `s3:GetObjectVersion` as well.
+
+Without both, the engine archives and commits as usual, because a new batch is then
+verified without naming a version. Only with `manifest.verification_receipts` and
+`upload.server_side_encryption` together is there a sign: WARN
+`verification_receipt_failed`, `its encryption could not be read`. The batch is
+committed all the same. What fails is every later read of the pinned manifest:
 
 - **At a start after a crash**, recovery cannot read the manifest of a batch that
   was `VERIFIED` and not yet committed. WARN `recovery re-check: the stored batch
-  does not check out` with `result="unreadable"`. Releases up to v0.12.15 take that
-  for a failed check and read the range again from its source. If the source no
+  does not check out` with `result="unreadable"`. This release and earlier ones take
+  that for a failed check and read the range again from its source. If the source no
   longer has it, the range is given up (ERROR `it will not be re-read`), although its
   object and manifest are in the bucket.
 - **`vtopctl scrub`** reports every batch as `unreadable`: `manifest version V of
@@ -755,8 +766,11 @@ AWS lists both of its actions for a `HeadObject` that returns the checksum:
 
 #### Check a policy that is in use
 
-With the engine's own credentials, read one archived object by its version. `KEY` is
-the part after the bucket of an `object_uri` from `vtopctl --json list-batches`:
+With the engine's own credentials, read one archived object by its version. Take a new
+one: an object from before versioning was turned on has no version, although the
+batches after it are pinned. `vtopctl --json list-batches` prints the newest batch
+first. `KEY` is the part after the bucket in the `object_uri` of the first one whose
+`state` is `source_committed`:
 
 ```bash
 V=$(aws s3api head-object --bucket BUCKET --key KEY --query VersionId --output text)
@@ -765,6 +779,7 @@ aws s3api get-object --bucket BUCKET --key KEY --version-id "$V" /dev/null
 ```
 
 - `None` or `null`: the object has no version, so the engine pinned none for its batch.
+  If versioning was turned on after that batch, wait for the next one and ask again.
 - A version, and the second command prints the object's metadata: the action is there.
 - A version, and `AccessDenied`: add `s3:GetObjectVersion`.
 

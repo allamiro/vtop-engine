@@ -98,13 +98,18 @@ This is not a change of v0.13.0. The documentation of earlier releases left
 `s3:GetObjectVersion` out of the permissions the engine needs on S3. **If the bucket has
 versioning, look at the policy of the engine's identity**, whatever release it runs:
 
-- Without the action, and with a manifest MAC key, nothing is archived. The log says
-  `stored manifest download failed: get_object ... (version ...)`.
-- Without the action and without a MAC key, the engine runs as usual. But a start after
-  a crash cannot check the batches that were verified and not yet committed. The log says
-  `recovery re-check: the stored batch does not check out` with `result="unreadable"`,
-  and up to v0.12.15 their ranges are read again, or given up if the source no
-  longer has them. `vtopctl scrub` reports every batch as `unreadable`.
+- Without the action, and with a manifest MAC key, nothing is committed. The log says
+  `stored manifest download failed: get_object ... (version ...)`. Each try leaves one
+  more manifest in the bucket.
+- The same with `upload.object_lock`. The log then says `the retention of object ...
+  could not be read` and names `s3:GetObjectRetention`, but it can be this action that
+  is missing.
+- Without the action and without these two settings, the engine runs as usual. But a
+  start after a crash cannot check the batches that were verified and not yet
+  committed. The log says `recovery re-check: the stored batch does not check out` with
+  `result="unreadable"`. This release and earlier ones then read their ranges again, or
+  give them up if the source no longer has them. `vtopctl scrub` reports every batch as
+  `unreadable`.
 
 Add the action before you restart the engine. [How to check a
 policy](../SECURITY_MODEL.md#check-a-policy-that-is-in-use), and [policies to
