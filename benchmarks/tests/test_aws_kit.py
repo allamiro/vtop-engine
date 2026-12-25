@@ -183,6 +183,13 @@ def committed_rounds():
 
 
 @pytest.mark.parametrize("name", committed_rounds())
+def test_a_round_can_start_its_last_stage_even_if_the_gate_takes_all_its_time(name):
+    data = kit.committed_round(name)
+    elapsed = data["gate"]["minutes"] + sum(stage["minutes"] for stage in data["stages"])
+    assert elapsed + 20 <= (data["hours"] - 1) * 60
+
+
+@pytest.mark.parametrize("name", committed_rounds())
 def test_a_committed_round_is_valid_and_its_plans_exist_or_are_marked_pending(name):
     data = kit.committed_round(name)
     for stage in data["gate"]["stages"] + data["stages"]:

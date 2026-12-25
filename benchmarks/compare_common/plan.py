@@ -17,16 +17,29 @@ or a variant missing a key column.
 
 prints the cells, the expected row count and the projected hours, and exits 2
 when the projection is over `--max-hours`.
+
+A plan may state its `expected_rows` and `projected_hours`; one whose cells no
+longer add up to them is refused, so neither can change without the other. Its
+`cooldown_seconds` (default 0) is slept between runs and is in the hours.
+
+`minutes_per_run` is an estimate, but not a free one: a cell whose load alone
+takes longer than its minutes is refused (`minutes_problems`), so a longer
+window or a bigger backlog cannot keep yesterday's hours.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Sequence
 from typing import Any, NamedTuple
 
 HOST_CLASSES = ("laptop", "hosted", "dedicated")
+LIVE_MARGIN_MINUTES = 2.0  # the least a live run needs beside its load: the lab, the probe, 75 s of quiescence
+# A drain's, over all tools: December 2026 took 4.2 minutes a run at 0.2 and 1 GiB and 9 at 4 GiB (compare
+# results/archive-v0127-drain and spool-v0127-drain; a tool that failed early not counted).
+DRAIN_BASE_MINUTES, DRAIN_MINUTES_PER_GIB = 3.0, 1.4
 
 
 class PlanRefused(Exception):
@@ -89,6 +102,9 @@ def check_plan(plan: dict[str, Any], kind: Any) -> None:
     cells = plan.get("cells") or []
     if not cells:
         problems.append("no cells")
+    cooldown = plan.get("cooldown_seconds", 0)
+    if isinstance(cooldown, bool) or not isinstance(cooldown, (int, float)) or cooldown < 0:
+        problems.append(f"cooldown_seconds must be zero or more, got {cooldown!r}")
     seen = set()
     for index, cell in enumerate(cells):
         name = cell.get("cell")
@@ -105,6 +121,8 @@ def check_plan(plan: dict[str, Any], kind: Any) -> None:
         minutes = cell.get("minutes_per_run")
         if not isinstance(minutes, (int, float)) or minutes <= 0:
             problems.append(f"{where}: minutes_per_run must be positive, got {minutes!r}")
+        else:
+            problems.extend(f"{where}: {problem}" for problem in minutes_problems(cell))
         variants = cell.get("variants") or [{}]
         keys = set()
         for variant in variants:
@@ -122,8 +140,72 @@ def check_plan(plan: dict[str, Any], kind: Any) -> None:
                 reason = kind.forbidden(system, profile, name) if kind.forbidden else None
                 if reason:
                     problems.append(f"{where}: {system} {profile}: {reason}")
+    if not problems:
+        problems = stated_problems(plan, kind)
     if problems:
         raise PlanRefused("; ".join(problems))
+
+
+def minutes_problems(cell: dict[str, Any]) -> list[str]:
+    """Where `minutes_per_run` is less than the cell's own load takes: a live window, or a drain's backlog."""
+    problems = []
+    minutes = float(cell["minutes_per_run"])
+    variants = [{**(cell.get("params") or {}), **variant} for variant in cell.get("variants") or [{}]]
+    if cell.get("cell") in ("live", "live-check"):
+        load = max(float(p.get("warmup_seconds", 120)) + float(p.get("measure_seconds", 600)) for p in variants) / 60.0
+        if minutes < load + LIVE_MARGIN_MINUTES:
+            problems.append(f"minutes_per_run is {minutes:g}, but the load alone runs {load:g} minutes and the rest of "
+                            f"the run at least {LIVE_MARGIN_MINUTES:g}")
+    if cell.get("cell") == "drain":
+        sizes = [int(p.get("records", 0)) * int(p.get("record_size") or p.get("line_bytes", 200)) for p in variants]
+        needs = DRAIN_BASE_MINUTES + DRAIN_MINUTES_PER_GIB * sum(sizes) / len(sizes) / 2**30
+        if minutes < needs:
+            problems.append(f"minutes_per_run is {minutes:g}, but a backlog of {sum(sizes) / len(sizes) / 2**30:.1f} "
+                            f"GiB takes about {needs:.1f}")
+    return problems
+
+
+def cooldown_of(plan: dict[str, Any], given: float | None) -> float:
+    """The seconds slept between runs: the command's `--cooldown-seconds` when given, else the plan's own."""
+    return float(plan.get("cooldown_seconds", 0) if given is None else given)
+
+
+def disagreement(recorded: dict[str, Any], path: str) -> str | None:
+    """For a resume that names a plans file: why the plan of the recorded name in it is not the plan the run
+    recorded (after the selection of tools and the host class the run was given), or None when it is."""
+    try:
+        named = select(load_plans(path), str(recorded.get("name")))
+    except (OSError, ValueError, PlanRefused) as exc:
+        return f"--plans {os.path.basename(path)} ({exc})"
+    narrow(named, recorded.get("systems") or [])
+    named["host_class"] = recorded.get("host_class")
+
+    def bare(plan: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in plan.items() if key != "_comment"}
+
+    if bare(named) == bare(recorded):
+        return None
+    return f"--plans {os.path.basename(path)} (its {recorded.get('name')} is not the plan the run recorded)"
+
+
+def stated_problems(plan: dict[str, Any], kind: Any) -> list[str]:
+    """Where the rows and hours a plan states are not the ones its cells add up to."""
+    problems = []
+    rows, hours = len(schedule(plan, kind)), round(projected_hours(plan, kind), 1)
+    if plan.get("expected_rows", rows) != rows:
+        problems.append(f"expected_rows says {plan['expected_rows']}, the cells make {rows} rows")
+    if plan.get("projected_hours", hours) != hours:
+        problems.append(f"projected_hours says {plan['projected_hours']}, the cells add up to {hours}")
+    return problems
+
+
+def narrow(plan: dict[str, Any], systems: Sequence[str]) -> None:
+    """Keep only these systems of the plan (`--tools`); what it stated about the whole of it no longer holds."""
+    kept = [system for system in plan["systems"] if system in systems]
+    if kept != plan["systems"]:
+        plan.pop("expected_rows", None)
+        plan.pop("projected_hours", None)
+    plan["systems"] = kept
 
 
 def cell_profiles(plan: dict[str, Any], cell: dict[str, Any], system: str) -> list[str]:
@@ -167,15 +249,16 @@ def expected_keys(plan: dict[str, Any], kind: Any) -> list[tuple[str, ...]]:
     return [item.key(kind.variant_columns) for item in schedule(plan, kind)]
 
 
-def projected_hours(plan: dict[str, Any], kind: Any, cooldown_seconds: float = 0.0) -> float:
+def projected_hours(plan: dict[str, Any], kind: Any, cooldown_seconds: float | None = None) -> float:
     minutes = 0.0
+    cooldown_seconds = cooldown_of(plan, cooldown_seconds)
     by_cell = {cell["cell"]: cell for cell in plan["cells"]}
     for item in schedule(plan, kind):
         minutes += float(by_cell[item.cell]["minutes_per_run"]) + cooldown_seconds / 60.0
     return minutes / 60.0
 
 
-def describe(plan: dict[str, Any], kind: Any, cooldown_seconds: float = 0.0) -> str:
+def describe(plan: dict[str, Any], kind: Any, cooldown_seconds: float | None = None) -> str:
     lines = [f"plan {plan.get('name')} ({plan['kind']}), host class {plan['host_class']}, "
              f"systems {', '.join(plan['systems'])}"]
     items = schedule(plan, kind)
@@ -184,11 +267,12 @@ def describe(plan: dict[str, Any], kind: Any, cooldown_seconds: float = 0.0) -> 
         lines.append(f"  {cell['cell']:<20} {kind.cells[cell['cell']]:<12} {count:>4} runs x "
                      f"{cell['minutes_per_run']} min")
     lines.append(f"{len(items)} rows expected, projected {projected_hours(plan, kind, cooldown_seconds):.1f} hours "
+                 f"with {cooldown_of(plan, cooldown_seconds):g} s between runs "
                  "(an estimate from per-run costs, not a measurement)")
     return "\n".join(lines)
 
 
-def check_budget(plan: dict[str, Any], kind: Any, max_hours: float, cooldown_seconds: float = 0.0) -> float:
+def check_budget(plan: dict[str, Any], kind: Any, max_hours: float, cooldown_seconds: float | None = None) -> float:
     hours = projected_hours(plan, kind, cooldown_seconds)
     if hours > max_hours:
         raise PlanRefused(f"plan {plan.get('name')} is projected at {hours:.1f} hours, over --max-hours {max_hours}; "
@@ -203,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("plans", help="a <kind>_compare/plans.json")
     parser.add_argument("name", help="the plan's name in that file (smoke, hosted, full)")
     parser.add_argument("--max-hours", type=float, default=None)
-    parser.add_argument("--cooldown-seconds", type=float, default=0.0)
+    parser.add_argument("--cooldown-seconds", type=float, default=None, help="default: the plan's own, or 0")
     args = parser.parse_args(argv)
     try:
         plans = load_plans(args.plans)

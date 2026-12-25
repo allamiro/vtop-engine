@@ -21,16 +21,23 @@ in the source's container:
     python -m archive_compare.producer live --rate R --seconds T --size 1024 --seed 746 --tag abcd1234 \\
         --log /logs/produced.csv
 
+    python -m archive_compare.producer probe --size 1024 --seed 746 --tag probe000 --log /logs/probe.json
+
 `live` writes at `rate` records/s open loop (a record is written when it is due, in bursts of 10 ms) and logs
 `seq,partition,offset,epoch_seconds` for every record, on the lab's clock, which is the store's clock.
+`probe` writes and logs the same way, flat out, and leaves the rate it reached in its `--log` as JSON.
 """
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 import time
 from collections.abc import Callable, Iterator
 from typing import IO
+
+from compare_common import capacity
 
 PARTITIONS = 3
 KEY_SEPARATOR = "|"
@@ -42,8 +49,8 @@ MASK32 = 0xFFFFFFFF
 
 
 def make_id(tag: str, seq: int) -> str:
-    # The token compare_common.checker.make_id writes (and its regex reads), repeated so that the producer runs in
-    # the lab's python image from this package alone.
+    # The token compare_common.checker.make_id writes (and its regex reads), repeated so that the producer does not
+    # load the checker in the lab's python image.
     return f"vtb-{tag}-{seq:010d}"
 
 
@@ -137,6 +144,40 @@ def backlog(out: IO[bytes], seed: int, tag: str, start: int, count: int, size: i
     return written
 
 
+def _burst(out: IO[bytes], log: IO[str], seq: int, count: int, offsets: list[int], *, seed: int, tag: str, size: int,
+           partitions: int, clock: Callable[[], float]) -> int:
+    """Write and log `count` records from `seq`, then flush both; returns the next sequence. `live` and `probe` share
+    it, so the capacity measured is that of the work the live cell does."""
+    for _ in range(count):
+        out.write(line(seed, tag, seq, size, partitions))
+        part = partition_of(seq, partitions)
+        log.write(f"{seq},{part},{offsets[part]},{clock():.6f}\n")
+        offsets[part] += 1
+        seq += 1
+    out.flush()
+    log.flush()
+    return seq
+
+
+PROBE_BURST = 2000  # records: long enough that the 10 ms sleep is a small part, short enough to time a few seconds
+
+
+def probe(out: IO[bytes], log: IO[str], *, seed: int, tag: str, size: int, partitions: int = PARTITIONS,
+          settle: float = 5.0, seconds: float = 5.0, clock: Callable[[], float] = time.time,
+          sleep: Callable[[float], None] = time.sleep) -> dict[str, float]:
+    """The records a second this producer can write into `out`, with whatever reads it: a slower reader fills the
+    pipe and holds the producer back, so the rate is the whole path's. `settle` leaves out the reader's start."""
+    offsets = [0] * partitions
+    state = {"seq": 0}
+
+    def burst() -> int:
+        state["seq"] = _burst(out, log, state["seq"], PROBE_BURST, offsets, seed=seed, tag=tag, size=size,
+                              partitions=partitions, clock=clock)
+        return PROBE_BURST
+
+    return capacity.measure(burst, settle=settle, seconds=seconds, clock=clock, sleep=sleep)
+
+
 def live(out: IO[bytes], log: IO[str], *, seed: int, tag: str, start: int, rate: float, seconds: float,
          size: int, partitions: int = PARTITIONS, base_offsets: list[int] | None = None,
          clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep) -> int:
@@ -153,22 +194,16 @@ def live(out: IO[bytes], log: IO[str], *, seed: int, tag: str, start: int, rate:
             break
         due = int(elapsed * rate) - (seq - start)
         if due > 0:
-            for _ in range(due):
-                out.write(line(seed, tag, seq, size, partitions))
-                part = partition_of(seq, partitions)
-                log.write(f"{seq},{part},{offsets[part]},{clock():.6f}\n")
-                offsets[part] += 1
-                seq += 1
-            out.flush()
-            log.flush()
-        sleep(0.01)
+            seq = _burst(out, log, seq, due, offsets, seed=seed, tag=tag, size=size, partitions=partitions,
+                         clock=clock)
+        sleep(capacity.PAUSE)
     return seq
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("backlog", "live", "sample"):
+    for name in ("backlog", "live", "probe", "sample"):
         cmd = sub.add_parser(name)
         cmd.add_argument("--seed", type=int, default=746)
         cmd.add_argument("--tag", default="abcd1234")
@@ -179,6 +214,8 @@ def main(argv: list[str] | None = None) -> int:
             cmd.add_argument("--count", type=int, required=True)
         elif name == "sample":
             cmd.add_argument("--count", type=int, default=3)
+        elif name == "probe":
+            cmd.add_argument("--log", required=True, help="where the measured rate goes, as JSON")
         else:
             cmd.add_argument("--rate", type=float, required=True)
             cmd.add_argument("--seconds", type=float, required=True)
@@ -192,6 +229,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "backlog":
         backlog(out, args.seed, args.tag, args.start, args.count, args.size, args.partitions)
+        return 0
+    if args.command == "probe":
+        records_log = args.log + ".records"  # as long as a live log would be, and of no use afterwards
+        with open(records_log, "w", encoding="utf-8") as log:
+            measured = probe(out, log, seed=args.seed, tag=args.tag, size=args.size, partitions=args.partitions)
+        os.remove(records_log)
+        with open(args.log, "w", encoding="utf-8") as handle:
+            json.dump(measured, handle)
         return 0
     base = [int(x) for x in args.base_offsets.split(",") if x] or None
     # Truncated, not appended: a cell runs the live producer once, and a `--resume` reruns an unfinished cell
