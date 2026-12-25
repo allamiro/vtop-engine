@@ -1,0 +1,24 @@
+name: the ledger store's own tests and mutants (throwaway)
+on:
+  push:
+    branches: ["scratch/given-up-state-*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  store:
+    name: vtop-state, its tests and the gate on store.rs, sqlite_store.rs and fence.rs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-mutants
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-state --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-state --locked --no-fail-fast
+      - run: cargo mutants --package vtop-state --file crates/vtop-state/src/store.rs --file crates/vtop-state/src/fence.rs --file crates/vtop-state/src/sqlite_store.rs --timeout 300 --no-shuffle | tail -60 || true
+      - run: python3 scripts/mutants-gate.py --file-min-score crates/vtop-state/src/store.rs=0.87 --file-min-score crates/vtop-state/src/fence.rs=0.89 --file-min-score crates/vtop-state/src/sqlite_store.rs=0.89 --outcomes mutants.out/outcomes.json --title "vtop-state"
