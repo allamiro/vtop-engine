@@ -31,7 +31,7 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
-from compare_common import colours, kills, registry, schema
+from compare_common import colours, corrections, kills, registry, schema
 from kafka_compare import footer as kfooter
 from kafka_compare import reply_note, run_outputs, stats
 
@@ -477,6 +477,7 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
         f"Run `{env['run_id']}`, host class `{env['comparable']['host_class']}`, plan `{plan.get('name')}`. "
         f"Data: [{os.path.basename(rel_csv)}]({rel_csv}), [environment.json]({rel_env}).",
         "",
+        *([corrections.note(env["run_id"]), ""] if corrections.note(env["run_id"]) else []),
         *([kills.measure_note(env), ""] if kills.measure_note(env) else []),
         *([f"Not run in this plan, so not drawn: {', '.join(skipped)}.", ""] if skipped else []),
         "## Where VTOP is behind, level and ahead",

@@ -76,7 +76,31 @@ this round.
   was down (#977, #980, #984).
 - **crash-K2.** On v0.11.1 the cell did not measure VTOP, because most kills never fired. All nine fired here.
 
-**The other tools,** the sum of three runs per cell, with nine kills in each crash cell:
+- **crash-K4, copytruncate: the 0 archived twice shows less than it seems to (added 2026-12-25).** Every kill came before
+  v0.12.7 had archived a line: it waited for the batch age of 60 s, and no life before the last kill was that long. Later commits
+  archive a waiting backlog at once (#1162, not in any v0.12 release up to v0.12.12). On a hosted runner such an engine
+  archived 16,094 of the 130,000 lines twice in each run of two rounds of three, and lost none
+  ([run](https://github.com/allamiro/vtop-engine/actions/runs/51507078900),
+  [run](https://github.com/allamiro/vtop-engine/actions/runs/51538017392)). The copy is made just before the kill, and the
+  next start recognises it. When it holds nothing new, no ledger row is written for it, and a later restart reads it again
+  from its start. v0.12.7 has the same limit ([ARCHITECTURE](../ARCHITECTURE.md), section 7.2).
+
+**The other tools,** the sum of three runs per cell, with nine kills in each crash cell.
+
+> **Correction, 2026-12-25.** Some results in this table come from settings of ours, not from the tools:
+>
+> - **Vector `acks`, both copytruncate rows.** We set its file source to `fingerprint.strategy: device_and_inode`. With
+>   its default, `checksum`, it lost no line and archived none twice in three runs of each cell on a hosted runner
+>   ([run](https://github.com/allamiro/vtop-engine/actions/runs/51507078900)). With our setting it lost the same number
+>   of lines there as here ([run](https://github.com/allamiro/vtop-engine/actions/runs/51538017392)).
+> - **Vector `disk-buffer`** had the same setting. Its 6,093 lines in the last row come from it, and part of its 38,451 in
+>   crash-K4 with copytruncate (24,214 with the default).
+> - **Fluent Bit, crash-K1 to K3,** very likely. With `storage.checksum` at its default, `off`, and a retry limit that no
+>   run reaches, it lost no line in nine runs on a hosted runner. It archived more lines twice in crash-K1 and K2, none in K3
+>   ([run](https://github.com/allamiro/vtop-engine/actions/runs/51507082475)).
+>
+> The details are on the [rotation](spool-comparison-rotation.md) and [crash](spool-comparison-crash.md) pages. The
+> table keeps what was measured.
 
 | cell | lines per run | Vector `acks` | Vector `disk-buffer` | Fluent Bit |
 |---|---|---|---|---|

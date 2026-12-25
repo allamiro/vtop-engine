@@ -275,3 +275,26 @@ def test_every_committed_crash_run_carries_the_note_of_the_old_measure():
                 page = os.path.join(regenerate.REPO, json.load(handle)["doc"])
             with open(page) as handle:
                 assert kills.measure_note(env) in handle.read(), page
+
+
+def test_a_corrected_run_says_so_on_its_page_and_on_the_summary():
+    """A correction names a committed run, and stands above the first figure of every page that draws it."""
+    from compare_common import corrections
+
+    pages = {}
+    for kind in ("archive", "spool"):
+        for run in regenerate.current_runs(kind):
+            with open(os.path.join(run, "report.json")) as handle:
+                pages[os.path.basename(run)] = os.path.join(regenerate.REPO, json.load(handle)["doc"])
+    assert set(corrections.CORRECTIONS) == {"spool-v0127-rotation", "spool-v0127-crash", "spool-v0127-drain"}
+    summary = os.path.join(regenerate.REPO, "docs", "benchmarks", "comparison-summary.md")
+    with open(summary) as handle:
+        summary_text = handle.read()
+    for run_id in corrections.CORRECTIONS:
+        assert run_id in pages, f"{run_id} is not a current run: remove its correction, or commit the run"
+        with open(pages[run_id]) as handle:
+            page = handle.read()
+        assert corrections.note(run_id) in page
+        assert page.index(corrections.note(run_id)) < page.index("## Scoreboard") < page.index("![")
+        assert corrections.note(run_id) in summary_text
+    assert corrections.note("a-run-without-one") == ""

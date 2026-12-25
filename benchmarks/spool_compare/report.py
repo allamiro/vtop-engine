@@ -43,9 +43,8 @@ REPORT = creport.Report(
            "copytruncate; rotated files are kept); each tool reads the same directory read-only in 2 CPUs and "
            "2 GiB and writes to the same lab MinIO, one object per about 32 MiB or 60 s, gzip (#748). Every gap "
            "and duplicate is counted by an independent checker against the seeded ids after the tool has run to "
-           "quiescence with no further fault. Fluent Bit's tail offsets may trail or lead delivery by its own "
-           "documentation: a gap there is a measured consequence of its documented cursor, shown beside the "
-           "settings that decide it (`storage.type`, `db.sync`), not a statement about speed."),
+           "quiescence with no further fault. Fluent Bit's documentation says that after an unexpected "
+           "stop its tail offset may trail what it processed. The settings it ran with are in `environment.json`."),
     charts=(
         creport.Chart("spool-drain-throughput", "Drain throughput",
                       "A pre-written backlog across rotated files, drained to quiescence; source bytes in the store.",

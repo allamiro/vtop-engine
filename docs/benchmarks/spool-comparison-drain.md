@@ -9,9 +9,11 @@
 > - VTOP: files [`benchmarks/spool_compare/tools/vtop/strong.yaml`](../../benchmarks/spool_compare/tools/vtop/strong.yaml); and everything in [`benchmarks/spool_compare/tools/vtop/`](../../benchmarks/spool_compare/tools/vtop/)
 > - Vector: files [`benchmarks/spool_compare/tools/vector/acks.yaml`](../../benchmarks/spool_compare/tools/vector/acks.yaml), [`benchmarks/spool_compare/tools/vector/disk-buffer.yaml`](../../benchmarks/spool_compare/tools/vector/disk-buffer.yaml); and everything in [`benchmarks/spool_compare/tools/vector/`](../../benchmarks/spool_compare/tools/vector/)
 
-A generator appends RFC 5424 lines, each with a unique seeded id, to size-rotated files (rename or copytruncate; rotated files are kept); each tool reads the same directory read-only in 2 CPUs and 2 GiB and writes to the same lab MinIO, one object per about 32 MiB or 60 s, gzip (#748). Every gap and duplicate is counted by an independent checker against the seeded ids after the tool has run to quiescence with no further fault. Fluent Bit's tail offsets may trail or lead delivery by its own documentation: a gap there is a measured consequence of its documented cursor, shown beside the settings that decide it (`storage.type`, `db.sync`), not a statement about speed.
+A generator appends RFC 5424 lines, each with a unique seeded id, to size-rotated files (rename or copytruncate; rotated files are kept); each tool reads the same directory read-only in 2 CPUs and 2 GiB and writes to the same lab MinIO, one object per about 32 MiB or 60 s, gzip (#748). Every gap and duplicate is counted by an independent checker against the seeded ids after the tool has run to quiescence with no further fault. Fluent Bit's documentation says that after an unexpected stop its tail offset may trail what it processed. The settings it ran with are in `environment.json`.
 
 Run `spool-v0127-drain`, host class `dedicated`, plan `dec-drain`. Data: [spool.csv](../../benchmarks/spool_compare/results/spool-v0127-drain/spool.csv), [environment.json](../../benchmarks/spool_compare/results/spool-v0127-drain/environment.json).
+
+> **Correction to run `spool-v0127-drain`:** Fluent Bit ran with `storage.checksum on` here too, where the default is `off`. It lost no line. What the setting costs in lines/s and CPU was not measured, so its figures may be lower than with the default.
 
 Not run in this plan, so not drawn: Time from a line's write to its object being visible, What a kill -9 and a rotation cost.
 

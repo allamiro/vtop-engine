@@ -162,6 +162,10 @@ one on v0.12.7.)
 **The other tools:**
 - Fluent Bit lost 44,825 lines across 9 crash runs.
 - Vector lost lines under rotation kills: 10,000 per run with acks on copytruncate, and up to 14,645 per run with its disk buffer.
+- **Correction, 2026-12-25:** the lines Vector lost with `acks`, part of those it lost with its disk buffer, and very likely
+  those of Fluent Bit, come from settings of ours. The runs on v0.12.7 had the same settings;
+  [their page](aws-v0.12.7.md#748-files-and-a-syslog-spool-crash-and-rotation) has the correction. VTOP's 0 duplicates in
+  crash-K4 have the same weakness as on v0.12.7: every kill came sooner than the 60 s after which it archives such files.
 - No tool wrote a torn object.
 
 **Limits.** The rows are labelled `dedicated`: 2 CPUs per tool, not the hosted class's 1 CPU.
