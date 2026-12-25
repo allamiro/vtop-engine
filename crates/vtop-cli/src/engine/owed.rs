@@ -122,11 +122,21 @@ impl<T> ByRange<T> {
     }
 }
 
-/// Whether two ranges of one file that end at the same byte are of the same
-/// content, as far as their ends tell.
+/// Whether two ranges of one file that end at the same byte are shown to be of
+/// the same content: by the page below their end, or by the first one where an
+/// end does not record that page, as a spool's never does. Not shown when the
+/// file was shorter than a page and of another length: it may have grown, or
+/// have been written anew. Such ranges are owed each for itself, and one that is
+/// archived with the other costs a look at the ledger.
 fn is_same_end(a: &ProgressMarker, b: &ProgressMarker) -> bool {
-    let tails = a.tail_fingerprint().zip(b.tail_fingerprint());
-    same_content(a, b) && tails.is_none_or(|(a, b)| a == b)
+    match a.tail_fingerprint().zip(b.tail_fingerprint()) {
+        Some((tail_a, tail_b)) => same_content(a, b) && tail_a == tail_b,
+        None => {
+            a == b
+                || (a.content_fingerprint().is_some()
+                    && a.content_fingerprint() == b.content_fingerprint())
+        }
+    }
 }
 
 fn add_rows(rows: &mut Vec<String>, more: Vec<String>) {
@@ -152,9 +162,6 @@ pub(super) struct Owed {
     reported: bool,
     /// It was handed back, and the read of it failed.
     came_back: bool,
-    /// Its rows are closed by this engine, as soon as it is archived
-    /// ([`OwedRanges::close_when_archived`]).
-    closes: bool,
 }
 
 impl Owed {
@@ -174,9 +181,19 @@ impl Owed {
             pause: FIRST_PAUSE,
             reported,
             came_back: false,
-            closes: false,
         }
     }
+}
+
+/// A range whose rows this engine closes ([`OwedRanges::close_when_archived`]).
+#[derive(Debug, Clone)]
+struct Closing {
+    window: RecordedWindow,
+    rows: Vec<String>,
+    /// When it is looked at next. A commit of its file makes that now.
+    next: Instant,
+    /// That the ledger did not take it was said.
+    said: bool,
 }
 
 /// What the engine owes, and when it says so.
@@ -189,6 +206,9 @@ pub(super) struct OwedRanges {
     /// that were owed, those whose read fails, and those without a row, which
     /// nothing else names.
     handed_back: ByRange<Owed>,
+    /// Apart from the others: whether a range is owed or handed back changes
+    /// with every try, and its rows are to be closed all the same.
+    closing: ByRange<Closing>,
     pub(super) report_after: Duration,
     pub(super) last_patience: Duration,
 }
@@ -199,6 +219,7 @@ impl Default for OwedRanges {
             ranges: Vec::new(),
             rows: ByRange::default(),
             handed_back: ByRange::default(),
+            closing: ByRange::default(),
             report_after: REPORT_AFTER,
             last_patience: LAST_PATIENCE,
         }
@@ -261,6 +282,9 @@ impl OwedRanges {
         if let Some(owed) = self.handed_back.get_mut(window) {
             add_rows(&mut owed.rows, vec![id.to_owned()]);
         }
+        if let Some(closing) = self.closing.get_mut(window) {
+            add_rows(&mut closing.rows, vec![id.to_owned()]);
+        }
     }
 
     /// The source reads `window`, a range with a row, from a byte within it on.
@@ -268,37 +292,51 @@ impl OwedRanges {
     /// under another name. The next start cannot know that once the file has a
     /// committed row under this one, and would archive those bytes again.
     fn close_when_archived(&mut self, window: &RecordedWindow, rows: Vec<String>) {
-        if let Some(owed) = self.handed_back.get_mut(window) {
-            add_rows(&mut owed.rows, rows);
-            owed.closes = true;
+        if let Some(closing) = self.closing.get_mut(window) {
+            add_rows(&mut closing.rows, rows);
             return;
         }
-        let mut owed = Owed::new(window.clone(), rows, Vec::new(), false);
-        owed.closes = true;
-        self.handed_back.insert(window, owed);
+        let closing = Closing {
+            window: window.clone(),
+            rows,
+            next: Instant::now(),
+            said: false,
+        };
+        self.closing.insert(window, closing);
     }
 
     /// Whether the rows of `window` are still to be closed by this engine.
     pub(super) fn closes(&self, window: &RecordedWindow) -> bool {
-        let known = self.handed_back.get(window);
-        known.is_some_and(|owed| owed.closes)
+        self.closing.holds(window)
     }
 
     /// A batch that ends at `end` was committed: what of its file ends there or
-    /// below was read again. Returns the ranges whose rows can be closed now.
-    pub(super) fn committed(&mut self, end: &ProgressMarker) -> Vec<(RecordedWindow, Vec<String>)> {
+    /// below was read again.
+    pub(super) fn committed(&mut self, end: &ProgressMarker) {
         let through = end_position(end);
-        let mut to_close = Vec::new();
         self.handed_back.retain(|owed| {
-            if end_position(&owed.window.end) > through || !same_content(&owed.window.end, end) {
-                return true;
-            }
-            if owed.closes {
-                to_close.push((owed.window.clone(), owed.rows.clone()));
-            }
-            false
+            end_position(&owed.window.end) > through || !same_content(&owed.window.end, end)
         });
-        to_close
+        self.look_at_closing(end);
+    }
+
+    /// More of the file of `of` is archived: maybe all of a range whose rows
+    /// are to be closed.
+    pub(super) fn look_at_closing(&mut self, of: &ProgressMarker) {
+        for closing in self.closing.values_mut() {
+            if same_content(&closing.window.end, of) {
+                closing.next = Instant::now();
+            }
+        }
+    }
+
+    /// The ranges of `source_type` whose rows may be closed now.
+    fn closing_due(&self, source_type: &SourceType, force: bool) -> Vec<Closing> {
+        let now = Instant::now();
+        let due = self.closing.values().filter(|closing| {
+            closing.window.start.source_type() == *source_type && (force || closing.next <= now)
+        });
+        due.cloned().collect()
     }
 
     /// Let no pass that is not forced try what is owed so far.
@@ -1124,6 +1162,7 @@ impl Engine {
             return outcomes;
         }
         self.report_failing_rereads(adapter);
+        Box::pin(self.close_archived_again(adapter, source_type, force)).await;
         let due = self.owed.take_due(source_type, force);
         if due.is_empty() {
             return outcomes;
@@ -1176,6 +1215,7 @@ impl Engine {
             }
         }
         list_names_once(adapter, false);
+        Box::pin(self.close_archived_again(adapter, source_type, false)).await;
         if force && not_tried > 0 {
             tracing::warn!(
                 source_type = %source_type,
@@ -1200,51 +1240,95 @@ impl Engine {
         Ok(rows)
     }
 
-    /// `window`, of [`OwedRanges::close_when_archived`], was read again up to
-    /// its end: close its `rows`, if all of it is archived now. A row that stays
-    /// open costs a duplicate at the next start.
+    /// Close the rows of the ranges of [`OwedRanges::close_when_archived`] that
+    /// are archived by now. One that is not, or whose file cannot be read, is
+    /// looked at again after the next commit of its file, or a minute later. A
+    /// row that stays open costs a duplicate at the next start.
     pub(super) async fn close_archived_again(
+        &mut self,
+        adapter: &mut dyn SourceAdapter,
+        source_type: &SourceType,
+        force: bool,
+    ) {
+        for mut closing in self.owed.closing_due(source_type, force) {
+            let window = closing.window.clone();
+            let settled = match self.close_if_archived(adapter, &closing).await {
+                Ok(settled) => settled,
+                Err(e) => {
+                    if !std::mem::replace(&mut closing.said, true) {
+                        tracing::warn!(
+                            source = window.source(),
+                            range = %window.range(),
+                            error = %e,
+                            "the row of failed range {} of {} could not be closed: {e}. All of \
+                             the range is archived. The engine tries again while it holds the \
+                             row. Stopped before that, the next start archives the first bytes \
+                             of the range a second time; nothing to do",
+                            window.range(),
+                            window.source()
+                        );
+                    }
+                    is_lost_claim(&e)
+                }
+            };
+            if settled {
+                self.owed.closing.remove(&window);
+                if !self.owed.holds(&window) {
+                    release_file(adapter, &window);
+                }
+            } else {
+                closing.next = Instant::now() + LONGEST_PAUSE;
+                self.owed.closing.insert(&window, closing);
+            }
+        }
+    }
+
+    /// Whether nothing is left to do for the rows of `closing`: they are closed
+    /// now, or their file is gone. The error is that of a write.
+    async fn close_if_archived(
         &self,
         adapter: &mut dyn SourceAdapter,
-        window: &RecordedWindow,
-        rows: &[String],
-    ) {
-        let closing = async {
-            let Some(Reached::Same(file)) = reach(adapter, window, false).await else {
-                return Ok(());
-            };
-            let rows = self.attempts(rows).await?;
+        closing: &Closing,
+    ) -> Result<bool, VtopError> {
+        let window = &closing.window;
+        let file = match reach(adapter, window, false).await {
+            Some(Reached::Same(file)) => file,
+            Some(Reached::Unopenable(_)) => return Ok(false),
+            Some(Reached::Gone | Reached::Other { .. }) | None => return Ok(true),
+        };
+        let judged = async {
+            let rows = self.attempts(&closing.rows).await?;
             let failed = failed_at(window, rows.last());
             let range = (&window.start, &window.end);
             let judged = self.judge(&file, range, (&failed.0, &failed.1), &[]);
-            if !judged.await??.is_archived() {
-                return Ok(());
-            }
-            for row in rows.iter().filter(|row| !row.state.is_terminal()) {
-                self.retire_superseded(row).await?;
-                count_superseded(row);
-                tracing::info!(
-                    batch_id = %row.batch_id,
+            Ok::<_, VtopError>((judged.await??, rows))
+        };
+        // What cannot be read now, of the file or the ledger, is asked again.
+        let rows = match judged.await {
+            Ok((judged, rows)) if judged.is_archived() => rows,
+            Ok(_) => return Ok(false),
+            Err(e) => {
+                tracing::debug!(
                     source = window.source(),
                     range = %window.range(),
-                    "a failed range is archived, its first bytes under the name its file had \
-                     before; its row is SUPERSEDED"
+                    error = %e,
+                    "whether a failed range is archived could not be told yet"
                 );
+                return Ok(false);
             }
-            Ok::<(), VtopError>(())
         };
-        if let Err(e) = closing.await {
-            tracing::warn!(
+        for row in rows.iter().filter(|row| !row.state.is_terminal()) {
+            self.retire_superseded(row).await?;
+            count_superseded(row);
+            tracing::info!(
+                batch_id = %row.batch_id,
                 source = window.source(),
                 range = %window.range(),
-                error = %e,
-                "the row of failed range {} of {} could not be closed: {e}. All of the range is \
-                 archived. The next start can archive its first bytes a second time; nothing to do",
-                window.range(),
-                window.source()
+                "a failed range is archived, its first bytes under the name its file had before; \
+                 its row is SUPERSEDED"
             );
         }
-        release_file(adapter, window);
+        Ok(true)
     }
 
     async fn try_owed(
@@ -1514,6 +1598,7 @@ impl Engine {
                 Ok(outcome) => {
                     self.cycle_had_commit = true;
                     self.cycle_had_data = true;
+                    self.owed.look_at_closing(resume);
                     outcomes.push(outcome);
                 }
                 Err(e) => {

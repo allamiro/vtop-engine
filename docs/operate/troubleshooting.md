@@ -78,9 +78,10 @@ A batch that failed stays `REPLAY_REQUIRED`, also after its range was read again
 and archived by a later batch. The next start of the engine finds the range in the
 archive and sets the row to `SUPERSEDED`. From v0.13.0 a start can also leave a row
 `FAILED`, with the WARN `recovered: FAILED (its file is read on from within its
-range`: the running engine sets that one to `SUPERSEDED` itself. So such a row on a
-running engine is not a loss by itself: `vtopctl audit-coverage` says whether the
-range is archived.
+range`: the running engine sets that one to `SUPERSEDED` itself, once the rest of the
+range is archived. If the engine stops before that, the next start can archive the first
+bytes of the range a second time; nothing is lost. So such a row on a running engine is
+not a loss by itself: `vtopctl audit-coverage` says whether the range is archived.
 
 `status` counts the ledger at one instant. `list-batches` prints a large ledger
 as it reads it, 500 rows at a time, newest first: the batches are those of the
