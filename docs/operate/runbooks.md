@@ -418,9 +418,25 @@ What the audit reports for a range that is lost:
   `REPLAY_REQUIRED`, and each start of the engine repeats the ERROR line.
 
 **What to do.** Recover the range from another copy of the source data if one
-exists. Then look at how files are rotated: a rotation that removes or
-truncates a file before the engine has archived it loses data on every failed
-batch.
+exists. For a file that was copied and truncated (`copytruncate`), that is the copy.
+If a pattern matches it, the engine archives it, range included, unless the line
+`it is a copy of the file archived under` says that the copy is resumed above the range.
+v0.12.0 to v0.12.13 could do that ([Limitations](../reference/limitations.md)). While the
+copy exists, take the range out of it and have it archived as a file of its own. For a
+range from byte 40 up to, but not including, byte 80:
+
+```bash
+FROM=40 TO=80
+tail -c +$((FROM + 1)) /var/log/app/app.log.1 | head -c $((TO - FROM)) > /var/log/app/part.tmp
+mv /var/log/app/part.tmp /var/log/app/app.log.recovered-1
+```
+
+The first name must not match a pattern of the source. The second must match one, and no
+file may have had it before. Decompress a compressed copy first. Later rotations can have
+renumbered it, so look at the bytes before you archive them.
+
+Then look at how files are rotated: a rotation that removes or truncates a file before the
+engine has archived it loses data on every failed batch.
 
 **When it is safe to ignore.** For that Kafka line at a start, only if
 `vtopctl audit-coverage` shows no `hole` for the range under the old topic's id and
