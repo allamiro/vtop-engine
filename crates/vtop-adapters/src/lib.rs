@@ -13,6 +13,8 @@ pub mod kafka_source;
 mod kafka_topic_id;
 mod listing;
 mod rotated;
+#[cfg(feature = "kafka")]
+mod stepped_over;
 pub mod syslog_spool_source;
 #[cfg(test)]
 mod test_logs;

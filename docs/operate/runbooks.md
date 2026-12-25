@@ -348,7 +348,9 @@ manifested and never verified, and will never be archived.
 `vtop_retention_lost_records_total`, moved to the oldest offset still on the
 broker, and logged a WARN naming the topic and partition (*retention removed
 records this source had not read*). It cannot recover them. See
-[retention loss](../../observability/README.md#retention-loss).
+[retention loss](../../observability/README.md#retention-loss). A partition whose
+leader does not answer cannot be checked: the WARN *it is not known whether
+retention has removed unread records* names the broker.
 
 **What to check.** The WARN line for the topic, partition and offsets; the
 consumer lag against the topic's `retention.ms` (`VtopSourceLagGrowing`); why

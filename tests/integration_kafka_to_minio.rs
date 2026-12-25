@@ -3172,6 +3172,115 @@ fn after_the_first_read(
     passes
 }
 
+/// Passes of at most ten records until `enough` says so: the offsets read, and
+/// how many records the reports count as lost to retention.
+async fn read_ten_at_a_time(
+    adapter: &mut KafkaSource,
+    topic: &str,
+    enough: impl Fn(&[(i64, i64)], u64) -> bool,
+) -> (Vec<(i64, i64)>, u64) {
+    capture_adapter_warnings();
+    let sources = [kafka_source(topic)];
+    let wait = std::time::Duration::from_millis(500);
+    let (mut read, mut lost) = (Vec::new(), 0);
+    for _ in 0..60 {
+        let report = match adapter
+            .read_all_batch_candidates(&sources, 10, 1 << 20, wait)
+            .await
+        {
+            Ok(report) => report,
+            Err(e) => {
+                eprintln!("read pass failed (the engine retries it): {e}");
+                continue;
+            }
+        };
+        lost += report.retention_lost.iter().map(|l| l.records).sum::<u64>();
+        for result in report.outcomes[0].result.as_ref().expect("read") {
+            if let (
+                ProgressMarker::Kafka { start_offset, .. },
+                ProgressMarker::Kafka { end_offset, .. },
+            ) = (&result.progress_start, &result.progress_end)
+            {
+                read.push((*start_offset, *end_offset));
+            }
+        }
+        if enough(&read, lost) {
+            return (read, lost);
+        }
+    }
+    panic!("60 passes read {read:?} and count {lost} lost records");
+}
+
+/// Audit K5: the engine has read ten of a hundred records when retention
+/// removes the first fifty, and it looks for that once a minute. The next read
+/// goes on at offset 50, and the look after it finds nothing: forty records
+/// were gone without a word. Under `latest` the client went on at the END of
+/// the log, and skipped the fifty that were left as well.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn records_removed_between_two_looks_are_counted_and_the_rest_is_read() {
+    for reset in ["earliest", "latest"] {
+        let (topic, _cleanup) = fresh_topic("between_looks", 0).await;
+        let mut cfg = kafka_cfg(&bootstrap(), &unique_group("between-looks"));
+        cfg.auto_offset_reset = reset.into();
+        let mut adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        // Empty passes, so that the partition has a start under latest too.
+        for _ in 0..8 {
+            read_pass(&mut adapter, &[kafka_source(&topic)]).await;
+        }
+        produce(&topic, 100);
+        let ten = |read: &[(i64, i64)], _| read.last().is_some_and(|last| last.1 >= 9);
+        let (read, lost) = read_ten_at_a_time(&mut adapter, &topic, ten).await;
+        assert_eq!((read[0].0, lost), (0, 0), "{reset}: {read:?}");
+        let next = read.last().unwrap().1 + 1;
+        assert!(next < 50, "{reset}: precondition: {read:?}");
+
+        delete_below(&topic, 50).await;
+        let all =
+            |read: &[(i64, i64)], lost| lost > 0 && read.last().is_some_and(|last| last.1 == 99);
+        let (read, lost) = read_ten_at_a_time(&mut adapter, &topic, all).await;
+        assert_eq!(read[0].0, 50, "{reset}: {read:?}");
+        assert_eq!(i64::try_from(lost).unwrap(), 50 - next, "{reset}");
+    }
+}
+
+/// Audit K12: a transaction ends with a marker, which takes an offset and is
+/// never handed to the engine. The topic goes idle and retention removes it
+/// all: the engine then stood one offset below the start of the log, and that
+/// was counted as a lost record, which pages.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn the_marker_of_a_transaction_is_not_a_lost_record() {
+    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+    let (topic, _cleanup) = fresh_topic("marker", 0).await;
+    let mut client = build_client_config(&kafka_cfg(&bootstrap(), "vtop-it-producer")).unwrap();
+    client.set("transactional.id", &topic);
+    let producer: BaseProducer = client.create().expect("producer");
+    let limit = std::time::Duration::from_secs(30);
+    producer.init_transactions(limit).expect("transactions");
+    producer.begin_transaction().unwrap();
+    for _ in 0..10 {
+        producer
+            .send(BaseRecord::<(), str>::to(&topic).payload("CEF:0|VTOP|IT|1.0|1|Marker|3|"))
+            .expect("enqueue produce");
+    }
+    producer.commit_transaction(limit).expect("commit");
+
+    let cfg = kafka_cfg(&bootstrap(), &unique_group("marker"));
+    let mut adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+    let ten = |read: &[(i64, i64)], _| read.last().is_some_and(|last| last.1 >= 9);
+    read_ten_at_a_time(&mut adapter, &topic, ten).await;
+    // The marker follows the records, and may come with the next pass.
+    for _ in 0..4 {
+        read_pass(&mut adapter, &[kafka_source(&topic)]).await;
+    }
+    delete_below(&topic, 11).await;
+    produce(&topic, 3);
+    let more = |read: &[(i64, i64)], _| !read.is_empty();
+    let (read, lost) = read_ten_at_a_time(&mut adapter, &topic, more).await;
+    assert_eq!((read[0].0, lost), (11, 0), "{read:?}");
+}
+
 /// Delete the records of partition 0 of `topic` below `offset`.
 async fn delete_below(topic: &str, offset: i64) {
     use rdkafka::admin::{AdminClient, AdminOptions};

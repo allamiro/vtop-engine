@@ -770,9 +770,8 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
             SyslogSpool => gap(NEVER_READ, never_read()),
             Kafka => NotShown(
-                "retention is looked for once a minute, so records removed and passed between two \
-                 looks may go unsaid: read in the code. A running consumer fetches new records \
-                 before a test can remove them",
+                "a running consumer fetches new records before this table can remove them. The \
+                 live Kafka suite removes them behind a full pass, and the loss is counted",
             ),
         },
         RemovedWhileStopped => match source {
