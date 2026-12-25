@@ -5,7 +5,8 @@ without help is a lost ledger or lost objects, so those are what you back up.
 This page gives the commands for backing up and restoring the ledger on SQLite
 and on PostgreSQL, the recovery targets, and the drill that CI runs against
 each procedure and what it measured. When there is no backup, or the bucket or
-a whole region is lost, see [Disaster recovery](disaster-recovery.md). The
+a whole region is lost, see [Disaster recovery](disaster-recovery.md). To turn the
+archive back into files, see [Get the data back from the bucket](restore.md). The
 metadata nodes of the cluster plane are a different case: putting back an older
 copy of them can lose acknowledged records, so read
 [The metadata tier](#the-metadata-tier) first.
