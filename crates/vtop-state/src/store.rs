@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use std::collections::HashSet;
 use vtop_core::errors::VtopError;
 use vtop_core::state_machine::BatchState;
-use vtop_core::types::SourceType;
+use vtop_core::types::{ProgressMarker, SourceType};
 
 /// Construct a state store from a connection string, dispatching on the URI
 /// scheme. The engine calls this instead of naming a concrete backend, so the
@@ -149,6 +149,17 @@ pub(crate) fn parse_newest_created_at(
              release writes such a value, so the row was changed by hand. Correct it to the time \
              the row was created and start again"
         ))),
+    }
+}
+
+/// Above the `created_at` of every row, as text and in every collation.
+pub(crate) const ABOVE_EVERY_TIME: &str = "9999-12-31T23:59:59Z";
+
+/// The path a row's marker names; its source name for a marker without one.
+fn marker_path(row: &BatchRecord) -> &str {
+    match &row.progress_end {
+        ProgressMarker::File { path, .. } | ProgressMarker::SyslogSpool { path, .. } => path,
+        _ => &row.source_name,
     }
 }
 
@@ -472,6 +483,37 @@ pub trait StateStore: Send + Sync {
             .collect())
     }
 
+    /// The `SOURCE_COMMITTED` rows of one file or spool path, the newest first
+    /// by `(created_at, batch_id)`, at most `limit` of them and only those
+    /// below `below`, the `(created_at, batch_id)` of the last row of the page
+    /// before. The path is the one in the row's marker, as in
+    /// [`StateStore::committed_cursors`].
+    ///
+    /// Before a file that an earlier process archived is deleted, the store is
+    /// asked for the objects of these rows. A file can have many, so they are
+    /// read a page at a time.
+    ///
+    /// The default filters [`StateStore::list_batches`]; the SQL stores read
+    /// the page from the index the restart cursors use.
+    async fn committed_batches_of_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        below: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let mut rows = self.list_batches().await?;
+        rows.retain(|row| {
+            row.state == BatchState::SourceCommitted
+                && row.source_type == source_type
+                && marker_path(row) == path
+                && below.is_none_or(|below| (&*row.created_at, &*row.batch_id) < below)
+        });
+        rows.sort_by(|a, b| (&b.created_at, &b.batch_id).cmp(&(&a.created_at, &a.batch_id)));
+        rows.truncate(limit as usize);
+        Ok(rows)
+    }
+
     /// Mark a batch `FAILED` with an error message (legal from any state).
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError>;
 
@@ -766,6 +808,13 @@ mod tests {
             &store,
         )
         .await;
+    }
+
+    /// As above, for `committed_batches_of_path`.
+    #[tokio::test]
+    async fn the_default_committed_batches_of_path_answers_like_the_sql_stores() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        crate::test_battery::committed_batches_of_a_path_are_read_a_page_at_a_time(&store).await;
     }
 
     /// A store with no audit table refuses an audit read by name instead of

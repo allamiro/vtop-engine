@@ -315,7 +315,10 @@ rate of the process (`s3_native` only); it is read at startup.
    `delete_after_commit: true` for files nothing writes any more (on Linux
    it deletes a file only after a write lease shows no process holds it;
    read the row in the [reference](../configure/reference.md#sourcesfile)
-   first).
+   first). The engine then asks the store for the objects of a file before it
+   deletes it, except for batches that were pruned from the ledger. Releases to v0.12.13 do not: they delete a file on the word of
+   the ledger, also when its objects have expired since. Run `vtopctl scrub`
+   again right before.
 
 There is no single exported report of all of the above yet: the evidence is
 the ledger, the manifests, the receipts and the scrub output. An

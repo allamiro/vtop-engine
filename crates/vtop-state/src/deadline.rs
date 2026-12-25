@@ -336,6 +336,22 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn committed_batches_of_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        below: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        self.within(
+            "committed_batches_of_path",
+            self.scan,
+            self.inner
+                .committed_batches_of_path(source_type, path, below, limit),
+        )
+        .await
+    }
+
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError> {
         self.within(
             "mark_failed",
@@ -656,6 +672,12 @@ mod tests {
                 .committed_batches_with_digest(SourceType::File, "/a.log", "aa")
                 .await,
             "committed_batches_with_digest",
+        );
+        assert_expired(
+            store
+                .committed_batches_of_path(SourceType::File, "/a.log", None, 1)
+                .await,
+            "committed_batches_of_path",
         );
         assert_expired(
             store
