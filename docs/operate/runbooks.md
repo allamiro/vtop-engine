@@ -1223,6 +1223,77 @@ acknowledged. The action is the same, free space, then wait.
 **When it is safe to ignore.** When it clears by itself and the disk has room
 again. While it is 1, the range has no margin for another failure.
 
+## VtopRangeLogFailing
+
+**What it means.** For a minute the storage under a data node replica has
+refused an operation on the range's log. The label `operation` says which:
+
+| `operation` | What is refused | Who is stopped |
+|---|---|---|
+| `append` | A write to the log. The disk is full, or it fails | On the leader: every producer of the range. On a follower: the range has one copy less |
+| `read` | A read of a part of the log. Exported by the leader only | Consumers that ask for that part, and a follower that lacks it. Reads of the rest go on |
+| `producer_epoch` | The record of a new producer, or of a new epoch of one | New producers, and producers that start again. Those whose epoch the replica holds go on |
+
+A record that is over the size limit, a gap in a producer's sequence, or an
+offset that retention has removed does not count.
+
+**What the node already did.** It answered each request with an error, so no
+producer was told that a refused record is stored. Records acknowledged before
+are not affected. It logged one line with the cause: `cannot write its log` or
+`cannot read its log from offset ...` at ERROR, `producer epoch journal ... could
+not be written` at WARN. **A leader keeps its lease.** Its other metrics look
+healthy, `vtop_broker_lease_active` is 1, and no other replica takes over by
+itself.
+
+It tries again by itself. An `append` is tried with each new write. A leader
+tries a failed `read` and a refused `producer_epoch` again by itself, also when
+nobody asks: at once, after 20 seconds, then after longer pauses, up to 5
+minutes. So the alert can stay for 5 minutes after the disk is well again. The
+range answers nobody while a try runs, and a damaged disk can take many seconds
+for one.
+
+**What to check.** `vtop_broker_lease_active` says whether the node leads. Read
+the cause in its log line, and look at the free space of its data directory.
+`No space left on device` is a full disk. An I/O error is a failing one, and the
+kernel log has more. `corrupt segment` means that the bytes on the disk changed.
+Then look at the free space of the **other** replicas: disks of the same size
+fill at about the same time.
+
+**What to do.**
+
+- **The disk is full.** Free space on the data directory, but do not delete files
+  of the range. No restart is needed on a leader: the next write goes through.
+  If a follower still exports `append` 1 some minutes after there is room, while
+  the leader takes writes, restart that follower. A write that failed in the middle
+  of a group leaves it refusing each append as `ahead of expected_base_offset ...
+  but not durable`, and only a restart ends that. It needs no rebuild.
+- **The leader's disk is failing.** Stop that node. Where the replicas elect their
+  leader (candidates with a `lease` block), another one takes over. Before you
+  stop it, check that the other replicas run, are connected
+  (`vtop_broker_follower_connected` on the leader) and have free space: a replica
+  with a full disk cannot become leader, and the range would then lose the reads
+  that this leader still serves. A range with one replica, or with `role: leader`
+  in the node's config, has nobody to take over.
+- **A follower's disk is failing.** Stop that node. If the disk is replaced, do
+  not start the replica on the new one: follow
+  [a replica's disk was lost](lost-replica-disk.md).
+- **`read` on a leader with damaged bytes.** Another replica may hold a good copy.
+  Stop the node, so that another one leads, then rebuild the stopped replica from
+  the new leader into a new, empty directory
+  ([VtopEpochHistoryBroken](#vtopepochhistorybroken) has the command). Do not
+  rebuild another replica from the damaged one. Keep the damaged directory until
+  the rebuilt replica has caught up.
+
+**When it is safe to ignore.** Never while it lasts.
+
+**When it clears by itself.** `append` clears with the next record that is written.
+A retry of a record the log already holds does not count. If the disk has room
+and nobody writes to the range, produce one record to it. `read` clears when the
+same read works again, or when retention has removed those records, and
+`producer_epoch` when the disk takes the write. On a follower both `append` and
+`producer_epoch` wait for the next record from the leader. A replica that changes
+its role, or restarts, starts at 0 and is back at 1 with the next refusal.
+
 ## VtopFollowerDisconnected
 
 **What it means.** The leader has not kept a working replication stream to one
@@ -1304,6 +1375,43 @@ down, `vtopctl node status` has to show it at the leader's offset.
 **When it clears by itself.** Within 90 seconds of the follower being caught up
 and staying connected, while the follower gains on the leader, and when the
 range has no leader left to report it.
+
+## VtopFollowerLagGrowing
+
+**What it means.** The lag of one follower behind its leader
+(`vtop_broker_follower_lag_records`) has kept growing for about 20 minutes. The
+follower is named by node UUID. Its lowest lag of the last 5 minutes was above
+its highest of 10 to 15 minutes before, at every check for 15 minutes, so a peak
+or one jump does not fire it.
+
+**What the node already did.** The leader goes on sending, and serves as long as a
+majority of the replicas has each record. The slow follower does not count for
+the records it lacks.
+
+**What to check.** Whether [VtopFollowerDisconnected](#vtopfollowerdisconnected)
+fires for the same follower: then the cause is there. If it does not, the
+follower is connected and too slow. On that node look at the disk (write
+latency, free space), the CPU, and
+[VtopRangeLogFailing](#vtoprangelogfailing), then at the network between the two
+nodes. If every follower of the range lags, look at the leader, or at a rise of
+the write rate.
+
+**What to do.** Remove the cause. The follower then catches up by itself. If it
+stays too slow for the range's write rate, move the replica to faster hardware.
+Do not take another replica down meanwhile: with three replicas, writes then
+wait for this one.
+
+**When it is safe to ignore.** While the write rate is higher than usual for a
+known reason, such as a backfill. Compare the lag with what retention keeps: if
+retention removes a record the follower lacks, it has to be rebuilt
+([VtopFollowerBelowCatchUpHorizon](#vtopfollowerbelowcatchuphorizon)).
+
+**When it clears by itself.** Within about 15 minutes after the lag stops
+growing. That does not mean that the follower has caught up.
+
+**What it does not see.** Lag that grows in bursts more than about 10 minutes
+apart, and lag on a range whose leader changes more often than about every 20
+minutes: each new leader starts its measurement anew.
 
 ## VtopRangeShortOfReplicas
 

@@ -33,6 +33,7 @@ pub mod fencing_epochs;
 pub mod group_commit;
 pub mod inherited;
 pub mod kept_dispute;
+pub mod log_health;
 pub mod memory_budget;
 pub mod produce_phases;
 pub mod replication;
@@ -40,6 +41,7 @@ pub mod retention_stats;
 pub mod server_metrics;
 
 use crate::group_commit::{GroupCommitConfig, GroupCommitCoordinator, GroupStage, QueuedProduce};
+use crate::log_health::{LogFailing, LogHealth, LogRead, LogRole};
 use crate::memory_budget::{reject_message, BudgetReservation, ConnectionBudget};
 use crate::produce_phases::ProducePhase;
 use crate::replication::network::PlaintextExposure;
@@ -229,6 +231,8 @@ pub struct ProducerEpochJournal {
     unconfirmed: Option<(Uuid, u64)>,
     /// The disk refused the last write.
     refused: Option<RefusedWrite>,
+    /// `refused`, for a reader that must not wait for the journal's lock.
+    refusing: Arc<AtomicBool>,
     /// Only for files on the real filesystem, where a path names one file.
     handle: Option<Arc<EpochJournalHandle>>,
     /// Bytes of an unfinished last write this open cut off: a partial entry,
@@ -488,6 +492,7 @@ impl ProducerEpochJournal {
             whole,
             unconfirmed: last.filter(|_| !whole),
             refused: None,
+            refusing: Arc::new(AtomicBool::new(false)),
             handle: None,
             dropped_torn_bytes,
         };
@@ -504,6 +509,7 @@ impl ProducerEpochJournal {
                         journal.path.display()
                     );
                     journal.refused = Some(RefusedWrite::new(Instant::now(), &source));
+                    journal.refusing.store(true, Ordering::SeqCst);
                 }
                 Err(problem) => return Err(problem),
             }
@@ -561,7 +567,23 @@ impl ProducerEpochJournal {
         self.write(Some((producer_id, epoch)))
     }
 
-    /// Put `new` on disk, or only confirm what the file holds.
+    /// Whether the disk refuses new epochs, as a flag the reader keeps.
+    pub(crate) fn refusing(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.refusing)
+    }
+
+    /// Try the disk again after it refused an epoch, without a new one. Only
+    /// a producer that asks tries it otherwise, so after the last of them
+    /// gave up the journal would count as refused long after there is room.
+    /// Paced as every retry is, and nothing at all while none is owed.
+    pub(crate) fn retry_refused(&mut self) {
+        if self.refused.is_some() {
+            // Refused again: `write` keeps the count and says so.
+            let _ = self.write(None);
+        }
+    }
+
+    /// Put `new` on disk, or only write what the journal holds.
     fn write(&mut self, new: Option<(Uuid, u64)>) -> BrokerResult<()> {
         let handle = self.handle.clone();
         let _ours = Self::not_taken_over(handle.as_deref(), &self.path)?;
@@ -570,9 +592,9 @@ impl ProducerEpochJournal {
         // one is taken. Written together, a rename that no directory fsync
         // confirmed would read back with the new one last, and the next
         // process would doubt that one only.
-        let confirmed = match self.unconfirmed {
-            Some(_) => self.write_anew(None),
-            None => Ok(()),
+        let confirmed = match (self.unconfirmed, new) {
+            (None, Some(_)) => Ok(()),
+            _ => self.write_anew(None),
         };
         let written = confirmed.and_then(|()| match new {
             Some((producer_id, epoch)) if self.whole => self.append(producer_id, epoch),
@@ -587,6 +609,7 @@ impl ProducerEpochJournal {
             self.hold(producer_id, epoch);
         }
         if let Some(refused) = self.refused.take() {
+            self.refusing.store(false, Ordering::SeqCst);
             eprintln!(
                 "producer epoch journal {} is written again, {} s after the disk first refused \
                  it; new producer epochs are taken again, with nothing to do (#727)",
@@ -694,6 +717,7 @@ impl ProducerEpochJournal {
     }
 
     fn note_refusal(&mut self, source: &std::io::Error) {
+        self.refusing.store(true, Ordering::SeqCst);
         let now = Instant::now();
         let waited = match self.refused.as_mut() {
             None => {
@@ -766,7 +790,8 @@ impl ProducerEpochJournal {
             .unwrap_or_default();
         name.push(".rewrite");
         let scratch = self.path.with_file_name(name);
-        let storage = self.env.storage.as_ref();
+        let storage = Arc::clone(&self.env.storage);
+        let storage = storage.as_ref();
         storage
             .open(&scratch, OpenMode::CreateAppend)
             .and_then(|mut file| {
@@ -775,7 +800,14 @@ impl ProducerEpochJournal {
                 file.write_all(bytes)?;
                 file.sync_data()
             })
-            .and_then(|()| storage.rename(&scratch, &self.path))
+            .and_then(|()| {
+                // From the rename until the new file is open, `file` is one
+                // that no name leads to. An error in between must not leave
+                // it to the next append: the epoch would be acknowledged and
+                // gone with the next open.
+                self.set_whole(false);
+                storage.rename(&scratch, &self.path)
+            })
             .map_err(|source| {
                 // What it took is space the log needs.
                 let _ = storage.remove_file(&scratch);
@@ -1430,6 +1462,8 @@ pub struct LocalBroker {
     produce_phases: crate::produce_phases::ProducePhaseMetrics,
     /// Shared memory budgets for produce / fetch / replication admission.
     memory: Arc<MemoryBudgetPool>,
+    /// Whether the log can be written and read.
+    log_health: LogHealth,
     state: Mutex<BrokerState>,
 }
 
@@ -1567,6 +1601,7 @@ impl LocalBroker {
             produce_phases: Default::default(),
             memory: MemoryBudgetPool::new(MemoryBudgetConfig::default())
                 .expect("default memory budget config is valid"),
+            log_health: LogHealth::new(LogRole::Leader, producer_epochs.refusing()),
             state: Mutex::new(BrokerState {
                 segment,
                 producer_epochs,
@@ -1782,7 +1817,9 @@ impl LocalBroker {
                     value: Vec::new(),
                 }],
                 Durability::Fsync,
-            )?;
+            );
+            self.log_health.note_append(&self.replica_name(), &outcomes);
+            let outcomes = outcomes?;
             // Reclaim AFTER the append that may have rolled, under the same
             // lock — the produce path's #290 promise, and a marker landing
             // exactly on the byte bound is still an append that rolled.
@@ -2034,6 +2071,41 @@ impl LocalBroker {
         self.epoch_history_write_pending() && {
             let _ = self.epoch_starts_if_written();
             self.epoch_history_write_pending()
+        }
+    }
+
+    /// What this leader's storage refuses now. Exported as
+    /// `vtop_broker_log_failing`. Never blocks.
+    pub fn log_failing(&self) -> LogFailing {
+        self.log_health.failing()
+    }
+
+    /// Try again what no request may ever try again: the read that failed,
+    /// and the producer epoch journal the disk refused. A consumer that went
+    /// away, or a producer that gave up, would leave the gauge, and the alert
+    /// on it, standing. The node calls this on a timer.
+    ///
+    /// A failed append has no such try: only a record proves that the log
+    /// takes one. Takes the state lock, and reads or writes the disk, while
+    /// one of the two is owed; atomic loads otherwise.
+    pub fn recheck_log(&self) {
+        let failing = self.log_failing();
+        if failing.read != Some(true) && !failing.producer_epoch {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.producer_epochs.retry_refused();
+        let mut tried = None;
+        // Again when the first try found out that retention has taken the
+        // start of what failed.
+        while let Some(mut read) = self.log_health.failed_read() {
+            if tried.replace(read) == Some(read) {
+                return;
+            }
+            read.through = state.segment.committed_offset();
+            let fetched = read.run(&mut state.segment);
+            self.log_health
+                .note_read(&self.replica_name(), read, &fetched);
         }
     }
 
@@ -2576,35 +2648,15 @@ impl LocalBroker {
                          under an older epoch and are shown with the next new record; retry",
                     );
                 }
-                let mut fetched = state.segment.fetch_through(
-                    request.start_offset,
-                    request.max_bytes as usize,
-                    request.max_records as usize,
-                    fetch_hwm,
-                );
-                if let Ok(batch) = &fetched {
-                    // The byte budget excluded even the first committed
-                    // record. Refetch exactly that record so the consumer
-                    // always makes progress; the session layer enforces the
-                    // negotiated wire-frame cap on the actual response.
-                    // This guard reads the RAW log batch, before the
-                    // visibility filter below, which is what keeps the two
-                    // from feeding back: a batch that was all markers
-                    // arrives here with an ADVANCED next_offset, so it
-                    // cannot re-trigger the refetch — the consumer sees an
-                    // empty response whose cursor moved, which IS progress.
-                    if batch.records.is_empty()
-                        && batch.next_offset == request.start_offset
-                        && batch.next_offset < batch.high_watermark
-                    {
-                        fetched = state.segment.fetch_through(
-                            request.start_offset,
-                            usize::MAX,
-                            1,
-                            fetch_hwm,
-                        );
-                    }
-                }
+                let read = LogRead {
+                    from: request.start_offset,
+                    max_bytes: request.max_bytes as usize,
+                    max_records: request.max_records as usize,
+                    through: fetch_hwm,
+                };
+                let fetched = read.run(&mut state.segment);
+                self.log_health
+                    .note_read(&self.replica_name(), read, &fetched);
                 match fetched {
                     Ok(batch) => WireFrame {
                         request_id,
@@ -3097,6 +3149,7 @@ impl LocalBroker {
                 .append_group_minting(&records, Durability::Fsync);
             self.produce_phases
                 .record(ProducePhase::LocalFsync, fsync_started.elapsed());
+            self.log_health.note_append(&self.replica_name(), &appended);
             match appended {
                 Ok(outcomes) => {
                     // The group's place in the replicate-and-commit order,
