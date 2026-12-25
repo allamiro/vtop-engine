@@ -1,0 +1,133 @@
+name: kafka damaged batch (throwaway)
+on:
+  push:
+    branches: [scratch/bad-partition]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  unit:
+    name: vtop-adapters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all && git --no-pager diff --exit-code
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-adapters -p vtop-core --features vtop-adapters/kafka --all-targets --locked -- -D warnings && cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-adapters --features kafka --locked --no-fail-fast
+  kafka:
+    name: Kafka source regression suite (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo clippy -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored
+  damaged:
+    name: one damaged batch, with the change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo build --locked -p vtop-cli --bin vtopctl
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
+      - run: bash scripts/kafka-damaged-batch.sh target/debug/vtopctl
+  no-leave-out:
+    name: without leaving the partition out
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: |
+          sed -i 's/^        self.leave_out_unreadable(&mut desired);$//' crates/vtop-adapters/src/kafka_source.rs
+          test "$(git diff --numstat | wc -l)" = 1
+          git --no-pager diff
+          cargo build --locked -p vtop-cli --bin vtopctl
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
+      - run: |
+          if DAMAGED_WAIT=75 bash scripts/kafka-damaged-batch.sh target/debug/vtopctl 2>&1 | tee without.log; then
+            echo "it passed without the change"; exit 1
+          fi
+          grep -E 'FAILED: (early|the log does not name)' without.log
+  no-crcs:
+    name: without the checksums
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: |
+          sed -i '/^    cc.set("check.crcs", "true");$/d' crates/vtop-adapters/src/kafka_source.rs
+          test "$(git diff --numstat | wc -l)" = 1
+          git --no-pager diff
+          cargo build --locked -p vtop-cli --bin vtopctl
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
+      - run: |
+          if DAMAGED_WAIT=75 bash scripts/kafka-damaged-batch.sh target/debug/vtopctl 2>&1 | tee without.log; then
+            echo "it passed without the change"; exit 1
+          fi
+          grep -E 'FAILED: (before|the log does not name|early)' without.log
