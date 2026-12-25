@@ -798,7 +798,10 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             print!("{stdout}");
             eprint!("{stderr}");
             match error {
-                Some(e) => Err(e),
+                // It goes to stderr, and can quote what a store answered.
+                Some(e) => Err(VtopError::Other(crate::batch_list::redact_error(
+                    &e.to_string(),
+                ))),
                 None => Ok(()),
             }
         }
