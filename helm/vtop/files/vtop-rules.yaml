@@ -56,11 +56,15 @@
 #   audit_failure_window         1h       VtopAuditWriteFailed
 #   raft_stopped_window          10m      VtopMetaRaftStopped (one scrape in this window is enough)
 #   meta_voter_missing_hold      10m      VtopMetaVoterMissing (a rolling restart of the group fits in it)
+#   log_failing_hold             1m       VtopRangeLogFailing
 #   follower_disconnected_hold   2m       VtopFollowerDisconnected (as the lab's Grafana rule)
 #   follower_steady_window       90s      VtopFollowerDisconnected (connected at every scrape in it...)
 #   follower_share_window        10m      VtopFollowerDisconnected (...or, over this window...)
 #   follower_connected_share     0.5      VtopFollowerDisconnected (...at this share of the scrapes at least)
 #   follower_gaining_window      1m       VtopFollowerDisconnected (lag falling over it: being caught up)
+#   follower_lag_window          5m       VtopFollowerLagGrowing (the lowest lag in this window...)
+#   follower_lag_before          10m      VtopFollowerLagGrowing (...is above the highest in the one that ended this long ago)
+#   follower_lag_hold            15m      VtopFollowerLagGrowing (...held this long)
 #   replicas_short_hold          10m      VtopRangeShortOfReplicas (a rolling restart of the range fits in it)
 #   no_leader_bridge             3m       VtopRangeShortOfReplicas (a gap without a leader does not start the 10m again)
 #   no_leader_hold               2m       VtopRangeWithoutLeader
@@ -630,6 +634,24 @@ groups:
           description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending"
 
+      # A replica whose storage refuses to write or read its log (#727). A
+      # leader in that state answers every request with an error and keeps its
+      # lease, so vtop_broker_lease_active stays 1 and no other rule fires. The
+      # series is 1 from the first refusal until the operation has worked
+      # again, not only at the scrape that met one, so a minute is enough to
+      # leave out a refusal that is over at once. `operation` stays in the
+      # alert: each asks for something else.
+      - alert: VtopRangeLogFailing
+        expr: |
+          max by (job, instance, topic, range, operation) (vtop_broker_log_failing) == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Replica {{ $labels.instance }} of range {{ $labels.range }} ({{ $labels.topic }}) has a failing log: {{ $labels.operation }}"
+          description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangelogfailing"
+
       # The cluster plane before its second failure (#727). A seven-day soak
       # lost one replica's epoch history at hour 5 (v0.12.1; a full disk
       # now makes a replica wait instead) and a second node at hour
@@ -686,6 +708,29 @@ groups:
           summary: "Follower {{ $labels.follower }} is disconnected from its leader"
           description: "The leader has not kept a replication stream to follower {{ $labels.follower }} for 2 minutes, or loses each one it opens, and the follower is not catching up, so the range runs with less redundancy than configured. If the follower's process is up, look in the leader's log for \"refused a catch-up append from this leader's log\", and compare the two nodes' vtop_broker_local_committed_offset. Rebuild nothing while vtop_broker_epoch_history_write_pending is 1 on the follower or on the leader: that node waits for its disk, so free space there and the stream comes back by itself. Otherwise a follower that refuses every append, or whose log stays longer than the leader's, does not recover until it is rebuilt with vtopctl node repair into a new, empty directory."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerdisconnected"
+
+      # A follower that falls further and further behind. The lab's Grafana rule
+      # "Follower lag growing" asks for a slope above zero; the lag of a healthy
+      # follower goes up and down with every batch, so half the time its slope
+      # is above zero too, and now and then for 15 minutes. This asks that the
+      # lowest lag of the last 5 minutes is above the highest of the 5 minutes
+      # that ended 10 minutes ago, which such noise does not do, and one jump
+      # does only for some minutes. A lag that keeps growing fires after about
+      # 20 minutes. Beside VtopFollowerDisconnected the cause is there; alone,
+      # the follower is connected and too slow.
+      - alert: VtopFollowerLagGrowing
+        expr: |
+          max by (namespace, follower) (
+            min_over_time(vtop_broker_follower_lag_records[5m])
+            > max_over_time(vtop_broker_follower_lag_records[5m] offset 10m)
+          )
+        for: 15m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Follower {{ $labels.follower }} falls further and further behind its leader"
+          description: "For 15 minutes the lag of this follower has kept rising, over every scrape and not only at a peak: it takes records more slowly than the range gets them, or not at all. It is not the copy you count on if another replica fails, and once retention removes what it still lacks it has to be rebuilt. Look at VtopFollowerDisconnected first; if that is quiet, the follower is connected and slow, so look at its disk and at the network to it."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfollowerlaggrowing"
 
       # A leader with no follower to spare: losing one more stops the range.
       # A write needs a majority of the replica set, the leader included, so

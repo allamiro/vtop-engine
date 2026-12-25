@@ -40,6 +40,7 @@ use prometheus::proto::MetricFamily;
 use prometheus::{IntGauge, IntGaugeVec, Opts};
 use std::sync::Arc;
 use uuid::Uuid;
+use vtop_broker::log_health::LogFailing;
 use vtop_broker::memory_budget::BudgetRejectReason;
 use vtop_broker::replication::{
     FollowerLink, InProcessFollower, NetworkedReplicaSet, ReplicaSet as _,
@@ -342,6 +343,35 @@ fn gauge(name: &str, help: &str) -> Result<IntGauge, String> {
 fn gauge_vec(name: &str, help: &str, labels: &[&str]) -> Result<IntGaugeVec, String> {
     IntGaugeVec::new(Opts::new(name, help), labels)
         .map_err(|error| format!("build {name}: {error}"))
+}
+
+/// One name, one help text and one label set for all three roles' collectors.
+fn log_failing_gauge() -> Result<IntGaugeVec, String> {
+    gauge_vec(
+        "broker_log_failing",
+        "1 while this replica's storage refuses the operation: \"append\" is a write to the \
+         log, back to 0 with the next record written; \"read\" is a read of the log, on a leader \
+         only; \"producer_epoch\" is the record of a new producer epoch, without which new \
+         producers are refused. A leader keeps its lease meanwhile (#727)",
+        &["topic", "range", "operation"],
+    )
+}
+
+fn set_log_failing(gauge: &IntGaugeVec, range: &[&str; 2], failing: LogFailing) {
+    for (operation, now) in [
+        ("append", Some(failing.append)),
+        ("read", failing.read),
+        ("producer_epoch", Some(failing.producer_epoch)),
+    ] {
+        let labels = [range[0], range[1], operation];
+        match now {
+            Some(now) => gauge.with_label_values(&labels).set(i64::from(now)),
+            // A follower serves no reads: a series left from when this
+            // replica led would never move again. An error only says that
+            // there is none.
+            None => drop(gauge.remove_label_values(&labels)),
+        }
+    }
 }
 
 /// The most consumer-group cursor series one metadata node exports. Each is
@@ -1097,6 +1127,7 @@ pub struct BrokerCollector {
     boundary_pending: IntGaugeVec,
     epoch_history_broken: IntGaugeVec,
     epoch_history_write_pending: IntGaugeVec,
+    log_failing: IntGaugeVec,
 
     follower_gauges: FollowerGauges,
     retention: RetentionGauges,
@@ -1191,6 +1222,7 @@ impl BrokerCollector {
                  and retries it by itself. Free space, then wait; it needs no repair (#727)",
                 &["topic", "range"],
             )?,
+            log_failing: log_failing_gauge()?,
             follower_gauges: FollowerGauges::new()?,
             retention: RetentionGauges::new()?,
             scrape: std::sync::Mutex::new(()),
@@ -1304,6 +1336,7 @@ impl BrokerCollector {
             &self.boundary_pending,
             &self.epoch_history_broken,
             &self.epoch_history_write_pending,
+            &self.log_failing,
             &self.meta_fencing_epoch,
             &self.lease_active,
             &self.group_commit_last_batch_records,
@@ -1362,6 +1395,7 @@ impl BrokerCollector {
         self.epoch_history_write_pending
             .with_label_values(&range)
             .set(i64::from(self.broker.epoch_history_write_pending()));
+        set_log_failing(&self.log_failing, &range, self.broker.log_failing());
         let held = self.broker.held_fencing_epoch();
         self.held_fencing_epoch
             .with_label_values(&range)
@@ -1520,6 +1554,7 @@ pub struct FollowerCollector {
     online: IntGaugeVec,
     epoch_history_broken: IntGaugeVec,
     epoch_history_write_pending: IntGaugeVec,
+    log_failing: IntGaugeVec,
     retention: RetentionGauges,
     /// Refresh and read-out under one lock, as in `CandidateCollector`: an
     /// overlapping scrape that read no retention snapshot must not reset the
@@ -1573,6 +1608,7 @@ impl FollowerCollector {
                  and retries it by itself. Free space, then wait; it needs no repair (#727)",
                 &["topic", "range"],
             )?,
+            log_failing: log_failing_gauge()?,
             retention: RetentionGauges::new()?,
             scrape: std::sync::Mutex::new(()),
         })
@@ -1587,6 +1623,7 @@ impl FollowerCollector {
             &self.online,
             &self.epoch_history_broken,
             &self.epoch_history_write_pending,
+            &self.log_failing,
         ];
         members.extend(self.retention.members());
         members
@@ -1621,6 +1658,7 @@ impl FollowerCollector {
         self.epoch_history_write_pending
             .with_label_values(&range)
             .set(i64::from(self.follower.epoch_history_write_pending()));
+        set_log_failing(&self.log_failing, &range, self.follower.log_failing());
         self.retention
             .refresh(&range, self.follower.retention_stats().snapshot());
         self.retention.refresh_log_start(
@@ -1709,6 +1747,12 @@ pub trait ReplicaObservation: Send + Sync {
     /// Whether a write to the replica's epoch history waits for the disk
     /// (#727), read as [`Self::epoch_history_broken`] is.
     fn epoch_history_write_pending(&self) -> Option<bool> {
+        None
+    }
+
+    /// What the replica's storage refuses now, read as
+    /// [`Self::epoch_history_broken`] is.
+    fn log_failing(&self) -> Option<LogFailing> {
         None
     }
 
@@ -1809,6 +1853,10 @@ impl ReplicaObservation for LocalBroker {
     fn epoch_history_write_pending(&self) -> Option<bool> {
         Some(Self::epoch_history_write_pending(self))
     }
+
+    fn log_failing(&self) -> Option<LogFailing> {
+        Some(Self::log_failing(self))
+    }
 }
 
 impl ReplicaObservation for InProcessFollower {
@@ -1846,6 +1894,10 @@ impl ReplicaObservation for InProcessFollower {
 
     fn epoch_history_write_pending(&self) -> Option<bool> {
         Some(Self::epoch_history_write_pending(self))
+    }
+
+    fn log_failing(&self) -> Option<LogFailing> {
+        Some(Self::log_failing(self))
     }
 }
 
@@ -1893,6 +1945,7 @@ pub struct CandidateCollector {
     epoch_history_broken: IntGaugeVec,
     follower_gauges: FollowerGauges,
     epoch_history_write_pending: IntGaugeVec,
+    log_failing: IntGaugeVec,
     retention: RetentionGauges,
     /// Serializes refresh-plus-collect (#411 review): the coherent-pair
     /// guarantee on `leading`/`lease_active` holds within one refresh, but
@@ -1975,6 +2028,7 @@ impl CandidateCollector {
                  and retries it by itself. Free space, then wait; it needs no repair (#727)",
                 &["topic", "range"],
             )?,
+            log_failing: log_failing_gauge()?,
             follower_gauges: FollowerGauges::new()?,
             retention: RetentionGauges::new()?,
             scrape: std::sync::Mutex::new(()),
@@ -1993,6 +2047,7 @@ impl CandidateCollector {
             &self.boundary_pending,
             &self.epoch_history_broken,
             &self.epoch_history_write_pending,
+            &self.log_failing,
         ];
         members.extend(self.follower_gauges.members());
         members.extend(self.retention.members());
@@ -2032,6 +2087,9 @@ impl CandidateCollector {
             self.epoch_history_write_pending
                 .with_label_values(&range)
                 .set(i64::from(pending));
+        }
+        if let Some(failing) = self.view.log_failing() {
+            set_log_failing(&self.log_failing, &range, failing);
         }
         // ONE observation of the role rather than an ownership question
         // followed by three answers, so a transition cannot land in the middle
@@ -4157,6 +4215,288 @@ mod tests {
         }
     }
 
+    /// `vtop_broker_log_failing` for `operation`, as a scrape has it.
+    fn log_failing_of(registry: &Registry, operation: &str) -> Option<i64> {
+        let series = format!(
+            r#"vtop_broker_log_failing{{operation="{operation}",range="00000000-0000-0000-0000-000000000007",topic="telemetry"}} "#
+        );
+        scrape(registry)
+            .lines()
+            .find_map(|line| line.strip_prefix(&series))
+            .map(|value| value.parse().unwrap())
+    }
+
+    /// What a replica keeps, on a disk each.
+    struct ReplicaDisks {
+        log: vtop_log::sim::SimStorage,
+        journal: vtop_log::sim::SimStorage,
+    }
+
+    impl ReplicaDisks {
+        fn new() -> Self {
+            let (log, journal) = Default::default();
+            let disks = Self { log, journal };
+            disks.log.create_dir_all(std::path::Path::new("/range"));
+            disks
+                .journal
+                .create_dir_all(std::path::Path::new("/journal"));
+            disks
+        }
+
+        fn segments(&self) -> vtop_log::SegmentSet {
+            let range = test_range();
+            vtop_log::SegmentSet::create_in(
+                &self.log.env(0xC4),
+                "/range",
+                vtop_log::SegmentDescriptor {
+                    segment_id: Uuid::from_u128(9),
+                    topic: range.topic,
+                    topic_epoch: range.topic_epoch,
+                    lineage: vtop_log::RangeLineage {
+                        range_id: range.range_id,
+                        generation: range.range_generation,
+                        key_range: vtop_log::KeyRange::full(),
+                        parents: Vec::new(),
+                    },
+                    base_offset: 0,
+                },
+                vtop_log::SegmentConfig::default(),
+            )
+            .unwrap()
+        }
+
+        fn epochs(&self) -> vtop_broker::ProducerEpochJournal {
+            vtop_broker::ProducerEpochJournal::open_in(&self.journal.env(0xC5), "/journal/epochs")
+                .unwrap()
+        }
+
+        fn leader(&self) -> Arc<LocalBroker> {
+            Arc::new(LocalBroker::new(self.segments(), self.epochs(), test_range(), 4).unwrap())
+        }
+    }
+
+    fn fill(disk: &vtop_log::sim::SimStorage) {
+        disk.set_fault(vtop_log::sim::FaultPlan::FailOpsFrom {
+            op: disk.op_count(),
+            kind: std::io::ErrorKind::StorageFull,
+        });
+    }
+
+    fn give_space(disk: &vtop_log::sim::SimStorage) {
+        disk.set_fault(vtop_log::sim::FaultPlan::None);
+    }
+
+    /// Whether the broker took a record of `producer`.
+    fn takes_a_record(broker: &LocalBroker, producer: u128, sequence: u64) -> bool {
+        let frame = vtop_protocol::WireFrame {
+            request_id: 1,
+            stream_id: 1,
+            message: vtop_protocol::Message::ProduceRequest(vtop_protocol::ProduceRequest {
+                range: test_range(),
+                fencing_epoch: 4,
+                producer_id: Uuid::from_u128(producer),
+                producer_epoch: 1,
+                first_sequence: sequence,
+                durability: vtop_protocol::Durability::LocalFsync,
+                records: vec![vtop_protocol::ProduceRecord {
+                    timestamp_millis: 0,
+                    key: Vec::new(),
+                    value: b"v".to_vec(),
+                }],
+            }),
+        };
+        let answer = broker.handle(vtop_protocol::Role::Producer, frame);
+        matches!(answer.message, vtop_protocol::Message::ProduceResponse(_))
+    }
+
+    /// Whether the broker served a read from its first offset.
+    fn serves_a_read(broker: &LocalBroker) -> bool {
+        let frame = vtop_protocol::WireFrame {
+            request_id: 1,
+            stream_id: 1,
+            message: vtop_protocol::Message::FetchRequest(vtop_protocol::FetchRequest {
+                range: test_range(),
+                fencing_epoch: 4,
+                start_offset: 0,
+                max_bytes: 1 << 20,
+                max_records: 10,
+            }),
+        };
+        let answer = broker.handle(vtop_protocol::Role::Consumer, frame);
+        matches!(answer.message, vtop_protocol::Message::FetchResponse(_))
+    }
+
+    /// A leader whose disk is full keeps its lease and refuses every write,
+    /// and every other series of it looks healthy (#727).
+    #[test]
+    fn a_leader_that_cannot_write_its_log_exports_it() {
+        let disks = ReplicaDisks::new();
+        let broker = disks.leader();
+        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
+        registry
+            .register(Box::new(
+                BrokerCollector::new(Arc::clone(&broker), None, Vec::new()).unwrap(),
+            ))
+            .unwrap();
+        assert!(takes_a_record(&broker, 1, 0));
+        for operation in ["append", "read", "producer_epoch"] {
+            assert_eq!(log_failing_of(&registry, operation), Some(0), "{operation}");
+        }
+
+        fill(&disks.log);
+        assert!(!takes_a_record(&broker, 1, 1), "the disk is full");
+        let text = scrape(&registry);
+        assert!(
+            text.contains(r#"vtop_broker_lease_active{range="00000000-0000-0000-0000-000000000007",topic="telemetry"} 1"#),
+            "{text}"
+        );
+        assert_eq!(
+            log_failing_of(&registry, "append"),
+            Some(1),
+            "a leader refuses every write and exports nothing about it"
+        );
+
+        give_space(&disks.log);
+        assert!(takes_a_record(&broker, 1, 1));
+        assert_eq!(log_failing_of(&registry, "append"), Some(0));
+    }
+
+    /// The consumer whose read failed, and the producer that was refused, may
+    /// never ask again. The node does, so both alerts clear by themselves.
+    #[tokio::test]
+    async fn a_leader_nobody_asks_again_clears_what_works_again() {
+        let disks = ReplicaDisks::new();
+        let broker = disks.leader();
+        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
+        registry
+            .register(Box::new(
+                BrokerCollector::new(Arc::clone(&broker), None, Vec::new()).unwrap(),
+            ))
+            .unwrap();
+        crate::data_node::tend_leader(&broker);
+        assert!(takes_a_record(&broker, 1, 0));
+
+        fill(&disks.log);
+        fill(&disks.journal);
+        assert!(!serves_a_read(&broker));
+        assert!(!takes_a_record(&broker, 2, 0));
+        assert_eq!(log_failing_of(&registry, "read"), Some(1));
+        assert_eq!(log_failing_of(&registry, "producer_epoch"), Some(1));
+
+        give_space(&disks.log);
+        give_space(&disks.journal);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        for operation in ["read", "producer_epoch"] {
+            while log_failing_of(&registry, operation) != Some(0) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the disk works again and an idle leader still exports a failing {operation}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+
+    #[test]
+    fn a_follower_that_cannot_write_its_log_exports_it() {
+        let disks = ReplicaDisks::new();
+        let follower = Arc::new(
+            InProcessFollower::new(
+                Uuid::from_u128(0xA2),
+                disks.segments(),
+                disks.epochs(),
+                test_range(),
+                4,
+                vtop_broker::MetaFencingEpoch::new(4),
+                vtop_broker::replication::ClusterCommittedOffset::new(0),
+            )
+            .unwrap(),
+        );
+        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
+        registry
+            .register(Box::new(
+                FollowerCollector::new(Arc::clone(&follower)).unwrap(),
+            ))
+            .unwrap();
+        assert_eq!(log_failing_of(&registry, "append"), Some(0));
+        assert_eq!(
+            log_failing_of(&registry, "read"),
+            None,
+            "a follower serves no reads"
+        );
+        fill(&disks.log);
+        follower
+            .apply_append(&vtop_protocol::ReplicaAppendRequest {
+                range: test_range(),
+                fencing_epoch: 4,
+                leader_node_id: Uuid::from_u128(0xA1),
+                expected_base_offset: 0,
+                producer_id: Uuid::from_u128(1),
+                producer_epoch: 1,
+                first_sequence: 0,
+                records: vec![vtop_protocol::ProduceRecord {
+                    timestamp_millis: 0,
+                    key: Vec::new(),
+                    value: b"v".to_vec(),
+                }],
+            })
+            .unwrap_err();
+        assert_eq!(log_failing_of(&registry, "append"), Some(1));
+    }
+
+    /// A candidate's series follow its role: between two roles the last
+    /// answer stands, and a follower takes away the reads the leader had.
+    #[test]
+    fn a_candidate_exports_the_failing_log_of_the_role_it_has() {
+        struct Role(std::sync::Mutex<Option<LogFailing>>);
+        impl ReplicaObservation for Role {
+            fn try_local_offsets(&self) -> Option<(u64, u64)> {
+                None
+            }
+            fn cluster_committed_offset(&self) -> Option<u64> {
+                None
+            }
+            fn try_meta_fencing_epoch(&self) -> Option<(u64, bool)> {
+                None
+            }
+            fn held_fencing_epoch(&self) -> u64 {
+                0
+            }
+            fn is_leading(&self) -> bool {
+                false
+            }
+            fn log_failing(&self) -> Option<LogFailing> {
+                *self.0.lock().unwrap()
+            }
+        }
+
+        let role = Arc::new(Role(std::sync::Mutex::new(Some(LogFailing {
+            append: true,
+            read: Some(true),
+            producer_epoch: false,
+        }))));
+        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
+        let view = Arc::clone(&role) as Arc<dyn ReplicaObservation>;
+        registry
+            .register(Box::new(
+                CandidateCollector::new(view, &test_range()).unwrap(),
+            ))
+            .unwrap();
+        let exported = || {
+            ["append", "read", "producer_epoch"]
+                .map(|operation| log_failing_of(&registry, operation))
+        };
+        assert_eq!(exported(), [Some(1), Some(1), Some(0)]);
+        *role.0.lock().unwrap() = None;
+        assert_eq!(exported(), [Some(1), Some(1), Some(0)]);
+        *role.0.lock().unwrap() = Some(LogFailing {
+            append: false,
+            read: None,
+            producer_epoch: false,
+        });
+        assert_eq!(exported(), [Some(0), None, Some(0)]);
+    }
+
     /// The one that matters most: after a steal, metadata's lease is live for
     /// the NEW holder. Exporting "a lease is active" would tell an operator
     /// this broker can take writes at the exact moment it started refusing
@@ -4379,10 +4719,20 @@ mod tests {
     fn every_node_label_is_from_a_bounded_set() {
         // "signal" (traces, metrics) labels the OpenTelemetry exporter's
         // own counters (#683); its "reason" is already here. "phase" has
-        // three values, the produce path's (#752).
-        const BOUNDED: [&str; 10] = [
-            "role", "node_id", "state", "reason", "scope", "topic", "range", "follower", "signal",
+        // three values, the produce path's (#752), and "operation" three, what
+        // a replica's storage can refuse (#727).
+        const BOUNDED: [&str; 11] = [
+            "role",
+            "node_id",
+            "state",
+            "reason",
+            "scope",
+            "topic",
+            "range",
+            "follower",
+            "signal",
             "phase",
+            "operation",
         ];
         let observability = NodeObservability::new("data", "abc").unwrap();
         let report = RecoveryReport {

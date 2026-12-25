@@ -3760,15 +3760,26 @@ enum Phase {
 /// How often a leader looks after what a range nobody writes to leaves undone.
 const TEND_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Look after what a write would settle, for as long as `broker` lives (#727):
-/// an epoch-history write the disk refused, and a boundary a v1 promotion may
-/// not show yet. A leader nobody writes to would stay refused, with its alert
-/// firing, long after there is room again or the other node is back. Two
+/// How often it tries a failed read of its log again, and a producer epoch the
+/// disk refused. Longer than [`TEND_INTERVAL`]: each try may write the whole
+/// producer epoch journal, or read as much as a consumer asked for, and the
+/// range waits meanwhile. After each try that fails the pause doubles, up to
+/// [`LOG_RECHECK_LONGEST`]: a damaged disk can take many seconds to say so.
+const LOG_RECHECK_INTERVAL: Duration = Duration::from_secs(10);
+const LOG_RECHECK_LONGEST: Duration = Duration::from_secs(300);
+
+/// Look after what a request would settle, for as long as `broker` lives
+/// (#727): an epoch-history write the disk refused, a read of the log that
+/// failed, a producer epoch the disk refused, and a boundary a v1 promotion may
+/// not show yet. A leader nobody asks would stay refused, with its alert
+/// firing, long after there is room again or the other node is back. A few
 /// atomic loads and an uncontended lock a second while nothing is owed. It
 /// holds the broker only for the try, so it keeps no demoted leader alive.
 pub(crate) fn tend_leader(broker: &Arc<LocalBroker>) {
     let broker = Arc::downgrade(broker);
     tokio::spawn(async move {
+        let mut log_rechecked: Option<std::time::Instant> = None;
+        let mut log_pause = LOG_RECHECK_INTERVAL;
         loop {
             tokio::time::sleep(TEND_INTERVAL).await;
             let Some(broker) = broker.upgrade() else {
@@ -3781,6 +3792,19 @@ pub(crate) fn tend_leader(broker: &Arc<LocalBroker>) {
                 // Still waiting, or the runtime is going down: either way the
                 // next round, if there is one, finds out.
                 let _ = retry.await;
+            }
+            let recheck_owed = || {
+                let failing = broker.log_failing();
+                failing.read == Some(true) || failing.producer_epoch
+            };
+            if !recheck_owed() {
+                log_pause = LOG_RECHECK_INTERVAL;
+            } else if log_rechecked.is_none_or(|at| at.elapsed() >= log_pause) {
+                let owed = Arc::clone(&broker);
+                // As above: the next round finds out.
+                let _ = tokio::task::spawn_blocking(move || owed.recheck_log()).await;
+                log_rechecked = Some(std::time::Instant::now());
+                log_pause = (log_pause * 2).min(LOG_RECHECK_LONGEST);
             }
             let range = broker.range().clone();
             let tend = move || broker.tend_inherited(std::time::Instant::now());
@@ -4461,6 +4485,14 @@ impl crate::observe::ReplicaObservation for SwitchingLocalView {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .and_then(|view| view.epoch_history_write_pending())
+    }
+
+    fn log_failing(&self) -> Option<vtop_broker::log_health::LogFailing> {
+        self.delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|view| view.log_failing())
     }
 
     /// ONE acquisition for the whole reading, which is the point of it
@@ -6189,6 +6221,14 @@ mod stream_wait_tests {
                 .map(str::to_owned)
                 .collect()
         };
+        // What the installed role answers about its own log, by operation.
+        let log_failing = |text: &str| -> Vec<String> {
+            text.lines()
+                .filter_map(|line| line.strip_prefix("vtop_broker_log_failing{operation=\""))
+                .filter_map(|line| line.split('"').next())
+                .map(str::to_owned)
+                .collect()
+        };
 
         assert_eq!(
             follower_series(&scrape()),
@@ -6230,6 +6270,11 @@ mod stream_wait_tests {
                     "{tenure}: {family} is exported as a rendered leader exports it:\n{text}"
                 );
             }
+            assert_eq!(
+                log_failing(&text),
+                ["append", "producer_epoch", "read"],
+                "{tenure}: a leading candidate says whether its log works:\n{text}"
+            );
 
             // Between roles, and then following another holder.
             view.clear();
@@ -6243,6 +6288,11 @@ mod stream_wait_tests {
                 follower_series(&scrape()),
                 Vec::<String>::new(),
                 "{tenure}, then lost: a following candidate has no followers"
+            );
+            assert_eq!(
+                log_failing(&scrape()),
+                ["append", "producer_epoch"],
+                "{tenure}, then lost: a following candidate serves no reads"
             );
             view.clear();
         }
