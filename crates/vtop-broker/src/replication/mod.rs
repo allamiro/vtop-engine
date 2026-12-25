@@ -769,7 +769,11 @@ impl InProcessFollower {
         // becomes visible, so an older leader stays fenced, and nothing is
         // appended under it until the journal has it. Every poll of the
         // lease watcher comes through here, so an idle replica retries too.
-        let advances = epoch > self.held_fencing_epoch.load(Ordering::SeqCst);
+        //
+        // A replica that started at `epoch` does not advance to it. Its history
+        // may still end before it: it is filed when the lease is first read.
+        let held = self.held_fencing_epoch.load(Ordering::SeqCst);
+        let advances = epoch > held || (epoch == held && self.history_ends_before(epoch));
         if advances || self.fencing_epoch_history_broken.write_pending() {
             let log = self.log_view();
             let mut guard = self
@@ -801,6 +805,18 @@ impl InProcessFollower {
             }
         }
         self.held_fencing_epoch.fetch_max(epoch, Ordering::SeqCst) < epoch
+    }
+
+    /// Whether a usable history names no epoch as new as `epoch`.
+    fn history_ends_before(&self, epoch: u64) -> bool {
+        let guard = self
+            .fencing_epoch_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !self.fencing_epoch_history_broken.is_broken()
+            && guard
+                .as_ref()
+                .is_some_and(|journal| journal.ends_before(epoch))
     }
 
     /// Where this replica's log stands, and whether a dispute it keeps still
@@ -1118,7 +1134,8 @@ impl InProcessFollower {
     ///
     /// Seeds the held epoch only when both the vector and the log are empty;
     /// see [`crate::LocalBroker::set_fencing_epoch_journal`] for why a replica
-    /// that already holds records must report "unknown" instead. Also completes
+    /// that already holds records must report "unknown" instead, and for the
+    /// epoch that was raised in the configuration. Also completes
     /// a truncation interrupted by a crash. What a full disk refuses here is
     /// owed, not fatal: the node starts and takes nothing until it is written
     /// (#727).
@@ -1131,6 +1148,7 @@ impl InProcessFollower {
         self.fencing_epoch_history_broken
             .attach(journal.break_marker(), &self.replica_name());
         let epoch = self.held_fencing_epoch.load(Ordering::SeqCst);
+        let served = self.meta_fencing_epoch.serves(epoch).then_some(epoch);
         let next_offset = self.next_offset();
         let reloaded = self.reload_kept_dispute(&mut journal, next_offset);
         // The history meets the log here, before anything reads or extends
@@ -1148,6 +1166,7 @@ impl InProcessFollower {
             &self.replica_name(),
             log,
             (next_offset == 0 && epoch > 0).then_some(epoch),
+            served,
         );
         // The next append finds out whether there is more to file.
         self.lineage_following.store(true, Ordering::SeqCst);

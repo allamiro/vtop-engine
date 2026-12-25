@@ -29,7 +29,9 @@
 //! The vector must survive the crash it exists to recover from. A replica that
 //! forgot which epoch wrote its tail would be back to comparing bare offsets
 //! at precisely the moment the answer matters, so entries are appended and
-//! fsynced before the epoch they describe is used.
+//! fsynced before the epoch they describe is used. That holds for an epoch a
+//! replica adopts and for one it starts at, which a range without a lease has
+//! from its configuration.
 //!
 //! # Whose epoch a follower's records carry (#640)
 //!
@@ -344,16 +346,24 @@ impl EpochHistoryHealth {
     /// extends it: cut what a crash left claiming records past the tail, file
     /// what a crash left unfiled, and record `first` as the epoch of an empty
     /// log with no history. What the disk refuses stays owed.
+    ///
+    /// `served` is an epoch the replica serves from here on without adopting
+    /// it, because it starts at it: one raised in the configuration. It is
+    /// recorded at the tail, as an adoption is, and before the replica takes a
+    /// record. A history that already names it, or a later one, stays as it
+    /// is, and so does an empty one over records and a broken one.
     pub(crate) fn open_journal(
         &self,
         journal: &mut FencingEpochJournal,
         replica: &ReplicaName<'_>,
         log: LogView,
         first: Option<u64>,
+        served: Option<u64>,
     ) {
         journal.attach(Arc::clone(&self.behind));
         journal.owe(Owed {
             first,
+            adopt: served.filter(|_| !self.broken.load(Ordering::SeqCst)),
             ..Owed::at(log.tail)
         });
         if let Err(error) = journal.catch_up(log) {
@@ -1320,6 +1330,13 @@ impl FencingEpochJournal {
         self.follow_held_leader_lineage(tail)?;
         self.record_adoption(epoch, tail)?;
         Ok(false)
+    }
+
+    /// Whether the newest epoch this history names is older than `epoch`: what
+    /// is written under `epoch` would be filed under that older one. `false`
+    /// for an empty history, which is unknown and stays so.
+    pub(crate) fn ends_before(&self, epoch: u64) -> bool {
+        self.entries.last().is_some_and(|last| last.epoch < epoch)
     }
 
     /// Record an epoch adoption, honoring what the journal already knows.

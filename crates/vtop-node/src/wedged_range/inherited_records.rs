@@ -243,13 +243,18 @@ impl Process {
     }
 
     fn follow(&self) {
+        self.follow_at(0);
+    }
+
+    /// With `epoch` in the configuration.
+    fn follow_at(&self, epoch: u64) {
         let mark = self.mark();
         let replica = InProcessFollower::new(
             node_id(self.node),
             self.log(),
             self.epochs(),
             range(),
-            0,
+            epoch,
             self.meta.clone(),
             ClusterCommittedOffset::new(mark.floor()),
         )
@@ -742,6 +747,101 @@ async fn an_acknowledged_record_survives(v2: bool, b_led: BLed) {
         );
     }
     written.expect("a majority is up");
+}
+
+/// A process of a range without a lease: `epoch` is in its configuration, and it
+/// starts at it. It stores `records` at the end of its log.
+fn without_a_lease(nodes: &Nodes, node: usize, epoch: u64, mark: u64, records: &[&str]) {
+    let process = Process {
+        node,
+        v2: nodes.v2,
+        env: nodes.cluster.disks[node].env(SEED),
+        meta: MetaFencingEpoch::new(epoch),
+        replicas: Arc::clone(&nodes.cluster.replicas),
+        records: Arc::clone(&nodes.records),
+        leading: Mutex::default(),
+        led: Arc::clone(&nodes.cluster.led),
+    };
+    process.follow_at(epoch);
+    let replica = nodes.cluster.replica(node);
+    for value in records {
+        let at = replica.next_offset();
+        let mut request = append(epoch, A, at);
+        // Each its own producer: a leader that never heard of the others.
+        request.producer_id = Uuid::from_u128(0xF00 + u128::from(epoch * 256 + at));
+        request.first_sequence = 0;
+        request.records[0].value = value.as_bytes().to_vec();
+        replica.apply_append(&request).expect("the log takes it");
+    }
+    replica
+        .observe_hwm(&CommittedHwmUpdate {
+            range: range(),
+            fencing_epoch: epoch,
+            committed_high_watermark: mark,
+        })
+        .expect("the mark of its leader");
+    drop(replica);
+    process.quiesce();
+}
+
+/// The range got its lease late. Before that its epoch came from the
+/// configuration, where it was raised once: A led at the first epoch and stored
+/// two records that reached nobody, then B led at the second one, and it and C
+/// stored two others there, which were acknowledged. With B down, C must not
+/// vote for A as if they held the same records.
+async fn an_epoch_raised_before_the_lease_counts_in_an_election(v2: bool) {
+    let _clock = virtual_clock::follow();
+    let mut nodes = Nodes::new(v2);
+    for node in [A, B, C] {
+        without_a_lease(&nodes, node, 1, 2, &["first", "second"]);
+    }
+    without_a_lease(&nodes, A, 1, 2, &["x", "y"]);
+    for node in [B, C] {
+        without_a_lease(&nodes, node, 2, 4, &["s", "t"]);
+    }
+    // The epochs of the lease go on above the configured ones.
+    let mut epoch = 0;
+    while epoch < 2 {
+        epoch = nodes.cluster.metadata.grant(node_id(B));
+        tokio::time::sleep(2 * CONFIG.lease_duration).await;
+    }
+
+    nodes.start(A);
+    nodes.start_voter(C);
+    let within = 8 * CONFIG.lease_duration;
+    if let Some(led) = nodes.cluster.leader_after(epoch, within).await {
+        tokio::time::sleep(SESSION).await;
+        let held = nodes.cluster.replica(C).epoch_starts();
+        panic!(
+            "LOST: {led:?} leads without \"s\" and \"t\", which were acknowledged. It shows \
+             {:?}, and C's history is {held:?}",
+            nodes.read(led).0
+        );
+    }
+    nodes.kill(C).await;
+    nodes.start(C);
+    nodes.start_voter(B);
+    let led = nodes.next_leader(None).await;
+    assert_eq!(led.node, C);
+    if v2 {
+        nodes.publish_the_marker(led).expect("a majority is up");
+    } else {
+        nodes
+            .produce(led, THIRD_PRODUCER, 0, "last")
+            .expect("a majority is up");
+    }
+    let (held, _) = nodes.read(led);
+    assert_eq!(held[..4], ["first", "second", "s", "t"], "{led:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_epoch_raised_before_the_lease_counts_in_an_election_v1() {
+    an_epoch_raised_before_the_lease_counts_in_an_election(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_epoch_raised_before_the_lease_counts_in_an_election_v2() {
+    an_epoch_raised_before_the_lease_counts_in_an_election(true).await;
 }
 
 #[tokio::test(start_paused = true)]
