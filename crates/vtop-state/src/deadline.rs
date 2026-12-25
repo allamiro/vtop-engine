@@ -247,6 +247,19 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn newest_object_uris(
+        &self,
+        under: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<String>, VtopError> {
+        self.within(
+            "newest_object_uris",
+            self.scan,
+            self.inner.newest_object_uris(under, limit),
+        )
+        .await
+    }
+
     async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
         self.within(
             "batches_by_ids",
@@ -575,6 +588,10 @@ mod tests {
         assert_expired(
             store.batch_ids_newest_first().await,
             "batch_ids_newest_first",
+        );
+        assert_expired(
+            store.newest_object_uris(None, 1).await,
+            "newest_object_uris",
         );
         assert_expired(store.batches_by_ids(&["b".into()]).await, "batches_by_ids");
         assert_expired(
