@@ -2324,6 +2324,34 @@ A patch release on `release/v0.12.x`, cut from v0.12.13 with three fixes for the
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.13 reads everything this release leaves behind. The faults are then back.
 
+## v0.12.15 — an archive disk that is not mounted, and what a follower acknowledges
+
+A patch release on `release/v0.12.x`, cut from v0.12.14 with two fixes: PR #1227 for the archive engine with the `localfs` backend, and PR #1222 for data nodes. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v01214-to-v01215).
+
+- **With `backend: localfs`: mount the archive's disk before the first start of this release.** The engine puts a file, `.vtop-archive`, into the bucket's directory and archives only where it finds that file. If an earlier release archived into the bare mount point, move those objects away from it first.
+- **With `backend: localfs`, an engine can refuse to start**, if none of the newest objects of its ledger is in its archive. That is right when the disk is not mounted. If the archive was moved or emptied on purpose, create the file by hand; the error says how.
+- **On a cluster, upgrade every data node.** A follower on an earlier release can still acknowledge a record that is not on its disk.
+
+**Fixes.**
+
+- **`localfs` does not archive into the empty mount point of a disk that is not mounted (PR #1227).** The engine created its directories there, verified the objects on the wrong disk and committed. With `delete_after_commit` it then deleted the source file, and the only copy was hidden or gone once the disk was back. While the file `.vtop-archive` is missing, each batch now fails, its source data stays, and it is archived when the disk is back. All sources. [A local archive on its own disk](configure/reference.md#a-local-archive-on-its-own-disk) has the rules and the cases that are not covered.
+- **A follower acknowledges only records it holds (PR #1222).** After a cut of its log that failed half-way, for a retry that it held at another offset, and for a new record below the start of its log, a follower could acknowledge a record that was not on its disk. The leader could then hold an acknowledged record alone. The follower now refuses such an append, and finishes a failed cut at its next request. A cut that failed while it deleted whole segments also left the node unable to answer for that range until a restart; that is fixed too.
+- **Evidence.** The tests of each fix on this line: the [archive disk](https://github.com/allamiro/vtop-engine/actions/runs/51818813876), with a real mount that is taken away under a running engine and put back, and the [follower](https://github.com/allamiro/vtop-engine/actions/runs/51803940848). They fail without the change.
+- **Not run:** this release on AWS, and a follower on a disk that really fails: its tests use a storage simulator.
+
+**Known open in v0.12.15.** These are not fixed in this release.
+
+- **A disk that is not mounted at the very first start of an engine** is not noticed, while its ledger has no committed object. Nor is a bare mount point that already holds objects of the ledger.
+- **The rest of the list for [v0.12.14](#v01214--a-copytruncate-copy-keeps-what-the-original-lost-and-zstd-topics-are-read) is unchanged**: a copy of a file that began again with the same bytes, a Kafka partition whose records cannot be decoded, and what that list takes over from v0.12.13.
+
+**Upgrading from v0.12.14.** Replace the binaries or the image, in any order. No config key, format, ledger schema, frame, default or feature level changes. New on disk is one small file in each `localfs` bucket directory, which earlier releases ignore. The image's `latest` tag moves to 0.12.15. From v0.12.13 or earlier, read the notes of every release in between first: v0.12.14 asks for a look at the log with `copytruncate` file sources, v0.12.13 for `vtopctl audit-coverage` before the upgrade with a Kafka source, v0.12.7 has a step that a PostgreSQL ledger needs before the first start, and until a range's leader runs v0.12.8 or later, repeated leader changes can lose an acknowledged record. The Helm chart is 0.7.22: nothing in it changed but the versions. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v01214-to-v01215).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.14.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.14 reads everything this release leaves behind. The faults are then back.
+
 ## v0.12.0 and beyond
 
 **Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
