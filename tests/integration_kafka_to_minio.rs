@@ -2469,7 +2469,7 @@ async fn a_topic_recreated_during_recovery_of_an_oversized_failed_range() {
     assert_eq!(counted, 1, "and counted once");
 }
 
-/// The ERROR lines of this thread, on which a `#[tokio::test]` runs all of its
+/// The log lines of this thread, on which a `#[tokio::test]` runs all of its
 /// tasks.
 #[derive(Clone, Default)]
 struct Errors(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -2487,12 +2487,17 @@ impl std::io::Write for Errors {
 impl Errors {
     /// Until the guard drops.
     fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        Self::capture_from(tracing::Level::ERROR)
+    }
+
+    /// Of `level` and above.
+    fn capture_from(level: tracing::Level) -> (Self, tracing::subscriber::DefaultGuard) {
         let errors = Self::default();
         let writer = errors.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_writer(move || writer.clone())
             .with_ansi(false)
-            .with_max_level(tracing::Level::ERROR)
+            .with_max_level(level)
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
         // An event another test reached first can be cached as wanted by nobody.
@@ -2506,6 +2511,71 @@ impl Errors {
         let lines = written.lines().filter(|line| line.contains(phrase));
         lines.map(str::to_owned).collect()
     }
+}
+
+/// Audit K6: a topic that was deleted, or that the engine may no longer
+/// describe, is only missing from the brokers' list, and no read fails. The
+/// next start names the ones the ledger knows, once, and says so when there is
+/// no topic at all.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_start_names_the_topics_of_its_ledger_that_are_not_listed() {
+    let (gone, gone_cleanup) = fresh_topic("not_listed", 5).await;
+    let (stays, stays_cleanup) = fresh_topic("still_listed", 5).await;
+    let both = format!("({gone}|{stays})");
+    let group = unique_group("not-listed");
+    let dir = tempfile::tempdir().unwrap();
+    let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+    let mut engine = engine_over(dir.path(), &both, &group, "earliest", &mock).await;
+    for pass in 0.. {
+        assert!(pass < 20, "precondition: both topics are archived");
+        through_warm_up!(
+            "a read pass",
+            engine
+                .process_once(vtop_core::types::SourceType::Kafka)
+                .await
+        );
+        if committed_kafka(&engine).await.len() == 2 {
+            break;
+        }
+    }
+    drop(engine);
+    drop(gone_cleanup);
+    wait_for_partitions_gone(&gone);
+
+    let not_listed = "that the brokers do not list";
+    let nothing = "no kafka topic to read";
+    {
+        let (lines, _guard) = Errors::capture_from(tracing::Level::WARN);
+        let mut engine = engine_over(dir.path(), &both, &group, "earliest", &mock).await;
+        for _ in 0..3 {
+            through_warm_up!(
+                "a read pass",
+                engine
+                    .process_once(vtop_core::types::SourceType::Kafka)
+                    .await
+            );
+        }
+        let said = lines.lines_with(not_listed);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(&gone), "{said:?}");
+        assert!(!said[0].contains(&stays), "{said:?}");
+        assert!(lines.lines_with(nothing).is_empty());
+    }
+    drop(stays_cleanup);
+    wait_for_partitions_gone(&stays);
+    let (lines, _guard) = Errors::capture_from(tracing::Level::WARN);
+    let mut engine = engine_over(dir.path(), &both, &group, "earliest", &mock).await;
+    engine
+        .process_once(vtop_core::types::SourceType::Kafka)
+        .await
+        .expect("nothing to read is not an error");
+    let said = lines.lines_with(not_listed);
+    assert!(
+        said.len() == 1 && said[0].contains(&gone) && said[0].contains(&stays),
+        "{said:?}"
+    );
+    assert_eq!(lines.lines_with(nothing).len(), 1);
 }
 
 /// The first batch of a partition fails, and the topic is recreated empty while
