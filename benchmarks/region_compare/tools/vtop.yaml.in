@@ -1,0 +1,43 @@
+# VTOP for the cross-region cell (#747). run.py fills the @...@ fields; config_sha256 is the hash of this text.
+# Every key is in docs/configure/reference.md.
+# telemetry: none to turn off. VTOP sends no usage reporting; OpenTelemetry export is off unless configured.
+engine:
+  name: region-compare
+  tenant: default
+  # A volume that outlives the process, so that a killed engine finds its ledger again.
+  state_store: "sqlite:///state/vtop.db"
+  work_dir: /state/work
+  # run.py counts committed batches and reads their times from the log.
+  log_level: info
+batching:
+  # One file, one batch, one object, as in link_compare.
+  max_records: 1
+  max_bytes: 33554432
+compression:
+  # The files do not compress, and the object is then the file byte for byte.
+  type: none
+checksum:
+  algorithm: sha256
+manifest:
+  # Signed manifests: scrub checks each one with the key, and the tamper cell with a wrong one.
+  write_version: "0.4"
+  mac:
+    active: region
+    keys:
+      - {id: region, env: VTOP_MANIFEST_MAC}
+sources:
+  file:
+    enabled: true
+    whole_file: true
+    paths:
+      - "/data/files/*.bin"
+upload:
+  backend: s3_native
+  bucket: "@BUCKET@"
+  prefix: "@PREFIX@"
+  region: "@REGION@"
+  # Nothing is plaintext: run.py refuses to start the engine unless this is true and the endpoint is https.
+  verify_tls: true
+  create_bucket: false
+  require_strong_verification: true
+@ENDPOINT@

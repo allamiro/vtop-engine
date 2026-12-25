@@ -1,0 +1,157 @@
+name: cross-region cell (VTOP over TLS)
+
+# The cross-region cell's harness (#747) on a GitHub-hosted runner, without AWS:
+# MinIO behind TLS with a certificate of a private authority made for the run,
+# 80 ms away. Correctness only; the times are not results.
+#
+# `lab`: every cell and every link once. `plants`: six planted faults, each of
+# which must be caught: a stored object altered before the check, a tamper cell
+# that alters nothing, a scrub that cannot read the store, an engine that
+# accepts a certificate it should not, a link that changes between its two
+# calibrations, and a kill that comes after the upload. A run that catches one
+# ends non-zero; `--assert-planted` then checks that it ended so for that reason.
+# The weekly run does both, on an engine built from the branch.
+#
+# NOTHING IS COMMITTED. The run directories are uploaded as an artifact. The real
+# regions are run from an AWS host: benchmarks/region_compare/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      plan:
+        description: "lab, plants, or all"
+        required: false
+        default: "lab"
+      release:
+        description: "a release tag to run its published image; empty builds the engine from the branch"
+        required: false
+        default: ""
+  schedule:
+    - cron: "43 4 * * 3"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: region-compare-${{ github.ref }}
+  cancel-in-progress: false
+
+# Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
+# workflow; why, and how to move the pin, is the note above `jobs:` in ci.yml.
+jobs:
+  run:
+    name: cross-region cell (${{ inputs.plan || 'all' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      PLAN: ${{ inputs.plan || 'all' }}
+      RELEASE: ${{ inputs.release }}
+    steps:
+      - name: The inputs name a plan and a release
+        run: |
+          case "${PLAN}" in
+            lab|plants|all) echo "plan: ${PLAN}" ;;
+            *) echo "::error::plan must be lab, plants or all, got '${PLAN}'"; exit 1 ;;
+          esac
+          if [ -n "${RELEASE}" ] && ! [[ "${RELEASE}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::'${RELEASE}' is not a release tag"; exit 1
+          fi
+
+      - name: The kernel provides the qdiscs that shape.sh installs
+        run: |
+          set -euo pipefail
+          mods=(sch_netem sch_tbf sch_ingress cls_u32 act_police)
+          if ! sudo modprobe -a "${mods[@]}"; then
+            sudo apt-get update -q
+            sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
+            sudo modprobe -a "${mods[@]}"
+          fi
+
+      # The harness reads the store back with its own client, as on the AWS host.
+      - name: Install boto3 for the system's Python
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q python3-boto3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: env.RELEASE == ''
+
+      - name: Fetch the release's tag
+        if: env.RELEASE != ''
+        run: git fetch --depth 1 origin "refs/tags/${RELEASE}:refs/tags/${RELEASE}"
+
+      - name: Name the engine image by what it is built from
+        if: env.RELEASE == ''
+        id: tree
+        working-directory: benchmarks
+        run: echo "tag=vtop-compare:$(python3 -c 'from compare_common import lab; print(lab.engine_tree())')" >> "$GITHUB_OUTPUT"
+
+      # Read-only use of the image job's cache entry: no cache of this
+      # workflow's own is written.
+      - name: Build the engine image
+        if: env.RELEASE == ''
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          tags: ${{ steps.tree.outputs.tag }}
+          load: true
+          cache-from: type=gha,scope=ci-image
+
+      - name: Build the lab's MinIO image
+        run: docker build -q -t vtop-minio:RELEASE.2025-09-07T16-13-09Z docker/minio
+
+      - name: Only TLS leaves through the gateway
+        if: env.PLAN != 'plants'
+        working-directory: benchmarks
+        run: |
+          python3 - <<'EOF'
+          import sys, tempfile
+          from region_compare import rig
+          r = rig.Rig('way-out', '', tempfile.mkdtemp(), False, 0)
+          def ends(url):
+              said = r._sh('wire', f'curl -sS -m 10 -o /dev/null {url} 2>&1; echo "exit $?"')
+              print(url, said.strip())
+              return said.strip().endswith('exit 0')
+          try:
+              r.down()
+              r.up()
+              answers = [ends(u) for u in ('https://github.com', 'http://github.com', 'http://169.254.169.254/')]
+          finally:
+              r.down()
+          sys.exit(answers != [True, False, False])
+          EOF
+
+      - name: Every cell and every link
+        if: env.PLAN != 'plants'
+        run: |
+          # Stopped after a minute and resumed, as a round on a host can be.
+          code=0
+          python3 benchmarks/region_compare/run.py --plan lab --no-disk-probe --run-id lab --budget-minutes 1 \
+            ${RELEASE:+--release "${RELEASE}"} || code=$?
+          if [ "${code}" != 3 ]; then echo "::error::the first part ended with ${code}, not 3 (rows remain)"; exit 1; fi
+          python3 benchmarks/region_compare/run.py --plan lab --resume lab ${RELEASE:+--release "${RELEASE}"}
+          python3 benchmarks/region_compare/run.py --check benchmarks/region_compare/results/lab
+
+      - name: The planted faults are caught
+        if: always() && env.PLAN != 'lab' && !cancelled()
+        run: |
+          failed=0
+          for plant in altered-object tamper-unseen scrub-blind checks-off shaper-changed late-kill; do
+            code=0
+            python3 benchmarks/region_compare/run.py --plan "plant-${plant}" --no-disk-probe --run-id "plant-${plant}" \
+              ${RELEASE:+--release "${RELEASE}"} || code=$?
+            echo "plant-${plant} ended with ${code}"
+            if [ "${code}" = 0 ]; then echo "::error::plant-${plant} passed"; failed=1; fi
+            python3 benchmarks/region_compare/run.py --assert-planted "benchmarks/region_compare/results/plant-${plant}" || failed=1
+          done
+          exit "${failed}"
+
+      - name: Upload the run directories
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: region-compare-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmarks/region_compare/results/
+          if-no-files-found: warn
+          retention-days: 14
