@@ -9,6 +9,7 @@ use crate::base::{
     SourceRetentionLoss,
 };
 use crate::stepped_over::Counted;
+use crate::unreadable::{from_the_group, is_partition_error, Change, Probe};
 use crate::warn_limit::WarnLimiter;
 use async_trait::async_trait;
 use rdkafka::config::ClientConfig;
@@ -261,6 +262,10 @@ pub fn build_client_config(cfg: &KafkaSourceConfig) -> Result<ClientConfig, Vtop
         cfg.auto_offset_reset.as_str()
     };
     cc.set("auto.offset.reset", reset);
+    // Off by default in librdkafka, on in Kafka's own client: without it a
+    // batch that was damaged on the broker's disk is archived as it is, and
+    // verified against its damaged copy.
+    cc.set("check.crcs", "true");
 
     if let Some(sp) = &cfg.security_protocol {
         cc.set("security.protocol", sp);
@@ -986,6 +991,97 @@ fn list_offsets_within(
     answers
 }
 
+/// How long one pass waits for the partitions it asks whether they can be read.
+/// The consumer is a new one: this includes its connections and logins.
+const PROBE_SHARE: Duration = Duration::from_secs(5);
+
+/// Ask each of `partitions` whether it can be read from its offset on. All at
+/// once, each on a queue of its own: on the one they share, an error names no
+/// partition. `consumer` asks for the group's offsets.
+fn probe_partitions(
+    cfg: &KafkaSourceConfig,
+    consumer: &BaseConsumer,
+    partitions: &[((String, i32), Offset)],
+) -> Result<Vec<Probe>, VtopError> {
+    let mut stored = TopicPartitionList::new();
+    for ((topic, partition), _) in partitions.iter().filter(|(_, at)| *at == Offset::Stored) {
+        stored.add_partition(topic, *partition);
+    }
+    let limit = Duration::from_secs(WATERMARK_TIMEOUT_SECONDS);
+    let group = match stored.count() {
+        0 => Ok(stored),
+        _ => consumer.committed_offsets(stored, limit),
+    };
+    let starts = partitions.iter().map(|((topic, partition), at)| {
+        if *at != Offset::Stored {
+            return Ok(*at);
+        }
+        let element = group.as_ref().ok();
+        let element = element.and_then(|group| group.find_partition(topic, *partition));
+        let element = element.ok_or(Probe::Silent)?;
+        from_the_group(element.error().map(|()| element.offset()))
+    });
+    let mut found = Vec::new();
+    let mut to_ask = Vec::new();
+    for ((key, _), start) in partitions.iter().zip(starts) {
+        found.push(start.as_ref().err().cloned());
+        to_ask.extend(start.ok().map(|at| (key.clone(), at)));
+    }
+    let mut answers = match to_ask.is_empty() {
+        true => Vec::new(),
+        false => first_answers(cfg, &to_ask)?,
+    }
+    .into_iter();
+    let found = found.into_iter();
+    let found = found.map(|known| known.or_else(|| answers.next()).unwrap_or(Probe::Silent));
+    Ok(found.collect())
+}
+
+/// What each of `partitions` gives first from its offset on.
+fn first_answers(
+    cfg: &KafkaSourceConfig,
+    partitions: &[((String, i32), Offset)],
+) -> Result<Vec<Probe>, VtopError> {
+    let failed = |e: KafkaError| VtopError::Source(e.to_string());
+    let mut config = build_client_config(cfg)?;
+    // So that one with no record waiting says so.
+    config.set("enable.partition.eof", "true");
+    // The queues are bounded one by one, and one answer is enough of each.
+    config.set("queued.min.messages", "1");
+    config.set("queued.max.messages.kbytes", "1");
+    // One of its own: the shared one keeps its assignment and its fetchers.
+    let consumer: BaseConsumer = config.create().map_err(failed)?;
+    let consumer = std::sync::Arc::new(consumer);
+    let mut all = TopicPartitionList::new();
+    for ((topic, partition), at) in partitions {
+        all.add_partition_offset(topic, *partition, *at)
+            .map_err(failed)?;
+    }
+    consumer.assign(&all).map_err(failed)?;
+    let queues: Vec<_> = partitions
+        .iter()
+        .map(|((topic, partition), _)| consumer.split_partition_queue(topic, *partition))
+        .collect();
+    let mut found = vec![Probe::Silent; partitions.len()];
+    let deadline = Instant::now() + PROBE_SHARE;
+    while found.contains(&Probe::Silent) && Instant::now() < deadline {
+        // Nothing of a partition comes here. It serves the client's events.
+        let _ = consumer.poll(Duration::from_millis(20));
+        for (queue, found) in queues.iter().zip(&mut found) {
+            if *found != Probe::Silent {
+                continue;
+            }
+            // Its first answer only: the client can go on behind the batch.
+            *found = match queue.as_ref().and_then(|queue| queue.poll(Duration::ZERO)) {
+                Some(Ok(_) | Err(KafkaError::PartitionEOF(_))) => Probe::Readable,
+                Some(Err(e)) if is_partition_error(&e) => Probe::Unreadable(e.to_string()),
+                Some(Err(_)) | None => Probe::Silent,
+            };
+        }
+    }
+    Ok(found)
+}
+
 /// Where the client stands in each assigned partition: past the last offset it
 /// has handled, a marker of a transaction included. No call to a broker.
 fn positions(consumer: &BaseConsumer) -> HashMap<(String, i32), i64> {
@@ -1701,6 +1797,8 @@ pub struct KafkaSource {
     /// first record. `delivered` counts from then on. `None`: the group has no
     /// offset there. No entry: the coordinator has not said.
     stored_at: HashMap<(String, i32), Option<i64>>,
+    /// Partitions that cannot be read, left out of the assignment.
+    unreadable: crate::unreadable::Unreadable,
     /// The partitions a record of which has come since the start.
     seen: HashSet<(String, i32)>,
     /// Retention loss observed but not yet delivered, per topic (#361). The
@@ -1895,6 +1993,7 @@ impl KafkaSource {
             begun_over: HashMap::new(),
             past_markers: HashMap::new(),
             stored_at: HashMap::new(),
+            unreadable: Default::default(),
             seen: HashSet::new(),
             pending_lost: BTreeMap::new(),
             said_not_kept: HashMap::new(),
@@ -1980,7 +2079,11 @@ impl KafkaSource {
         // no cursor, rather than one per partition.
         let mut next: HashMap<(String, i32), i64> = HashMap::new();
         let mut unread = Vec::new();
-        for key in &self.assigned {
+        // One that cannot be read is left out, and its log is cut like any
+        // other.
+        let mut looked_at = self.assigned.clone();
+        looked_at.extend(self.unreadable.left_out().cloned());
+        for key in &looked_at {
             match self.next_to_read(key) {
                 Some(at) => {
                     next.insert(key.clone(), at);
@@ -2005,7 +2108,7 @@ impl KafkaSource {
         };
         // Each leader is asked once for all of its partitions, and one that
         // does not answer holds the pass up for its share of the time only.
-        let assigned = self.assigned.clone();
+        let assigned = looked_at;
         let mut lows = list_offsets_by_leader(consumer, &assigned, Offset::Beginning, |_| None);
         let answered: Vec<((String, i32), i64)> = assigned
             .iter()
@@ -2092,6 +2195,68 @@ impl KafkaSource {
         }
     }
 
+    /// Take the partitions that cannot be read out of what this pass reads
+    /// ([`crate::unreadable`]), and look for the one an error came from.
+    fn leave_out_unreadable(&mut self, desired: &mut Vec<(String, i32, Offset)>) {
+        if self.unreadable.is_empty() {
+            return;
+        }
+        let wanted: BTreeMap<(String, i32), Offset> = desired
+            .iter()
+            .map(|(topic, p, at)| ((topic.clone(), *p), *at))
+            .collect();
+        self.unreadable.wanted(&wanted);
+        let to_try = self.unreadable.to_try(Instant::now()).into_iter();
+        let to_try: Vec<((String, i32), Offset)> = to_try
+            .filter_map(|key| wanted.get(&key).map(|at| (key.clone(), *at)))
+            .collect();
+        let probes = match (to_try.is_empty(), &self.consumer) {
+            (false, Some(consumer)) => probe_partitions(&self.cfg, consumer, &to_try)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not ask which kafka partition cannot be read");
+                    vec![Probe::Silent; to_try.len()]
+                }),
+            _ => vec![Probe::Silent; to_try.len()],
+        };
+        let now = Instant::now();
+        for ((key, at), probe) in to_try.into_iter().zip(probes) {
+            match self.unreadable.tried(&key, at, probe, now) {
+                Change::None => {}
+                Change::BackIn => tracing::info!(
+                    topic = %key.0,
+                    partition = key.1,
+                    offset = ?at,
+                    "a kafka partition that could not be read can be read again"
+                ),
+                Change::NoAnswer => tracing::warn!(
+                    topic = %key.0,
+                    partition = key.1,
+                    offset = ?at,
+                    "a kafka partition did not say whether it can be read, after an error that \
+                     may be its own. It is read as before, and asked again after the next such \
+                     error. Check its leader if this repeats"
+                ),
+                Change::LeftOut { error, say } => {
+                    count_partition_event("unreadable");
+                    if say {
+                        tracing::error!(
+                            topic = %key.0,
+                            partition = key.1,
+                            offset = ?at,
+                            error,
+                            "a kafka partition cannot be read from this offset on. It is left out \
+                             and tried again every minute, and every other partition is read. \
+                             Nothing in it is skipped, so nothing behind the offset is archived \
+                             until this is repaired, and the topic's retention goes on: see \
+                             VtopKafkaPartitionUnreadable in the runbooks"
+                        );
+                    }
+                }
+            }
+        }
+        desired.retain(|(topic, p, _)| !self.unreadable.leaves_out(&(topic.clone(), *p)));
+    }
+
     /// Where this process has read `key` to: past the last record, and past a
     /// marker of a transaction behind it.
     fn read_to(&self, key: &(String, i32)) -> Option<i64> {
@@ -2109,9 +2274,12 @@ impl KafkaSource {
 
     /// [`Self::next_to_read`], without the markers behind it.
     fn position_of_record(&self, key: &(String, i32)) -> Option<i64> {
-        let delivered = self.delivered.get(key);
+        let delivered = self.delivered.get(key).copied();
+        // Not assigned, so it delivers nothing. The group's offset can be one
+        // from long ago.
+        let left_out_at = || self.unreadable.left_out_at(key);
         let stored_at = || self.stored_at.get(key).copied().flatten();
-        delivered.copied().or_else(stored_at)
+        delivered.or_else(left_out_at).or_else(stored_at)
     }
 
     /// Count and say what retention removed between `position`, the next
@@ -2427,8 +2595,9 @@ impl KafkaSource {
     /// The partitions that are not read yet, as `topic[partition]`: where to
     /// start in them is not known, or whether their topic is still the one a
     /// range handed back was read from. A recreated topic whose partitions are
-    /// not listed yet is named alone. Finding no records says nothing about
-    /// any of them.
+    /// not listed yet is named alone. One that cannot be read is named, and so
+    /// are all that are asked whether they can, after an error that is one of
+    /// theirs. Finding no records says nothing about any of them.
     pub fn partitions_waiting(&self) -> Vec<String> {
         let ranges = self.handed_back.iter();
         let mut waiting: BTreeSet<(&str, Option<i32>)> = ranges
@@ -2437,11 +2606,19 @@ impl KafkaSource {
             .collect();
         let not_started = self.not_started.iter();
         waiting.extend(not_started.map(|(topic, partition)| (topic.as_str(), *partition)));
+        let suspects = self.unreadable.suspects();
+        waiting.extend(suspects.map(|(topic, partition)| (topic.as_str(), Some(*partition))));
         let name = |(topic, partition): (&str, Option<i32>)| match partition {
             Some(partition) => format!("{topic}[{partition}]"),
             None => topic.to_owned(),
         };
         waiting.into_iter().map(name).collect()
+    }
+
+    /// In how long a pass asks which partition gave an error. `None` if there is
+    /// nothing to ask.
+    pub fn next_search(&self) -> Option<Duration> {
+        self.unreadable.next_search(Instant::now())
     }
 
     /// Remember which of the partitions `listed` for `sources` are not in
@@ -2792,6 +2969,7 @@ impl KafkaSource {
         self.past_markers.retain(|key, _| other(key));
         self.stored_at.retain(|key, _| other(key));
         self.seen.retain(other);
+        self.unreadable.retain(other);
         self.stored_since.retain(|key, _| other(key));
         self.pin_deferred.retain(|key, _| other(key));
         self.has_commit.retain(|key| other(key));
@@ -4591,6 +4769,8 @@ impl KafkaSource {
         self.stored_at
             .retain(|(topic, _), _| live.contains(topic.as_str()));
         self.seen.retain(|(topic, _)| live.contains(topic.as_str()));
+        self.unreadable
+            .retain(|(topic, _)| live.contains(topic.as_str()));
     }
 
     /// Partition ids for `topic`, served from cache when fresh.
@@ -4689,6 +4869,9 @@ struct PollPass {
     messages: usize,
     /// Transport error events drained from the queue and passed over.
     transport_errors: usize,
+    /// The error of one partition that ended the pass after some messages.
+    /// The queue keeps the order, so what came before it can be kept.
+    stopped_by: Option<KafkaError>,
 }
 
 /// Why one pass's poll loop failed the pass.
@@ -4750,8 +4933,10 @@ fn is_transport_error(error: &KafkaError) -> bool {
 /// polls on, so a backlog queued during an outage is drained within one pass
 /// (bounded by `deadline`) instead of one event per pass. The pass still
 /// fails if it drained transport errors and was handed no message, so an
-/// outage that has not ended is reported as before. Any other error, fatal
-/// or not, ends the pass at once, as it always did.
+/// outage that has not ended is reported as before. An error of one partition's
+/// data ends the pass, and what came before it is kept: nothing may be read
+/// after it, because librdkafka can go on behind the damaged batch. Any other
+/// error, fatal or not, fails the pass at once.
 fn poll_pass<M>(
     mut poll: impl FnMut(Duration) -> Option<KafkaResult<M>>,
     deadline: Instant,
@@ -4771,6 +4956,10 @@ fn poll_pass<M>(
             Some(Err(error)) if is_transport_error(&error) => {
                 seen.transport_errors += 1;
                 last_transport_error = Some(error);
+            }
+            Some(Err(error)) if seen.messages > 0 && is_partition_error(&error) => {
+                seen.stopped_by = Some(error);
+                break;
             }
             Some(Err(error)) => {
                 return Err(PollPassError::Poll {
@@ -5497,6 +5686,8 @@ impl SourceAdapter for KafkaSource {
         }
         self.partitions
             .initial_pass_done(sources.iter().map(|s| s.source_name.as_str()));
+        self.leave_out_unreadable(&mut desired);
+        assignment_set.retain(|key| !self.unreadable.leaves_out(key));
         assignment_set.sort();
         // Time spent resolving metadata is FAILED time when any topic errored:
         // a broker that times out metadata fetches is exactly the wait
@@ -5562,6 +5753,14 @@ impl SourceAdapter for KafkaSource {
         // and blocking `max_wait` on an empty assignment would turn an idle
         // adapter into a fixed per-cycle stall.
         if assignment_set.is_empty() {
+            // Those left out because they cannot be read are looked at here
+            // too: their logs are cut like any other.
+            if self.unreadable.left_out().next().is_some() {
+                self.report_retention_gaps();
+            }
+            // So is what a read stepped over before that. It can wait for an
+            // answer, and no other pass would ask while nothing is assigned.
+            self.settle_steps();
             let elapsed = started.elapsed().as_millis() as u64;
             return Ok(AdapterReadReport {
                 outcomes: source_errors
@@ -5578,8 +5777,8 @@ impl SourceAdapter for KafkaSource {
                 productive_ms: 0,
                 empty_ms: elapsed.saturating_sub(meta_failed_ms),
                 failed_ms: meta_failed_ms,
-                // The retention check has not run on this path — nothing is
-                // assigned, so there is no cursor a watermark could have
+                // Mostly the retention check has not run on this path: nothing
+                // is assigned, so there is no cursor a watermark could have
                 // passed. But this IS a successful report, and loss a
                 // PREVIOUS pass observed and failed to deliver must not wait
                 // for a pass that polls: if the indebted topic was deleted,
@@ -5885,6 +6084,28 @@ impl SourceAdapter for KafkaSource {
         };
         for ((idx, what), at) in not_kept {
             self.say_not_kept(&sources[idx].source_name, what, at);
+        }
+        let of_a_partition = match &polled {
+            Ok(pass) => pass.stopped_by.clone(),
+            Err(PollPassError::Poll { error, .. }) if is_partition_error(error) => {
+                Some(error.clone())
+            }
+            Err(_) => None,
+        };
+        if let Some(error) = of_a_partition {
+            // The client can stand behind the batch it did not hand over. The
+            // next pass begins at our own positions.
+            must_reassign = true;
+            let now = Instant::now();
+            self.unreadable.suspect(&self.assigned, now);
+            if let Some(suppressed) = self.warnings.allow("unreadable", now) {
+                tracing::warn!(
+                    %error,
+                    suppressed,
+                    "a kafka partition gave an error in place of its next record, and the client \
+                     library does not say which. The next pass asks each of them"
+                );
+            }
         }
         match polled {
             Ok(PollPass {
@@ -6653,7 +6874,8 @@ mod tests {
             pass,
             PollPass {
                 messages: 3,
-                transport_errors: 392
+                transport_errors: 392,
+                stopped_by: None,
             }
         );
         // Every queued event, and the empty poll that ended the pass.
@@ -6714,6 +6936,34 @@ mod tests {
                     ..
                 }
             ));
+        }
+    }
+
+    /// Audit K8: one batch that cannot be read threw away what the pass had read
+    /// of every topic. What came before it is kept, and nothing after it is
+    /// taken: the client can go on behind the batch.
+    #[test]
+    fn an_error_of_one_partition_ends_the_pass_and_keeps_what_came_before_it() {
+        for code in [
+            RDKafkaErrorCode::BadMessage,
+            RDKafkaErrorCode::BadCompression,
+            RDKafkaErrorCode::NotImplemented,
+            RDKafkaErrorCode::AutoOffsetReset,
+        ] {
+            let error = || Err(KafkaError::MessageConsumption(code));
+            let (poll, polls) = queue(vec![Ok(7), error(), Ok(9)]);
+            let mut read = Vec::new();
+            let pass = poll_pass(poll, Instant::now() + PASS, |offset| {
+                read.push(offset);
+                Ok(false)
+            })
+            .expect("what came before is kept");
+            assert_eq!((read, polls.get()), (vec![7], 2), "{code:?}");
+            assert_eq!(pass.stopped_by, error().err(), "{code:?}");
+
+            let (poll, _) = queue(vec![error(), Ok(9)]);
+            poll_pass(poll, Instant::now() + PASS, |_| Ok(false))
+                .expect_err("nothing was read, and that is said");
         }
     }
 
@@ -9460,6 +9710,26 @@ mod tests {
         assert_eq!(src.pending_lost, BTreeMap::from([("t".to_owned(), 21)]));
     }
 
+    /// Audit K8: a partition that is left out is not assigned any more, so
+    /// nothing of it is delivered. What the group had at the start says nothing
+    /// about how far it was read.
+    #[test]
+    fn a_partition_left_out_stands_where_it_was_left_out() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let key = tp("t", 0);
+        src.stored_at.insert(key.clone(), Some(0));
+        let now = Instant::now();
+        src.unreadable.suspect(std::slice::from_ref(&key), now);
+        let broken = Probe::Unreadable("Bad message format".into());
+        src.unreadable
+            .tried(&key, Offset::Offset(1_000), broken, now);
+        assert_eq!(src.next_to_read(&key), Some(1_000));
+        // Behind its last record is a marker that was read past.
+        src.past_markers.insert(key.clone(), (1_000, 1_001));
+        assert_eq!(src.next_to_read(&key), Some(1_001));
+        assert_eq!(src.read_to(&key), None, "not by this assignment");
+    }
+
     /// The ledger ends at the last record, so after a restart the marker
     /// behind it looks like one record that retention took. Said, not counted.
     /// Once the process has read the partition it knows what was there.
@@ -9543,6 +9813,7 @@ mod tests {
             c.auto_offset_reset = policy.into();
             let cc = build_client_config(&c).unwrap();
             assert_eq!(cc.get("auto.offset.reset"), Some(client), "{policy}");
+            assert_eq!(cc.get("check.crcs"), Some("true"), "{policy}");
         }
     }
 
@@ -10664,6 +10935,58 @@ mod tests {
         src.commit_starts();
         let held = src.group_offsets(&[tp("t", 0)]).unwrap();
         assert_eq!(held[&tp("t", 0)], a_start(5, None));
+    }
+
+    /// Audit K8, with answers of a broker: an error that passes ends one pass.
+    /// No partition is left out for it, and every record is read once.
+    #[tokio::test]
+    async fn a_passing_error_of_a_fetch_leaves_no_partition_out() {
+        use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+        let mut broker = UnderLatest::new();
+        broker.cfg.auto_offset_reset = "earliest".into();
+        broker.cluster.request_errors(
+            RDKafkaApiKey::Fetch,
+            &[RDKafkaRespErr::RD_KAFKA_RESP_ERR_INVALID_MSG],
+        );
+        let mut src = broker.source(Some("inc-1"));
+        let topic = DiscoveredSource {
+            source_type: SourceType::Kafka,
+            source_name: "t".into(),
+            format: TelemetryFormat::Raw,
+        };
+        let mut read = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while read.len() < 10 && Instant::now() < deadline {
+            let wait = Duration::from_secs(1);
+            let topics = std::slice::from_ref(&topic);
+            let pass = src.read_all_batch_candidates(topics, 1000, 1 << 20, wait);
+            // The pass that gets the error fails.
+            let outcomes = pass
+                .await
+                .map_or_else(|_| Vec::new(), |report| report.outcomes);
+            for batch in outcomes
+                .into_iter()
+                .flat_map(|o| o.result.unwrap_or_default())
+            {
+                if let ProgressMarker::Kafka {
+                    partition,
+                    start_offset,
+                    end_offset,
+                    ..
+                } = batch.progress_end
+                {
+                    read.extend((start_offset..=end_offset).map(|at| (partition, at)));
+                }
+            }
+            assert!([0, 1]
+                .iter()
+                .all(|p| !src.unreadable.leaves_out(&tp("t", *p))));
+        }
+        read.sort_unstable();
+        let all: Vec<(i32, i64)> = (0..2).flat_map(|p| (0..5).map(move |at| (p, at))).collect();
+        assert_eq!(read, all);
+        let said = src.warnings.allow("unreadable", Instant::now());
+        assert!(said.is_none(), "the error did come");
     }
 
     /// `earliest` finds the beginning of the log at every start: nothing is

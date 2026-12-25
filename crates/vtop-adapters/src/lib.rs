@@ -22,6 +22,8 @@ pub mod syslog_spool_source;
 mod test_logs;
 #[cfg(feature = "kafka")]
 mod topics;
+#[cfg(feature = "kafka")]
+mod unreadable;
 pub mod warn_limit;
 mod write_lease;
 

@@ -22,7 +22,9 @@ on:
     paths:
       - '.github/workflows/kafka-recreated-topic.yml'
       - 'scripts/kafka-recreated-topic.sh'
+      - 'scripts/kafka-damaged-batch.sh'
       - 'crates/vtop-adapters/src/kafka_*.rs'
+      - 'crates/vtop-adapters/src/unreadable.rs'
   workflow_dispatch:
 
 concurrency:
@@ -122,6 +124,9 @@ jobs:
           RECREATED_STORE: ${{ matrix.store }}
           RECREATED_PG_CONTAINER: ${{ job.services.postgres.id }}
         run: bash scripts/kafka-recreated-topic.sh target/debug/vtopctl
+      - name: Damage one batch on the broker's disk
+        if: matrix.store == 'localfs'
+        run: bash scripts/kafka-damaged-batch.sh target/debug/vtopctl
       - name: Broker log
         if: failure()
         run: bash scripts/kafka-broker.sh logs 2>&1 | tail -n 300
@@ -133,6 +138,7 @@ jobs:
           path: |
             recreated-topic/**/*.log
             recreated-topic/**/*.txt
+            damaged-batch/**/*.log
       - name: Stop the broker
         if: always()
         run: bash scripts/kafka-broker.sh down
