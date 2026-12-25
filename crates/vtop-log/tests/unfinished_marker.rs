@@ -258,6 +258,37 @@ fn a_retention_is_finished_before_the_range_opens() {
     }
 }
 
+/// The write of the marker can have failed at its last step, the sync of the
+/// directory. The marker reads back then, and a power loss can take it. So it is
+/// synced before the first file goes: a range with half of its files deleted
+/// and no marker does not open again.
+#[test]
+fn a_marker_is_on_the_disk_before_a_file_it_names_is_deleted() {
+    type Change = fn(&mut SegmentSet);
+    let changes: [(&str, Change); 2] = [(TRUNCATE_MARKER, cut), (RETENTION_MARKER, reclaim)];
+    for v2 in [false, true] {
+        for (marker, change) in changes {
+            let mut deleted = 0;
+            for disk in interrupted(v2, marker, change) {
+                let sim = SimStorage::new();
+                sim.restore(&disk);
+                SegmentSet::open_in(&sim.env(3), ROOT).unwrap().unwrap();
+                let trace = sim.trace();
+                let first = |kind| trace.iter().position(|entry| entry.kind == kind);
+                let removed = first(TraceKind::RemoveFile).expect("the marker goes at least");
+                deleted += u32::from(trace[removed].path != path(marker));
+                let synced = first(TraceKind::SyncDir);
+                assert!(
+                    synced.is_some_and(|synced| synced < removed),
+                    "NOT SYNCED: {marker}, v2={v2}: {:?}",
+                    trace[removed]
+                );
+            }
+            assert!(deleted > 0, "no case deletes a file of {marker}, v2={v2}");
+        }
+    }
+}
+
 /// The disk gives other bytes for the marker the first time it is read, and
 /// the right ones after that. The first read makes it damaged, so the cut is
 /// not finished; the range must not open for that.

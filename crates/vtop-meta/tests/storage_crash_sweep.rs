@@ -376,3 +376,98 @@ fn sweep_torn_write_at_every_byte_of_every_write_recovers_a_synced_prefix() {
         }
     }
 }
+
+/// What a node answers from once its store is open: the vote it cast, and the
+/// entries it holds.
+fn answers(storage: &MetaStorage) -> (HardState, Vec<MetaLogEntry>) {
+    let log = storage.log();
+    let held = match (log.first_index(), log.last_index()) {
+        (Some(first), Some(last)) => log.read_range(first, last + 1).unwrap(),
+        _ => Vec::new(),
+    };
+    (*storage.hard_state(), held)
+}
+
+fn power_loss(sim: &SimStorage) {
+    sim.crash();
+    sim.reboot();
+}
+
+/// A storage error at every operation, once or from there on, and then the
+/// process starts again without a power loss. What the error left behind reads
+/// back. The node votes and acknowledges by it, so a later power loss must not
+/// take it: not the vote whose directory fsync failed, and not an entry whose
+/// fsync failed and that could not be cut out again.
+#[test]
+fn what_a_restarted_node_answers_from_survives_a_power_loss() {
+    let kind = std::io::ErrorKind::StorageFull;
+    let mut unacknowledged = 0;
+    for loses_writes in [false, true] {
+        for op in 0..clean_run().len() as u64 {
+            for fault in [
+                FaultPlan::FailOp { op, kind },
+                FaultPlan::FailOpsFrom { op, kind },
+            ] {
+                let context = format!("{fault:?} loses_writes={loses_writes}");
+                let sim = SimStorage::new();
+                sim.create_dir_all(Path::new(ROOT));
+                sim.set_failed_sync_loses_writes(loses_writes);
+                let env = sim.env(SEED);
+                sim.set_fault(fault);
+                let progress = run_workload(&env);
+                sim.set_fault(FaultPlan::None);
+                let open = || {
+                    MetaStorage::open_with(&env, ROOT, cluster_id(), config())
+                        .unwrap_or_else(|error| panic!("does not open ({context}): {error}"))
+                };
+                let said = answers(&open());
+                unacknowledged += u32::from(!progress.vote && said.0 == saved_vote());
+                power_loss(&sim);
+                assert_eq!(answers(&open()), said, "LOST: {context}");
+            }
+        }
+    }
+    assert!(unacknowledged > 0, "no case found a vote that was refused");
+}
+
+/// The open writes the tail chunk again. A power loss anywhere in that takes
+/// nothing that was acknowledged.
+#[test]
+fn a_power_loss_while_the_store_opens_loses_nothing() {
+    let filled = || {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new(ROOT));
+        let env = sim.env(SEED);
+        let mut storage = MetaStorage::open_with(&env, ROOT, cluster_id(), config()).unwrap();
+        storage.save_hard_state(saved_vote()).unwrap();
+        storage.append(&first_batch()).unwrap();
+        let said = answers(&storage);
+        drop(storage);
+        power_loss(&sim);
+        let first_op = sim.op_count();
+        (sim, env, said, first_op)
+    };
+    let open = |env: &Env| MetaStorage::open_with(env, ROOT, cluster_id(), config());
+    let (sim, env, said, first_op) = filled();
+    let opened = open(&env).unwrap();
+    let opening: Vec<_> = sim.trace().split_off(first_op as usize);
+    assert_eq!(answers(&opened), said);
+    assert!(opening.iter().any(|e| e.kind == TraceKind::HandleWrite));
+    for entry in opening {
+        let op = entry.index;
+        let mut faults = vec![FaultPlan::CrashBefore(op)];
+        if entry.kind == TraceKind::HandleWrite {
+            faults.extend(
+                (0..=entry.len as usize)
+                    .map(|byte_cut| FaultPlan::CrashDuringWrite { op, byte_cut }),
+            );
+        }
+        for fault in faults {
+            let (sim, env, said, _) = filled();
+            sim.set_fault(fault);
+            assert!(open(&env).is_err(), "{fault:?}");
+            sim.reboot();
+            assert_eq!(answers(&open(&env).unwrap()), said, "LOST: {fault:?}");
+        }
+    }
+}

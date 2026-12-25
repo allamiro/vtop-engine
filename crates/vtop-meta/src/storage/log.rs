@@ -14,15 +14,12 @@
 //! prefix of real frames, so nothing outside that policy can be crash
 //! fallout.
 //!
-//! What an open log holds is on the disk (#727): the open syncs the tail
-//! chunk and the directory, and an append that fails cuts its entries back
-//! out. One case is left. When an fsync fails (an I/O error, or space that a
-//! network or thin-provisioned volume promised and does not have) and the
-//! entries are not cut out either - the cut fails too, or the process that
-//! wrote them is v0.12.2 or older - a restart without a reboot reads them
-//! from the page cache, and its fsync can succeed without writing them. A
-//! power loss after that takes them away. A disk that is simply full refuses
-//! the write itself and is not affected.
+//! What an open log holds is on the disk (#727): an append that fails cuts
+//! its entries back out, and the open writes the tail chunk again, as it read
+//! it, and syncs it and the directory. An fsync alone would not do. When one
+//! has failed and the entries were not cut out either, a restart without a
+//! reboot reads them from the page cache, and its own fsync can succeed
+//! without writing them.
 
 use super::{corrupt, io_error, MetaStoreError, MetaStoreResult};
 use crate::command::MetadataCommand;
@@ -515,33 +512,55 @@ impl MetaLog {
             let is_last = ordinal + 1 == total;
             log.recover_chunk(&path, name_first_index, &mut expected_index, is_last)?;
         }
-        log.make_durable()?;
+        // A chunk's name, or the rename of a file `write_atomic` published
+        // beside it, the vote above all, may not be on the disk yet either.
+        log.sync_dir()?;
         Ok(log)
     }
 
     /// Put on the disk what this open found, before anyone counts it (#727).
     ///
-    /// A process killed between a write and its fsync leaves entries that
-    /// read back from the page cache and are not on the disk. This voter
-    /// would report them as held, and lose them in a power loss. Only the
-    /// tail chunk can hold any: an append syncs a chunk before it starts the
-    /// next. The directory is synced for the same reason: a chunk's name, or
-    /// the rename of a file `write_atomic` published beside it, may not be on
-    /// the disk yet either.
+    /// A process killed between a write and its fsync, or whose fsync failed,
+    /// leaves entries that read back from the page cache and are not on the
+    /// disk. This voter would report them as held, and lose them in a power
+    /// loss. Only the tail chunk can hold any: an append syncs a chunk before
+    /// it starts the next.
     ///
-    /// Two fsyncs per open, of at most one chunk, and nothing to write after
-    /// an orderly stop. A snapshot install opens the log again, so it pays
-    /// them too. Entries a failed fsync left behind are the exception the
-    /// module comment describes.
-    fn make_durable(&self) -> MetaStoreResult<()> {
-        if let Some(tail) = self.chunks.last() {
-            self.env
-                .storage
-                .open(&tail.path, OpenMode::ReadWrite)
-                .and_then(|mut file| file.sync_data())
-                .map_err(|source| io_error(&tail.path, source))?;
-        }
-        self.sync_dir()
+    /// `read` is what the open read of it, and its first `keep` bytes are the
+    /// whole entries. These are written again in place: after a failed fsync
+    /// only a new write reaches the disk. Every byte that is there already
+    /// stays the same, so a crash part-way takes nothing, and it needs no new
+    /// space, unless the filesystem copies on write.
+    ///
+    /// The open is refused if the file is not what was read. Nothing locks the
+    /// directory, and a process that is started on it by mistake opens the
+    /// store before it finds its ports taken. It must not take back what the
+    /// running one has acknowledged since. The write follows at once, but what
+    /// the running one writes during it is not seen.
+    ///
+    /// One chunk at most (8 MiB) per open, and one fsync. A snapshot install
+    /// opens the log again, so it pays them too.
+    fn write_tail_again(&self, path: &Path, read: &[u8], keep: usize) -> MetaStoreResult<()> {
+        self.env
+            .storage
+            .open(path, OpenMode::ReadWrite)
+            .and_then(|mut file| {
+                let mut now = Vec::with_capacity(read.len());
+                file.read_to_end(&mut now)?;
+                if now != read {
+                    return Err(std::io::Error::other(
+                        "the file changed while the log was opened. Does another process run on \
+                         this directory?",
+                    ));
+                }
+                if keep < read.len() {
+                    file.set_len(keep as u64)?;
+                }
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(&read[..keep])?;
+                file.sync_data()
+            })
+            .map_err(|source| io_error(path, source))
     }
 
     fn recover_chunk(
@@ -630,15 +649,9 @@ impl MetaLog {
                 }
             }
         }
-        if keep_bytes < bytes.len() {
-            let mut file = self
-                .env
-                .storage
-                .open(path, OpenMode::ReadWrite)
-                .map_err(|source| io_error(path, source))?;
-            file.set_len(keep_bytes as u64)
-                .and_then(|()| file.sync_data())
-                .map_err(|source| io_error(path, source))?;
+        if is_last {
+            // A torn last frame is cut with it; elsewhere it was refused above.
+            self.write_tail_again(path, &bytes, keep_bytes)?;
         }
         self.chunks.push(Chunk {
             first_index: name_first_index,
@@ -834,7 +847,7 @@ impl MetaLog {
             // they read back without being on the disk, and a later fsync can
             // succeed without writing them, so the next open could not tell.
             // Best effort: nobody was told they are held. If the cut fails
-            // as well, the next open can count them (see the module comment).
+            // as well, the next open writes them again before it counts them.
             let _ = self
                 .env
                 .storage
@@ -1277,6 +1290,7 @@ mod tail_durability_tests {
     //! a write and its fsync, or whose fsync failed, leaves entries that read
     //! back and are not on the disk.
     use super::*;
+    use vtop_log::env::{DirEntryInfo, Storage, StorageFile};
     use vtop_log::sim::{FaultPlan, SimStorage, TraceKind};
 
     const DIR: &str = "/n1";
@@ -1391,5 +1405,95 @@ mod tail_durability_tests {
             Some(1),
             "the refused entry must not come back at the next open"
         );
+    }
+
+    /// A disk on which another process writes `after` over the chunk, just
+    /// before it is first opened for writing.
+    struct WrittenMeanwhile {
+        disk: std::sync::Arc<dyn Storage>,
+        after: std::sync::Mutex<Option<Vec<u8>>>,
+    }
+
+    fn put(disk: &dyn Storage, bytes: &[u8]) {
+        let mut file = disk.open(&chunk(), OpenMode::CreateAppend).unwrap();
+        file.set_len(0).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_data().unwrap();
+    }
+
+    impl Storage for WrittenMeanwhile {
+        fn open(&self, path: &Path, mode: OpenMode) -> std::io::Result<Box<dyn StorageFile>> {
+            if mode == OpenMode::ReadWrite && path == chunk() {
+                if let Some(after) = self.after.lock().unwrap().take() {
+                    put(&*self.disk, &after);
+                }
+            }
+            self.disk.open(path, mode)
+        }
+        fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+            self.disk.read(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.disk.remove_file(path)
+        }
+        fn exists(&self, path: &Path) -> std::io::Result<bool> {
+            self.disk.exists(path)
+        }
+        fn read_dir(&self, path: &Path) -> std::io::Result<Vec<DirEntryInfo>> {
+            self.disk.read_dir(path)
+        }
+        fn sync_dir(&self, path: &Path) -> std::io::Result<()> {
+            self.disk.sync_dir(path)
+        }
+    }
+
+    /// A second process is started on the directory of a running node. The
+    /// running one appends, ends an append that was half written, or replaces
+    /// an entry, after the second one has read the chunk. What it acknowledged
+    /// stays.
+    #[test]
+    fn a_second_process_takes_back_nothing_the_running_one_wrote() {
+        let holding = |entries: &[MetaLogEntry]| {
+            let (_, env) = sim();
+            open(&env).append(entries).unwrap();
+            env.storage.read(&chunk()).unwrap()
+        };
+        let one = holding(&[blank(1)]);
+        let two = holding(&[blank(1), blank(2)]);
+        let newer = MetaLogEntry {
+            term: 2,
+            ..blank(2)
+        };
+        let replaced = holding(&[blank(1), newer]);
+        assert_eq!(two.len(), replaced.len(), "precondition");
+        for (case, before, after) in [
+            ("an append", &one[..], &two),
+            ("the end of an append", &two[..two.len() - 5], &two),
+            ("an entry replaced", &two[..], &replaced),
+        ] {
+            let (sim, env) = sim();
+            put(&*env.storage, before);
+            env.storage.sync_dir(Path::new(DIR)).unwrap();
+            let shared = Env {
+                storage: std::sync::Arc::new(WrittenMeanwhile {
+                    disk: std::sync::Arc::clone(&env.storage),
+                    after: std::sync::Mutex::new(Some(after.clone())),
+                }),
+                ..env.clone()
+            };
+            let second = MetaLog::open_in(&shared, DIR, cluster(), MetaLogConfig::default());
+            power_loss(&sim);
+            let held = env.storage.read(&chunk()).unwrap();
+            assert!(&held == after, "LOST: {case}");
+            let refused = second.err().map(|error| error.to_string());
+            assert!(
+                refused.is_some_and(|error| error.contains("another process")),
+                "{case}"
+            );
+            assert_eq!(open(&env).last_index(), Some(2), "{case}");
+        }
     }
 }
