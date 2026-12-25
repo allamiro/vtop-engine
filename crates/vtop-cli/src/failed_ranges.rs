@@ -9,7 +9,7 @@
 //!
 //! Only Kafka: a topic can be replaced while its ranges wait
 //! ([`vtop_adapters::base::SourceAdapter::source_replaced`]). A file or a spool
-//! is asked at the hand-back, and refuses it.
+//! is asked at the hand-back, and refuses it ([`crate::refused_range`]).
 
 use std::collections::HashMap;
 
@@ -18,15 +18,16 @@ use vtop_core::types::ProgressMarker;
 
 use crate::engine::{end_position, other_topic_incarnation, start_position, unit_key};
 
-/// Offsets of one partition, from the first to one past the last.
-type Span = (i128, i128);
+/// Offsets of one partition, or bytes of one file, from the first to one past
+/// the last.
+pub(crate) type Span = (i128, i128);
 
 fn span(start: &ProgressMarker, end: &ProgressMarker) -> Span {
     (start_position(start), end_position(end))
 }
 
 /// `spans` less the offsets in `gone`.
-fn without(spans: &[Span], gone: Span) -> Vec<Span> {
+pub(crate) fn without(spans: &[Span], gone: Span) -> Vec<Span> {
     let left = |&(from, to): &Span| {
         if gone.0 >= to || gone.1 <= from {
             return [(from, to), (0, 0)];

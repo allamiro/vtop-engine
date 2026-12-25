@@ -47,6 +47,7 @@ use vtop_upload::{ObjectChecksum, UploadBackend};
 use crate::failed_ranges::FailedRanges;
 use crate::failpoints;
 use crate::rebuild::{RecordedWindow, RecordedWindows};
+use crate::refused_range::RefusedRange;
 use crate::spans::{self, BatchTrace, Stage};
 use crate::verification_mode::{self, Recheck};
 
@@ -6754,6 +6755,8 @@ impl Engine {
         // The windows handed back, to be re-read up to where each ended
         // (#626), once every rewind has been applied.
         let mut scanned: Vec<RecordedWindow> = Vec::new();
+        // The rows of those of a file or a spool, in case it is gone.
+        let mut replayed: Vec<BatchRecord> = Vec::new();
         // Of recreated topics: a range has a row for each attempt that failed.
         let mut lost = FailedRanges::default();
         for rec in incomplete {
@@ -6866,6 +6869,7 @@ impl Engine {
                         }
                         rewinds.add_row(&rec);
                         scanned.push(RecordedWindow::from_row(&rec));
+                        note_replayed(&mut replayed, &rec);
                         self.recorded.remember(RecordedWindow::from_row(&rec));
                         self.note_failed_row(&rec);
                         // Dashboards must see this refusal path like any other
@@ -7000,6 +7004,7 @@ impl Engine {
                     // What the range was, read back from its row (#626): its
                     // re-read is sealed at the instant this row recorded.
                     scanned.push(RecordedWindow::from_row(&rec));
+                    note_replayed(&mut replayed, &rec);
                     self.recorded.remember(RecordedWindow::from_row(&rec));
                     self.note_failed_row(&rec);
                     if let Some(mx) = telemetry::metrics() {
@@ -7100,12 +7105,14 @@ impl Engine {
         // commits it once the source has caught up. A lower range whose replay
         // decision could not be recorded holds it back too, though nothing
         // rewinds for it (#639).
+        let mut checked: Vec<BatchRecord> = Vec::new();
         for (rec, recheck) in verified {
             let commit_span = spans::recovery_commit(&recovery_span, &rec, recheck.as_str());
             // Its object was just checked. An earlier attempt at the range
             // can have a failed row, noted by the scan above.
             self.failed_ranges
                 .archived(&rec.progress_start, &rec.progress_end);
+            checked.push(rec.clone());
             if rewinds.holds_back(&rec.progress_start) && !self.source_replaced(&rec) {
                 spans::decide(&commit_span, "held_back");
                 tracing::warn!(
@@ -7148,7 +7155,7 @@ impl Engine {
         // Second pass: the commits above moved committed points up, and the
         // first pass's rewinds are not clamped to them. Rewind again so no
         // range that was just committed is read a second time.
-        let mut refused: Vec<(ProgressMarker, ProgressMarker)> = Vec::new();
+        let mut refusals: Vec<(ProgressMarker, VtopError)> = Vec::new();
         for (source_type, markers) in by_source {
             let Some(adapter) = self.adapters.get_mut(&source_type) else {
                 // The decision to replay is durable, but there is nothing to
@@ -7161,51 +7168,13 @@ impl Engine {
                 summary.still_pending += markers.len();
                 continue;
             };
-            for (marker, result) in markers
-                .iter()
-                .zip(adapter.replay_from_markers(&markers).await)
-            {
-                if let Err(e) = result {
-                    // The decision to replay is already durable; what failed is
-                    // the rewind itself. Swallowing this made recovery report
-                    // success for a range that was never going to be re-read.
-                    // The rewind was for every failed range of the unit, so
-                    // each is said and counted, once however often it failed.
-                    let mut ranges: Vec<String> = Vec::new();
-                    for window in scanned
-                        .iter()
-                        .filter(|w| !w.above_replay && same_content(marker, &w.start))
-                    {
-                        self.recorded.forget(&window.start);
-                        refused.push((window.start.clone(), window.end.clone()));
-                        let range = window.range();
-                        if !ranges.contains(&range) {
-                            ranges.push(range);
-                        }
-                    }
-                    if source_type == SourceType::Kafka {
-                        // Less what a VERIFIED row archived of them.
-                        let of_marker = |of: &ProgressMarker| same_content(marker, of);
-                        let lost = self.failed_ranges.take_lost(of_marker, &[]);
-                        ranges = lost.iter().map(ProgressMarker::range_token).collect();
-                    } else if ranges.is_empty() {
-                        ranges.push(marker.range_token());
-                    }
-                    self.recorded.forget(marker);
-                    for range in ranges {
-                        self.count_refused_replay(&source_type, marker);
-                        tracing::error!(
-                            range = %range,
-                            start = ?marker,
-                            error = %e,
-                            "recovery could not hand an incomplete range back to its source; it will not be re-read"
-                        );
-                        summary.still_pending += 1;
-                        summary.not_handed_back.push(source_type.clone());
-                    }
-                }
-            }
+            let results = adapter.replay_from_markers(&markers).await;
+            let results = markers.into_iter().zip(results);
+            refusals.extend(results.filter_map(|(marker, result)| Some((marker, result.err()?))));
         }
+        let refused = self
+            .report_refused(refusals, &scanned, &replayed, &checked, &mut summary)
+            .await;
         // Each re-read stops at the end of the window it rebuilds, where the
         // source can stop there (#626). After the rewinds, so a window is
         // bounded from where its re-read really starts.
@@ -7242,6 +7211,120 @@ impl Engine {
         recovery_span.record("superseded", summary.superseded);
         recovery_span.record("still_pending", summary.still_pending);
         Ok(summary)
+    }
+
+    /// Name and count what is lost of the ranges that the sources refused to
+    /// hand back: the failed windows that `refusals` covers, less what is
+    /// archived of them. Returns what it named of files and spools. The
+    /// decision to replay is durable by now; what failed is the rewind.
+    /// Swallowing that made recovery report success for a range that was never
+    /// going to be re-read.
+    ///
+    /// `replayed` has the rows of the failed windows of files and spools, and
+    /// `checked` the VERIFIED rows whose objects this start has checked.
+    async fn report_refused(
+        &mut self,
+        refusals: Vec<(ProgressMarker, VtopError)>,
+        scanned: &[RecordedWindow],
+        replayed: &[BatchRecord],
+        checked: &[BatchRecord],
+        summary: &mut RecoverySummary,
+    ) -> Vec<(ProgressMarker, ProgressMarker)> {
+        // The rewind was for every failed range of the unit.
+        let mut windows: Vec<RefusedRange> = Vec::new();
+        let mut of_refusal: Vec<std::ops::Range<usize>> = Vec::new();
+        for (marker, _) in &refusals {
+            self.recorded.forget(marker);
+            for window in scanned.iter().filter(|w| !w.above_replay) {
+                if same_content(marker, &window.start) {
+                    self.recorded.forget(&window.start);
+                }
+            }
+            let first = windows.len();
+            let of_marker = |row: &&BatchRecord| same_content(marker, &row.progress_start);
+            let rows = replayed.iter().filter(of_marker).cloned();
+            windows.extend(rows.map(RefusedRange::new));
+            of_refusal.push(first..windows.len());
+        }
+        self.take_out_archived(&mut windows, checked).await;
+        let mut refused = Vec::new();
+        for ((marker, error), at) in refusals.into_iter().zip(of_refusal) {
+            let source_type = marker.source_type();
+            // Each range once, however often it failed.
+            let mut ranges: Vec<String> = Vec::new();
+            if source_type == SourceType::Kafka {
+                // Less what a VERIFIED row archived of them.
+                let of_marker = |of: &ProgressMarker| same_content(&marker, of);
+                let lost = self.failed_ranges.take_lost(of_marker, &[]);
+                ranges.extend(lost.iter().map(ProgressMarker::range_token));
+            } else if at.is_empty() {
+                ranges.push(marker.range_token());
+            }
+            for window in &windows[at] {
+                let lost = window.lost();
+                if lost.is_empty() {
+                    // Its row stays: this engine let go of it when it recorded
+                    // the replay. The next start decides again.
+                    tracing::info!(
+                        batch_id = %window.failed.batch_id,
+                        "recovery: a later batch archived the range of this failed batch, so nothing \
+                         has to be read again"
+                    );
+                }
+                for (start, end) in lost {
+                    let range = ProgressMarker::spanning(&start, &end).range_token();
+                    if !ranges.contains(&range) {
+                        ranges.push(range);
+                    }
+                    refused.push((start, end));
+                }
+            }
+            for range in ranges {
+                self.count_refused_replay(&source_type, &marker);
+                tracing::error!(
+                    range = %range,
+                    start = ?marker,
+                    error = %error,
+                    "recovery could not hand an incomplete range back to its source; it will not be re-read"
+                );
+                summary.still_pending += 1;
+                summary.not_handed_back.push(source_type.clone());
+            }
+        }
+        refused
+    }
+
+    /// Take out of `windows` what is archived of them: by a row of `checked`, or
+    /// by one that is committed, however long ago. The ledger is read a row at a
+    /// time and nothing of it is kept, and only at a start with such a window.
+    async fn take_out_archived(&self, windows: &mut [RefusedRange], checked: &[BatchRecord]) {
+        if windows.is_empty() {
+            return;
+        }
+        let mut of_source: HashMap<String, Vec<&mut RefusedRange>> = HashMap::new();
+        for window in windows {
+            let source = window.failed.source_name.clone();
+            of_source.entry(source).or_default().push(window);
+        }
+        let mut archived = |row: &BatchRecord| {
+            for window in of_source.get_mut(&row.source_name).into_iter().flatten() {
+                window.archived(row);
+            }
+        };
+        checked.iter().for_each(&mut archived);
+        let committed = &mut |row: BatchRecord| {
+            if row.state == BatchState::SourceCommitted {
+                archived(&row);
+            }
+            Ok(())
+        };
+        if let Err(e) = self.store.for_each_batch(committed).await {
+            tracing::warn!(
+                error = %e,
+                "recovery could not read which failed ranges a later batch archived; such a range \
+                 can be named below as not re-read, and is in the archive all the same"
+            );
+        }
     }
 
     /// Start each re-read of a rotated file (#621) above what the ledger says
@@ -8944,6 +9027,13 @@ pub(crate) fn other_topic_incarnation(a: &ProgressMarker, b: &ProgressMarker) ->
             },
         ) => a != b,
         _ => false,
+    }
+}
+
+/// Keep the row of a range of a file or a spool that is handed back.
+fn note_replayed(replayed: &mut Vec<BatchRecord>, rec: &BatchRecord) {
+    if rec.source_type != SourceType::Kafka {
+        replayed.push(rec.clone());
     }
 }
 
@@ -20649,6 +20739,174 @@ mod tests {
             assert_eq!(summary.not_handed_back.len(), 3, "{summary:?}");
             assert_eq!(file.refused(), 6, "{tenant}, at a start");
         }
+    }
+
+    /// Runs passes until the ledger has a row from `start` in the state `to`.
+    #[cfg(unix)]
+    async fn pass_until_row(engine: &mut Engine, kind: &SourceType, start: i128, to: BatchState) {
+        for _ in 0..400 {
+            let rows = engine.store.list_batches().await.unwrap();
+            let at_start = |row: &&BatchRecord| start_position(&row.progress_start) == start;
+            if rows.iter().filter(at_start).any(|row| row.state == to) {
+                return;
+            }
+            let _ = engine.run_source(kind.clone(), false).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let rows = engine.store.list_batches().await.unwrap();
+        panic!("the batch at {start} was never {to:?}: {rows:?}");
+    }
+
+    /// What a start names of ranges that failed and were archived at a second
+    /// attempt, with the real file and spool sources, when the file is gone by
+    /// then or another one is at its path. Only what is not proven archived is
+    /// lost, at that start and at the next one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_start_does_not_name_an_archived_range_of_a_file_that_is_gone() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Case {
+            /// `[0, 4)` failed, and is VERIFIED but not committed.
+            Verified,
+            /// `[0, 4)` and `[4, 8)` failed, and `[4, 8)` is VERIFIED.
+            AboveALostOne,
+            /// `[0, 4)` failed, and is committed.
+            Committed,
+            /// The same with a range of more than two pages.
+            CommittedLong,
+            /// `[0, 4)` is archived. The file was cut to zero, filled with
+            /// other lines to the same length or a greater one, and `[0, 4)`
+            /// of those failed.
+            Refilled,
+            RefilledLonger,
+        }
+        use Case::{AboveALostOne, Committed, CommittedLong, Refilled, RefilledLonger, Verified};
+        const REFUSED: &str = "it will not be re-read";
+        let cases = [
+            Verified,
+            AboveALostOne,
+            Committed,
+            CommittedLong,
+            Refilled,
+            RefilledLonger,
+        ];
+        let long = format!("{}\n{}\n", "a".repeat(6_000), "b".repeat(6_000));
+        let mut wrong = Vec::new();
+        for source in ["file", "whole", "spool"] {
+            for (case, replaced) in cases.iter().flat_map(|c| [(*c, false), (*c, true)]) {
+                if source == "whole" && matches!(case, AboveALostOne | RefilledLonger) {
+                    // A whole file is read to its end, not to `[0, 4)`.
+                    continue;
+                }
+                let at = format!("{source}, {case:?}, replaced: {replaced}");
+                let tenant = format!("gone-{source}-{case:?}-{replaced}").to_lowercase();
+                let dir = tempfile::tempdir().unwrap();
+                let input = dir.path().join("app.log");
+                let paths = vec![input.to_string_lossy().into_owned()];
+                let ledger = format!("sqlite://{}", dir.path().join("state.db").display());
+                let work = dir.path().join("work");
+                let mut cfg = file_config(work.to_str().unwrap(), &ledger, paths, "mock");
+                cfg.engine.tenant = tenant.clone();
+                cfg.batching.max_records = if source == "whole" { 1 } else { 2 };
+                cfg.batching.max_batch_age_seconds = 3_600;
+                cfg.batching.idle_poll_interval_ms = 20;
+                let mut kind = SourceType::File;
+                if source == "spool" {
+                    kind = SourceType::SyslogSpool;
+                    let paths = cfg.sources.file.take().unwrap().paths;
+                    cfg.sources.syslog_spool = Some(vtop_core::config::SyslogSpoolConfig {
+                        enabled: true,
+                        paths,
+                    });
+                } else {
+                    cfg.sources.file.as_mut().unwrap().whole_file = source == "whole";
+                }
+                let streams = || StreamsConfig { streams: vec![] };
+                let append = |text: &str| {
+                    let mut options = std::fs::OpenOptions::new();
+                    let mut file = options.append(true).open(&input).unwrap();
+                    file.write_all(text.as_bytes()).unwrap();
+                };
+                let refuse_all = |store: &GatedObjects, part: &str| {
+                    (0..500).for_each(|_| store.refuse_once(part));
+                };
+                use BatchState::{ReplayRequired, SourceCommitted};
+                let store = GatedObjects::new();
+                {
+                    let mut first = Engine::new(cfg.clone(), streams()).await.unwrap();
+                    first.backend = store.clone();
+                    let first = &mut first;
+                    let text = if case == CommittedLong {
+                        &long
+                    } else {
+                        "1\n2\n"
+                    };
+                    std::fs::write(&input, text).unwrap();
+                    match case {
+                        Verified | Committed | CommittedLong => {
+                            store.refuse_once("b0-");
+                            let mut to = SourceCommitted;
+                            if case == Verified {
+                                FaultyLedger::install(first, &[LedgerWrite::To(to)]).await;
+                                to = BatchState::Verified;
+                            }
+                            pass_until_row(first, &kind, 0, ReplayRequired).await;
+                            pass_until_row(first, &kind, 0, to).await;
+                        }
+                        AboveALostOne => {
+                            refuse_all(&store, "b0-4");
+                            store.refuse_once("b4-8");
+                            pass_until_row(first, &kind, 0, ReplayRequired).await;
+                            append("3\n4\n");
+                            pass_until_row(first, &kind, 4, ReplayRequired).await;
+                            pass_until_row(first, &kind, 4, BatchState::Verified).await;
+                        }
+                        Refilled | RefilledLonger => {
+                            pass_until_row(first, &kind, 0, SourceCommitted).await;
+                            refuse_all(&store, "b0-4");
+                            std::fs::write(&input, "").unwrap();
+                            let _ = first.run_source(kind.clone(), false).await;
+                            let more = if case == Refilled { "" } else { "5\n" };
+                            append(&format!("3\n4\n{more}"));
+                            pass_until_row(first, &kind, 0, ReplayRequired).await;
+                        }
+                    }
+                }
+                store.refused.lock().unwrap().clear();
+                let next = dir.path().join("next");
+                std::fs::write(&next, "7\n8\n").unwrap();
+                std::fs::remove_file(&input).unwrap();
+                if replaced {
+                    std::fs::rename(&next, &input).unwrap();
+                }
+                let lost: &[&str] = match case {
+                    Verified | Committed => &[],
+                    // A spool row describes its first page only.
+                    CommittedLong if source == "spool" => &["b4096-12002"],
+                    CommittedLong => &[],
+                    AboveALostOne | Refilled | RefilledLonger => &["b0-4"],
+                };
+                for start in 1..=2 {
+                    let (logs, _guard) = CapturedLogs::start();
+                    let before = refused_replays(&tenant, kind.as_str());
+                    let mut engine = Engine::new(cfg.clone(), streams()).await.unwrap();
+                    engine.backend = store.clone();
+                    let summary = engine.recover().await.unwrap();
+                    let named = ranges_named(&logs, REFUSED);
+                    let counted = refused_replays(&tenant, kind.as_str()) - before;
+                    for _ in 0..5 {
+                        let _ = engine.run_source(kind.clone(), true).await;
+                    }
+                    let refused = summary.not_handed_back.len();
+                    if named != lost || (counted, refused) != (lost.len() as u64, lost.len()) {
+                        wrong.push(format!(
+                            "{at}, start {start}: named {named:?}, counted {counted}, {summary:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     }
 
     /// #782: a rewind that starts above a HELD start of the same unit is

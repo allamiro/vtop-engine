@@ -740,11 +740,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
         },
         // The file source has the old file open and archives the range from it.
         ReplacedAfterHandBack => match source {
-            File | WholeFile => gap(
-                "a false alarm: the row of a range archived from a file that is gone stays \
-                 failed, and the next start counts it as given up",
-                Outcome::once().told(Told::ReadFromStart).then_refused(1),
-            ),
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
             SyslogSpool => gap(SPOOL_DROPPED, dropped(1)),
             // The engine asks for the topic's id before it reads the range
             // again. The next start finds the row, says the same once more, and

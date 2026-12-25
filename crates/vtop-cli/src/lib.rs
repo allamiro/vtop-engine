@@ -20,6 +20,7 @@ pub mod object_lock;
 pub mod otel;
 mod rebuild;
 mod receipts;
+mod refused_range;
 mod repair_check;
 pub mod report;
 pub mod row_stamps;

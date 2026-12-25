@@ -279,8 +279,8 @@ truncated, replaced or rewritten in place, or rotated away and then removed,
 compressed or truncated before the re-read. For a Kafka source: the topic was
 deleted and created again before the re-read
 ([VtopKafkaTopicRecreated](#vtopkafkatopicrecreated)). That range is missing from
-the archive. The one exception is a Kafka range named at a start: see the check
-below.
+the archive. There are two exceptions, both for a range named at a start: a Kafka
+range, and a file or spool range that a later batch archived. See the check below.
 
 **What the engine already did.** It counted the range in
 `vtop_source_replay_refused_total` and logged an ERROR with the path or topic. It did
@@ -291,7 +291,15 @@ not archive anything in place of the missing range.
 and the WARN line `its range was handed back` before it has the byte the range
 starts at. For a file, whole-file or syslog spool source these lines are the sure sign:
 [`vtopctl audit-coverage`](scrub-and-audit.md#coverage-audit) does not always
-show the range as lost. For Kafka, the audit decides, with one exception: if the
+show the range as lost. A line at a start can still be wrong: in v0.12.13 a start
+also named a range of a deleted or replaced file that a second attempt had archived,
+and named it again at every start. Later releases leave out what the ledger proves to
+be archived. It cannot prove it for a spool above its first 4,096 bytes, nor always
+for batches that a release before v0.12.0 wrote, nor when pruning has removed the
+batch that archived it, so such a range, or a part of it, is still named. To check, look in
+`vtopctl list-batches` for a `VERIFIED` or `SOURCE_COMMITTED` batch of that file whose
+id has a range that covers it, for example `b0-8192`, and make sure that the file was
+not written again in between. For Kafka, the audit decides, with one exception: if the
 WARN line `the brokers do not agree on the id of the kafka topic` follows the ERROR
 line, go by the ERROR line, because the audit can then pass over the range. A line at
 a start, `was not archived, and its topic was deleted and recreated since`, can name a range that a
