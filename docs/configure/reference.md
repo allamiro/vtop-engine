@@ -346,7 +346,7 @@ archived when the disk is back. If a bucket has never had the file, the engine
 looks for the newest objects the ledger has in it, or in the other buckets if
 it has none there:
 
-- one of them is there: an archive from a release before v0.13.0, or a new
+- one of them is there: an archive from a release before v0.12.15, or a new
   bucket in it. It gets the file;
 - the ledger has no object at all: a new archive. The directory and the file
   are created;
@@ -368,7 +368,7 @@ archive.
   ledger has no committed object;
 - a mount point into which an earlier release archived: it holds objects of the
   ledger, so it is taken for the archive, and stays so. Mount the disk before
-  the first start of v0.13.0, and move such objects away from the bare mount
+  the first start of v0.12.15, and move such objects away from the bare mount
   point first;
 - a disk mounted below the bucket's directory, such as at
   `<local_path>/<bucket>/<prefix>`: the file is then on the disk above it;

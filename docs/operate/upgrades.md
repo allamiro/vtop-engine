@@ -111,6 +111,67 @@ policy](../SECURITY_MODEL.md#check-a-policy-that-is-in-use), and [policies to
 copy](../SECURITY_MODEL.md#s3-policies-to-copy). If a range was given up this way, its object
 and manifest are still in the bucket, and a [restore](restore.md) finds them.
 
+## Upgrading from v0.12.14 to v0.12.15
+
+> **With `backend: localfs`:** mount the archive's disk before the first start of this release
+> ([below](#an-archive-in-a-local-directory)).
+>
+> **On a cluster:** upgrade every data node (`vtop-node`).
+
+A patch release with two fixes, one for the archive engine with the `localfs` backend (PR #1227) and
+one for data nodes (PR #1222). There is no config, format, schema, frame, default or feature-level
+step, and no one-way change. Engines and nodes can be upgraded in any order. The image's `latest`
+tag moves to 0.12.15. The Helm chart is 0.7.22: nothing in it changed but the versions.
+
+> **Coming from v0.12.13 or earlier,** follow the steps for every release in between.
+> [v0.12.14](#upgrading-from-v01213-to-v01214) asks for a look at the log with `copytruncate` file
+> sources, and with a Kafka source [v0.12.13](#upgrading-from-v01212-to-v01213) asks for an audit
+> before the upgrade.
+
+1. **With `backend: localfs`, prepare the archive's directory** as [below](#an-archive-in-a-local-directory).
+2. **Replace the binaries or the image, and restart.** Stop an engine or a node with SIGTERM.
+3. **On a cluster, look at the replica lag after the last node.** A follower that acknowledged what it
+   does not hold now refuses it, so a lag that was hidden can show. If it stays, the data node's log
+   says why.
+
+### An archive in a local directory
+
+The engine puts a file, `.vtop-archive`, into `<local_path>/<bucket>/` and writes only where it finds
+that file. While the archive's disk is not mounted, batches fail, their source data stays, and they
+are archived when the disk is back. Before this release the engine archived into the empty mount
+point and committed.
+
+**Before the first start**
+
+1. **Mount the archive's disk.**
+2. **Look whether an earlier release archived into the bare mount point.** Such objects are hidden
+   under the mounted disk. With the disk unmounted, or through a bind mount of the parent
+   directory, look into `<local_path>`. If there are objects, move them into the archive on the
+   disk, each to the same path, and leave the mount point empty. Otherwise the bare mount point is
+   taken for the archive.
+3. **Make sure that the engine may create a file in the bucket's directory.** If it may not, it says so
+   in a WARN; create the file by hand.
+
+**If the engine does not start,** and the error says that the directory holds none of the last objects
+of the ledger, the disk is probably not mounted. If the directory is right all the same, because the
+disk is new, the objects were moved away, or the ledger archived to another backend before, create the
+file:
+
+```bash
+mkdir -p <local_path>/<bucket>
+touch <local_path>/<bucket>/.vtop-archive
+```
+
+Do not delete the file, and copy it when you move the archive. [A local archive on its own
+disk](../configure/reference.md#a-local-archive-on-its-own-disk) has the rules, a template in `bucket`
+included, and the cases that are not covered.
+
+**Going back.** v0.12.14 reads everything this release leaves behind, and ignores the new file. The
+faults are then back.
+
+**Known open in v0.12.15.** What [v0.12.14](#upgrading-from-v01213-to-v01214) lists as open is still
+open, except for its first two points, which this release fixes.
+
 ## Upgrading from v0.12.13 to v0.12.14
 
 > **With a file source whose logs are rotated with `copytruncate`:** search the engine's log
