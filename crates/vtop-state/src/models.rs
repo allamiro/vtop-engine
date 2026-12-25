@@ -349,6 +349,18 @@ pub struct CommittedCursor {
     /// a stored value this build could not have written, and every spool row.
     /// Read out of the stored JSON, like the fields above: no migration.
     pub prefix_digest: Option<vtop_core::types::PrefixDigest>,
+    /// How many records the same row's batch has, and where the last read
+    /// that went into it began (the marker's `start_byte`): with
+    /// `observed_size`, whether that read stopped at a limit or at the end of
+    /// the file. `None` where the row records none.
+    pub batch_records: Option<u64>,
+    pub read_from: Option<u64>,
+    /// The row of a window that failed (FAILED, REPLAY_REQUIRED or, once it
+    /// was read again, SUPERSEDED) ends where that last read of the same file
+    /// ended, or where it began. The read then stopped at the recorded end of
+    /// a window handed back, or went on after one within what was left of its
+    /// limits (#626): not at the end of the file, whatever the counts say.
+    pub beside_failed: bool,
     /// The end that was passed over (#714): the ledger keeps two orders of its
     /// rows, the one of `created_at` and the one they were written in, and
     /// here they name different rows as the newest, because the host's clock
