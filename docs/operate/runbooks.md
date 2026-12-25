@@ -693,11 +693,11 @@ the log:
   that.
 - `the log of this kafka partition ends below where the ledger has it committed`: the
   same, found at a start by the length of the log, when the consumer group has no
-  offset for the partition. This partition is read from its beginning, and nothing has
+  offset for the partition, or only the one where it started to read it. This partition is read from its beginning, and nothing has
   to be done for it. **If the topic was recreated, check its other partitions** as
   described below: one whose new log is already longer than the old position is read on
-  from there, and with `auto_offset_reset: latest` one that the ledger does not name
-  starts at the end of its log.
+  from there, and in releases before v0.13.0 with `auto_offset_reset: latest` one that
+  the ledger does not name starts at the end of its log.
 - `the brokers do not agree on the id of the kafka topic`: some brokers still
   named an older topic, usually because the topic was recreated twice within
   seconds. The engine reads the whole topic from its beginning again, so its
@@ -808,7 +808,8 @@ cluster holds is archived again. To go on at a chosen offset instead, before the
 2. Give `sources.kafka.consumer_group` a name that was never used.
 3. Set that group's offsets on the new cluster:
    `kafka-consumer-groups.sh --bootstrap-server NEW_BROKER --group NEW_GROUP --topic TOPIC:PARTITION --reset-offsets --to-offset OFFSET --execute`,
-   for each partition. One without an offset follows `auto_offset_reset`. A mirror
+   for each partition, with `--to-latest` for one that is to begin at its end: one
+   without an offset is read from its beginning. A mirror
    can number its records differently from the original, so look the offsets up on
    the new cluster.
 4. Start the engine with the new configuration.

@@ -59,6 +59,8 @@ entrypoint or the chart prints. Build and library-loading errors are on
 | The log says `file replaced (inode A -> B); the new file is read from byte 0` | Usually log rotation, and nothing to do for the file source: it reads the old file to its end, or another line says what is missing of it. For the **syslog spool source**, if no pattern matches the old spool's new name, what the engine had not read of it by the rename is not archived, and no other line or metric says so. While the old spool exists, find it (`find DIR -inum A`), add a pattern that matches its new name and restart the engine: it is archived again from its start. Keep that pattern, so that the next rotation loses nothing. In v0.12 and earlier the file source has the same gap and says no more than this; there the file goes on where the archive ends. |
 | The log says `the ledger has all its N bytes as archived, but the store says that ... does not exist` (`vtop_file_delete_decisions_total{outcome="archive_missing"}`) | File source with `delete_after_commit`. An earlier run archived the file, and an object or manifest of it is gone from the store. The file is kept, because it can be the only copy. Find out why: a lifecycle rule, a new bucket, or a wrong `upload` setting. If the objects may be gone, delete the file by hand. Else bring them back and restart, or copy the file to a new name that a pattern matches: it is archived again. `vtopctl scrub` names every object that is missing. |
 | The log says `are not deleted yet: whether the store still has their objects is not known` | File source with `delete_after_commit`. The store did not answer, or refused. The files are kept, and it is asked again, after twice the pause each time, at most an hour. If it repeats, check the store, and on S3 that the engine has `s3:ListBucket`. A command backend cannot say that an object is missing: look for the object by hand, and if it is gone, treat the file as in the row above. |
+| The log says `this consumer group has read the topic before, and has no offset for this partition` | Kafka source with `auto_offset_reset: latest`. The partition was added while the engine was stopped, or it is the first start after an upgrade from v0.12.x or earlier. It is read from the beginning of its log, so that nothing written while the engine was stopped is skipped. To skip the old records instead, see the [upgrade note](upgrades.md#upgrading-from-v012x-to-v0130). |
+| The log says `could not commit where kafka partitions start` | Kafka source with `auto_offset_reset: latest`. Records are read. But if the engine stops before the offset is committed or a batch of the partition is archived, the next start can skip what was written in between. Check that the engine may read and commit offsets of its group. |
 | `vtop_retention_lost_records_total` rising | Kafka retention deleted records before the engine read them. They cannot be archived. Raise the topic's retention above the engine's worst-case lag. |
 | `vtop_source_replay_refused_total` rising | A failed range could not be re-read from its source, for example a file rotated away and removed. The path is in the ERROR line beside it. |
 | The log says `recovery left open batches to another engine name` | The ledger holds open batches under another `engine.name`, whose lease still runs. If that engine still runs, stop one of the two: a ledger is for one engine. If the name was changed, or the host replaced, restart the engine after the `lease_until` in the line. Until then their source ranges may be missing from the archive, so do not delete rotated files. |
@@ -303,7 +305,7 @@ There are two ways. They set `auto_offset_reset` differently, so do not mix them
 |---|---|---|
 | Use it for | holes that `audit-coverage` names, one or many, in any number of partitions | one stretch of one partition, as the clock query names it, or when you need few duplicates and accept that it was not tested on this fault |
 | The second engine | starts at the lowest hole of each partition and reads on to the end | starts at the hole and is stopped just after it |
-| `auto_offset_reset` | `earliest`: every partition gets an offset first, so it only matters if retention removes one, and `latest` would then jump to the end | `latest`: only one partition gets an offset, and `earliest` would read all the others from their start |
+| `auto_offset_reset` | `earliest`: every partition gets an offset first, so it only matters if retention removes one, and `latest` would then jump to the end | `latest`: a partition that gets no offset by mistake is not read from its start by a release before v0.13.0 |
 | Duplicates | everything from the lowest hole to the end of the partition | what is read after the hole until the engine is stopped |
 | Tested on | 13 runs in which v0.12.10's Kafka source had left holes | one hole of 120 offsets that was made by hand, not on this fault |
 
@@ -410,8 +412,17 @@ first engine need not stop for this.
    `engine.work_dir` and `engine.state_store` (a new SQLite file), and in
    `sources.kafka` another `consumer_group`, a `topic_include_regex` for this topic
    alone and `auto_offset_reset: latest`. No other source.
-3. Set that group's offset before its first start:
-   `kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --topic TOPIC:PARTITION --reset-offsets --to-offset FROM --execute`.
+3. Set that group's offsets before its first start, **first every partition to the end**,
+   then this one to the hole. From v0.13.0 on a partition without an offset is read from
+   its start, because the group has one for another partition of the topic:
+
+    ```bash
+    kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP \
+      --topic TOPIC --reset-offsets --to-latest --execute
+    kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP \
+      --topic TOPIC:PARTITION --reset-offsets --to-offset FROM --execute
+    ```
+
 4. Run it until the group's committed offset for the partition
    (`kafka-consumer-groups.sh --bootstrap-server BROKER --group NEW_GROUP --describe`)
    is `TO` or higher, then stop it for good. An engine commits an offset only once

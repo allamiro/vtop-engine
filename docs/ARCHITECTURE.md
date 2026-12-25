@@ -295,6 +295,30 @@ is a real and silent condition.
   with the highest the rows below are history. A truncation to an offset below
   the oldest row retention kept is not seen. The adapter also reports a
   truncation it sees (`recreated_or_truncated`).
+- **Under `latest`, from where the group started it** — a partition with no
+  committed batch and no offset of a batch in the group. The end of the log is
+  another one at each start, so the engine asks for it once, reads from there
+  and commits it as the group's offset before anything is archived. The offset's
+  metadata says that it is a start and names the topic id. It is no progress:
+  a rewind, the loss counters and `audit-coverage` never take what is below it
+  for archived. It is committed again every 10 minutes, since a broker forgets
+  the offsets of a group without members, and a failed commit is tried again
+  after one. It is written only over nothing or over a start that is no lower.
+  So of two engines that start the group together the lower start wins. Both can
+  find nothing, and the higher start be committed last. The engine therefore
+  looks again 10 seconds after its first commit and puts a lower start back; if
+  the one that has it stops before that, the higher one stays. An
+  offset that a batch or an operator put there also stays. The engine then reads
+  on from where it is, and a restart begins at that offset unless the ledger has
+  a batch by then. In a topic that was recreated while the engine ran, the start
+  is written over any offset, which can be the old topic's. A partition for which the group has nothing begins at the
+  beginning of its log if the group has read the topic before (it has an
+  offset for another partition, or the ledger a batch), or if the topic id is
+  not the one the start names; else at the end. If the group's coordinator or the
+  partition's leader does not answer, the partition waits, and the others are
+  read. The end its log had when it was first asked for is then found by the
+  records' timestamps: a record that is older by its timestamp is skipped, and
+  the WARN line says so.
 - **From `Offset::Stored`** — every other partition. librdkafka resolves it
   from the group's committed offset, or from `auto.offset.reset` when there is
   none. These are a fresh store, a partition with no committed batch yet, and,
@@ -313,8 +337,9 @@ is a real and silent condition.
   log still reaches back to the ledger's position: if retention has removed it,
   Kafka answers out of range, and `latest` goes on at the end of the log.
 
-  Where the ledger is used without an offset of the group to compare it with, the
-  engine first asks where the partition's log ends. If that is below the ledger's
+  Where the ledger is used without an offset of the group to compare it with, or
+  the group only has a start, the
+  engine first asks where the partition's log ends. If that is below the
   position, the topic was recreated or its log was cut short, and the partition is
   read from its beginning. If the partition's leader does not answer, the
   partition is not read yet and is asked about again. Each leader is asked by
