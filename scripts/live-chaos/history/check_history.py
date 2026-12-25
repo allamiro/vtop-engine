@@ -74,6 +74,16 @@ is unproven, and counted lost. The invariants:
                 served read at all, the safety rules above have nothing to
                 judge, and only this one is checked
 
+`unproven` in the summary counts, of the violations found, those that a missing
+part of the history could explain; the verdict does not change by it. `lost`: the
+record was acknowledged above the last read's high watermark once that read was
+over, so no read looked for it. `reclaimed`: a lost record below the last read's
+start offset, which a read that the history lacks may have seen. `duplicate` and
+`phantom`: what a read saw could be of a batch the history lacks. Never counted is
+what the history itself proves: a wrong record or value, or none, at an
+acknowledged offset that a read covered, a visible record with a wrong value, and
+two acknowledgements that contradict each other.
+
 Usage: check_history.py [--allow-unkeyed] HISTORY.jsonl [HISTORY.jsonl ...]
 Prints a JSON summary; exits 1 when any invariant is violated, 2 on bad input.
 """
@@ -91,6 +101,9 @@ LISTED = 20
 # Steps the search for a tiling of one visible group may take before it gives
 # up and reports the group unexplained.
 SEARCH_BUDGET = 100_000
+# A read is written down once its last fetch was answered. What was acknowledged
+# up to this long before that may have come after the fetch.
+READ_WRITTEN_WITHIN_US = 1_000_000
 INFINITY = float("inf")
 
 
@@ -107,6 +120,8 @@ class Batch:
     offsets: list[int] | None = None
     fencing_epoch: int | None = None
     time_us: int = 0
+    # When it was answered, if it was acknowledged.
+    acked_us: int = 0
     # This invocation, among every batch in the history: a process name can
     # come round again (a reused pid), so (process, batch) is not unique.
     uid: int = 0
@@ -143,6 +158,8 @@ class Batch:
 class Read:
     process: str
     end_time_us: int = 0
+    # Its first line: by then its last fetch was answered.
+    written_us: int | None = None
     high_watermark: int | None = None
     # The offset the read started at: below it, retention had reclaimed the
     # records, and the read says nothing about them.
@@ -205,6 +222,7 @@ def load(lines: list[str]) -> tuple[list[Batch], list[Read]]:
                 if kind == "ok":
                     batch = batches[key]
                     batch.committed_next_offset = event["committed_next_offset"]
+                    batch.acked_us = event.get("time_us", 0)
                     if "offsets" in event:
                         batch.offsets = [int(o) for o in event["offsets"]]
                     elif "first_offset" in event:
@@ -217,6 +235,8 @@ def load(lines: list[str]) -> tuple[list[Batch], list[Read]]:
                 raise ValueError(f"line {number}: unknown produce event {kind!r}")
         elif op == "read":
             read = reads.setdefault(process, Read(process=process))
+            if read.written_us is None:
+                read.written_us = event.get("time_us", 0)
             if kind == "records":
                 read.runs.append(
                     (event["offset"], event["first_sequence"], event["count"], bool(event["values_match"]))
@@ -245,6 +265,7 @@ def load(lines: list[str]) -> tuple[list[Batch], list[Read]]:
 
 def check(batches: list[Batch], reads: list[Read], allow_unkeyed: bool = False) -> dict:
     violations: dict[str, list[str]] = defaultdict(list)
+    unproven = {"duplicate": 0, "lost": 0, "phantom": 0, "reclaimed": 0}
     notes: list[str] = []
     acknowledged = sum(b.count for b in batches if b.outcome == "ok")
     if reads and reads[-1].unserved and acknowledged:
@@ -257,7 +278,7 @@ def check(batches: list[Batch], reads: list[Read], allow_unkeyed: bool = False) 
     if not reads:
         if not unserved:
             violations["input"].append("the history holds no completed read")
-        return summarize(batches, reads, violations, notes, len(unserved))
+        return summarize(batches, reads, violations, notes, len(unserved), unproven)
     last = reads[-1]
     # Reads in order: each record must be what every earlier read saw at its
     # offset, and an offset an earlier read held must still be there in a later
@@ -335,6 +356,10 @@ def check(batches: list[Batch], reads: list[Read], allow_unkeyed: bool = False) 
             placed.setdefault(record, (offset, batch))
             seen = visible.get(offset)
             if seen is None:
+                if offset >= last.high_watermark and batch.acked_us >= last.written_us - READ_WRITTEN_WITHIN_US:
+                    unproven["lost"] += 1
+                elif offset < last.start_offset:
+                    unproven["reclaimed"] += 1
                 violations["lost"].append(
                     f"acknowledged record {sequence} of {batch.name()} is not visible at its "
                     f"acknowledged offset {offset} (high watermark {last.high_watermark}"
@@ -434,6 +459,7 @@ def check(batches: list[Batch], reads: list[Read], allow_unkeyed: bool = False) 
     for offset, sent in sorted(sent_by.items()):
         seen = first_seen_us.get(offset)
         if seen is not None and sent >= seen:
+            unproven["phantom"] += 1
             violations["phantom"].append(
                 f"offset {offset} was visible to a read before any batch acknowledged for it was "
                 f"sent ({claimed[offset][0].name()})"
@@ -481,11 +507,15 @@ def check(batches: list[Batch], reads: list[Read], allow_unkeyed: bool = False) 
             if _covers(b, sequences)
         ]
         if already_visible and all_values_match:
+            unproven["duplicate"] += 1
             violations["duplicate"].append(
                 f"offsets {group[0]}..{group[-1]} (sequences {sequences[0]}..{sequences[-1]}) "
                 f"repeat records already visible elsewhere, of {already_visible[0]}"
             )
-        elif matching_refused:
+            continue
+        if all_values_match:
+            unproven["phantom"] += 1
+        if matching_refused:
             violations["phantom"].append(
                 f"offsets {group[0]}..{group[-1]} (sequences {sequences[0]}..{sequences[-1]}) "
                 f"are visible, and only a refused produce wrote them: {matching_refused[0]}"
@@ -496,7 +526,7 @@ def check(batches: list[Batch], reads: list[Read], allow_unkeyed: bool = False) 
                 "are visible, and no acknowledged or indeterminate batch accounts for them"
             )
 
-    return summarize(batches, reads, violations, notes, len(unserved))
+    return summarize(batches, reads, violations, notes, len(unserved), unproven)
 
 
 def _covers(batch: Batch, sequences: list[int]) -> bool:
@@ -715,7 +745,7 @@ def _explain_all(
     return True
 
 
-def summarize(batches, reads, violations, notes, unserved: int = 0) -> dict:
+def summarize(batches, reads, violations, notes, unserved: int, unproven: dict[str, int]) -> dict:
     counts = defaultdict(int)
     for batch in batches:
         counts[batch.outcome] += 1
@@ -731,6 +761,7 @@ def summarize(batches, reads, violations, notes, unserved: int = 0) -> dict:
             kind: {"count": len(items), "first": items[:LISTED]}
             for kind, items in sorted(violations.items())
         },
+        "unproven": unproven,
         "notes": notes,
     }
 

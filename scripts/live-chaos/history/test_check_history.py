@@ -526,6 +526,72 @@ class Retention(unittest.TestCase):
         self.assertEqual(kinds(h.check()), {"phantom"})
 
 
+class Unproven(unittest.TestCase):
+    """What a missing part of the history could explain (#727). The verdict
+    stays what it was."""
+
+    SECOND = 1_000_000
+
+    def lost_after(self, acked_us, high_watermark=10):
+        h = History()
+        h.produce("p", 1, 0, 10, "ok", 10)
+        h.read("r", [(0, 0, 10)], high_watermark)
+        read_us = json.loads(h.lines[-1])["time_us"]
+        h.clock = read_us + acked_us - 2
+        h.produce("p", 2, 10, 5, "ok", 15)
+        result = h.check()
+        self.assertEqual((result["valid"], result["violations"]["lost"]["count"]), (False, 5))
+        return result["unproven"]["lost"]
+
+    def test_a_record_acknowledged_after_the_last_read(self):
+        self.assertEqual(self.lost_after(30 * self.SECOND), 5)
+
+    def test_a_record_the_last_read_should_have_seen_is_lost(self):
+        h = History()
+        h.produce("p", 1, 0, 10, "ok", 10)
+        h.produce("p", 2, 10, 5, "ok", 15)
+        h.clock += 2 * self.SECOND
+        h.read("r", [(0, 0, 10)], 10)
+        result = h.check()
+        self.assertEqual(result["violations"]["lost"]["count"], 5)
+        self.assertEqual(result["unproven"]["lost"], 0)
+
+    def test_a_hole_below_the_high_watermark_is_lost(self):
+        self.assertEqual(self.lost_after(30 * self.SECOND, high_watermark=20), 0)
+
+    def test_a_wrong_value_a_read_saw_is_proven(self):
+        h = History()
+        h.produce("p", 1, 0, 10, "ok", 10)
+        h.read("r", [(0, 0, 10, False), (10, 50, 5, False), (15, 90, 5)], 20)
+        result = h.check()
+        self.assertEqual({k: v["count"] for k, v in result["violations"].items()}, {"lost": 10, "phantom": 2})
+        self.assertEqual(result["unproven"], {"duplicate": 0, "lost": 0, "phantom": 1, "reclaimed": 0})
+
+    def test_a_record_reclaimed_unseen_may_have_been_seen_by_a_missing_read(self):
+        h = History()
+        h.produce("p", 1, 0, 10, "ok", 10)
+        h.read("r", [(6, 6, 4)], 10, start_offset=6)
+        result = h.check()
+        self.assertEqual((result["violations"]["lost"]["count"], result["unproven"]["reclaimed"]), (6, 6))
+
+    def test_two_acknowledgements_that_contradict_each_other_prove_a_duplicate(self):
+        h = History()
+        h.produce("produce:P:1:100", 1, 0, 10, "ok", 10)
+        h.produce("produce:P:1:200", 1, 0, 10, "ok", 20)
+        h.read("r", [(0, 0, 10), (10, 0, 10)], 20)
+        result = h.check()
+        self.assertEqual(kinds(result), {"duplicate"})
+        self.assertEqual(result["unproven"]["duplicate"], 0)
+
+    def test_a_second_copy_can_be_of_a_batch_the_history_lacks(self):
+        h = History()
+        h.produce("p", 1, 0, 10, "ok", 10)
+        h.read("r", [(0, 0, 10), (10, 0, 10)], 20)
+        result = h.check()
+        self.assertEqual(kinds(result), {"duplicate"})
+        self.assertEqual(result["unproven"]["duplicate"], result["violations"]["duplicate"]["count"])
+
+
 class CommandLine(unittest.TestCase):
     def test_exit_codes(self):
         script = str(Path(ch.__file__))

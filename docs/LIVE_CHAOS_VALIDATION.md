@@ -458,7 +458,9 @@ stream's own.
 Checking. `check_history` runs
 `scripts/live-chaos/history/check_history.py` over every file and fails the
 scenario on any violation, keeping the JSON summary in
-`logs/history-check.json`. Against the last read, and every earlier read
+`logs/history-check.json`. Its field `unproven` counts the violations that a missing part of the history could explain. Only the cluster soak
+uses it, to judge a run that was cut short; a scenario fails on those too.
+Against the last read, and every earlier read
 against it:
 
 | Check | What fails it |
