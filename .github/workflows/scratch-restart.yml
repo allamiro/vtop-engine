@@ -1,0 +1,34 @@
+name: scratch restart epoch
+on:
+  push:
+    branches: [scratch/restart-epoch]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  proof:
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: tests of broker, log and protocol, fmt and clippy
+            run: cargo fmt --all --check && cargo clippy -p vtop-broker -p vtop-log -p vtop-protocol -p vtop-node -p vtop-cli --all-targets --locked -- -D warnings && cargo test -p vtop-broker -p vtop-log -p vtop-protocol --locked --no-fail-fast
+          - name: node and vtopctl tests
+            run: cargo test -p vtop-node -p vtop-cli --locked --no-fail-fast
+          - name: without the change, and how long it takes
+            run: code=0; bash .github/without.sh change || code=1; bash .github/without.sh speed || code=1; exit $code
+          - name: without one part of it, the first ones
+            run: bash .github/without.sh parts
+          - name: without one part of it, the others
+            run: bash .github/without.sh more
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
