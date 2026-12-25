@@ -267,7 +267,7 @@ The Kafka releases the source is tested against are listed in
 | `require_object_versioning` | `false` | Hardened profile: the bucket must have versioning enabled and every manifest upload must return a version, which recovery then reads. A backend that cannot address object versions refuses startup, and so does a literal bucket without versioning or on a store that does not implement it; a templated bucket, or one `create_bucket` will create, is checked at its first upload instead. A bucket that does not keep versions at a batch (its versioning suspended under a running engine, or a templated bucket without it) is not written to: the engine stops writing to it, checks its versioning again on a backoff (5 s, doubling to 60 s) and resumes once it is enabled; nothing in it commits meanwhile (`vtop_bucket_versioning_paused`, runbook [VtopBucketVersioningPaused](../operate/runbooks.md#vtopbucketversioningpaused)). |
 | `object_lock` | - | `s3_native` only (any other backend is refused at load): the S3 Object Lock profile. Write every object and manifest under a retention lock, refuse a bucket without Object Lock, and fail a batch whose stored object or manifest does not carry the retention asked for. Needs `require_object_versioning: true`; refuses `create_bucket: true`. See [below](#uploadobject_lock). |
 | `server_side_encryption` | `{mode: none}` | `s3_native` only (any mode but `none` is refused at load on every other backend): encryption at rest through S3 server-side encryption. Every object, manifest and verification receipt write, single-part and multipart, asks the store to encrypt it, and a batch whose stored object is not reported as encrypted the way it was asked for fails verification, as a checksum mismatch does, and is replayed. `none` sends no encryption header and checks nothing. SSE-C is not supported. See [below](#uploadserver_side_encryption). |
-| `local_path` | - | `localfs` only, and required there: objects are written under `<local_path>/<bucket>/<key>`. |
+| `local_path` | - | `localfs` only, and required there: objects are written under `<local_path>/<bucket>/<key>`. The bucket's directory gets a file `.vtop-archive`. While it is missing, nothing is written there: the disk is probably not mounted. See [below](#a-local-archive-on-its-own-disk). |
 | `command_binary` | - | `awscli`, `s3cmd`, `minio`: absolute path of the client. Required for those backends; PATH is never searched. |
 | `profile` | - | Command backends: named profile or alias (`minio` defaults to `local`). |
 | `command_timeout_seconds` | `300` | Command backends: limit for each external command. |
@@ -332,6 +332,51 @@ upload:
 | `mode` | `none` | `none`; `sse-s3` (`x-amz-server-side-encryption: AES256`, keys the store manages); or `sse-kms` (`aws:kms`). Verification fails the batch when the store reports no encryption, or an algorithm other than the one asked for. |
 | `kms_key_id` | - | `sse-kms` only, and optional. **Unset**, the request carries `aws:kms` and no key id, so the store applies its default KMS key: on AWS, the account's AWS-managed `aws/s3` key, which has no monthly charge. Verification then accepts any `aws:kms` object and checks the algorithm only; it does not check that the key is `aws/s3`. **Set** (a key id, a key ARN, an alias or an alias ARN), it is sent with every write and verification also checks the key the store reports: a match by key id or by key ARN passes, anything else fails the batch. A store reports the key's ARN and never an alias, so for an alias only the algorithm is checked and the engine says so at startup. Refused with any other mode. |
 | `bucket_key` | `false` | `sse-kms` only: ask S3 to use an S3 Bucket Key, which cuts the KMS requests a busy bucket makes. Not checked at verification. Refused with any other mode. |
+
+### A local archive on its own disk
+
+With `backend: localfs` the archive is often a mounted disk or share. While it
+is not mounted, its path is an empty directory on another disk, and an object
+written there is hidden or gone once the disk is back.
+
+The engine therefore puts a file, `.vtop-archive`, into
+`<local_path>/<bucket>/` before the first object. While that file is missing,
+nothing is written: each batch fails, its source data stays, and it is
+archived when the disk is back. If a bucket has never had the file, the engine
+looks for the newest objects the ledger has in it, or in the other buckets if
+it has none there:
+
+- one of them is there: an archive from a release before v0.13.0, or a new
+  bucket in it. It gets the file;
+- the ledger has no object at all: a new archive. The directory and the file
+  are created;
+- none is there: nothing is written, and with a literal `bucket` the engine
+  does not start. Mount the disk. If the directory is right all the same,
+  create the file: `mkdir -p <local_path>/<bucket>` and
+  `touch <local_path>/<bucket>/.vtop-archive`. That is the case for a new disk,
+  for objects that were moved away, for a ledger that archived to another
+  backend before, and for a bucket per day whose earlier directories are all
+  gone.
+
+With a template in `bucket`, each bucket is looked at before its first upload
+and not at the start. Do not delete the file, and copy it when you move the
+archive.
+
+**Not covered:**
+
+- a disk that is not mounted at the very first start of an engine, while its
+  ledger has no committed object;
+- a mount point into which an earlier release archived: it holds objects of the
+  ledger, so it is taken for the archive, and stays so. Mount the disk before
+  the first start of v0.13.0, and move such objects away from the bare mount
+  point first;
+- a disk mounted below the bucket's directory, such as at
+  `<local_path>/<bucket>/<prefix>`: the file is then on the disk above it;
+- a bucket on a disk of its own that has no file yet and no rows in the ledger
+  (new, or pruned), while other buckets under the same `local_path` are there;
+- a bucket's directory in which the engine may not create a file. It says so in
+  a WARN; create the file by hand;
+- `vtopctl tier copy` to a bucket without the file. It has no ledger to ask.
 
 ## `partitioning`
 

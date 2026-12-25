@@ -13,13 +13,21 @@
 //! object a power loss would then take). The staging file is synced, renamed
 //! onto the key, and then the directory holding the key is synced, as is every
 //! directory the write created and the parent each of those hangs from.
+//!
+//! The engine has a marker file ([`ARCHIVE_MARKER`]) put into a bucket's
+//! directory before it first writes there, and nothing is written into one that
+//! has lost it. The directory
+//! is usually on a disk or share of its own. While that is not mounted, the
+//! path is an empty directory on another disk, or absent, and a backend that
+//! creates what is missing would archive there: the batches would be verified
+//! and committed, and their objects hidden or gone once the disk is back.
 
 use crate::base::{
     parse_s3_uri, read_bounded, verify_file_content, ObjectChecksum, ObjectHead, StoredManifest,
     StoredObject, UploadBackend, VerificationResult,
 };
 use async_trait::async_trait;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use vtop_core::errors::VtopError;
@@ -58,7 +66,28 @@ impl DurabilitySync for OsSync {
     }
 }
 
+/// The file that says a bucket's directory is the archive, and not the empty
+/// mount point of one that is not mounted.
+pub const ARCHIVE_MARKER: &str = ".vtop-archive";
+
+const MARKER_TEXT: &str = "This directory holds a VTOP archive. The engine writes here only while \
+this file exists, so that it never writes into the empty mount point of a disk that is not \
+mounted. Do not delete it.\n";
+
+/// Whether a bucket's directory can be told from an empty mount point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Marker {
+    Present,
+    /// Never seen by this process: a new archive, one from before the marker,
+    /// or a disk that is not mounted.
+    Absent,
+    /// The directory takes no marker (its owner is another user). Said once.
+    NotPossible,
+}
+
 pub struct LocalFsBackend {
+    /// The buckets this process has found marked (`true`), or could not mark.
+    marked: Arc<Mutex<HashMap<String, bool>>>,
     root: PathBuf,
     sync: Arc<dyn DurabilitySync>,
     /// Directories this backend created whose own sync and whose parent's sync
@@ -116,6 +145,111 @@ fn create_dirs_durably(
         unsynced.lock().unwrap_or_else(|p| p.into_inner()).remove(d);
     }
     Ok(())
+}
+
+/// What `dir`, the directory of `bucket`, says of itself. An error when this
+/// process has seen the marker there and it is gone, and when that cannot be
+/// found out: in both cases nothing may be written.
+fn marker_of(
+    dir: &Path,
+    bucket: &str,
+    marked: &Mutex<HashMap<String, bool>>,
+) -> Result<Marker, VtopError> {
+    let mut marked = marked.lock().unwrap_or_else(|p| p.into_inner());
+    match std::fs::symlink_metadata(dir.join(ARCHIVE_MARKER)) {
+        Ok(_) => {
+            marked.insert(bucket.to_owned(), true);
+            Ok(Marker::Present)
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            match marked.get(bucket) {
+                Some(true) => Err(VtopError::Upload(format!(
+                    "{} is not the archive this engine has been writing to: its marker file \
+                     {ARCHIVE_MARKER} is gone. The disk or share is probably not mounted. Nothing \
+                     is written there until it is back",
+                    dir.display()
+                ))),
+                Some(false) => Ok(Marker::NotPossible),
+                None => Ok(Marker::Absent),
+            }
+        }
+        Err(e) => Err(VtopError::Upload(format!(
+            "whether {} is the archive cannot be told: {e}",
+            dir.join(ARCHIVE_MARKER).display()
+        ))),
+    }
+}
+
+/// Create `dir`, the directory of `bucket`, if it is absent, and mark it.
+/// `false`: it could not be marked now, so nothing may be written there yet.
+fn mark(
+    dir: &Path,
+    bucket: &str,
+    sync: &dyn DurabilitySync,
+    unsynced: &Mutex<HashSet<PathBuf>>,
+    marked: &Mutex<HashMap<String, bool>>,
+) -> bool {
+    use std::io::{ErrorKind, Write};
+    let path = dir.join(ARCHIVE_MARKER);
+    let remember = |took| {
+        let mut marked = marked.lock().unwrap_or_else(|p| p.into_inner());
+        marked.insert(bucket.to_owned(), took);
+    };
+    let written = create_dirs_durably(dir, sync, unsynced).map(|()| {
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options.write(true).create_new(true).open(&path)?;
+        file.write_all(MARKER_TEXT.as_bytes())
+            .and_then(|()| sync.sync_file(&file, &path))
+            .and_then(|()| sync.sync_dir(dir))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&path);
+            })
+    });
+    match written {
+        Ok(Ok(())) => {
+            remember(true);
+            true
+        }
+        // Another engine that shares the archive was first.
+        Ok(Err(e)) if e.kind() == ErrorKind::AlreadyExists => {
+            remember(true);
+            true
+        }
+        // Objects can still go into directories below it that are ours. A
+        // read-only disk can be a passing state, so that is not remembered:
+        // the bucket is looked at again before each upload.
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            if e.kind() == ErrorKind::PermissionDenied {
+                remember(false);
+            }
+            tracing::warn!(
+                path = %path.display(),
+                "{} cannot be created ({e}), so the engine cannot notice when the archive's disk \
+                 is not mounted; create the file by hand while the disk is mounted",
+                path.display()
+            );
+            true
+        }
+        Ok(Err(e)) | Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                "{} could not be created ({e}); nothing is written there until it can be, and it \
+                 is tried again before the next upload",
+                path.display()
+            );
+            false
+        }
+    }
 }
 
 /// Copy `local_path` beside `dest`, sync it, rename it onto `dest`, sync the
@@ -215,6 +349,7 @@ fn read_error(object_uri: &str, error: std::io::Error) -> VtopError {
 impl LocalFsBackend {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
+            marked: Arc::default(),
             root: root.into(),
             sync: Arc::new(OsSync),
             unsynced_dirs: Arc::default(),
@@ -224,6 +359,7 @@ impl LocalFsBackend {
     #[cfg(test)]
     fn with_sync(root: impl Into<PathBuf>, sync: Arc<dyn DurabilitySync>) -> Self {
         Self {
+            marked: Arc::default(),
             root: root.into(),
             sync,
             unsynced_dirs: Arc::default(),
@@ -263,19 +399,28 @@ impl LocalFsBackend {
         checksum: Option<&str>,
     ) -> Result<(), VtopError> {
         let dest = self.object_path(uri)?;
+        let (bucket, _) = parse_s3_uri(uri)?;
+        let dir = self.root.join(&bucket);
         let sync = Arc::clone(&self.sync);
         let unsynced = Arc::clone(&self.unsynced_dirs);
+        let marked = Arc::clone(&self.marked);
         let local_path = local_path.to_path_buf();
         let checksum = checksum.map(str::to_owned);
         let target = dest.clone();
         tokio::task::spawn_blocking(move || {
+            // One that was never marked is not marked here: only the caller
+            // that knows what was archived can tell it from a mount point.
+            marker_of(&dir, &bucket, &marked)?;
             store_blocking(
                 sync.as_ref(),
                 &unsynced,
                 &local_path,
                 &target,
                 checksum.as_deref(),
-            )
+            )?;
+            // Again: a disk that went away during the write left the object
+            // on another one, and that is not reported as done.
+            marker_of(&dir, &bucket, &marked).map(|_| ())
         })
         .await
         .map_err(|e| VtopError::Upload(format!("localfs write task: {e}")))??;
@@ -359,6 +504,74 @@ impl UploadBackend for LocalFsBackend {
         let _ = tokio::fs::remove_file(Self::checksum_sidecar(&path)).await;
         tokio::fs::remove_file(&path).await?;
         Ok(())
+    }
+
+    async fn is_marked(&self, bucket: &str) -> Result<bool, VtopError> {
+        let dir = self.root.join(bucket);
+        let bucket = bucket.to_owned();
+        let marked = Arc::clone(&self.marked);
+        tokio::task::spawn_blocking(move || marker_of(&dir, &bucket, &marked))
+            .await
+            .map_err(|e| VtopError::Upload(format!("localfs marker task: {e}")))?
+            .map(|marker| marker != Marker::Absent)
+    }
+
+    async fn mark_bucket(&self, bucket: &str, archived: &[String]) -> Result<bool, VtopError> {
+        let root = self.root.clone();
+        let dir = root.join(bucket);
+        // Its own objects, or those of other buckets under the same root.
+        let mut elsewhere = HashSet::new();
+        let mut paths = Vec::with_capacity(archived.len());
+        for uri in archived {
+            paths.push(self.object_path(uri)?);
+            let (other, _) = parse_s3_uri(uri)?;
+            if other != bucket {
+                elsewhere.insert(root.join(other).join(ARCHIVE_MARKER));
+            }
+        }
+        let bucket = bucket.to_owned();
+        let sync = Arc::clone(&self.sync);
+        let unsynced = Arc::clone(&self.unsynced_dirs);
+        let marked = Arc::clone(&self.marked);
+        tokio::task::spawn_blocking(move || {
+            if marker_of(&dir, &bucket, &marked)? != Marker::Absent {
+                return Ok(true);
+            }
+            let mut found = paths.is_empty();
+            let mut unreadable = None;
+            for path in elsewhere.iter().chain(&paths) {
+                match path.try_exists() {
+                    _ if found => break,
+                    Ok(there) => found = there,
+                    // One directory that cannot be read; another may be.
+                    Err(e) => unreadable = Some((path, e)),
+                }
+            }
+            if !found {
+                if let Some((path, e)) = unreadable {
+                    return Err(VtopError::Upload(format!(
+                        "whether {} is the archive cannot be told: {}: {e}",
+                        dir.display(),
+                        path.display()
+                    )));
+                }
+                let place = if elsewhere.is_empty() { &dir } else { &root };
+                return Err(VtopError::Upload(format!(
+                    "{} holds none of the last {} objects that the ledger says were archived there, \
+                     and {} has no marker file {ARCHIVE_MARKER}. The disk or share is probably not \
+                     mounted: mount it. If this is the archive all the same (it is new, or its \
+                     objects were moved away), create that file in {}, and the directory if it is \
+                     not there",
+                    place.display(),
+                    paths.len(),
+                    dir.display(),
+                    dir.display()
+                )));
+            }
+            Ok(mark(&dir, &bucket, sync.as_ref(), &unsynced, &marked))
+        })
+        .await
+        .map_err(|e| VtopError::Upload(format!("localfs marker task: {e}")))?
     }
 
     async fn ensure_bucket(&self, bucket: &str) -> Result<(), VtopError> {
@@ -487,6 +700,208 @@ mod tests {
         b.put_object(f.path(), uri, None).await.unwrap();
         let res = b.verify_object(uri, 3, None).await.unwrap();
         assert!(res.passed && res.backend_limited);
+    }
+
+    /// While the disk is not mounted, the path is absent or an empty
+    /// directory. Neither is created or written into, and the archive is used
+    /// again once it is back.
+    #[tokio::test]
+    async fn nothing_is_written_where_the_archive_was_when_its_disk_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Mounted as the root, and as one bucket below it.
+        for mounted in ["archive", "archive/bkt"] {
+            let root = dir.path().join("archive");
+            let b = LocalFsBackend::new(&root);
+            let f = tmp(b"payload");
+            b.mark_bucket("bkt", &[]).await.unwrap();
+            b.put_object(f.path(), "s3://bkt/one", None).await.unwrap();
+            assert!(root.join("bkt").join(ARCHIVE_MARKER).exists());
+            let (disk, away) = (dir.path().join(mounted), dir.path().join("away"));
+            std::fs::rename(&disk, &away).unwrap();
+            for mount_point_left in [false, true] {
+                if mount_point_left {
+                    std::fs::create_dir(&disk).unwrap();
+                }
+                for manifest in [false, true] {
+                    let uri = "s3://bkt/two";
+                    let error = match manifest {
+                        false => b.put_object(f.path(), uri, None).await.unwrap_err(),
+                        true => b.put_manifest(f.path(), uri, None).await.unwrap_err(),
+                    };
+                    assert!(error.to_string().contains("not mounted"), "{error}");
+                }
+                assert!(b.is_marked("bkt").await.is_err());
+                assert!(b.mark_bucket("bkt", &[]).await.is_err());
+                assert_eq!(disk.exists(), mount_point_left);
+            }
+            assert_eq!(std::fs::read_dir(&disk).unwrap().count(), 0);
+            std::fs::remove_dir(&disk).unwrap();
+            std::fs::rename(&away, &disk).unwrap();
+            b.put_object(f.path(), "s3://bkt/two", None).await.unwrap();
+        }
+    }
+
+    /// The disk goes away while an object is written: the write went to
+    /// another place, and is not reported as done.
+    #[tokio::test]
+    async fn a_disk_that_goes_away_during_a_write_fails_it() {
+        struct GoesAway(PathBuf);
+        impl DurabilitySync for GoesAway {
+            fn sync_file(&self, file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+                if path.to_string_lossy().contains(".partial") {
+                    std::fs::remove_file(&self.0)?;
+                }
+                file.sync_all()
+            }
+            fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("bkt").join(ARCHIVE_MARKER);
+        let b = LocalFsBackend::with_sync(root.path(), Arc::new(GoesAway(marker)));
+        let f = tmp(b"payload");
+        b.mark_bucket("bkt", &[]).await.unwrap();
+        let error = b.put_object(f.path(), "s3://bkt/one", None).await;
+        assert!(error.unwrap_err().to_string().contains("not mounted"));
+    }
+
+    /// An archive from before the marker is known by its objects. Without any
+    /// of them the bucket is refused, until the operator says it is the one.
+    #[tokio::test]
+    async fn a_bucket_without_a_marker_is_known_by_the_objects_in_the_ledger() {
+        let root = tempfile::tempdir().unwrap();
+        let bucket = root.path().join("bkt");
+        let archived = ["s3://bkt/gone".to_owned(), "s3://bkt/a/here".to_owned()];
+        let b = LocalFsBackend::new(root.path());
+        assert!(!b.is_marked("bkt").await.unwrap());
+        let refused = b.mark_bucket("bkt", &archived).await.unwrap_err();
+        assert!(refused.to_string().contains(ARCHIVE_MARKER), "{refused}");
+        assert!(!bucket.exists(), "a refusal creates nothing");
+
+        std::fs::create_dir_all(bucket.join("a")).unwrap();
+        std::fs::write(bucket.join("a/here"), b"x").unwrap();
+        b.mark_bucket("bkt", &archived).await.unwrap();
+        assert!(b.is_marked("bkt").await.unwrap());
+
+        // Marked by hand, and with nothing in the ledger.
+        let b = LocalFsBackend::new(root.path());
+        std::fs::remove_dir_all(&bucket).unwrap();
+        std::fs::create_dir(&bucket).unwrap();
+        std::fs::write(bucket.join(ARCHIVE_MARKER), b"").unwrap();
+        assert!(b.is_marked("bkt").await.unwrap());
+        b.mark_bucket("bkt", &archived).await.unwrap();
+        b.mark_bucket("new", &[]).await.unwrap();
+        assert!(b.is_marked("new").await.unwrap());
+    }
+
+    /// A bucket the ledger has nothing in is a new one in the archive if the
+    /// objects or the marker of another are there, and refused if not: a
+    /// bucket named by the day is new on the first day the disk is away too.
+    #[tokio::test]
+    async fn a_new_bucket_is_known_by_the_other_buckets() {
+        let root = tempfile::tempdir().unwrap();
+        let b = LocalFsBackend::new(root.path());
+        let archived = ["s3://day-1/a".to_owned(), "s3://day-2/a".to_owned()];
+        let refused = b.mark_bucket("day-3", &archived).await.unwrap_err();
+        assert!(refused.to_string().contains("not mounted"), "{refused}");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let f = tmp(b"payload");
+        b.put_object(f.path(), "s3://day-1/a", None).await.unwrap();
+        assert!(
+            !b.is_marked("day-1").await.unwrap(),
+            "a write marks nothing"
+        );
+        b.mark_bucket("day-3", &archived).await.unwrap();
+        assert!(b.is_marked("day-3").await.unwrap());
+
+        // Its objects are gone, its marker is not.
+        std::fs::remove_dir_all(root.path().join("day-1")).unwrap();
+        b.mark_bucket("day-4", &["s3://day-3/a".to_owned()])
+            .await
+            .unwrap();
+        assert!(b.is_marked("day-4").await.unwrap());
+    }
+
+    /// An object that cannot be looked at does not end the search, and is
+    /// named when no other is found. (Its
+    /// name is too long for the filesystem.)
+    #[tokio::test]
+    async fn an_object_that_cannot_be_looked_at_does_not_end_the_search() {
+        let root = tempfile::tempdir().unwrap();
+        let b = LocalFsBackend::new(root.path());
+        std::fs::create_dir(root.path().join("bkt")).unwrap();
+        std::fs::write(root.path().join("bkt/here"), b"x").unwrap();
+        let bad = format!("s3://bkt/{}", "n".repeat(300));
+        let refused = b.mark_bucket("bkt", std::slice::from_ref(&bad)).await;
+        assert!(refused.unwrap_err().to_string().contains("cannot be told"));
+        b.mark_bucket("bkt", &[bad, "s3://bkt/here".to_owned()])
+            .await
+            .unwrap();
+        assert!(b.is_marked("bkt").await.unwrap());
+    }
+
+    /// A disk that is read-only for a while does not switch the check off:
+    /// once it is gone, the bucket is refused like any other.
+    #[tokio::test]
+    async fn a_read_only_disk_is_looked_at_again() {
+        struct ReadOnly;
+        impl DurabilitySync for ReadOnly {
+            fn sync_file(&self, _: &std::fs::File, _: &Path) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::ReadOnlyFilesystem.into())
+            }
+            fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let bucket = root.path().join("bkt");
+        std::fs::create_dir(&bucket).unwrap();
+        std::fs::write(bucket.join("a"), b"x").unwrap();
+        let archived = ["s3://bkt/a".to_owned()];
+        let b = LocalFsBackend::with_sync(root.path(), Arc::new(ReadOnly));
+        assert!(b.mark_bucket("bkt", &archived).await.unwrap());
+        std::fs::remove_file(bucket.join("a")).unwrap();
+        assert!(!b.is_marked("bkt").await.unwrap());
+        assert!(b.mark_bucket("bkt", &archived).await.is_err());
+    }
+
+    /// A marker that cannot be written leaves the bucket to be looked at
+    /// again, and is no error.
+    #[tokio::test]
+    async fn a_marker_that_does_not_fit_is_tried_again() {
+        struct Full(std::sync::atomic::AtomicBool);
+        impl DurabilitySync for Full {
+            fn sync_file(&self, _: &std::fs::File, _: &Path) -> std::io::Result<()> {
+                match self.0.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    true => Err(std::io::ErrorKind::StorageFull.into()),
+                    false => Ok(()),
+                }
+            }
+            fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let b = LocalFsBackend::new(file.join("archive"));
+        b.mark_bucket("bkt", &[]).await.unwrap();
+        assert!(
+            !b.is_marked("bkt").await.unwrap(),
+            "no directory, no marker"
+        );
+
+        let b = LocalFsBackend::with_sync(root.path(), Arc::new(Full(true.into())));
+        for marked in [false, true] {
+            assert_eq!(b.mark_bucket("bkt", &[]).await.unwrap(), marked);
+            assert_eq!(b.is_marked("bkt").await.unwrap(), marked);
+            assert_eq!(
+                root.path().join("bkt").join(ARCHIVE_MARKER).exists(),
+                marked
+            );
+        }
     }
 
     /// Records every durability call with what the tree looked like at that
