@@ -187,20 +187,39 @@ the pods back and let them go one by one
 ([Production HA §18](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
 The same goes for a change of the config, which also replaces every pod.
 
+**The partition does not hold the configuration back.** All pods read it from one
+ConfigMap, and `helm upgrade` replaces that at once. A pod that is held back, and whose
+container restarts for any reason, starts the old release on the new configuration. A
+node refuses a key it does not know. If the new chart writes such a key, that pod stays
+down until its turn, and with another pod being replaced that can be two voters at a
+time. With a change of the values alone, such a pod takes the new values before its
+turn. So look at the difference first (step 1), and do not pause between the pods for
+longer than the checks need.
+
 The commands are for `deployment.mode: colocated`, three replicas and a release named
 `vtop`. In `separated` mode there are two sets, `<fullname>-meta` and
 `<fullname>-data`: hold both back before the upgrade, then step the metadata set and
 after it the data set.
 
-1. **Hold every pod back.** The partition is the number of replicas:
+1. **Compare the configuration** of the running release with the new one. Look for keys
+   under `data:` that are new:
+
+    ```bash
+    helm get manifest vtop --namespace vtop > before.yaml
+    helm template vtop helm/vtop --namespace vtop -f my-values.yaml > after.yaml
+    diff before.yaml after.yaml
+    ```
+
+2. **Hold every pod back.** The partition is the number of replicas:
 
     ```bash
     kubectl -n vtop patch statefulset vtop \
       -p '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":3}}}}'
     ```
 
-2. **Upgrade the release**, with the new release's chart (or `image.tag`). No pod is
-   replaced yet. Check that the partition is still there:
+3. **Upgrade the release**, with the new release's chart (or `image.tag`), and without
+   `--force`, which can replace the set and the partition with it. No pod is replaced
+   yet, but the configuration is. Check that the partition is still there:
 
     ```bash
     helm upgrade vtop helm/vtop --namespace vtop -f my-values.yaml
@@ -208,7 +227,7 @@ after it the data set.
       -o jsonpath='{.spec.updateStrategy.rollingUpdate.partition}{"\n"}'
     ```
 
-3. **Let one pod go**, the one with the highest number, by lowering the partition by
+4. **Let one pod go**, the one with the highest number, by lowering the partition by
    one (`2` replaces `vtop-2`). Before you lower it again, check the replaced pod:
     - `/readyz` answers 200;
     - `vtopctl meta status`, asked of that pod, shows a `last_applied` that has reached
@@ -218,7 +237,7 @@ after it the data set.
       has caught up.
 
     Go on until the partition is `0`.
-4. **Raise the cluster feature level** once every pod runs the new release: `vtopctl
+5. **Raise the cluster feature level** once every pod runs the new release: `vtopctl
    meta enable-features`. Raising is permanent; see
    [Upgrades](../operate/upgrades.md#2-then-raise-the-cluster-feature-level).
 
