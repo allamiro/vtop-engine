@@ -14,7 +14,8 @@
 //! uniquely-prefixed `batch_id`s so they remain independent on a shared store.
 
 use crate::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, StateStore, VerificationClass,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, StateStore,
+    VerificationClass,
 };
 use vtop_core::errors::VtopError;
 use vtop_core::state_machine::BatchState;
@@ -101,6 +102,7 @@ pub async fn run_all(store: &dyn StateStore) {
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
     committed_batches_of_a_path_are_read_a_page_at_a_time(store).await;
     reads_a_row_or_a_page_at_a_time_give_the_whole_list(store).await;
+    a_filter_gives_the_ids_of_the_rows_that_pass_it(store).await;
     the_newest_object_uris_are_the_committed_ones_of_a_bucket(store).await;
     // Last: it claims every claimable row on the shared store.
     a_superseded_row_is_terminal_and_never_recovery_work(store).await;
@@ -741,6 +743,103 @@ async fn reads_a_row_or_a_page_at_a_time_give_the_whole_list(store: &dyn StateSt
         "batches_by_ids leaves an id with no row out"
     );
     assert_eq!(sorted(&store.batches_by_ids(&ids).await.unwrap()), whole);
+}
+
+/// What `list-batches` filters by. The store's answer is held to the rows, and
+/// to [`BatchFilter::matches`], which the command applies to each page again.
+pub(crate) async fn a_filter_gives_the_ids_of_the_rows_that_pass_it(store: &dyn StateStore) {
+    // `%` and `_` are no wildcards, and case counts.
+    for (id, source, created_at) in [
+        (
+            "filter-1",
+            "/srv/filter/app_1.log",
+            "2001-05-01T10:00:00+00:00",
+        ),
+        (
+            "filter-2",
+            "/srv/filter/appX1.log",
+            "2001-05-01T10:00:01.5+00:00",
+        ),
+        (
+            "filter-3",
+            "/srv/filter/App_1.log",
+            "2001-05-01T12:00:02+02:00",
+        ),
+        (
+            "filter-4",
+            "/srv/filter/100%/\u{e9}.log",
+            "2001-05-01T10:00:03Z",
+        ),
+    ] {
+        let mut row = sample_record(id);
+        row.source_name = source.into();
+        row.created_at = created_at.into();
+        store.save_batch_state(&row).await.unwrap();
+    }
+    store.mark_failed("filter-1", "no answer").await.unwrap();
+    store.mark_failed("filter-3", "no answer").await.unwrap();
+    store
+        .update_batch_state(
+            "filter-3",
+            BatchState::ReplayRequired,
+            &BatchPatch::default(),
+        )
+        .await
+        .unwrap();
+
+    let at = |text: &str| Some(text.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
+    let of = |states: &[BatchState], source: &str, since: Option<_>| BatchFilter {
+        states: states.to_vec(),
+        source: Some(source.to_owned()),
+        created_since: since,
+    };
+    let unfinished = [BatchState::Failed, BatchState::ReplayRequired];
+    let cases: [(BatchFilter, Option<u32>, &[&str]); 13] = [
+        (of(&[], "/filter/", None), None, &["4", "3", "2", "1"]),
+        (of(&[], "/filter/", None), Some(2), &["4", "3"]),
+        (of(&[], "/filter/", None), Some(0), &[]),
+        (of(&unfinished, "/filter/", None), None, &["3", "1"]),
+        (of(&unfinished, "/filter/", None), Some(1), &["3"]),
+        (of(&unfinished[..1], "/filter/", None), None, &["1"]),
+        (of(&[], "app_1", None), None, &["1"]),
+        (of(&[], "filter/100%/\u{e9}", None), None, &["4"]),
+        // The second counts, not its fraction.
+        (
+            of(&[], "/filter/", at("2001-05-01T10:00:01.9Z")),
+            None,
+            &["4", "3", "2"],
+        ),
+        (
+            of(&[], "/filter/", at("2001-05-01T12:00:00+02:00")),
+            None,
+            &["4", "3", "2", "1"],
+        ),
+        (of(&[], "/filter/", at("2001-05-01T10:00:04Z")), None, &[]),
+        (
+            of(&unfinished, "_1", at("2001-05-01T10:00:01Z")),
+            None,
+            &["3"],
+        ),
+        (of(&[], "no such source", None), None, &[]),
+    ];
+    let list = store.list_batches().await.unwrap();
+    for (filter, limit, expected) in cases {
+        let expected: Vec<String> = expected.iter().map(|n| format!("filter-{n}")).collect();
+        let ids = store.batch_ids_matching(&filter, limit).await.unwrap();
+        assert_eq!(ids, expected, "{filter:?}, limit {limit:?}");
+        let mut by_row: Vec<String> = list
+            .iter()
+            .filter(|row| filter.matches(row))
+            .map(|row| row.batch_id.clone())
+            .collect();
+        by_row.truncate(limit.map_or(usize::MAX, |limit| limit as usize));
+        assert_eq!(by_row, expected, "matches: {filter:?}, limit {limit:?}");
+    }
+    let every = store
+        .batch_ids_matching(&BatchFilter::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(every.len(), list.len(), "the empty filter");
 }
 
 /// The newest objects of one bucket, or of all, for finding out whether an

@@ -12,7 +12,7 @@
 //! Cargo feature and implements the exact same trait.
 
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
     VerificationClass,
 };
 use crate::sqlite_store::SqliteStateStore;
@@ -433,6 +433,33 @@ pub trait StateStore: Send + Sync {
     async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
         let rows = self.list_batches().await?;
         Ok(rows.into_iter().map(|row| row.batch_id).collect())
+    }
+
+    /// The ids of the rows `filter` passes, newest first, and no more than
+    /// `limit` of them. Rows created at the same instant come in no particular
+    /// order.
+    ///
+    /// Both SQL stores let the database choose, so one failed row of a large
+    /// ledger is found without the others being read. A row this release
+    /// cannot read is therefore no error here unless it passes.
+    ///
+    /// The default goes over every row; a store that can query overrides it,
+    /// and a store that wraps another forwards it.
+    async fn batch_ids_matching(
+        &self,
+        filter: &BatchFilter,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>, VtopError> {
+        let limit = limit.map_or(usize::MAX, |limit| limit as usize);
+        let mut ids = Vec::new();
+        self.for_each_batch(&mut |row| {
+            if ids.len() < limit && filter.matches(&row) {
+                ids.push(row.batch_id);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(ids)
     }
 
     /// What [`StateStore::claim_incomplete_batches`] leaves to other engine
@@ -867,6 +894,13 @@ mod tests {
     async fn the_default_committed_batches_of_path_answers_like_the_sql_stores() {
         let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
         crate::test_battery::committed_batches_of_a_path_are_read_a_page_at_a_time(&store).await;
+    }
+
+    /// As above, for `batch_ids_matching`.
+    #[tokio::test]
+    async fn the_default_batch_ids_matching_answers_like_the_sql_stores() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        crate::test_battery::a_filter_gives_the_ids_of_the_rows_that_pass_it(&store).await;
     }
 
     /// A store with no audit table refuses an audit read by name instead of

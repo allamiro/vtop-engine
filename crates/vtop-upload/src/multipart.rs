@@ -1129,44 +1129,44 @@ fn mix_seed(nanos: u64, part: u32, attempt: u32) -> u64 {
 /// Remove what a URL in an error must not carry (#668, vtop-observability):
 /// the user info and the query string, where a presigned request keeps its
 /// signature and credential scope. The scheme, host and path stay, so the
-/// message still says where the request went. `s3://` object paths are not
-/// URLs of this kind and are left alone.
+/// message still says where the request went. Every scheme counts, in either
+/// case. `s3://` object paths are not URLs of this kind and are left alone.
 pub fn redact_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    loop {
-        let next = ["https://", "http://"]
-            .iter()
-            .filter_map(|scheme| rest.find(scheme).map(|at| (at, scheme.len())))
-            .min();
-        let Some((start, scheme_len)) = next else {
-            out.push_str(rest);
-            return out;
-        };
-        out.push_str(&rest[..start]);
-        let end = rest[start..]
+    while let Some((before, after)) = rest.split_once("://") {
+        let is_object = before
+            .rsplit(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("s3"));
+        out.push_str(before);
+        out.push_str("://");
+        rest = after;
+        if is_object {
+            continue;
+        }
+        let end = after
             .find(|c: char| {
                 c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
             })
-            .map(|offset| start + offset)
-            .unwrap_or(rest.len());
-        let url = &rest[start..end];
-        let (scheme, after) = url.split_at(scheme_len);
-        let authority_end = after.find(['/', '?', '#']).unwrap_or(after.len());
-        let authority = &after[..authority_end];
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let authority = &url[..authority_end];
         let host = authority
             .rsplit_once('@')
             .map_or(authority, |(_, host)| host);
-        let tail = &after[authority_end..];
+        let tail = &url[authority_end..];
         let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-        out.push_str(scheme);
         out.push_str(host);
         out.push_str(&tail[..path_end]);
         if path_end < tail.len() {
             out.push_str("?[redacted]");
         }
-        rest = &rest[end..];
+        rest = &after[end..];
     }
+    out.push_str(rest);
+    out
 }
 
 fn human_bytes(bytes: u64) -> String {
@@ -2883,6 +2883,33 @@ mod tests {
             redact_urls("https://u:p@host.example/a#frag and http://h.example"),
             "https://host.example/a?[redacted] and http://h.example"
         );
+    }
+
+    #[test]
+    fn a_url_of_any_scheme_loses_its_query_and_user_info() {
+        for (text, redacted) in [
+            (
+                "HTTPS://u:p@h.example/k?sig=1 failed",
+                "HTTPS://h.example/k?[redacted] failed",
+            ),
+            (
+                "postgres://vtop:pw@db.example:5432/vtop",
+                "postgres://db.example:5432/vtop",
+            ),
+            (
+                "\u{201c}git+ssh://u@h/x\u{201d}",
+                "\u{201c}git+ssh://h/x\u{201d}",
+            ),
+            ("a://u:p@h (b://u@i) c://j/k/l", "a://h (b://i) c://j/k/l"),
+            ("://u:p@h", "://h"),
+            // An object's key can hold these characters.
+            (
+                "s3://b/k?a@b, S3://b/@k and http://u@h",
+                "s3://b/k?a@b, S3://b/@k and http://h",
+            ),
+        ] {
+            assert_eq!(redact_urls(text), redacted);
+        }
     }
 
     /// The sizes the resume notice speaks in.

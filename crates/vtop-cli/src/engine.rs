@@ -1316,7 +1316,14 @@ impl<'a> Pipeline<'a> {
                             .inc();
                     }
                 }
-                tracing::error!(batch_id, error = %m, "batch failed");
+                tracing::error!(
+                    batch_id,
+                    source = %source.source_name,
+                    source_type = source.source_type.as_str(),
+                    range = %window.range_token(),
+                    error = %crate::batch_list::redact_error(&m),
+                    "batch failed"
+                );
                 return Ok(VerifyStep::Finished(BatchOutcome {
                     batch_id: batch_id.clone(),
                     final_state: BatchState::Failed,
@@ -7236,7 +7243,7 @@ impl Engine {
                     // a VERIFIED range above it must not commit past it.
                     if let Err(e) = self
                         .store
-                        .mark_failed(&rec.batch_id, "recovered: replay required")
+                        .mark_failed(&rec.batch_id, reason_to_replay(&rec))
                         .await
                     {
                         self.report_lost_decision(&rec, BatchState::Failed, &e);
@@ -9178,6 +9185,17 @@ fn retired_half_way(rec: &BatchRecord) -> bool {
             .error_message
             .as_deref()
             .is_some_and(|m| m.starts_with(RETIRED_AS_COPY))
+}
+
+/// The error of a row that recovery hands back once more. Why its batch failed
+/// stays: `vtopctl status` shows it, and a range that no attempt gets through
+/// is handed back at each start. The text of a row that was to be retired as a
+/// copy is no such reason.
+fn reason_to_replay(rec: &BatchRecord) -> &str {
+    match rec.error_message.as_deref() {
+        Some(why) if !retired_half_way(rec) => why,
+        _ => "recovered: replay required",
+    }
 }
 
 /// Whether `row` is a committed copy of `rec`'s range (see
@@ -14859,6 +14877,13 @@ mod tests {
         }
         async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
             self.inner.batch_ids_newest_first().await
+        }
+        async fn batch_ids_matching(
+            &self,
+            filter: &vtop_state::BatchFilter,
+            limit: Option<u32>,
+        ) -> Result<Vec<String>, VtopError> {
+            self.inner.batch_ids_matching(filter, limit).await
         }
         async fn batches_by_ids(
             &self,
@@ -21071,6 +21096,34 @@ mod tests {
                 range.split(' ').next().unwrap_or_default().to_owned()
             })
             .collect()
+    }
+
+    /// Whoever reads the line has to find the data: which file, spool or
+    /// partition, and which part of it.
+    #[tokio::test]
+    async fn the_line_of_a_failed_batch_names_its_source_and_range() {
+        for (source_type, name, range) in [
+            (SourceType::Kafka, "kafka", "p0-0-9"),
+            (SourceType::File, "file", "b0-10"),
+            (SourceType::SyslogSpool, "syslog_spool", "b0-10"),
+        ] {
+            let (logs, _guard) = CapturedLogs::start();
+            let dir = tempfile::tempdir().unwrap();
+            let mut scripted =
+                ScriptedEngine::new(dir.path(), "failed-line", source_type, false, 1).await;
+            scripted.next_pass_reads(&[(0, 9)]);
+            scripted.pass_until(BatchState::Failed, 1).await;
+            let line = logs.line("batch failed");
+            for part in [
+                "ERROR",
+                "source=t ",
+                &format!("source_type=\"{name}\""),
+                &format!("range={range} "),
+                "error=manifest upload failed",
+            ] {
+                assert!(line.contains(part), "{part:?} in {line}");
+            }
+        }
     }
 
     const TOPIC_GONE: &str = "was to be read again, and its topic was deleted and recreated";

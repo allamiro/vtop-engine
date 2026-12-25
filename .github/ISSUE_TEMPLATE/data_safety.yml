@@ -135,6 +135,8 @@ body:
         - `vtopctl audit-coverage --config <file> --check-storage`
         - `vtopctl scrub --config <file>` (read-only; `--limit` or `--max-bytes-per-sec` bound it beside a live engine)
 
+        **Read the errors in it before pasting.** An error can quote what a server or an upload tool answered. Replace any key, token or password with `REDACTED`.
+
         If one of them fails or you can't run it, say why.
       render: text
     validations:

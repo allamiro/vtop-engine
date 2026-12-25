@@ -77,6 +77,36 @@ its lifecycle. `vtopctl replay` runs recovery once, for every batch that is not
 finished, and needs the engine stopped. With `--batch-id <id>` it first prints the
 state of that batch, and then does the same for all of them.
 
+**Why a batch failed** is in the ledger too. `vtopctl status` names the 10 newest that
+failed (`--limit` changes that), with the source, the range, the age and the error.
+`vtopctl list-batches` lists them all:
+
+```bash
+vtopctl list-batches --state failed,replay_required --config /etc/vtop/config.yaml
+```
+
+- `--state`, `--source` (a part of the path or topic), `--since` (when the batch was
+  begun, not when it failed: a time, or an age such as `90m` or `7d`) and `--limit` go
+  together. In `status` the first three also choose what is counted.
+- A batch that failed is normally `replay_required`, because the engine hands its range
+  back at once. It stays `failed` only if that write did not reach the ledger. So ask
+  for both.
+- `RANGE` is `b<first>-<end>` in bytes for a file or spool, with the end not
+  included, and `p<partition>-<first>-<last>` in offsets for Kafka.
+- A running engine reads the range of a failed batch again, as a new batch. The row of
+  the failed one stays. A start or `vtopctl replay` retires it once its source has been
+  committed past it. Until then each start hands the range back once more, and the row
+  keeps its error. So a row in this list is not by itself a gap in the archive:
+  `vtopctl audit-coverage` finds those.
+- A batch that ended because the store did not answer a verification request is not
+  `failed`. Its row keeps the state it had reached, without an error, and the reason is
+  only in the log (`process cycle error`).
+- User names, passwords and query strings are normally cut out of a URL in an error, and an AWS
+  access key id becomes `<key-id>`. An error can quote a tool or a server, so read it
+  before you post it.
+- With a filter or `--limit`, `list-batches` reads only the rows it lists. A row that
+  cannot be read is then found by `vtopctl status`, or by a list without them.
+
 `status` counts the ledger at one instant. `list-batches` prints a large ledger
 as it reads it, 500 rows at a time, newest first: the batches are those of the
 moment it started, each in the state it had when its page was read, and one

@@ -49,7 +49,7 @@ use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::Layer;
 
 pub use queue::{ExportQueue, FlushReport, QueueProbe};
-pub use redact::redact;
+pub use redact::{redact, redact_key_ids};
 pub use settings::{
     endpoint_display, settings_from, ConfigError, Export, QueueSettings, Sampler, Settings, Signal,
     ENDPOINT_ENV, METRICS_ENDPOINT_ENV, PROTOCOL, SERVICE_NAME_ENV, TRACES_ENDPOINT_ENV,
