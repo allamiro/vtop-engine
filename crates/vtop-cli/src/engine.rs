@@ -101,6 +101,11 @@ const MAX_FILE_SOURCES_PER_PASS: usize = 4_096;
 /// gives the number of the others, which are named a minute later.
 const MAX_UNREAD_NAMED: usize = 100;
 
+/// How many batches one pass names that ended in an error before the ledger
+/// had a row for them; one line more gives the number of the others. A ledger
+/// that takes no write, as on a full disk, ends every batch of the pass so.
+const MAX_WITHOUT_ROW_NAMED: usize = 100;
+
 /// The sources a pass of [`Engine::process_once`] did not finish with.
 #[derive(Default)]
 struct LeftBehind {
@@ -1278,7 +1283,13 @@ impl<'a> Pipeline<'a> {
                 // The message goes on the span redacted: a backend error can
                 // quote the signed URL it failed on.
                 trace.fail_with("failed", &m);
-                self.store.mark_failed(&batch_id, &m).await?;
+                if let Err(e) = self.store.mark_failed(&batch_id, &m).await {
+                    // Said nowhere else: the row has no error now, and
+                    // `batch failed` is not logged.
+                    return Err(VtopError::Other(format!(
+                        "{m}; the ledger did not take it as FAILED: {e}"
+                    )));
+                }
                 let replay_recorded = match self
                     .store
                     .update_batch_state(&batch_id, BatchState::ReplayRequired, &BatchPatch::default())
@@ -3695,6 +3706,9 @@ struct InFlight {
     /// The unit (Kafka partition, file at its inode) the window was read from.
     unit: String,
     window: Box<RecordedWindow>,
+    /// The id its ledger row was written under when it was queued, for the
+    /// line that names it if it ends in an error.
+    batch_id: Option<String>,
     /// The window's uncompressed bytes, held in memory until it settles.
     bytes: usize,
     /// A window of the same unit sealed BEFORE this one did not reach
@@ -4589,7 +4603,8 @@ impl Engine {
                 Ok(mut settled) => outcomes.append(&mut settled),
                 Err(e) => {
                     if go_on || search.is_some() || first_err.is_some() {
-                        tracing::error!(error = %e, source_type = %source_type, "process cycle error");
+                        let error = crate::batch_list::redact_error(&e.to_string());
+                        tracing::error!(%error, source_type = %source_type, "process cycle error");
                     }
                     first_err.get_or_insert(e);
                 }
@@ -5867,6 +5882,7 @@ impl Engine {
                     queue.push_back(InFlight {
                         unit,
                         window,
+                        batch_id: None,
                         bytes,
                         superseded: false,
                         not_read_again: false,
@@ -5896,6 +5912,7 @@ impl Engine {
                         queue.push_back(InFlight {
                             unit: unit_key(&window.start),
                             window,
+                            batch_id: None,
                             bytes,
                             superseded: false,
                             not_read_again: false,
@@ -5906,6 +5923,7 @@ impl Engine {
                         continue;
                     }
                 };
+                let batch_id = recorded.as_ref().map(|row| row.batch_id.clone());
                 let owned = owned.clone();
                 let slots = Arc::clone(&self.upload_slots);
                 let slot_debt = Arc::clone(&self.upload_slots_debt);
@@ -5934,6 +5952,7 @@ impl Engine {
                 queue.push_back(InFlight {
                     unit: unit_key(&window.start),
                     window,
+                    batch_id,
                     bytes,
                     superseded: false,
                     not_read_again: false,
@@ -6219,6 +6238,8 @@ impl Engine {
         // reads them again, if the source grants it.
         let mut failed_above: Vec<RecordedWindow> = Vec::new();
 
+        let mut without_row = 0;
+
         // Failures first, wherever they are in the queue: the read head is
         // past them, and the next read must start at their first byte.
         for i in 0..queue.len() {
@@ -6227,6 +6248,32 @@ impl Engine {
             }
             queue[i].failure_handled = true;
             let window = &queue[i].window;
+            if let Some(Err(e)) = &queue[i].result {
+                // The pass returns the first error only, and without the batch
+                // it belongs to. A batch that is `FAILED` has said so itself.
+                let batch_id = queue[i].batch_id.as_deref();
+                let (source, range) = (window.source(), window.range());
+                let error = crate::batch_list::redact_error(&e.to_string());
+                without_row += usize::from(batch_id.is_none());
+                if batch_id.is_some() || without_row <= MAX_WITHOUT_ROW_NAMED {
+                    tracing::error!(
+                        batch_id,
+                        source = %source,
+                        source_type = source_type.as_str(),
+                        range = %range,
+                        error = %error,
+                        "batch ended in an error before it was VERIFIED"
+                    );
+                } else {
+                    tracing::debug!(
+                        source = %source,
+                        source_type = source_type.as_str(),
+                        range = %range,
+                        error = %error,
+                        "batch ended in an error before it was VERIFIED"
+                    );
+                }
+            }
             self.failed_ranges.failed(&window.start, &window.end);
             if queue[i].not_read_again {
                 self.report_not_read_again(
@@ -6308,6 +6355,16 @@ impl Engine {
             // data (#627). Remembered from memory.
             handed_back.push((*entry.window).clone());
             self.recorded.remember((*entry.window).clone());
+        }
+
+        if without_row > MAX_WITHOUT_ROW_NAMED {
+            tracing::error!(
+                source_type = source_type.as_str(),
+                unnamed = without_row - MAX_WITHOUT_ROW_NAMED,
+                "more batches ended in an error before the ledger had a row for them than one \
+                 pass names; their ranges are handed back like those of the others. A debug \
+                 level log names each"
+            );
         }
 
         // Then commits, from the front only.
@@ -8357,7 +8414,8 @@ impl Engine {
                     break 'run cause;
                 }
                 if let Err(e) = self.run_source(st.clone(), false).await {
-                    tracing::error!(error = %e, source_type = %st, "process cycle error");
+                    let error = crate::batch_list::redact_error(&e.to_string());
+                    tracing::error!(%error, source_type = %st, "process cycle error");
                 }
             }
             if let Some(mx) = telemetry::metrics() {
@@ -8474,8 +8532,9 @@ impl Engine {
                         }
                     }
                     Err(e) => {
-                        tracing::error!(error = %e, source_type = %st, "shutdown flush error");
-                        first_failure.get_or_insert_with(|| format!("{st} pass failed: {e}"));
+                        let error = crate::batch_list::redact_error(&e.to_string());
+                        tracing::error!(%error, source_type = %st, "shutdown flush error");
+                        first_failure.get_or_insert_with(|| format!("{st} pass failed: {error}"));
                     }
                 }
             }
@@ -12578,6 +12637,7 @@ mod tests {
                         bounded: false,
                         above_replay: false,
                     }),
+                    batch_id: None,
                     bytes: 0,
                     superseded: false,
                     not_read_again: false,
@@ -19717,12 +19777,12 @@ mod tests {
 
     /// Delegates to the real adapter except that discovery always fails, so
     /// `run_source` itself returns `Err`.
-    struct DiscoveryFails(Box<dyn SourceAdapter>);
+    struct DiscoveryFails(Box<dyn SourceAdapter>, String);
 
     #[async_trait::async_trait]
     impl SourceAdapter for DiscoveryFails {
         async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
-            Err(VtopError::Source("test: discovery unavailable".into()))
+            Err(VtopError::Source(self.1.clone()))
         }
         async fn read_batch_candidates(
             &mut self,
@@ -19760,9 +19820,10 @@ mod tests {
         // Discovery fails before the gate, so no pass ever arrives: the
         // driver only needs to exist.
         let inner = engine.adapters.remove(&SourceType::File).unwrap();
+        let why = "test: discovery unavailable".to_owned();
         engine
             .adapters
-            .insert(SourceType::File, Box::new(DiscoveryFails(inner)));
+            .insert(SourceType::File, Box::new(DiscoveryFails(inner, why)));
 
         let result = run_straight_to_the_flush(&mut engine, arrivals, permits).await;
 
@@ -21160,6 +21221,172 @@ mod tests {
                 assert!(line.contains(part), "{part:?} in {line}");
             }
         }
+    }
+
+    /// The store takes the batches and does not answer when it is asked to
+    /// verify them. None becomes `FAILED`, and the pass returns the first
+    /// error alone, so each has a line of its own.
+    #[tokio::test]
+    async fn each_batch_whose_check_got_no_answer_is_named_with_its_source_and_range() {
+        for (source_type, name, ranges) in [
+            (SourceType::Kafka, "kafka", ["p0-0-9", "p0-10-19"]),
+            (SourceType::File, "file", ["b0-10", "b10-20"]),
+            (SourceType::SyslogSpool, "syslog_spool", ["b0-10", "b10-20"]),
+        ] {
+            let (logs, _guard) = CapturedLogs::start();
+            let dir = tempfile::tempdir().unwrap();
+            let mut scripted =
+                ScriptedEngine::new(dir.path(), "no-answer", source_type, false, 0).await;
+            scripted.engine.backend =
+                Arc::new(UnreadableObjects(Arc::new(vtop_upload::MockBackend::new())));
+            scripted.next_pass_reads(&[(0, 9), (10, 19)]);
+            scripted.pass_until(BatchState::ManifestUploaded, 2).await;
+
+            let phrase = "batch ended in an error before it was VERIFIED";
+            assert_eq!(ranges_named(&logs, phrase), ranges, "{name}: each, once");
+            assert!(ranges_named(&logs, "batch failed").is_empty(), "{name}");
+            let lines = logs.lines();
+            for row in scripted.engine.store.list_batches().await.unwrap() {
+                let line = lines
+                    .iter()
+                    .find(|line| line.contains(phrase) && line.contains(&row.batch_id))
+                    .unwrap_or_else(|| panic!("{name}: no line for {}", row.batch_id));
+                for part in [
+                    "ERROR",
+                    "source=t ",
+                    &format!("source_type=\"{name}\""),
+                    "connection reset",
+                ] {
+                    assert!(line.contains(part), "{part:?} in {line}");
+                }
+            }
+        }
+    }
+
+    /// A ledger that takes no row ends every batch of the pass, thousands of
+    /// them for as long as its disk is full: 100 have a line, and one line
+    /// more has the number of the others.
+    #[tokio::test]
+    async fn batches_without_a_row_are_named_up_to_a_limit() {
+        for (source_type, name) in [
+            (SourceType::Kafka, "kafka"),
+            (SourceType::File, "file"),
+            (SourceType::SyslogSpool, "syslog_spool"),
+        ] {
+            let (logs, _guard) = CapturedLogs::start();
+            let dir = tempfile::tempdir().unwrap();
+            let mut scripted =
+                ScriptedEngine::new(dir.path(), "no-row", source_type, false, 0).await;
+            FaultyLedger::install(&mut scripted.engine, &[LedgerWrite::Insert]).await;
+            // One source, so the first row that is refused stops them all.
+            let ranges: Vec<_> = (0..150).map(|n| (n * 10, n * 10 + 9)).collect();
+            scripted.next_pass_reads(&ranges);
+            scripted.passes(1).await;
+
+            let phrase = "batch ended in an error before it was VERIFIED";
+            assert_eq!(ranges_named(&logs, phrase).len(), 100, "{name}");
+            let rest = logs.line("more batches ended in an error");
+            for part in ["ERROR", "unnamed=50", &format!("source_type=\"{name}\"")] {
+                assert!(rest.contains(part), "{part:?} in {rest}");
+            }
+            assert!(scripted
+                .engine
+                .store
+                .list_batches()
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    /// The limit is for batches without a row alone: one that has a row is in
+    /// the ledger without its reason, so its line is always there.
+    #[tokio::test]
+    async fn every_batch_that_has_a_row_is_named() {
+        let (logs, _guard) = CapturedLogs::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut scripted =
+            ScriptedEngine::new(dir.path(), "many-rows", SourceType::Kafka, false, 0).await;
+        scripted.engine.backend =
+            Arc::new(UnreadableObjects(Arc::new(vtop_upload::MockBackend::new())));
+        let ranges: Vec<_> = (0..101).map(|n| (n * 10, n * 10 + 9)).collect();
+        scripted.next_pass_reads(&ranges);
+        scripted.passes(1).await;
+
+        let phrase = "batch ended in an error before it was VERIFIED";
+        assert_eq!(ranges_named(&logs, phrase).len(), 101);
+        let lines = logs.lines();
+        assert!(!lines.iter().any(|line| line.contains("more batches ended")));
+        for row in scripted.engine.store.list_batches().await.unwrap() {
+            assert!(lines.iter().any(|line| line.contains(&row.batch_id)));
+        }
+    }
+
+    /// A batch fails, and the ledger does not take that either. Its row has no
+    /// error and `batch failed` is not logged, so why it failed is in this line
+    /// or nowhere.
+    #[tokio::test]
+    async fn a_failure_the_ledger_did_not_take_is_logged_with_both_reasons() {
+        for (source_type, name) in [
+            (SourceType::Kafka, "kafka"),
+            (SourceType::File, "file"),
+            (SourceType::SyslogSpool, "syslog_spool"),
+        ] {
+            let (logs, _guard) = CapturedLogs::start();
+            let dir = tempfile::tempdir().unwrap();
+            let mut scripted =
+                ScriptedEngine::new(dir.path(), "both-reasons", source_type, false, 1).await;
+            let refused = LedgerWrite::To(BatchState::Failed);
+            FaultyLedger::install(&mut scripted.engine, &[refused]).await;
+            scripted.next_pass_reads(&[(0, 9)]);
+            scripted.passes(1).await;
+
+            let line = logs.line("batch ended in an error before it was VERIFIED");
+            for part in [
+                "manifest upload failed",
+                "SlowDown",
+                "ledger write To(Failed) refused",
+            ] {
+                assert!(line.contains(part), "{name}: {part:?} in {line}");
+            }
+            assert!(ranges_named(&logs, "batch failed").is_empty(), "{name}");
+        }
+    }
+
+    /// An error can quote the URL it was about. It is logged by the pass, by
+    /// the flush of a stop, and returned to whoever called.
+    #[tokio::test]
+    async fn the_error_of_a_pass_is_logged_and_returned_without_its_secrets() {
+        let (logs, _guard) = CapturedLogs::start();
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = ScriptedEngine::new(dir.path(), "secret", SourceType::File, false, 0)
+            .await
+            .engine;
+        let inner = engine.adapters.remove(&SourceType::File).unwrap();
+        let url = "https://user:hidden@store.example/key?X-Amz-Signature=hidden";
+        engine.adapters.insert(
+            SourceType::File,
+            Box::new(DiscoveryFails(inner, format!("test: no answer from {url}"))),
+        );
+        let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
+        let said = |phrase: &str| logs.lines().iter().any(|line| line.contains(phrase));
+        let driver = async {
+            while !said("process cycle error") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop.send("test-stop").unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::join!(engine.run_until(ChannelShutdown(requests)), driver)
+        })
+        .await
+        .expect("the run must end after the flush");
+
+        let returned = result.unwrap_err().to_string();
+        assert!(returned.contains("store.example/key"), "{returned}");
+        assert!(!returned.contains("hidden"), "{returned}");
+        assert!(said("shutdown flush error") && said("store.example/key"));
+        assert!(!said("hidden"), "{:?}", logs.lines());
     }
 
     const TOPIC_GONE: &str = "was to be read again, and its topic was deleted and recreated";
