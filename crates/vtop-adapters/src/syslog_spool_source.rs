@@ -13,6 +13,7 @@ use crate::file_source::{
     CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::own_files::OwnFiles;
 use crate::patterns::{self, Patterns};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -75,6 +76,7 @@ pub struct SyslogSpoolSource {
     unseen: std::sync::Mutex<Unseen>,
     /// Which patterns matched no file. A Mutex for the same reason.
     patterns: std::sync::Mutex<Patterns>,
+    own_files: OwnFiles,
     cursors: HashMap<String, SpoolCursor>,
     /// Per spool, the recorded ends its re-reads stop at (#626), as the file
     /// source keeps them: end -> (start, inode).
@@ -121,6 +123,7 @@ impl SyslogSpoolSource {
             paths,
             unseen: Default::default(),
             patterns: Default::default(),
+            own_files: OwnFiles::default(),
             cursors: HashMap::new(),
             cuts: HashMap::new(),
             refused_cuts: Vec::new(),
@@ -137,6 +140,12 @@ impl SyslogSpoolSource {
             lost_while_left: LostWhileLeft::default(),
             read_in_part: Default::default(),
         }
+    }
+
+    /// The files `own` names are no spools, whatever the patterns match.
+    pub fn with_own_files(mut self, own: OwnFiles) -> Self {
+        self.own_files = own;
+        self
     }
 
     /// Bound the next [`SourceAdapter::read_all_batch_candidates`], as
@@ -353,9 +362,11 @@ impl SyslogSpoolSource {
         let mut by_pattern = Vec::with_capacity(self.paths.len());
         let mut files = Vec::new();
         let mut unseen = BTreeMap::new();
+        let mut own = self.own_files.look();
         for pattern in &self.paths {
             let mut of_this = patterns::Matched::default();
             each_match(pattern, |found| match found {
+                Match::File(path, _) if own.is_own(&path) => of_this.leave_out(path),
                 Match::File(path, _) => {
                     of_this.files += 1;
                     files.push(path);

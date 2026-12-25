@@ -12,6 +12,7 @@ use crate::base::{
 };
 use crate::continuity::{self, Discontinuity, Observed};
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::own_files::OwnFiles;
 use crate::patterns::{self, Patterns};
 use crate::rotated::{self, HeldFile, Replay, RotatedFile};
 use crate::write_lease;
@@ -1026,6 +1027,7 @@ pub struct FileSource {
     unseen: std::sync::Mutex<Unseen>,
     /// Which patterns matched no file. A Mutex for the same reason.
     patterns: std::sync::Mutex<Patterns>,
+    own_files: OwnFiles,
     /// How long a fully archived file must stay unwritten before
     /// `delete_after_commit` removes it (#619, see [`DeleteCandidate`]).
     delete_quiet: Duration,
@@ -1729,6 +1731,7 @@ impl FileSource {
             warned_aliases: std::sync::Mutex::new(HashMap::new()),
             unseen: Default::default(),
             patterns: Default::default(),
+            own_files: OwnFiles::default(),
             held: HashMap::new(),
             rotated: Vec::new(),
             max_held: rotated::MAX_HELD_FILES,
@@ -1812,6 +1815,12 @@ impl FileSource {
         self
     }
 
+    /// The files `own` names are no sources, whatever the patterns match.
+    pub fn with_own_files(mut self, own: OwnFiles) -> Self {
+        self.own_files = own;
+        self
+    }
+
     /// The regular files the source's patterns match, each once, with the
     /// identity that tells them apart (one stat per file): what discovery
     /// lists, and what [`Self::recognise_rotated`] looks at. In pattern
@@ -1826,12 +1835,14 @@ impl FileSource {
         let mut unseen = Vec::new();
         let mut seen = std::collections::HashSet::<std::path::PathBuf>::new();
         let mut by_pattern = Vec::with_capacity(self.paths.len());
+        let mut own = self.own_files.look();
         for pattern in &self.paths {
             let mut of_this = patterns::Matched::default();
             // ONE metadata call answers both questions: the is-a-file test
             // and the identity the alias check needs. A second stat per file
             // per cycle would tax back part of what #363 reclaimed.
             each_match(pattern, |found| match found {
+                Match::File(p, _) if own.is_own(&p) => of_this.leave_out(p),
                 Match::File(p, md) => {
                     of_this.files += 1;
                     if seen.insert(without_dot_components(&p)) {

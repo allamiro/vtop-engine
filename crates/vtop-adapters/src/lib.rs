@@ -12,6 +12,7 @@ pub mod kafka_source;
 #[cfg(feature = "kafka")]
 mod kafka_topic_id;
 mod listing;
+mod own_files;
 mod patterns;
 mod rotated;
 pub mod syslog_spool_source;
@@ -24,6 +25,7 @@ pub use base::{DiscoveredSource, ReadResult, ReplayRange, SourceAdapter};
 pub use file_source::FileSource;
 #[cfg(feature = "kafka")]
 pub use kafka_source::KafkaSource;
+pub use own_files::OwnFiles;
 pub use syslog_spool_source::SyslogSpoolSource;
 
 /// Make a FIFO at `path`, for the tests that check one is never opened.

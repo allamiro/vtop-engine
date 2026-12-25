@@ -7,7 +7,7 @@
 
 use crate::listing::directory_of;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use vtop_core::types::SourceType;
 
@@ -17,12 +17,23 @@ use vtop_core::types::SourceType;
 const GRACE: Duration = Duration::from_secs(60);
 
 /// What one listing found for one pattern.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Matched {
     pub(crate) files: usize,
     /// Paths that could not be looked up. Their reads fail and name them, so
     /// a pattern with one of these is not an empty one.
     pub(crate) unseen: usize,
+    /// Files the engine wrote itself ([`crate::OwnFiles`]), which are left
+    /// out of `files`, and one of them.
+    pub(crate) own: usize,
+    pub(crate) own_example: Option<PathBuf>,
+}
+
+impl Matched {
+    pub(crate) fn leave_out(&mut self, path: PathBuf) {
+        self.own += 1;
+        self.own_example.get_or_insert(path);
+    }
 }
 
 /// A line to log about one pattern.
@@ -38,6 +49,7 @@ struct State {
     matched_before: bool,
     empty_since: Option<Instant>,
     said: bool,
+    said_own: bool,
 }
 
 /// What the last listings found for each pattern of a source.
@@ -62,10 +74,16 @@ impl Patterns {
         for (pattern, found) in patterns.iter().zip(found) {
             let directory = directory_of(pattern);
             let there = found.files > 0 || directory.is_dir();
-            let is_empty = found.files == 0 && found.unseen == 0 && !(deletes && there);
+            let is_empty = found.files + found.unseen + found.own == 0 && !(deletes && there);
             empty += i64::from(is_empty);
             if let Some(line) = self.next_line(pattern, found.files > 0, is_empty, Instant::now()) {
                 log(source_type, pattern, directory, there, &line);
+            }
+            if let Some(example) = &found.own_example {
+                let state = self.states.entry(pattern.clone()).or_default();
+                if !std::mem::replace(&mut state.said_own, true) {
+                    log_own(source_type, pattern, found.own, example);
+                }
             }
         }
         if let Some(metrics) = vtop_core::telemetry::metrics() {
@@ -133,6 +151,19 @@ fn log(source_type: &SourceType, pattern: &str, directory: PathBuf, there: bool,
             "source pattern is not empty any more; the engine reads what it matches"
         ),
     }
+}
+
+fn log_own(source_type: &SourceType, pattern: &str, files: usize, example: &Path) {
+    tracing::warn!(
+        source_type = source_type.as_str(),
+        pattern,
+        files,
+        example = %example.display(),
+        "source pattern matches files that this engine writes itself: its archive, its ledger or \
+         its work directory. They are neither archived nor deleted; every other file that the \
+         pattern matches is. Name the application's directories in the pattern, or keep the \
+         engine's own files outside of them"
+    );
 }
 
 #[cfg(test)]

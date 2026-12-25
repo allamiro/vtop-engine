@@ -24,7 +24,7 @@ use vtop_adapters::file_source::{ArchivedEnd, CommittedFile, LostWhileLeft, Pass
 use vtop_adapters::warn_limit::{Said, WarnLimiter};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
-use vtop_adapters::{FileSource, SyslogSpoolSource};
+use vtop_adapters::{FileSource, OwnFiles, SyslogSpoolSource};
 use vtop_core::batch::{AdaptiveBatcher, BatchLimits, SealReason, TelemetryBatch};
 use vtop_core::compression::compress_batch;
 use vtop_core::config::{ResolvedStateStore, StreamConfig, StreamsConfig, VtopConfig};
@@ -3925,6 +3925,28 @@ fn acquire_instance_locks(
     Ok(locks)
 }
 
+/// Where this engine writes files on this host, for the sources to leave out.
+fn own_files(config: &VtopConfig, state_store: &ResolvedStateStore) -> OwnFiles {
+    let upload = &config.upload;
+    let archive = upload
+        .local_path
+        .as_ref()
+        .filter(|_| upload.backend == "localfs")
+        .map(|root| {
+            let root = std::path::Path::new(root);
+            if crate::object_lock::bucket_is_templated(&upload.bucket) {
+                root.to_owned()
+            } else {
+                root.join(partitioning::sanitize_bucket(&upload.bucket))
+            }
+        });
+    OwnFiles::new(
+        archive,
+        config.engine.work_dir.clone().into(),
+        vtop_core::config::sqlite_ledger_file(state_store.expose_secret()),
+    )
+}
+
 /// Refuse a SQLite ledger, `-wal` or `-shm` file other users can reach
 /// (#733), all of them in one message. Existing files only: a new ledger is
 /// created owner-only by the store. Nothing for PostgreSQL.
@@ -4131,6 +4153,7 @@ impl Engine {
                 ));
             }
         }
+        let own_files = own_files(&config, &state_store);
         if let Some(f) = &config.sources.file {
             if f.enabled {
                 if f.delete_after_commit && !cfg!(unix) {
@@ -4166,7 +4189,8 @@ impl Engine {
                             f.whole_file,
                         )
                         .with_delete_quiet_period(Duration::from_secs(f.delete_quiet_seconds))
-                        .with_delete_without_open_check(f.delete_without_open_check),
+                        .with_delete_without_open_check(f.delete_without_open_check)
+                        .with_own_files(own_files.clone()),
                     ),
                 );
             }
@@ -4175,7 +4199,9 @@ impl Engine {
             if s.enabled {
                 adapters.insert(
                     SourceType::SyslogSpool,
-                    Box::new(SyslogSpoolSource::new(s.paths.clone())),
+                    Box::new(
+                        SyslogSpoolSource::new(s.paths.clone()).with_own_files(own_files.clone()),
+                    ),
                 );
             }
         }

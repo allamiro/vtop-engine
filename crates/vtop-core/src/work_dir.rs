@@ -210,7 +210,9 @@ fn remove_unchanged_artifact(artifact: &Artifact) -> Result<bool, VtopError> {
     Ok(true)
 }
 
-fn is_vtop_artifact(name: &str) -> bool {
+/// Whether `name` is that of an object, a manifest or a receipt the engine
+/// writes, as it is named in the work directory and in the archive.
+pub fn is_vtop_artifact(name: &str) -> bool {
     name.starts_with("vtop-")
         && ARTIFACT_SUFFIXES
             .iter()
