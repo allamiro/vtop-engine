@@ -10,7 +10,7 @@
 //! overlap. A `copytruncate` twin holds the copies to the same tiling: a copy
 //! has a new inode, but every byte of it below the end of what was archived
 //! of the original hashes to the digest the original's committed row
-//! recorded, so it resumes there (`FileSource::recognise_copies`); a copy
+//! recorded, so it resumes there (`FileSource::resume_copies`); a copy
 //! nothing proves is read from byte 0 - a duplicate, never a loss.
 //!
 //! The same two rotations while ONE engine runs, archived to quiescence
