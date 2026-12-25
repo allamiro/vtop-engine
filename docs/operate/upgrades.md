@@ -145,8 +145,10 @@ upgraded in any order. The image's `latest` tag moves to 0.12.12. The Helm chart
     - What to do: do not rotate spools while `vtop_failed_total` rises. To get the lines
       archived afterwards, copy the rotated spool to a new name that a pattern matches
       (tested). The engine archives the whole copy, so its other lines are archived twice.
-    - Other sources: file and whole-file sources follow a renamed file and do not have this,
-      unless more than 128 files have a failed batch at once. Kafka has no files.
+    - Other sources: file and whole-file sources read a failed batch again from the renamed
+      file and do not have this, unless more than 128 files have a failed batch at once.
+      Kafka has no files. (Corrected after the release: lines that such a source had not
+      read at all by the rename are missing in the same way.)
     - With `copytruncate`, files, whole files and spools all lose the lines of a failed
       batch, because only the copy still has them. In three tries each, the ERROR line came
       at once for whole files, but only at the next start for files and spools. Here too, a
@@ -154,10 +156,11 @@ upgraded in any order. The image's `latest` tag moves to 0.12.12. The Helm chart
       all three).
     - Found in v0.12.11; earlier releases were not checked one by one.
 - The rest of the list for [v0.12.10](#upgrading-from-v0129-to-v01210) is
-  unchanged: a syslog spool that is renamed while it is being archived, an engine
-  that is killed again and again before its batches are due, an empty SQLite
+  unchanged: a file or syslog spool that is renamed while it is being archived, an
+  engine that is killed again and again before its batches are due, an empty SQLite
   ledger, a replica's lost disk, a range that stays without a leader, an older copy
   of the metadata nodes' directories, and a crash in the middle of a segment roll.
+  (Corrected after the release: the first point named spools only.)
 
 **Downgrade.** Only what the
 [compatibility matrix](../reference/compatibility.md#downgrade) records for the
@@ -273,10 +276,11 @@ The Helm chart is 0.7.18: nothing in it changed but the versions.
   the same first 4,096 bytes, and is long enough, the engine goes on at the old
   position and skips what is below it, without an error.
 - The rest of the list for [v0.12.10](#upgrading-from-v0129-to-v01210) is
-  unchanged: a syslog spool that is renamed while it is being archived, an engine
-  that is killed again and again before its batches are due, an empty SQLite
+  unchanged: a file or syslog spool that is renamed while it is being archived, an
+  engine that is killed again and again before its batches are due, an empty SQLite
   ledger, a replica's lost disk, a range that stays without a leader, an older copy
   of the metadata nodes' directories, and a crash in the middle of a segment roll.
+  (Corrected after the release: the first point named spools only.)
 
 **Downgrade.** Only what the
 [compatibility matrix](../reference/compatibility.md#downgrade) records for the
@@ -292,7 +296,9 @@ is then back.
 >   limit. The defaults need about 2 GiB.
 > - **Rotated names:** if a pattern matches the names your spools are rotated to,
 >   use names that do not change after the rename, such as logrotate's
->   `dateext`. Numbered names are archived again at every rotation.
+>   `dateext`. Numbered names are archived again at every rotation. If no
+>   pattern matches the rotated names, what was not read by the rename is lost
+>   to the archive, for files as for spools. (Corrected after the release.)
 >
 > **For file and spool sources, `process-once` can now log a WARN on an ordinary
 > run.** An alert on WARN, or cron's mail, can come for it. It is not a fault.
@@ -347,10 +353,13 @@ nothing in it changed but the versions.
    `batching.idle_poll_interval_ms` (2 s by default; a lower value makes it
    smaller). With a backlog or a stopped engine it can be the whole spool.
    Choose by which of the two you can carry, and rename less often if you can.
-   This is the syslog spool source only. The file source follows a renamed
-   file: in the renumbering test it archived every line once. It was not in the
-   backlog runs above
+   The duplicates are the syslog spool source's only. The file source follows a
+   renamed file to a name that a pattern matches: in the renumbering test, where
+   the pattern matched, it archived every line once. If no pattern matches the
+   new name, the file source has the same gap as the spool source, in whole-file
+   mode too. It was not in the backlog runs above
    ([Known limitations](../reference/limitations.md#known-limitations)).
+   (Corrected after the release.)
 3. **`process-once` says when a file or spool holds more than one run reads.**
    A run archives at most `max_records` lines and `max_bytes` of each. The new
    line, `source(s) hold more than one run reads of each`, comes after the
@@ -374,7 +383,8 @@ nothing in it changed but the versions.
 **Known open in v0.12.10.**
 
 - A syslog spool that is renamed while it is being archived costs duplicates or
-  a gap: see step 2.
+  a gap, and a file that is renamed to a name no pattern matches costs a gap: see
+  step 2. (Corrected after the release.)
 - A Kafka topic that is deleted and created again while the engine runs can lose
   the first records of the new topic to the archive, as in earlier releases, and
   a restart does not bring them. The steps are in the

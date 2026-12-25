@@ -282,6 +282,17 @@ jobs:
         if: matrix.primary
         run: cargo test -p vtop-cli --features failpoints --locked --test failpoints
 
+      # The engine killed while it reads a renamed file to its end. The same
+      # cases on PostgreSQL are in postgres-matrix.yml, which a change to the
+      # file source does not run.
+      - name: Files renamed to a name no pattern matches (in-repo test)
+        if: matrix.primary
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --features failpoints --locked \
+            --test renamed_unlisted -- sqlite:: 2>&1 | tee renamed.log
+          grep -q 'test result: ok. 5 passed' renamed.log
+
       - name: Build vtopctl with failpoints
         env:
           FEATURES: ${{ matrix.features }}

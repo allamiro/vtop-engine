@@ -1,9 +1,10 @@
 //! The read pass as it was before #736 made it keep only what must wait, for
 //! `pass_tests` to compare the pass with. It held a job, an outcome and a path
 //! for every file until the last read had ended. Its text is unchanged but for
-//! what `Seen` counts, the delay a test gives a read, a deleted file's
-//! outcome, which has no variant of its own any more, and the shape of what
-//! the patterns match. It knows no path that could not be looked up.
+//! what `Seen` counts, the files read on after a rename (`follow`), the delay a
+//! test gives a read, a deleted file's outcome, which has no variant of its own
+//! any more, and the shape of what the patterns match. It knows no path that
+//! could not be looked up.
 
 use super::pass_tests::Seen;
 use super::*;
@@ -16,7 +17,7 @@ type PassRead = (
     String,
     u64,
     PassOutcome,
-    bool,
+    Vec<u64>,
     bool,
     Option<Waiting>,
 );
@@ -56,11 +57,13 @@ impl FileSource {
         // Expired rotated descriptors are closed first: one still open on a
         // file would make its delete's lease fail.
         self.expire_rotated();
-        let due: Vec<(usize, DeleteJob)> = sources
+        self.follow_departures().await;
+        let mut due: Vec<(usize, DeleteJob)> = sources
             .iter()
             .enumerate()
             .filter_map(|(i, s)| self.due_delete(&s.source_name).map(|job| (i, job)))
             .collect();
+        Self::lend_once(&mut due);
         let attempts: Vec<(usize, DeleteAttempt)> = futures::stream::iter(
             due.into_iter()
                 .map(|(i, job)| async move { (i, job.run_blocking().await) }),
@@ -105,8 +108,9 @@ impl FileSource {
         }
         let budget = limit.map(PassBudget::new);
         let budget = budget.as_ref();
-        let keep = self.room_to_keep();
-        let keep = Some(&keep);
+        let places = self.room_to_keep(jobs.iter().map(|(_, job)| job.path.as_str()));
+        let places = &places;
+        let keep = Some(places);
 
         let results: Vec<PassRead> =
             futures::stream::iter(jobs.into_iter().enumerate().map(|(order, (i, job))| {
@@ -126,6 +130,7 @@ impl FileSource {
                     let (path, start) = (job.path.clone(), job.start);
                     let (outcome, drained, admitted, found) =
                         Self::run_job(job, max_records, max_bytes, whole_file, turn, keep).await;
+                    places.read(&path);
                     if let Some(delay) = delay {
                         tokio::time::sleep(delay).await;
                     }
@@ -136,7 +141,7 @@ impl FileSource {
             .collect()
             .await;
         for (.., outcome, drained, _, _) in &results {
-            seen.outcome(outcome, *drained);
+            seen.outcome(outcome, !drained.is_empty());
         }
         if resume_at.is_some_and(|at| at > 0) {
             seen.note("a pass that wraps");
@@ -169,7 +174,7 @@ impl FileSource {
                  what one pass holds in memory"
             );
         }
-        let mut results: Vec<(usize, String, u64, PassOutcome, bool)> = results
+        let mut results: Vec<(usize, String, u64, PassOutcome, Vec<u64>)> = results
             .into_iter()
             .map(|(i, _, path, start, outcome, drained, ..)| (i, path, start, outcome, drained))
             .collect();
@@ -179,7 +184,7 @@ impl FileSource {
                 sources[i].source_name.clone(),
                 0,
                 PassOutcome::Nothing,
-                false,
+                Vec::new(),
             )
         }));
         // buffer_unordered completes in I/O order; report in source order.
@@ -217,7 +222,7 @@ impl FileSource {
         // holds, so the caller sees one outcome per source however the cycle
         // got there.
         for (source_index, path, start, outcome, drained) in results {
-            let mut result = self.apply_outcome(&path, start, outcome, drained);
+            let mut result = self.apply_outcome(&path, start, outcome, &drained);
             if let Ok(reads) = &mut result {
                 self.read_on_after_cuts(&path, reads, max_records, max_bytes, &mut room)
                     .await;
@@ -231,6 +236,7 @@ impl FileSource {
                 result,
             });
         }
+        self.report_unheld();
         // The reads overlapped, so the pass's wall-clock is one shared bucket
         // (splitting per source would double-count it): productive if ANY file
         // yielded, else failed if ANY file errored, else empty. File reads
@@ -303,6 +309,7 @@ impl FileSource {
             }
         }
         self.waiting = still;
+        lost.retain(|(path, was, why)| *why == CUT || !self.follows(path, was.inode));
 
         // Where the files that left their path are now. Only those are looked
         // up, and the listing is made only when this pass did not have them.

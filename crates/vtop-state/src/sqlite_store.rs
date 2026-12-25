@@ -511,6 +511,8 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
     let tail: Option<String> = r.get("tail");
     let ctime: Option<String> = r.get("ctime");
     let prefix: Option<String> = r.get("prefix");
+    let records: Option<i64> = r.get("records");
+    let read_from: Option<i64> = r.get("read_from");
     Some(CommittedCursor {
         path: path?,
         inode: inode.and_then(|i| i.parse().ok()),
@@ -523,6 +525,8 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
         prefix_digest: prefix
             .as_deref()
             .and_then(crate::models::parse_prefix_digest),
+        batch_records: records.and_then(|n| n.try_into().ok()),
+        read_from: read_from.and_then(|at| at.try_into().ok()),
         passed_over: None,
     })
 }
@@ -1365,16 +1369,19 @@ impl StateStore for SqliteStateStore {
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
+                        record_count AS records, \
+                        CAST(json_extract(progress_end_json, '$.start_byte') AS INTEGER) AS read_from, \
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
-                        written, MAX(written) OVER (PARTITION BY path) AS last_written, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, \
+                        read_from, written, MAX(written) OVER (PARTITION BY path) AS last_written, \
                         ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, written \
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, \
+                    read_from, written \
              FROM latest WHERE rn = 1 OR written = last_written ORDER BY path, rn",
         )
         .bind(BatchState::SourceCommitted.as_str())
@@ -1417,16 +1424,19 @@ impl StateStore for SqliteStateStore {
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
+                        record_count AS records, \
+                        CAST(json_extract(progress_end_json, '$.start_byte') AS INTEGER) AS read_from, \
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, \
-                        written, MAX(written) OVER (PARTITION BY path, inode) AS last_written, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, \
+                        read_from, written, MAX(written) OVER (PARTITION BY path, inode) AS last_written, \
                         created_at, batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path, inode ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, written \
+             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, \
+                    read_from, written \
              FROM latest WHERE rn = 1 OR written = last_written \
              ORDER BY path, created_at DESC, batch_id DESC",
         )

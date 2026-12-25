@@ -212,6 +212,7 @@ jobs:
               - 'crates/vtop-cli/src/row_stamps.rs'
               - 'crates/vtop-cli/tests/clock_steps.rs'
               - 'crates/vtop-cli/tests/postgres_migrate_restore.rs'
+              - 'crates/vtop-cli/tests/renamed_unlisted.rs'
               - 'docs/operate/troubleshooting.md'
               - 'tests/integration_state_recovery.rs'
               - 'Cargo.toml'

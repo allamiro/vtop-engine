@@ -2117,7 +2117,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
     let file = |end: u64, content: Option<ContentFingerprint>| ProgressMarker::File {
         path: "/fp.log".into(),
         inode: Some(9),
-        start_byte: 0,
+        start_byte: end - 1,
         end_byte: end,
         file_size: end,
         // Carried to the seed for the deferred delete (#619): the newest's.
@@ -2162,6 +2162,8 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
     ] {
         let mut r = sample_record(id);
         r.source_type = source_type;
+        // The newest row's own, not an older one's.
+        r.record_count = (id == "fp-3").then_some(7);
         r.progress_start = marker.clone();
         r.progress_end = marker;
         store.save_batch_state(&r).await.unwrap();
@@ -2183,6 +2185,8 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             tail_fingerprint: tail(5000),
             observed_ctime: Some("2026-01-01T00:00:01.000005000+00:00".into()),
             prefix_digest: None,
+            batch_records: Some(7),
+            read_from: Some(4999),
             passed_over: None,
         })
     );
@@ -2202,6 +2206,8 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             tail_fingerprint: None,
             observed_ctime: None,
             prefix_digest: None,
+            batch_records: None,
+            read_from: Some(0),
             passed_over: None,
         }),
         "the newest row predates the fields: unknown, not an older row's values"
@@ -2451,6 +2457,8 @@ async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(store: 
         tail_fingerprint: None,
         observed_ctime: None,
         prefix_digest: None,
+        batch_records: None,
+        read_from: Some(0),
         passed_over: None,
     };
     assert_eq!(
@@ -2614,6 +2622,8 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         tail_fingerprint: None,
         observed_ctime: None,
         prefix_digest: None,
+        batch_records: None,
+        read_from: Some(0),
         passed_over: None,
     };
     assert_eq!(
@@ -2678,6 +2688,8 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
             tail_fingerprint: None,
             observed_ctime: None,
             prefix_digest: None,
+            batch_records: None,
+            read_from: Some(0),
             passed_over: None,
         }],
         "the spool answers with the newest inode and that inode's maximum"

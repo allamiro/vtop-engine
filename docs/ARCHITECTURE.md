@@ -762,10 +762,14 @@ Limits, stated plainly:
   said once per covering commit; one that repeats while its cause lasts (a
   process holds the file, the rename fails) is said once, then at debug.
 
-- The **unread tail of a rotated-away file** is not read through the old path.
-  If the rotated name (`app.log.1`) also matches a configured pattern, it is
-  discovered as a source of its own. What it is read from depends on when the
-  rotation happened:
+- The **unread tail of a file renamed away** is not in the file at the path any
+  more. If no pattern matches the new name, the file source reads it to its end
+  through the descriptor it keeps
+  ([below](#a-file-renamed-to-a-name-no-pattern-matches)); the syslog spool
+  source keeps none, and the tail is not in the archive. If the rotated name
+  (`app.log.1`) also matches a configured pattern, it is discovered as a source of
+  its own. A spool is then read from byte 0. What a file is read from depends on
+  when the rotation happened:
   - **While the engine was stopped, by rename (#748).** At startup, after
     every path's own seed, a matched file whose path's seed does not name its
     inode is resumed at the end of a committed row of *another* path. That
@@ -965,8 +969,9 @@ re-read the range at all, with no error.
 The adapter (`crates/vtop-adapters/src/rotated.rs`) now reaches the file the
 range was read from, in this order:
 
-1. **A held descriptor.** While a range read from a file is not committed, the
-   adapter keeps a descriptor open on that file. A rotation by rename moves the
+1. **A held descriptor.** The adapter keeps a descriptor open on a file it
+   reads, after its ranges are committed too (see the next section), as far as
+   the limit below allows. A rotation by rename moves the
    descriptor to a list of rotated files instead of closing it, and a rename or
    an unlink does not affect what an open descriptor reads, so this works even
    when logrotate has already compressed and removed `app.log.1`. It does not
@@ -993,28 +998,30 @@ fingerprint cannot prove the old file and is refused as before (its rewind of
 the file at its own path keeps the inode-and-length check described above).
 
 The re-read starts at the range's start and reads on to the end of the rotated
-file, as a rewind of a file still at its path reads on to the path's end. A
-rewind of it never goes below what is committed from that file, as a rewind of
-a file at its path never goes below its committed point. Its markers carry the
+file, as a rewind of a file still at its path reads on to the path's end. Under
+a name no pattern matches, the file is looked at after that as one that left its
+path under this process is (the next section), so what its writer adds until it
+opens the path again is read too. Where the failed windows' ends are on record
+it stops at them on the way, so each window is rebuilt as it was cut (#626). A
+rewind of it never goes below what is committed from that file, as a rewind of a
+file at its path never goes below its committed point. Its markers carry the
 source path and the rotated file's inode. Wherever the identity checks tell the
-rotated file from the file now at the path - another inode, or other first
-bytes - its commit does not move the current file's cursor, and
-`delete_after_commit` (which judges the file at the path) deletes neither file.
-A replacement those checks cannot tell apart (the blind spots below) is the
-exception. A
-re-read in progress keeps its path a source even if nothing is at the path
-yet - and so does a rewind accepted before its file was renamed away with
-nothing created in its place, whose range only a read of the path moves onto
-the rotated list. A FAILED row stays in the ledger and is rewound again at every restart, so
+rotated file from the file now at the path - another inode, or other first bytes
+- its commit does not move the current file's cursor, and `delete_after_commit`
+(which judges the file at the path) deletes neither file. A replacement those
+checks cannot tell apart (the blind spots below) is the exception. A re-read in
+progress keeps its path a source even if nothing is at the path yet - and so
+does a rewind accepted before its file was renamed away with nothing created in
+its place, whose range only a read of the path moves onto the rotated list. A
+FAILED row stays in the ledger and is rewound again at every restart, so
 recovery asks the ledger for the newest committed batch of each file that has
-lived at that path (`StateStore::committed_cursors_by_file`) and starts the re-read
-above what is already archived of the rotated file - counting only a row whose
-first page, and page below its end, the rotated file still holds. A commit
-in a running engine raises that floor by the same test: a window of a file's
-old content, committed after the file was rewritten in place at the same
-inode, does not count as archiving the new content. Without that, a range
-re-read once was archived again at every restart while the rotated file
-existed.
+lived at that path (`StateStore::committed_cursors_by_file`) and starts the
+re-read above what is already archived of the rotated file - counting only a row
+whose first page, and page below its end, the rotated file still holds. A commit
+in a running engine raises that floor by the same test: a window of a file's old
+content, committed after the file was rewritten in place at the same inode, does
+not count as archiving the new content. Without that, a range re-read once was
+archived again at every restart while the rotated file existed.
 
 A rewind that still cannot be honoured stays loud: an ERROR naming the path,
 and `vtop_source_replay_refused_total{tenant,source_type}` counts it, so it
@@ -1033,19 +1040,24 @@ Limits:
   descriptor, so only within the process that read it. After a restart its
   ranges are refused and counted.
 - **The descriptors are bounded.** At most 128 in all (`MAX_HELD_FILES`); past
-  that a file is not held, and a failed range falls back to the search. A
+  that a file is not held, and a failed range falls back to the search. At the
+  limit a descriptor gives way in this order: one on a file with nothing in
+  flight, the longest without a new line first; one on a renamed file that is
+  read to its end and committed; one on a renamed file with a range not
+  committed. One that is being read through is never closed to make room, nor
+  one on a file still at its path with a range not committed. A
   read pass keeps the descriptors of the reads it has done until it applies
   them, and only as many as there is room for: of a pass over more new files
-  than that, the first to finish reading are held. A read that returned
-  nothing keeps none, so the first pass after a restart, which opens every
-  archived file, holds none of them (#736). A file that replaced a held one,
-  by a rotation or a truncation, is held in its turn, with no room left too, so
-  up to 256 are open until the pass is applied. A
-  descriptor on a rotated file with no re-read in progress is closed one hour
-  after it was last used (`HOLD_FOR`) - it keeps a removed file's disk space
-  allocated until it is closed. A descriptor being re-read through is kept
-  while that re-read is in progress, and is never closed to make room. The
-  search looks at no more than 10,000 entries of the directory.
+  than that, the first to finish reading are held. A file found with nothing
+  new is held only while there is room, so the first pass after a restart,
+  which opens every archived file, holds up to 128 of them. A file that
+  replaced a held one, by a truncation or by a rename within the pass, is held
+  in its turn, with no room left too, so up to 256 can be open until the pass
+  is applied. The new file at the path of one renamed before the pass is held
+  before files seen for the first time. A descriptor on a rotated file with no
+  re-read in progress is closed one hour after it was last used (`HOLD_FOR`) -
+  it keeps a removed file's disk space allocated until it is closed. The search
+  looks at no more than 10,000 entries of the directory.
 - **Identity is the inode, the first page and the page below the marker's
   position** (#620), with the same blind spots as every other check in this
   section (above): a replacement matching both sampled pages, or a change
@@ -1075,6 +1087,101 @@ Limits:
 - Without inodes (non-Unix platforms) nothing can be proven, and the rewind is
   refused as before. Syslog-spool sources are unchanged: a spool rotated away
   is still refused.
+
+#### A file renamed to a name no pattern matches
+
+`logrotate` renames `app.log` to `app.log-20260101` and creates a new
+`app.log`. If a source pattern matches the new name, the file is read on there
+(#748, above). If none does, what the engine had not read by the rename can be
+reached only through a descriptor opened before it. The file source, line by
+line and with `whole_file`, keeps one, and reads the file on to its end
+(`crates/vtop-adapters/src/file_source/follow.rs`):
+
+1. **Before each read pass** every held path is looked up. If nothing is there,
+   or another inode, the held file has left its path. The patterns are then
+   listed once. A file listed under another name is read there and not through
+   the descriptor, which would archive its lines twice. A lookup that fails for
+   any other reason than a missing name says nothing about the file, and
+   nothing is decided.
+2. **The old file is read before the one now at the path**, within the bound of
+   the pass, from the byte the cursor stood at. The new file is opened at the
+   same moment and the cursor moved to it, so a second rename during a long
+   read is seen and that file is read on as well.
+3. **At its end the file is looked at for 60 seconds more** (`LINGER`): a
+   writer goes on writing to it until it opens the path again. Each growth
+   starts the 60 seconds again. From the first end on, the file at the path has
+   every other read, so an old file that never stops growing does not hold the
+   new one up. Then the descriptor is closed. A last line without a newline is
+   named at WARN with its size; it is not archived. The cursor remembers how long
+   the file was then, until another file is at the path: that one is not taken for
+   a loss of this one, and what was written to this one since is named at WARN.
+
+What is read this way is recorded as a re-read of a rotated file is: the path
+it was listed under, its own inode and its own offsets. A file read this way is
+never deleted by `delete_after_commit`. A read that fails with an I/O error is
+tried again in each pass for up to an hour; a file that is shorter than it was,
+or whose pages no longer match, is given up with an ERROR that says how many
+bytes are not archived. That holds for a file cut short before its rename too.
+
+What this means for a host:
+
+- Up to 128 files stay open for as long as the engine runs. After a restart over
+  files with nothing new it can be as few as 120: a pass keeps places free for the
+  eight reads that run at once.
+- The disk space of a file that is deleted, or compressed and deleted, is freed
+  only when the engine has read it to its end and the 60 seconds are over. With a
+  long backlog in the file that can be hours.
+- A file that is moved away on purpose, or whose pattern was meant to stop
+  matching it, is still read to its end, once.
+
+What it does not reach:
+
+- **More than 128 files.** The ones read longest ago have no descriptor. When
+  one of them is replaced at its path and not found under a listed name, it is
+  looked for in its directory by inode and both pages. If it has bytes above the
+  one it was read to, a WARN says how many; if it is not found, a WARN names its
+  inode and that byte. Renamed with nothing unread, it is not mentioned.
+- **`copytruncate`.** The unread bytes are only in the copy.
+- **A stop, or a crash.** A descriptor does not outlive the process, and an
+  orderly stop does not finish a long read first. A range the ledger has a row
+  for is found again by its inode. For the rest, a start looks for each file
+  last archived at a path that is not there any more, by inode and both pages,
+  among the entries of the path's directory. It reads nothing of what it finds.
+  A WARN says how many bytes of which file are not archived, or that the file
+  cannot be found, and `process-once` prints how many files that is. The exit
+  code does not change. A batch that recovery commits at that start counts as
+  archived, unless bytes below it are not. Recovery can commit batches of a file
+  that is not the one of the path's last committed row. Such a file, and one whose
+  place in the cursor a recovered batch takes, is judged in the same way at this
+  start: once the file at the path has a committed batch, no later start knows of
+  it. A path that no pattern covers any more is not a source, and nothing is said
+  of it.
+- **What a start cannot tell.** Of a file that is gone, only the length it had at
+  its last read is known. With nothing at the path, and no more missing than a
+  last line without a newline can be, that is said at INFO: dated files are removed
+  like that, and it would else be a WARN at every start. It stays a WARN when the
+  last batch was cut by `max_records` or `max_bytes` (by the limits set now), or it
+  is not known whether it was; when a range of the file could not be read again;
+  when more than 64 KiB are missing; and with `whole_file`. What was written after
+  the last read of a file that is gone, nothing can tell.
+- **A file created and renamed between two passes.** It was never seen.
+- **A record above `max_bytes`**: with `whole_file` the whole remainder, else a
+  line. It is refused as at the path. After the rename there is no later pass
+  with a higher limit, so the rest of the file from there on is given up, with the
+  ERROR above.
+- **Platforms without inodes.** Nothing is held there.
+
+**Archiving what was left.** With the engine stopped, have a pattern match the
+name the file has now, or rename it, within its filesystem, to a name a pattern
+matches and no file has. The next start reads on from where the archive ends
+(#748, above). Renamed onto the path itself, it would overwrite the file there. A
+copy is another inode: it is resumed only if the digest of the archived bytes is
+on record, which it is not for what was read through a descriptor, and else it is
+archived again from its start. With `delete_after_commit` nothing is resumed: the
+file is archived again from its start under any name, and then deleted.
+
+The syslog spool source has none of this: what is unread of a spool renamed to a
+name no pattern matches is not archived, and nothing says so.
 
 #### Ledger format note: content fingerprints (#578)
 
