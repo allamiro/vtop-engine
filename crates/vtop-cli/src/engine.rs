@@ -56,6 +56,10 @@ use crate::verification_mode::{self, Recheck};
 /// fast. Renewal-per-transition can shorten this later if needed.
 const LEASE_TTL_SECS: i64 = 600;
 
+/// How many more passes one `process-once` makes to find a Kafka partition that
+/// gave an error.
+const MAX_PARTITION_SEARCHES: u32 = 5;
+
 /// How many file sources with new data one read pass may hold between read
 /// and settlement, counting those already buffered or in flight (#736).
 ///
@@ -4456,7 +4460,13 @@ impl Engine {
     ///   its budget. When that is not enough the file is read once more, with
     ///   a whole one, and that read says whether it can be read.
     ///
-    /// Each pass therefore has fewer files than the one before, takes a
+    /// After an error of one Kafka partition it makes another one over all of
+    /// them: that pass finds the partition and reads the others. If a leader
+    /// says nothing it is asked again after 10 seconds, five times in all.
+    /// Without it each run ended at the same error, and none of them
+    /// was ever read to its end.
+    ///
+    /// Each pass otherwise has fewer files than the one before, takes a
     /// rebuilt range further than any pass did, or reads a file on for the
     /// only time, so it ends however fast data is added.
     ///
@@ -4478,6 +4488,7 @@ impl Engine {
         let mut given = usize::MAX;
         // How far each rebuilt range has been read, by its buffer's name.
         let mut rebuilt: HashMap<String, i128> = HashMap::new();
+        let mut searches = 0;
         // The sources read on once more.
         let mut read_on = std::collections::HashSet::new();
         self.files_left = 0;
@@ -4485,6 +4496,8 @@ impl Engine {
         loop {
             self.left = Some(LeftBehind::default());
             let result = self.run_source(source_type.clone(), true).await;
+            let search = self.next_search(&source_type);
+            let search = search.filter(|_| searches < MAX_PARTITION_SEARCHES);
             not_read += self.sources_not_read;
             lost.unnamed += self.lost_while_left.unnamed;
             lost.lost += self.lost_while_left.lost;
@@ -4521,11 +4534,18 @@ impl Engine {
             match result {
                 Ok(mut settled) => outcomes.append(&mut settled),
                 Err(e) => {
-                    if go_on || first_err.is_some() {
+                    if go_on || search.is_some() || first_err.is_some() {
                         tracing::error!(error = %e, source_type = %source_type, "process cycle error");
                     }
                     first_err.get_or_insert(e);
                 }
+            }
+            if let Some(wait) = search {
+                searches += 1;
+                // It reads every topic again, those that this one did not too.
+                not_read = 0;
+                tokio::time::sleep(wait).await;
+                continue;
             }
             if !go_on {
                 break;
@@ -4582,6 +4602,22 @@ impl Engine {
             .iter()
             .filter(|((st, _), buf)| st == source_type && buf.rebuilding())
             .count()
+    }
+
+    /// In how long a pass of a Kafka source asks which of its partitions gave an
+    /// error, if any did.
+    fn next_search(&mut self, source_type: &SourceType) -> Option<Duration> {
+        #[cfg(feature = "kafka")]
+        if let Some(kafka) = self
+            .adapters
+            .get_mut(source_type)
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<KafkaSource>())
+        {
+            return kafka.next_search();
+        }
+        #[cfg(not(feature = "kafka"))]
+        let _ = source_type;
+        None
     }
 
     /// The Kafka partitions of `source_type` that the last pass over their
