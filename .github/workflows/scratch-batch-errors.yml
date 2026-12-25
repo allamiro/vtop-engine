@@ -1,0 +1,51 @@
+name: batch errors (throwaway)
+on:
+  push:
+    branches: ["scratch/batch-errors"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+  RUST_BACKTRACE: 0
+  PROMETHEUS_IMAGE: prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2 # v3.15.1
+jobs:
+  rules:
+    name: the alert rules, and without the new counter
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: rules and their tests
+        run: |
+          t() { docker run --rm -v "$PWD/observability/prometheus:/rules:ro" -w /rules/tests --entrypoint promtool "$PROMETHEUS_IMAGE" "$@"; }
+          t check rules /rules/vtop-rules.yaml
+          t test rules vtop-rules.test.yaml
+          cmp observability/prometheus/vtop-rules.yaml helm/vtop/files/vtop-rules.yaml
+      - name: each alert without the new counter fails its test
+        run: |
+          t() { docker run --rm -v "$PWD/observability/prometheus:/rules:ro" -w /rules/tests --entrypoint promtool "$PROMETHEUS_IMAGE" "$@"; }
+          f=observability/prometheus/vtop-rules.yaml
+          cp "$f" /tmp/rules
+          for a in 's/^          (increase(vtop_failed_total\[10m\]) > 0 or .*$/          increase(vtop_failed_total[10m]) > 0/' \
+                   's/^          increase(vtop_failed_total\[10m\]) > 0 or .*$/          increase(vtop_failed_total[10m]) > 0/'; do
+            sed "$a" /tmp/rules > "$f"
+            if cmp -s "$f" /tmp/rules; then echo "nothing taken out"; exit 1; fi
+            if t test rules vtop-rules.test.yaml > /tmp/out 2>&1; then echo "still green"; exit 1; fi
+            grep -m2 "alertname:\|name:" /tmp/out || head -20 /tmp/out
+          done
+  cli:
+    name: tests, clippy, and each part taken out
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-core -p vtop-cli --no-default-features --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-cli --no-default-features --locked --no-fail-fast --test integration_metrics_endpoint
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-cli --locked --no-fail-fast --test surface_snapshot
+      - if: ${{ !cancelled() }}
+        run: python3 .github/scratch/without.py
