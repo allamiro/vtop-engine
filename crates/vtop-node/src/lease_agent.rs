@@ -1462,7 +1462,7 @@ impl BrokerLeasePublisher {
                     );
                     // The harness-readable line, beside the structured one:
                     // scenarios assert this exact event.
-                    println!(
+                    vtop_meta::stdout_line!(
                         "boundary_marker_published epoch={published} committed={committed} range={}",
                         self.broker.range().range_id
                     );

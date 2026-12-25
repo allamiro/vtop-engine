@@ -29,10 +29,14 @@
 //! `meta.membership_log_id` so reopen does not invent LogIds after purge or
 //! blank-follower snapshot install.
 
+// A line that cannot be written must not panic: see `print`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 pub mod audit;
 pub mod command;
 pub mod keys;
 pub mod placement;
+pub mod print;
 pub mod raft;
 pub mod state;
 pub mod storage;

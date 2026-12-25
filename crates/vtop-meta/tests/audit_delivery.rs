@@ -230,6 +230,213 @@ async fn a_refused_record_is_delivered_again_by_the_retry() {
     );
 }
 
+/// A sink that panics on a record it cannot build, or on every record.
+#[derive(Default)]
+struct Choking {
+    on_all: AtomicBool,
+    unbuilt: std::sync::atomic::AtomicU64,
+    accepted: Mutex<Vec<AuditRecord>>,
+}
+
+impl Auditor for Choking {
+    fn record(&self, record: &AuditRecord) -> Result<(), String> {
+        assert!(
+            !self.on_all.load(Ordering::SeqCst)
+                && record.params.iter().all(|(_, value)| value.is_ascii()),
+            "this sink cannot build the record"
+        );
+        self.accepted.lock().unwrap().push(record.clone());
+        Ok(())
+    }
+
+    fn count_unbuilt(&self) {
+        self.unbuilt.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl Choking {
+    fn indexes(&self) -> Vec<Option<u64>> {
+        let accepted = self.accepted.lock().unwrap();
+        accepted.iter().map(|record| record.log_index).collect()
+    }
+}
+
+/// Four audited entries, and `Choking` cannot build the record of the third.
+fn workload_with_a_record_that_chokes() -> Vec<MetaLogEntry> {
+    let mut entries: Vec<_> = (1..=4).map(|index| entry(1, index, true)).collect();
+    entries[2].payload = MetaLogPayload::Normal(MetadataCommand::CreateTopic {
+        env: envelope(0x703),
+        name: "d\u{e9}bit".to_owned(),
+        topic_uuid: Uuid::from_u128(0x7e),
+        root_range_uuid: Uuid::from_u128(0x7f),
+    });
+    entries
+}
+
+fn assert_the_third_is_a_short_one(sink: &Choking, replayed: bool) {
+    assert_eq!(sink.indexes(), vec![Some(1), Some(2), Some(3), Some(4)]);
+    assert_eq!(sink.unbuilt.load(Ordering::SeqCst), 1);
+    let accepted = sink.accepted.lock().unwrap();
+    let short = &accepted[2];
+    assert_eq!(short.action, AuditAction::ClusterCreateTopic);
+    assert_eq!(short.outcome, AuditOutcome::Success);
+    assert_eq!(short.log_term, Some(1));
+    assert_eq!(short.request_id, Some(Uuid::from_u128(0x703)));
+    assert_eq!(short.replayed, replayed);
+    assert_eq!(short.target_id, None);
+    assert_eq!(short.params, vec![("command", "CreateTopic".to_owned())]);
+    let reason = short.reason.as_deref().unwrap_or_default();
+    assert!(
+        reason.contains("could not be built") && reason.is_ascii(),
+        "{reason}"
+    );
+    assert!(accepted
+        .iter()
+        .filter(|record| record.log_index != Some(3))
+        .all(|record| record.reason.is_none() && !record.params.is_empty()));
+}
+
+/// A record that cannot be built ends neither the apply that made it nor the
+/// delivery of the ones after it: a short one stands in its place, and the
+/// frontier passes it.
+#[tokio::test]
+async fn a_record_that_cannot_be_built_is_replaced_and_the_next_ones_follow() {
+    let (_sim, env) = sim();
+    let entries = workload_with_a_record_that_chokes();
+    append(&env, &entries);
+    let sink = Arc::new(Choking::default());
+    let store = MetaRaftStore::open_in(&env, "/n", cluster()).unwrap();
+    store.set_audit_sink(sink.clone());
+    let mut machine = MetaRaftStateMachine::new(store.clone()).with_node_id(NODE_ID);
+    let responses = machine
+        .apply(entries.iter().map(raft_entry).collect::<Vec<_>>())
+        .await
+        .expect("the apply goes on");
+    assert_eq!(responses.len(), 4);
+    assert_the_third_is_a_short_one(&sink, false);
+    assert_eq!(audited_frontier(&store), Some(4));
+    assert_eq!(store.audit_progress().lag(), 0);
+}
+
+/// The same record met on a later delivery, from the log.
+#[tokio::test]
+async fn a_record_that_cannot_be_built_is_replaced_on_a_later_delivery_too() {
+    let (sim, env) = sim();
+    let entries = workload_with_a_record_that_chokes();
+    append(&env, &entries);
+    let (store, mut machine) = open(&env, &Sink::refusing());
+    machine
+        .apply(entries.iter().map(raft_entry).collect::<Vec<_>>())
+        .await
+        .unwrap();
+    drop((store, machine));
+    sim.crash();
+    sim.reboot();
+
+    let sink = Arc::new(Choking::default());
+    let store = MetaRaftStore::open_in(&env, "/n", cluster()).unwrap();
+    store.set_audit_sink(sink.clone());
+    assert!(store.deliver_pending(ReplayReason::Restart));
+    assert_the_third_is_a_short_one(&sink, true);
+    assert_eq!(audited_frontier(&store), Some(4));
+}
+
+/// A sink that can build nothing at all is one that refuses: the apply and
+/// the retry go on, the frontier waits, and nothing is lost once it works.
+#[tokio::test]
+async fn a_sink_that_can_build_nothing_is_a_sink_that_refuses() {
+    let (_sim, env) = sim();
+    let entries: Vec<_> = (1..=3).map(|index| entry(1, index, true)).collect();
+    append(&env, &entries);
+    let sink = Arc::new(Choking::default());
+    sink.on_all.store(true, Ordering::SeqCst);
+    let store = MetaRaftStore::open_in(&env, "/n", cluster()).unwrap();
+    store.set_audit_sink(sink.clone());
+    let mut machine = MetaRaftStateMachine::new(store.clone()).with_node_id(NODE_ID);
+    machine
+        .apply(entries.iter().map(raft_entry).collect::<Vec<_>>())
+        .await
+        .expect("the apply goes on");
+    assert!(!store.deliver_pending(ReplayReason::Retry));
+    assert_eq!(audited_frontier(&store), Some(0));
+    assert_eq!(store.audit_progress().lag(), 3);
+
+    sink.on_all.store(false, Ordering::SeqCst);
+    assert!(store.deliver_pending(ReplayReason::Retry));
+    assert_eq!(sink.indexes(), vec![Some(1), Some(2), Some(3)]);
+    assert_eq!(audited_frontier(&store), Some(3));
+}
+
+/// A warning that cannot be written does not end whoever writes it: here the
+/// apply and the later delivery, with a sink that refuses. Run in a process of
+/// its own whose stderr is a pipe that nobody reads any more, and without the
+/// test harness's capture, which would take the lines instead.
+#[test]
+fn a_warning_that_cannot_be_written_ends_nothing() {
+    const CHILD: &str = "VTOP_TEST_STDERR_IS_CLOSED";
+    if std::env::var_os(CHILD).is_some() {
+        // Until the parent has closed its end of stderr.
+        std::io::read_to_string(std::io::stdin()).unwrap();
+        return warn_with_a_closed_stderr();
+    }
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--nocapture",
+            "a_warning_that_cannot_be_written_ends_nothing",
+        ])
+        .env(CHILD, "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    drop(child.stdin.take());
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("1 passed"),
+        "the test did not run: {stdout}"
+    );
+}
+
+fn warn_with_a_closed_stderr() {
+    use std::io::Write as _;
+    assert!(
+        writeln!(std::io::stderr(), "is it closed?").is_err(),
+        "this test needs a stderr that cannot be written"
+    );
+    let (sim, env) = sim();
+    let entries: Vec<_> = (1..=3).map(|index| entry(1, index, true)).collect();
+    append(&env, &entries);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (store, mut machine) = open(&env, &Sink::refusing());
+    for one in &entries {
+        // The first refusal is warned of, the next one goes on after it.
+        let answers = runtime
+            .block_on(machine.apply([raft_entry(one)]))
+            .expect("the apply goes on");
+        assert_eq!(answers.len(), 1);
+    }
+    assert_eq!(audited_frontier(&store), Some(0));
+    drop((store, machine));
+    sim.crash();
+    sim.reboot();
+
+    // The delivery of what is owed says what it did, too.
+    let sink = Arc::new(Sink::default());
+    let (store, _machine) = open(&env, &sink);
+    assert!(store.deliver_pending(ReplayReason::Restart));
+    assert_eq!(sink.indexes(), [1, 2, 3]);
+    assert_eq!(audited_frontier(&store), Some(3));
+    // And so does a record with no auditor installed to take it.
+    vtop_meta::audit::emit(&sink.accepted()[0]);
+}
+
 /// The #705 crash window: the applied frontier is durable, the record never
 /// reached the sink. The restart delivers it, marked replayed, and the
 /// records carry the entry's own time, term and index.

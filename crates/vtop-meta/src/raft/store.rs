@@ -299,7 +299,7 @@ pub(crate) fn report_newer_level_refusal(
     error: &crate::MetaStoreError,
 ) {
     if matches!(error, crate::MetaStoreError::NewerFeatureLevel { .. }) {
-        eprintln!(
+        crate::stderr_line!(
             "metadata node refused {what} in {}: {error}. This node's Raft engine stopped \
              instead of continuing at a level it does not understand; its state was not changed \
              and it takes no further writes. Upgrade this node, then restart it",
