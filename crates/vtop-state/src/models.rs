@@ -17,6 +17,21 @@ pub struct BatchRecord {
     pub state: BatchState,
     pub progress_start: ProgressMarker,
     pub progress_end: ProgressMarker,
+    /// Set on a batch that holds a range BELOW the committed position of its
+    /// file: one that an earlier attempt failed on, archived after newer
+    /// ranges had been. It is the end marker of the row the file resumed from
+    /// before this one, and the file still resumes there: a restart reads its
+    /// cursor from the newest committed row, which this batch now is. Copied
+    /// from row to row, so it is never such a row's own end.
+    ///
+    /// Such a batch moves no source position when it commits.
+    ///
+    /// Stored inside `progress_end_json`, under a key an older release
+    /// ignores: it then resumes at this batch's own end, which reads bytes
+    /// again and skips none. LEDGER ONLY: not serialized, so it is in no
+    /// manifest, receipt or prune digest.
+    #[serde(skip)]
+    pub resume: Option<ProgressMarker>,
     pub object_uri: Option<String>,
     pub manifest_uri: Option<String>,
     pub object_sha256: Option<String>,
@@ -279,6 +294,81 @@ impl BatchRecord {
     /// neither terminal state (SOURCE_COMMITTED, or SUPERSEDED, #567).
     pub fn is_incomplete(&self) -> bool {
         !self.state.is_terminal()
+    }
+
+    /// `progress_end` as the ledger stores it, with [`Self::resume`] in it. A
+    /// row without one is stored as before the field.
+    pub(crate) fn progress_end_json(&self) -> Result<String, serde_json::Error> {
+        let Some(resume) = &self.resume else {
+            return serde_json::to_string(&self.progress_end);
+        };
+        let mut end = serde_json::to_value(&self.progress_end)?;
+        if let Some(fields) = end.as_object_mut() {
+            fields.insert("resume".to_owned(), serde_json::to_value(resume)?);
+        }
+        serde_json::to_string(&end)
+    }
+
+    /// The marker the file resumes from after this row.
+    pub fn resumes_from(&self) -> &ProgressMarker {
+        self.resume.as_ref().unwrap_or(&self.progress_end)
+    }
+}
+
+/// The [`BatchRecord::resume`] in a stored `progress_end_json`.
+pub(crate) fn resume_in(progress_end_json: &str) -> Option<ProgressMarker> {
+    // Asked of every row that is read, and few have it.
+    if !progress_end_json.contains("\"resume\"") {
+        return None;
+    }
+    let stored: serde_json::Value = serde_json::from_str(progress_end_json).ok()?;
+    serde_json::from_value(stored.get("resume")?.clone()).ok()
+}
+
+/// What [`crate::StateStore::committed_over`] answers of one file.
+#[derive(Debug, Clone, Default)]
+pub struct CommittedOver {
+    /// The newest committed row of the file: two where the ledger's two
+    /// orders of its rows name different ones ([`CommittedCursor::passed_over`]).
+    pub newest: Vec<BatchRecord>,
+    /// The committed rows whose range overlaps the one asked about.
+    pub over: Vec<BatchRecord>,
+}
+
+impl CommittedCursor {
+    /// The cursor of a row whose file resumes from another marker
+    /// ([`BatchRecord::resume`]), given as stored JSON.
+    pub(crate) fn resumed(self, resume: Option<&str>) -> Self {
+        let Some(resume) = resume.and_then(|json| serde_json::from_str(json).ok()) else {
+            return self;
+        };
+        let (end, size, mtime) = match &resume {
+            ProgressMarker::File {
+                end_byte,
+                file_size,
+                mtime,
+                ..
+            } => (*end_byte, Some(*file_size), Some(mtime.clone())),
+            ProgressMarker::SyslogSpool {
+                end_byte,
+                file_size,
+                ..
+            } => (*end_byte, *file_size, None),
+            ProgressMarker::Kafka { .. } => return self,
+        };
+        Self {
+            end_byte: end,
+            observed_size: size,
+            content_fingerprint: resume.content_fingerprint().cloned(),
+            observed_mtime: mtime.filter(|m| !m.is_empty()),
+            tail_fingerprint: resume.tail_fingerprint().cloned(),
+            observed_ctime: resume.ctime().map(str::to_owned),
+            prefix_digest: resume.prefix_digest().cloned(),
+            // How that row's read ended is not carried: unknown.
+            batch_records: None,
+            read_from: None,
+            ..self
+        }
     }
 }
 

@@ -50,6 +50,8 @@ use crate::rebuild::{RecordedWindow, RecordedWindows};
 use crate::spans::{self, BatchTrace, Stage};
 use crate::verification_mode::{self, Recheck};
 
+mod owed;
+
 /// How long a batch claim stays exclusive without renewal (#93). Batches
 /// complete in seconds; the lease only has to outlive the slowest healthy
 /// batch by a wide margin so a crashed engine's work transfers reasonably
@@ -1000,6 +1002,7 @@ impl<'a> Pipeline<'a> {
             ),
             created_at: now.to_owned(),
             updated_at: now.to_owned(),
+            resume: None,
         }
     }
 
@@ -1033,6 +1036,9 @@ impl<'a> Pipeline<'a> {
     /// updated under the same id (a second `build_batch_id` call names a new
     /// id: it carries the time and a random part); `None` for an empty read,
     /// which has no row.
+    ///
+    /// `resume` is for a range below what is committed of its file
+    /// ([`BatchRecord::resume`]).
     async fn record_queued(
         &self,
         source: &DiscoveredSource,
@@ -1040,6 +1046,7 @@ impl<'a> Pipeline<'a> {
         stream: Option<&StreamConfig>,
         sealed_at: chrono::DateTime<Utc>,
         queued_at: chrono::DateTime<Utc>,
+        resume: Option<&ProgressMarker>,
     ) -> Result<Option<QueuedRow>, VtopError> {
         if read.is_empty() {
             return Ok(None);
@@ -1056,6 +1063,7 @@ impl<'a> Pipeline<'a> {
             sealed_at,
             &queued_at.to_rfc3339(),
         );
+        record.resume = resume.cloned();
         self.write_first_row(&mut record, queued_at).await?;
         Ok(Some(QueuedRow { format, batch_id }))
     }
@@ -2836,7 +2844,15 @@ impl<'a> Pipeline<'a> {
         v: VerifiedBatch,
     ) -> Result<BatchOutcome, VtopError> {
         let span = v.trace.span().clone();
-        self.commit_traced(adapter, v).instrument(span).await
+        self.commit_traced(Some(adapter), v).instrument(span).await
+    }
+
+    /// VERIFIED -> SOURCE_COMMITTED of a range below what is committed of its
+    /// file: the position of the source is past it and stays where it is, in
+    /// the ledger too ([`BatchRecord::resume`]).
+    async fn commit_below(&self, v: VerifiedBatch) -> Result<BatchOutcome, VtopError> {
+        let span = v.trace.span().clone();
+        self.commit_traced(None, v).instrument(span).await
     }
 
     /// A VERIFIED batch whose source commit is held back (review of #626
@@ -2867,7 +2883,7 @@ impl<'a> Pipeline<'a> {
     /// [`Pipeline::commit_verified`] inside its batch's span.
     async fn commit_traced(
         &self,
-        adapter: &mut dyn SourceAdapter,
+        adapter: Option<&mut dyn SourceAdapter>,
         v: VerifiedBatch,
     ) -> Result<BatchOutcome, VtopError> {
         let VerifiedBatch {
@@ -2888,7 +2904,11 @@ impl<'a> Pipeline<'a> {
         trace.begin(Stage::Commit);
         let t = Instant::now();
         failpoints::hit(failpoints::BEFORE_SOURCE_COMMIT);
-        if let Err(e) = adapter.commit_progress(&progress_end).await {
+        let moved = match adapter {
+            Some(adapter) => adapter.commit_progress(&progress_end).await,
+            None => Ok(()),
+        };
+        if let Err(e) = moved {
             // Verified but commit failed: leave as VERIFIED so recovery retries
             // the commit. NEVER lose the verified object.
             tracing::error!(batch_id, error = %e, "source_commit_failed (will retry on recovery)");
@@ -3569,6 +3589,8 @@ pub struct Engine {
     /// Kafka ranges that failed and are not archived yet, for the report of
     /// what is lost when their topic is recreated ([`Engine::name_lost_ranges`]).
     failed_ranges: FailedRanges,
+    /// Failed ranges of files and spools that no hand-back brings back.
+    owed: owed::OwedRanges,
     /// The clock a drained window's seal instant is read from. `Utc::now`,
     /// except in tests that replay a window in another hour.
     seal_clock: SealClock,
@@ -4228,6 +4250,7 @@ impl Engine {
             unsettled: Vec::new(),
             recorded: RecordedWindows::default(),
             failed_ranges: FailedRanges::default(),
+            owed: owed::OwedRanges::default(),
             seal_clock: Arc::new(Utc::now),
             inflight: HashMap::new(),
             upload_slots,
@@ -4539,6 +4562,7 @@ impl Engine {
             self.only = Some(next);
         }
         self.sources_not_read = not_read;
+        self.report_owed_without_a_row();
         // Renamed before its turn to a name the run did not have in its list:
         // the next run finds it there.
         self.files_left += lost.moved;
@@ -4654,6 +4678,14 @@ impl Engine {
         };
         self.sources_not_read = 0;
         self.lost_while_left = LostWhileLeft::default();
+        // First: it settles what is under way of the files it needs, and what
+        // it hands back is read by this pass, if this pass reads them all.
+        let mut settled = Vec::new();
+        if self.only.is_none() {
+            settled = self
+                .settle_owed(adapter.as_mut(), &source_type, force_flush)
+                .await;
+        }
         // Rows left uncommitted by EARLIER passes are re-checked after this
         // one (#624): after, so a held-back range is settled by the pass whose
         // re-read committed past it; only earlier ones, so a commit that has
@@ -4672,7 +4704,24 @@ impl Engine {
                 .await;
         }
         self.adapters.insert(source_type, adapter);
-        result
+        match result {
+            Ok(outcomes) => {
+                settled.extend(outcomes);
+                Ok(settled)
+            }
+            Err(e) => {
+                if let Some(left) = self.left.as_mut() {
+                    left.settled.splice(0..0, settled);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// How many failed ranges are still in their files and not archived, that
+    /// the engine tries again and has not given up. Each was logged.
+    pub fn ranges_owed(&self, source_type: &SourceType) -> usize {
+        self.owed.count(source_type)
     }
 
     /// Re-check the VERIFIED rows of `source_type` this process left
@@ -4848,12 +4897,20 @@ impl Engine {
         // committed it through the same end already, so this moves nothing,
         // and the adapter's own bookkeeping (a window's earlier ranges, a
         // file waiting for `delete_after_commit`) sees the commit it expects.
-        if let Err(e) = adapter.commit_progress(&rec.progress_end).await {
+        //
+        // Not for a range below what is committed of its file: the source is
+        // past it.
+        let moved = match rec.resume {
+            Some(_) => Ok(()),
+            None => adapter.commit_progress(&rec.progress_end).await,
+        };
+        if let Err(e) = moved {
             tracing::warn!(batch_id = %rec.batch_id, error = %e, "source commit still failing; retried after the next pass");
             return false;
         }
         self.failed_ranges
             .committed_row(&*adapter, &rec.progress_end);
+        self.owed.committed(&rec.progress_end);
         failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
         if let Some(copy) = copy {
             return match self.retire_committed_copy(&rec, &copy).await {
@@ -5351,11 +5408,25 @@ impl Engine {
         // On a backlog, the files this pass took in (review of #1046, S2): the
         // buffers to seal at once below.
         let mut admitted: Option<std::collections::HashSet<String>> = None;
+        let (mut refused_rereads, mut failing_rereads) = (Vec::new(), Vec::new());
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
             self.files_left_behind += files.take_left_behind();
-            for path in files.take_refused_rereads() {
-                self.count_refused_replay_of(source_type, &path);
-            }
+            refused_rereads.extend(files.take_refused_rereads());
+            failing_rereads.extend(files.take_failing_rereads());
+        }
+        for path in &refused_rereads {
+            self.owe_refused_reread(adapter, path).await;
+        }
+        for path in &failing_rereads {
+            self.note_failing_reread(adapter, path).await;
+        }
+        if let Some(left) = self.left.as_mut() {
+            // The file at the path had no turn in this pass.
+            let of = |s: &&DiscoveredSource| {
+                let mut paths = refused_rereads.iter().chain(&failing_rereads);
+                paths.any(|path| *path == s.source_name)
+            };
+            left.unfinished.extend(sources.iter().filter(of).cloned());
         }
         let mut unfinished = std::collections::HashSet::new();
         let mut at_end = std::collections::HashSet::new();
@@ -5633,7 +5704,7 @@ impl Engine {
                 // before VERIFIED: its range is handed back to the source.
                 let recorded = owned
                     .pipeline()
-                    .record_queued(&source, &read, stream.as_ref(), sealed_at, queued_at)
+                    .record_queued(&source, &read, stream.as_ref(), sealed_at, queued_at, None)
                     .await;
                 let recorded = match recorded {
                     Ok(row) => row,
@@ -5975,16 +6046,25 @@ impl Engine {
             let window = &queue[i].window;
             self.failed_ranges.failed(&window.start, &window.end);
             if queue[i].not_read_again {
-                self.report_not_read_again(
-                    source_type,
-                    &window.start,
-                    window,
-                    &"its source refused to hand back a failed range below it",
-                );
+                let refused = "its source refused to hand back a failed range below it";
+                let mut window = (**window).clone();
+                if let Some(Ok(VerifyStep::Finished(outcome))) = &queue[i].result {
+                    window.batch_id = Some(outcome.batch_id.clone());
+                }
+                if !self
+                    .owe(adapter, &window, Vec::new(), &refused, false)
+                    .await
+                {
+                    self.report_not_read_again(source_type, &window.start, &window, &refused);
+                }
                 continue;
             }
             if queue[i].superseded {
-                failed_above.push((**window).clone());
+                let mut window = (**window).clone();
+                if let Some(Ok(VerifyStep::Finished(outcome))) = &queue[i].result {
+                    window.batch_id = Some(outcome.batch_id.clone());
+                }
+                failed_above.push(window);
                 tracing::debug!(
                     source = queue[i].window.source(),
                     range = %queue[i].window.range(),
@@ -6104,6 +6184,7 @@ impl Engine {
                                 if !adapter.source_replaced(&window.end) {
                                     let through = end_position(&window.end);
                                     self.failed_ranges.committed(&window.end, through);
+                                    self.owed.committed(&window.end);
                                 }
                             } else {
                                 self.unsettled.push(Unsettled::commit_failed(
@@ -6184,12 +6265,26 @@ impl Engine {
                     //
                     // The ranges of a recreated topic are named when the pass
                     // ends (`name_lost_ranges`), less what is still in hand.
+                    //
+                    // Of a file that only could not be opened or read, they
+                    // are owed, and tried again (`Engine::owe`).
                     let replaced = adapter.source_replaced(marker);
-                    let failed = handed_back.iter().chain(&failed_above);
-                    for window in failed.filter(|w| same_content(marker, &w.start)) {
+                    let of_unit = |w: &&RecordedWindow| same_content(marker, &w.start);
+                    let failed = handed_back.iter().chain(&failed_above).filter(of_unit);
+                    let mut all_owed = true;
+                    for window in failed {
                         // Not re-read, so nothing will rebuild it (#626).
                         self.recorded.forget(&window.start);
-                        if !replaced {
+                        if replaced {
+                            all_owed = false;
+                            continue;
+                        }
+                        let from = start_position(&window.start);
+                        let above = failed_above.iter().chain(&read_again).filter(of_unit);
+                        let above = above.filter(|w| start_position(&w.start) > from).cloned();
+                        let above = above.collect();
+                        if !self.owe(adapter, window, above, &e, false).await {
+                            all_owed = false;
                             self.report_not_read_again(source_type, marker, window, &e);
                         }
                     }
@@ -6202,7 +6297,9 @@ impl Engine {
                             later.not_read_again = true;
                         }
                     }
-                    first_err.get_or_insert(e);
+                    if !all_owed {
+                        first_err.get_or_insert(e);
+                    }
                 }
             }
         }
@@ -6215,6 +6312,13 @@ impl Engine {
             }) {
                 self.recorded.remember(window.clone());
                 handed_back.push(window);
+            }
+        }
+        // Only a row names a range to the next start.
+        for window in handed_back.iter().filter(|w| w.batch_id.is_none()) {
+            let is_refused = refused_units.iter().any(|r| same_content(r, &window.start));
+            if owed::is_judged(source_type) && !window.above_replay && !is_refused {
+                self.owed.await_reread(window.clone());
             }
         }
         // Each handed-back window is re-read up to where it ended, where the
@@ -6760,10 +6864,24 @@ impl Engine {
         let mut scanned: Vec<RecordedWindow> = Vec::new();
         // Of recreated topics: a range has a row for each attempt that failed.
         let mut lost = FailedRanges::default();
+        // Rows of files and spools whose source is committed past them. That
+        // does not say they are archived: a range that could not be handed
+        // back is left behind by the ones above it. Judged below, once the
+        // VERIFIED rows are known.
+        let mut passed: Vec<(BatchRecord, tracing::Span)> = Vec::new();
+        // No file is deleted for its position before its rows are judged.
+        for rec in &incomplete {
+            self.keep_file_of(&RecordedWindow::from_row(rec));
+        }
+        self.list_names_once(true);
         for rec in incomplete {
             let action = next_recovery_action(rec.state);
             tracing::info!(batch_id = %rec.batch_id, state = %rec.state, ?action, "recovery_scan");
             let row = spans::recovery_row(&recovery_span, &rec, action);
+            let settled = match action {
+                RecoveryAction::RetrySourceCommit | RecoveryAction::None => owed::Settled::No,
+                _ => self.settled(&rec).await?,
+            };
             match action {
                 RecoveryAction::RetrySourceCommit => {
                     // The ledger says VERIFIED, but that was true of STORAGE at
@@ -6797,6 +6915,7 @@ impl Engine {
                         // so a VERIFIED range of the same unit above it must
                         // not commit past it, and a rewind above it starts at
                         // it instead (#782).
+                        self.release_file_of(&RecordedWindow::from_row(&rec));
                         count_held(&rec, "newer_manifest");
                         let (start, end) = (
                             start_position(&rec.progress_start),
@@ -6898,6 +7017,7 @@ impl Engine {
                     // A VERIFIED row with no receipt: written now (D8 of
                     // the #671 plan), from what this re-check proved, before
                     // the commit, as the pipeline writes one before its own.
+                    self.release_file_of(&RecordedWindow::from_row(&rec));
                     if self.config.manifest.verification_receipts {
                         self.repair_receipt(&rec, recheck, &checked).await;
                     }
@@ -6914,47 +7034,15 @@ impl Engine {
                     self.retire_replaced(&rec, &mut lost, &mut summary).await;
                     spans::decide(&row, "source_replaced");
                 }
+                _ if !matches!(settled, owed::Settled::No) => {
+                    self.close_archived(&rec, &row, &settled, &mut summary)
+                        .await;
+                }
+                _ if self.committed_past(&rec) && owed::is_judged(&rec.source_type) => {
+                    passed.push((rec, row));
+                }
                 _ if self.committed_past(&rec) => {
-                    // Its source has committed past it (#567): a rewind would
-                    // land at or above its end and read nothing again, so
-                    // the row is retired instead of being marked for replay
-                    // again. Before SUPERSEDED existed it was claimed,
-                    // rewritten twice and re-planned at every restart, and
-                    // retention, which deletes only terminal rows, kept it.
-                    // A failed write rewinds nothing: there is nothing below
-                    // the committed point to read, and the next recovery
-                    // decides again.
-                    match self.retire_superseded(&rec).await {
-                        Ok(()) => {
-                            spans::decide(&row, "superseded");
-                            summary.superseded += 1;
-                            if let Some(mx) = telemetry::metrics() {
-                                mx.batches_total
-                                    .with_label_values(&[
-                                        rec.tenant.as_str(),
-                                        rec.source_type.as_str(),
-                                        rec.format.extension(),
-                                        BatchState::Superseded.as_str(),
-                                    ])
-                                    .inc();
-                            }
-                            tracing::info!(
-                                batch_id = %rec.batch_id,
-                                state = %rec.state,
-                                "recovered: SUPERSEDED (its source has committed past it; nothing to re-read)"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                batch_id = %rec.batch_id,
-                                error = %e,
-                                "recovery: could not retire a range its source has committed past; \
-                                 it stays as it is, and nothing below the committed point is re-read"
-                            );
-                            spans::decide_error(&row, "superseded_write_failed");
-                            summary.still_pending += 1;
-                        }
-                    }
+                    self.retire_passed(&rec, &row, &mut summary).await;
                 }
                 _ => {
                     // Any other incomplete state has no durable, replayable
@@ -7030,6 +7118,16 @@ impl Engine {
                     tracing::warn!(batch_id = %rec.batch_id, "recovered: REPLAY_REQUIRED (source progress preserved)");
                 }
             }
+        }
+        let verified_rows: Vec<BatchRecord> = verified.iter().map(|(rec, _)| rec.clone()).collect();
+        for (rec, row) in passed {
+            self.recover_passed(&rec, &row, &verified_rows, &mut summary)
+                .await?;
+        }
+        // A rewind goes only so far as what is committed: what a failed range
+        // misses below that is archived on its own.
+        for window in &scanned {
+            self.owe_missing_below(window, &verified_rows).await?;
         }
         // Group by source type so each adapter rewinds its whole batch in one
         // call (see `SourceAdapter::replay_from_markers`).
@@ -7110,7 +7208,12 @@ impl Engine {
             // can have a failed row, noted by the scan above.
             self.failed_ranges
                 .archived(&rec.progress_start, &rec.progress_end);
-            if rewinds.holds_back(&rec.progress_start) && !self.source_replaced(&rec) {
+            // A range below what is committed of its file moves no position, so
+            // it has nothing to wait for.
+            if rec.resume.is_none()
+                && rewinds.holds_back(&rec.progress_start)
+                && !self.source_replaced(&rec)
+            {
                 spans::decide(&commit_span, "held_back");
                 tracing::warn!(
                     batch_id = %rec.batch_id,
@@ -7154,7 +7257,7 @@ impl Engine {
         // range that was just committed is read a second time.
         let mut refused: Vec<(ProgressMarker, ProgressMarker)> = Vec::new();
         for (source_type, markers) in by_source {
-            let Some(adapter) = self.adapters.get_mut(&source_type) else {
+            let Some(mut adapter) = self.adapters.remove(&source_type) else {
                 // The decision to replay is durable, but there is nothing to
                 // rewind: this process has no adapter for that source type.
                 tracing::error!(
@@ -7175,14 +7278,29 @@ impl Engine {
                     // success for a range that was never going to be re-read.
                     // The rewind was for every failed range of the unit, so
                     // each is said and counted, once however often it failed.
+                    //
+                    // Those of a file that only could not be opened or read
+                    // are owed, and tried again (`Engine::owe`).
                     let mut ranges: Vec<String> = Vec::new();
+                    let mut owed: Vec<String> = Vec::new();
                     for window in scanned
                         .iter()
                         .filter(|w| !w.above_replay && same_content(marker, &w.start))
                     {
                         self.recorded.forget(&window.start);
-                        refused.push((window.start.clone(), window.end.clone()));
                         let range = window.range();
+                        let said = owed.contains(&range);
+                        if self
+                            .owe(adapter.as_mut(), window, Vec::new(), &e, said)
+                            .await
+                        {
+                            if !said {
+                                owed.push(range);
+                                summary.still_pending += 1;
+                            }
+                            continue;
+                        }
+                        refused.push((window.start.clone(), window.end.clone()));
                         if !ranges.contains(&range) {
                             ranges.push(range);
                         }
@@ -7192,7 +7310,7 @@ impl Engine {
                         let of_marker = |of: &ProgressMarker| same_content(marker, of);
                         let lost = self.failed_ranges.take_lost(of_marker, &[]);
                         ranges = lost.iter().map(ProgressMarker::range_token).collect();
-                    } else if ranges.is_empty() {
+                    } else if ranges.is_empty() && owed.is_empty() {
                         ranges.push(marker.range_token());
                     }
                     self.recorded.forget(marker);
@@ -7208,6 +7326,17 @@ impl Engine {
                         summary.not_handed_back.push(source_type.clone());
                     }
                 }
+            }
+            self.adapters.insert(source_type, adapter);
+        }
+        self.list_names_once(false);
+        // The others are read again before their files are read past them.
+        for window in &scanned {
+            let given_up = refused
+                .iter()
+                .any(|r| r.0 == window.start && r.1 == window.end);
+            if !given_up && !self.owed.holds(window) {
+                self.release_file_of(window);
             }
         }
         // Each re-read stops at the end of the window it rebuilds, where the
@@ -7249,6 +7378,57 @@ impl Engine {
         recovery_span.record("superseded", summary.superseded);
         recovery_span.record("still_pending", summary.still_pending);
         Ok(summary)
+    }
+
+    /// Retire `rec`, which its source has committed past (#567): a rewind
+    /// would land at or above its end and read nothing again, so the row is
+    /// retired instead of being marked for replay again. Before SUPERSEDED
+    /// existed it was claimed, rewritten twice and re-planned at every
+    /// restart, and retention, which deletes only terminal rows, kept it. A
+    /// failed write rewinds nothing: there is nothing below the committed
+    /// point to read, and the next recovery decides again.
+    async fn retire_passed(
+        &self,
+        rec: &BatchRecord,
+        row: &tracing::Span,
+        summary: &mut RecoverySummary,
+    ) {
+        match self.retire_superseded(rec).await {
+            Ok(()) => {
+                spans::decide(row, "superseded");
+                summary.superseded += 1;
+                if let Some(mx) = telemetry::metrics() {
+                    mx.batches_total
+                        .with_label_values(&[
+                            rec.tenant.as_str(),
+                            rec.source_type.as_str(),
+                            rec.format.extension(),
+                            BatchState::Superseded.as_str(),
+                        ])
+                        .inc();
+                }
+                let why = if owed::is_judged(&rec.source_type) {
+                    "later batches hold its range"
+                } else {
+                    "its source has committed past it"
+                };
+                tracing::info!(
+                    batch_id = %rec.batch_id,
+                    state = %rec.state,
+                    "recovered: SUPERSEDED ({why}; nothing to re-read)"
+                );
+            }
+            Err(e) => {
+                tracing::error!(
+                    batch_id = %rec.batch_id,
+                    error = %e,
+                    "recovery: could not retire a range its source has committed past; \
+                     it stays as it is, and the next start decides again"
+                );
+                spans::decide_error(row, "superseded_write_failed");
+                summary.still_pending += 1;
+            }
+        }
     }
 
     /// Start each re-read of a rotated file (#621) above what the ledger says
@@ -7655,12 +7835,17 @@ impl Engine {
                 }
                 _ => rec.progress_end.clone(),
             };
-            let commit = adapter.commit_progress(&range).await;
-            if commit.is_ok() {
+            // Of a range below what is committed of its file, nothing: the
+            // source is past it.
+            let moved = match rec.resume {
+                Some(_) => Ok(()),
+                None => adapter.commit_progress(&range).await,
+            };
+            if moved.is_ok() {
                 self.failed_ranges
                     .committed_row(&**adapter, &rec.progress_end);
             }
-            match (commit, &copy) {
+            match (moved, &copy) {
                 (Ok(()), Some(copy)) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     match self.retire_committed_copy(rec, copy).await {
@@ -8195,6 +8380,7 @@ impl Engine {
                 }
             }
         };
+        self.report_owed_without_a_row();
         self.shutting_down = false;
         result
     }
@@ -9418,6 +9604,17 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
     )
 }
 
+/// What `process-once` says when failed ranges are still in their files, which
+/// could not be opened or read. Like [`files_left_note`], it does not quote the
+/// line that ends a drain.
+pub(crate) fn ranges_owed_note(ranges: usize) -> String {
+    format!(
+        "{ranges} range(s) that failed are still in their files and are not archived. The log \
+         says which and why: look for \"tries again\" at WARN. Do not delete the files. Fix the \
+         cause and run process-once again"
+    )
+}
+
 /// How many of the partitions that wait [`partitions_waiting_note`] names.
 const MAX_WAITING_NAMED: usize = 20;
 
@@ -10186,7 +10383,7 @@ mod tests {
         ] {
             let row = engine
                 .pipeline()
-                .record_queued(&source, &read, None, at, at)
+                .record_queued(&source, &read, None, at, at, None)
                 .await
                 .unwrap();
             queue.push((read, at, row));
@@ -14531,6 +14728,17 @@ mod tests {
         ) -> Result<Vec<vtop_state::CommittedCursor>, VtopError> {
             self.inner.committed_cursors_by_file(source_type).await
         }
+        async fn committed_over(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            inode: u64,
+            range: std::ops::Range<u64>,
+        ) -> Result<vtop_state::CommittedOver, VtopError> {
+            self.inner
+                .committed_over(source_type, path, inode, range)
+                .await
+        }
         async fn for_each_committed_path(
             &self,
             source_type: SourceType,
@@ -17009,12 +17217,12 @@ mod tests {
     /// #627, the other direction, and why it is not taken: had the running
     /// engine followed recovery's rule and withheld the rewind when FAILED
     /// could not be written, the range it had already read past would be
-    /// lost for good. The next cycle reads on, a later batch commits past the
-    /// range, and at the restart its rewind would be clamped to that commit -
-    /// so recovery retires the row as SUPERSEDED (#567). That is no cover
-    /// for the loss: the coverage audit still names the row in the hole.
+    /// missing for as long as it runs. The next cycle reads on, and a later
+    /// batch commits past the range. No rewind goes below that commit, so the
+    /// next start reads the range on its own, below the position. Before that
+    /// it retired the row for its position, and the range was lost.
     #[tokio::test]
-    async fn withholding_the_rewind_on_an_unrecorded_failure_would_lose_the_range() {
+    async fn withholding_the_rewind_on_an_unrecorded_failure_leaves_the_range_to_the_next_start() {
         let _serial = THROTTLE_TESTS.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.log");
@@ -17057,38 +17265,17 @@ mod tests {
         let summary = restarted.recover().await.unwrap();
         assert_eq!(
             (summary.superseded, summary.replay_required),
-            (1, 0),
-            "the source committed past the range: nothing could re-read it ({summary:?})"
+            (0, 1),
+            "the range is missing, though the source committed past it ({summary:?})"
         );
         let after = restarted.run_source(SourceType::File, true).await.unwrap();
-        assert!(after.is_empty(), "nothing is read again: {after:?}");
-        assert_eq!(
-            archived_ranges(&restarted).await,
-            vec![(line_1, len)],
-            "line 1 is never archived"
-        );
-        let rows = restarted.store.list_batches().await.unwrap();
-        let retired: Vec<String> = rows
-            .iter()
-            .filter(|row| row.state == BatchState::Superseded)
-            .map(|row| row.batch_id.clone())
-            .collect();
-        let holes: Vec<_> = crate::coverage::audit(rows)
+        assert_eq!(after.len(), 1, "the range alone: {after:?}");
+        assert_gap_free("restarted", &archived_ranges(&restarted).await, len);
+        let holes: Vec<_> = crate::coverage::audit(restarted.store.list_batches().await.unwrap())
             .into_iter()
             .flat_map(|report| report.failed_holes)
             .collect();
-        assert_eq!(
-            holes
-                .iter()
-                .map(|hole| (hole.start, hole.end))
-                .collect::<Vec<_>>(),
-            vec![(0, line_1)],
-            "the audit still reports the lost range: {holes:?}"
-        );
-        assert_eq!(
-            holes[0].failed_batches, retired,
-            "and names the retired row"
-        );
+        assert!(holes.is_empty(), "{holes:?}");
     }
 
     /// The adapters keep one cursor per path, so when a path has incomplete

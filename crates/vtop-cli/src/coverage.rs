@@ -2029,6 +2029,7 @@ mod tests {
             lease_expires_at: None,
             created_at: chrono::Utc::now().to_rfc3339(),
             updated_at: chrono::Utc::now().to_rfc3339(),
+            resume: None,
         }
     }
 
@@ -3180,9 +3181,10 @@ mod tests {
         assert_eq!(read_digests(&dir.path().join("absent")).unwrap().1, 0);
     }
 
-    /// The point of the digest: pruning deletes the re-archived range that
-    /// covers an old failure, and an audit of the ledger alone would then
-    /// report the failure as a hole. With the digest it accounts for it.
+    /// The point of the digest: pruning deletes the archived range that covers
+    /// a failure, and an audit of the ledger alone would then report the
+    /// failure as a hole. With the digest it accounts for it. The failed row is
+    /// the younger one: an older one keeps the rows that archived its range.
     #[tokio::test]
     async fn an_audit_after_a_prune_needs_the_digest_and_passes_with_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3216,8 +3218,8 @@ mod tests {
             }
         };
         save(bytes("a", Committed, 0, 10), true).await;
-        save(bytes("first-try", Failed, 10, 20), false).await;
         save(bytes("retry", Committed, 10, 20), true).await;
+        save(bytes("once-more", Failed, 10, 20), false).await;
         save(bytes("c", Committed, 20, 30), true).await;
 
         let future = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
@@ -3232,8 +3234,7 @@ mod tests {
         let alone = audit(ledger.clone());
         assert!(
             alone[0].has_findings(),
-            "without the digest the re-archived range is gone and the old failure reads as a \
-             hole: {:?}",
+            "without the digest the archived range is gone and the failure reads as a hole: {:?}",
             alone[0]
         );
         let (digested, _) = read_digests(&digests).unwrap();

@@ -13,6 +13,7 @@ use crate::file_source::{
     CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::lost_range::{Evidence, Kind, Reached};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -811,6 +812,40 @@ impl SyslogSpoolSource {
         .map_err(|error| SpoolReadError { error, restart })
     }
 
+    /// Whole lines of an open spool from `from`, at most up to `to`, for
+    /// [`crate::lost_range`]. `None` when no line ends there.
+    pub(crate) async fn read_lines_of(
+        mut file: tokio::fs::File,
+        path: &str,
+        from: u64,
+        to: u64,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<Option<ReadResult>, VtopError> {
+        let head = continuity::read_head(&mut file).await?;
+        let SpoolSlice {
+            records,
+            times,
+            end,
+            mut seen,
+            at_end,
+            cut,
+            ..
+        } = Self::read_opened(file, path, from, max_records, max_bytes, None, Some(to)).await?;
+        if records.is_empty() || matches!(cut, CutOutcome::Refused(..)) || (at_end && end < to) {
+            return Ok(None);
+        }
+        seen.content = ContentFingerprint::of(&head);
+        Ok(Some(ReadResult {
+            progress_start: Self::marker(path, &seen, from, from),
+            progress_end: Self::timed_marker(path, &seen, from, end, &times),
+            records,
+            first_timestamp: None,
+            last_timestamp: None,
+            verbatim: false,
+        }))
+    }
+
     async fn read_opened(
         mut file: tokio::fs::File,
         path: &str,
@@ -1558,6 +1593,17 @@ impl SourceAdapter for SyslogSpoolSource {
             return None;
         }
         Some(i128::from(c.read_byte))
+    }
+
+    /// At its path only: a spool is not looked for under another name.
+    async fn reach_range(&self, start: &ProgressMarker, end: &ProgressMarker) -> Option<Reached> {
+        let evidence = Evidence::of(start, end)?;
+        Some(evidence.reach(
+            std::iter::empty(),
+            None::<fn(&str, u64) -> std::io::Result<Vec<std::path::PathBuf>>>,
+            Kind::Spool,
+            &TelemetryFormat::Syslog,
+        ))
     }
 
     /// The cursor's committed byte, only when the cursor is PROVEN to describe

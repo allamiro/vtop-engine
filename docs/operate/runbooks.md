@@ -37,7 +37,8 @@ commit rule: a batch is committed only after it passes.
 **What the engine already did.** The batch was not committed. It was marked
 `FAILED`, its range was handed back to the source and marked
 `REPLAY_REQUIRED`, and it will be read and uploaded again. Its data is still in
-the source. The ERROR line `batch failed` carries the batch id and which check
+the source. The row stays `REPLAY_REQUIRED` after the range was archived by a later
+batch, until the next start sets it to `SUPERSEDED`. The ERROR line `batch failed` carries the batch id and which check
 failed (`object verification failed`, `manifest verification failed`), and an
 Object Lock failure is also an `object_lock_check_failed` event.
 
@@ -366,17 +367,36 @@ notice.
 **What it means.** A batch failed and its source refused to hand the range
 back for re-reading, or refused the re-read. For a file source: the file was
 truncated, replaced or rewritten in place, or rotated away and then removed,
-compressed or truncated before the re-read. For a Kafka source: the topic was
+compressed or truncated before the re-read. Or the file is there and could not be
+opened or read for five minutes: that range is not lost, and the engine still tries.
+For a Kafka source: the topic was
 deleted and created again before the re-read
 ([VtopKafkaTopicRecreated](#vtopkafkatopicrecreated)). That range is missing from
-the archive. The one exception is a range named at a start, which a later batch can
-have archived: see the check below.
+the archive. The exceptions are the file that cannot be opened, and a range named at a
+start, which a later batch can have archived: see the checks below.
 
 **What the engine already did.** It counted the range in
 `vtop_source_replay_refused_total` and logged an ERROR with the path or topic. It did
 not archive anything in place of the missing range.
 
-**What to check.** The ERROR lines: one for each range, with the topic or path and
+**What to check.** First, whether the ERROR line says `could not be read again for N s`.
+Then the file is there, or may be, and the engine cannot open or read it. The line has
+the reason, for example `Permission denied` or `Input/output error`. Let the engine's
+user read the file and its directory, bring the mount back, or raise the limit on open
+files. Do not remove the file. The engine tries at least once a minute and at every
+start, and archives the range when it can, also when later lines of the file are
+archived already. An earlier WARN line with `not given up: the engine tries again` names
+the range. If it says `The state store has no row of it`, do not restart the engine before
+the range is archived: a restart does not try it again. A stop then logs the ERROR line
+`failed and is not archived, and the state store has no row of it`: keep the file, and
+archive the range from a copy of it. If the reason is an `Input/output error` that stays,
+the disk cannot read that part of the file: archive the range from a backup of the
+file. Other files are archived meanwhile. It is archived when an INFO line says `a failed range is archived after all`,
+or `its range was handed back to the source and will be re-read` and the batches after
+that are committed. The counter does not go back, and the row of the failed batch stays
+`REPLAY_REQUIRED` until the next start, which sets it to `SUPERSEDED`.
+
+Otherwise look at the ERROR lines `it will not be re-read`: one for each range, with the topic or path and
 `range`. When it was the re-read of a file that failed, the line has only the path,
 and the WARN line `its range was handed back` before it has the byte the range
 starts at. For a file, whole-file or syslog spool source these lines are the sure sign,
@@ -392,8 +412,12 @@ missed while the engine runs. The next start then logs the line and counts the r
 
 For a file, whole-file or syslog spool source, the line `recovery could not hand an
 incomplete range back to its source` can name a range that a later batch archived
-before the file was deleted or replaced. Every start then repeats it. The `start`
-field of the line has the path and the inode. Look for the line of `vtopctl
+before the file was deleted or replaced. A start looks for that batch in the ledger
+and is then silent. It cannot tell for a file that was shorter than 4,096 bytes when
+the batch failed and whose range was archived in other parts than it was read in, nor
+for a syslog spool that was that short and has grown before its range was archived, nor
+in releases before v0.13.0, which never look. Every start then repeats the line. Its
+`start` field has the path and the inode. Look for the line of `vtopctl
 audit-coverage` with the same path and inode. If it is not marked `skip`, its
 `committed range(s) over [a, b)` covers the whole range, and no `hole` below it
 touches the range, the range is in the archive. If there is no such line, or
@@ -412,12 +436,18 @@ What the audit reports for a range that is lost:
   the range again. `vtopctl list-batches` still shows the batch as `FAILED` or
   `REPLAY_REQUIRED`, and each start of the engine repeats the ERROR line.
 
+With `delete_after_commit`, a file that is still at its path is not deleted then. It is
+counted in `vtop_file_delete_decisions_total{outcome="not_archived"}`, and a WARN line
+says `were given up and are not in the archive`, once for each start. What is left of
+the range is in that file only.
+
 **What to do.** Recover the range from another copy of the source data if one
 exists. Then look at how files are rotated: a rotation that removes or
 truncates a file before the engine has archived it loses data on every failed
 batch.
 
-**When it is safe to ignore.** For that Kafka line at a start, only if
+**When it is safe to ignore.** Once the range of a file that could not be opened is
+archived. And for that Kafka line at a start, only if
 `vtopctl audit-coverage` shows no `hole` for the range under the old topic's id and
 the log has no `the brokers do not agree` line for that topic. For a file,
 whole-file or syslog spool range named at a start, only if the audit shows it as

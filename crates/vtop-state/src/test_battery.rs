@@ -54,6 +54,7 @@ pub fn sample_record(id: &str) -> BatchRecord {
         lease_expires_at: None,
         created_at: now.clone(),
         updated_at: now,
+        resume: None,
     }
 }
 
@@ -85,6 +86,8 @@ pub async fn run_all(store: &dyn StateStore) {
     committed_cursors_carry_the_newest_rows_content_fingerprint(store).await;
     committed_cursors_tell_a_read_beside_a_failed_window(store).await;
     committed_cursors_carry_the_newest_rows_prefix_digest(store).await;
+    a_row_below_the_position_carries_where_its_file_resumes(store).await;
+    committed_over_answers_the_newest_and_the_overlapping_rows_of_one_file(store).await;
     committed_kafka_offsets_of_rows_with_no_topic_id_are_the_newest_row_of_each_partition_and_group(
         store,
     )
@@ -336,6 +339,7 @@ pub async fn run_prune_battery(store: &dyn StateStore) {
     pruning_keeps_the_rows_that_show_a_truncation_until_the_log_has_passed_them(store).await;
     listed_prune_deletes_only_what_was_listed(store).await;
     superseded_rows_are_pruned_like_committed_history(store).await;
+    prune_keeps_what_shows_a_failed_range_archived_until_its_row_is_closed(store).await;
     prune_never_touches_the_audit_table(store).await;
 }
 
@@ -2102,6 +2106,230 @@ async fn committed_cursors_carry_the_newest_rows_prefix_digest(store: &dyn State
             None,
             "{query}: not one this build writes"
         );
+    }
+}
+
+/// A row of a file or a spool over `start..end`, as an adapter marks it.
+fn range_row(id: &str, spool: bool, path: &str, inode: u64, start: u64, end: u64) -> BatchRecord {
+    let last = id.bytes().last().unwrap_or(b'0') as char;
+    let marker = |at: u64| {
+        if spool {
+            ProgressMarker::SyslogSpool {
+                spool_id: "spool".into(),
+                path: path.into(),
+                inode: Some(inode),
+                start_byte: start,
+                end_byte: at,
+                received_time_start: None,
+                received_time_end: None,
+                file_size: Some(end),
+                content_fingerprint: None,
+            }
+        } else {
+            ProgressMarker::File {
+                path: path.into(),
+                inode: Some(inode),
+                start_byte: start,
+                end_byte: at,
+                file_size: end,
+                mtime: format!("2026-01-01T00:00:0{last}+00:00"),
+                content_fingerprint: None,
+                tail_fingerprint: None,
+                ctime: Some(format!("2026-01-01T00:01:0{last}+00:00")),
+                prefix_digest: None,
+            }
+        }
+    };
+    let mut r = sample_record(id);
+    r.source_type = if spool {
+        SourceType::SyslogSpool
+    } else {
+        SourceType::File
+    };
+    r.source_name = "dir-src".into();
+    r.progress_start = marker(start);
+    r.progress_end = marker(end);
+    r
+}
+
+async fn walk_to_committed(store: &dyn StateStore, rec: &BatchRecord) {
+    let mut rec = rec.clone();
+    rec.created_at = chrono::Utc::now().to_rfc3339();
+    store.save_batch_state(&rec).await.unwrap();
+    for st in LEGAL_WALK {
+        store
+            .update_batch_state(&rec.batch_id, st, &BatchPatch::default())
+            .await
+            .unwrap();
+    }
+    // Rows of one battery are told apart by when they were created.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
+/// A committed row of a range below the position of its file moves no restart
+/// back: both cursor queries answer the marker the row carries, and every
+/// read of the row gives it back. A row after it stands for itself again.
+async fn a_row_below_the_position_carries_where_its_file_resumes(store: &dyn StateStore) {
+    for spool in [false, true] {
+        let source_type = if spool {
+            SourceType::SyslogSpool
+        } else {
+            SourceType::File
+        };
+        let path = format!("/resume-{spool}.log");
+        let id = |n: u32| format!("rs-{spool}-{n}");
+        let high = range_row(&id(1), spool, &path, 7, 60, 90);
+        walk_to_committed(store, &high).await;
+        // Two of them, one after the other: the second carries what the first
+        // does, not the first one's own end.
+        for (n, start, end) in [(2, 0, 30), (3, 30, 60)] {
+            let mut low = range_row(&id(n), spool, &path, 7, start, end);
+            low.resume = Some(high.progress_end.clone());
+            walk_to_committed(store, &low).await;
+            let read = store.get_batch(&id(n)).await.unwrap().unwrap();
+            assert_eq!(read.resume.as_ref(), Some(&high.progress_end));
+            assert_eq!(read.progress_end, low.progress_end, "its own end stays");
+            assert_eq!(read.resumes_from(), &high.progress_end);
+            for (query, rows) in [
+                (
+                    "by path",
+                    store.committed_cursors(source_type.clone()).await,
+                ),
+                (
+                    "by file",
+                    store.committed_cursors_by_file(source_type.clone()).await,
+                ),
+            ] {
+                let rows = rows.unwrap();
+                let cursor = rows.iter().find(|c| c.path == path).unwrap();
+                assert_eq!(cursor.end_byte, 90, "{query}, row {n}: {cursor:?}");
+                assert_eq!(cursor.observed_size, Some(90), "{query}, row {n}");
+                assert_eq!(cursor.inode, Some(7), "{query}, row {n}");
+                assert_eq!(cursor.batch_records, None, "{query}, row {n}");
+                if !spool {
+                    let mtime = Some("2026-01-01T00:00:01+00:00");
+                    let ctime = Some("2026-01-01T00:01:01+00:00");
+                    assert_eq!(cursor.observed_mtime.as_deref(), mtime, "{query}");
+                    assert_eq!(cursor.observed_ctime.as_deref(), ctime, "{query}");
+                }
+            }
+        }
+        // Not in what is hashed, signed or listed: the ledger only.
+        let row = store.get_batch(&id(3)).await.unwrap().unwrap();
+        assert!(!serde_json::to_string(&row).unwrap().contains("\"resume\""));
+        walk_to_committed(store, &range_row(&id(4), spool, &path, 7, 90, 120)).await;
+        let rows = store.committed_cursors(source_type).await.unwrap();
+        let cursor = rows.iter().find(|c| c.path == path).unwrap();
+        assert_eq!(cursor.end_byte, 120, "the next batch of the file");
+    }
+}
+
+/// `committed_over`: the newest committed row of the file asked about and the
+/// ones that overlap the range, oldest first; no row of another file, another
+/// inode, another source or another state, and none that only touches it.
+async fn committed_over_answers_the_newest_and_the_overlapping_rows_of_one_file(
+    store: &dyn StateStore,
+) {
+    let path = "/over.log";
+    for rec in [
+        range_row("ov-below", false, path, 3, 0, 10),
+        range_row("ov-in", false, path, 3, 10, 20),
+        range_row("ov-across", false, path, 3, 15, 40),
+        range_row("ov-inode", false, path, 4, 10, 40),
+        range_row("ov-path", false, "/over.log.1", 3, 10, 40),
+        range_row("ov-spool", true, path, 3, 10, 40),
+        range_row("ov-above", false, path, 3, 40, 50),
+    ] {
+        walk_to_committed(store, &rec).await;
+    }
+    for (id, state) in [("ov-failed", true), ("ov-open", false)] {
+        let rec = range_row(id, false, path, 3, 10, 40);
+        store.save_batch_state(&rec).await.unwrap();
+        if state {
+            store.mark_failed(id, "refused").await.unwrap();
+        }
+    }
+    let ids = |rows: &[BatchRecord]| -> Vec<String> {
+        rows.iter().map(|row| row.batch_id.clone()).collect()
+    };
+    let ask = |inode, range| store.committed_over(SourceType::File, path, inode, range);
+    let answer = ask(3, 10..40).await.unwrap();
+    assert_eq!(ids(&answer.newest), ["ov-above"]);
+    assert_eq!(ids(&answer.over), ["ov-in", "ov-across"]);
+    let answer = ask(4, 0..5).await.unwrap();
+    assert_eq!(ids(&answer.newest), ["ov-inode"]);
+    assert!(answer.over.is_empty());
+    let answer = ask(5, 0..50).await.unwrap();
+    assert!(answer.newest.is_empty() && answer.over.is_empty());
+}
+
+/// Prune keeps the committed rows that show a failed range archived since: a
+/// start that cannot see them archives the range again. Only those, and only
+/// until the failed row is closed; and the newest row, which carries where the
+/// file resumes, as ever.
+async fn prune_keeps_what_shows_a_failed_range_archived_until_its_row_is_closed(
+    store: &dyn StateStore,
+) {
+    for spool in [false, true] {
+        let path = format!("/kept-{spool}.log");
+        let id = |name: &str| format!("kp-{spool}-{name}");
+        let row =
+            |name: &str, inode, start, end| range_row(&id(name), spool, &path, inode, start, end);
+        walk_to_committed(store, &row("before", 5, 0, 40)).await;
+        let failed = row("failed", 5, 10, 20);
+        store.save_batch_state(&failed).await.unwrap();
+        store
+            .mark_failed(&failed.batch_id, "refused")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for rec in [
+            row("over", 5, 5, 15),
+            row("inode", 6, 10, 20),
+            row("touching", 5, 20, 30),
+            row("above", 5, 30, 90),
+        ] {
+            walk_to_committed(store, &rec).await;
+        }
+        let mut low = row("low", 5, 15, 18);
+        low.resume = Some(row("above", 5, 30, 90).progress_end);
+        walk_to_committed(store, &low).await;
+        let prune = || async {
+            let old = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+            while store.prune_committed_history(&old, 100).await.unwrap() > 0 {}
+            let mut left: Vec<String> = store
+                .list_batches()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|row| Some(row.batch_id.strip_prefix(&id(""))?.to_owned()))
+                .collect();
+            left.sort();
+            left
+        };
+        let left = prune().await;
+        for kept in ["failed", "over", "low"] {
+            assert!(left.iter().any(|id| id == kept), "{kept} went: {left:?}");
+        }
+        for gone in ["before", "touching", "above"] {
+            assert!(!left.iter().any(|id| id == gone), "{gone} stayed: {left:?}");
+        }
+        // Handed back, it is still to be read again; retired, it is closed.
+        let (state, stays) = match spool {
+            true => (BatchState::ReplayRequired, true),
+            false => (BatchState::Superseded, false),
+        };
+        store
+            .update_batch_state(&failed.batch_id, state, &BatchPatch::default())
+            .await
+            .unwrap();
+        let left = prune().await;
+        assert_eq!(
+            left.contains(&"over".to_owned()),
+            stays,
+            "{state}: {left:?}"
+        );
+        assert!(left.contains(&"low".to_owned()), "the newest row: {left:?}");
     }
 }
 

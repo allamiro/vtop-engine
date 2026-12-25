@@ -12,6 +12,7 @@ use crate::base::{
 };
 use crate::continuity::{self, Discontinuity, Observed};
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::lost_range::{Evidence, Kind, Reached};
 use crate::rotated::{self, HeldFile, Replay, RotatedFile};
 use crate::write_lease;
 use async_trait::async_trait;
@@ -1079,6 +1080,11 @@ pub struct FileSource {
     rotated: Vec<RotatedFile>,
     /// How many descriptors `held` and `rotated` keep open in all.
     max_held: usize,
+    /// The names of files, while many ranges are looked for one after the
+    /// other ([`Self::list_names_once`]).
+    names: std::sync::Mutex<Option<rotated::Names>>,
+    /// How many re-reads of rotated files are to fail ([`Self::fail_rereads`]).
+    rereads_to_fail: usize,
     /// How long a descriptor in `rotated` is kept, unused and with no re-read
     /// in progress.
     hold_for: Duration,
@@ -1086,6 +1092,14 @@ pub struct FileSource {
     /// descriptor had to refuse, for the engine to count
     /// ([`Self::take_refused_rereads`]).
     refused_rereads: Vec<String>,
+    /// Paths of renamed files whose handed-back range has just begun to fail,
+    /// and is tried again here ([`Self::take_failing_rereads`]).
+    failing_rereads: Vec<String>,
+    /// Where [`Self::recognise`] resumed a file, by its path: what is below is
+    /// archived under the path the file had before.
+    resumed: HashMap<String, ProgressMarker>,
+    /// Files a delete must wait for ([`missing`]).
+    missing: missing::MissingRanges,
     /// How long a file that was renamed or removed is looked at after it last
     /// grew ([`rotated::LINGER`]).
     linger: Duration,
@@ -1725,8 +1739,13 @@ impl FileSource {
             held: HashMap::new(),
             rotated: Vec::new(),
             max_held: rotated::MAX_HELD_FILES,
+            names: std::sync::Mutex::default(),
+            rereads_to_fail: 0,
             hold_for: rotated::HOLD_FOR,
             refused_rereads: Vec::new(),
+            failing_rereads: Vec::new(),
+            resumed: HashMap::new(),
+            missing: Default::default(),
             linger: rotated::LINGER,
             left_for_listed: std::collections::HashSet::new(),
             unheld: Vec::new(),
@@ -2092,6 +2111,7 @@ impl FileSource {
             );
             // The same bytes: the row's digest of them carries on here.
             self.seed_prefix_digest(&path, end_byte, row.prefix.clone());
+            self.note_resumed(&path, inode, row);
             // The old path's seed names the file too, at a committed point
             // that is no longer the newest once this path archives more of
             // it: it is not offered when the file moves on again.
@@ -2237,6 +2257,7 @@ impl FileSource {
             if let Some(cursor) = self.cursors.get_mut(&path) {
                 cursor.prefix = Some(PrefixState::Hashed(chain));
             }
+            self.note_resumed(&path, inode, row);
             tracing::info!(
                 path = %path,
                 from_path = %row.path,
@@ -2513,6 +2534,9 @@ impl FileSource {
         }
         let candidate = self.cursors.get(path)?.delete_candidate()?.clone();
         if candidate.since.elapsed() < self.delete_quiet {
+            return None;
+        }
+        if self.is_needed(path, &candidate) {
             return None;
         }
         // Our own descriptor on this file, if we keep one (#621), for the
@@ -3698,26 +3722,7 @@ impl FileSource {
                 follow.yields = follow.ended;
             }
         }
-        ReadResult {
-            progress_start: Self::marker_from(
-                path,
-                &slice.identity,
-                slice.start,
-                slice.start,
-                slice.start_tail.as_ref(),
-            ),
-            progress_end: Self::marker_from(
-                path,
-                &slice.identity,
-                slice.start,
-                slice.end,
-                slice.identity.pages.tail().as_ref(),
-            ),
-            records: slice.records,
-            first_timestamp: None,
-            last_timestamp: None,
-            verbatim: slice.verbatim,
-        }
+        Self::result_of(path, slice)
     }
 
     /// A re-read of a rotated file failed: the descriptor no longer proves the
@@ -3734,6 +3739,26 @@ impl FileSource {
         }
         self.refused_rereads.push(path.to_string());
         if let Some(i) = self.replaying(path) {
+            // "Could not find out" is not "gone": the engine asks for the
+            // range again, and the descriptor stays, as the way back to it.
+            // One that has not answered for `hold_for` is closed.
+            if matches!(error, VtopError::Io(_)) {
+                let rotated = &mut self.rotated[i];
+                rotated.replay = None;
+                rotated.held.touched = std::time::Instant::now();
+                let (inode, kept) = (rotated.held.inode, rotated.follow.is_none());
+                if !kept {
+                    self.rotated.remove(i);
+                }
+                tracing::warn!(
+                    path,
+                    inode,
+                    error = %error,
+                    descriptor_kept = kept,
+                    "could not re-read a failed range from the file it was rotated to"
+                );
+                return error;
+            }
             let failed = self.rotated.remove(i);
             tracing::error!(
                 path,
@@ -3764,6 +3789,102 @@ impl FileSource {
         };
         self.rotated
             .push(RotatedFile::new(path, held, Some(replay)).followed(read_byte));
+    }
+
+    /// Whole lines of an open file from `from`, at most up to `to`, for
+    /// [`crate::lost_range`]. `None` when no line ends there.
+    pub(crate) async fn read_lines_of(
+        file: tokio::fs::File,
+        path: &str,
+        from: u64,
+        to: u64,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<Option<ReadResult>, VtopError> {
+        let md = file.metadata().await?;
+        let read = RotatedRead {
+            inode: inode_of(&md).unwrap_or_default(),
+            // The caller has proven the file.
+            content: None,
+            min_len: 0,
+            tail: None,
+            cut: Some(to),
+            start: from,
+            file,
+        };
+        let slice = Self::read_rotated(read, path, max_records, max_bytes, false).await?;
+        let not_as_cut = matches!(slice.cut, CutOutcome::Refused(..));
+        if slice.records.is_empty() || not_as_cut || (slice.at_end && slice.end < to) {
+            return Ok(None);
+        }
+        Ok(Some(Self::result_of(path, slice)))
+    }
+
+    /// The bytes `from..to` of an open file as they are, at most `max_bytes`
+    /// of them, for [`crate::lost_range`]. `None` when it does not hold them.
+    pub(crate) async fn read_bytes_of(
+        mut file: tokio::fs::File,
+        path: &str,
+        from: u64,
+        to: u64,
+        max_bytes: usize,
+    ) -> Result<Option<ReadResult>, VtopError> {
+        let len = to.saturating_sub(from).min(max_bytes as u64);
+        let head = continuity::read_head(&mut file).await?;
+        let below_len = from.min(ContentFingerprint::MAX_LEN as u64);
+        let below = continuity::read_ending_at(&mut file, from, below_len).await?;
+        file.seek(std::io::SeekFrom::Start(from)).await?;
+        let mut data = Vec::new();
+        (&mut file).take(len).read_to_end(&mut data).await?;
+        if data.is_empty() || (data.len() as u64) < len {
+            return Ok(None);
+        }
+        let mut identity = Self::identity_of(&file.metadata().await?);
+        let end = from + len;
+        let records = vec![data];
+        let tail = continuity::Tail::at(end, tail_of_read(&below, &records, false));
+        identity.pages =
+            continuity::Pages::new(ContentFingerprint::of(&head).as_ref(), tail.as_ref());
+        Ok(Some(Self::result_of(
+            path,
+            SliceRead {
+                records,
+                start: from,
+                end,
+                at_end: end >= identity.file_size,
+                verbatim: true,
+                identity,
+                discontinuity: None,
+                descriptor: None,
+                start_tail: continuity::Tail::at(from, ContentFingerprint::of_tail(&below)),
+                cut: CutOutcome::Reached(to),
+                prefix: None,
+            },
+        )))
+    }
+
+    /// What the engine sees of a read no cursor made.
+    fn result_of(path: &str, slice: SliceRead) -> ReadResult {
+        ReadResult {
+            progress_start: Self::marker_from(
+                path,
+                &slice.identity,
+                slice.start,
+                slice.start,
+                slice.start_tail.as_ref(),
+            ),
+            progress_end: Self::marker_from(
+                path,
+                &slice.identity,
+                slice.start,
+                slice.end,
+                slice.identity.pages.tail().as_ref(),
+            ),
+            records: slice.records,
+            first_timestamp: None,
+            last_timestamp: None,
+            verbatim: slice.verbatim,
+        }
     }
 
     /// Re-read a range through a descriptor on a rotated file. The descriptor
@@ -3844,7 +3965,10 @@ impl FileSource {
     /// one, the page ending where the range ends (#620). A marker without an
     /// inode or a first-page fingerprint proves nothing, and is refused as
     /// before.
-    fn replay_rotated(&mut self, marker: &ProgressMarker) -> bool {
+    ///
+    /// An error when a descriptor that may be on the file does not answer, which
+    /// is kept, and when none is free for the file: the caller asks again.
+    fn replay_rotated(&mut self, marker: &ProgressMarker) -> std::io::Result<bool> {
         let ProgressMarker::File {
             path,
             inode: Some(inode),
@@ -3856,7 +3980,7 @@ impl FileSource {
             ..
         } = marker
         else {
-            return false;
+            return Ok(false);
         };
         let (path, inode, start) = (path.as_str(), *inode, *start_byte);
         let tail = continuity::Tail::at(*end_byte, tail_fingerprint.clone());
@@ -3867,23 +3991,24 @@ impl FileSource {
         {
             let held = &mut self.rotated[i].held;
             let min_len = (*size_when_read).max(held.min_len);
-            if held.proves(content, min_len, start, tail.as_ref()) {
+            if held.judge(content, min_len, start, tail.as_ref())? {
                 held.seen_len(*size_when_read);
                 self.rotated[i].rewind(start);
-                return true;
+                return Ok(true);
             }
             self.rotated.remove(i);
         }
-        if self.held.get(path).is_some_and(|held| held.inode == inode) {
-            let mut held = self.held.remove(path).expect("checked above");
+        if let Some(held) = self.held.get(path).filter(|held| held.inode == inode) {
             let min_len = (*size_when_read).max(held.min_len);
-            if held.proves(content, min_len, start, tail.as_ref()) {
+            let same = held.judge(content, min_len, start, tail.as_ref())?;
+            let mut held = self.held.remove(path).expect("checked above");
+            if same {
                 held.seen_len(*size_when_read);
                 let from = held.read_end;
                 let mut rotated = RotatedFile::new(path, held, None).followed(from);
                 rotated.rewind(start);
                 self.rotated.push(rotated);
-                return true;
+                return Ok(true);
             }
         }
         let Some((found, file)) = rotated::find(
@@ -3895,17 +4020,16 @@ impl FileSource {
             start,
             tail.as_ref(),
         ) else {
-            return false;
+            return Ok(false);
         };
         if !self.make_room() {
-            tracing::error!(
-                path,
-                found = %found.display(),
-                max = self.max_held,
-                "found the file a failed range was rotated to, but every descriptor the adapter \
-                 may keep is re-reading another"
-            );
-            return false;
+            // The engine asks again, and names a range that stays unread.
+            return Err(std::io::Error::other(format!(
+                "it was rotated to {}, and all {} descriptors the adapter may keep are on files \
+                 that are read again",
+                found.display(),
+                self.max_held
+            )));
         }
         tracing::warn!(
             path,
@@ -3927,7 +4051,7 @@ impl FileSource {
         }
         rotated.rewind(start);
         self.rotated.push(rotated);
-        true
+        Ok(true)
     }
 
     /// The source paths with a rotated file's range being re-read (#621), for
@@ -3995,6 +4119,49 @@ impl FileSource {
     /// the read-error counter, which does not say a range is missing.
     pub fn take_refused_rereads(&mut self) -> Vec<String> {
         std::mem::take(&mut self.refused_rereads)
+    }
+
+    /// The source paths under which the re-read of a range began to fail since
+    /// the last call, in a file that was renamed or removed. It is not refused:
+    /// every pass tries again, for as long as the descriptor is kept.
+    pub fn take_failing_rereads(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.failing_rereads)
+    }
+
+    /// Whether the last re-read of the file of `marker` failed, and is tried
+    /// again ([`Self::take_failing_rereads`]).
+    pub fn reread_fails(&self, marker: &ProgressMarker) -> bool {
+        let ProgressMarker::File { path, inode, .. } = marker else {
+            return false;
+        };
+        self.rotated.iter().any(|rotated| {
+            rotated.path == *path
+                && Some(rotated.held.inode) == *inode
+                && rotated.rereading()
+                && rotated
+                    .follow
+                    .as_ref()
+                    .is_some_and(|follow| follow.failing.is_some())
+        })
+    }
+
+    /// `path`, which holds the file `inode`, resumes at the end of `row`, whose
+    /// bytes were archived under another path.
+    fn note_resumed(&mut self, path: &str, inode: u64, row: &CommittedFile) {
+        let end = row.archived.end_byte;
+        let marker = ProgressMarker::File {
+            path: path.to_string(),
+            inode: Some(inode),
+            start_byte: end,
+            end_byte: end,
+            file_size: end.max(row.observed_size.unwrap_or(0)),
+            mtime: String::new(),
+            content_fingerprint: row.archived.content.clone(),
+            tail_fingerprint: row.archived.tail.clone(),
+            ctime: None,
+            prefix_digest: None,
+        };
+        self.resumed.insert(path.to_string(), marker);
     }
 
     /// Let the next read pass ([`SourceAdapter::read_all_batch_candidates`])
@@ -4471,6 +4638,34 @@ impl FileSource {
         }
     }
 
+    /// From here on, list the directories a renamed file may be in once and
+    /// not for each range [`SourceAdapter::reach_range`] looks for, or no more.
+    pub fn list_names_once(&mut self, once: bool) {
+        self.names = std::sync::Mutex::new(once.then(rotated::Names::default));
+    }
+
+    /// The names listed so far may be out of date: list them again when they
+    /// are next asked for. `false` when none were kept.
+    pub fn list_names_again(&mut self) -> bool {
+        let kept = self.names.get_mut().ok().and_then(|names| names.as_mut());
+        kept.is_some_and(|names| !std::mem::take(names).is_unread())
+    }
+
+    /// For tests in other crates: the next `reads` reads of a rotated file fail
+    /// with an I/O error, and its descriptor is kept for `hold_for`.
+    #[doc(hidden)]
+    pub fn fail_rereads(&mut self, reads: usize, hold_for: Duration) {
+        self.rereads_to_fail = reads;
+        self.hold_for = hold_for;
+    }
+
+    /// For tests in other crates: keep at most `files` descriptors.
+    #[doc(hidden)]
+    pub fn hold_at_most(&mut self, files: usize) {
+        self.max_held = files;
+        self.held.clear();
+    }
+
     #[cfg(test)]
     fn with_hold_limits(mut self, max_held: usize, hold_for: Duration) -> Self {
         self.max_held = max_held;
@@ -4766,6 +4961,11 @@ impl FileSource {
             }]),
             PassOutcome::Read(Ok(slice)) => Ok(vec![self.apply_slice(path, slice)]),
             PassOutcome::Read(Err(failed)) => Err(self.apply_failed_read(path, failed)),
+            PassOutcome::Rotated(Ok(_)) if self.rereads_to_fail > 0 => {
+                self.rereads_to_fail -= 1;
+                let error = VtopError::Io(std::io::Error::other("Input/output error"));
+                Err(self.rotated_read_failed(path, error))
+            }
             PassOutcome::Rotated(Ok(slice)) => Ok(vec![self.apply_rotated(path, slice)]),
             PassOutcome::Rotated(Err(error)) => Err(self.rotated_read_failed(path, error)),
             PassOutcome::Rewound(Ok(slice)) => {
@@ -7018,9 +7218,20 @@ impl SourceAdapter for FileSource {
         // engine reports that the range will not be re-read (#558) - unless
         // the file it WAS read from can still be reached (#621, below).
         self.expire_rotated();
-        let (current_inode, current_size, current_head, current_tail) =
-            Self::probe_with_tail(Path::new(path), *end_byte, marker_tail.as_ref());
+        let tail_page = marker_tail.as_ref().map(|tail| (*end_byte, tail.len));
+        let (current_inode, current_size, current_head, current_tail, unknown) =
+            match continuity::look(Path::new(path), tail_page) {
+                Ok((md, head, tail)) => (inode_of(&md), md.len(), head, tail, None),
+                Err(error) => (None, 0, Vec::new(), Vec::new(), Some(error)),
+            };
         let refusal = 'refusal: {
+            // Not "truncated": nothing was found out about the file.
+            if let Some(error) = unknown {
+                break 'refusal Some(VtopError::Source(format!(
+                    "cannot replay file {path} at byte {start_byte}: it cannot be opened or read \
+                     now: {error}"
+                )));
+            }
             if marker_inode
                 .is_some_and(|marker| current_inode.is_some() && current_inode != Some(marker))
             {
@@ -7068,7 +7279,13 @@ impl SourceAdapter for FileSource {
             // may still be reachable - through a descriptor kept on it, or
             // under the name it was rotated to - and PROVEN to be the one the
             // range was read from (#621). Otherwise the refusal stands.
-            if self.replay_rotated(marker) {
+            let reread = self.replay_rotated(marker).map_err(|error| {
+                VtopError::Source(format!(
+                    "cannot replay file {path} at byte {start_byte}: the file it was read from \
+                     cannot be read now: {error}"
+                ))
+            })?;
+            if reread {
                 tracing::warn!(
                     path,
                     start_byte,
@@ -7091,6 +7308,38 @@ impl SourceAdapter for FileSource {
             "file source rewound for replay"
         );
         Ok(())
+    }
+
+    async fn reach_range(&self, start: &ProgressMarker, end: &ProgressMarker) -> Option<Reached> {
+        let evidence = Evidence::of(start, end)?;
+        let kind = if self.whole_file {
+            Kind::WholeFile
+        } else {
+            Kind::Lines
+        };
+        let path = evidence.path.clone();
+        let held = self.held.get(&path).into_iter().chain(
+            self.rotated
+                .iter()
+                .filter(|rotated| rotated.path == path)
+                .map(|rotated| &rotated.held),
+        );
+        let reached = evidence.reach(
+            held.map(|held| &held.file),
+            Some(|path: &str, inode: u64| {
+                let mut kept = self.names.lock().ok();
+                match kept.as_mut().and_then(|names| names.as_mut()) {
+                    Some(names) => names.of(path, &self.paths, inode),
+                    None => rotated::named(path, &self.paths, inode),
+                }
+            }),
+            kind,
+            &self.format,
+        );
+        Some(match reached {
+            Reached::Same(file) => Reached::Same(file.resumed_at(self.resumed.get(&path))),
+            other => other,
+        })
     }
 
     /// Where the next read of this marker's file starts - but only when the
@@ -7320,6 +7569,9 @@ fn inode_of(md: &std::fs::Metadata) -> Option<u64> {
 mod follow;
 #[cfg(all(test, unix))]
 mod follow_tests;
+#[cfg(all(test, unix))]
+mod lost_tests;
+mod missing;
 #[cfg(all(test, unix))]
 mod pass_as_it_was;
 #[cfg(all(test, unix))]
@@ -16094,7 +16346,7 @@ mod tests {
             content_fingerprint: page,
             tail_fingerprint: ContentFingerprint::of_tail(b"one\ntwo\n"),
         };
-        assert!(fs.replay_rotated(&marker));
+        assert!(fs.replay_rotated(&marker).unwrap());
         assert_eq!(fs.rotated.len(), 2, "the other file's record is left alone");
         assert_eq!(fs.rotated[0].replay, None);
         assert!(

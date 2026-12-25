@@ -780,6 +780,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .filter(|of| **of == source_type)
                 .count();
             let unfinished = engine.ranges_unfinished(&source_type);
+            let owed = engine.ranges_owed(&source_type);
             let waiting = engine.partitions_waiting(&source_type);
             let in_part = engine.sources_read_in_part(&source_type);
             let behind = if source_type == SourceType::File {
@@ -808,6 +809,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             if unfinished > 0 {
                 notes.push(crate::engine::ranges_unfinished_note(unfinished));
             }
+            if owed > 0 {
+                notes.push(crate::engine::ranges_owed_note(owed));
+            }
             if !waiting.is_empty() {
                 notes.push(crate::engine::partitions_waiting_note(&waiting));
             }
@@ -823,6 +827,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     files_left_behind = behind,
                     ranges_not_handed_back = refused,
                     ranges_unfinished = unfinished,
+                    ranges_owed = owed,
                     partitions_waiting = waiting.len(),
                     batches_not_committed = uncommitted,
                     "process-once did not archive everything it knows of"

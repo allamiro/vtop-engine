@@ -44,6 +44,9 @@
 //! ```
 
 use super::*;
+
+mod owed;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -147,11 +150,15 @@ scenarios! {
     /// A batch fails while its file cannot be opened, for [`CROWD`] files at
     /// once.
     CrowdUnreadableAtHandBack => many_failed_ranges_whose_files_cannot_be_opened_once,
+    /// A batch fails while its file cannot be opened and is not held open, and
+    /// what was read above it is committed. The file can be opened again when
+    /// the engine is started next.
+    CommittedPastWhileUnreadable => a_failed_range_committed_past_while_its_file_was_closed,
     /// A batch fails, the engine stops, its file is renamed to a name no
     /// pattern matches, and cannot be opened while the engine starts.
     RotatedAndUnreadableAtStart => a_failed_range_whose_rotated_file_cannot_be_opened_at_a_start,
-    /// One read of a file that was renamed away fails while a failed range is
-    /// read again from it.
+    /// The reads of a file that was renamed away fail while a failed range is
+    /// read again from it, for as long as its descriptor is kept.
     ReadErrorOnReRead => a_failed_range_whose_file_fails_one_read,
     /// A batch fails and the engine stops; the next one stops again once it
     /// has recovered and before it has read anything.
@@ -265,7 +272,6 @@ impl Told {
         match self {
             Told::GivenUp => &[
                 "it will not be re-read",
-                "found the file a failed range was rotated to, but every descriptor",
                 "and its topic was deleted and recreated",
             ],
             Told::Removed => &["retention removed records this source had not read"],
@@ -319,6 +325,13 @@ const ROUTINE: &[&str] = &[
     "is VERIFIED, but an earlier range of the same source failed",
     "is waiting for the source to commit past it",
     "read does not continue the buffered window",
+    // Of a range whose file cannot be opened now, or was committed past.
+    "not given up: the engine tries again, at least once a minute",
+    "are not given up: the engine tries again, at least once a minute",
+    "The engine reads them again and archives them, and tries again if that fails",
+    // Of a file that was renamed away and does not answer.
+    "could not re-read a failed range from the file it was rotated to",
+    "source read failed; skipping this cycle",
 ];
 
 /// What the engine told its operator. A line that is neither [`ROUTINE`] nor
@@ -445,11 +458,6 @@ const BROKER_AWAY: &str = "a range is handed back by setting the partition's cur
                            until then the partition waits, and a line says so. The waiting is \
                            tested in the adapter, with no broker away here";
 const AS_CUT: &str = "the failed range is rebuilt as first cut";
-/// Files only. Of 130 rows still to be read again, a start hands back 128, and
-/// which ones is chance: the rows of ranges read again from a renamed file stay
-/// as they are, so a later start may or may not choose the two that are missing.
-const ONE_RUN: &str = "not looked at after another restart, whose result is chance";
-
 const PAGE_IN_BOTH: &str = "the first page is in the old content and in the new, once in each";
 
 const NOTHING_THERE: &str = "process-once found nothing, with records waiting";
@@ -457,8 +465,6 @@ const NOTHING_THERE: &str = "process-once found nothing, with records waiting";
 const FILE_DROPPED: &str = "a range handed back to a file not held is dropped when the file is \
                             renamed first: a line names the file and the byte, and the range is \
                             not counted as refused";
-const NO_ROOM: &str =
-    "a failed range whose file is found is given up when 128 others are read again";
 const SPOOL_DROPPED: &str = "a spool range handed back is dropped when its file is renamed or \
                              replaced first, and the engine says that nothing is lost until it \
                              is started again";
@@ -515,7 +521,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                     .told(Told::ReadFromStart)
                     .told(Told::NotAsCut)
                     .told(Told::LetGo)
-                    .note(ONE_RUN),
+                    .then_told(Told::LetGo),
             ),
             WholeFile => gap(
                 FILE_DROPPED,
@@ -524,21 +530,15 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                     .told(Told::LeftBehind)
                     .told(Told::ReadFromStart)
                     .told(Told::LetGo)
-                    .note(ONE_RUN),
+                    .then_told(Told::LetGo),
             ),
             SyslogSpool => gap(SPOOL_DROPPED, dropped(130)),
             Kafka => NotApplicable(NO_PATHS),
         },
         CrowdRenamedWhileStopped => match source {
             // The 128 are read to their ends: none of them is left behind.
-            File | WholeFile => gap(
-                NO_ROOM,
-                Outcome::once()
-                    .lost(&["failed (2 of 130)"])
-                    .refused(2)
-                    .told(Told::LetGo)
-                    .note(ONE_RUN),
-            ),
+            // Two of them wait for a descriptor.
+            File | WholeFile => Runs(Outcome::once().told(Told::LetGo).then_told(Told::LetGo)),
             SyslogSpool => gap(
                 "a spool range is not looked for under the name its file was renamed to",
                 Outcome::once()
@@ -564,41 +564,21 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             Kafka => NotApplicable(NO_PATHS),
         },
         // The file has grown by the time it is read again.
-        UnreadableAtHandBack | DirectoryClosedAtHandBack => match source {
-            File | WholeFile => Runs(Outcome::once()),
-            SyslogSpool => gap(
-                "a spool that cannot be opened once is taken for one that is gone",
-                Outcome::once().lost_for_good(&["failed"]).refused(1),
-            ),
-            Kafka => NotShown(BROKER_AWAY),
-        },
-        CrowdUnreadableAtHandBack => match source {
-            File | WholeFile => gap(
-                "a file not held that cannot be opened once is taken for one that is gone",
-                Outcome::once()
-                    .lost_for_good(&["failed (2 of 130)"])
-                    .refused(2),
-            ),
-            SyslogSpool => gap(
-                "a spool that cannot be opened once is taken for one that is gone",
-                Outcome::once().lost_for_good(&["failed"]).refused(130),
-            ),
+        UnreadableAtHandBack
+        | DirectoryClosedAtHandBack
+        | CrowdUnreadableAtHandBack
+        | CommittedPastWhileUnreadable => match source {
+            File | WholeFile | SyslogSpool => Runs(Outcome::once()),
             Kafka => NotShown(BROKER_AWAY),
         },
         RotatedAndUnreadableAtStart => match source {
-            File | WholeFile => gap(
-                "a rotated file that cannot be opened at a start is given up for that run",
-                Outcome::once().lost(&["failed"]).refused(1),
-            ),
+            File | WholeFile => Runs(Outcome::once()),
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
         },
         ReadErrorOnReRead => match source {
-            File | WholeFile => NotShown(
-                "a failed read of a file renamed to a name no pattern matches is tried again for \
-                 an hour; under a name a pattern matches, one gives the range up. No file system \
-                 here can be made to fail a read",
-            ),
+            // The descriptor is given up, and the file is found by its inode.
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
             SyslogSpool => Behind(RenamedWhileUploading),
             Kafka => NotApplicable(NO_PATHS),
         },
@@ -740,11 +720,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
         },
         // The file source has the old file open and archives the range from it.
         ReplacedAfterHandBack => match source {
-            File | WholeFile => gap(
-                "a false alarm: the row of a range archived from a file that is gone stays \
-                 failed, and the next start counts it as given up",
-                Outcome::once().told(Told::ReadFromStart).then_refused(1),
-            ),
+            File | WholeFile => Runs(Outcome::once().told(Told::ReadFromStart)),
             SyslogSpool => gap(SPOOL_DROPPED, dropped(1)),
             // The engine asks for the topic's id before it reads the range
             // again. The next start finds the row, says the same once more, and
@@ -1233,6 +1209,7 @@ impl Scenario {
             UnreadableAtHandBack
                 | DirectoryClosedAtHandBack
                 | CrowdUnreadableAtHandBack
+                | CommittedPastWhileUnreadable
                 | RotatedAndUnreadableAtStart
         )
     }
@@ -1327,11 +1304,7 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             if stopped {
                 rig.start().await;
             }
-            if source == Source::SyslogSpool {
-                return rig.outcome().await;
-            }
-            rig.settle().await;
-            rig.look().await.note(ONE_RUN)
+            rig.outcome().await
         }
         Scenario::UnreadableAtHandBack
         | Scenario::DirectoryClosedAtHandBack
@@ -1360,6 +1333,22 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
                 rig.write(&nth(n), "later", 1).await;
             }
             rig.outcome().await
+        }
+        Scenario::CommittedPastWhileUnreadable => {
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| cfg.batching.max_records = 2).await;
+            rig.leave_behind(APP, "failed", 2, "above", fault).await;
+            // That the file cannot be read meanwhile is said too.
+            let mut before = rig.heard();
+            before.other.retain(|l| !l.contains("skipping this cycle"));
+            rig.stop();
+            let_in(&rig.path(APP));
+            rig.start().await;
+            rig.write(APP, "new", 2).await;
+            let mut outcome = rig.outcome().await;
+            outcome.heard.refused += before.refused;
+            outcome.heard.told.append(&mut before.told);
+            outcome.heard.other.append(&mut before.other);
+            outcome
         }
         Scenario::RotatedAndUnreadableAtStart => {
             let mut rig = Rig::new(source, &tag, &[APP], none).await;
@@ -1776,11 +1765,122 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             }
             rig.outcome().await
         }
-        Scenario::ReadErrorOnReRead | Scenario::SeekFails => unreachable!("no cell of it runs"),
+        Scenario::ReadErrorOnReRead => {
+            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            rig.write(APP, "failed", 2).await;
+            let path = rig.path(APP);
+            rig.fail_batches(1, Some(Box::new(move || rotate(&path))))
+                .await;
+            if fault {
+                rig.files()
+                    .expect("a file source")
+                    .fail_rereads(1, Duration::ZERO);
+            }
+            rig.write(APP, "new", 2).await;
+            rig.outcome().await
+        }
+        Scenario::SeekFails => unreachable!("no cell of it runs"),
     }
 }
 
 impl Rig {
+    /// Keep no descriptor on a file, as one more than the source holds has it.
+    fn hold_no_file(&mut self) {
+        if let Some(files) = self.files() {
+            files.hold_at_most(0);
+        }
+    }
+
+    /// Descriptors are kept again, on what is read from now on.
+    fn make_room(&mut self) {
+        if let Some(files) = self.files() {
+            files.hold_at_most(8);
+        }
+    }
+
+    fn files(&mut self) -> Option<&mut FileSource> {
+        let files = self.engine().adapters.get_mut(&SourceType::File)?;
+        files.as_any_mut().downcast_mut::<FileSource>()
+    }
+
+    /// `lines` lines of `group` are a batch that fails while `name` cannot be
+    /// opened, and one line of `above`, read before that, is committed. The
+    /// file stays closed. `lines` is what the engine seals a batch at. Without
+    /// `fault` the file stays open.
+    async fn leave_behind(
+        &mut self,
+        name: &str,
+        group: &'static str,
+        lines: usize,
+        above: &'static str,
+        fault: bool,
+    ) {
+        self.hold_no_file();
+        let failed = self.failed_rows().await;
+        let gate = self.fail_next();
+        let rows = self.rows().await.len();
+        for _ in 0..lines {
+            self.write(name, group, 1).await;
+            self.pass_unforced().await;
+        }
+        assert_eq!(self.rows().await.len(), rows + 1, "{group}: one batch");
+        let closes = fault.then(|| self.path(name));
+        self.commit_past(name, above, failed, gate, closes).await;
+        if fault {
+            let lost = self.lines_lost().await;
+            assert!(lost.iter().any(|g| g == group), "{group} failed: {lost:?}");
+        }
+    }
+
+    /// The next put is refused, once the gate returned is opened.
+    fn fail_next(&mut self) -> Arc<tokio::sync::Semaphore> {
+        // The gate of an earlier call is open, and the first one counts.
+        self.store.gates.lock().unwrap().clear();
+        self.store.refuse_once("");
+        self.store.gate("")
+    }
+
+    async fn pass_unforced(&mut self) {
+        let source_type = self.source.source_type();
+        let _ = Box::pin(self.engine().run_source(source_type, false)).await;
+    }
+
+    /// Read one line of `above`, lock `closes`, let the batch that waits at
+    /// `gate` fail, one more than `failed`, and commit the line.
+    async fn commit_past(
+        &mut self,
+        name: &str,
+        above: &'static str,
+        failed: usize,
+        gate: Arc<tokio::sync::Semaphore>,
+        closes: Option<PathBuf>,
+    ) {
+        let rows = self.rows().await.len();
+        self.write(name, above, 1).await;
+        self.pass_unforced().await;
+        assert_eq!(self.rows().await.len(), rows, "{above}: buffered");
+        if let Some(path) = &closes {
+            lock_out(path);
+        }
+        gate.add_permits(1_000_000);
+        self.passes_until("the batch failed", |rows| {
+            let is_failed = |r: &&BatchRecord| {
+                matches!(r.state, BatchState::Failed | BatchState::ReplayRequired)
+            };
+            rows.iter().filter(is_failed).count() > failed
+        })
+        .await;
+        while self.engine().inflight.values().any(|q| !q.is_empty()) {
+            self.pass_unforced().await;
+        }
+        let source_type = self.source.source_type();
+        let _ = Box::pin(self.engine().run_source(source_type, true)).await;
+        if closes.is_some() {
+            let lost = self.lines_lost().await;
+            assert!(!lost.iter().any(|g| g == above), "{above}: {lost:?}");
+        }
+    }
+
     /// Unforced passes until the ledger's rows are as `done` wants them.
     async fn passes_until(&mut self, what: &str, done: impl Fn(&[BatchRecord]) -> bool) {
         let source_type = self.source.source_type();

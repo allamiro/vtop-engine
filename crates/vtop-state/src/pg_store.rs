@@ -28,7 +28,8 @@
 
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver,
+    VerificationClass,
 };
 use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
 use async_trait::async_trait;
@@ -133,7 +134,9 @@ const MAX_CONFLICT_RETRIES: u32 = 5;
 /// expressions must stay identical to idx_batches_commit_newest and
 /// idx_batches_kafka_max_end in migrations/postgres/0001_state_store.sql. The
 /// Kafka literal is `'kafka'` so the partial index's WHERE is implied by the
-/// query. A SUPERSEDED row ($4, #567) is deletable on age alone: it is never a
+/// query. A committed file or spool row stays while an older row of the same
+/// file that overlaps it is still to be read again, as in the SQLite predicate.
+/// A SUPERSEDED row ($4, #567) is deletable on age alone: it is never a
 /// restart cursor.
 macro_rules! pg_prune_predicate_sql {
     () => {
@@ -221,6 +224,19 @@ macro_rules! pg_prune_predicate_sql {
                   IS NOT DISTINCT FROM (b.progress_end_json::jsonb ->> 'consumer_group') \
               AND (n.created_at > b.created_at \
                    OR (n.created_at = b.created_at AND n.batch_id > b.batch_id)) \
+          ) AND NOT EXISTS ( \
+            SELECT 1 FROM batches f \
+            WHERE f.state IN ('failed', 'replay_required') \
+              AND f.source_type = b.source_type \
+              AND COALESCE(f.progress_end_json::jsonb ->> 'path', f.source_name) \
+                  = COALESCE(b.progress_end_json::jsonb ->> 'path', b.source_name) \
+              AND (f.created_at, f.batch_id) < (b.created_at, b.batch_id) \
+              AND (f.progress_end_json::jsonb ->> 'inode') \
+                  IS NOT DISTINCT FROM (b.progress_end_json::jsonb ->> 'inode') \
+              AND (f.progress_start_json::jsonb ->> 'start_byte')::bigint \
+                < (b.progress_end_json::jsonb ->> 'end_byte')::bigint \
+              AND (f.progress_end_json::jsonb ->> 'end_byte')::bigint \
+                > (b.progress_start_json::jsonb ->> 'start_byte')::bigint \
           ) END))"
     };
 }
@@ -279,7 +295,8 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
     let records: Option<i64> = r.get("records");
     let read_from: Option<i64> = r.get("read_from");
     let beside_failed: Option<bool> = r.get("beside_failed");
-    Some(CommittedCursor {
+    let resume: Option<String> = r.get("resume");
+    let cursor = CommittedCursor {
         path: path?,
         inode: inode.and_then(|i| i.parse().ok()),
         end_byte: end?.max(0) as u64,
@@ -300,7 +317,8 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
         beside_failed: beside_failed == Some(true),
         // No order but `created_at` is kept here (#714).
         passed_over: None,
-    })
+    };
+    Some(cursor.resumed(resume.as_deref()))
 }
 
 /// Remove complete PostgreSQL URLs from any error before it can reach logs or
@@ -674,7 +692,7 @@ impl StateStore for PgStateStore {
     async fn save_batch_state(&self, rec: &BatchRecord) -> Result<(), VtopError> {
         crate::store::require_batching_insert(rec)?;
         let ps = serde_json::to_string(&rec.progress_start)?;
-        let pe = serde_json::to_string(&rec.progress_end)?;
+        let pe = rec.progress_end_json()?;
         // Plain INSERT: a duplicate batch_id must fail on the primary key, never
         // overwrite a possibly-committed row.
         with_retry(|| {
@@ -982,12 +1000,13 @@ impl StateStore for PgStateStore {
                         progress_end_json::jsonb ->> 'mtime' AS mtime, \
                         progress_end_json::jsonb ->> 'ctime' AS ctime, \
                         progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
+                        progress_end_json::jsonb ->> 'resume' AS resume, \
                         record_count AS records, \
                         (progress_end_json::jsonb ->> 'start_byte')::bigint AS read_from, \
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, read_from, ROW_NUMBER() OVER ( \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, read_from, ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ), newest AS ( \
@@ -999,7 +1018,7 @@ impl StateStore for PgStateStore {
                  FROM batches WHERE state IN ($3, $4, $5) AND source_type = $2 \
              ) \
              SELECT n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.prefix, \
-                    n.records, n.read_from, \
+                    n.resume, n.records, n.read_from, \
                     (a.path IS NOT NULL OR b.path IS NOT NULL) AS beside_failed \
              FROM newest n \
              FULL JOIN again a \
@@ -1050,12 +1069,13 @@ impl StateStore for PgStateStore {
                         progress_end_json::jsonb ->> 'mtime' AS mtime, \
                         progress_end_json::jsonb ->> 'ctime' AS ctime, \
                         progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
+                        progress_end_json::jsonb ->> 'resume' AS resume, \
                         record_count AS records, \
                         (progress_end_json::jsonb ->> 'start_byte')::bigint AS read_from, \
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, records, read_from, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, read_from, \
                         created_at, batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path, inode ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
@@ -1068,7 +1088,7 @@ impl StateStore for PgStateStore {
                  FROM batches WHERE state IN ($3, $4, $5) AND source_type = $2 \
              ) \
              SELECT n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.prefix, \
-                    n.records, n.read_from, \
+                    n.resume, n.records, n.read_from, \
                     (a.path IS NOT NULL OR b.path IS NOT NULL) AS beside_failed \
              FROM newest n \
              FULL JOIN again a \
@@ -1100,6 +1120,55 @@ impl StateStore for PgStateStore {
             visit(files)?;
         }
         Ok(())
+    }
+
+    async fn committed_over(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<CommittedOver, VtopError> {
+        // The path's rows by idx_batches_commit_newest. One statement, so one
+        // snapshot: the first row of the file is its newest.
+        let rows = sqlx::query(concat!(
+            "WITH of_file AS ( \
+                 SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC, batch_id DESC) AS rn \
+                 FROM batches WHERE state = $1 AND source_type = $2 \
+                   AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
+                   AND progress_end_json::jsonb ->> 'inode' = $4 \
+             ) SELECT rn, \
+                 ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
+                   AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) AS is_over, ",
+            batch_columns!(),
+            " FROM of_file \
+             WHERE rn = 1 \
+                OR ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
+                    AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) \
+             ORDER BY rn DESC"
+        ))
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(source_type.as_str())
+        .bind(path)
+        .bind(inode.to_string())
+        .bind(i64::try_from(range.start).unwrap_or(i64::MAX))
+        .bind(i64::try_from(range.end).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let mut answer = CommittedOver::default();
+        for row in rows {
+            let newest = row.get::<i64, _>("rn") == 1;
+            let over = row.get::<Option<bool>, _>("is_over") == Some(true);
+            let row = row_to_record(row)?;
+            if newest {
+                answer.newest.push(row.clone());
+            }
+            if over {
+                answer.over.push(row);
+            }
+        }
+        Ok(answer)
     }
 
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
@@ -1466,6 +1535,7 @@ fn row_to_record(row: sqlx::postgres::PgRow) -> Result<BatchRecord, VtopError> {
         state: BatchState::from_str(&state_s)?,
         progress_start: serde_json::from_str::<ProgressMarker>(&ps)?,
         progress_end: serde_json::from_str::<ProgressMarker>(&pe)?,
+        resume: crate::models::resume_in(&pe),
         object_uri: row.get("object_uri"),
         manifest_uri: row.get("manifest_uri"),
         object_sha256: row.get("object_sha256"),
