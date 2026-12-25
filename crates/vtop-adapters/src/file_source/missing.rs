@@ -23,6 +23,23 @@ struct Missing {
     given_up: bool,
 }
 
+impl Missing {
+    /// Whether the range is of the file that begins with `now`. Not the page its
+    /// last batch recorded: two pages of other lengths cannot be compared. Where
+    /// one of them is not known, it is.
+    fn is_of(&self, now: Option<&[u8]>) -> bool {
+        let then = self.content.as_ref().zip(now);
+        then.is_none_or(|(then, now)| then.matches_head(now))
+    }
+}
+
+/// The first bytes of the file that is at `path` now, if it is `inode`.
+fn head_of(path: &str, inode: u64) -> Option<Vec<u8>> {
+    let (md, head) = continuity::probe(Path::new(path))?;
+    let is_it = dev_ino(&md).is_some_and(|(_, at)| at == inode);
+    is_it.then_some(head)
+}
+
 /// By inode: a file keeps its ranges under whatever name it is read.
 #[derive(Debug, Default)]
 pub(super) struct MissingRanges(HashMap<u64, Vec<Missing>>);
@@ -75,6 +92,17 @@ impl FileSource {
         }
     }
 
+    /// Whether a range of the file `inode` at `path` is to be read again. The
+    /// store need not be asked for the file before: no answer could delete it,
+    /// and each that says so puts the next question off for longer.
+    pub(super) fn waits_for_a_range(&self, path: &str, inode: u64) -> bool {
+        self.missing.0.get(&inode).is_some_and(|ranges| {
+            let now = head_of(path, inode);
+            let mut to_read = ranges.iter().filter(|range| !range.given_up);
+            to_read.any(|range| range.is_of(now.as_deref()))
+        })
+    }
+
     /// Whether the file `path`'s delete is due for is still needed. A file
     /// with a range that was given up loses its candidate, so that the line is
     /// said once for each batch that covers the file to its end.
@@ -85,14 +113,8 @@ impl FileSource {
         let Some(ranges) = self.missing.0.get_mut(&inode) else {
             return false;
         };
-        // The first bytes of the file that is there now, not the page its last
-        // batch recorded: two pages of other lengths cannot be compared.
-        let now = continuity::probe(Path::new(path));
-        let now = now.filter(|(md, _)| dev_ino(md).is_some_and(|(_, at)| at == inode));
-        ranges.retain(|range| {
-            let then = range.content.as_ref().zip(now.as_ref());
-            then.is_none_or(|(then, (_, head))| then.matches_head(head))
-        });
+        let now = head_of(path, inode);
+        ranges.retain(|range| range.is_of(now.as_deref()));
         if ranges.is_empty() {
             self.missing.0.remove(&inode);
             return false;
