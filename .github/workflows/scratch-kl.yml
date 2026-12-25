@@ -1,0 +1,136 @@
+name: kafka retention (throwaway)
+on:
+  push:
+    branches: [scratch/kafka-loss]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  docs:
+    name: the documentation builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install --require-hashes -r docs/requirements.txt
+      - run: python scripts/check-docs-yaml.py
+      - env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: mkdocs build --strict --site-dir site
+  unit:
+    name: vtop-adapters
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all && git --no-pager diff --exit-code
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-adapters -p vtop-core --features vtop-adapters/kafka --all-targets --locked -- -D warnings && cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-adapters --features kafka --locked --no-fail-fast
+  kafka:
+    name: Kafka source regression suite (Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: cargo clippy -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored
+  without:
+    name: the new tests without the change
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - name: steps are not looked at
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/^        self.settle_steps();$//' crates/vtop-adapters/src/kafka_source.rs
+          test "$(git diff --numstat | wc -l)" = 1
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-fail-fast -- --ignored records_removed_between 2>&1 | tee without.log || true
+          git checkout crates
+          grep -E '^test records_removed_between.* FAILED$' without.log
+      - name: the client goes to the end of the log under latest
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i '/let reset = if resets_to_latest/,/^    };/s/"earliest"/"latest"/' crates/vtop-adapters/src/kafka_source.rs
+          test "$(git diff --numstat | wc -l)" = 1
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-fail-fast -- --ignored records_removed_between 2>&1 | tee without.log || true
+          git checkout crates
+          grep -E '^test records_removed_between.* FAILED$' without.log
+      - name: the marker of a transaction is not noted
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/^                self.past_markers.insert(key, (record, at));$//' crates/vtop-adapters/src/kafka_source.rs
+          test "$(git diff --numstat | wc -l)" = 1
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-fail-fast -- --ignored the_marker_of_a_transaction 2>&1 | tee without.log || true
+          git checkout crates
+          grep -E '^test the_marker_of_a_transaction.* FAILED$' without.log
+  table:
+    name: the every-source table
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - run: cargo test -p vtop-cli --lib --locked -- source_matrix
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-cli --lib --locked -- --ignored the_kafka_column
