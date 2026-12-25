@@ -1,0 +1,38 @@
+name: the copies of files with a lost range (throwaway)
+on:
+  push:
+    branches: ["scratch/given-up-copies-*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+jobs:
+  copies:
+    name: each case, and the helper of the failing batches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - name: each case
+        run: |
+          set -o pipefail
+          python3 .github/scratch/copies.py
+          cargo test -p vtop-cli --no-default-features --lib --locked --no-fail-fast -- a_copy_is_not_resumed_above_a_lost_range --nocapture --test-threads 1 2>&1 | grep -v "^   Compiling"
+      - name: with the change made late and the open gate, the second batch is handed back
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout -q -- crates && python3 .github/scratch/copies.py slow old
+          cargo test -p vtop-cli --no-default-features --lib --locked -- two_failing_re_reads 2>&1 | tee slow.log | tail -30
+          grep -q "^test .*two_failing_re_reads.* FAILED" slow.log
+      - name: with the change made late and no open gate, it is not
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout -q -- crates && python3 .github/scratch/copies.py slow
+          cargo test -p vtop-cli --no-default-features --lib --locked -- two_failing_re_reads
+      - name: the whole library suite
+        if: ${{ !cancelled() }}
+        run: |
+          git checkout -q -- crates
+          cargo test -p vtop-cli --no-default-features --features failpoints --lib --locked --no-fail-fast
