@@ -45,7 +45,7 @@ fn passed(out: Output) -> String {
 /// An error with a signed URL in it, over two lines, and how it is printed.
 const ERROR: (&str, &str) = (
     "object upload failed: PUT https://u:p@s3.example/b/k?X-Amz-Signature=abc\nhttp 503",
-    "object upload failed: PUT https://s3.example/b/k http 503",
+    "object upload failed: PUT https://s3.example/b/k?[redacted] http 503",
 );
 
 const TABLE: &str =
@@ -57,9 +57,9 @@ fn table_row(b: &BatchRecord, now: chrono::DateTime<chrono::Utc>) -> String {
     let age = format!("{}d", (now - created).num_days());
     let mut row = format!(
         "{:<18} {:<10} {:<14} {:<5} {:<24} {}\n",
-        b.state,
+        b.state.as_str(),
         b.record_count.unwrap_or(0),
-        b.source_type,
+        b.source_type.as_str(),
         age,
         "b0-4000",
         b.source_name.replace('\n', " "),
@@ -329,7 +329,7 @@ async fn a_failed_batch_is_found_by_state_source_and_time() {
         " b8-64 ",
         " b0-500 ",
         "    batch: b-file\n",
-        "    error: object upload failed: PUT https://s3.example/b/k http 503\n",
+        "    error: object upload failed: PUT https://s3.example/b/k?[redacted] http 503\n",
     ] {
         assert!(text.contains(part), "{part:?} in {text}");
     }
