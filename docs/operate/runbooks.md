@@ -1181,7 +1181,9 @@ client configuration without `peers`, or compare the `node_id` in the answer.
   the metadata directory: its files are the node's votes and log. On a
   co-located node, delete nothing inside the data directory either. The
   supervisor starts the node again; without one, start it by hand. It needs no
-  repair, it catches up from the leader.
+  repair, it catches up from the leader. On a filesystem that copies on write
+  (btrfs, ZFS) the node needs room to start at all: it writes the last file of its
+  log again first, at most 8 MiB, and ends if that fails.
 - **It restarts again and again.** The cause is still there: a node whose disk
   is still full starts, fails at its next write and ends. This alert may not
   see that, since the process can be gone before it is scraped, and
@@ -1190,6 +1192,18 @@ client configuration without `peers`, or compare the `node_id` in the answer.
   process as well: `up == 0`, the restart counter of the pod, or the unit's
   failed state. Read the last line of each run, and free space first. A unit
   that systemd has given up on needs `systemctl reset-failed` and a start.
+- **It ends after 10 seconds, and the line says `another process holds
+  .../meta.lock`.** Most likely the node already runs. Start no second one, and
+  look for the first: `fuser` or `lsof` on that file names it. The second one has
+  changed nothing. If the old process was only slow to end, the next start works.
+  The lock ends with the process that holds it, so do not delete `meta.lock`: a
+  node that runs would then no longer be protected by it.
+- **It ends at once, and the line says `the file changed while the log was
+  opened`.** Another process wrote to the directory in that moment, and the lock
+  did not stop the two. Either that process is a release that takes no lock
+  (v0.12.15 and older), or a node could not lock and logged `warning: cannot
+  lock`, for example on a filesystem without locks. Look for the other process,
+  as above.
 - **The disk failed, or the log names damaged data.** Do not start the node
   empty under the same node id. An empty voter has forgotten the votes and
   entries it acknowledged, and can help elect a leader that lacks committed
