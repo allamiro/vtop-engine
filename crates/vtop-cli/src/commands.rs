@@ -665,10 +665,14 @@ async fn print_batches(store: &dyn vtop_state::StateStore, json: bool) -> Result
 /// notes go to stderr. When the run `failed`, stdout stays empty, as it always
 /// was then, so that no reader takes a part for the whole: the batches that
 /// settled before the error are listed on stderr as text.
+///
+/// `open_lines` are the files whose last line has no newline. They get a note
+/// too, but do not keep a drain from ending: no further run changes them.
 fn process_once_output(
     source: &SourceKind,
     outcomes: &[crate::engine::BatchOutcome],
     notes: &[String],
+    open_lines: &[String],
     json: bool,
     failed: bool,
 ) -> Result<(String, String), VtopError> {
@@ -685,7 +689,11 @@ fn process_once_output(
             let _ = writeln!(text, "    metrics: {}", m.summary());
         }
     }
-    let notes: String = notes.iter().map(|note| format!("{note}\n")).collect();
+    let drained = outcomes.is_empty() && notes.is_empty() && !failed;
+    let mut notes: String = notes.iter().map(|note| format!("{note}\n")).collect();
+    if !open_lines.is_empty() {
+        let _ = writeln!(notes, "{}", crate::engine::open_lines_note(open_lines));
+    }
     if json && failed {
         return Ok((String::new(), text + &notes));
     }
@@ -705,7 +713,7 @@ fn process_once_output(
             .collect();
         return Ok((format!("{}\n", serde_json::to_string_pretty(&v)?), notes));
     }
-    if text.is_empty() && notes.is_empty() && !failed {
+    if drained {
         // A drain repeats the command until it prints this line, so it is
         // printed only when every file was read and had nothing.
         text = format!("no records available for source type {source:?}\n");
@@ -828,8 +836,15 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     "process-once did not archive everything it knows of"
                 );
             }
-            let (stdout, stderr) =
-                process_once_output(source, &outcomes, &notes, cli.json, error.is_some())?;
+            let open_lines = engine.open_lines(&source_type);
+            let (stdout, stderr) = process_once_output(
+                source,
+                &outcomes,
+                &notes,
+                &open_lines,
+                cli.json,
+                error.is_some(),
+            )?;
             // One write each: a run can settle thousands of batches.
             print!("{stdout}");
             eprint!("{stderr}");
@@ -1879,7 +1894,7 @@ mod tests {
         let batches = std::slice::from_ref(&batch);
         let notes = ["2 thing(s) left".to_owned()];
         let output = |outcomes, notes, json, failed| {
-            process_once_output(&SourceKind::File, outcomes, notes, json, failed).unwrap()
+            process_once_output(&SourceKind::File, outcomes, notes, &[], json, failed).unwrap()
         };
         let line = "b1  state=source_committed  committed=true  records=3\n";
         let text = format!("{line}2 thing(s) left\n");
@@ -1900,6 +1915,18 @@ mod tests {
         assert_eq!(output(&[], &[], false, true).0, "");
         assert_eq!(output(&[], &notes, false, false).0, "2 thing(s) left\n");
         assert_eq!(output(&[], &[], true, false).0, "[]\n");
+
+        // An open last line is said, and does not keep a drain going.
+        let open = ["a.csv (3 bytes)".to_string()];
+        let output = |notes: &[String], json, failed| {
+            process_once_output(&SourceKind::File, &[], notes, &open, json, failed).unwrap()
+        };
+        let (stdout, _) = output(&[], false, false);
+        let said = stdout.strip_prefix(drained).unwrap();
+        assert!(said.contains("no newline and is not archived: a.csv (3 bytes)"));
+        assert_eq!(output(&[], true, false), ("[]\n".into(), said.into()));
+        assert!(!output(&notes, false, false).0.contains(drained));
+        assert!(!output(&[], false, true).0.contains(drained));
     }
 
     // `prune-ledger --limit 0` must fail at argument parsing: the store would

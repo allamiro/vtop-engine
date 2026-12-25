@@ -13,6 +13,7 @@ use crate::file_source::{
     CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
+use crate::open_lines::OpenLines;
 use crate::patterns::{self, Patterns};
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -75,6 +76,8 @@ pub struct SyslogSpoolSource {
     unseen: std::sync::Mutex<Unseen>,
     /// Which patterns matched no file. A Mutex for the same reason.
     patterns: std::sync::Mutex<Patterns>,
+    /// Which spools end in a line without a newline.
+    open_lines: std::sync::Mutex<OpenLines>,
     cursors: HashMap<String, SpoolCursor>,
     /// Per spool, the recorded ends its re-reads stop at (#626), as the file
     /// source keeps them: end -> (start, inode).
@@ -121,6 +124,7 @@ impl SyslogSpoolSource {
             paths,
             unseen: Default::default(),
             patterns: Default::default(),
+            open_lines: Default::default(),
             cursors: HashMap::new(),
             cuts: HashMap::new(),
             refused_cuts: Vec::new(),
@@ -159,6 +163,13 @@ impl SyslogSpoolSource {
     /// ([`crate::FileSource::take_admitted`]).
     pub fn take_admitted(&mut self) -> HashSet<String> {
         std::mem::take(&mut self.pass_admitted)
+    }
+
+    /// The spools whose last read stopped before a line without a newline
+    /// ([`crate::FileSource::open_lines`]).
+    pub fn open_lines(&self) -> Vec<String> {
+        let lines = self.open_lines.lock();
+        lines.map_or_else(|_| Vec::new(), |lines| lines.all())
     }
 
     /// How many spools held more than the last read of them took in.
@@ -650,6 +661,9 @@ impl SyslogSpoolSource {
         } else {
             self.read_in_part.insert(path.to_string());
         }
+        if let Ok(lines) = self.open_lines.get_mut() {
+            lines.read(path, at_end, end, seen.file_size);
+        }
         cursor.generations.issue(start, end);
         cursor.read_byte = end;
         // What the read ACTUALLY observed, not what a stat saw before it.
@@ -1136,11 +1150,16 @@ impl SourceAdapter for SyslogSpoolSource {
         if let Ok(mut last) = self.unseen.lock() {
             *last = unseen.iter().map(named).collect();
         }
-        Ok(files
+        let out: Vec<DiscoveredSource> = files
             .into_iter()
             .chain(unseen.into_keys())
             .map(source)
-            .collect())
+            .collect();
+        if let Ok(mut lines) = self.open_lines.lock() {
+            let there = out.iter().map(|source| source.source_name.as_str());
+            lines.listed(&SourceType::SyslogSpool, there);
+        }
+        Ok(out)
     }
 
     async fn read_batch_candidates(

@@ -40,6 +40,7 @@ vtop_sealed_batches_in_flight gauge
 vtop_secret_file_permission_overrides_total counter
 vtop_server_side_encryption_mode gauge mode,tenant
 vtop_source_files_matched gauge source_type
+vtop_source_open_lines gauge source_type
 vtop_source_patterns_empty gauge source_type
 vtop_source_read_errors_total counter source_type,tenant
 vtop_source_replay_refused_total counter source_type,tenant
