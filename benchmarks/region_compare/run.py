@@ -36,7 +36,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from compare_common import environment, lab, registry, runner, schema  # noqa: E402
+from compare_common import environment, lab, registry, row_evidence, runner, schema  # noqa: E402
 from compare_common import plan as plans  # noqa: E402
 from link_compare import gen  # noqa: E402
 from region_compare import capture, check, cost, rig  # noqa: E402
@@ -331,7 +331,7 @@ class Harness:
         out["rtt_connect_ms"] = f"{self.rig.round_trip_ms(target):.2f}"
         try:
             if item.cell == "untrusted":
-                out.update(self.untrusted(target, store, key, prefix))
+                out.update(self.untrusted(item, target, store, key, prefix))
             else:
                 out["tls_verify"] = "on"
                 self.transfer(item, target, store, settings, prefix, link, out)
@@ -350,7 +350,13 @@ class Harness:
         except Exception as exc:  # noqa: BLE001 - see above
             log(f"WARNING: the objects of {prefix} were left in the bucket: {type(exc).__name__}")
 
-    def untrusted(self, target: rig.Target, store: check.Store, key: str, prefix: str) -> dict[str, Any]:
+    def keep(self, item: plans.Planned, sent: dict[str, tuple[int, str]], objects: list[check.Object]) -> str:
+        """What the row can be counted again from: the objects are deleted after it (`compare_common.row_evidence`)."""
+        return row_evidence.write_files(row_evidence.folder(self.run_dir, item.key(KIND.variant_columns)), sent,
+                                        [(one.key, one.size, one.sha256, one.body) for one in objects])
+
+    def untrusted(self, item: plans.Planned, target: rig.Target, store: check.Store, key: str,
+                  prefix: str) -> dict[str, Any]:
         """The engine with a trust store that lacks the endpoint's issuer. It must refuse, and say why."""
         trust = "authority" if self.plant == "checks-off" else "stranger"
         said = rig.Log()
@@ -361,8 +367,9 @@ class Harness:
         self.rig.stop()
         reader.join(30)
         self.keep_log("untrusted-" + target.region, said, [])
-        stored = len(store.keys(prefix))
-        out: dict[str, Any] = {"objects_committed": stored}
+        objects = store.read_all(prefix)
+        stored = len(objects)
+        out: dict[str, Any] = {"objects_committed": stored, "evidence_sha256": self.keep(item, {}, objects)}
         if stored or said.committed:
             return {**out, "tls_verify": "off", "status": "failed",
                     "note": f"certificate checks are off: the engine stored {stored} objects at an endpoint whose "
@@ -524,8 +531,9 @@ class Harness:
         if self.plant == "altered-object":
             key = next(k for k in store.keys(prefix) if not k.endswith(check.MANIFEST))
             store.put(key, altered(store.get(key)))
-        verdict = check.judge(self.sent, store.bucket, store.read_all(prefix))
-        out.update(verdict.columns())
+        objects = store.read_all(prefix)
+        verdict = check.judge(self.sent, store.bucket, objects)
+        out.update(verdict.columns(), evidence_sha256=self.keep(item, self.sent, objects))
         out["strong_verified"] = len(ledger.strong & set(self.sent))
         out["audit_coverage"] = self.redacted(read_audit(*self.rig.command(
             settings, "audit-coverage", "--config", "/cfg/config.yaml", "--check-storage")))
@@ -739,6 +747,7 @@ def check_run(run_dir: str) -> int:
         env = schema.read_environment(run_dir)
         rows = schema.read_rows(os.path.join(run_dir, "region.csv"), KIND)
         problems = schema.check_rows(rows, KIND, env)
+        problems += row_evidence.problems(run_dir, rows, KIND.key, env)
         extra, missing = schema.check_completeness(rows, KIND, env["plan"])
     except schema.RunRefused as exc:
         print(f"check refused: {exc}", file=sys.stderr)
@@ -842,7 +851,8 @@ def main(argv: list[str] | None = None) -> int:
     lab.ensure_image(rig.TOOLS_IMAGE)
     comparable = environment.host_facts(probe_disk=not args.no_disk_probe)
     comparable.update({
-        "host_class": plan["host_class"], "vtop_commit": commit, "vtop_release": release or "",
+        "host_class": plan["host_class"], "vtop_commit": commit,
+        "vtop_release": release or environment.engine_release(),
         "vtop_image": image, "vtop_image_id": lab.image_id(image), "tools_image": rig.TOOLS_IMAGE,
         "tool_limits": f"{rig.ENGINE_CPUS} CPUs, {rig.ENGINE_MEMORY}, no swap",
         "links": {name: link and link._asdict() for name, link in region.LINKS.items()},
@@ -869,7 +879,7 @@ def main(argv: list[str] | None = None) -> int:
                                           extra={"projected_hours": round(hours, 2), "seed": SEED,
                                                  "store": comparable["store"], "sources": ["whole-file"],
                                                  "scope": scope(plan),
-                                                 "measured": MEASURED})
+                                                 "measured": MEASURED, **row_evidence.RECORDED})
     environment.save(run_dir, env)
     # A caller's time limit ends in SIGTERM; the containers and a gigabyte of files are cleared away then too.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))

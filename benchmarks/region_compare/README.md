@@ -108,6 +108,9 @@ stopped engine's ledger and asks the store about its uploads.
 Not measured: which certificate chain S3 sent, the handshake's CPU time, loss on the path to the region (only
 retransmitted segments), and the time of a single handshake apart from `tls_first_reply_ms`.
 
+Every row keeps what it counted in `logs/<key>/stored.jsonl.gz`: every object's key, size and SHA-256, and what a manifest
+names ([how it is used](../archive_compare/README.md#what-is-kept-of-the-bucket)).
+
 ## Sources
 
 | Source | Here | What it would add, and cost |

@@ -15,7 +15,7 @@ import types
 import pytest
 
 from compare_common import plan as plans
-from compare_common import schema
+from compare_common import row_evidence, schema
 from region_compare import capture, check, cloudtrail, cost, kind, rig, run
 
 HERE = os.path.dirname(os.path.realpath(run.__file__))
@@ -972,6 +972,12 @@ def test_a_clean_run_is_ok_and_its_row_passes_its_own_check(lab_run, link):
     assert row["archived_mbps"] == f"{3 * 4096 * 8 / 1e6 / 8:.3f}"
     assert bool(row["archived_share_of_link"]) is (link != "full")
     assert lab_run.store.objects == {}
+    # The objects are gone, and the row can still be counted again.
+    key = schema.row_key({"system": "vtop", "profile": "strong", "repetition": "1", **row}, kind.KIND)
+    assert row_evidence.why_not(lab_run.harness.run_dir, key, row) is None
+    kept = list(row_evidence.read(os.path.join(row_evidence.folder(lab_run.harness.run_dir, key), row_evidence.STORED)))
+    assert [line["named"] for line in kept[1:] if line["what"] == "data"] == [True] * 3
+    assert "region-lab" not in json.dumps(kept)
 
 
 def test_a_capture_that_saw_nothing_makes_the_row_no_result(lab_run):
@@ -1007,6 +1013,8 @@ def test_only_an_engine_that_stores_nothing_and_says_why_has_certificate_checks(
     lab_run.rig.refuses = True
     row = lab_run("untrusted")
     assert (row["status"], row["tls_verify"], row["objects_committed"]) == ("ok", "on", "0")
+    key = schema.row_key({"system": "vtop", "profile": "strong", "repetition": "1", **row}, kind.KIND)
+    assert row_evidence.why_not(lab_run.harness.run_dir, key, row) is None
     assert kind.check_row(row) == []
     lab_run.rig.faults["round_trip_ms"] = [OSError("timed out")] * 2
     assert lab_run("untrusted")["status"] == "ok"  # it sends nothing, so it is tried again

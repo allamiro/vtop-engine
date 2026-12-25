@@ -316,8 +316,8 @@ question is the maintainer's.
 A fault cell is one method and these entries:
 
 1. [`kind.py`](kind.py): the name and class in `CELLS`, the columns an `ok` row must carry in `REQUIRED`, a line in the
-   docstring. A new CSV column changes the header, which every committed run is checked against, so evidence goes in `note`
-   or in a file under `logs/`.
+   docstring. A new CSV column also goes in `ADDED_COLUMNS`, so that the tables of earlier runs, which lack it, are
+   still read. What a reader needs to check a row goes in a file under `logs/`.
 2. [`run.py`](run.py): a driver method beside `_offer_live` and `_kill_and_restart`, called where `_cell` runs the
    started tool, and the cell in `uses_tap` if the tool must reach the store through the S3 tap (`compare_common/tap.py`'s
    `TAP_CELLS` must allow it). A cell scored for loss is also in `kind.LOSS_CELLS`, which gives it the NO RESULT rule.
@@ -333,12 +333,35 @@ A fault cell is one method and these entries:
 digests, every configuration verbatim with its sha256 and the Connect worker's, the JVM flags, the telemetry
 statement of each tool, the plan, the command that started the run and one more per resume (`commands`, with paths outside the repository shortened to the last part), the
 deviations), and `logs/<key>/` (the tool's log, the tap trace in tap cells, the
-offset commits, the producer's log, the bucket snapshot the checker read, `missing.json` with the id of every lost
-record, `outage.json` or `recreated.json` in the cells that are scored for loss, `buffer.json` and `buffer/` in kill runs
+offset commits, the producer's log, the bucket snapshot the checker read, what is kept of it
+([below](#what-is-kept-of-the-bucket)), `missing.json` with the id of every lost record, `outage.json` or `recreated.json` in the cells that are scored for loss, `buffer.json` and `buffer/` in kill runs
 with a disk buffer). The hosted workflow uploads separate snapshots only after a failed job.
+
+`archive.csv` also has `kills_planned` (the kills the cell asked for; a row with fewer is not scored), `memory_kills` (how
+often the kernel killed the tool for memory), `vtop_release` and `evidence_sha256`. `kills.csv` has, per kill, the
+`source` (`kafka`), the `record_size`, and how many of the run's records were by then archived
+(`records_archived_before`) and committed (`records_committed_before`). 0 is an answer: the tool was killed before it
+had finished anything. Blank means that it was not measured.
 
 Every row's `note` ends with the state of the tool's container: running or its exit code, and how often the kernel killed
 it for memory. A failed or refused row has it too, when the container was made.
+
+### What is kept of the bucket
+
+The bucket goes when the run is over, and its snapshot when the host does. So every row of the archive, spool, link and
+region kinds writes `logs/<key>/stored.jsonl.gz` first: every object's key, size and SHA-256, whether a manifest names
+it, and the sequence numbers in it in the order they are stored. `evidence_sha256` in the row is that file's SHA-256. A
+row whose file is missing, altered or gives other counts is `failed`, not `ok`, and `run.py --check` counts every row
+again. By hand, from `benchmarks/`:
+
+```bash
+python3 -c 'import sys; from compare_common.row_evidence import recount; print(recount(sys.argv[1]))' \
+  archive_compare/results/<run-id>/logs/<key>/stored.jsonl.gz
+```
+
+`missing-repeated.json.gz` beside it lists the ids that no object holds and those stored more than once, as ranges, at
+most 100,000 of each. A list that was cut says so in the file and in the row's note. The format is in
+[`row_evidence.py`](../compare_common/row_evidence.py).
 
 ## Deviations (rule 15), recorded in every run's `environment.json`
 

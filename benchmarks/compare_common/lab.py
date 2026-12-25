@@ -134,6 +134,28 @@ def container_exit(name: str) -> dict[str, Any]:
             "oom_killed": state.get("OOMKilled")}
 
 
+class ToolLives:
+    """Counts the lives of a run's tool that the kernel ended for memory. For a `Lab` with a `container()`."""
+
+    memory_kills = 0  # as far as they were looked at
+
+    def end_of_life(self) -> dict[str, Any]:
+        """How the tool's present life stands or ended. A restart forgets it, so a cell asks before each."""
+        state = container_exit(self.container())
+        if not isinstance(state.get("oom_killed"), bool):
+            raise RuntimeError("missing container OOMKilled status")
+        self.memory_kills += state["oom_killed"]
+        return state
+
+    def exit_note(self) -> str:
+        """The tool's state at the end of the run, for the row's note; '' when there is no container to ask."""
+        if not self.container():
+            return ""
+        state = self.end_of_life()
+        memory = f"killed for memory {self.memory_kills}x" if self.memory_kills else "never killed for memory"
+        return f"tool at the end: {'running' if state['running'] else 'exit code ' + str(state['exit_code'])}, {memory}"
+
+
 def exit_note(name: str) -> str:
     """How a tool's container stands, for the note of a failed row: a tool the kernel killed at its memory limit and
     one that gave up by itself both just "exited"."""

@@ -85,12 +85,28 @@ run_files() { # KIND ID: what is kept of a run, relative to the directory above 
     find "$2" -type f -not -path '*/snap-*'
   fi
 }
-clean() { # DIR
+# clean KIND DIR: the lab goes, and of the store snapshots those that are counted: a row's evidence is all that is left
+# of its bucket then, so it has to be whole and in the results bucket first. Any other snapshot stays, with a line.
+clean() {
+  local kind dir gone kept
   if command -v docker > /dev/null; then
     docker ps -aq | xargs docker rm -f > /dev/null 2>&1
     docker volume prune -af > /dev/null 2>&1
   fi
-  find "$1" -type d -name 'snap-*' -prune -exec rm -rf {} + 2> /dev/null
+  [ -n "$(find "$2" -type d -name 'snap-*' -prune 2> /dev/null)" ] || return 0
+  if ! sync_up 900 all; then
+    say "WARNING: the evidence is not uploaded, so the store snapshots of ${2##*/} stay"
+    return 0
+  fi
+  # Of every run so far: an upload that failed after an earlier stage may have worked now.
+  while IFS='|' read -r kind dir; do
+    case "$kind" in soak | throughput | failover) continue ;; esac
+    gone="$(python3 "$KIT/kit.py" counted "$(table "$kind" "$dir")" 2> "$ROOT/kept")"
+    [ -z "$gone" ] || tr '\n' '\0' <<< "$gone" | xargs -0 rm -rf --
+    while read -r kept; do
+      [ -z "$kept" ] || say "WARNING: ${dir##*/}: $kept"
+    done < "$ROOT/kept"
+  done < "$ROOT/runs"
 }
 
 # run_one KIND PLAN HOST_CLASS TOOLS ID MINUTES: one run, new or resumed. Every argument is repeated on a resume:
@@ -138,7 +154,7 @@ gate() {
       finish 1 "GATE FAILED: $id did not end well"
     fi
     passed "$kind" "$(run_dir "$kind" "$id")" || finish 1 "GATE FAILED: $id has a row that is not ok"
-    clean "$(run_dir "$kind" "$id")"
+    clean "$kind" "$(run_dir "$kind" "$id")"
     pack "$kind" "$id"
     touch "$DONE/$id"
     say "GATE $id ok"
@@ -184,7 +200,7 @@ stage() { # NUMBER NAME KIND PLAN MINUTES HOST_CLASS TOOLS MUST_PASS ASSERT
     say "START $id try=$try left=${left}min"
     run_one "$kind" "$plan" "$class" "$tools" "$id" "$((left - 15))"
     status=$?
-    clean "$dir"
+    clean "$kind" "$dir"
     say "END $id status=$status rows=$(rows "$kind" "$dir")"
     [ "$(rows "$kind" "$dir")" -gt 0 ] || finish 1 "$id gave no row"
     if [ "$status" -eq 0 ]; then ok=1; break; fi

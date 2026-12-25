@@ -76,6 +76,7 @@ PERF_COLUMNS = ("window_seconds", "lines_per_sec", "mib_per_sec", "source_bytes"
                 "list_per_gib", "other_per_gib", "objects", "object_size_p50_bytes", "object_size_p99_bytes")
 LIVE_COLUMNS = ("offered_rate", "achieved_rate", "sustained", "visible_p50_ms", "visible_p99_ms")
 CRASH_COLUMNS = ("kills_planned", "kills", "rotations", "seconds_to_first_object_after_restart")
+ADDED_COLUMNS = ("memory_kills",)  # not in the tables published before January 2027
 METRIC_COLUMNS = CHECK_COLUMNS + PERF_COLUMNS + LIVE_COLUMNS + CRASH_COLUMNS
 
 # The metric columns an `ok` row of each cell must carry.
@@ -162,6 +163,7 @@ KIND = schema.Kind(
     use_cases=("b", "d"),
     variant_columns=("source", "rotation"),
     metric_columns=METRIC_COLUMNS,
+    added_columns=ADDED_COLUMNS,
     cells=CELLS,
     profiles=PROFILES,
     forbidden=forbidden,

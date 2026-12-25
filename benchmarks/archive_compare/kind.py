@@ -86,6 +86,7 @@ LIVE_COLUMNS = ("offered_rate", "achieved_rate", "sustained", "visible_p50_ms", 
                 "committed_p50_ms", "committed_p99_ms")
 CRASH_COLUMNS = ("kills", "seconds_to_first_object_after_restart")
 FAULT_COLUMNS = ("corrupted_objects", "corrupted_read_back", "corrupted_noticed", "corrupted_committed_past")
+ADDED_COLUMNS = ("kills_planned", "memory_kills")  # not in the tables published before January 2027
 METRIC_COLUMNS = CHECK_COLUMNS + PERF_COLUMNS + LIVE_COLUMNS + CRASH_COLUMNS + FAULT_COLUMNS
 
 # The metric columns an `ok` row of each cell must carry.
@@ -126,16 +127,25 @@ def check_row(row: dict[str, str]) -> list[str]:
         problems.append(f"sustained is {row.get('sustained')!r}, not true or false")
     if row["cell"] in CRASH_CELLS and not missing and int(float(row["kills"])) < 1:
         problems.append("a crash row with no kill")
+    if row["cell"] in CRASH_CELLS and not missing and row.get("kills_planned") and \
+            int(float(row["kills"])) > int(float(row["kills_planned"])):
+        problems.append(f"a crash row with {row['kills']} kills of {row['kills_planned']} planned")
     return problems
 
 
 def unusable(row: dict[str, str]) -> str | None:
-    """Why an ok row cannot be scored. A VTOP `verify-fault` row in which VTOP read back none of the objects the
+    """Why an ok row cannot be scored. A crash run whose later triggers never fired was killed fewer times than planned,
+    and is not comparable with one that took every kill (the spool kind has the same rule).
+
+    A VTOP `verify-fault` row in which VTOP read back none of the objects the
     tap selected never showed VTOP's verification a corrupted read-back (its `strong` profile verifies with the
     store's checksum over HEAD, and the tap corrupts only GET bodies; or nothing was selected), so its "committed
     past" count is of objects that were never corrupt in anything VTOP saw: an untested condition, not a
     verification result (docs/benchmarks/aws-v0.11.1.md). A run recorded since `faults.not_applicable` refuses a
     VTOP row with no GET; this keeps a run recorded before that from ranking one. The counts stay in the CSV."""
+    if row["cell"] in CRASH_CELLS and row.get("kills") and row.get("kills_planned"):
+        if int(float(row["kills"])) < int(float(row["kills_planned"])):
+            return f"incomplete kill schedule: {int(float(row['kills']))} of {int(float(row['kills_planned']))} kills"
     if row["cell"] != "verify-fault" or row.get("system") != "vtop":
         return None
     read_back = row.get("corrupted_read_back", "")
@@ -150,6 +160,7 @@ KIND = schema.Kind(
     use_cases=("a", "d", "e"),
     variant_columns=("record_size",),
     metric_columns=METRIC_COLUMNS,
+    added_columns=ADDED_COLUMNS,
     cells=CELLS,
     profiles=PROFILES,
     forbidden=forbidden,
