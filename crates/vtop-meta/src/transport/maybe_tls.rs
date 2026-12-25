@@ -206,14 +206,14 @@ fn warn_rate_limited_at(key: &str, message: &str, now: Instant, window: Duration
         *last = now;
         *suppressed = 0;
         if count > 0 {
-            eprintln!("warning: {message} ({count} more since the last report)");
+            crate::stderr_line!("warning: {message} ({count} more since the last report)");
         } else {
-            eprintln!("warning: {message}");
+            crate::stderr_line!("warning: {message}");
         }
         return true;
     }
     log.insert(key.to_owned(), (now, 0));
-    eprintln!("warning: {message}");
+    crate::stderr_line!("warning: {message}");
     true
 }
 

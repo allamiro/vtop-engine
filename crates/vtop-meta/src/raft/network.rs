@@ -249,11 +249,13 @@ impl PeerDirectory {
                 // SAID, because a misspelt peer and a transient DNS race look
                 // identical from the outside and only one of them is worth
                 // paging someone about (review).
-                eprintln!("could not resolve metadata peer {id} at {host:?}: {error}");
+                crate::stderr_line!("could not resolve metadata peer {id} at {host:?}: {error}");
                 None
             }
             Err(_) => {
-                eprintln!("resolving metadata peer {id} at {host:?} exceeded {RESOLVE_TIMEOUT:?}");
+                crate::stderr_line!(
+                    "resolving metadata peer {id} at {host:?} exceeded {RESOLVE_TIMEOUT:?}"
+                );
                 None
             }
         };

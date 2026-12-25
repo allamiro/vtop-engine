@@ -5,7 +5,12 @@
 //! pieces (`vtop-meta` Raft node, `vtop-broker` replication/serving); every
 //! correctness mechanism lives in those crates, none here.
 
+// A line that cannot be written must not end a role: see `vtop_meta::print`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod audit;
+// The load client prints its results, and nothing depends on it going on.
+#[allow(clippy::print_stderr, clippy::print_stdout)]
 mod client;
 mod colocated;
 mod config;
@@ -227,7 +232,7 @@ async fn main() {
             traces: false,
         },
     ) {
-        eprintln!("error: OpenTelemetry: {e}");
+        vtop_meta::stderr_line!("error: OpenTelemetry: {e}");
         std::process::exit(1);
     }
     let cli = Cli::parse();
@@ -237,7 +242,7 @@ async fn main() {
     match outcome {
         Ok(code) => std::process::exit(code),
         Err(message) => {
-            eprintln!("error: {message}");
+            vtop_meta::stderr_line!("error: {message}");
             std::process::exit(1);
         }
     }
@@ -256,7 +261,9 @@ fn shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
                     term.recv().await;
                 }
                 Err(error) => {
-                    eprintln!("SIGTERM handler unavailable ({error}); only SIGINT is handled");
+                    vtop_meta::stderr_line!(
+                        "SIGTERM handler unavailable ({error}); only SIGINT is handled"
+                    );
                     std::future::pending::<()>().await;
                 }
             }
@@ -273,7 +280,7 @@ fn shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
         }
         // Stdout, like the ready markers: the chaos harness parses this line
         // to distinguish a drain from a hang.
-        println!("shutdown_signal received, draining");
+        vtop_meta::stdout_line!("shutdown_signal received, draining");
         use std::io::Write;
         std::io::stdout().flush().ok();
         let _ = sender.send(true);

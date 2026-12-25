@@ -405,7 +405,7 @@ impl AdminServer {
                      server with `plaintext_on_any_interface` if that is genuinely intended."
                 )));
             }
-            eprintln!(
+            crate::stderr_line!(
                 "warning: admin endpoint {bound} is PLAINTEXT and UNAUTHENTICATED: it carries no \
                  client certificate, so no caller identity exists and admin authorization cannot \
                  apply. Every reachable peer may change cluster membership and grant range leases."
@@ -526,7 +526,7 @@ async fn serve_admin_connection(
         };
         if identity == AdminIdentity::Anonymous && !warned_anonymous && is_write(frame.kind) {
             warned_anonymous = true;
-            eprintln!(
+            crate::stderr_line!(
                 "warning: a write on the plaintext admin endpoint: the caller presented no \
                  certificate, so its audit records name no actor (anonymous). The request is \
                  handled as before. To attribute admin commands, serve the admin endpoint over \
@@ -878,8 +878,16 @@ async fn dispatch_admin(
             // Operator-only, unlike the other reads (#706): the tail names
             // operators and the addresses they came from, and no node needs
             // it. A refused read changes nothing and is not replicated; the
-            // caller is told why.
-            authorize(authorizer.authorize_cluster(identity))?;
+            // caller is told why, and the refusal is audited like every other
+            // one of the policy.
+            if let Err(refusal) = authorizer.authorize_cluster(identity) {
+                crate::audit::emit(&crate::audit::read_refusal(
+                    identity,
+                    "ReadAuditTail",
+                    format!("{}; nothing was read", refusal.message()),
+                ));
+                return Err(TransportError::Unauthorized(refusal.message()));
+            }
             let response = handler.read_audit_tail(request).await?;
             Ok(VtpmFrame {
                 kind: crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_RESP,
@@ -2885,11 +2893,13 @@ impl AdminClient {
             match tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host(&host)).await {
                 Ok(Ok(mut addrs)) => addrs.next(),
                 Ok(Err(error)) => {
-                    eprintln!("could not resolve metadata endpoint {host:?}: {error}");
+                    crate::stderr_line!("could not resolve metadata endpoint {host:?}: {error}");
                     None
                 }
                 Err(_) => {
-                    eprintln!("resolving metadata endpoint {host:?} exceeded {RESOLVE_TIMEOUT:?}");
+                    crate::stderr_line!(
+                        "resolving metadata endpoint {host:?} exceeded {RESOLVE_TIMEOUT:?}"
+                    );
                     None
                 }
             };
@@ -3069,11 +3079,25 @@ mod tests {
 
     /// #706: the tail names operators and the addresses they came from, so
     /// it is read with an operator certificate only. A node's certificate
-    /// and a named non-operator are refused before the handler is entered;
-    /// a configured operator reads it.
+    /// and a named non-operator are refused before the handler is entered,
+    /// and each refusal leaves a record of who asked; a configured operator
+    /// reads it, which leaves none.
     #[tokio::test]
     async fn the_audit_tail_is_read_by_operators_only() {
-        for refused in [NODE_A.to_string(), "ops-mallory".to_owned()] {
+        let recording = crate::audit::Recording::installed();
+        let refusals = || {
+            let mut all = recording.all();
+            all.retain(|r| r.params == [("command", "ReadAuditTail".to_owned())]);
+            all
+        };
+        let (node, name) = (NODE_A.to_string(), "ops-mallory".to_owned());
+        for (nth, (refused, identity)) in [
+            (node, AdminIdentity::Node(NODE_A)),
+            (name.clone(), AdminIdentity::Named(name)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (client, handler, task) = live_endpoint(
                 AdminAuthorizer::with_operators(["ops-alice".to_owned()]),
                 &refused,
@@ -3086,6 +3110,14 @@ mod tests {
                 .to_string();
             assert!(message.contains("unauthorized"), "{refused}: {message}");
             assert_eq!(handler.tail_reads.load(Ordering::SeqCst), 0, "{refused}");
+            let records = refusals();
+            assert_eq!(records.len(), nth + 1, "one for each: {records:?}");
+            let record = &records[nth];
+            assert_eq!(record.actor, crate::audit::AuditActor::Caller(identity));
+            assert_eq!(record.outcome, crate::audit::AuditOutcome::Refused);
+            assert_eq!(record.stage, crate::audit::AuditStage::Edge);
+            let reason = record.reason.as_deref().unwrap_or_default();
+            assert!(reason.contains("nothing was read"), "{reason}");
             // An ordinary read on the same connection is still served.
             client.status().await.unwrap();
             task.abort();
@@ -3102,6 +3134,7 @@ mod tests {
             "the request reached the handler"
         );
         assert_eq!(handler.tail_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(refusals().len(), 2, "a read that is served leaves none");
         task.abort();
     }
 

@@ -1052,14 +1052,19 @@ does not depend on the source. One-shot `vtopctl` commands serve no metrics: the
 print the failure, and a command that deletes from the ledger refuses to run.
 
 **What the process already did.** It went on working and wrote an ERROR line. For
-`file`, the record is still in the log stream. A metadata node keeps the record
-and tries again about every 10 seconds, so there the count rises until the sink
-works.
+`file`, the record is still in the log stream. A metadata node also keeps an applied
+record and tries again about every 10 seconds, so there the count rises until the
+file can be written. For `log`, a metadata node wrote a short record in place of the
+one it could not build. Once a sink took the short one, the full one is not tried
+again.
 
-**What to check.** Free space, permissions and mount of the audit file's
-directory.
+**What to check.** For `file`, the free space, permissions and mount of the audit
+file's directory. For `log` on a metadata node, the error line that says which
+audit record could not be built.
 
-**What to do.** Fix that. A metadata node then delivers what it kept by itself,
+**What to do.** For `log` on a metadata node, please report it: it is a fault in
+VTOP, and a short record stands in the place of the full one. For `file`, fix the
+disk. A metadata node then delivers what it kept by itself,
 marked `replayed`. For an engine or a data node, copy the missing records from the
 log stream. Do not leave a metadata node like this for long:
 [VtopAuditRecordsMissing](#vtopauditrecordsmissing) is what follows.
