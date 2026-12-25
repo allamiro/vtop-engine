@@ -125,7 +125,22 @@ def compose(project: str, files: Sequence[str], *args: str, env: dict[str, str] 
 
 def container_exit(name: str) -> dict[str, Any]:
     state = json.loads(sh(["docker", "inspect", name]).stdout)[0]["State"]
-    return {"running": state.get("Running"), "exit_code": state.get("ExitCode"), "error": state.get("Error", "")}
+    return {"running": state.get("Running"), "exit_code": state.get("ExitCode"), "error": state.get("Error", ""),
+            "oom_killed": state.get("OOMKilled")}
+
+
+def exit_note(name: str) -> str:
+    """How a tool's container stands, for the note of a failed row: a tool the kernel killed at its memory limit and
+    one that gave up by itself both just "exited"."""
+    try:
+        state = container_exit(name) if name else {}
+    except (OSError, subprocess.SubprocessError, ValueError, LookupError):
+        state = {}
+    if not state:
+        return "its container's state could not be read"
+    if state["running"]:
+        return "its container is still running"
+    return f"its container exited {state['exit_code']}, OOMKilled {str(state['oom_killed']).lower()}"
 
 
 def logs_tail(name: str, lines: int = 20) -> str:

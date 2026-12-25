@@ -26,7 +26,9 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
+import sys
 from collections.abc import Iterable
 from typing import Any
 
@@ -128,6 +130,35 @@ def worktree_dirty(repo: str = REPO) -> bool:
     return False
 
 
+# The variables that change what a run is; a command line without them would not repeat it.
+COMMAND_VARIABLES = ("VTOP_ENGINE_REF", "VTOP_SOURCE_CPUS", "VTOP_SOURCE_MEMORY", "VTOP_LAB_SUBNET")
+
+
+OUTSIDE = "<outside the repository>"
+
+
+def _public_path(argument: str) -> str:
+    """An argument with any path made safe to publish: one inside the repository relative to its root, one outside it
+    as its last part only (a home directory names its owner)."""
+    flag, equals, value = argument.partition("=") if argument.startswith("--") else ("", "", argument)
+    if not value.startswith(("/", "~", "..")):
+        return argument
+    path = os.path.realpath(os.path.expanduser(value))
+    inside = os.path.relpath(path, os.path.realpath(REPO))
+    if inside.split(os.sep)[0] == os.pardir:
+        inside = f"{OUTSIDE}/{os.path.basename(path)}"
+    return f"{flag}{equals}{inside}"
+
+
+def command_line(script: str, argv: list[str] | None) -> str:
+    """The command that started this run, from the repository root: the variables above that are set, the script and
+    its arguments as they were given, but for paths (`_public_path`). environment.json's `commands` holds it, and one
+    more for each `--resume`, so a published run can be repeated from its own record. Outside the fingerprint: a
+    resume has another command."""
+    given = [f"{name}={os.environ[name]}" for name in COMMAND_VARIABLES if os.environ.get(name)]
+    return shlex.join([*given, "python3", script, *map(_public_path, sys.argv[1:] if argv is None else argv)])
+
+
 def host_label(docker_platform: str) -> str:
     """environment.json's `label`, from what Docker said it is (`Server.Platform.Name`), never assumed."""
     if "Desktop" in docker_platform:
@@ -150,14 +181,36 @@ def check_host_class(plan: dict[str, Any], requested: str | None, instance_type:
         raise plans.PlanRefused(f"{said} but this host is {found}; pass --host-class dedicated or hosted")
 
 
-def record_configs(files: dict[str, dict[str, str]], repo: str = REPO) -> dict[str, dict[str, dict[str, str]]]:
-    """{system: {profile: {path, sha256, text}}} from {system: {profile: repo-relative path}}."""
-    out: dict[str, dict[str, dict[str, str]]] = {}
+def record_configs(files: dict[str, dict[str, str]], repo: str = REPO,
+                   cells: dict[str, dict[str, dict[str, str]]] | None = None) -> dict[str, dict[str, dict[str, Any]]]:
+    """{system: {profile: {path, sha256, text}}} from {system: {profile: repo-relative path}}. `cells` is
+    {system: {profile: {cell: path}}} for the cells a profile runs with a file of their own; they are recorded the
+    same way under the profile's `cells` (`schema.recorded_config`)."""
+    def record(rel: str) -> dict[str, Any]:
+        with open(os.path.join(repo, rel), encoding="utf-8") as handle:
+            text = handle.read()
+        return {"path": rel, "sha256": schema.sha256_text(text), "text": text}
+
+    out: dict[str, dict[str, dict[str, Any]]] = {}
     for system, profiles in sorted(files.items()):
         for profile, rel in sorted(profiles.items()):
-            with open(os.path.join(repo, rel), encoding="utf-8") as handle:
-                text = handle.read()
-            out.setdefault(system, {})[profile] = {"path": rel, "sha256": schema.sha256_text(text), "text": text}
+            out.setdefault(system, {})[profile] = record(rel)
+            own = ((cells or {}).get(system) or {}).get(profile)
+            if own:
+                out[system][profile]["cells"] = {cell: record(path) for cell, path in sorted(own.items())}
+    return out
+
+
+def config_hashes(configs: dict[str, dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
+    """The fingerprint's part of `record_configs`: {system: {profile: sha256}}, and `profile in cell` for a file a
+    cell has of its own."""
+    out: dict[str, dict[str, Any]] = {}
+    for system, profiles in configs.items():
+        out[system] = {}
+        for profile, recorded in profiles.items():
+            out[system][profile] = recorded["sha256"]
+            for cell, own in (recorded.get("cells") or {}).items():
+                out[system][f"{profile} in {cell}"] = own["sha256"]
     return out
 
 
