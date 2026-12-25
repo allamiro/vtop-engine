@@ -53,8 +53,8 @@ pub mod test_battery;
 
 pub use audit::{verify_chain, AuditInsert, AuditRow, ChainReport};
 pub use models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, HeldByAnother,
-    ReplacedContent, VerificationClass,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver, FileRange,
+    HeldByAnother, ReplacedContent, VerificationClass,
 };
 #[cfg(feature = "postgres")]
 pub use pg_store::PgStateStore;

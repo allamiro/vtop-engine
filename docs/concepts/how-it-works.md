@@ -42,7 +42,8 @@ stateDiagram-v2
    state machine refuses a commit from any other state.
 
 `SUPERSEDED` retires a failed batch whose range the source has since committed
-past, so recovery stops revisiting it. It is not a commit.
+past, so recovery stops revisiting it. For a file or a syslog spool, the archive must
+also hold the range. It is not a commit.
 
 ## What happens when something fails
 

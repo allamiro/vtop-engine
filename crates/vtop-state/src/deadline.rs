@@ -17,8 +17,8 @@
 //! incomplete. The worst case is a range archived twice, never a lost one.
 
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, HeldByAnother,
-    ReplacedContent,
+    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver, FileRange,
+    HeldByAnother, ReplacedContent,
 };
 use crate::store::{
     BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
@@ -230,6 +230,21 @@ impl StateStore for DeadlineStore {
         self.while_answering(
             "committed_cursors",
             self.inner.committed_cursors(source_type),
+        )
+        .await
+    }
+
+    async fn committed_over(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<CommittedOver, VtopError> {
+        self.within(
+            "committed_over",
+            self.scan,
+            self.inner.committed_over(source_type, path, inode, range),
         )
         .await
     }
@@ -744,6 +759,12 @@ mod tests {
                 .for_each_file_range(SourceType::File, &[], &mut |_| Ok(()))
                 .await,
             "for_each_file_range",
+        );
+        assert_expired(
+            store
+                .committed_over(SourceType::File, "/a.log", 1, 0..1)
+                .await,
+            "committed_over",
         );
         assert_expired(store.list_batches().await, "list_batches");
         assert_expired(

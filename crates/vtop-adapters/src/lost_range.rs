@@ -1,0 +1,275 @@
+//! A range of a file or a spool that failed and was not handed back, reached
+//! again without the read position of its source.
+//!
+//! The adapters' cursors only ever move forward past what is committed. A
+//! range whose file could not be opened when its batch failed is left behind
+//! by the ranges above it, so it is read here on its own: the file is found
+//! and proven to be the one the range was read from, and exactly the bytes
+//! asked for are read through the descriptor that was proven.
+//!
+//! "Could not find out" is not "it is another file": the first passes, and
+//! the range is asked about again ([`Reached::Unopenable`]).
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use vtop_core::errors::VtopError;
+use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType, TelemetryFormat};
+
+use crate::base::{DiscoveredSource, ReadResult};
+use crate::continuity::{self, Identity, Tail};
+use crate::file_source::FileSource;
+use crate::syslog_spool_source::SyslogSpoolSource;
+
+/// What became of the file a range was read from.
+#[derive(Debug)]
+pub enum Reached {
+    /// Here it is, with the content the range was read from.
+    Same(RangeFile),
+    /// It cannot be told now: something that may be the file cannot be opened
+    /// or read.
+    Unopenable(io::Error),
+    /// Nothing is at its path, and it is under no other name that is looked
+    /// at.
+    Gone,
+    /// Another file, or other content, is at its path, and it is under no
+    /// other name that is looked at.
+    Other {
+        /// The file at the path has the inode and the first page of the
+        /// range's all the same: it was cut or rewritten above that, and some
+        /// of the range may still be in it.
+        same_start: bool,
+    },
+}
+
+/// The file of a range, proven and open. It stays on that file whatever
+/// happens to its name.
+#[derive(Debug)]
+pub struct RangeFile {
+    file: File,
+    /// The source path the range is archived under.
+    path: String,
+    kind: Kind,
+    format: TelemetryFormat,
+    resumed: Option<Box<ProgressMarker>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Kind {
+    Lines,
+    WholeFile,
+    Spool,
+}
+
+/// What the markers of a range recorded of the file they were taken from.
+#[derive(Debug)]
+pub(crate) struct Evidence {
+    pub(crate) path: String,
+    inode: u64,
+    contents: Vec<ContentFingerprint>,
+    tails: Vec<Tail>,
+    min_len: u64,
+}
+
+impl Evidence {
+    /// `None` where they prove nothing: no inode or no first page (rows of old
+    /// releases), or markers of two files.
+    pub(crate) fn of(start: &ProgressMarker, end: &ProgressMarker) -> Option<Self> {
+        let mut found: Option<Self> = None;
+        for marker in [start, end] {
+            let (path, inode, end_byte, len) = match marker {
+                ProgressMarker::File {
+                    path,
+                    inode,
+                    end_byte,
+                    file_size,
+                    ..
+                } => (path, (*inode)?, *end_byte, *file_size),
+                ProgressMarker::SyslogSpool {
+                    path,
+                    inode,
+                    end_byte,
+                    file_size,
+                    ..
+                } => (path, (*inode)?, *end_byte, file_size.unwrap_or(0)),
+                ProgressMarker::Kafka { .. } => return None,
+            };
+            let content = marker.content_fingerprint()?.clone();
+            let evidence = found.get_or_insert_with(|| Self {
+                path: path.clone(),
+                inode,
+                contents: Vec::new(),
+                tails: Vec::new(),
+                min_len: 0,
+            });
+            if evidence.path != *path || evidence.inode != inode {
+                return None;
+            }
+            evidence.contents.push(content);
+            evidence
+                .tails
+                .extend(Tail::at(end_byte, marker.tail_fingerprint().cloned()));
+            evidence.min_len = evidence.min_len.max(len).max(end_byte);
+        }
+        found
+    }
+
+    fn proves(&self, file: &File) -> io::Result<bool> {
+        self.judge(file, &self.tails.iter().collect::<Vec<_>>(), self.min_len)
+    }
+
+    fn judge(&self, file: &File, tails: &[&Tail], min_len: u64) -> io::Result<bool> {
+        let contents: Vec<_> = self.contents.iter().collect();
+        continuity::judge(
+            file,
+            &Identity {
+                inode: self.inode,
+                contents: &contents,
+                tails,
+                min_len,
+            },
+        )
+    }
+
+    /// Look for the file: at its path, among the descriptors `held` on it, and
+    /// where a rotation leaves it, if the source looks there: `named` lists the
+    /// names an inode has now.
+    pub(crate) fn reach<'a>(
+        self,
+        held: impl Iterator<Item = &'a File>,
+        named: Option<impl FnOnce(&str, u64) -> io::Result<Vec<PathBuf>>>,
+        kind: Kind,
+        format: &TelemetryFormat,
+    ) -> Reached {
+        let mut unknown = None;
+        let mut other = None;
+        let mut same = |file: File| match self.proves(&file) {
+            Ok(true) => Some(file),
+            Ok(false) => None,
+            Err(error) => {
+                unknown = Some(error);
+                None
+            }
+        };
+        let here = |file| {
+            Reached::Same(RangeFile {
+                file,
+                path: self.path.clone(),
+                kind,
+                format: format.clone(),
+                resumed: None,
+            })
+        };
+        let mut errors = Vec::new();
+        match continuity::open_regular(Path::new(&self.path)) {
+            Ok(file) => {
+                let same_start = self.judge(&file, &[], 0).unwrap_or(false);
+                other = Some(same_start);
+                if let Some(file) = same(file) {
+                    return here(file);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if continuity::settles(&error) => other = Some(false),
+            Err(error) => errors.push(error),
+        }
+        for file in held {
+            match file.try_clone() {
+                Ok(file) => {
+                    if let Some(file) = same(file) {
+                        return here(file);
+                    }
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+        if let Some(named) = named {
+            match named(&self.path, self.inode) {
+                Ok(names) => {
+                    for name in names {
+                        match continuity::open_regular(&name) {
+                            Ok(file) => {
+                                if let Some(file) = same(file) {
+                                    return here(file);
+                                }
+                            }
+                            Err(error) if continuity::settles(&error) => {}
+                            Err(error) => errors.push(error),
+                        }
+                    }
+                }
+                Err(error) if continuity::settles(&error) => {}
+                Err(error) => errors.push(error),
+            }
+        }
+        match (unknown.or_else(|| errors.into_iter().next()), other) {
+            (Some(error), _) => Reached::Unopenable(error),
+            (None, Some(same_start)) => Reached::Other { same_start },
+            (None, None) => Reached::Gone,
+        }
+    }
+}
+
+impl RangeFile {
+    /// The source a batch of the range is of.
+    pub fn source(&self) -> DiscoveredSource {
+        DiscoveredSource {
+            source_type: match self.kind {
+                Kind::Lines | Kind::WholeFile => SourceType::File,
+                Kind::Spool => SourceType::SyslogSpool,
+            },
+            source_name: self.path.clone(),
+            format: self.format.clone(),
+        }
+    }
+
+    pub(crate) fn resumed_at(mut self, marker: Option<&ProgressMarker>) -> Self {
+        self.resumed = marker.cloned().map(Box::new);
+        self
+    }
+
+    /// Where a start resumed this file, which it recognised as one archived
+    /// under another path: every byte below is archived there, though no row
+    /// of this path says so. `None` for any other file, and for one that no
+    /// longer holds what was recognised.
+    pub fn resumed(&self) -> io::Result<Option<&ProgressMarker>> {
+        match &self.resumed {
+            Some(at) if self.holds(at, at)? => Ok(Some(at)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether the range between two markers, a committed row's, was read from
+    /// what this file holds now, and not from what was at its inode before a
+    /// truncation or a rewrite. An error is "could not find out".
+    pub fn holds(&self, start: &ProgressMarker, end: &ProgressMarker) -> io::Result<bool> {
+        match Evidence::of(start, end) {
+            Some(evidence) if evidence.path == self.path => evidence.proves(&self.file),
+            _ => Ok(false),
+        }
+    }
+
+    /// Read from `from`, at most up to `to` and the budgets, as the source
+    /// reads: whole lines, or bytes as they are for a whole file. `None` when
+    /// the bytes do not end at `to` as they did, so this is not the content.
+    pub async fn read(
+        &self,
+        from: u64,
+        to: u64,
+        max_records: usize,
+        max_bytes: usize,
+    ) -> Result<Option<ReadResult>, VtopError> {
+        let file = tokio::fs::File::from_std(self.file.try_clone()?);
+        let path = &self.path;
+        match self.kind {
+            Kind::Lines => {
+                FileSource::read_lines_of(file, path, from, to, max_records, max_bytes).await
+            }
+            Kind::WholeFile => FileSource::read_bytes_of(file, path, from, to, max_bytes).await,
+            Kind::Spool => {
+                SyslogSpoolSource::read_lines_of(file, path, from, to, max_records, max_bytes).await
+            }
+        }
+    }
+}
