@@ -2635,6 +2635,13 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **Nothing to configure.** With more than 64 new files, or one that changes
     during the start, every row is held as before. The engine says so at INFO
     (`recognition_reads_every_row`).
+- **A co-located node's metadata voter answers while the node opens its range.**
+  On a node that runs both roles (`vtop-node node`, and the chart's default),
+  the voter took no connection for as long as its data role read the range. With
+  one of three nodes down, the other two then had no quorum to renew the lease
+  that the new leader had just taken. If reading the range took longer than the
+  lease, the leader lost it again and started over. No acknowledged record was
+  at risk. Nothing to configure. Separate metadata nodes never had this.
 
 ---
 

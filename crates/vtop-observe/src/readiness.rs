@@ -100,7 +100,15 @@ impl ReadinessGate {
 
     /// One component finished starting. The gate opens once every required
     /// mark (default: one) has arrived.
+    ///
+    /// Counted and written under one lock: two components that finish at the
+    /// same moment would otherwise write in either order, and "waiting for 1
+    /// more" over `Ready` would stay for the life of the process.
     pub fn mark_ready(&self) {
+        self.write(false, || self.count_a_mark());
+    }
+
+    fn count_a_mark(&self) -> Readiness {
         use std::sync::atomic::Ordering;
         // A compare-exchange loop rather than `fetch_update`/`try_update`: the
         // former is deprecated on current stable and the latter is newer than
@@ -119,17 +127,17 @@ impl ReadinessGate {
             }
         };
         if previous <= 1 {
-            self.set(Readiness::Ready);
+            Readiness::Ready
         } else {
-            self.set(Readiness::not_ready(format!(
+            Readiness::not_ready(format!(
                 "waiting for {} more component(s) to finish starting",
                 previous - 1
-            )));
+            ))
         }
     }
 
     pub fn mark_not_ready(&self, reason: impl Into<String>) {
-        self.set(Readiness::not_ready(reason));
+        self.write(false, || Readiness::not_ready(reason));
     }
 
     /// Not ready, and never again: the process is on its way out (#727).
@@ -137,7 +145,7 @@ impl ReadinessGate {
     /// marks must not send traffic to a process that ends in a moment. The
     /// first reason stays.
     pub fn close(&self, reason: impl Into<String>) {
-        self.write(Readiness::not_ready(reason), true);
+        self.write(true, || Readiness::not_ready(reason));
     }
 
     pub fn get(&self) -> Readiness {
@@ -158,11 +166,7 @@ impl ReadinessGate {
         self.get().is_ready()
     }
 
-    fn set(&self, next: Readiness) {
-        self.write(next, false);
-    }
-
-    fn write(&self, next: Readiness, close: bool) {
+    fn write(&self, close: bool, next: impl FnOnce() -> Readiness) {
         use std::sync::atomic::Ordering;
         let mut guard = self.state.write().unwrap_or_else(|poisoned| {
             // Recover deliberately rather than propagating a panic out of a
@@ -176,7 +180,7 @@ impl ReadinessGate {
             return;
         }
         self.closed.store(close, Ordering::SeqCst);
-        *guard = next;
+        *guard = next();
     }
 }
 
@@ -249,6 +253,26 @@ mod tests {
         assert!(!gate.is_ready());
         gate.mark_ready();
         assert!(gate.is_ready());
+    }
+
+    /// Two roles that finish starting at the same moment, each in its own
+    /// task: the gate is open afterwards, whichever writes last.
+    #[test]
+    fn two_marks_at_the_same_moment_open_the_gate() {
+        for _ in 0..2_000 {
+            let gate = ReadinessGate::starting("boot");
+            gate.require_marks(2);
+            let together = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for _ in 0..2 {
+                    scope.spawn(|| {
+                        together.wait();
+                        gate.mark_ready();
+                    });
+                }
+            });
+            assert!(gate.is_ready(), "{}", gate.get().describe());
+        }
     }
 
     /// A co-located node whose metadata role ends while its data role is still
