@@ -1839,7 +1839,7 @@ async fn run_leader(
     if replicated {
         broker.set_committed_floor(committed_floor(&config.data_dir));
     }
-    tend_leader(&broker);
+    tend_configured_leader(&config, &broker);
     // Every follower session opens reconciled against this leader's history
     // (#641), so a deposed leader that missed the election discards what it
     // wrote under its old epoch before it acks anything. After the journal:
@@ -3769,6 +3769,25 @@ const TEND_INTERVAL: Duration = Duration::from_secs(1);
 const LOG_RECHECK_INTERVAL: Duration = Duration::from_secs(10);
 const LOG_RECHECK_LONGEST: Duration = Duration::from_secs(300);
 
+/// [`tend_leader`] for a leader of `config`, which also stores its committed
+/// mark at each round if it has a lease: a killed one is a follower next.
+fn tend_configured_leader(config: &DataNodeConfig, broker: &Arc<LocalBroker>) {
+    tend_leader(broker);
+    if config.lease.is_none() {
+        return;
+    }
+    let broker = Arc::downgrade(broker);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(TEND_INTERVAL).await;
+            let Some(broker) = broker.upgrade() else {
+                return;
+            };
+            let _ = tokio::task::spawn_blocking(move || broker.store_mark_now()).await;
+        }
+    });
+}
+
 /// Look after what a request would settle, for as long as `broker` lives
 /// (#727): an epoch-history write the disk refused, a read of the log that
 /// failed, a producer epoch the disk refused, and a boundary a v1 promotion may
@@ -4028,7 +4047,7 @@ async fn build_leader_phase(
         .map_err(|error| error.to_string())?,
     );
     broker.set_committed_floor(committed_floor(&config.data_dir));
-    tend_leader(&broker);
+    tend_configured_leader(config, &broker);
     // As in `run_leader` (#641): sessions open reconciled against this
     // leader. Until the supervisor adopts the granted epoch the broker holds
     // none, and its sessions wait for it rather than fence at nothing.
@@ -4246,6 +4265,21 @@ impl ReplicaPeerHandler for SwitchingReplicaHandler {
         range: &vtop_protocol::RangeIdentity,
     ) -> Result<vtop_protocol::ReplicaStatusResponse, (vtop_protocol::ErrorCode, String)> {
         self.current().status(range)
+    }
+
+    fn session_status(
+        &self,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<vtop_broker::replication::SessionStatus, (vtop_protocol::ErrorCode, String)> {
+        self.current().session_status(range)
+    }
+
+    fn compare(
+        &self,
+        peer: Option<Uuid>,
+        requests: &[vtop_protocol::ReplicaAppendRequest],
+    ) -> Result<vtop_protocol::ReplicaAppendResponse, (vtop_protocol::ErrorCode, String)> {
+        self.current().compare(peer, requests)
     }
 
     fn epoch_history(
@@ -6124,6 +6158,42 @@ mod stream_wait_tests {
         (addr, stop, follower)
     }
 
+    /// Safety: a candidate that follows answers a comparison as its follower
+    /// does. Answered as a plain status, it would count for a majority with
+    /// records that nobody compared.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_candidate_passes_a_comparison_on_to_its_follower() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_addr, _stop, follower) = live_follower_with_log(dir.path()).await;
+        let handler = SwitchingReplicaHandler::new(LIVE_PEER);
+        handler.install(Arc::clone(&follower) as Arc<dyn ReplicaPeerHandler>);
+        let append = |offset: u64, value: &str| vtop_protocol::ReplicaAppendRequest {
+            range: range(),
+            fencing_epoch: EPOCH,
+            leader_node_id: SELF,
+            expected_base_offset: offset,
+            producer_id: Uuid::from_u128(0xB1),
+            producer_epoch: 1,
+            first_sequence: offset,
+            records: vec![vtop_protocol::ProduceRecord {
+                timestamp_millis: 1_000,
+                key: b"k".to_vec(),
+                value: value.as_bytes().to_vec(),
+            }],
+        };
+        for (offset, value) in [(0, "a"), (1, "b")] {
+            handler.apply_append(None, &append(offset, value)).unwrap();
+        }
+        let status = handler.status(&range()).unwrap();
+        assert_eq!((status.local_committed_offset, status.next_offset), (2, 2));
+        let status = handler.session_status(&range()).unwrap();
+        assert_eq!((status.compare_from, status.durable), (0, 2));
+
+        let answer = handler.compare(None, &[append(0, "a"), append(1, "other")]);
+        assert_eq!(answer.unwrap().local_committed_offset, 1);
+        assert_eq!(follower.next_offset(), 1, "it kept the one that differs");
+    }
+
     /// Test 1 (#750): one peer up and one down is a write quorum of three,
     /// so the build returns as soon as the live stream connects. On `main`
     /// it waited the full ten seconds for the dead peer's stream, which is
@@ -7069,6 +7139,40 @@ mod group_commit_wiring_tests {
                 }),
             },
         )
+    }
+
+    /// A leader with a lease that is killed comes back as a follower, and the
+    /// next leader compares what it holds above its stored mark. So it stores
+    /// the mark while it leads, and not only when it stops. One with a
+    /// configured epoch comes back as the leader, and does not.
+    #[test]
+    fn a_leader_with_a_lease_stores_its_mark_while_it_leads() {
+        const LEASE: &str = "lease: { admin_endpoint: \"127.0.0.1:9\", server_name: meta, \
+             topic_uuid: aaaaaaaa-0000-0000-0000-0000000000d0, transport: plaintext }\n";
+        for (extra, stored) in [(LEASE, 1), ("", 0)] {
+            let runtime = runtime();
+            let follower_dir = tempfile::tempdir().unwrap();
+            let (live, _stop) = runtime.block_on(live_follower(follower_dir.path()));
+            let dir = tempfile::tempdir().unwrap();
+            let config = candidate_config_with(dir.path(), extra);
+            let built = runtime.block_on(build(&config, live));
+            built.broker.adopt_fencing_epoch(EPOCH);
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                let answer = produce(&built.broker, 1, WireDurability::Quorum).message;
+                if matches!(answer, Message::ProduceResponse(_)) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "{answer:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let mark = || committed_floor(dir.path()).floor();
+            let deadline = std::time::Instant::now() + TEND_INTERVAL * 5;
+            while mark() == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_eq!(mark(), stored, "{extra}");
+        }
     }
 
     /// Red on main: a leader built from a config with the section had no

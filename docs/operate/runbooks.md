@@ -1493,9 +1493,31 @@ where `vtop_broker_lease_active` is 1) names the follower by node UUID.
 | `vtop_broker_epoch_history_write_pending` is 1 on it, or on the leader | That node's disk refuses a write, and it waits. A leader that waits opens no stream to any follower | Free space on that node, then wait. It needs no repair ([VtopEpochHistoryWritePending](#vtopepochhistorywritepending)) |
 | [VtopEpochHistoryBroken](#vtopepochhistorybroken) names it | It answers without a history, so no leader connects it | Repair it from the range's leader. It never recovers by itself, with or without free space |
 | The leader logs that it `refused a catch-up append`, again and again | It refuses the records it is missing, and stays behind | Rebuild it ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
+| The leader logs that it `has to compare` records of the follower `with its own` and could not read them, again and again | The leader compares what the follower holds above its last acknowledged record before it counts it, and cannot read its own log there. The follower stays out | Look for a disk error on the leader first. If the leader's disk is sound, rebuild the follower ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
+| The leader's log says that this leader is `missing acknowledged records`, by itself or in the reason why the follower `refused a comparison` | The follower holds an acknowledged record, and the leader has none or another one at that offset. The follower keeps its own and stays out | Do not rebuild the follower from this leader. Keep every directory as it is until you know which replica holds the records. That one then has to lead, and this leader is rebuilt from it, as below this table |
+| The leader logs that the follower `refused a comparison` for another reason, again and again | The follower cannot read its own log there, or cannot cut what differs. The reason is in the line | Look for a disk error on the follower. If it goes on, rebuild the follower ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
+| It was just repaired or copied, or upgraded from a release before v0.13.0, and nothing in the log is wrong | It has no stored mark, so the leader compares all it holds, once, before it counts it. 100 GB take about 15 to 20 minutes or more (by arithmetic, see [known limitations](../reference/limitations.md)) | Wait. The follower's disk is read and its network traffic is high meanwhile |
 | `vtop_broker_follower_below_catch_up_horizon` is 1 for it | Retention reclaimed the records it lacks | Rebuild it from the leader, with the command in [VtopFollowerDisconnected](#vtopfollowerdisconnected) |
 | `vtop_broker_follower_connected` goes back and forth between 0 and 1 for it | It is dropped at each append, and stays behind | See [VtopFollowerDisconnected](#vtopfollowerdisconnected) before you rebuild it |
 | None of these | The network, or certificates | Read the leader's log for the dial or handshake error |
+
+**When the leader is the one missing records.** `vtopctl node repair` copies only
+from the node that leads, so the replica that holds the records has to lead first:
+
+1. Where the leader is elected (the nodes have a `lease` block), stop the
+   leader's node. Another replica takes the lease. `vtopctl meta range-lease` has
+   to name the one that holds the records. If it names another one, rebuild
+   nothing yet.
+2. Where the roles are fixed (`role: leader` and `role: follower`), stop every
+   node of the range. In the config of the replica that holds the records, set
+   `role: leader`, the other nodes as `followers`, and the leader's
+   `native_listen`, `native_tls` and `principal_id`. The old leader gets `role:
+   follower`. Set the same `fencing_epoch` on all of them, higher than before.
+   Then start the new leader and the other followers, but not the old leader.
+   Clients need the new address, and native ones the new epoch.
+3. Rebuild the old leader from the new one, into a new directory, with the
+   command in [VtopFollowerDisconnected](#vtopfollowerdisconnected), and start it.
+   Keep its old directory until the range is whole again.
 
 **When it is safe to ignore.** During planned work on one replica, for as long
 as you intend it to be down. A rolling restart leaves the range short from the

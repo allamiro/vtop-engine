@@ -485,3 +485,260 @@ fn a_stale_record_whose_clear_fails_at_open_keeps_the_replica_from_acking_past_i
         "the replica acked past a stale record it could not clear, which is still on disk"
     );
 }
+
+// --- a cut below the dispute ------------------------------------------------
+
+/// The leader of the fence below, and its epoch.
+const NEWEST_EPOCH: u64 = 20;
+/// The first offset at which that leader holds another record. It lies below
+/// the dispute, and the histories do not show it.
+const CUT_AT: u64 = 3;
+/// How far the leader sends its records.
+const SENT_THROUGH: u64 = 8;
+
+/// Who wrote the leader's records. The replica holds 4..10 of epoch 19 too, so
+/// the fence keeps 5..10 in dispute, and this history waits for that.
+fn leaders_history() -> [EpochStart; 3] {
+    [(OLD_EPOCH, 0), (NEW_EPOCH, 4), (NEWEST_EPOCH, 5)].map(|(epoch, start_offset)| EpochStart {
+        epoch,
+        start_offset,
+    })
+}
+
+/// Ten records, four of epoch 18 and six of epoch 19, and the mark at 2.
+fn fixture_with_two_epochs() -> SimDiskState {
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new(DIR));
+    let env = sim.env(SEED);
+    let meta = MetaFencingEpoch::new(OLD_EPOCH);
+    let range = descriptor(&range_identity());
+    drop(SegmentSet::create_in(&env, DIR, range, SegmentConfig::default()).expect("the range"));
+    let node = open_replica(&env, &meta).expect("open an empty range");
+    for offset in 0..HELD {
+        let epoch = if offset < 4 { OLD_EPOCH } else { NEW_EPOCH };
+        meta.set(epoch);
+        node.adopt_fencing_epoch(epoch);
+        node.apply_append(&append_request(epoch, OLD_LEADER, offset))
+            .expect("fixture append");
+    }
+    node.observe_hwm(&CommittedHwmUpdate {
+        range: range_identity(),
+        fencing_epoch: NEW_EPOCH,
+        committed_high_watermark: 2,
+    })
+    .expect("fixture mark");
+    node.quiesce().expect("fixture shutdown");
+    sim.snapshot()
+}
+
+/// [`fixture_with_two_epochs`], after the fence that keeps 5..10.
+fn fenced_with_two_epochs() -> SimDiskState {
+    let sim = SimStorage::new();
+    sim.restore(&fixture_with_two_epochs());
+    let meta = MetaFencingEpoch::new(NEWEST_EPOCH);
+    let node = open_replica(&sim.env(SEED), &meta).expect("open the fixture");
+    assert!(fence_keeps_the_suffix(&node), "precondition");
+    drop(node);
+    sim.snapshot()
+}
+
+/// Whether the replica answered the fence with its history, as a leader needs.
+fn fence_keeps_the_suffix(node: &InProcessFollower) -> bool {
+    match node.fence(NEWEST_EPOCH, &leaders_history()) {
+        Ok(outcome) => {
+            assert_eq!((outcome.truncated_records, outcome.next_offset), (0, HELD));
+            !outcome.epoch_starts.is_empty()
+        }
+        Err(_) => false,
+    }
+}
+
+/// The leader sends its record at `offset`, once.
+fn send(node: &InProcessFollower, offset: u64) -> Result<(), String> {
+    node.apply_append(&append_request(NEWEST_EPOCH, NEW_LEADER, offset))
+        .map(|_| ())
+        .map_err(|(code, why)| format!("{code:?}: {why}"))
+}
+
+/// The disk works again, and the leader sends all it has from [`CUT_AT`] on. The
+/// replica takes it, files each record under the epoch that wrote it, and has no
+/// dispute left. A journal write that is owed is tried about once a second, and
+/// the lease watcher comes again meanwhile.
+fn assert_it_goes_on(sim: &SimStorage, node: &InProcessFollower, context: &str) {
+    for offset in CUT_AT..SENT_THROUGH {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while let Err(why) = send(node, offset) {
+            assert!(
+                std::time::Instant::now() < end,
+                "STUCK at {offset}: {why} ({context})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            node.adopt_fencing_epoch(NEWEST_EPOCH);
+        }
+    }
+    assert_eq!(node.next_offset(), SENT_THROUGH, "{context}");
+    assert_eq!(
+        node.epoch_starts(),
+        leaders_history(),
+        "WRONG EPOCH: the replica does not say who wrote its records ({context})"
+    );
+    assert_eq!(node.replication_status(), (SENT_THROUGH, SENT_THROUGH));
+    assert_eq!(journal_version(sim), 1, "a dispute is left ({context})");
+}
+
+/// Fence, then the leader's first record cuts below the dispute, and the next
+/// one is filed under the history that waited. Returns whether the fence was
+/// answered.
+fn cut_below_the_dispute(env: &Env) -> bool {
+    let meta = MetaFencingEpoch::new(NEWEST_EPOCH);
+    let Some(node) = open_replica(env, &meta) else {
+        return false;
+    };
+    let announced = fence_keeps_the_suffix(&node);
+    if announced {
+        let _ = (CUT_AT..CUT_AT + 2).try_for_each(|offset| send(&node, offset));
+    }
+    announced
+}
+
+/// A crash before every storage operation of the cut and inside every write of
+/// it: between the cut of the log, the dispute's record, the cut of the journal
+/// and the history that waited.
+#[test]
+fn a_crash_anywhere_in_a_cut_below_the_dispute_files_what_follows_under_its_epochs() {
+    let fixture = fixture_with_two_epochs();
+    let clean = SimStorage::new();
+    clean.restore(&fixture);
+    assert!(cut_below_the_dispute(&clean.env(SEED)), "the clean run");
+    let mut plans: Vec<_> = (0..clean.op_count()).map(FaultPlan::CrashBefore).collect();
+    for entry in clean.trace() {
+        if entry.kind == TraceKind::HandleWrite {
+            plans.extend(
+                (0..=entry.len as usize).map(|byte_cut| FaultPlan::CrashDuringWrite {
+                    op: entry.index,
+                    byte_cut,
+                }),
+            );
+        }
+    }
+    let mut judged = 0;
+    for plan in plans {
+        let context = format!("{plan:?} seed={SEED:#x}");
+        let sim = SimStorage::new();
+        sim.restore(&fixture);
+        let env = sim.env(SEED);
+        sim.set_fault(plan);
+        let announced = cut_below_the_dispute(&env);
+        assert!(sim.has_crashed(), "{context}");
+        sim.reboot();
+        let meta = MetaFencingEpoch::new(NEWEST_EPOCH);
+        let node = open_replica(&env, &meta)
+            .unwrap_or_else(|| panic!("the replica must reopen ({context})"));
+        node.adopt_fencing_epoch(NEWEST_EPOCH);
+        if announced {
+            judged += 1;
+            assert_it_goes_on(&sim, &node, &context);
+        }
+    }
+    assert!(judged > 0, "no crash fell after the fence");
+}
+
+/// Every storage operation of the same cut is refused once, or until the disk
+/// works again. The replica then goes on by itself, and never files a record
+/// under the wrong epoch.
+#[test]
+fn a_refused_write_in_a_cut_below_the_dispute_leaves_no_record_under_the_wrong_epoch() {
+    let fixture = fenced_with_two_epochs();
+    let open = |sim: &SimStorage| {
+        sim.restore(&fixture);
+        let meta = MetaFencingEpoch::new(NEWEST_EPOCH);
+        let node = open_replica(&sim.env(SEED), &meta).expect("reopen");
+        assert!(fence_keeps_the_suffix(&node), "precondition");
+        node
+    };
+    let clean = SimStorage::new();
+    let node = open(&clean);
+    let first = clean.op_count();
+    send(&node, CUT_AT).expect("the clean cut");
+    let last = clean.op_count();
+    let kind = std::io::ErrorKind::StorageFull;
+    let mut refused_the_clear = false;
+    for op in first..last {
+        for plan in [
+            FaultPlan::FailOp { op, kind },
+            FaultPlan::FailOpsFrom { op, kind },
+        ] {
+            let at = &clean.trace()[op as usize];
+            let context = format!("{plan:?}: {:?} {}", at.kind, at.path.display());
+            refused_the_clear |= at.path.to_string_lossy().ends_with("kept-dispute");
+            let sim = SimStorage::new();
+            let node = open(&sim);
+            sim.set_fault(plan);
+            let _ = send(&node, CUT_AT);
+            sim.set_fault(FaultPlan::None);
+            assert_it_goes_on(&sim, &node, &context);
+        }
+    }
+    assert!(refused_the_clear, "the cut never cleared the dispute");
+}
+
+/// The replica was killed between the cut and the clear, and the clear at its
+/// next start is refused. The dispute is still held then, and starts above the
+/// log's end.
+#[test]
+fn a_refused_clear_at_the_start_after_such_a_cut_leaves_no_record_under_the_wrong_epoch() {
+    let clears = |sim: &SimStorage| {
+        let trace = sim.trace();
+        let mut writes = trace.into_iter().filter(|entry| {
+            entry.path.to_string_lossy().ends_with("kept-dispute")
+                && matches!(entry.kind, TraceKind::HandleWrite)
+        });
+        writes.next().expect("it clears the dispute").index
+    };
+    let meta = MetaFencingEpoch::new(NEWEST_EPOCH);
+    let fenced = fenced_with_two_epochs();
+    let killed = {
+        let clean = SimStorage::new();
+        clean.restore(&fenced);
+        let node = open_replica(&clean.env(SEED), &meta).expect("open");
+        assert!(fence_keeps_the_suffix(&node), "precondition");
+        // Past what the open and the fence wrote.
+        let before = clean.op_count();
+        send(&node, CUT_AT).expect("the clean cut");
+        let trace = clean.trace();
+        let clear = trace
+            .iter()
+            .skip(before as usize)
+            .find(|entry| {
+                entry.path.to_string_lossy().ends_with("kept-dispute")
+                    && entry.kind == TraceKind::HandleWrite
+            })
+            .expect("the cut clears the dispute")
+            .index;
+        let sim = SimStorage::new();
+        sim.restore(&fenced);
+        let node = open_replica(&sim.env(SEED), &meta).expect("open");
+        assert!(fence_keeps_the_suffix(&node), "precondition");
+        sim.set_fault(FaultPlan::CrashBefore(clear));
+        send(&node, CUT_AT).expect_err("it was killed");
+        drop(node);
+        sim.reboot();
+        sim.snapshot()
+    };
+    let op = {
+        let clean = SimStorage::new();
+        clean.restore(&killed);
+        let node = open_replica(&clean.env(SEED), &meta).expect("reopen");
+        assert_eq!(node.next_offset(), CUT_AT, "precondition: the log is cut");
+        clears(&clean)
+    };
+    let sim = SimStorage::new();
+    sim.restore(&killed);
+    sim.set_fault(FaultPlan::FailOp {
+        op,
+        kind: std::io::ErrorKind::StorageFull,
+    });
+    let node = open_replica(&sim.env(SEED), &meta).expect("a refused clear is not fatal");
+    node.adopt_fencing_epoch(NEWEST_EPOCH);
+    assert_it_goes_on(&sim, &node, "the clear at the start was refused");
+}

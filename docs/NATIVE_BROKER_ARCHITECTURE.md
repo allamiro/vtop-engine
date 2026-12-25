@@ -446,8 +446,20 @@ holds. Saves alternate between two independently checksummed frames, writing
 only the one not holding the newest durable floor — so a torn write costs the
 frame being written, never the protection already earned, and a frame that
 fails its checksum is ignored rather than misread.
-A leader writes it once, when it stops in order, with the mark it had
-committed (#727). The next role in that directory starts from it.
+A leader writes it when it stops in order, with the mark it had committed
+(#727). The next role in that directory starts from it. A leader with a lease
+also writes it about once a second, away from the produce path. If it is killed,
+it comes back as a follower, and all it holds above the mark is compared.
+
+When a session opens, the leader sends the follower its own records from the
+last one under the follower's mark to the follower's tail, to compare only. The
+follower keeps what is the same and cuts its log at the first record that
+differs; if that one is below its mark, it refuses. Until that is done there is
+no session, and the follower counts for no majority. If the leader's log ends
+below the follower's tail, the rest is compared as the leader writes there. If it
+ends below the mark, the leader has lost acknowledged records, and there is no
+session. A replica without a mark, such as one that `vtopctl node repair` just
+made, is compared from its first record.
 
 A new leader does not raise its mark over everything it holds (#727). A record
 of an older epoch can be on a majority and still be cut, when a leader in
@@ -1020,7 +1032,7 @@ benefits have been measured for VTOP traffic.
 |---|---|
 | Torn active tail | Truncate only bytes beyond the durable commit boundary after validating the last committed frame. |
 | Complete but uncommitted tail survives restart | Hide and truncate it; never infer commit from survival. Producer retry is safe through epoch/sequence rules. |
-| Leader restarts with a log shorter than a follower's (it lost a tail the follower kept) | The follower compares an append that lands below its tail by its bytes. A record it already holds byte for byte, under the same producer, epoch and sequence, is a retry and is acknowledged wherever it sits: a produce that mixes retried and new records is replicated whole, so its records need not be at consecutive offsets. A different record conflicts: the follower discards its tail from that offset and takes the leader's, because a leader holds every record its epoch acknowledged, so nothing above its end was. A conflict below the follower's committed high-water mark is refused and nothing is discarded; the leader is then the replica missing acknowledged records and is repaired from one that holds them. The leader's committed mark follows its append: a follower is sent the mark only as far as the start of the leader's tenure or the records it has acked from this leader, so a follower that connects late takes the append over its tail before a mark can cover that tail. |
+| Leader restarts with a log shorter than a follower's (it lost a tail the follower kept) | The follower compares an append that lands below its tail by its bytes. A record it already holds byte for byte, under the same producer, epoch and sequence, is a retry and is acknowledged wherever it sits: a produce that mixes retried and new records is replicated whole, so its records need not be at consecutive offsets. A different record conflicts: the follower discards its tail from that offset and takes the leader's, because a leader holds every record its epoch acknowledged, so nothing above its end was. A conflict below the follower's committed high-water mark is refused and nothing is discarded; the leader is then the replica missing acknowledged records. One that holds them has to lead, and the old leader is rebuilt from it. The leader's committed mark follows its append: a follower is sent the mark only as far as the start of the leader's tenure or the records it has acked from this leader, so a follower that connects late takes the append over its tail before a mark can cover that tail. |
 | Checksum failure below committed point | Quarantine the local segment; do not serve it; repair from a verified replica/tier. |
 | Crash during seal | Recover either active+commit marker or one complete sealed generation; never expose a partial seal. |
 | Leader loses epoch during append | Followers reject old epoch; leader returns no success and cannot advance commit. |
