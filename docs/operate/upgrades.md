@@ -22,6 +22,76 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.13 to the next release
+
+> **With a Kafka source and `auto_offset_reset: latest`, read this before you stop
+> the old release.** A partition that nothing was archived of, in a topic the consumer group
+> has read before, is now read **from the beginning of its log**. That can be a lot of old
+> data. In a topic that was empty until then, what is written during the stop is skipped once
+> more. The commands below avoid both. The default, `earliest`, does not change.
+
+Under `latest` the engine began such a partition at the end of its log, at every start
+again. So what was written to it while the engine was stopped was skipped, without a word.
+It concerns a partition that had no record while the engine read it, one that was added
+while the engine was stopped, and one whose first batch was still on its way when the engine
+was killed. The engine now commits where it starts a partition as the offset of its consumer
+group, and a restart begins there.
+
+An older release committed no such offset, so the first start after the upgrade cannot tell
+where the partition was begun. What it does depends on the rest of the topic:
+
+| The group has | The partition is read from | The log says |
+|---|---|---|
+| an offset for another partition of the topic, or the ledger has a batch of the topic | the beginning of its log | a WARN with the partition, the offset it reads `from` and the `log_end` |
+| no offset for any partition of the topic | **the end of its log, so what was written while the engine was stopped is skipped once more** | only an INFO line, `kafka partition is read from the end of its log` |
+
+The second row is not only for a topic that the group has never read. An older release also
+left no offset for a topic in which nothing was written while it ran.
+
+**To skip nothing and to read nothing old,** give these partitions an offset just before you
+stop the old release:
+
+1. List the partitions of each topic, and the ones the group has an offset for. The second
+   command does not list a partition without an offset, because the engine is not a member
+   of its group:
+
+    ```sh
+    kafka-topics.sh --bootstrap-server BROKER --describe --topic TOPIC
+    kafka-consumer-groups.sh --bootstrap-server BROKER --group GROUP --describe
+    ```
+
+2. For each partition that only the first command lists, set the offset to the end of its
+   log. The engine can run meanwhile. If the partition has just got its first records, wait
+   until the group has an offset for it instead:
+
+    ```sh
+    kafka-consumer-groups.sh --bootstrap-server BROKER --group GROUP \
+      --topic TOPIC:PARTITION --reset-offsets --to-latest --execute
+    ```
+
+3. Stop the engine, upgrade and start. It begins at the offset the group has, if its ledger
+   has no batch of the partition.
+
+If the old release is stopped already, the same command skips the old records of a partition
+in the first row. For a topic in the second row, `--to-earliest` in place of `--to-latest`
+reads its whole log.
+
+**If you set the offsets of a new group by hand, set them for every partition of the
+topic.** One that has none is read from its beginning, because the group then counts as one
+that has read the topic. Up to now it began at the end.
+
+**Stop the engine before you set an offset by hand in a topic that was deleted and created
+again.** While nothing is archived of the partition, the engine puts its own start back every
+10 minutes there, because the offset it finds could be the old topic's.
+
+**A change from `latest` to `earliest` no longer reads such a partition from the beginning of
+its log.** The group now has an offset for it, and the engine goes on there. To read the log
+from its beginning, stop the engine and set the partition's offset with `--to-earliest`.
+
+The engine's principal needs no new permission: it already reads and commits offsets of its
+group. Tools that show the group's lag now show these partitions too, from the start on. The
+offset's metadata says `vtop: started here, nothing archived yet`.
+
 ## Upgrading from v0.12.12 to v0.12.13
 
 > **With a Kafka source, three things to do before the upgrade:**
