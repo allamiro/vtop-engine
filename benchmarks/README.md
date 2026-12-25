@@ -1186,6 +1186,11 @@ committed than files were seeded (#663).
 | Lossy / policed / queued link | ✅ the netem middlebox on the `netem` profile | loss, a policer and a real bottleneck queue, which a TCP-terminating proxy cannot produce — scenarios `14-lossy-wan`, `15-policed-uplink`, `16-contended-bottleneck` (#477) |
 | What the upload costs a neighbour | ✅ `shaping_competitor`, netem only | one plain-TCP bulk flow in the same queue, measured alone / with VTOP / alone again — scenario `18-competing-flow` (#478). The competitor's goodput, not VTOP's, is what authorises a concurrency or rate knob |
 
+## Running a round on AWS
+
+[`aws/`](aws/README.md) holds everything a round on AWS needs: round files, a launch with a money guard and two
+failsafes, the host's queue, and the scripts that watch, stop, collect and tear down. A round runs a published release.
+
 ## Ingesting a results directory (the v0.11.0 AWS round)
 
 The round's results arrive as one tarball per benchmark (`SHA256SUMS` beside them). Everything below runs on a
