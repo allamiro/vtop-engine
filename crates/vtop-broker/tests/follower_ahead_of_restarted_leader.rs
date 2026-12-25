@@ -854,6 +854,54 @@ fn a_retry_whose_records_are_not_at_consecutive_offsets_is_not_a_conflict() {
     }
 }
 
+/// The leader lost two records of two producers, and both retry, the second one
+/// first. The follower holds that record, one offset further on. It used to
+/// acknowledge it as a retry. The leader's next record then replaced it there,
+/// so a record with an acknowledgement was on the leader alone.
+#[test]
+fn a_retry_held_at_another_offset_is_moved_before_it_is_acknowledged() {
+    let (second, third) = (Uuid::from_u128(0xB2), Uuid::from_u128(0xB3));
+    for v2 in [false, true] {
+        for mark in [1, 3] {
+            let context = format!("v2={v2} mark={mark}");
+            let range = range_identity();
+            let dir = tempfile::tempdir().unwrap();
+            let floor = ClusterCommittedOffset::new(mark);
+            let follower = InProcessFollower::new(
+                FOLLOWERS[0],
+                create_segment(&dir, 0xE6, &range, v2),
+                ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
+                range.clone(),
+                EPOCH,
+                MetaFencingEpoch::new(EPOCH),
+                floor.clone(),
+            )
+            .unwrap();
+            let send = |base: u64, producer: Uuid, value: &str| {
+                follower.apply_append(&member(&range, base, producer, 0, &[value]))
+            };
+            send(0, third, "shared").unwrap();
+            send(1, PRODUCER, "a").unwrap();
+            send(2, second, "b").unwrap();
+
+            // The leader restarted with the first record alone.
+            let answer = send(1, second, "b");
+            if mark == 3 {
+                let refusal = answer.expect_err(&context).1;
+                assert!(refusal.contains("acknowledged"), "{context}: {refusal}");
+                assert_eq!(served_values(&follower), ["shared", "a", "b"], "{context}");
+                continue;
+            }
+            assert_eq!(answer.unwrap().local_committed_offset, 2, "{context}");
+            floor.advance_to(2);
+            assert_eq!(served_values(&follower), ["shared", "b"], "{context}");
+            assert_eq!(send(2, PRODUCER, "a").unwrap().local_committed_offset, 3);
+            floor.advance_to(3);
+            assert_eq!(served_values(&follower), ["shared", "b", "a"], "{context}");
+        }
+    }
+}
+
 /// Review of #937: a retried member that spans records the follower holds
 /// byte for byte, below its mark, ahead of a record it disputes above the
 /// mark. The conflict starts at the disputed record, not at the member's
