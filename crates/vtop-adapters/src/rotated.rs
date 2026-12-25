@@ -382,19 +382,22 @@ fn search(
     start: u64,
     tail: Option<&Tail>,
 ) -> Option<(PathBuf, std::fs::File)> {
-    named(path, patterns, inode)
-        .ok()?
-        .into_iter()
-        .find_map(|candidate| {
-            let file = continuity::open_regular(&candidate).ok()?;
-            proves(&file, inode, content, size_when_read, start, tail).then_some((candidate, file))
-        })
+    let (names, _) = named(path, patterns, inode);
+    names.into_iter().find_map(|candidate| {
+        let file = continuity::open_regular(&candidate).ok()?;
+        proves(&file, inode, content, size_when_read, start, tail).then_some((candidate, file))
+    })
 }
 
 /// Where the file `inode` that was read at `path` may be now: the names in its
 /// directory and those the source's `patterns` match that are regular files of
-/// that inode. An error when the directory cannot be looked at.
-pub(crate) fn named(path: &str, patterns: &[String], inode: u64) -> std::io::Result<Vec<PathBuf>> {
+/// that inode. With an error the directory could not be looked through, and the
+/// file can be there under a name that is not among them.
+pub(crate) fn named(
+    path: &str,
+    patterns: &[String],
+    inode: u64,
+) -> (Vec<PathBuf>, Option<std::io::Error>) {
     Names::default().of(path, patterns, inode)
 }
 
@@ -406,6 +409,9 @@ pub(crate) struct Names {
     /// By device and inode.
     dirs: HashMap<PathBuf, HashMap<(u64, u64), Vec<PathBuf>>>,
     matched: Option<HashMap<(u64, u64), Vec<PathBuf>>>,
+    /// Why the directory asked about last could not be listed to its end.
+    #[cfg(unix)]
+    unlisted: Option<std::io::Error>,
 }
 
 impl Names {
@@ -419,7 +425,7 @@ impl Names {
         path: &str,
         patterns: &[String],
         inode: u64,
-    ) -> std::io::Result<Vec<PathBuf>> {
+    ) -> (Vec<PathBuf>, Option<std::io::Error>) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -429,14 +435,24 @@ impl Names {
                 .filter(|dir| !dir.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             // Inode numbers are per filesystem, and a rename never crosses one.
-            let dev = std::fs::metadata(dir)?.dev();
-            Ok(self.candidates(dir, patterns, inode, dev))
+            let dev = match std::fs::metadata(dir) {
+                Ok(md) => md.dev(),
+                Err(error) => return (Vec::new(), Some(error)),
+            };
+            let names = self.candidates(dir, patterns, inode, dev);
+            let unlisted = self.unlisted.take().map(|error| {
+                // Not kept: the next question is to hear of it too.
+                self.dirs.remove(dir);
+                let why = format!("{} cannot be listed: {error}", dir.display());
+                std::io::Error::new(error.kind(), why)
+            });
+            (names, unlisted)
         }
         // Without inode numbers nothing can be the file.
         #[cfg(not(unix))]
         {
             let _ = (path, patterns, inode);
-            Ok(Vec::new())
+            (Vec::new(), None)
         }
     }
 
@@ -461,12 +477,18 @@ impl Names {
         use std::os::unix::fs::MetadataExt;
         if !self.dirs.contains_key(dir) {
             let mut listed: HashMap<_, Vec<PathBuf>> = HashMap::new();
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.take(MAX_SCAN).flatten() {
-                    if let Some(md) = entry.metadata().ok().filter(std::fs::Metadata::is_file) {
-                        let of = listed.entry((md.dev(), md.ino())).or_default();
-                        of.push(entry.path());
+            let entries = std::fs::read_dir(dir).map_err(|error| self.unlisted = Some(error));
+            for entry in entries.into_iter().flatten().take(MAX_SCAN) {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        self.unlisted = Some(error);
+                        continue;
                     }
+                };
+                if let Some(md) = entry.metadata().ok().filter(std::fs::Metadata::is_file) {
+                    let of = listed.entry((md.dev(), md.ino())).or_default();
+                    of.push(entry.path());
                 }
             }
             self.dirs.insert(dir.to_owned(), listed);
