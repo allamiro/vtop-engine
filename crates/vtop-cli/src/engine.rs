@@ -6355,7 +6355,7 @@ impl Engine {
         if let Some(kafka) = adapter.as_any_mut().downcast_mut::<KafkaSource>() {
             refused.extend(kafka.take_refused_cuts());
         }
-        let mut gone: Vec<(String, Option<i32>, u64, u64, String)> = refused
+        let mut refused: Vec<(String, Option<i32>, u64, u64, String, bool)> = refused
             .into_iter()
             .map(|cut| {
                 (
@@ -6364,6 +6364,7 @@ impl Engine {
                     cut.start,
                     cut.end,
                     cut.reason.to_owned(),
+                    cut.gone,
                 )
             })
             .collect();
@@ -6376,16 +6377,17 @@ impl Engine {
             };
             let from = u64::try_from(start_position(&start)).unwrap_or_default();
             let to = u64::try_from(end).unwrap_or_default();
-            gone.push((
+            refused.push((
                 source,
                 crate::rebuild::partition_of(&start),
                 from,
                 to,
                 "the source read past the recorded end".to_owned(),
+                false,
             ));
         }
         self.forget_replaced_windows(&*adapter);
-        for (source, partition, start, end, why) in gone {
+        for (source, partition, start, end, why, gone) in refused {
             for buf in self.pending.values_mut() {
                 // A topic's partitions are buffered apart and can rebuild
                 // windows over the same offsets: release only this one's.
@@ -6405,7 +6407,7 @@ impl Engine {
                 let suppressed = self.key_notices.admit("replay_bound_refused", &source);
                 crate::rebuild::note_refused(
                     &window,
-                    &why,
+                    (&why, gone),
                     [tenant.as_str(), source_type.as_str(), format],
                     suppressed,
                 );

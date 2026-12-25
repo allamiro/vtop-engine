@@ -472,6 +472,7 @@ impl SyslogSpoolSource {
                     start,
                     end,
                     reason,
+                    gone: false,
                 });
                 false
             }

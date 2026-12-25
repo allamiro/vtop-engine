@@ -348,7 +348,9 @@ manifested and never verified, and will never be archived.
 `vtop_retention_lost_records_total`, moved to the oldest offset still on the
 broker, and logged a WARN naming the topic and partition (*retention removed
 records this source had not read*). It cannot recover them. See
-[retention loss](../../observability/README.md#retention-loss).
+[retention loss](../../observability/README.md#retention-loss). A partition whose
+leader does not answer cannot be checked: the WARN *it is not known whether
+retention has removed unread records* names the broker.
 
 **What to check.** The WARN line for the topic, partition and offsets; the
 consumer lag against the topic's `retention.ms` (`VtopSourceLagGrowing`); why
@@ -708,7 +710,8 @@ the log:
   short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
   that may not describe the topic; a WARN line `could not ask the broker for topic
   ids` says so when the request fails). The engine keeps its position. If the new log is shorter
-  than that, Kafka answers out of range and `auto_offset_reset` applies. If it is
+  than that, Kafka answers out of range, and the engine reads the log from its start
+  (releases up to v0.12.13 with `latest`: from its end). If it is
   as long or longer, **the records below the position are skipped without an
   error**.
 
