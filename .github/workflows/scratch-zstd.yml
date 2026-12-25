@@ -1,7 +1,7 @@
 name: scratch kafka zstd
 on:
   push:
-    branches: [scratch/kafka-zstd]
+    branches: [scratch/kafka-zstd-2]
 permissions:
   contents: read
 env:
@@ -35,11 +35,11 @@ jobs:
         run: |
           cargo fmt --all --check
           scripts/check-naming.sh
-          cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+          cargo clippy -p vtop-adapters -p vtop-cli --features vtop-adapters/kafka --all-targets --locked -- -D warnings
       - name: unit test
         run: |
           set -o pipefail
-          if cargo test -p vtop-adapters --lib --locked every_kafka_codec_is_built_in 2>&1 | tee unit.log; then ok=1; else ok=0; fi
+          if cargo test -p vtop-adapters --features kafka --lib --locked every_kafka_codec_is_built_in 2>&1 | tee unit.log; then ok=1; else ok=0; fi
           grep -q 'every_kafka_codec_is_built_in' unit.log
           if [ -n "${{ matrix.without }}" ]; then [ $ok = 0 ] && grep -q 'zstd: \[' unit.log; else [ $ok = 1 ]; fi
       - run: |
