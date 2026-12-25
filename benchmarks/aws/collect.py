@@ -159,8 +159,9 @@ def read_run(directory: str, run: str) -> list[str]:
             return [f"{run}: {handle.readline().strip()}"]
     runner = os.path.join(kit.BENCH, f"{kind}_compare", "run.py")
     checked = subprocess.run([sys.executable, runner, "--check", path], capture_output=True, text=True)
-    lines = [f"{run}: {(checked.stdout + checked.stderr).strip().splitlines()[0]}" + (
-        "" if checked.returncode == 0 else f" {NOT_COMPLETE}")]
+    first, *more = (checked.stdout + checked.stderr).strip().splitlines()
+    lines = [f"{run}: {first}" + ("" if checked.returncode == 0 else f" {NOT_COMPLETE}")]
+    lines += [f"{run}: {line}" for line in more if line.startswith("problem:")][:10]
     rows = kit.read_rows(table_of(directory, run))
     states: dict[str, int] = {}
     for row in rows:
@@ -221,8 +222,8 @@ def verify(listing_path: str, directory: str) -> int:
     return 0
 
 
-SUMS = ("kills_planned", "kills", "gaps", "duplicates", "torn_objects", "orphan_objects", "unexpected",
-        "corrupted_objects", "corrupted_read_back", "corrupted_noticed", "corrupted_committed_past")
+SUMS = ("kills_planned", "kills", "memory_kills", "gaps", "duplicates", "torn_objects", "orphan_objects", "unexpected",
+        "unnamed_only", "corrupted_objects", "corrupted_read_back", "corrupted_noticed", "corrupted_committed_past")
 MEDIANS = ("window_seconds", "lines_per_sec", "records_per_sec", "mib_per_sec", "cpu_seconds_per_gib",
            "peak_rss_sampled_bytes", "put_per_gib", "get_per_gib", "head_per_gib", "objects",
            "seconds_to_first_object_after_restart", "visible_p50_ms", "visible_p99_ms")

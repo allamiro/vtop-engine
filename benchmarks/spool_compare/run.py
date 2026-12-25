@@ -56,6 +56,7 @@ from compare_common import (  # noqa: E402
     kills,
     lab,
     registry,
+    row_evidence,
     runner,
     schema,
     store,
@@ -178,7 +179,7 @@ def require_config(system: str, profile: str, cell: str = "") -> str:
 # ---------------------------------------------------------------- the lab
 
 
-class Lab:
+class Lab(lab.ToolLives):
     """One Compose project: the store, the generator, one tool, and in crash cells the tap."""
 
     def __init__(self, project: str, system: str, config: str, *, vtop_image: str, tap: bool, logs: str,
@@ -280,6 +281,7 @@ class Lab:
 
     def stop_tool(self) -> None:
         self.compose("stop", "-t", "30", self.system)
+        self.end_of_life()  # a restart forgets how this life ended
 
     def restart_tool(self) -> float:
         self.compose("start", self.system)
@@ -426,7 +428,9 @@ class Runner:
                                 "seed": int(p.get("seed", 748)), "tag": self.tag,
                                 "line_bytes": int(p.get("line_bytes", 200)),
                                 "rotate_bytes": int(p.get("rotate_bytes", 64 * 2**20))})
-            return self._cell(item, tool, logs)
+            out = self._cell(item, tool, logs)
+            out["note"] = "; ".join(filter(None, (out.get("note"), tool.exit_note())))
+            return {**out, "memory_kills": tool.memory_kills}
         except runner.ToolFailed as exc:
             raise runner.ToolFailed(f"{exc} ({lab.exit_note(tool.container())})") from exc
         finally:
@@ -536,6 +540,7 @@ class Runner:
                     fired += 1
                     last = lab.last_log_line(container)
                     _until(lambda: not tool.running(), 30)
+                    tool.end_of_life()
                     if kind in ("K1", "K2"):
                         # The restarted life counts its PUTs from zero, and its trigger is armed before it starts.
                         tool.tap_ctl("/reset", {})
@@ -574,18 +579,26 @@ class Runner:
         state = tool.gen("/state")
         expected = range(0, int(state["next_seq"]))
         snap = tool.snapshot(prefix, tempfile.mkdtemp(prefix="snap-", dir=logs))
-        result = checker.check(snap, expected, self.tag,
-                               is_metadata=lambda key: key.endswith((".manifest.json", ".receipt.json")))
+        result = checker.check(snap, expected, self.tag, is_metadata=is_metadata)
+        kept = row_evidence.write_ids(
+            logs, snap, result, tag=self.tag, is_metadata=is_metadata, manifests=item.system == "vtop", prefix=prefix,
+            moments=self.kill_log.moments)
+        self.kill_log.before("records_archived_before", kept.archived)
+        cut = row_evidence.write_lists(logs, self.tag, result)
         out.update({"records_expected": result.expected, "records_present": result.present_unique,
                     "gaps": result.gaps, "duplicates": result.duplicates, "torn_objects": result.torn_objects,
-                    "orphan_objects": result.orphan_objects, "unexpected": result.unexpected})
+                    "orphan_objects": result.orphan_objects, "unexpected": result.unexpected, **kept.columns})
         if item.cell in ("crash-K4-rotation", "down-while-rotating"):
             out["rotations"] = len(state.get("rotations", []))
+        if cut or kept.note:
+            out["note"] = "; ".join(filter(None, (out.get("note"), cut, kept.note)))
         if self.kill_log.lives:
             out["seconds_to_first_object_after_restart"] = self.kill_log.first_object(entries)
-        if item.cell == "smoke" and (result.gaps or result.duplicates or result.torn_objects or result.unexpected):
+        if item.cell == "smoke" and (result.gaps or result.duplicates or result.torn_objects or result.unexpected
+                                     or kept.unnamed_only):
             raise runner.ToolFailed(f"smoke: {result.gaps} gaps, {result.duplicates} duplicates, "
-                                    f"{result.torn_objects} torn, {result.unexpected} unexpected; the tool is not "
+                                    f"{result.torn_objects} torn, {result.unexpected} unexpected, "
+                                    f"{kept.unnamed_only or 0} only in unnamed objects; the tool is not "
                                     "timed (sample gaps: " + ",".join(map(str, result.gap_sample[:5])) + ")")
         line_bytes = int(p.get("line_bytes", 200)) + 1
         if item.cell == "drain":
@@ -628,6 +641,11 @@ class Runner:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))
         return out
+
+
+def is_metadata(key: str) -> bool:
+    """VTOP's manifest and receipt objects: written beside each batch, never lines."""
+    return key.endswith((".manifest.json", ".receipt.json"))
 
 
 def usage_end(started: float, window: float, ended: float, interval: float) -> float:
@@ -750,6 +768,7 @@ def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image:
     facts.update({
         "host_class": plan["host_class"],
         "vtop_commit": environment.engine_commit(),
+        "vtop_release": environment.engine_release(),
         "vtop_engine_tree": lab.engine_tree(),
         "tool_limits": f"{args.tool_cpus} CPUs, {args.tool_memory}, no swap",
         "images": images,
@@ -765,6 +784,7 @@ def check(run_dir: str) -> int:
         env = schema.read_environment(run_dir)
         rows = schema.read_rows(os.path.join(run_dir, "spool.csv"), KIND)
         problems = schema.check_rows(rows, KIND, env)
+        problems += row_evidence.problems(run_dir, rows, KIND.key, env)
         extra, missing = schema.check_completeness(rows, KIND, env["plan"])
     except schema.RunRefused as exc:
         print(f"check refused: {exc}", file=sys.stderr)
@@ -906,7 +926,8 @@ def main(argv: list[str] | None = None) -> int:
         os.makedirs(run_dir)
         env = environment.new_environment(KIND.name, run_id, plan, comparable, configs, telemetry={
             s: TELEMETRY[s] for s in plan["systems"]}, private=args.private,
-            extra={"durability": durability, "deviations": DEVIATIONS, "commands": [command], **kills.RECORDED})
+            extra={"durability": durability, "deviations": DEVIATIONS, "commands": [command], **kills.RECORDED,
+                   **row_evidence.RECORDED})
         environment.save(run_dir, env)
     driver = Runner(args, env, run_dir, vtop_image)
     outcome = runner.run_plan(run_dir, KIND, env, driver.describe, driver.execute,

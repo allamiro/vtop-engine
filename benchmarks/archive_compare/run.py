@@ -34,6 +34,7 @@ import argparse
 import concurrent.futures
 import copy
 import csv
+import functools
 import json
 import os
 import re
@@ -63,6 +64,7 @@ from compare_common import (  # noqa: E402
     kills,
     lab,
     registry,
+    row_evidence,
     runner,
     schema,
     store,
@@ -158,7 +160,7 @@ def extra_config_hashes(systems: list[str]) -> dict[str, dict[str, str]]:
 # ---------------------------------------------------------------- the lab
 
 
-class Lab:
+class Lab(lab.ToolLives):
     """One Compose project: the source, the store, the offset sampler, one tool, and in some cells the tap."""
 
     def __init__(self, project: str, system: str, config: str, *, cell: str, vtop_image: str, tap: bool, logs: str,
@@ -176,7 +178,6 @@ class Lab:
                     "PARTITIONS": str(partitions), "STORE_ALIAS": "minio-real" if tap else "minio",
                     "DOCKER_SOCKET": "/var/run/docker.sock", "HARNESS_IMAGE": lab.HARNESS_IMAGE,
                     "FAULT_ARGS": fault_args, **(tool_env or {})}
-        self.memory_kills = 0  # lives of the tool that the kernel ended for memory, as far as they were looked at
         self.env.update({k: v for k, v in (("KAFKA_CPUS", os.environ.get("VTOP_SOURCE_CPUS")),
                                            ("KAFKA_MEMORY", os.environ.get("VTOP_SOURCE_MEMORY"))) if v})
         self.profiles = ["--profile", self.service] + (["--profile", "tap"] if tap else [])
@@ -358,22 +359,6 @@ class Lab:
     def running(self) -> bool:
         name = self.container()
         return bool(name) and bool(lab.container_exit(name)["running"])
-
-    def end_of_life(self) -> dict[str, Any]:
-        """How the tool's present life stands or ended. A restart forgets it, so a kill cell asks before each."""
-        state = lab.container_exit(self.container())
-        if not isinstance(state.get("oom_killed"), bool):
-            raise RuntimeError("missing container OOMKilled status")
-        self.memory_kills += state["oom_killed"]
-        return state
-
-    def exit_note(self) -> str:
-        """The tool's state at the end of the run, for the row's note; '' when there is no container to ask."""
-        if not self.container():
-            return ""
-        state = self.end_of_life()
-        memory = f"killed for memory {self.memory_kills}x" if self.memory_kills else "never killed for memory"
-        return f"tool at the end: {'running' if state['running'] else 'exit code ' + str(state['exit_code'])}, {memory}"
 
     def copy_out(self, path: str, target: str) -> None:
         """A directory of the tool's container, running or not, copied into the existing directory `target`."""
@@ -608,7 +593,7 @@ class Runner:
         self.tag = lab.run_tag(env["run_id"])
         self.new_tag = lab.run_tag(f"{env['run_id']}/again")  # the records of a topic made again (`recreated-topic`)
         self.index = 0
-        self.kill_log = kills.KillLog(os.path.join(run_dir, "kills.csv"), env["run_id"])
+        self.kill_log = kills.KillLog(os.path.join(run_dir, "kills.csv"), env["run_id"], source="kafka")
 
     def describe(self, item: plans.Planned) -> dict[str, str]:
         if item.system in CONTROLS:
@@ -666,7 +651,8 @@ class Runner:
         try:
             tool.up_base()
             out = self._cell(item, tool, logs)
-            return {**out, "note": _with(out.get("note"), tool.exit_note())}
+            note = _with(out.get("note"), tool.exit_note())  # it looks at the last life, so it goes first
+            return {**out, "note": note, "memory_kills": tool.memory_kills}
         except (runner.ToolFailed, runner.CellRefused) as exc:
             raise type(exc)(_with(str(exc), _state_of(tool))) from exc
         finally:
@@ -786,9 +772,11 @@ class Runner:
             unit = store.requests_by_method(idle_before, tool.request_counts())
             harness_requests = {method: unit[method] * tool.polls for method in unit}
         snap = tool.snapshot(tempfile.mkdtemp(prefix="snap-", dir=logs))
+        kept = functools.partial(self._keep, logs, out, manifests=item.system == "vtop")
         if item.cell == "store-outage":
             named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
             result = check_bucket.check(named, total, self.tag)
+            cut = kept(snap, result, self.tag, named_only=item.system == "vtop")
             met = self._outages(tool, logs)
             reason = outage.not_reached(item.system, met, result.gaps)
             if reason:
@@ -804,11 +792,15 @@ class Runner:
                 snap = tool.snapshot(tempfile.mkdtemp(prefix="snap-", dir=logs))
                 named, loose = check_bucket.finished(snap, manifests=item.system == "vtop")
             result, old = check_bucket.check_again(named, again.records, self.new_tag, records, self.tag)
+            cut = kept(snap, result, self.new_tag, named_only=item.system == "vtop", ignore=(self.tag,))
             unnamed = check_bucket.only_in(loose, result.missing, self.new_tag)
             under = recreated.below(result.missing, producer.layout(again.records, partitions), again.old_ends)
             out["note"] = recreated.note(again, under, old.gaps, unnamed)
         else:
             result = check_bucket.check(snap, total, self.tag)
+            cut = kept(snap, result, self.tag)
+        if cut:
+            out["note"] = _with(out.get("note"), cut)
         evidence.write_missing(logs, self.new_tag if again else self.tag, result.missing)
         if keeper:
             keeper.finish(snap, self.tag, bool(result.gaps))
@@ -818,13 +810,18 @@ class Runner:
         if self.kill_log.lives:
             out["seconds_to_first_object_after_restart"] = self.kill_log.first_object(entries)
         timeline = tool.timeline()
+        self.kill_log.before("records_committed_before", [
+            sum(min(timeline.committed(part, at), end) for part, end in enumerate(ends))
+            for at in self.kill_log.moments])
         if item.cell == "smoke":
             exact, same_json, wrong = check_bucket.verify_records(snap, seed, self.tag, size, partitions)
             out["note"] = f"{exact} records byte-exact, {same_json} equal as JSON only"
-            if wrong or result.gaps or result.duplicates or result.torn_objects or result.unexpected:
+            if (wrong or result.gaps or result.duplicates or result.torn_objects or result.unexpected
+                    or out["unnamed_only"]):
                 raise runner.ToolFailed(
                     f"smoke: {result.gaps} gaps, {result.duplicates} duplicates, {result.torn_objects} torn, "
-                    f"{result.unexpected} unexpected, {len(wrong)} records that differ from the seeded one; the "
+                    f"{result.unexpected} unexpected, {out['unnamed_only'] or 0} only in unnamed objects, "
+                    f"{len(wrong)} records that differ from the seeded one; the "
                     "tool is not timed (sample gaps: " + ",".join(map(str, result.gap_sample[:5])) + ")")
         if item.cell == "drain" or live_cell:
             sizes = result.object_sizes or [0]
@@ -886,6 +883,17 @@ class Runner:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))
         return out
+
+    def _keep(self, logs: str, out: dict[str, Any], snap: checker.Snapshot, result: checker.Result, tag: str, *,
+              manifests: bool, named_only: bool = False, ignore: tuple[str, ...] = ()) -> str:
+        """Write what the row can be counted again from (`compare_common.row_evidence`), before anything can refuse
+        the row; returns what the note has to say of a list that was cut and of records that nothing names."""
+        kept = row_evidence.write_ids(
+            logs, snap, result, tag=tag, is_metadata=check_bucket.is_metadata, is_orphan=check_bucket.is_orphan,
+            manifests=manifests, named_only=named_only, ignore=ignore, moments=self.kill_log.moments)
+        out.update(kept.columns)
+        self.kill_log.before("records_archived_before", kept.archived)
+        return "; ".join(filter(None, (row_evidence.write_lists(logs, tag, result), kept.note)))
 
     def _offer_live(self, tool: Lab, p: dict[str, Any], seed: int, size: int,
                     partitions: int) -> tuple[list[tuple[int, int, int, float]], float]:
@@ -1030,7 +1038,7 @@ class Runner:
             self.kill_log.add(item, point, kind, killed_at, delay, starting, life, last)
         if fired == 0:
             raise runner.ToolFailed(f"no {kind} kill fired: the tool went idle before the first trigger")
-        out["kills"] = fired
+        out["kills"], out["kills_planned"] = fired, len(points)
         if fired < len(points):
             out["note"] = (f"{fired} of {len(points)} planned kills: the tool went idle before the next "
                            "trigger, so this run is not comparable with runs that took every kill")
@@ -1091,6 +1099,7 @@ def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image:
     facts.update({
         "host_class": plan["host_class"],
         "vtop_commit": environment.engine_commit(),
+        "vtop_release": environment.engine_release(),
         "vtop_engine_tree": lab.engine_tree(),
         "tool_limits": f"{args.tool_cpus} CPUs, {args.tool_memory}, no swap",
         "source_limits": f"{os.environ.get('VTOP_SOURCE_CPUS', SOURCE_CPUS)} CPUs, "
@@ -1111,6 +1120,7 @@ def check(run_dir: str) -> int:
         env = schema.read_environment(run_dir)
         rows = schema.read_rows(os.path.join(run_dir, f"{KIND.name}.csv"), KIND)
         problems = schema.check_rows(rows, KIND, env)
+        problems += row_evidence.problems(run_dir, rows, KIND.key, env)
         extra, missing = schema.check_completeness(rows, KIND, env["plan"])
     except schema.RunRefused as exc:
         print(f"check refused: {exc}", file=sys.stderr)
@@ -1271,7 +1281,8 @@ def main(argv: list[str] | None = None) -> int:
         os.makedirs(run_dir)
         env = environment.new_environment(KIND.name, run_id, plan, comparable, configs, telemetry={
             s: TOOLS[s]["telemetry"] for s in plan["systems"]}, private=args.private,
-            extra={"deviations": DEVIATIONS, "commands": [command], **kills.RECORDED})
+            extra={"deviations": DEVIATIONS, "commands": [command], **kills.RECORDED,
+                   **row_evidence.RECORDED})
         environment.save(run_dir, env)
     driver = Runner(args, env, run_dir, vtop_image)
     outcome = runner.run_plan(run_dir, KIND, env, driver.describe, driver.execute,

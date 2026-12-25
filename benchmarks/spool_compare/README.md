@@ -158,15 +158,24 @@ on to its next stage only after a 0 stops at a live round that measured nothing.
 `results/<run-id>/spool.csv` (one row per system, profile, cell, variant and repetition; the columns are
 `compare_common.schema`'s plus [`kind.py`](kind.py)'s), `kills.csv` (one row per kill: kind, trigger, the
 Nth PUT or the seeded time, kill and restart times, the seconds from that restart to the first object the
-tool wrote before the next kill, or that there was none, and the tool's last log line; the CSV's
+tool wrote before the next kill, or that there was none, the tool's last log line, the row's `source` and
+`rotation`, and `records_archived_before`: how many lines were archived when the kill came, 0 included; the CSV's
 `seconds_to_first_object_after_restart` is the median over the run's restarts, one with no object counted as
 the longest), `environment.json` (host,
 Docker VM, limits, image digests, every configuration verbatim with its sha256, the telemetry statement
 and the durability settings of each tool (`durability`, e.g. Fluent Bit's `storage.type` and `db.sync`),
 the plan, the command that started the run and one more per resume (`commands`; a path outside the repository keeps
 only its last part), the deviations), and `logs/<key>/` (the tool's log, the tap trace in K1 and K2, the
-generator's state, the bucket snapshot the checker read; the hosted workflow uploads the snapshots on their own, and
+generator's state, the bucket snapshot the checker read,
+[what is kept of it](../archive_compare/README.md#what-is-kept-of-the-bucket) and the list of missing and repeated
+lines; the hosted workflow uploads the snapshots on their own, and
 only when the job failed).
+
+Every row's `note` ends with how the tool's container was at the end, and says whether the kernel killed it for memory;
+`memory_kills` holds how often. A tool killed for memory did not get a fair run at that limit, and the row says so.
+`unnamed_only` counts VTOP's lines whose only copies lie in objects that no manifest names. VTOP does not hold those for
+archived, so more than 0 is a loss even where `gaps` is 0. `gaps` and `duplicates` take every object, as for the other
+tools and as in every table before.
 
 ## Deviations (rule 15), recorded in every run's `environment.json`
 

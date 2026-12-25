@@ -180,7 +180,7 @@ def test_a_live_row_says_what_its_generator_really_wrote_and_was_asked_for_the_w
         monkeypatch.setattr(tool, "gen", gen)
     note = run_cell()["note"]
     assert (seconds or [float(tool.args["--seconds"])]) == [12.0]
-    wrote = re.search(r"; it wrote ([\d.]+) (lines|records)/s in the measured window$", note)
+    wrote = re.search(r"; it wrote ([\d.]+) (lines|records)/s in the measured window(;|$)", note)
     assert float(wrote[1]) == pytest.approx(97.0, abs=1.5)
 
 

@@ -25,6 +25,8 @@ import pytest
 from aws_stub import READS, Aws, error, execute
 
 from aws import collect, guard, kit, launch, rehearse, teardown, watch
+from compare_common import kinds, row_evidence
+from compare_common import plan as plans
 
 UTC = dt.timezone.utc
 KIT = kit.HERE
@@ -292,6 +294,13 @@ def test_a_remote_that_does_not_answer_is_not_a_missing_tag(releases, monkeypatc
         kit.released_commit("v1.2.3")
 
 
+def a_plan(kind, name, repetitions=2):
+    cell = {"cell": "drain", "repetitions": repetitions, "minutes_per_run": 1,
+            "variants": [{"record_size": 200, "source": "file", "rotation": "none"}]}
+    return json.dumps({"kind": kind, "plans": {name: {"systems": ["vtop"], "profiles": {"vtop": ["strong"]},
+                                                      "cells": [cell]}}})
+
+
 @pytest.fixture
 def clone(tmp_path, monkeypatch):
     """A checkout with a release that has no kit, a main that has it, and a commit on no branch of the remote."""
@@ -315,8 +324,8 @@ def clone(tmp_path, monkeypatch):
     git("init", "-q")
     commit("release")
     commit("main", **{"benchmarks/aws/queue.sh": "", "benchmarks/aws/rounds/r.json": "{}",
-                      "benchmarks/spool_compare/plans.json": '{"plans": {"p1": {}}}',
-                      "benchmarks/archive_compare/plans.json": '{"plans": {"smoke": {}}}'})
+                      "benchmarks/spool_compare/plans.json": a_plan("spool", "p1"),
+                      "benchmarks/archive_compare/plans.json": a_plan("archive", "smoke")})
     git("update-ref", "refs/remotes/origin/main", "HEAD")
     commit("own work")
     monkeypatch.setattr(kit, "REPO", str(repo))
@@ -345,6 +354,16 @@ def test_a_plan_that_is_not_at_the_harness_commit_is_refused(clone):
         kit.check_plans(a_round(name="other"), commit)
 
 
+def test_plans_that_differ_from_the_harness_in_their_rows_are_refused(clone):
+    """The evidence of every row is in the round's cost, so the cost has to be that of the rows that run."""
+    repo, commits = clone
+    data = a_round(stages=a_stage())
+    assert kit.evidence_rows(data) == kit.evidence_rows(data, commits["main"]) == 4      # the gate's two are paid too
+    (repo / "benchmarks/spool_compare/plans.json").write_text(a_plan("spool", "p1", repetitions=3))
+    with pytest.raises(guard.Refused, match="the plans here give 5 rows and those of .* give 4"):
+        kit.check_plans(data, commits["main"])
+
+
 # ---------------------------------------------------------------- the printed scripts
 
 
@@ -371,13 +390,20 @@ def launch_script(capsys, *extra, name="january-a1", figures=None):
                    "--print-script", *(figures or money()), *extra)
 
 
+def cost(name, hours=None):
+    """What a committed round costs at most: each hour of a c6i.4xlarge with its disks, a quarter more, the extras."""
+    data = kit.committed_round(name)
+    assert data["instance_type"] == "c6i.4xlarge" and data["root_gib"] + data["data_gib"] == 230
+    return ((hours or data["hours"]) + 0.25) * 0.7102 + data["extras_usd"] + guard.evidence_usd(kit.evidence_rows(data))
+
+
 def launch_id(script):
     return re.search(r"--launch (\d{8}t\d{4}z)", script).group(1)
 
 
 def test_dry_run_prints_the_money_and_makes_no_aws_call(known_release, capsys):
     out = json.loads(printed(capsys, launch.main, "--round", "january-a1", "--tag", "v0.12.11", "--dry-run", *money()))
-    assert out["money"]["this_host_worst"] == pytest.approx(14.31, abs=0.01)
+    assert out["money"]["this_host_worst"] == pytest.approx(cost("january-a1"), abs=0.01) and cost("january-a1") > 10
     assert out["on_host_deadline_hours"] == 17
     assert "live hosts" in out["not_checked_here"]
 
@@ -629,7 +655,7 @@ def test_a_host_that_ended_out_of_sight_is_counted_from_the_ledger(known_release
     aws = Aws()
     ended_unseen(aws, capsys, monkeypatch)
     result = execute(launch_script(capsys, "--dry-run"), aws, monkeypatch)
-    assert result["money"]["not_yet_billed"] == pytest.approx(17.25 * 0.7102 + 1, abs=0.02)
+    assert result["money"]["not_yet_billed"] == pytest.approx(cost("january-a2", 17), abs=0.02)
     assert not aws.records()[0]["ended"]                                # a dry run writes nothing
     full = launch_script(capsys, figures=money(month="50"))
     result = execute(full, aws, monkeypatch)
@@ -641,7 +667,7 @@ def test_what_the_operator_counts_and_what_the_kit_counts_are_added(known_releas
     aws = Aws()
     ended_unseen(aws, capsys, monkeypatch)
     result = execute(launch_script(capsys, "--dry-run", figures=money(unbilled="14.31")), aws, monkeypatch)
-    assert result["money"]["not_yet_billed"] == pytest.approx(14.31 + 17.25 * 0.7102 + 1, abs=0.02)
+    assert result["money"]["not_yet_billed"] == pytest.approx(14.31 + cost("january-a2", 17), abs=0.02)
 
 
 def test_a_ledger_that_is_missing_or_cannot_be_read_or_written_refuses(known_release, capsys, monkeypatch):
@@ -682,7 +708,7 @@ def test_an_emptied_ledger_is_not_one_without_hosts(known_release, capsys, monke
     del aws.buckets[aws.ledger]["ledger.json"]
     execute(printed(capsys, rehearse.main, *money(), "--new-ledger"), aws, monkeypatch)
     told = execute(launch_script(capsys, "--dry-run"), aws, monkeypatch)
-    assert told["money"]["not_yet_billed"] == pytest.approx(17.25 * 0.7102 + 1, abs=0.02)
+    assert told["money"]["not_yet_billed"] == pytest.approx(cost("january-a2", 17), abs=0.02)
 
 
 def in_ledger(aws, ended_hours_ago, hours=18, **changes):
@@ -867,7 +893,8 @@ def test_a_host_that_ec2_does_not_list_yet_counts_in_full(known_release, capsys,
     execute(launch_script(capsys, name="january-a2"), aws, monkeypatch)
     aws.forget(aws.hosts[0])
     result = execute(launch_script(capsys, "--dry-run"), aws, monkeypatch)
-    assert result["money"]["not_yet_billed"] == pytest.approx(11.83, abs=0.02) and not aws.records()[0]["ended"]
+    assert result["money"]["not_yet_billed"] == pytest.approx(cost("january-a2"), abs=0.02)
+    assert not aws.records()[0]["ended"]
 
 
 @pytest.mark.parametrize("refusal", ["InsufficientInstanceCapacity", "VcpuLimitExceeded"])   # a 500, and a 400
@@ -893,7 +920,7 @@ def test_a_fault_at_aws_that_leaves_open_whether_a_host_started_is_no_zero(known
         execute(launch_script(capsys, name="january-a2"), aws, monkeypatch)
     aws.fail.clear()
     told = execute(launch_script(capsys, "--dry-run"), aws, monkeypatch)
-    assert told["money"]["not_yet_billed"] == pytest.approx(11.83, abs=0.02)
+    assert told["money"]["not_yet_billed"] == pytest.approx(cost("january-a2"), abs=0.02)
 
 
 def test_a_second_host_for_the_same_round_and_an_old_script_are_refused(known_release, capsys, monkeypatch):
@@ -1249,7 +1276,7 @@ def test_the_rehearsal_boots_the_same_failsafe_lines_and_judges_reason_and_time(
 # ---------------------------------------------------------------- the queue, for real
 
 RUN_PY = r'''
-import argparse, json, os, shutil, sys
+import argparse, csv, json, os, shutil, sys
 parser = argparse.ArgumentParser()
 for name in ("--plan", "--host-class", "--tools", "--run-id", "--resume", "--budget-minutes"):
     parser.add_argument(name)
@@ -1264,15 +1291,32 @@ plans = json.load(open(lab + "/behave.json")).get(run, [{}])
 seen = sum(1 for line in open(lab + "/calls") if '"%s"' % run in line) - 1
 todo = plans[min(seen, len(plans) - 1)]
 target = os.path.join(here, "results", run)
-if args.run_id and not todo.get("refuse"):
-    os.makedirs(target + "/logs/snap-1")
-    open(target + "/logs/snap-1/big", "w").write("a store snapshot")
+rows = [todo.get("status", "ok")] * todo.get("rows", 1) + ["ok"] * todo.get("and_ok", 0)
+if kind in ("archive", "spool"):
+    sys.path.insert(0, os.environ["REAL_BENCHMARKS"])
+    from compare_common import checker, kinds, row_evidence
+    names = kinds.get(kind).key
+if not todo.get("refuse"):
+    os.makedirs(target + "/logs", exist_ok=True)
     open(target + "/logs/tool.log", "w").write("log")
-    open(target + "/environment.json", "w").write("{}")
-if todo.get("rows", 1) and not todo.get("refuse"):
+    open(target + "/environment.json", "w").write(json.dumps({"stored_records": 1}))
+if rows and not todo.get("refuse"):
     with open("%s/%s.csv" % (target, kind), "w") as handle:
-        handle.write("cell,status,note\n" + "smoke,%s,\n" % todo.get("status", "ok") * todo.get("rows", 1)
-                     + "smoke,ok,\n" * todo.get("and_ok", 0))
+        if kind in ("archive", "spool"):
+            table = csv.DictWriter(handle, [*names, "status", "note", "evidence_sha256"], lineterminator="\n")
+            table.writeheader()
+            for number, status in enumerate(rows, 1):
+                row = {name: "smoke" for name in names} | {"repetition": str(number), "status": status}
+                where = row_evidence.folder(target, [row[name] for name in names])
+                os.makedirs(where + "/snap-1", exist_ok=True)
+                open(where + "/snap-1/big", "w").write("a store snapshot")
+                if not todo.get("no_evidence"):
+                    snapshot = checker.Snapshot({"a.gz": b"t-0"}, {}, [])
+                    row["evidence_sha256"], *_ = row_evidence.write_ids(
+                        where, snapshot, checker.check(snapshot, [0], "t"), tag="t", is_metadata=lambda key: False)
+                table.writerow(row)
+        else:
+            handle.write("cell,status,note\n" + "".join("smoke,%s,\n" % status for status in rows))
 sys.exit(todo.get("exit", 0))
 '''
 
@@ -1330,6 +1374,7 @@ class Lab:
         command = ["bash", os.path.join(KIT, "queue.sh"), *args]
         done = subprocess.run(command, capture_output=True, text=True, timeout=90, env={
             "PATH": f"{self.path}/bin:{os.path.dirname(sys.executable)}:{os.environ['PATH']}", "LAB": str(self.path),
+            "REAL_BENCHMARKS": kit.BENCH,
             "HOME": str(self.path), "TAG": tag, "ROUND": "r", "INSTANCE": "i-1", "BUCKET": str(self.bucket),
             "VTOP_KIT_ROOT": str(self.root), "VTOP_KIT_ETC": str(self.path / "etc"), "VTOP_KIT_REPO": str(self.repo),
             "VTOP_KIT_DATA": str(self.path / "data"), "VTOP_KIT_TMP": str(self.path / "tmp"), "VTOP_KIT_TICK": "0.2",
@@ -1672,6 +1717,107 @@ def test_a_store_snapshot_is_not_uploaded_while_the_run_that_made_it_still_goes_
         assert [path.name for path in bucket.rglob("*") if path.is_file()] == ["spool.csv"]
 
 
+def snapshots(lab):
+    return sorted(str(path.relative_to(lab.repo / "benchmarks")) for path in lab.repo.rglob("snap-*"))
+
+
+def test_a_store_snapshot_goes_only_after_its_evidence_is_in_the_bucket(lab):
+    assert lab.run() == 0
+    assert snapshots(lab) == [] and "store snapshot" not in lab.status
+    run = lab.repo / "benchmarks/spool_compare/results/spool-v01211-one"
+    row, = csv.DictReader((run / "spool.csv").open())
+    kept = lab.bucket / "spool/spool-v01211-one" / os.path.relpath(
+        row_evidence.folder(str(run), [row[name] for name in kinds.get("spool").key]), run) / row_evidence.STORED
+    assert row_evidence.sha256_of(str(kept)) == row["evidence_sha256"]
+    assert row_evidence.STORED in (lab.bucket / "out/spool-v01211-one.sha256").read_text()
+
+
+def test_while_the_evidence_cannot_be_uploaded_no_snapshot_goes(lab):
+    (lab.bucket / "spool").write_text("in the way, so nothing of a spool run can be uploaded")
+    script = lab.repo / "benchmarks/archive_compare/run.py"  # with much time left the queue would keep trying
+    script.write_text(script.read_text().replace("target = os.path", """if run.endswith("-two"):
+    import time
+    open(os.environ["VTOP_KIT_ETC"] + "/deadline", "w").write(str(int(time.time()) + 900))
+target = os.path""", 1))
+    lab.run()
+    assert "the evidence is not uploaded, so the store snapshots of spool-v01211-one stay" in lab.status
+    assert any("spool-v01211-one" in path for path in snapshots(lab))
+
+
+def test_a_snapshot_that_an_earlier_upload_kept_goes_once_an_upload_worked(lab):
+    script = lab.repo / "benchmarks/spool_compare/run.py"
+    script.write_text(script.read_text().replace(
+        "target = os.path", 'open(os.environ["BUCKET"] + "/spool", "w").close()\ntarget = os.path', 1))
+    other = lab.repo / "benchmarks/archive_compare/run.py"
+    other.write_text(other.read_text().replace(
+        "target = os.path", 'way = os.environ["BUCKET"] + "/spool"\nif os.path.isfile(way): os.remove(way)\n'
+        "target = os.path", 1))
+    assert lab.run() == 0
+    assert "snapshots of spool-v01211-one stay" in lab.status and snapshots(lab) == []
+
+
+@pytest.mark.parametrize("status", ["ok", "failed"])
+def test_a_snapshot_without_evidence_is_named_and_stays(lab, status):
+    lab.behave({"spool-v01211-one": [{"status": status, "no_evidence": True}]})
+    assert lab.run() != 0
+    assert re.search(r"WARNING: spool-v01211-one: \S+/snap-1 stays, since nothing holds what was in it", lab.status)
+    assert "NO RESULT: spool-v01211-one has 1 rows and none is ok" in lab.status  # one that says ok without evidence
+    assert len(snapshots(lab)) == 1
+
+
+def test_evidence_larger_than_what_was_paid_for_is_said(lab, monkeypatch):
+    lab.run()
+    run = lab.repo / "benchmarks/spool_compare/results/spool-v01211-one"
+    where = os.path.dirname(next(iter(glob.glob(str(run / "logs/*" / row_evidence.STORED)))))
+    os.makedirs(where + "/snap-2")
+    monkeypatch.setattr(row_evidence, "SIZE_LIMIT_MIB", 0)
+    gone, said = kit.counted_snapshots(str(run / "spool.csv"))
+    assert gone == [where + "/snap-2"] and len(said) == 1 and "MiB of evidence, more than the 0 counted" in said[0]
+
+
+def test_a_gate_row_without_evidence_does_not_pass(lab):
+    lab.behave({"archive-v01211-gate": [{"no_evidence": True}]})
+    assert lab.run() != 0
+    assert "NO EVIDENCE: the row names no evidence" in lab.status and "GATE FAILED" in lab.status
+
+
+def test_evidence_of_any_size_is_uploaded_after_its_row(tmp_path):
+    where = tmp_path / "spool-v01211-one/logs/a-row"
+    where.mkdir(parents=True)
+    for name in (*row_evidence_files(), "tool.log"):
+        (where / name).write_bytes(b"x" * 3_000_000)
+    (tmp_path / "runs").write_text(f"spool|{tmp_path / 'spool-v01211-one'}\n")
+    env = {**os.environ, "VTOP_KIT_ROOT": str(tmp_path), "BUCKET": str(tmp_path / "bucket")}
+    subprocess.run([sys.executable, os.path.join(KIT, "sync.py"), "light"], env=env, check=True)
+    assert {path.name for path in (tmp_path / "bucket").rglob("*") if path.is_file()} == set(row_evidence_files())
+
+
+def row_evidence_files():
+    return row_evidence.STORED, row_evidence.LISTS
+
+
+def test_the_guard_counts_the_evidence_of_every_row(known_release, capsys, monkeypatch):
+    assert guard.EVIDENCE_MIB == row_evidence.SIZE_LIMIT_MIB
+    assert guard.evidence_usd(1024) == pytest.approx(8 * 2 * 0.113)
+    asked = ("--round", "january-a1", "--tag", "v0.12.14", "--dry-run", *money())
+    monkeypatch.setattr(kit, "evidence_rows", lambda data, commit=None: 0)
+    without = json.loads(printed(capsys, launch.main, *asked))
+    monkeypatch.setattr(kit, "evidence_rows", lambda data, commit=None: 10240)
+    counted = json.loads(printed(capsys, launch.main, *asked))
+    more = counted["money"]["this_host_worst"] - without["money"]["this_host_worst"]
+    assert more == pytest.approx(guard.evidence_usd(10240), abs=0.02) and counted["evidence_rows"] == 10240
+
+
+def test_the_rows_that_are_paid_for_are_the_rows_that_run():
+    data = {"name": "r", "gate": {"stages": [{"kind": "spool", "plan": "smoke"}, {"kind": "soak", "plan": "smoke"}]},
+            "stages": [{"kind": "archive", "plan": "jan-store-outage"}]}
+    asked = 0
+    for kind, name in (("spool", "smoke"), ("archive", "jan-store-outage")):
+        with open(os.path.join(kit.BENCH, f"{kind}_compare/plans.json")) as handle:
+            asked += len(plans.expected_keys(plans.select(json.load(handle), name), kinds.get(kind)))
+    assert kit.evidence_rows(data) == asked > 12
+
+
 def soak_round():
     return a_round(instance_type="m6i.xlarge", docker=False, release_binaries=True,
                    gate={"minutes": 45, "stages": [{"kind": "soak", "plan": "smoke"}]},
@@ -1946,21 +2092,22 @@ def test_the_listing_knows_the_cost_of_a_host_that_ec2_forgot(known_release, cap
     record, = aws.records()
     script = printed(capsys, collect.main, "list", "--round", record["round"], "--launch", record["launch"])
     host, = execute(script, aws, monkeypatch)["hosts"]
-    assert host["state"] == "no longer listed" and host["cost_usd"] == pytest.approx(17.25 * 0.7102 + 1, abs=0.02)
+    assert host["state"] == "no longer listed" and host["cost_usd"] == pytest.approx(cost("january-a2", 17), abs=0.02)
 
 
 def test_figures_count_failed_rows_and_leave_them_out_of_the_medians(tmp_path, capsys):
     with open(tmp_path / "spool.csv", "w", newline="") as handle:
         writer = csv.DictWriter(handle, ["cell", "source", "system", "profile", "status", "note", "gaps",
-                                         "lines_per_sec"])
+                                         "lines_per_sec", "memory_kills"])
         writer.writeheader()
         for status, rate in (("ok", "10"), ("ok", "30"), ("failed", "999")):
             writer.writerow({"cell": "drain", "source": "file", "system": "vtop", "profile": "strong", "status": status,
-                             "note": "" if status == "ok" else "killed", "gaps": "0", "lines_per_sec": rate})
+                             "note": "" if status == "ok" else "killed", "gaps": "0", "lines_per_sec": rate,
+                             "memory_kills": "1"})
     assert collect.main(["figures", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert "drain file vtop strong ok 2/3" in out and "lines_per_sec=20.0 (10.0-30.0)" in out
-    assert "failed: killed" in out
+    assert "failed: killed" in out and "memory_kills=1+1;" in out
     # Another table beside the run's own is not read.
     run = tmp_path / "spool-v1-x"
     run.mkdir()

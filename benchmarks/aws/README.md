@@ -160,6 +160,9 @@ A host starts only when
   that amount. The caps still hold.
 - **The most a host can cost** is its hourly price (instance, public address, disks) up to the EventBridge terminate and
   a quarter of an hour more, plus the round's `extras_usd`.
+- **The evidence of every row** is in the extras: 8 MiB a row at most, stored twice for a month and downloaded once each.
+  The dry run prints `evidence_rows` and `fixed_costs_usd`. The rows are counted from the plans, so the launch refuses
+  when the plans here and at the harness commit give another number of rows.
 - **A bill lags.** A host's cost is taken to be in the figures only for the time before 48 hours before you read them.
   Later hours are counted here, for live hosts and for hosts that ended, and are added to your `--unbilled`. A round's
   `extras_usd` are counted here until 48 hours after its teardown, since storage costs as long as it lasts.
@@ -227,7 +230,7 @@ with the on-host failsafes only. Watching right after a launch closes it.
 | `root_gib`, `data_gib` | the two gp3 disks; everything a run writes goes to the second |
 | `hours` | until the EventBridge terminate; the on-host deadline is one hour earlier |
 | `min_hours` | the shortest time that is still worth launching (`--hours`, `--fit`) |
-| `extras_usd` | the most that everything but the host can cost: storage, requests, download, transfer between regions, and CloudTrail events and their storage |
+| `extras_usd` | the most that everything but the host and the rows' evidence can cost: storage, requests, download, transfer between regions, and CloudTrail events and their storage |
 | `gate` | `minutes` since boot (60 at most) and `stages` (`kind`, `plan`, optional `tools`, by default `vtop`) that must be `ok` throughout before anything else runs |
 | `stages` | in order of value, since a round may end early |
 | `docker` | optional, default true: install Docker |
@@ -261,6 +264,8 @@ A stage:
   beside `--resume`, and exits 0 only when every expected row is there;
 - `run.py --check RUN_DIR` says in its first line whether the run is complete, and exits 0 only then. `verify` and
   `ingest.sh` call it, on a copy without store snapshots (`snap-*`);
+- its rows keep what they counted, with `compare_common/row_evidence.py` and `stored_records` in `environment.json`.
+  Then an `ok` row without good evidence does not count as `ok` here;
 - it writes `results/<run id>/<kind>.csv` with the columns `cell`, `status`, `note`, `system` and `profile`, and `source`
   when VTOP reads more than one, and an `environment.json` beside it.
 
@@ -286,11 +291,16 @@ queue stops at a gate that is not `ok`, a stage that had to pass, the deadline, 
 |---|---|
 | `out/status.txt` | one line per event; the last one says why the queue ended |
 | `out/<run id>.log`, `.tgz`, `.sha256` | per run: the harness's output, the run directory, its sums |
-| `<kind>/<run id>/...` | the run's files as they come: after every row up to 2 MB each, all of them after the stage |
+| `<kind>/<run id>/...` | the run's files as they come: after every row up to 2 MB each and the row's evidence, all of them after the stage |
 | `out/expected.json` | the runs the round should leave, for `collect.py verify` |
 | `out/host.txt`, `out/bootstrap.log`, `out/sync.log` | the host; the end of a failed first boot; failed uploads |
 
-Store snapshots are never uploaded. The bucket is private, belongs to one launch, and what is in it expires after 30
+Store snapshots are never uploaded: a round's are hundreds of gigabytes. What is kept of each is the row's
+`stored.jsonl.gz`, enough to
+[count its records again](../archive_compare/README.md#what-is-kept-of-the-bucket). The queue deletes a snapshot only
+when that file is whole, has the SHA-256 that the row names, and is in the bucket. If the upload fails, or a row has no
+such file, the snapshot stays until the host ends, and `out/status.txt` has a line with `WARNING` and the snapshot's name.
+The bucket is private, belongs to one launch, and what is in it expires after 30
 days.
 
 ## What the account needs

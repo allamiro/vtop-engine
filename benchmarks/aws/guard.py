@@ -33,6 +33,11 @@ GP3_GIB_MONTH = 0.08
 HOURS_PER_MONTH = 730
 # The schedule may fire a little late, and a host takes some minutes to stop.
 TERMINATE_SLACK_HOURS = 0.25
+# What is kept of a store so that a row can be counted again (compare_common/row_evidence.py): at most this much per
+# row, twice in the bucket (the file and the run's archive) for the 30 days until it expires, and downloaded once each.
+EVIDENCE_MIB = 8
+S3_GIB_MONTH = 0.023
+DOWNLOAD_GIB = 0.09
 BILLING_LAG_HOURS = 48
 # EC2 lists a terminated host for about an hour. Figures no older than that leave no gap in which a host that the kit
 # did not launch could start, end and vanish.
@@ -91,6 +96,11 @@ def hourly_usd(region, instance_type, disk_gib):
 def worst_usd(hours, hourly, extras):
     """The most a host can cost: until the EventBridge terminate plus the slack, and the round's fixed extras."""
     return (hours + TERMINATE_SLACK_HOURS) * hourly + extras
+
+
+def evidence_usd(rows):
+    """The most the evidence of so many rows can cost."""
+    return rows * EVIDENCE_MIB / 1024 * 2 * (S3_GIB_MONTH + DOWNLOAD_GIB)
 
 
 def check_spend(spend, now):
