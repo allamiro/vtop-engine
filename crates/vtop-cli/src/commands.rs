@@ -686,8 +686,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             };
             // What this run knows it did not archive: files it could not go on
             // to, sources it could not read, ranges that failed earlier and
-            // that a source refused to give again or gave only in part, and
-            // batches that failed. Said after the batches, where it is not
+            // that a source refused to give again or gave only in part, Kafka
+            // partitions whose start is not known yet, and batches that
+            // failed. Said after the batches, where it is not
             // scrolled away by them, and as one event for whoever reads the
             // log.
             let left = engine.files_left_for_next_run();
@@ -698,6 +699,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .filter(|of| **of == source_type)
                 .count();
             let unfinished = engine.ranges_unfinished(&source_type);
+            let waiting = engine.partitions_waiting(&source_type);
             let in_part = engine.sources_read_in_part(&source_type);
             let uncommitted = outcomes.iter().filter(|o| !o.committed).count();
             let mut notes = Vec::new();
@@ -717,6 +719,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             if unfinished > 0 {
                 notes.push(crate::engine::ranges_unfinished_note(unfinished));
             }
+            if !waiting.is_empty() {
+                notes.push(crate::engine::partitions_waiting_note(&waiting));
+            }
             if uncommitted > 0 {
                 notes.push(crate::engine::batches_not_committed_note(uncommitted));
             }
@@ -728,6 +733,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     sources_read_in_part = in_part,
                     ranges_not_handed_back = refused,
                     ranges_unfinished = unfinished,
+                    partitions_waiting = waiting.len(),
                     batches_not_committed = uncommitted,
                     "process-once did not archive everything it knows of"
                 );

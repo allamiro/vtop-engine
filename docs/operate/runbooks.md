@@ -276,16 +276,27 @@ notice.
 **What it means.** A batch failed and its source refused to hand the range
 back for re-reading, or refused the re-read. For a file source: the file was
 truncated, replaced or rewritten in place, or rotated away and then removed,
-compressed or truncated before the re-read. That range is missing from the
-archive.
+compressed or truncated before the re-read. For a Kafka source: the topic was
+deleted and created again before the re-read
+([VtopKafkaTopicRecreated](#vtopkafkatopicrecreated)). That range is missing from
+the archive.
 
 **What the engine already did.** It counted the range in
-`vtop_source_replay_refused_total` and logged an ERROR with the path. It did
+`vtop_source_replay_refused_total` and logged an ERROR with the path or topic. It did
 not archive anything in place of the missing range.
 
-**What to check.** The ERROR line for the path and range, and
-[`vtopctl audit-coverage`](scrub-and-audit.md#coverage-audit), which reports
-the hole.
+**What to check.** The ERROR line for the path and range. It is the sure sign:
+[`vtopctl audit-coverage`](scrub-and-audit.md#coverage-audit) does not always
+show the range as lost.
+
+- For a Kafka topic that was deleted and created again it reports a `hole`, once
+  the ledger shows that the topic is gone.
+- For a file, whole-file or syslog spool source it reports a `hole` only if a later
+  range of the same file was archived. A range at the end of what was archived of a
+  file is listed as `pending`, and a file of which nothing was archived is not
+  listed. The audit then passes, although the file is gone and nothing will read
+  the range again. `vtopctl list-batches` still shows the batch as `FAILED` or
+  `REPLAY_REQUIRED`, and each start of the engine repeats the ERROR line.
 
 **What to do.** Recover the range from another copy of the source data if one
 exists. Then look at how files are rotated: a rotation that removes or
@@ -1006,6 +1017,37 @@ the log:
   and nothing is read again yet. It takes the other id only when that is given
   `answers_needed` times in a row, a minute apart. Look for a broker that has lost
   contact with its controller.
+- `a failed range of ... was to be read again, and its topic was deleted and
+  recreated first` (ERROR): a batch had not been archived when the topic was
+  deleted. The range is lost, and counted in `vtop_source_replay_refused_total`. See
+  the `hole` line below.
+- `a failed range of this kafka partition was read again, and the broker then gave the
+  topic another id`: what was read is dropped. The engine asks again and then says one
+  of the two lines above, or the next one.
+- `a kafka partition with a failed range to read again is not read yet`: a batch
+  failed, and the broker does not confirm that the topic is still the one it was read
+  from. The engine asks every 30 seconds and reads the partition once it knows.
+  Nothing is skipped, but the topic's retention goes on. `why` says what the broker
+  answered:
+    - `it did not describe the topic`: the topic does not exist, or the engine's
+      principal may not describe it. Allow it to.
+    - `it gave the id of an older topic of this name`, or `it gave the topic another id
+      before and gives the range's again now`: the brokers do not agree yet. If it goes
+      on, look for a broker that has lost contact with its controller.
+    - `it knows the topic and gave no id for it`: the broker has no topic ids, as before
+      Kafka 2.8.
+    - anything else is the error of a request that failed. Bring back the brokers.
+
+    If the broker will never give the id again, for example because the topic was moved
+    to a cluster without topic ids, or was deleted for good, the partition waits for
+    ever and a restart does not change that. To go on, stop the engine, set
+    `sources.kafka.consumer_group` to a name that was never used and
+    `auto_offset_reset: earliest`, and start it with the same ledger. **Everything the
+    topics of this source still hold is then archived again**, from the first offset of
+    each partition, the failed range too if the log still has it. To read only part of
+    it again, set the new group's offsets before the start, as in step 3 of the cluster
+    move below, and none above the start of a failed range (not tested). Ranges of the
+    old group stay in the ledger as they are, and the engine does not read them again.
 - no such line within a minute or two: the topic kept its id, so its log was cut
   short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
   that may not describe the topic; a WARN line `could not ask the broker for topic
@@ -1037,8 +1079,11 @@ tell the topics apart in ranges that were recorded without an id.
 
 A `hole` with `failed and never re-archived` under the old topic's id is something
 else: a batch that was read, but not archived, before the engine found the change. An
-ERROR line at the time names it. There are two cases, and the ledger cannot tell them
-apart:
+ERROR line at the time names it. The audit lists it once the ledger shows that the
+topic is gone: when a batch of the new topic is in it, or after the next start of the
+engine that gets the new topic's id, which retires the range. Until then it is listed as
+`pending`, or not at all if nothing of its partition was archived. There are two cases,
+and the ledger cannot tell them apart:
 
 - it was read from the old topic: its records went with that topic;
 - it was read from the new topic in the minute before the change was found, and still
