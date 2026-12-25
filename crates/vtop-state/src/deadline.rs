@@ -37,6 +37,11 @@ pub const DEFAULT_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 /// point read would trade a hang for an outage.
 const SCAN_FACTOR: u32 = 10;
 
+/// A scan that gives nothing before it is finished may take this many scan
+/// deadlines while the store answers other requests: see
+/// [`DeadlineStore::while_answering`].
+const MOST_SCANS: u32 = 6;
+
 /// Wraps a [`StateStore`] so that no request outlives its deadline.
 pub struct DeadlineStore {
     inner: Box<dyn StateStore>,
@@ -66,12 +71,56 @@ impl DeadlineStore {
         }
     }
 
+    /// A scan of the whole ledger that a start cannot do without, and that
+    /// gives nothing before it is finished. Its time grows with the ledger, so
+    /// one limit cannot tell a long ledger from a store that is gone: with
+    /// some millions of Kafka rows every start ran into it, and the engine
+    /// never started again. When the limit has passed, the store is asked
+    /// something small. If it answers, the scan goes on; if not, it fails as
+    /// before. [`MOST_SCANS`] bounds it all the same: the scan's own
+    /// connection can be the one that is dead.
+    async fn while_answering<T>(
+        &self,
+        operation: &'static str,
+        call: impl Future<Output = Result<T, VtopError>>,
+    ) -> Result<T, VtopError> {
+        let mut call = std::pin::pin!(call);
+        for scans in 1.. {
+            if let Ok(result) = tokio::time::timeout(self.scan, &mut call).await {
+                return result;
+            }
+            if scans == MOST_SCANS || !self.answers(operation, scans).await {
+                return Err(expired(operation, self.scan * scans));
+            }
+        }
+        unreachable!("the scans are counted up to MOST_SCANS")
+    }
+
+    /// Whether the store answers a request for one row, said in the log.
+    async fn answers(&self, operation: &'static str, scans: u32) -> bool {
+        let one_row = tokio::time::timeout(self.point, self.inner.get_batch(""));
+        let answers = matches!(one_row.await, Ok(Ok(_)));
+        if answers {
+            let waited = self.scan * scans;
+            tracing::warn!(
+                operation,
+                "the ledger is still being read for {operation} after {waited:?}. The state store \
+                 answers, so this is a long ledger and not a lost connection; it fails after \
+                 {:?}. engine.ledger_retention_days keeps the ledger short, and \
+                 engine.state_store_timeout_seconds sets the limit",
+                self.scan * MOST_SCANS,
+            );
+        }
+        answers
+    }
+
     /// A read that hands over what it finds as it goes, `visited` counting
     /// it. Bounded by progress, not by its whole length: the read fails when
     /// nothing arrived for one scan deadline. The time the visitor takes is
     /// between two waits for the store, so a slow visitor does not expire it,
     /// and a ledger that needs longer than one deadline to read is read while
-    /// its rows keep coming.
+    /// its rows keep coming. The first can take longer, as in
+    /// [`DeadlineStore::while_answering`]: the store may sort them all before.
     async fn while_rows_come(
         &self,
         operation: &'static str,
@@ -79,23 +128,29 @@ impl DeadlineStore {
         mut read: Pin<Box<dyn Future<Output = Result<(), VtopError>> + Send + '_>>,
     ) -> Result<(), VtopError> {
         let mut before = 0;
-        loop {
+        for scans in 1_u32.. {
             if let Ok(result) = tokio::time::timeout(self.scan, &mut read).await {
                 return result;
             }
             let now = visited.load(Ordering::Relaxed);
             if now == before {
-                return Err(expired(operation, self.scan));
+                let first = now == 0 && scans < MOST_SCANS;
+                if !(first && self.answers(operation, scans).await) {
+                    let waited = if now == 0 { scans } else { 1 };
+                    return Err(expired(operation, self.scan * waited));
+                }
             }
             before = now;
         }
+        unreachable!("the scans end with the read, or when no row comes")
     }
 }
 
 fn expired(operation: &'static str, limit: Duration) -> VtopError {
     VtopError::State(format!(
         "state store {operation} did not complete within {limit:?}: no answer \
-         (blackholed connection, failover in progress?). The request's outcome is unknown"
+         (blackholed connection, failover in progress?), or a ledger that takes longer to read \
+         than engine.state_store_timeout_seconds allows. The request's outcome is unknown"
     ))
 }
 
@@ -144,9 +199,8 @@ impl StateStore for DeadlineStore {
         now: &str,
         lease_until: &str,
     ) -> Result<Vec<BatchRecord>, VtopError> {
-        self.within(
+        self.while_answering(
             "claim_incomplete_batches",
-            self.scan,
             self.inner.claim_incomplete_batches(owner, now, lease_until),
         )
         .await
@@ -156,9 +210,8 @@ impl StateStore for DeadlineStore {
         &self,
         source_type: SourceType,
     ) -> Result<Vec<(String, u64)>, VtopError> {
-        self.within(
+        self.while_answering(
             "max_committed_end_bytes",
-            self.scan,
             self.inner.max_committed_end_bytes(source_type),
         )
         .await
@@ -168,18 +221,16 @@ impl StateStore for DeadlineStore {
         &self,
         source_type: SourceType,
     ) -> Result<Vec<CommittedCursor>, VtopError> {
-        self.within(
+        self.while_answering(
             "committed_cursors",
-            self.scan,
             self.inner.committed_cursors(source_type),
         )
         .await
     }
 
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
-        self.within(
+        self.while_answering(
             "committed_kafka_offsets",
-            self.scan,
             self.inner.committed_kafka_offsets(),
         )
         .await
@@ -198,9 +249,8 @@ impl StateStore for DeadlineStore {
         &self,
         source_type: SourceType,
     ) -> Result<Vec<CommittedCursor>, VtopError> {
-        self.within(
+        self.while_answering(
             "committed_cursors_by_file",
-            self.scan,
             self.inner.committed_cursors_by_file(source_type),
         )
         .await
@@ -394,6 +444,21 @@ mod tests {
     struct Silent {
         rows: u32,
         every: Duration,
+        /// Answers a request for one row, as a store does that is busy with a
+        /// scan.
+        answers: bool,
+        /// How long a scan takes that gives nothing before it is finished.
+        scan_takes: Option<Duration>,
+    }
+
+    impl Silent {
+        async fn scan<T: Default>(&self) -> Result<T, VtopError> {
+            match self.scan_takes {
+                Some(time) => tokio::time::sleep(time).await,
+                None => std::future::pending().await,
+            }
+            Ok(T::default())
+        }
     }
 
     macro_rules! never {
@@ -416,6 +481,9 @@ mod tests {
             never!()
         }
         async fn get_batch(&self, _: &str) -> Result<Option<BatchRecord>, VtopError> {
+            if self.answers {
+                return Ok(None);
+            }
             never!()
         }
         async fn claim_incomplete_batches(
@@ -424,7 +492,7 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<Vec<BatchRecord>, VtopError> {
-            never!()
+            self.scan().await
         }
         async fn renew_claim(&self, _: &str, _: &str) -> Result<bool, VtopError> {
             never!()
@@ -433,16 +501,16 @@ mod tests {
             &self,
             _: SourceType,
         ) -> Result<Vec<(String, u64)>, VtopError> {
-            never!()
+            self.scan().await
         }
         async fn committed_cursors(
             &self,
             _: SourceType,
         ) -> Result<Vec<CommittedCursor>, VtopError> {
-            never!()
+            self.scan().await
         }
         async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
-            never!()
+            self.scan().await
         }
         async fn newest_created_at(
             &self,
@@ -453,13 +521,17 @@ mod tests {
             &self,
             _: SourceType,
         ) -> Result<Vec<CommittedCursor>, VtopError> {
-            never!()
+            self.scan().await
         }
         async fn for_each_committed_path(
             &self,
             _: SourceType,
             visit: &mut CommittedPathVisitor<'_>,
         ) -> Result<(), VtopError> {
+            if self.scan_takes.is_some() {
+                self.scan::<()>().await?;
+                return visit(Vec::new());
+            }
             for _ in 0..self.rows {
                 tokio::time::sleep(self.every).await;
                 visit(Vec::new())?;
@@ -617,7 +689,15 @@ mod tests {
         let scan = point * SCAN_FACTOR;
         let every = Duration::from_secs(40);
         // Eight scan deadlines of rows, none of them a deadline apart.
-        let store = DeadlineStore::new(Box::new(Silent { rows: 10, every }), point);
+        let store = DeadlineStore::new(
+            Box::new(Silent {
+                rows: 10,
+                every,
+                answers: true,
+                ..Silent::default()
+            }),
+            point,
+        );
         for by_path in [false, true] {
             let started = tokio::time::Instant::now();
             let mut seen = 0;
@@ -641,6 +721,63 @@ mod tests {
             assert!(
                 silent <= scan * 2,
                 "{name} hung {silent:?} after its last row"
+            );
+        }
+    }
+
+    async fn scans_of_a_start(store: &DeadlineStore) -> Vec<Result<(), VtopError>> {
+        vec![
+            store.committed_kafka_offsets().await.map(drop),
+            store
+                .committed_cursors(SourceType::SyslogSpool)
+                .await
+                .map(drop),
+            store
+                .committed_cursors_by_file(SourceType::SyslogSpool)
+                .await
+                .map(drop),
+            store
+                .max_committed_end_bytes(SourceType::File)
+                .await
+                .map(drop),
+            store
+                .claim_incomplete_batches("o", "n", "l")
+                .await
+                .map(drop),
+            store
+                .for_each_committed_path(SourceType::File, &mut |_| Ok(()))
+                .await,
+        ]
+    }
+
+    /// A ledger that takes several deadlines to read does not stop the start
+    /// while the store answers. One that no longer answers does after the
+    /// first, and a scan that never ends does at the last.
+    #[tokio::test(start_paused = true)]
+    async fn a_long_ledger_does_not_stop_a_start() {
+        let point = Duration::from_secs(5);
+        let scan = point * SCAN_FACTOR;
+        let store = |answers, takes: u32| {
+            let silent = Silent {
+                answers,
+                scan_takes: Some(scan * takes),
+                ..Silent::default()
+            };
+            DeadlineStore::new(Box::new(silent), point)
+        };
+        for result in scans_of_a_start(&store(true, MOST_SCANS - 1)).await {
+            result.unwrap();
+        }
+        for (answers, takes, scans) in [(false, 2, 1), (true, 1000, MOST_SCANS)] {
+            let started = tokio::time::Instant::now();
+            let results = scans_of_a_start(&store(answers, takes)).await;
+            let each = started.elapsed() / u32::try_from(results.len()).unwrap();
+            for result in results {
+                assert_expired(result, "");
+            }
+            assert!(
+                (scan * scans..=scan * scans + point).contains(&each),
+                "answers={answers}: {each:?}"
             );
         }
     }
