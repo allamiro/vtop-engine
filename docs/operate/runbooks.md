@@ -1489,6 +1489,14 @@ fill at about the same time.
   with a full disk cannot become leader, and the range would then lose the reads
   that this leader still serves. A range with one replica, or with `role: leader`
   in the node's config, has nobody to take over.
+  A disk can also hang: a write neither returns nor fails. From v0.13.0 on the
+  node then hands its lease back within about 50 seconds of the stop, although
+  the write still hangs, and the process can stay until the kernel ends the
+  write. A native producer whose append was under way gets no answer, its
+  connection closes. Its record can be there all the same: on the next leader if
+  a quorum has it, or on the disk of a range with one replica. Send it again
+  with the same producer, epoch and sequence, which answers the old offset.
+  Under a new sequence it is stored twice.
 - **A follower's disk is failing.** Stop that node. If the disk is replaced, do
   not start the replica on the new one: follow
   [a replica's disk was lost](lost-replica-disk.md).
