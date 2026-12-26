@@ -3,6 +3,9 @@
 //! This crate owns message identity and framing only. TLS authentication,
 //! authorization, storage, and request scheduling belong to `vtop-broker`.
 
+// A line that cannot be written must not panic: see `vtop_log::print`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 use std::io;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};

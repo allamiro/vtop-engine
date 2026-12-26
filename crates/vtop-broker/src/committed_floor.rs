@@ -156,7 +156,7 @@ impl CommittedFloorFile {
             Ok(None) => (0, 0),
             Ok(Some((floor, holding_slot))) => (floor, 1 - holding_slot),
             Err(reason) => {
-                eprintln!(
+                vtop_log::stderr_line!(
                     "committed-floor file {} {reason}; treating the floor as absent — the \
                      truncation guard and follower retention start from zero until the next \
                      observed cluster HWM (#240)",

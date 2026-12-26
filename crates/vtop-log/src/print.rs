@@ -1,12 +1,17 @@
 //! Lines on stderr and stdout that cannot fail.
 //!
 //! `eprintln!` and `println!` panic when the line cannot be written: a full
-//! disk behind a redirected stderr, or a pipe that nobody reads any more. A
+//! disk behind a redirected stderr, or a pipe whose reader is gone. A
 //! warning must not end the task that writes it, and the full disk is often
 //! what the warning is about. [`stderr_line!`](crate::stderr_line) and
 //! [`stdout_line!`](crate::stdout_line) take the same arguments and drop a
-//! line that cannot be written. This crate and the node's roles use nothing
-//! else; `clippy` refuses the other two there.
+//! line that cannot be written. `vtop-log`, `vtop-meta`, `vtop-broker` and the
+//! node's roles use nothing else, and `vtop-kafka` and `vtop-protocol` write no
+//! line at all; `clippy` refuses the other two in all of them.
+//!
+//! A pipe whose reader is there and does not read is another matter. Once it is
+//! full, a write waits, and every other line waits with it. So what a line
+//! reports is kept first, on disk or in memory, where safety depends on it.
 
 use std::fmt::Arguments;
 use std::io::Write;

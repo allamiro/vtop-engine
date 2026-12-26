@@ -5,10 +5,14 @@
 //! Replication and the control plane can therefore build on a small, stable
 //! segment contract without leaking an external platform into that contract.
 
+// A line that cannot be written must not panic: see `print`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod catalog;
 mod codec;
 mod codec_v2;
 pub mod env;
+pub mod print;
 mod producer_snapshot;
 pub mod proof;
 mod retention_intent;
