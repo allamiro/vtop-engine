@@ -91,12 +91,26 @@ impl PurgedFrontierFile {
                 )));
             }
         }
-        let bytes = encode(Some(next));
+        self.write(Some(next))
+    }
+
+    /// Put `held` in place of a frontier that names entries this directory
+    /// does not have. Only the open does this, before anything reads the
+    /// frontier; see [`super::MetaStorage::correct_purged_frontier`].
+    pub(crate) fn correct(&mut self, held: Option<PurgedLogId>) -> MetaStoreResult<()> {
+        if self.poisoned {
+            return Err(MetaStoreError::Poisoned("purged frontier"));
+        }
+        self.write(held)
+    }
+
+    fn write(&mut self, next: Option<PurgedLogId>) -> MetaStoreResult<()> {
+        let bytes = encode(next);
         if let Err(error) = write_atomic(&self.env, &self.path, &bytes) {
             self.poisoned = true;
             return Err(error);
         }
-        self.purged = Some(next);
+        self.purged = next;
         Ok(())
     }
 }
@@ -190,5 +204,28 @@ mod tests {
         file.save(PurgedLogId { term: 4, index: 12 }).unwrap();
         let reopened = PurgedFrontierFile::open_in(&env, path).unwrap();
         assert_eq!(reopened.get(), Some(PurgedLogId { term: 4, index: 12 }));
+    }
+
+    /// A save never goes back. A correction does, and it can leave no
+    /// frontier at all; the next save goes on from there.
+    #[test]
+    fn a_correction_lowers_the_frontier_and_the_next_save_goes_on_from_it() {
+        let (_sim, env) = sim_env();
+        let path = Path::new("/meta/meta.purged");
+        let mut file = PurgedFrontierFile::open_in(&env, path).unwrap();
+        let (high, low) = (
+            PurgedLogId { term: 4, index: 12 },
+            PurgedLogId { term: 3, index: 6 },
+        );
+        file.save(high).unwrap();
+        assert!(file.save(low).is_err());
+        for held in [Some(low), None] {
+            file.correct(held).unwrap();
+            assert_eq!(file.get(), held);
+            let reopened = PurgedFrontierFile::open_in(&env, path).unwrap();
+            assert_eq!(reopened.get(), held);
+        }
+        file.save(low).unwrap();
+        assert_eq!(file.get(), Some(low));
     }
 }

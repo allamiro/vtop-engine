@@ -84,6 +84,18 @@ impl MetaRaftStore {
         // while discard_stale_log_tail never ran. Heal on every reopen so the
         // recovered log is appendable from last_applied + 1.
         storage.discard_stale_log_tail()?;
+        // And before the purged frontier is read as the end of the log.
+        if let Some(saved) = storage.correct_purged_frontier()? {
+            crate::stderr_line!(
+                "metadata node: the log in {} was marked as purged through entry {}, but this \
+                 node has applied only through entry {}. That is so, for example, when a \
+                 snapshot from the leader was not installed to the end. The mark is corrected, \
+                 and the leader sends again what is missing",
+                data_dir.display(),
+                saved.index,
+                storage.last_applied()
+            );
+        }
         // The audit frontier (#706). A store a release before #706 wrote has
         // none: its trail starts at the applied frontier, and nothing is
         // replayed from before it.
