@@ -831,4 +831,67 @@ $fn$ LANGUAGE plpgsql;",
         let most = 2.0 * vtop_state::store::NEAREST_ROWS as f64;
         assert!(read.sum::<f64>() <= most, "{of:?}: {plan:#?}");
     }
+
+    // An end that is text the index refuses, see below.
+    let damaged = [None, Some(serde_json::Value::Null)];
+    test_battery::a_row_without_an_end_is_not_passed_over(&admin, &damaged).await;
+
+    // ---- 8. Rows that cannot be read, and the oldest ledger there is ----
+    admin.execute_raw("TRUNCATE batches").await.unwrap();
+    test_battery::every_shape_of_position_since_v0_1_0_is_read(&admin).await;
+    // Two indexes have the end as a number, so PostgreSQL itself refuses text
+    // there. A damaged disk does not ask it, and a ledger can be without them.
+    let row = test_battery::sample_record("text-for-a-number");
+    admin.save_batch_state(&row).await.unwrap();
+    const TEXT: &str = "UPDATE batches SET progress_end_json = \
+         jsonb_set(progress_end_json::jsonb, '{end_offset}', '\"text\"')::text";
+    admin
+        .execute_raw(TEXT)
+        .await
+        .expect_err("the index has the end as a number");
+    admin
+        .execute_raw("DROP INDEX idx_batches_commit_cursor, idx_batches_kafka_max_end")
+        .await
+        .unwrap();
+    admin.execute_raw(TEXT).await.unwrap();
+    admin.execute_raw("TRUNCATE batches").await.unwrap();
+    test_battery::a_damaged_position_ends_every_read_of_its_source(&admin).await;
+
+    // A column that holds NULL, as only a changed schema lets it.
+    let row = test_battery::sample_record("without-a-tenant");
+    admin.save_batch_state(&row).await.unwrap();
+    admin
+        .execute_raw(
+            "ALTER TABLE batches ALTER COLUMN tenant DROP NOT NULL; \
+             UPDATE batches SET tenant = NULL WHERE batch_id = 'without-a-tenant'",
+        )
+        .await
+        .unwrap();
+    let incomplete = admin.list_incomplete_batches().await.map(|rows| rows.len());
+    for read in [
+        admin.list_batches().await.map(|rows| rows.len()),
+        incomplete,
+    ] {
+        let error = read.expect_err("the row cannot be read").to_string();
+        let named = "ledger row without-a-tenant cannot be read: table batches, column tenant: \
+                     it is NULL";
+        assert!(error.contains(named), "{error}");
+    }
+
+    admin
+        .execute_raw(
+            "DROP TABLE batches CASCADE; DROP TABLE audit_events; \
+             DROP FUNCTION IF EXISTS vtop_enforce_commit_after_verify() CASCADE;",
+        )
+        .await
+        .unwrap();
+    for sql in [
+        include_str!("fixtures/ledger-v0.1.0/postgres.sql"),
+        include_str!("fixtures/ledger-v0.1.0/rows.sql"),
+    ] {
+        admin.execute_raw(sql).await.unwrap();
+    }
+    PgStateStore::migrate(&migrator_conn).await.unwrap();
+    let admin = PgStateStore::connect(&migrator_conn).await.unwrap();
+    test_battery::a_ledger_of_v0_1_0_is_read(&admin).await;
 }

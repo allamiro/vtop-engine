@@ -17,6 +17,7 @@ vtop_inflight_batches gauge
 vtop_kafka_longest_wait_seconds gauge
 vtop_kafka_partition_events_total counter event
 vtop_last_cycle_timestamp_seconds gauge
+vtop_ledger_unreadable_rows_total counter
 vtop_manifest_authentications_total counter key_id,result
 vtop_manifests_written_total counter tenant,version
 vtop_metrics_connections_failed_total counter

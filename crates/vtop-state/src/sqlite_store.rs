@@ -11,10 +11,11 @@
 //! behind a Cargo feature and implements the same trait.
 
 use crate::audit::{AuditInsert, AuditRow};
+use crate::columns::{self, Columns, Holds};
 use crate::models::{
-    parse_content_fingerprint, unreadable_row, BatchFilter, BatchPatch, BatchRecord,
-    CommittedCursor, CommittedKafkaOffset, CommittedOver, FileRange, FileRangeColumns,
-    HeldByAnother, ReplacedContent, VerificationClass,
+    parse_content_fingerprint, BatchFilter, BatchPatch, BatchRecord, CommittedCursor,
+    CommittedKafkaOffset, CommittedOver, FileRange, FileRangeColumns, HeldByAnother,
+    ReplacedContent, VerificationClass,
 };
 use crate::store::{
     BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
@@ -23,11 +24,11 @@ use crate::store::{
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::{Row, SqlitePool};
+use sqlx::SqlitePool;
 use std::str::FromStr;
 use vtop_core::errors::VtopError;
 use vtop_core::state_machine::{transition, BatchState};
-use vtop_core::types::{ProgressMarker, SourceType, TelemetryFormat};
+use vtop_core::types::SourceType;
 
 /// The highest schema version an ordinary open takes a SQLite ledger to by
 /// itself, kept in the file's `PRAGMA user_version` (#664). 1 is the first:
@@ -524,24 +525,27 @@ fn map_sqlx(e: sqlx::Error) -> VtopError {
 /// turns a u64 above i64::MAX into a lossy REAL, and an unparseable value must
 /// read as "unknown", not as a wrong identity. So must a malformed stored
 /// fingerprint (#620).
-fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
-    let path: Option<String> = r.get("path");
-    let inode: Option<String> = r.get("inode");
-    let end: Option<i64> = r.get("end_byte");
-    let size: Option<i64> = r.get("file_size");
-    let content: Option<String> = r.get("content");
-    let mtime: Option<String> = r.get("mtime");
-    let tail: Option<String> = r.get("tail");
-    let ctime: Option<String> = r.get("ctime");
-    let prefix: Option<String> = r.get("prefix");
-    let records: Option<i64> = r.get("records");
-    let read_from: Option<i64> = r.get("read_from");
-    let beside_failed: Option<i64> = r.get("beside_failed");
-    let resume: Option<String> = r.get("resume");
+///
+/// A row without a path or an end is an error: its file would be read from the
+/// start, as one that was never archived.
+fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Result<CommittedCursor, VtopError> {
+    let r = Columns::of_batch(r)?;
+    let inode: Option<String> = r.get("inode")?;
+    let end: i64 = r.get("end_byte")?;
+    let size: Option<i64> = r.get("file_size")?;
+    let content: Option<String> = r.get("content")?;
+    let mtime: Option<String> = r.get("mtime")?;
+    let tail: Option<String> = r.get("tail")?;
+    let ctime: Option<String> = r.get("ctime")?;
+    let prefix: Option<String> = r.get("prefix")?;
+    let records: Option<i64> = r.get("records")?;
+    let read_from: Option<i64> = r.get("read_from")?;
+    let beside_failed: Option<i64> = r.get("beside_failed")?;
+    let resume: Option<String> = r.get("resume")?;
     let cursor = CommittedCursor {
-        path: path?,
+        path: r.get("path")?,
         inode: inode.and_then(|i| i.parse().ok()),
-        end_byte: end?.max(0) as u64,
+        end_byte: end.max(0) as u64,
         observed_size: size.map(|s| s.max(0) as u64),
         content_fingerprint: content.as_deref().and_then(parse_content_fingerprint),
         observed_mtime: mtime.filter(|m| !m.is_empty()),
@@ -555,7 +559,7 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
         beside_failed: beside_failed == Some(1),
         passed_over: None,
     };
-    Some(cursor.resumed(resume.as_deref()))
+    Ok(cursor.resumed(resume.as_deref()))
 }
 
 /// One cursor per path, or per file where the query tells files apart
@@ -568,13 +572,13 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Option<CommittedCursor> {
 /// set back (#714): the row written last is then the true cursor, and by
 /// `created_at` it is not the newest ([`cursor_of_two`]). The path's next
 /// commit is the newest in both orders and ends the disagreement.
-///
-/// A row that cannot be read as a cursor leaves its path or file with none, so
-/// the file is read from the start.
-fn cursors_of(rows: &[sqlx::sqlite::SqliteRow], by_file: bool) -> Vec<CommittedCursor> {
+fn cursors_of(
+    rows: &[sqlx::sqlite::SqliteRow],
+    by_file: bool,
+) -> Result<Vec<CommittedCursor>, VtopError> {
     use std::collections::hash_map::Entry;
     struct Newest {
-        path: Option<String>,
+        path: String,
         cursor: Option<CommittedCursor>,
         written: i64,
     }
@@ -582,15 +586,16 @@ fn cursors_of(rows: &[sqlx::sqlite::SqliteRow], by_file: bool) -> Vec<CommittedC
     // A path's rows are together, but not a file's.
     let mut at = std::collections::HashMap::new();
     for row in rows {
-        let (path, cursor): (Option<String>, _) = (row.get("path"), committed_cursor_of(row));
-        let inode: Option<String> = if by_file { row.get("inode") } else { None };
-        let written = row.get("written");
+        let cursor = committed_cursor_of(row)?;
+        let (path, row) = (cursor.path.clone(), Columns::of_batch(row)?);
+        let inode: Option<String> = if by_file { row.get("inode")? } else { None };
+        let written = row.get("written")?;
         match at.entry((path.clone(), inode)) {
             Entry::Vacant(first) => {
                 first.insert(found.len());
                 found.push(Newest {
                     path,
-                    cursor,
+                    cursor: Some(cursor),
                     written,
                 });
             }
@@ -599,8 +604,7 @@ fn cursors_of(rows: &[sqlx::sqlite::SqliteRow], by_file: bool) -> Vec<CommittedC
                 newest.cursor = newest
                     .cursor
                     .take()
-                    .zip(cursor)
-                    .map(|(a, b)| cursor_of_two(a, b));
+                    .map(|newest| cursor_of_two(newest, cursor));
                 newest.written = written;
             }
         }
@@ -619,7 +623,7 @@ fn cursors_of(rows: &[sqlx::sqlite::SqliteRow], by_file: bool) -> Vec<CommittedC
         }
         cursors.extend(files.iter_mut().filter_map(|f| f.cursor.take()));
     }
-    cursors
+    Ok(cursors)
 }
 
 /// The cursor from the two rows that are each the newest in one order.
@@ -673,7 +677,75 @@ impl KafkaEnds {
     }
 }
 
+/// The condition for a field of a position that is not what it [`Holds`]. A JSON
+/// function of a value that is not JSON ends the whole query, so
+/// [`SqliteStateStore::positions_of`] asks for that first.
+fn is_not(column: &str, field: &str, holds: Holds) -> String {
+    let (json, is) = (
+        format!("json_extract({column}, '$.{field}')"),
+        format!("json_type({column}, '$.{field}')"),
+    );
+    match holds {
+        Holds::Text => format!("{is} IS NOT 'text'"),
+        // One too large for a whole number of SQL would read as the largest.
+        Holds::Number => {
+            format!("{is} IS NOT 'integer' OR typeof({json}) <> 'integer' OR {json} < 0")
+        }
+        Holds::MaybeText => format!("COALESCE({is}, 'null') NOT IN ('null', 'text')"),
+        Holds::MaybeNumber => {
+            format!("COALESCE({is}, 'null') NOT IN ('null', 'integer') OR {json} < 0")
+        }
+    }
+}
+
 impl SqliteStateStore {
+    /// One snapshot of the ledger to read the positions of `source_type` from, or
+    /// an error for a row whose position is not what every release writes. The
+    /// queries below read such a value as 0 or as absent, so each asks here
+    /// first. In every state: a range is compared with those that failed, too.
+    /// The snapshot ends when it is dropped, and holds up no writer (WAL).
+    async fn positions_of(
+        &self,
+        source_type: &SourceType,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Sqlite>, VtopError> {
+        // The time decides which row of a file is its newest.
+        let unknown = columns::of_no_known_source();
+        let day = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]";
+        let time = "[0-9][0-9]:[0-9][0-9]:[0-9][0-9]";
+        let mut cases = format!(
+            " WHEN {unknown} THEN 'source_type' \
+              WHEN typeof(created_at) <> 'text' OR created_at NOT GLOB '{day}T{time}*' \
+              THEN 'created_at'"
+        );
+        for column in ["progress_start_json", "progress_end_json"] {
+            cases += &format!(
+                " WHEN typeof({column}) <> 'text' OR NOT json_valid({column}) THEN '{column}'"
+            );
+        }
+        for (column, field, holds) in columns::position_fields(source_type) {
+            let not = is_not(column, field, *holds);
+            cases += &format!(" WHEN {not} THEN '{column}.{field}'");
+        }
+        let sql = format!(
+            "SELECT batch_id, field FROM (SELECT batch_id, CASE{cases} END AS field \
+             FROM batches WHERE source_type = ? OR {unknown}) WHERE field IS NOT NULL LIMIT 1"
+        );
+        let mut read = self.pool.begin().await.map_err(map_sqlx)?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(source_type.as_str())
+            .fetch_optional(&mut *read)
+            .await
+            .map_err(map_sqlx)?;
+        let Some(row) = row else {
+            return Ok(read);
+        };
+        let row = Columns::of_batch(&row)?;
+        Err(columns::unreadable_position(
+            row.id(),
+            &row.get::<String>("field")?,
+        ))
+    }
+
     /// Open (creating if needed) a state store from a connection string such as
     /// `sqlite:///data/vtop-state.db` or `sqlite::memory:`.
     pub async fn connect(conn_str: &str) -> Result<Self, VtopError> {
@@ -845,8 +917,9 @@ impl SqliteStateStore {
             .await
             .map_err(map_sqlx)?
             .ok_or_else(|| VtopError::NotFound(format!("batch {batch_id}")))?;
-        let s: String = row.get("state");
-        BatchState::from_str(&s)
+        let of = Columns::new(&row, columns::BATCHES, batch_id);
+        let state: String = of.get("state")?;
+        BatchState::from_str(&state).map_err(|e| of.unreadable("state", &e.to_string()))
     }
 
     /// Whether a conditional write matched no row because the claim moved on
@@ -860,7 +933,7 @@ impl SqliteStateStore {
             .await
             .map_err(map_sqlx)?
             .ok_or_else(|| VtopError::NotFound(format!("batch {batch_id}")))?;
-        let actual: i64 = row.get("claim_gen");
+        let actual: i64 = Columns::new(&row, columns::BATCHES, batch_id).get("claim_gen")?;
         Ok((held != actual).then(|| crate::fence::claim_lost(batch_id, held, actual)))
     }
 
@@ -942,7 +1015,7 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                  SELECT topic, part, grp, tid FROM set_back \
                  WHERE created_at < prior_created AND end_offset < prior_end \
              ), ranked AS ( \
-                 SELECT topic, part, grp, tid, end_offset, \
+                 SELECT batch_id, topic, part, grp, tid, end_offset, \
                         ROW_NUMBER() OVER ( \
                             PARTITION BY topic, part, grp, tid \
                             ORDER BY CASE WHEN tid IS NULL THEN 0 ELSE end_offset END DESC, \
@@ -966,7 +1039,7 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                             PARTITION BY topic, part, grp, tid) AS first_start \
                  FROM committed \
              ) \
-             SELECT r.topic, r.part, r.grp, r.tid, r.end_offset, \
+             SELECT r.batch_id, r.topic, r.part, r.grp, r.tid, r.end_offset, \
                     r.tid IS NOT NULL AND b.tid IS NULL AS ordered, \
                     r.id_newest_end, r.id_last_end, \
                     CASE WHEN r.tid IS r.newest_tid THEN MIN(r.newest_end, r.last_end) END \
@@ -1028,19 +1101,30 @@ const FILE_RANGES_SQL: &str = "SELECT batch_id, source_name, state, \
 /// The rows [`StateStore::committed_over`] reads: the newest one of the file by
 /// its creation time, the last one written, and those over the range. The
 /// path's rows by idx_batches_commit_newest, its expressions as the index has
-/// them. The inode as the JSON token, as in `committed_cursors`.
+/// them. The inode as the JSON token, as in `committed_cursors`. A row whose
+/// range cannot be read may be over it, and one without an inode may be of the
+/// file: it is one of those over the range, and [`columns::over_of_file`] or
+/// reading it is the error.
 fn committed_over_where() -> [String; 3] {
-    const OF_FILE: &str = "state = ?1 AND source_type = ?2 \
-         AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3 \
-         AND CAST(progress_end_json -> '$.inode' AS TEXT) = ?4";
+    const OF_PATH: &str = "state = ?1 AND source_type = ?2 \
+         AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3";
+    const IS_FILE: &str = "CAST(progress_end_json -> '$.inode' AS TEXT) = ?4";
     [
-        format!("{OF_FILE} AND ?5 < ?6 ORDER BY created_at DESC, batch_id DESC LIMIT 1"),
-        // The `+` keeps SQLite from reading every committed row backwards.
-        format!("{OF_FILE} AND ?5 < ?6 ORDER BY +rowid DESC LIMIT 1"),
         format!(
-            "{OF_FILE} \
-             AND CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) > ?5 \
-             AND CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) < ?6 \
+            "{OF_PATH} AND {IS_FILE} AND ?5 < ?6 ORDER BY created_at DESC, batch_id DESC LIMIT 1"
+        ),
+        // The `+` keeps SQLite from reading every committed row backwards.
+        format!("{OF_PATH} AND {IS_FILE} AND ?5 < ?6 ORDER BY +rowid DESC LIMIT 1"),
+        format!(
+            "{OF_PATH} \
+             AND ({IS_FILE} \
+               OR (?4 <> '0' AND (json_type(progress_end_json, '$.inode') IS NOT 'integer' \
+                 OR json_extract(progress_end_json, '$.inode') < 0))) \
+             AND (json_type(progress_end_json, '$.end_byte') IS NOT 'integer' \
+               OR json_extract(progress_end_json, '$.end_byte') < 0 \
+               OR CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) > ?5) \
+             AND (json_type(progress_start_json, '$.start_byte') IS NOT 'integer' \
+               OR CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) < ?6) \
              ORDER BY created_at, batch_id"
         ),
     ]
@@ -1254,50 +1338,52 @@ impl StateStore for SqliteStateStore {
         // the id that holds that row, for an adapter that cannot learn the
         // current id. The lower of it and the end of the row written last,
         // as every "newest" here (`KafkaEnds`, #714).
+        let mut read = self.positions_of(&SourceType::Kafka).await?;
         let rows = sqlx::query(COMMITTED_KAFKA_OFFSETS_SQL)
             .bind(BatchState::SourceCommitted.as_str())
             .bind(SourceType::Kafka.as_str())
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *read)
             .await
             .map_err(map_sqlx)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let topic: Option<String> = r.get("topic");
-                let partition: Option<i64> = r.get("part");
-                let group: Option<String> = r.get("grp");
-                let topic_id: Option<String> = r.get("tid");
-                let highest: Option<i64> = r.get("end_offset");
-                let by_time: Option<i64> = r.get("id_newest_end");
-                let by_writing: Option<i64> = r.get("id_last_end");
-                let newest_end: Option<i64> = r.get("newest_end");
-                let (end_offset, passed_over) = KafkaEnds {
-                    ordered: r.get("ordered"),
-                    highest: highest?,
-                    by_time: by_time?,
-                    by_writing: by_writing?,
-                }
-                .resume();
-                Some(CommittedKafkaOffset {
-                    topic: topic?,
-                    partition: i32::try_from(partition?).ok()?,
-                    consumer_group: group?,
-                    topic_id,
-                    end_offset,
-                    newest_end,
-                    first_start: r.get("first_start"),
-                    passed_over,
-                })
+        let offsets = rows.iter().map(|row| -> Result<_, VtopError> {
+            let row = Columns::of_batch(row)?;
+            let (end_offset, passed_over) = KafkaEnds {
+                ordered: row.get("ordered")?,
+                highest: row.get("end_offset")?,
+                by_time: row.get("id_newest_end")?,
+                by_writing: row.get("id_last_end")?,
+            }
+            .resume();
+            Ok(CommittedKafkaOffset {
+                topic: row.get("topic")?,
+                partition: columns::partition(&row)?,
+                consumer_group: row.get("grp")?,
+                topic_id: row.get("tid")?,
+                end_offset,
+                newest_end: row.get("newest_end")?,
+                first_start: row.get("first_start")?,
+                passed_over,
             })
-            .collect())
+        });
+        offsets.collect()
     }
 
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
-        let newest: Option<String> = sqlx::query_scalar(NEWEST_CREATED_AT_SQL)
+        let newest: Result<Option<String>, _> = sqlx::query_scalar(NEWEST_CREATED_AT_SQL)
             .fetch_one(&self.pool)
-            .await
-            .map_err(map_sqlx)?;
-        crate::store::parse_newest_created_at(newest)
+            .await;
+        let newest = match newest {
+            Ok(newest) => crate::store::parse_newest_created_at(newest).ok(),
+            Err(sqlx::Error::ColumnDecode { .. }) => None,
+            Err(e) => return Err(map_sqlx(e)),
+        };
+        if let Some(newest) = newest {
+            return Ok(newest);
+        }
+        let newest = "SELECT batch_id FROM batches ORDER BY created_at DESC LIMIT 1";
+        let row = sqlx::query(newest).fetch_one(&self.pool).await;
+        let row = row.map_err(map_sqlx)?;
+        Err(Columns::of_batch(&row)?.unreadable("created_at", crate::store::NOT_A_TIME))
     }
 
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -1321,7 +1407,7 @@ impl StateStore for SqliteStateStore {
                 .fetch(&self.pool);
         let mut ids = Vec::new();
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            ids.push(row.get("batch_id"));
+            ids.push(Columns::of_batch(&row)?.id().to_owned());
         }
         Ok(ids)
     }
@@ -1358,7 +1444,7 @@ impl StateStore for SqliteStateStore {
         let mut rows = sql.build().fetch(&self.pool);
         let mut ids = Vec::new();
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            ids.push(row.get("batch_id"));
+            ids.push(Columns::of_batch(&row)?.id().to_owned());
         }
         Ok(ids)
     }
@@ -1369,8 +1455,9 @@ impl StateStore for SqliteStateStore {
         now: &str,
     ) -> Result<Vec<HeldByAnother>, VtopError> {
         let now = crate::store::normalize_rfc3339_utc("now", now)?;
+        // SQLite takes `batch_id` from the row that has the MAX.
         let rows = sqlx::query(
-            "SELECT owner, source_type, COUNT(*) AS batches, \
+            "SELECT batch_id, owner, source_type, COUNT(*) AS batches, \
              MAX(lease_expires_at) AS lease_until FROM batches WHERE state NOT IN (?1, ?2) \
              AND owner <> ?3 AND lease_expires_at > ?4 \
              GROUP BY owner, source_type ORDER BY owner, source_type",
@@ -1382,13 +1469,16 @@ impl StateStore for SqliteStateStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        let held = rows.into_iter().map(|row| HeldByAnother {
-            owner: row.get("owner"),
-            source_type: row.get("source_type"),
-            batches: row.get::<i64, _>("batches").unsigned_abs(),
-            lease_until: row.get("lease_until"),
+        let held = rows.iter().map(|row| -> Result<_, VtopError> {
+            let row = Columns::of_batch(row)?;
+            Ok(HeldByAnother {
+                owner: row.get("owner")?,
+                source_type: row.get("source_type")?,
+                batches: row.get::<i64>("batches")?.unsigned_abs(),
+                lease_until: row.get("lease_until")?,
+            })
         });
-        Ok(held.collect())
+        held.collect()
     }
 
     async fn newest_object_uris(
@@ -1398,8 +1488,8 @@ impl StateStore for SqliteStateStore {
     ) -> Result<Vec<String>, VtopError> {
         // NOT INDEXED: by the index over the state it would look up nearly
         // every row of the table one by one.
-        sqlx::query_scalar(
-            "SELECT object_uri FROM batches NOT INDEXED \
+        let rows = sqlx::query(
+            "SELECT batch_id, object_uri FROM batches NOT INDEXED \
              WHERE state = ?1 AND object_uri IS NOT NULL \
              AND (?2 IS NULL OR substr(object_uri, 1, length(?2)) = ?2) \
              ORDER BY created_at DESC LIMIT ?3",
@@ -1409,7 +1499,10 @@ impl StateStore for SqliteStateStore {
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        rows.iter()
+            .map(|row| Columns::of_batch(row)?.get::<String>("object_uri"))
+            .collect()
     }
 
     async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
@@ -1484,8 +1577,8 @@ impl StateStore for SqliteStateStore {
         .await
         .map_err(map_sqlx)?;
         for row in &claimed {
-            let batch_id: String = row.get("batch_id");
-            self.fence.claimed(&batch_id, row.get("claim_gen"));
+            let row = Columns::of_batch(row)?;
+            self.fence.claimed(row.id(), row.get("claim_gen")?);
         }
         let mut records = claimed
             .into_iter()
@@ -1503,25 +1596,29 @@ impl StateStore for SqliteStateStore {
         // every startup, so the per-path MAX must not materialise the rows
         // (#77). ProgressMarker serializes internally tagged, so the payload
         // fields sit at the JSON top level.
+        let mut read = self.positions_of(&source_type).await?;
+        // SQLite takes `batch_id` from the row that has the MAX.
         let rows = sqlx::query(
-            "SELECT json_extract(progress_end_json, '$.path') AS path, \
+            "SELECT batch_id, json_extract(progress_end_json, '$.path') AS path, \
                     MAX(json_extract(progress_end_json, '$.end_byte')) AS end_byte \
              FROM batches WHERE state = ? AND source_type = ? \
              GROUP BY json_extract(progress_end_json, '$.path')",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *read)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let path: Option<String> = r.get("path");
-                let end: Option<i64> = r.get("end_byte");
-                Some((path?, end?.max(0) as u64))
-            })
-            .collect())
+        let ends = rows.iter().map(|row| -> Result<_, VtopError> {
+            let row = Columns::of_batch(row)?;
+            // Of Kafka, whose rows have none. A file's was looked at above.
+            let Some(path) = row.get::<Option<String>>("path")? else {
+                return Ok(None);
+            };
+            let end: i64 = row.get("end_byte")?;
+            Ok(Some((path, end.max(0) as u64)))
+        });
+        ends.filter_map(Result::transpose).collect()
     }
 
     async fn committed_cursors(
@@ -1557,6 +1654,7 @@ impl StateStore for SqliteStateStore {
         // `beside_failed` is a CASE because SQLite tells a FALSE of `IN` from
         // a NULL by walking the whole list, for every row. As a condition it
         // looks the row up and no more.
+        let mut read = self.positions_of(&source_type).await?;
         let rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT json_extract(progress_end_json, '$.path') AS path, \
@@ -1574,7 +1672,7 @@ impl StateStore for SqliteStateStore {
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
+                 SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
                         read_from, written, MAX(written) OVER (PARTITION BY path) AS last_written, \
                         ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
@@ -1585,7 +1683,7 @@ impl StateStore for SqliteStateStore {
                         CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS end_byte \
                  FROM batches WHERE state IN (?, ?, ?) AND source_type = ? \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
+             SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
                     read_from, written, \
                     CASE WHEN (path, inode, end_byte) IN (SELECT path, inode, end_byte FROM again) \
                            OR (path, inode, read_from) IN (SELECT path, inode, end_byte FROM again) \
@@ -1598,10 +1696,10 @@ impl StateStore for SqliteStateStore {
         .bind(BatchState::ReplayRequired.as_str())
         .bind(BatchState::Superseded.as_str())
         .bind(source_type.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *read)
         .await
         .map_err(map_sqlx)?;
-        Ok(cursors_of(&rows, false))
+        cursors_of(&rows, false)
     }
 
     async fn committed_cursors_by_file(
@@ -1625,6 +1723,7 @@ impl StateStore for SqliteStateStore {
         // `committed_cursors`, partitioned by FILE (path and inode) instead of
         // by path (#621): the newest committed row of each file that has
         // lived at each path, the path's newest first.
+        let mut read = self.positions_of(&source_type).await?;
         let mut rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT json_extract(progress_end_json, '$.path') AS path, \
@@ -1653,7 +1752,7 @@ impl StateStore for SqliteStateStore {
                         CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS end_byte \
                  FROM batches WHERE state IN (?, ?, ?) AND source_type = ? \
              ) \
-             SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
+             SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
                     read_from, written, \
                     CASE WHEN (path, inode, end_byte) IN (SELECT path, inode, end_byte FROM again) \
                            OR (path, inode, read_from) IN (SELECT path, inode, end_byte FROM again) \
@@ -1667,19 +1766,20 @@ impl StateStore for SqliteStateStore {
         .bind(BatchState::ReplayRequired.as_str())
         .bind(BatchState::Superseded.as_str())
         .bind(source_type.as_str())
-        .fetch(&self.pool);
+        .fetch(&mut *read);
         // A path's rows are together (`ORDER BY path`), and which of its
         // files is the newest is known with the last of them.
         let mut of_path: Vec<sqlx::sqlite::SqliteRow> = Vec::new();
         loop {
             let row = rows.try_next().await.map_err(map_sqlx)?;
-            let path = |row: &sqlx::sqlite::SqliteRow| row.get::<Option<String>, _>("path");
+            let path =
+                |row: &sqlx::sqlite::SqliteRow| Columns::of_batch(row)?.get::<String>("path");
             let ended = match (&row, of_path.first()) {
-                (Some(row), Some(first)) => path(row) != path(first),
+                (Some(row), Some(first)) => path(row)? != path(first)?,
                 (row, _) => row.is_none(),
             };
             if ended {
-                let files = cursors_of(&of_path, true);
+                let files = cursors_of(&of_path, true)?;
                 of_path.clear();
                 if !files.is_empty() {
                     visit(files)?;
@@ -1731,8 +1831,9 @@ impl StateStore for SqliteStateStore {
         .bind(source_type.as_str())
         .fetch(&self.pool);
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            let (id, cursor) = (row.get("batch_id"), committed_cursor_of(&row));
-            if let Some(replaced) = ReplacedContent::of(id, cursor, row.get("replaced_at")) {
+            let (cursor, row) = (committed_cursor_of(&row)?, Columns::of_batch(&row)?);
+            let (id, at) = (row.id().to_owned(), row.get("replaced_at")?);
+            if let Some(replaced) = ReplacedContent::of(id, cursor, at) {
                 visit(replaced)?;
             }
         }
@@ -1750,15 +1851,16 @@ impl StateStore for SqliteStateStore {
             .bind(serde_json::to_string(paths)?)
             .fetch(&self.pool);
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            let row = Columns::of_batch(&row)?;
             visit(FileRange::from(FileRangeColumns {
-                batch_id: row.get("batch_id"),
-                path: row.get("source_name"),
-                inode: row.get("inode"),
-                start: row.get("began"),
-                end: row.get("ended"),
-                state: row.get("state"),
-                content: row.get("content"),
-                prefix: row.get("prefix"),
+                batch_id: row.id().to_owned(),
+                path: row.get("source_name")?,
+                inode: row.get("inode")?,
+                start: row.get("began")?,
+                end: row.get("ended")?,
+                state: row.get("state")?,
+                content: row.get("content")?,
+                prefix: row.get("prefix")?,
             }))?;
         }
         Ok(())
@@ -1792,7 +1894,9 @@ impl StateStore for SqliteStateStore {
             answers.push(rows?);
         }
         read.rollback().await.map_err(map_sqlx)?;
-        let over = answers.pop().unwrap_or_default();
+        let over = answers.pop().unwrap_or_default().into_iter();
+        let over = over.map(|row| columns::over_of_file(row, inode));
+        let over = over.collect::<Result<_, _>>()?;
         let mut newest = answers.concat();
         newest.dedup_by(|a, b| a.batch_id == b.batch_id);
         Ok(CommittedOver { newest, over })
@@ -2032,7 +2136,7 @@ impl StateStore for SqliteStateStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows.into_iter().map(row_to_audit).collect())
+        rows.iter().map(row_to_audit).collect()
     }
 }
 
@@ -2041,11 +2145,14 @@ async fn append_audit_in(
     row: &AuditInsert,
     keyring: &vtop_core::manifest::ManifestKeyring,
 ) -> Result<AuditRow, VtopError> {
-    let previous: Option<String> =
-        sqlx::query_scalar("SELECT hash FROM audit_events ORDER BY seq DESC LIMIT 1")
-            .fetch_optional(&mut *conn)
-            .await
-            .map_err(map_sqlx)?;
+    let last = sqlx::query("SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1")
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(map_sqlx)?;
+    let previous: Option<String> = match &last {
+        Some(last) => Some(Columns::of_audit_event(last)?.get("hash")?),
+        None => None,
+    };
     let (hash, chain) = crate::audit::link_for(previous.as_deref(), &row.record, keyring);
     let seq: i64 = sqlx::query_scalar(
         "INSERT INTO audit_events (audit_id, time, action, outcome, actor, target, \
@@ -2082,21 +2189,22 @@ async fn append_audit_in(
     })
 }
 
-fn row_to_audit(row: sqlx::sqlite::SqliteRow) -> AuditRow {
-    AuditRow {
-        seq: row.get("seq"),
-        audit_id: row.get("audit_id"),
-        time: row.get("time"),
-        action: row.get("action"),
-        outcome: row.get("outcome"),
-        actor: row.get("actor"),
-        target: row.get("target"),
-        audit_version: row.get("audit_version"),
-        record: row.get("record"),
-        prev_hash: row.get("prev_hash"),
-        hash: row.get("hash"),
-        chain: row.get("chain"),
-    }
+fn row_to_audit(row: &sqlx::sqlite::SqliteRow) -> Result<AuditRow, VtopError> {
+    let row = Columns::of_audit_event(row)?;
+    Ok(AuditRow {
+        seq: row.get("seq")?,
+        audit_id: row.get("audit_id")?,
+        time: row.get("time")?,
+        action: row.get("action")?,
+        outcome: row.get("outcome")?,
+        actor: row.get("actor")?,
+        target: row.get("target")?,
+        audit_version: row.get("audit_version")?,
+        record: row.get("record")?,
+        prev_hash: row.get("prev_hash")?,
+        hash: row.get("hash")?,
+        chain: row.get("chain")?,
+    })
 }
 
 /// Create the schema, or bring an older one up to date: idempotent, and run
@@ -2442,55 +2550,17 @@ fn ledger_creation_opts(
     }
 }
 
-/// The row as a record. An error names the row: a start reads every open row
-/// at once, and one that cannot be read ends it.
+/// The row as a record.
 fn row_to_record(row: sqlx::sqlite::SqliteRow) -> Result<BatchRecord, VtopError> {
-    let batch_id: String = row.get("batch_id");
-    decode_row(&row, batch_id.clone()).map_err(|e| unreadable_row(&batch_id, &e))
-}
-
-fn decode_row(row: &sqlx::sqlite::SqliteRow, batch_id: String) -> Result<BatchRecord, VtopError> {
-    let sealed_at = crate::models::sealed_at_column(row.get("sealed_at"), &batch_id);
-    let source_type_s: String = row.get("source_type");
-    let format_s: String = row.get("format");
-    let state_s: String = row.get("state");
-    let ps: String = row.get("progress_start_json");
-    let pe: String = row.get("progress_end_json");
-
-    Ok(BatchRecord {
-        batch_id,
-        tenant: row.get("tenant"),
-        source_type: SourceType::from_str(&source_type_s).map_err(VtopError::State)?,
-        source_name: row.get("source_name"),
-        format: TelemetryFormat::from_str(&format_s).map_err(VtopError::State)?,
-        state: BatchState::from_str(&state_s)?,
-        progress_start: serde_json::from_str::<ProgressMarker>(&ps)?,
-        progress_end: serde_json::from_str::<ProgressMarker>(&pe)?,
-        resume: crate::models::resume_in(&pe),
-        object_uri: row.get("object_uri"),
-        manifest_uri: row.get("manifest_uri"),
-        object_sha256: row.get("object_sha256"),
-        manifest_sha256: row.get("manifest_sha256"),
-        manifest_version_id: row.get("manifest_version_id"),
-        object_size_bytes: row.get("object_size_bytes"),
-        verification_class: VerificationClass::from_stored(
-            row.get::<Option<String>, _>("verification_class")
-                .as_deref(),
-        ),
-        record_count: row.get("record_count"),
-        error_message: row.get("error_message"),
-        owner: row.get("owner"),
-        lease_expires_at: row.get("lease_expires_at"),
-        sealed_at,
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
-    })
+    columns::batch_record(&row)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_battery;
+    use sqlx::Row;
+    use vtop_core::types::ProgressMarker;
 
     /// Close every connection of a store, so that its next request opens one,
     /// as it does when they have aged. A connection that was just used is
@@ -2518,8 +2588,9 @@ mod tests {
             store.save_batch_state(&row).await.unwrap();
         }
         for (column, value) in [
-            ("progress_start_json", "{"),
-            ("progress_end_json", "null"),
+            ("progress_start_json", "{the value"),
+            ("progress_end_json", "\"the value\""),
+            // These are words of a release, and are printed.
             ("state", "HALF_DONE"),
             ("source_type", "pigeon"),
             ("format", "smoke"),
@@ -2542,7 +2613,11 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(error.contains("ledger row damaged"), "{column}: {error}");
+            let named =
+                format!("ledger row damaged cannot be read: table batches, column {column}: ");
+            assert!(error.contains(&named), "{column}: {error}");
+            assert!(!error.contains("the value"), "{error}");
+            assert_eq!(error.contains(value), !value.contains("the value"));
             set(was).await.unwrap();
         }
     }
@@ -3625,6 +3700,36 @@ mod tests {
         insert("direct-batching", "batching").await.unwrap();
     }
 
+    /// The oldest ledger there is, made with the schema of v0.1.0.
+    #[tokio::test]
+    async fn a_ledger_of_v0_1_0_opens_and_every_position_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("state.db").display());
+        let opts = parse_sqlite_opts(&url).unwrap().create_if_missing(true);
+        let mut old = sqlx::ConnectOptions::connect(&opts).await.unwrap();
+        for sql in [
+            include_str!("../tests/fixtures/ledger-v0.1.0/sqlite.sql"),
+            include_str!("../tests/fixtures/ledger-v0.1.0/rows.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&mut old).await.unwrap();
+        }
+        sqlx::Connection::close(old).await.unwrap();
+        let store = SqliteStateStore::connect(&url).await.unwrap();
+        test_battery::a_ledger_of_v0_1_0_is_read(&store).await;
+    }
+
+    #[tokio::test]
+    async fn every_shape_of_position_since_v0_1_0_is_read() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        test_battery::every_shape_of_position_since_v0_1_0_is_read(&store).await;
+    }
+
+    #[tokio::test]
+    async fn a_damaged_position_ends_every_read_of_its_source() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        test_battery::a_damaged_position_ends_every_read_of_its_source(&store).await;
+    }
+
     // The SQLite backend must pass the same behavioural contract every backend
     // passes. Individual scenarios (save/reload, duplicate rejection, commit-
     // before-verified refusal, the full legal walk, incomplete/failed listing)
@@ -3834,6 +3939,9 @@ mod tests {
         let long = test_battery::A_LONG_HISTORY_SQLITE;
         store.execute_raw(long).await.unwrap();
         test_battery::a_long_history_is_not_read_to_its_end(&store).await;
+        let text = Some(serde_json::json!("the value"));
+        let damaged = [None, Some(serde_json::Value::Null), text];
+        test_battery::a_row_without_an_end_is_not_passed_over(&store, &damaged).await;
     }
 
     #[tokio::test]
@@ -3864,6 +3972,7 @@ mod tests {
                 ctime: None,
                 prefix_digest: None,
             };
+            rec.progress_start = rec.progress_end.clone();
             rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");
             store.save_batch_state(&rec).await.unwrap();
         }
@@ -3967,6 +4076,7 @@ mod tests {
                     ctime: None,
                     prefix_digest: None,
                 };
+                rec.progress_start = rec.progress_end.clone();
                 rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");
                 store.save_batch_state(&rec).await.unwrap();
             }

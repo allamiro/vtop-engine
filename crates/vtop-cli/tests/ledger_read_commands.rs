@@ -24,7 +24,6 @@ mod support;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use support::{tested_binary, Ledger};
@@ -388,31 +387,25 @@ enum Read {
     Rows,
     /// An error: exit status 1 and this text.
     Refused(String),
-    /// A value of another type than the column's: a panic with this text,
-    /// which its line shows when asked to, and exit status 101.
-    Panicked(String),
 }
 
-async fn whole_read(store: &Arc<SqliteStateStore>) -> Read {
-    let store = store.clone();
-    match tokio::spawn(async move { store.list_batches().await }).await {
-        Ok(Ok(_)) => Read::Rows,
-        Ok(Err(error)) => Read::Refused(error.to_string()),
-        Err(join) => {
-            let panic = join.into_panic();
-            Read::Panicked(panic.downcast_ref::<String>().cloned().unwrap_or_default())
-        }
+async fn whole_read(store: &SqliteStateStore) -> Read {
+    match store.list_batches().await {
+        Ok(_) => Read::Rows,
+        Err(error) => Read::Refused(error.to_string()),
     }
 }
 
 /// One row with one unreadable column, each column in turn. A command that
 /// read fewer columns than before would pass over a row it used to refuse:
-/// a damaged ledger, or one a newer release wrote.
+/// a damaged ledger, or one a newer release wrote. The error names the column
+/// and the row, and ends the command like any other: exit status 1.
 #[tokio::test]
-async fn a_row_with_any_unreadable_column_fails_each_command_as_before() {
+async fn a_row_with_any_unreadable_column_fails_each_command() {
     const NOT_TEXT: &str = "X'00FF'";
     let columns: &[(&str, &str)] = &[
         ("batch_id", NOT_TEXT),
+        ("batch_id", "NULL"),
         ("tenant", NOT_TEXT),
         ("source_type", NOT_TEXT),
         ("source_type", "'carrier-pigeon'"),
@@ -453,6 +446,15 @@ async fn a_row_with_any_unreadable_column_fails_each_command_as_before() {
             ))
             .await;
         let expected = whole_read(&ledger.store).await;
+        if let Read::Refused(message) = &expected {
+            let row = match *column {
+                "batch_id" => "without a readable batch_id",
+                _ => "row-00000001",
+            };
+            let named = format!("ledger row {row} cannot be read: table batches, column {column}");
+            assert!(message.contains(&named), "{value}: {message}");
+            assert!(!message.contains("many"), "the value: {message}");
+        }
         for args in [
             &["status"][..],
             &["--json", "status"],
@@ -465,8 +467,7 @@ async fn a_row_with_any_unreadable_column_fails_each_command_as_before() {
             &["--json", "scrub"],
         ] {
             let case = format!("{args:?} with {column} = {value}");
-            let mut command = ledger.command(args);
-            let out = command.env("VTOP_PANIC_MESSAGE", "1").output().unwrap();
+            let out = ledger.run(args);
             let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
             match &expected {
                 Read::Rows => {
@@ -482,25 +483,6 @@ async fn a_row_with_any_unreadable_column_fails_each_command_as_before() {
                         stderr.contains(&format!("error: {message}\n")),
                         "{case}: expected {message:?} in {stderr}"
                     );
-                    assert_eq!(stdout, "", "{case}: printed from an unreadable ledger");
-                }
-                Read::Panicked(message) => {
-                    assert_eq!(out.status.code(), Some(101), "{case}: {stderr}");
-                    let lines: Vec<_> = stderr
-                        .lines()
-                        .filter(|line| line.contains("a thread panicked"))
-                        .collect();
-                    let [line] = lines[..] else {
-                        panic!("{case}: not one line of a panic in {stderr}");
-                    };
-                    if args.contains(&"--json") {
-                        let line: serde_json::Value = serde_json::from_str(line).unwrap();
-                        assert_eq!(line["fields"]["panic_message"], **message, "{case}");
-                    } else {
-                        // The quotes at both ends make it the whole message.
-                        let shown = format!(" panic_message={message:?}");
-                        assert!(line.contains(&shown), "{case}: expected {shown} in {line}");
-                    }
                     assert_eq!(stdout, "", "{case}: printed from an unreadable ledger");
                 }
             }

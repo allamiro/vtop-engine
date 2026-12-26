@@ -261,3 +261,54 @@ async fn a_seal_instant_that_is_not_one_is_read_as_unknown_and_says_so() {
         "the stored value is not logged: {line}"
     );
 }
+
+/// A row that cannot be read is an ERROR with the table, the column and the row,
+/// said and counted once however often it is read. The value is in neither the
+/// line nor the error.
+#[tokio::test]
+async fn a_row_that_cannot_be_read_is_said_and_counted_once() {
+    use sqlx::ConnectOptions;
+    let logs = logs();
+    let metrics = vtop_core::telemetry::init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("damaged.db");
+    // As many rows as in no other test here: their messages are counted by it.
+    pre_664_file(&path, 4).await;
+    let url = format!("sqlite://{}", path.display());
+    let store = SqliteStateStore::connect(&url).await.unwrap();
+    let mut by_hand = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE batches SET tenant = X'736563726574' WHERE batch_id = 'legacy-1'; \
+         UPDATE batches SET progress_end_json = '{\"source_type\":\"secret\"}' \
+         WHERE batch_id = 'legacy-0'",
+    )
+    .execute(&mut by_hand)
+    .await
+    .unwrap();
+    let before = metrics.ledger_unreadable_rows_total.get();
+    for (id, column) in [("legacy-1", "tenant"), ("legacy-0", "progress_end_json")] {
+        for _ in 0..3 {
+            let error = store.get_batch(id).await.unwrap_err().to_string();
+            let named = format!("ledger row {id} cannot be read: table batches, column {column}");
+            assert!(error.contains(&named), "{error}");
+            assert!(!error.contains("secret"), "the value: {error}");
+        }
+        let said = logs.lines_with(&format!(r#""row":"{id}""#));
+        assert_eq!(said.len(), 1, "{said:?}");
+        for part in [
+            r#""level":"ERROR""#,
+            r#""event":"ledger_row_unreadable""#,
+            r#""table":"batches""#,
+            &format!(r#""column":"{column}""#),
+            "runbook: VtopLedgerRowUnreadable",
+        ] {
+            assert!(said[0].contains(part), "{part} missing from: {}", said[0]);
+        }
+        assert!(!said[0].contains("secret"), "the value: {}", said[0]);
+    }
+    assert_eq!(metrics.ledger_unreadable_rows_total.get() - before, 2);
+}
