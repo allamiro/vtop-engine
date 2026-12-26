@@ -187,10 +187,13 @@ struct SimState {
     dirs: BTreeSet<PathBuf>,
     pending: Vec<PendingOp>,
     plan: FaultPlan,
+    /// An operation that fails beside the plan: see [`SimStorage::fail_first`].
+    fails_first: Option<(u64, io::ErrorKind)>,
     trace: Vec<TraceEntry>,
     next_op: u64,
     epoch: u64,
     crashed: bool,
+    failed_sync_loses_writes: bool,
 }
 
 impl SimState {
@@ -202,10 +205,12 @@ impl SimState {
             dirs: BTreeSet::new(),
             pending: Vec::new(),
             plan: FaultPlan::None,
+            fails_first: None,
             trace: Vec::new(),
             next_op: 0,
             epoch: 0,
             crashed: false,
+            failed_sync_loses_writes: false,
         }
     }
 
@@ -217,6 +222,15 @@ impl SimState {
                 io::ErrorKind::NotFound,
                 "no such simulated directory",
             ))
+        }
+    }
+
+    fn check_fails_first(&self, index: u64) -> io::Result<()> {
+        match self.fails_first {
+            Some((op, kind)) if op == index => {
+                Err(io::Error::new(kind, "injected storage failure"))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -234,6 +248,7 @@ impl SimState {
             path: path.to_path_buf(),
             len,
         });
+        self.check_fails_first(index)?;
         match self.plan {
             FaultPlan::CrashBefore(op) if op == index => {
                 self.materialize_crash(0, None);
@@ -301,6 +316,14 @@ impl SimState {
                 other => self.pending.push(other),
             }
         }
+    }
+
+    /// Forget the writes to `inode` that no fsync covered. A new length stays
+    /// pending: it is metadata, not a page.
+    fn lose_writes(&mut self, inode: usize) {
+        self.pending.retain(|op| {
+            !matches!(op, PendingOp::Data { inode: target, op: DataOp::Write { .. } } if *target == inode)
+        });
     }
 
     fn promote_dir(&mut self, dir: &Path) {
@@ -400,6 +423,14 @@ impl SimStorage {
         self.lock().plan = plan;
     }
 
+    /// Whether a `sync_data` that fails loses what it was to write, as it can
+    /// on Linux: the kernel marks the pages clean, so they still read back,
+    /// and the next fsync succeeds without them. Off by default: the writes
+    /// then stay pending, and a later fsync makes them durable.
+    pub fn set_failed_sync_loses_writes(&self, loses: bool) {
+        self.lock().failed_sync_loses_writes = loses;
+    }
+
     /// Crash now: volatile state after the last sync is dropped.
     pub fn crash(&self) {
         self.lock().materialize_crash(0, None);
@@ -411,6 +442,12 @@ impl SimStorage {
 
     pub fn has_crashed(&self) -> bool {
         self.lock().crashed
+    }
+
+    /// Let operation `op` fail as well as what the plan says: for a fault in
+    /// the middle of what the caller does about an earlier one, in one call.
+    pub fn fail_first(&self, op: u64, kind: io::ErrorKind) {
+        self.lock().fails_first = Some((op, kind));
     }
 
     pub fn op_count(&self) -> u64 {
@@ -438,8 +475,10 @@ impl SimStorage {
     pub fn restore(&self, disk: &SimDiskState) {
         let mut state = self.lock();
         let epoch = state.epoch + 1;
+        let failed_sync_loses_writes = state.failed_sync_loses_writes;
         *state = SimState::new();
         state.epoch = epoch;
+        state.failed_sync_loses_writes = failed_sync_loses_writes;
         state.dirs = disk.dirs.clone();
         for (path, bytes) in &disk.files {
             let inode = state.inodes.len();
@@ -629,6 +668,7 @@ impl Write for SimFile {
             path: self.path.clone(),
             len: buffer.len() as u64,
         });
+        state.check_fails_first(index)?;
         match state.plan {
             FaultPlan::CrashBefore(op) if op == index => {
                 state.materialize_crash(0, None);
@@ -692,7 +732,12 @@ impl Seek for SimFile {
 impl StorageFile for SimFile {
     fn sync_data(&mut self) -> io::Result<()> {
         let mut state = lock_handle(&self.state, self.epoch)?;
-        state.begin_op(TraceKind::HandleSyncData, &self.path, 0)?;
+        if let Err(error) = state.begin_op(TraceKind::HandleSyncData, &self.path, 0) {
+            if state.failed_sync_loses_writes {
+                state.lose_writes(self.inode);
+            }
+            return Err(error);
+        }
         state.promote_file(self.inode);
         Ok(())
     }
