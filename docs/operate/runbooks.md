@@ -663,9 +663,14 @@ one that holds data it did not write, and the stopped replica's own directory
 still holds its segments and the mark. Set the data node config's `data_dir`
 to the repaired directory and start the node again. It carries the source's
 history and no mark; the replica rejoins through an ordinary session and
-catches up. Keep the old directory until it has, then remove it. Do not delete
-`fencing-epochs.broken` by hand to bring the old directory back: the history
-beside it may have the hole the mark is there to refuse.
+catches up. Keep the old directory until it has. Then remove it only if you know
+that the leader has every acknowledged record: the repair does not compare the
+two, and an old directory can hold the only copy of a record. If the range's
+`fencing_epoch` was ever raised in the configuration, read
+[this](upgrades.md#a-range-whose-epoch-was-raised-in-the-configuration) before
+you repair. Do not delete `fencing-epochs.broken` by hand to bring the old
+directory back: the history beside it may have the hole the mark is there to
+refuse.
 
 **When it is safe to ignore.** Never while the range is meant to run at its
 full replication factor. Why the node does not repair itself is in
@@ -785,7 +790,9 @@ vtopctl node repair --config node-client.yaml \
 
 [VtopEpochHistoryBroken](#vtopepochhistorybroken) says where each value comes
 from. Then set the data node's `data_dir` to the new directory and start it.
-Keep the old directory until the follower has caught up.
+Keep the old directory until the follower has caught up, and after that until you
+know that the leader has every acknowledged record. The repair does not compare
+the two ([more](upgrades.md#a-range-whose-epoch-was-raised-in-the-configuration)).
 
 Do not delete `epochs` in the old directory by hand to get past the refusal. It
 is the replica's record of which producer epochs are fenced; without it, the
