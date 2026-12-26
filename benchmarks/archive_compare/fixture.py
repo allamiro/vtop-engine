@@ -70,6 +70,7 @@ def metrics(item: plans.Planned) -> dict:
                     "corrupted_committed_past": 0 if item.system == "vtop" else 3})
     elif item.cell in LOSS_CELLS:
         out["note"] = "the fault was met (fixture)"
+        out["altered_lines"] = 0 if item.system in ("vtop", "vector") else ""
     return out
 
 

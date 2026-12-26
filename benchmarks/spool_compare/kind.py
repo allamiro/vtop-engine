@@ -65,7 +65,7 @@ PERF_COLUMNS = ("window_seconds", "lines_per_sec", "mib_per_sec", "source_bytes"
                 "list_per_gib", "other_per_gib", "objects", "object_size_p50_bytes", "object_size_p99_bytes")
 LIVE_COLUMNS = ("offered_rate", "achieved_rate", "sustained", "visible_p50_ms", "visible_p99_ms")
 CRASH_COLUMNS = ("kills_planned", "kills", "rotations", "seconds_to_first_object_after_restart")
-ADDED_COLUMNS = ("memory_kills", "unnamed_only")  # not in the tables published before January 2027
+ADDED_COLUMNS = ("memory_kills", "unnamed_only", "altered_lines")  # not in the tables published before January 2027
 METRIC_COLUMNS = CHECK_COLUMNS + PERF_COLUMNS + LIVE_COLUMNS + CRASH_COLUMNS
 
 # The metric columns an `ok` row of each cell must carry.
@@ -95,7 +95,8 @@ def check_row(row: dict[str, str]) -> list[str]:
         problems.append(f"an ok {row['cell']} row lacks {', '.join(missing)}")
         return problems
     if row["cell"] == "smoke":
-        bad = {c: row[c] for c in ("gaps", "duplicates", "torn_objects", "unexpected", "unnamed_only")
+        bad = {c: row[c] for c in ("gaps", "duplicates", "torn_objects", "unexpected", "unnamed_only",
+                                     "altered_lines")
                if row.get(c, "") not in ("", "0", "0.0")}
         if bad:
             problems.append(f"a smoke row with {bad} is not ok: a smoke where a line is not present exactly once "

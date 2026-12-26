@@ -466,7 +466,7 @@ def _kill_run(tmp_path, before, *, log="", source="syslog-spool", **changes):
     row = runner.base_row(env, item, system_version="x", image_digest="x", config_sha256="x")
     row.update({"status": "ok", "started_at": "t", "wall_seconds": "1", "records_expected": "1000", "gaps": "0",
                 "torn_objects": "0", "unexpected": "0", "unnamed_only": "0", "kills": str(len(before)),
-                "kills_planned": str(len(before)), **changes})
+                "kills_planned": str(len(before)), "altered_lines": "0", **changes})
     schema.append_row(os.path.join(str(tmp_path), "spool.csv"), KIND, row)
     base = checker.parse_time("2026-12-25T12:00:00Z")
     for index, point in enumerate(kills.schedule(748, "K1", 1, len(before))):
@@ -515,7 +515,9 @@ def test_one_kind_of_kill_does_not_answer_for_another(tmp_path, capsys, archived
     ({"gaps": "2"}, 1, "LOSS: vtop/strong/crash-K1/1/syslog-spool/rename: gaps 2 of 1000 lines"),
     ({"torn_objects": "1"}, 1, "torn_objects 1 of"), ({"unexpected": "7"}, 1, "unexpected 7 of"),
     ({"unnamed_only": "3"}, 1, "unnamed_only 3 of"),                     # `gaps` is 0, and the lines are not archived
+    ({"altered_lines": "4"}, 1, "altered_lines 4 of"),
     ({"unnamed_only": ""}, 3, "unnamed_only was not counted"),           # a table from before the column
+    ({"altered_lines": ""}, 3, "altered_lines was not counted"),
     ({"status": "failed", "note": "it exited"}, 3, "failed: it exited"), ({"duplicates": "9"}, 0, "0 did")])
 def test_good_kill_points_do_not_read_like_a_pass_on_loss(tmp_path, capsys, changes, code, says):
     assert assert_kill_points.main([_kill_run(tmp_path, [0, 500, 600], **changes)]) == code
@@ -577,7 +579,8 @@ def _drain_run(tmp_path, cell="drain", tool_limits="2 CPUs, 2g, no swap", **chan
     run_dir = fixture.write_run(str(tmp_path), plan_name="jan-drain-spool-vtop")
     path = os.path.join(run_dir, "spool.csv")
     note = "tool at the end: running, never killed for memory"
-    rows = [{**row, "memory_kills": "0", "unnamed_only": "0", "note": note}
+    rows = [{**row, "memory_kills": "0", "unnamed_only": "0", "note": note,
+             "altered_lines": "0" if row["cell"] == "smoke" else ""}
             for row in schema.read_rows(path, KIND)]
     env = schema.read_environment(run_dir)
     env["comparable"]["tool_limits"] = tool_limits
@@ -605,6 +608,7 @@ def _drain_run(tmp_path, cell="drain", tool_limits="2 CPUs, 2g, no swap", **chan
     ({"gaps": "2"}, 1, "LOSS: vtop/strong/drain/3/syslog-spool/rename: gaps 2 of 21474836"),
     ({"unnamed_only": "3"}, 1, "unnamed_only 3 of"), ({"torn_objects": "1"}, 1, "torn_objects 1 of"),
     ({"unexpected": "7"}, 1, "unexpected 7 of"), ({"unnamed_only": ""}, 3, "unnamed_only was not counted"),
+    ({"cell": "smoke", "altered_lines": "1"}, 1, "altered_lines 1 of"),
     ({"memory_kills": ""}, 3, "does not say what memory"),
     ({"peak_rss_sampled_bytes": ""}, 3, "does not say what memory"),
     ({"note": "tool at the end: exit code 137, never killed for memory"}, 3, "running at the end: tool at the end: ex"),
