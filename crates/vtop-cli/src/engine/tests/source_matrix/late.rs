@@ -7,7 +7,9 @@
 //! need no broker to be shown.
 
 use super::*;
+use crate::engine::late::Holders;
 use crate::engine::owed::{Archived, Proof};
+use std::sync::atomic::Ordering::Relaxed;
 
 const FILES: [Source; 3] = [Source::File, Source::WholeFile, Source::SyslogSpool];
 
@@ -113,6 +115,36 @@ impl Rig {
             failed.is_some() && failed >= ends(|s| s == BatchState::Verified)
         })
         .await;
+    }
+
+    /// From now on the ledger has too many rows at the path to read them all for
+    /// what is committed over a range, and those it reads hold nothing of it.
+    async fn reads_a_part(&mut self) {
+        let ledger = FaultyLedger::install(self.engine(), &[]).await;
+        ledger.only_part.store(true, Relaxed);
+    }
+
+    /// The ledger has `rec` as the open row of a batch that failed.
+    pub(super) async fn leave_a_failed_row(&mut self, rec: &BatchRecord) {
+        let rec = BatchRecord {
+            state: BatchState::Batching,
+            object_uri: None,
+            resume: None,
+            ..rec.clone()
+        };
+        let store = self.engine().store.clone();
+        store.save_batch_state(&rec).await.unwrap();
+        for to in [BatchState::Sealed, BatchState::Failed] {
+            let patch = BatchPatch::default();
+            let written = store.update_batch_state(&rec.batch_id, to, &patch).await;
+            written.unwrap();
+        }
+    }
+
+    /// From now on the file of a range that was given up is not waited for: a pass
+    /// that finds it gone owes nothing of it.
+    fn waits_for_no_file(&mut self) {
+        self.engine().owed.gone_for = Duration::ZERO;
     }
 
     /// Wait until every batch under way has ended, and make no pass: the next one
@@ -449,9 +481,10 @@ async fn batches_that_cannot_be_read_back_are_committed_once_they_can_be() {
 #[tokio::test]
 async fn nothing_is_committed_past_a_failed_range_below() {
     for source in FILES {
-        for is_gone in [true, false] {
-            let at = format!("{source:?}, gone: {is_gone}");
-            let tag = format!("late-below-{is_gone}");
+        // `part`: whether the range below is archived is not known.
+        for (is_gone, part) in [(true, false), (true, true), (false, false)] {
+            let at = format!("{source:?}, gone: {is_gone}, part: {part}");
+            let tag = format!("late-below-{is_gone}-{part}");
             let mut rig = Rig::new(source, &tag, &[APP], in_pairs(source)).await;
             Box::pin(rig.end_before_the_commit(&["failed", "first", "second"], Some("failed")))
                 .await;
@@ -460,6 +493,10 @@ async fn nothing_is_committed_past_a_failed_range_below() {
                 rig.take_away(APP).await;
             }
             rig.start().await;
+            if part {
+                rig.reads_a_part().await;
+                rig.waits_for_no_file();
+            }
             let _ = rig.pass(false).await;
             rig.store.speak();
             if !is_gone {
@@ -479,11 +516,19 @@ async fn nothing_is_committed_past_a_failed_range_below() {
                     assert_eq!(state, BatchState::Verified, "{at}, start {start}: {from}");
                 }
                 assert_eq!(rig.refused(), start, "{at}: the failed range is given up");
+                // While it is owed that alone keeps them waiting, and nobody asks the
+                // ledger about it.
+                let owed = rig.engine().ranges_owed(&source.source_type());
+                assert!(!part || owed == 0, "{at}, start {start}: still owed");
                 if start == 1 {
                     say_what_they_wait_for(&mut rig, &at).await;
                 }
                 rig.stop();
                 rig.start().await;
+                if part {
+                    rig.reads_a_part().await;
+                    rig.waits_for_no_file();
+                }
             }
         }
     }
@@ -513,9 +558,11 @@ async fn say_what_they_wait_for(rig: &mut Rig, at: &str) {
 async fn an_object_that_turns_out_to_be_bad_fails_its_batch_then() {
     for source in FILES {
         for is_missing in [true, false] {
-            for is_gone in [true, false] {
-                let at = format!("{source:?}, missing: {is_missing}, gone: {is_gone}");
-                let tag = format!("late-bad-{is_missing}-{is_gone}");
+            // `part`: whether the range is archived is not known.
+            for (is_gone, part) in [(true, false), (true, true), (false, false)] {
+                let at =
+                    format!("{source:?}, missing: {is_missing}, gone: {is_gone}, part: {part}");
+                let tag = format!("late-bad-{is_missing}-{is_gone}-{part}");
                 let mut rig = Rig::new(source, &tag, &[APP], in_pairs(source)).await;
                 Box::pin(rig.end_before_the_commit(&["first", "second"], None)).await;
                 rig.store.silence(Silence::Forbidden, "");
@@ -523,6 +570,9 @@ async fn an_object_that_turns_out_to_be_bad_fails_its_batch_then() {
                     rig.take_away(APP).await;
                 }
                 rig.start().await;
+                if part {
+                    rig.reads_a_part().await;
+                }
                 let row = rig.verified(1).await;
                 let uri = row.object_uri.clone().unwrap();
                 if is_missing {
@@ -811,13 +861,224 @@ async fn an_older_committed_batch_does_not_count_beside_one_that_waits() {
             *start_byte += LEN;
             *end_byte += LEN;
         }
+        // The ledger leaves out what is older than the failed row. Here it does not,
+        // so that this is about what the engine makes of such a row.
+        let ledger = FaultyLedger::install(rig.engine(), &[]).await;
+        ledger.of_any_time.store(true, Relaxed);
         let engine = rig.engine();
         let alone = engine.archived_with(&failed, &[]).await.unwrap();
         assert_eq!(alone, Archived::No, "{at}: with no batch that waits");
-        let beside = engine.archived_with(&failed, &[above]).await.unwrap();
+        let beside = engine.archived_with(&failed, std::slice::from_ref(&above));
+        let beside = beside.await.unwrap();
         assert_eq!(beside, Archived::No, "{at}: beside one that waits");
-        let held = engine.archived_with(&failed, &[waiting]).await.unwrap();
+        let held = engine.archived_with(&failed, std::slice::from_ref(&waiting));
+        let held = held.await.unwrap();
         assert_eq!(held, Archived::Yes(Proof::Shown), "{at}: the control");
+        assert!(
+            ledger.rows_over.load(Relaxed) > 0,
+            "{at}: the older row was read"
+        );
+        // Too many committed rows to read them all: that is not known then, with no
+        // batch that waits, and beside one. One that has the same object holds it.
+        let mut newer = waiting.clone();
+        newer.created_at = "9999-01-02T00:00:00.000000000+00:00".to_owned();
+        newer.object_sha256 = None;
+        newer.progress_end = newer.progress_end.with_prefix_digest(None);
+        let newer = [newer];
+        let by_pages = engine.archived_with(&failed, &newer).await.unwrap();
+        assert!(by_pages.is_yes(), "{at}: the pages, all rows read");
+        rig.reads_a_part().await;
+        let engine = rig.engine();
+        let alone = engine.archived_with(&failed, &[]).await.unwrap();
+        assert_eq!(alone, Archived::NotKnown, "{at}: a part, alone");
+        let beside = engine.archived_with(&failed, &[above]).await.unwrap();
+        assert_eq!(beside, Archived::NotKnown, "{at}: a part, beside one");
+        // A row that was not read can show that the file was written again.
+        let by_pages = engine.archived_with(&failed, &newer).await.unwrap();
+        assert_eq!(by_pages, Archived::NotKnown, "{at}: a part, the pages");
+        let held = engine.archived_with(&failed, &[waiting]).await.unwrap();
+        assert_eq!(
+            held,
+            Archived::Yes(Proof::Shown),
+            "{at}: a part, the object"
+        );
+    }
+}
+
+/// What `row` read up to byte `to`, as far as the pages tell: it says nothing of the
+/// bytes in between, nor when the file was made.
+fn by_its_pages(row: &BatchRecord, id: &str, created_at: &str, to: u64) -> BatchRecord {
+    let mut row = BatchRecord {
+        batch_id: id.to_owned(),
+        created_at: created_at.to_owned(),
+        object_sha256: None,
+        ..row.clone()
+    };
+    let end = row.progress_end.with_prefix_digest(None).with_born(None);
+    row.progress_end = end;
+    let (ProgressMarker::File { end_byte, .. } | ProgressMarker::SyslogSpool { end_byte, .. }) =
+        &mut row.progress_end
+    else {
+        panic!("not a file: {row:?}");
+    };
+    *end_byte = to;
+    row
+}
+
+const LONG_AGO: &str = "2020-01-01T00:00:00.000000000+00:00";
+const LATEST: &str = "9999-01-01T00:00:00.000000000+00:00";
+const NOT_KNOWN: &str = "is archived is not known";
+
+/// Not all committed rows were read, and those that were have the first half of a
+/// failed range. A batch that waits for the object store has all of it, as far as
+/// its pages tell: that counts as it does beside committed rows that do not have the
+/// range. If no batch that waits has it, the row stays open, and the log says so
+/// when the one that waited is committed.
+#[tokio::test]
+async fn a_batch_that_waits_counts_beside_rows_that_are_a_part() {
+    const LEN: u64 = 4_200;
+    for source in FILES {
+        let at = format!("{source:?}");
+        let mut rig = Rig::new(source, "late-part", &[APP], in_pairs(source)).await;
+        // Over the page a fingerprint covers.
+        rig.write_lines(APP, "first", 2, 2_100).await;
+        rig.settle().await;
+        let committed = rig.row_of(0, BatchState::SourceCommitted).await;
+        assert_eq!(end_position(&committed.progress_end), i128::from(LEN));
+        let half = by_its_pages(&committed, &committed.batch_id, "", LEN / 2);
+        let sql = super::owed::with_end(&committed, &half.progress_end);
+        let sql = sql + &super::owed::without_object(&committed);
+        change_ledger(&rig.cfg, sql).await;
+        let failed = by_its_pages(&committed, "failed", LONG_AGO, LEN);
+        rig.leave_a_failed_row(&failed).await;
+        let mut waiting = by_its_pages(&committed, "waiting", LATEST, LEN);
+        let mut short = by_its_pages(&committed, "short", LATEST, LEN / 2);
+        for row in [&mut waiting, &mut short] {
+            row.state = BatchState::Verified;
+        }
+        let ledger = FaultyLedger::install(rig.engine(), &[]).await;
+
+        // As a start asks.
+        let mut holders = Holders::default();
+        holders.add(&waiting, Recheck::Unreadable);
+        let by_pages = Some(Proof::Pages("waiting".to_owned()));
+        let engine = rig.engine();
+        for (part, alone) in [(false, Archived::No), (true, Archived::NotKnown)] {
+            ledger.as_part.store(part, Relaxed);
+            let archived = engine.archived_since(&failed).await.unwrap();
+            assert_eq!(archived, alone, "{at}, part: {part}");
+            let held = engine.is_held(&failed, &holders).await.unwrap();
+            assert_eq!(held, by_pages, "{at}, part: {part}: at a start");
+        }
+        ledger.only_part.store(true, Relaxed);
+        let held = engine.is_held(&failed, &holders).await.unwrap();
+        assert_eq!(held, None, "{at}: no row read, and no proof");
+        ledger.only_part.store(false, Relaxed);
+
+        // As the running engine asks before it commits the one that waited.
+        engine.hold_for_the_store(&short, None);
+        let window = RecordedWindow::from_row(&failed);
+        engine.note_late_try(&window, Some("failed")).await;
+        for part in [false, true] {
+            ledger.as_part.store(part, Relaxed);
+            let closed = rig.engine().close_tries_held_by(&short).await.unwrap();
+            assert!(closed.is_empty(), "{at}, part: {part}: {closed:?}");
+            assert_eq!(rig.failed_rows().await, 1, "{at}, part: {part}");
+            let said = super::owed::times(&rig, NOT_KNOWN);
+            assert_eq!(said, usize::from(part), "{at}, part: {part}: said");
+        }
+        rig.engine().hold_for_the_store(&waiting, None);
+        let closed = rig.engine().close_tries_held_by(&waiting).await.unwrap();
+        assert_eq!(closed.len(), 1, "{at}: the pages, a part");
+        let row = rig.row_of(0, BatchState::Superseded).await;
+        assert_eq!(row.batch_id, "failed", "{at}");
+        let is_marked = crate::same_bytes::is_closed_without_proof(&row);
+        assert!(is_marked, "{at}: {row:#?}");
+        assert_eq!(super::owed::times(&rig, NOT_KNOWN), 1, "{at}: said again");
+    }
+}
+
+/// A failed range is compared with its file. Where no committed row was read at all,
+/// the pages of a batch that waits do not show that the range is archived: a row that
+/// was left out can be of other bytes. The digest of all bytes below its end does.
+#[tokio::test]
+async fn the_pages_of_a_batch_that_waits_are_no_proof_when_no_row_was_read() {
+    const LEN: u64 = 4_200;
+    for source in FILES {
+        let at = format!("{source:?}");
+        let mut rig = Rig::new(source, "late-judged", &[APP], in_pairs(source)).await;
+        // Over the page a fingerprint covers.
+        rig.write_lines(APP, "first", 2, 2_100).await;
+        rig.settle().await;
+        let committed = rig.row_of(0, BatchState::SourceCommitted).await;
+        assert_eq!(end_position(&committed.progress_end), i128::from(LEN));
+        let failed = BatchRecord {
+            batch_id: "failed".to_owned(),
+            created_at: LONG_AGO.to_owned(),
+            ..committed.clone()
+        };
+        rig.leave_a_failed_row(&failed).await;
+        let id = committed.batch_id.replace('\'', "''");
+        let sql = format!("UPDATE batches SET state = 'superseded' WHERE batch_id = '{id}';");
+        change_ledger(&rig.cfg, sql).await;
+        let with_digest = BatchRecord {
+            batch_id: "waiting".to_owned(),
+            state: BatchState::Verified,
+            created_at: LATEST.to_owned(),
+            object_sha256: None,
+            ..committed
+        };
+        let mut waiting = with_digest.clone();
+        waiting.progress_end = waiting.progress_end.with_prefix_digest(None);
+        let waiting = [waiting];
+        let window = RecordedWindow::from_row(&failed);
+        let engine = rig.engine();
+        let missing = engine.owe_missing_below(&window, &waiting).await.unwrap();
+        assert_eq!(missing, None, "{at}: all rows read");
+        rig.reads_a_part().await;
+        let engine = rig.engine();
+        let missing = engine.owe_missing_below(&window, &waiting).await.unwrap();
+        assert_eq!(missing, Some(0), "{at}: no row read, the pages");
+        // A spool records no such digest.
+        if source != Source::SyslogSpool {
+            let missing = engine.owe_missing_below(&window, &[with_digest]).await;
+            assert_eq!(missing.unwrap(), None, "{at}: no row read, the digest");
+        }
+        assert_eq!(engine.ranges_owed(&source.source_type()), 0, "{at}");
+    }
+}
+
+/// The committed rows do not tell a start whether a failed range is archived, and a
+/// batch that waited for the object store does. The range is not read again then, and
+/// the log does not say that it is.
+#[tokio::test]
+async fn a_range_that_a_waiting_batch_holds_is_not_said_to_be_read_again() {
+    for source in FILES {
+        let at = format!("{source:?}");
+        let mut rig = Rig::new(source, "late-unsaid", &[APP], in_pairs(source)).await;
+        // Over the page a fingerprint covers.
+        rig.end_before_the_commit_of(&["first"], None, 2_100).await;
+        rig.store.shut(Silence::Forbidden);
+        rig.start().await;
+        Box::pin(rig.re_reads_fail()).await;
+        // One that is stopped before its object is hashed leaves no proof.
+        rig.until_none_is_running().await;
+        let mut tries = rig.rows().await;
+        tries.retain(|row| row.state != BatchState::Verified);
+        assert!(!tries.is_empty(), "{at}: the control");
+        rig.stop();
+        rig.take_away(APP).await;
+        rig.store.speak();
+        let mut engine = rig.new_engine().await;
+        let ledger = FaultyLedger::install(&mut engine, &[]).await;
+        ledger.only_part.store(true, Relaxed);
+        rig.recover(engine).await;
+        let alone = rig.engine().archived_since(&tries[0]).await.unwrap();
+        assert_eq!(alone, Archived::NotKnown, "{at}: the control");
+        rig.settle().await;
+        assert_eq!(rig.failed_rows().await, 0, "{at}: left open");
+        assert_eq!(super::owed::times(&rig, NOT_KNOWN), 0, "{at}");
+        rig.assert_nothing_lost(&at);
     }
 }
 

@@ -860,9 +860,11 @@ impl Engine {
         if alone == Archived::Yes(Proof::Shown) {
             return Ok(None);
         }
+        // What the committed ones may hold beyond the rows that were read is not known.
+        // The VERIFIED ones hold it all the same.
         Ok(match self.archived_with(rec, &verified).await? {
-            Archived::Yes(proof) if alone == Archived::No || proof == Proof::Shown => Some(proof),
-            Archived::Yes(_) | Archived::No => None,
+            Archived::Yes(proof) if !alone.is_yes() || proof == Proof::Shown => Some(proof),
+            Archived::Yes(_) | Archived::No | Archived::NotKnown => None,
         })
     }
 
@@ -1148,6 +1150,9 @@ impl Engine {
     /// The row needs no more attention of this process.
     fn let_go(&mut self, adapter: &mut dyn SourceAdapter, batch_id: &str) {
         if let Some(row) = self.late.remove(batch_id) {
+            // It may be committed, by this process or by another one.
+            self.owed
+                .forget_the_walks_of(&row.window.start.source_type(), row.window.source());
             self.release(adapter, &row.window);
         }
     }
@@ -1304,7 +1309,7 @@ impl Engine {
         self.let_go(adapter, id);
         // It is open now, and below what follows.
         pass.forget_the_ledger();
-        if archived != Archived::No {
+        if archived.is_yes() {
             return;
         }
         let window = RecordedWindow::from_row(rec);
@@ -1632,7 +1637,7 @@ impl Engine {
                 None => {
                     let verified = pass.verified.get(&unit).map_or(&[][..], Vec::as_slice);
                     match self.archived_with(row, verified).await {
-                        Ok(archived) => archived != Archived::No,
+                        Ok(archived) => archived.is_yes(),
                         Err(e) => return Some(format!("the ledger could not be read: {e}")),
                     }
                 }
