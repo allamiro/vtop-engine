@@ -2746,8 +2746,7 @@ fn print_audit_tail(
                 vtop_meta::AttributedOutcome::Rejected { .. } => "rejected",
                 vtop_meta::AttributedOutcome::Recorded => "recorded",
             };
-            writeln!(
-                out,
+            let row = format!(
                 "{:<10} {:<24} {:<26} {:<9} {:<32} {:<16} {:<10} {}",
                 apply_index,
                 event.time,
@@ -2757,7 +2756,9 @@ fn print_audit_tail(
                 param("requested_from"),
                 param("vouched_by"),
                 record.request_id
-            )?;
+            );
+            // A name comes from a certificate: one row an entry.
+            writeln!(out, "{}", vtop_observe::one_line::OneLine(row))?;
         }
     }
     out.flush()?;
@@ -5698,6 +5699,18 @@ transport: plaintext
         assert!(table.contains("CreateTopic"), "{table}");
         assert!(table.contains("certificate:ops-alice"), "{table}");
         assert!(table.contains("192.0.2.44"), "{table}");
+
+        // A line break in a name does not make a row.
+        if let vtop_meta::transport::AdminAuditTailEntry::Known { record, .. } =
+            &mut read.entries[0].1
+        {
+            record.attribution.actor = vtop_meta::CommandActor::Named("eve\n12".to_owned());
+        }
+        let mut table = Vec::new();
+        print_audit_tail(&read, false, &mut table).unwrap();
+        let table = String::from_utf8(table).unwrap();
+        assert_eq!(table.lines().count(), 3, "{table}");
+        assert!(table.contains("certificate:eve\\n12"), "{table}");
     }
 
     /// Review of #996: entries evicted between two pages are not skipped

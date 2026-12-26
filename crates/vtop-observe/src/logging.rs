@@ -148,7 +148,12 @@ where
             .with_filter(filter)
             .boxed()
     } else {
-        logs.with_ansi(ansi).with_filter(filter).boxed()
+        // JSON escapes what it quotes; text does not, and values such as a file
+        // name come from outside.
+        logs.with_ansi(ansi)
+            .fmt_fields(crate::one_line::OneLineFields)
+            .with_filter(filter)
+            .boxed()
     }
 }
 
@@ -321,6 +326,48 @@ mod tests {
             stdout.contains("1 passed"),
             "the test did not run: {stdout}"
         );
+    }
+
+    /// A line break in a file name must not start a line that reads like one of
+    /// this process: neither as a field, nor in the message, nor in a span.
+    #[test]
+    fn a_value_from_outside_stays_on_its_line() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct Kept(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Kept {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let name = "a.log\n2026-12-26T00:00:00Z  INFO vtop: archived\u{1b}[2K";
+        let escaped = "a.log\\n2026-12-26T00:00:00Z  INFO vtop: archived\\u{1b}[2K";
+        let error = std::io::Error::other(name);
+        let error: &(dyn std::error::Error + 'static) = &error;
+        for ansi in [false, true] {
+            let kept = Kept::default();
+            let to = kept.clone();
+            let layer = log_layer("info", None, false, false, ansi, move || to.clone());
+            let subscriber = tracing_subscriber::registry().with(layer);
+            tracing::subscriber::with_default(subscriber, || {
+                let _in_it = tracing::info_span!("reading", file = %name).entered();
+                tracing::warn!(source = %name, quoted = name, error, "read {name}");
+            });
+            let bytes = kept.0.lock().unwrap().clone();
+            let line = String::from_utf8(bytes).unwrap();
+            assert_eq!(line.matches('\n').count(), 1, "ansi {ansi}: {line}");
+            assert!(line.ends_with('\n'), "ansi {ansi}: {line}");
+            assert_eq!(line.matches(escaped).count(), 5, "ansi {ansi}: {line}");
+            assert!(!line.contains("\u{1b}[2K"), "ansi {ansi}: {line}");
+            assert_eq!(line.contains('\u{1b}'), ansi, "colours are kept: {line}");
+        }
     }
 
     #[test]
