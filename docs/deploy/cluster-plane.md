@@ -233,8 +233,11 @@ every other CA certificate behind yours in the `cert` file must stay the same, b
 for byte. A renewed intermediate waits for a restart, also under the same root: a
 peer may trust only the old intermediate.
 
-The metrics endpoints, of a node and of the engine, still need a restart for every
-new file. So does turning TLS on or off, or a new path in the configuration.
+The same goes for the metrics endpoints, of a node and of the engine. Theirs often
+need one more certificate in the file:
+[The certificate of a metrics endpoint](#the-certificate-of-a-metrics-endpoint).
+
+Turning TLS on or off, or a new path in the configuration, needs a restart.
 
 **What warns you.** From 14 days before the end:
 
@@ -336,6 +339,40 @@ rehearsed on a cluster.
 
 On Kubernetes, a changed Secret reaches the pods' files by itself: see
 [Renew the TLS Secrets](kubernetes.md#renew-the-tls-secrets).
+
+#### The certificate of a metrics endpoint
+
+The metrics endpoint of a node (`observability.tls`) and of the engine
+(`VTOP_METRICS_TLS_CERT`) follows the rules above. One of them is easy to miss: the
+process must have loaded **the certificate of the CA that signed the endpoint's
+own**. It looks for it in these places:
+
+- **Behind the endpoint's own certificate, in the `cert` file.** Put it there if
+  the endpoint has no client CA, and also if its client CA is another one, such as
+  a CA only for scrapers.
+- **In the `client_ca` file**, if the same CA signed the endpoint's certificate.
+- **In the `ca` file of the node itself**, if the endpoint shows the same
+  certificate as the node.
+
+If it is in none, nothing proves that the same CA signed the new certificate.
+Each renewal then waits for a restart, and the WARN in the log says so.
+
+To change that, put the CA's certificate behind the endpoint's own and restart the
+process **once**. It has not loaded that CA yet, so this change waits for a restart
+too. From then on renewals are taken over, if each new file has the same CA
+certificate behind the new one. The gauge then shows the earlier of the two end
+dates.
+
+**A self-signed certificate always waits for a restart.** There is no CA that could
+prove the next one.
+
+What common tools give you:
+
+| Tool | What to put into the `cert` file |
+|---|---|
+| `openssl x509 -req` | It writes the certificate alone. Add the CA's behind it. |
+| certbot | `fullchain.pem`, not `cert.pem`. It has the intermediate CA. If the next certificate comes from another intermediate, it waits for a restart. |
+| cert-manager | `tls.crt` has the intermediate CAs, if there are any, but not the root. If the root signs directly, add `ca.crt` behind it. |
 
 ### The Kafka gateway
 

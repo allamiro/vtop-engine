@@ -340,11 +340,12 @@ scraper the CA vouches for served — is not rendered by the chart: kubelet
 httpGet probes cannot present a certificate. A deployment that wants it writes
 `observability.tls.client_ca` into a hand-written config and uses exec probes.
 
-Two things to know operating it. The node reads the certificate and key at
-**start** and has no hot reload yet, so a rotated Secret takes effect on the
-next restart: rotate with `kubectl rollout restart statefulset/<name>` (or a
-Secret-watching restarter) before the old certificate expires — the chart
-cannot add a checksum annotation for a Secret it does not own. And an
+Two things to know operating it. A node takes a renewed certificate over without
+a restart only if `cert.pem` has the CA's certificate behind the endpoint's own
+([The certificate of a metrics endpoint](../../docs/deploy/cluster-plane.md#the-certificate-of-a-metrics-endpoint)).
+For any other change of the Secret, run
+`kubectl rollout restart statefulset/<name>` before the old certificate expires:
+the chart cannot add a checksum annotation for a Secret it does not own. And an
 annotation-driven scraper (`metrics.prometheusAnnotations`) that follows
 `prometheus.io/scheme: https` verifies the certificate against nothing it
 knows when the CA is private: give it the CA (or skip verification in a lab),

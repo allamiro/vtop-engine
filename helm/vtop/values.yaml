@@ -166,10 +166,11 @@ transport:
 # writes `client_ca` into a hand-written config and switches to exec probes.
 # With TLS set, the probes use scheme HTTPS (unverified, as kubelet does),
 # the scrape annotations say https, and the ServiceMonitor scrapes https
-# with metrics.serviceMonitor.tlsConfig. The node reads the material at
-# START: a rotated Secret takes effect on the next restart, so rotate with
-# `kubectl rollout restart` (or a Secret-watching restarter) before the old
-# certificate expires — the chart cannot hash a Secret it does not own.
+# with metrics.serviceMonitor.tlsConfig. A renewed certificate is taken over
+# without a restart if `cert.pem` has the CA's certificate behind the
+# endpoint's own. Without it, and for a self-signed one, run `kubectl rollout
+# restart` before the old certificate expires:
+# https://allamiro.github.io/vtop-engine/deploy/cluster-plane/#the-certificate-of-a-metrics-endpoint
 # ---------------------------------------------------------------------------
 observability:
   tls:

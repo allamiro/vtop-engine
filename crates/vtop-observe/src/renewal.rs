@@ -24,11 +24,12 @@
 
 use crate::certificates::{self, Part, Plane, Reload};
 use rustls::client::verify_server_cert_signed_by_trust_anchor;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::RootCertStore;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use vtop_tls::shown::{renewable, Shown};
@@ -36,16 +37,18 @@ use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
 
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 const SAY_AGAIN: Duration = Duration::from_secs(3600);
-const ORDER: &str =
+pub(crate) const ORDER: &str =
     "https://allamiro.github.io/vtop-engine/deploy/cluster-plane/#renew-the-certificates-in-time";
+const ENDPOINT: &str =
+    "https://allamiro.github.io/vtop-engine/deploy/cluster-plane/#the-certificate-of-a-metrics-endpoint";
 
 /// Where the certificate of a plane is, its key, and the CAs it accepts others
-/// by.
+/// by. A metrics endpoint can go without the last.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paths {
     pub cert: PathBuf,
     pub key: PathBuf,
-    pub ca: PathBuf,
+    pub ca: Option<PathBuf>,
 }
 
 /// What these files hold.
@@ -67,6 +70,30 @@ impl Clone for Files {
 
 /// Reads the files, with every check a start makes.
 pub type Read = fn(&Paths) -> Result<Files, String>;
+
+/// A [`Read`] with no check of its own.
+pub fn from_pem_files(paths: &Paths) -> Result<Files, String> {
+    Ok(Files {
+        chain: certificates_in(&paths.cert)?,
+        key: PrivateKeyDer::from_pem_file(&paths.key)
+            .map_err(|error| format!("parse key {}: {error}", paths.key.display()))?,
+        ca: match &paths.ca {
+            Some(ca) => certificates_in(ca)?,
+            None => Vec::new(),
+        },
+    })
+}
+
+fn certificates_in(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certificates: Vec<_> = CertificateDer::pem_file_iter(path)
+        .map_err(|error| format!("open certificates {}: {error}", path.display()))?
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("parse certificates {}: {error}", path.display()))?;
+    if certificates.is_empty() {
+        return Err(format!("no certificates in {}", path.display()));
+    }
+    Ok(certificates)
+}
 
 /// Files this process has loaded, and what became of them.
 struct Watched {
@@ -106,6 +133,10 @@ enum Not {
     /// The certificate that is shown came from another file, and this one, which
     /// is valid until then, has not changed.
     Behind(String),
+    /// A start takes it, and nothing this process has loaded says which CA
+    /// signed the certificate in use. Most often that is a metrics endpoint with
+    /// no client CA.
+    IssuerUnknown(Then),
 }
 
 /// What an operator has to do before the restart that takes a change.
@@ -118,11 +149,24 @@ enum First {
     CheckTheFile,
 }
 
+/// What there is to do about an unknown issuer, by what the files hold now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Then {
+    /// Put the CA into the file, and restart.
+    AddTheCa,
+    /// The CA is there. A restart loads it.
+    Restart,
+    /// There is no CA to add.
+    SelfSigned,
+}
+
 impl Not {
     fn result(&self) -> Reload {
         match self {
             Self::Usable(_) => Reload::Failed,
-            Self::WhileRunning(..) | Self::Behind(_) => Reload::WaitsForRestart,
+            Self::WhileRunning(..) | Self::Behind(_) | Self::IssuerUnknown(_) => {
+                Reload::WaitsForRestart
+            }
         }
     }
 }
@@ -158,7 +202,9 @@ pub fn load(plane: Plane, paths: &Paths, read: Read) -> Result<Files, String> {
         now.planes.push(plane);
         certificates::watched(plane);
         certificates::loaded(plane, Part::Cert, &paths.cert, &chain);
-        certificates::loaded(plane, Part::Ca, &paths.ca, &watched.loaded.ca);
+        if let Some(ca) = &paths.ca {
+            certificates::loaded(plane, Part::Ca, ca, &watched.loaded.ca);
+        }
     }
     drop(now);
     Ok(watched.loaded.clone())
@@ -209,14 +255,17 @@ impl Watched {
                     Ok(true) => self.say_renewed(&files.chain[0]),
                     Err(why) => not.extend(why),
                 }
-                if files.ca != self.loaded.ca {
-                    not.push(Not::WhileRunning(
-                        First::TrustTheCa,
-                        format!(
-                            "the CA file {} is not the one this process has loaded",
-                            self.paths.ca.display()
-                        ),
-                    ));
+                match &self.paths.ca {
+                    Some(ca) if files.ca != self.loaded.ca => {
+                        not.push(Not::WhileRunning(
+                            First::TrustTheCa,
+                            format!(
+                                "the CA file {} is not the one this process has loaded",
+                                ca.display()
+                            ),
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -266,7 +315,7 @@ impl Watched {
         let new = CertifiedKey::from_der(files.chain.clone(), files.key.clone_key(), &provider)
             .map_err(|error| vec![Not::Usable(format!("the certificate and its key: {error}"))])?;
         if !is_shown {
-            may_replace(&shown, &files.chain, &self.known_ca(), now)?;
+            may_replace(&shown, &files.chain, &self.known_ca(), &files.ca, now)?;
             self.shown.renew(new);
         }
         state.taken = (files.chain.clone(), files.key.clone_key());
@@ -329,6 +378,28 @@ impl Watched {
                  file, which is valid until {end}. If that is still the old one, replace it and \
                  its key too. Otherwise there is nothing to do"
             ),
+            Not::IssuerUnknown(then) => {
+                let then = match then {
+                    Then::AddTheCa => {
+                        "Put the certificate of the CA that signed the new one behind it in that \
+                         file, and restart once. After that, renewals from the same CA are taken \
+                         over"
+                    }
+                    Then::Restart => {
+                        "The files have the certificate of its CA now, so one restart is all that \
+                         is left. After that, renewals from the same CA are taken over"
+                    }
+                    Then::SelfSigned => {
+                        "The new one is self-signed, and a self-signed certificate always waits \
+                         for a restart"
+                    }
+                };
+                format!(
+                    "the new TLS certificate in {cert} waits for a restart, and this process goes \
+                     on with the one it has: nothing it has loaded says which CA signed that one. \
+                     {then}. Whoever connects has to trust the new certificate by then: {ENDPOINT}"
+                )
+            }
         }
     }
 }
@@ -382,10 +453,14 @@ fn end_of(leaf: &CertificateDer<'_>) -> String {
 /// - It is valid now, and for what the old one was: as a server, as a client.
 /// - The same kind of key. An older release or another client may not know
 ///   another one.
+///
+/// `ca` is what this process has loaded. What the CA file holds by now,
+/// `ca_on_disk`, only decides what the operator is told.
 fn may_replace(
     old: &[CertificateDer<'static>],
     new: &[CertificateDer<'static>],
     ca: &[CertificateDer<'static>],
+    ca_on_disk: &[CertificateDer<'static>],
     now: UnixTime,
 ) -> Result<(), Vec<Not>> {
     let ([old_leaf, old_rest @ ..], [new_leaf, new_rest @ ..]) = (old, new) else {
@@ -449,14 +524,23 @@ fn may_replace(
     }
     let another = |why: &str| Some(Not::WhileRunning(First::TrustTheCa, why.to_owned()));
     let mut trust = None;
-    if !issuers
+    if issuers.is_empty() {
+        let mut there = new_rest.iter().chain(ca_on_disk);
+        let then = if there
+            .any(|issuer| issuer != new_leaf && usages().any(|usage| signed_new(issuer, usage)))
+        {
+            Then::Restart
+        } else if new_parsed.subject().as_raw() == new_parsed.issuer().as_raw() {
+            Then::SelfSigned
+        } else {
+            Then::AddTheCa
+        };
+        trust = Some(Not::IssuerUnknown(then));
+    } else if !issuers
         .iter()
         .any(|issuer| usages().any(|usage| signed_new(issuer, usage)))
     {
-        trust = another(
-            "the new certificate was not signed by the CA of the old one, or that CA is in \
-             neither file",
-        );
+        trust = another("the new certificate was not signed by the CA of the old one");
     } else if !issuers.iter().any(|issuer| every_use(issuer)) {
         check.push(
             "the new certificate is not for every use of the old one, as a server or as a client"
@@ -597,13 +681,13 @@ impl Watched {
 
     fn hangs(&self) -> String {
         let Paths { cert, key, ca } = &self.paths;
+        let files = [Some(cert), Some(key), ca.as_ref()].into_iter().flatten();
+        let files: Vec<_> = files.map(|path| path.display().to_string()).collect();
         format!(
-            "reading the TLS files {}, {} and {} takes longer than a minute: their disk or mount \
-             does not answer. This process goes on with the certificate it has, and takes no \
-             renewed one over from there until it does",
-            cert.display(),
-            key.display(),
-            ca.display()
+            "reading the TLS files {} takes longer than a minute: their disk or mount does not \
+             answer. This process goes on with the certificate it has, and takes no renewed one \
+             over from there until it does",
+            files.join(", ")
         )
     }
 }

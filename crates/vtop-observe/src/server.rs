@@ -32,15 +32,15 @@
 //! that CAN reach the port can tie up at most [`MAX_CONNECTIONS`] tasks for
 //! [`CONNECTION_DEADLINE`] rather than spawning unbounded work.
 
-use crate::certificates::{self, Part, Plane};
+use crate::certificates::Plane;
 use crate::readiness::{Readiness, ReadinessGate};
+use crate::renewal::{self, Paths};
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use prometheus::{Encoder, Registry, TextEncoder};
-use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::RootCertStore;
 use std::convert::Infallible;
@@ -52,6 +52,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
+use vtop_tls::shown::shown;
 
 /// Environment variable holding the listen address, e.g. `0.0.0.0:9090`.
 pub const ADDR_ENV: &str = "VTOP_METRICS_ADDR";
@@ -225,33 +226,38 @@ pub struct TlsSettings {
 
 impl TlsSettings {
     /// Load from PEM files; `client_ca` given makes the endpoint mutual.
-    /// Their end dates go to [`crate::certificates`].
     pub fn from_pem_files(
         cert: &Path,
         key: &Path,
         client_ca: Option<&Path>,
     ) -> Result<Self, String> {
-        let certificate_chain = pem_certs(cert)?;
-        let private_key = PrivateKeyDer::from_pem_file(key)
-            .map_err(|error| format!("parse key {}: {error}", key.display()))?;
-        let client_roots = match client_ca {
+        let paths = Paths {
+            cert: cert.to_owned(),
+            key: key.to_owned(),
+            ca: client_ca.map(Path::to_owned),
+        };
+        Self::load(&paths, renewal::from_pem_files)
+    }
+
+    /// What `read` finds at `paths`. [`crate::renewal`] watches the files from
+    /// now on, and their end dates go to [`crate::certificates`].
+    pub fn load(paths: &Paths, read: renewal::Read) -> Result<Self, String> {
+        let files = renewal::load(Plane::Metrics, paths, read)?;
+        let client_roots = match &paths.ca {
             None => None,
             Some(ca) => {
-                let certs = pem_certs(ca)?;
                 let mut roots = RootCertStore::empty();
-                for cert in &certs {
+                for cert in files.ca {
                     roots
-                        .add(cert.clone())
+                        .add(cert)
                         .map_err(|error| format!("add client CA {}: {error}", ca.display()))?;
                 }
-                certificates::loaded(Plane::Metrics, Part::Ca, ca, &certs);
                 Some(roots)
             }
         };
-        certificates::loaded(Plane::Metrics, Part::Cert, cert, &certificate_chain);
         Ok(Self {
-            certificate_chain,
-            private_key,
+            certificate_chain: files.chain,
+            private_key: files.key,
             client_roots,
         })
     }
@@ -259,6 +265,8 @@ impl TlsSettings {
     /// The acceptor: TLS 1.3 only, on aws-lc-rs, like every other plane.
     pub fn acceptor(self) -> Result<TlsAcceptor, String> {
         let provider = crate::tls::crypto_provider();
+        let certificate = shown(self.certificate_chain, self.private_key, &provider)
+            .map_err(|error| error.to_string())?;
         let builder = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(|error| error.to_string())?;
@@ -274,21 +282,9 @@ impl TlsSettings {
             }
             None => builder.with_no_client_auth(),
         }
-        .with_single_cert(self.certificate_chain, self.private_key)
-        .map_err(|error| error.to_string())?;
+        .with_cert_resolver(certificate);
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
-}
-
-fn pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
-    let certs: Vec<_> = CertificateDer::pem_file_iter(path)
-        .map_err(|error| format!("open certificates {}: {error}", path.display()))?
-        .collect::<Result<_, _>>()
-        .map_err(|error| format!("parse certificates {}: {error}", path.display()))?;
-    if certs.is_empty() {
-        return Err(format!("no certificates in {}", path.display()));
-    }
-    Ok(certs)
 }
 
 /// Bind and serve the endpoint on an explicitly configured address.

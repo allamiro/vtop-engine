@@ -27,6 +27,7 @@ struct Authority {
     params: CertificateParams,
     key: KeyPair,
     certificate: CertificateDer<'static>,
+    pem: String,
 }
 
 impl Authority {
@@ -51,6 +52,7 @@ impl Authority {
         };
         Self {
             certificate: certificate.der().clone(),
+            pem: certificate.pem(),
             params,
             key,
         }
@@ -95,7 +97,7 @@ fn replace(
         chain.iter().map(|&one| one.clone()).collect()
     };
     let ca: Chain = ca.iter().map(|ca| ca.certificate.clone()).collect();
-    may_replace(&owned(old), &owned(new), &ca, UnixTime::now())
+    may_replace(&owned(old), &owned(new), &ca, &ca, UnixTime::now())
 }
 
 /// Refused until a restart, for one reason that has `why` in it, and with
@@ -152,11 +154,76 @@ fn a_certificate_of_another_ca_waits_for_a_restart() {
     }
     let new = ca.leaf(&node("1", &["a.example"]));
     let stranger = Authority::new("ca");
-    waits(
-        replace(&[&old], &[&new], &[&stranger]),
-        First::TrustTheCa,
-        "that CA is in neither file",
+    let refused = replace(&[&old], &[&new], &[&stranger]);
+    assert_eq!(refused, Err(vec![Not::IssuerUnknown(Then::AddTheCa)]));
+    // The name is said here too.
+    let another = ca.leaf(&node("2", &["a.example"]));
+    let refused = replace(&[&old], &[&another], &[&stranger]).unwrap_err();
+    let [Not::WhileRunning(First::CheckTheFile, name), Not::IssuerUnknown(Then::AddTheCa)] =
+        refused.as_slice()
+    else {
+        panic!("{refused:?}");
+    };
+    assert!(name.contains("another Common Name"), "{name}");
+}
+
+/// What the operator of a metrics endpoint reads, step by step, when the process
+/// cannot know who signed its certificate.
+#[test]
+fn an_unknown_issuer_is_said_with_what_is_left_to_do() {
+    let ca = Authority::new("ca");
+    let alone = |days: i64| Files {
+        ca: Vec::new(),
+        ..files(&ca, days)
+    };
+    let with_ca = |mut files: Files| {
+        files.chain.push(ca.certificate.clone());
+        files
+    };
+    let old = alone(1);
+    let first = watched("unknown", &old);
+    let clock = Instant::now();
+    let one = |watched: &Watched, files: &Files, what: &str| {
+        let said = see(watched, Ok(files.clone()), clock);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("waits for a restart"), "{said:?}");
+        assert!(said[0].contains(what), "{what:?} is not in {said:?}");
+        assert!(said[0].contains(ENDPOINT), "{said:?}");
+        assert_eq!(watched.shown.chain(), old.chain);
+    };
+    let restart = "one restart is all that is left";
+    let renewed = alone(30);
+    one(&first, &renewed, "behind it in that file, and restart once");
+    // The CA goes behind it, or into the file of the client CA. Either is new,
+    // and said at once.
+    one(&first, &with_ca(renewed.clone()), restart);
+    let in_the_ca_file = Files {
+        ca: vec![ca.certificate.clone()],
+        ..renewed.clone()
+    };
+    let said = see(&first, Ok(in_the_ca_file), clock);
+    assert!(
+        said.iter().all(|line| !line.contains("behind it")),
+        "{said:?}"
     );
+    // Or behind the certificate that is in use.
+    let second = watched("unknown-2", &old);
+    one(&second, &with_ca(old.clone()), restart);
+
+    // After that restart it is taken over.
+    let third = watched("unknown-3", &with_ca(renewed));
+    let next = with_ca(alone(60));
+    assert_eq!(see(&third, Ok(next.clone()), clock), [""; 0]);
+    assert_eq!(third.shown.chain(), next.chain);
+
+    let key = KeyPair::generate().unwrap();
+    let itself = node("1", &["a.example"]).self_signed(&key).unwrap();
+    let itself = Files {
+        chain: vec![itself.der().clone()],
+        key: PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+        ca: Vec::new(),
+    };
+    one(&first, &itself, "a self-signed certificate always waits");
 }
 
 #[test]
@@ -492,7 +559,7 @@ fn paths(name: &str) -> Paths {
     Paths {
         cert: PathBuf::from(format!("/{name}.pem")),
         key: PathBuf::from(format!("/{name}-key.pem")),
-        ca: PathBuf::from("/ca.pem"),
+        ca: Some(PathBuf::from("/ca.pem")),
     }
 }
 
@@ -745,6 +812,82 @@ fn a_loaded_plane_is_looked_at_and_counted() {
     );
 }
 
+/// A metrics endpoint, from its files: both dates, and a renewed certificate in
+/// the next handshake. With no client CA, the CA behind the certificate proves
+/// who signed it.
+#[test]
+fn a_metrics_endpoint_shows_its_renewed_certificate() {
+    let _one = locked(&PROCESS);
+    let ca = Authority::new("ca");
+    let root = tempfile::tempdir().unwrap();
+    // Write a new certificate and key into `dir`, with `behind` after it.
+    let write = |dir: &Path, days: i64, behind: &str| {
+        let mut params = node("metrics", &["localhost"]);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        valid(&mut params, now() - DAY, now() + days * DAY);
+        let key = KeyPair::generate().unwrap();
+        let certificate = params.signed_by(&key, &ca.issuer()).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("cert.pem"), certificate.pem() + behind).unwrap();
+        std::fs::write(dir.join("key.pem"), key.serialize_pem()).unwrap();
+        certificate.der().clone()
+    };
+    let acceptor = |dir: &Path, client_ca: Option<&Path>| {
+        let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+        let settings = crate::TlsSettings::from_pem_files(&cert, &key, client_ca);
+        settings.unwrap().acceptor().unwrap()
+    };
+    // Whoever connects trusts the CA, and shows a certificate if asked for one.
+    let shows = |acceptor: &tokio_rustls::TlsAcceptor| {
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.certificate.clone()).unwrap();
+        let (certificate, key) = ca.sign(&node("scraper", &["scraper"]));
+        let provider = vtop_tls::crypto_provider();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![certificate], key)
+            .unwrap();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let (near, far) = tokio::io::duplex(1 << 16);
+        let runtime = tokio::runtime::Builder::new_current_thread().build();
+        let (accepted, connected) = runtime
+            .unwrap()
+            .block_on(async { tokio::join!(acceptor.accept(near), connector.connect(name, far)) });
+        accepted.unwrap();
+        let connected = connected.unwrap();
+        connected.get_ref().1.peer_certificates().unwrap()[0].clone()
+    };
+
+    let dir = root.path().join("mutual");
+    let first = write(&dir, 100, "");
+    std::fs::write(dir.join("ca.pem"), &ca.pem).unwrap();
+    let mutual = acceptor(&dir, Some(&dir.join("ca.pem")));
+    let ends = || (end("metrics", "cert"), end("metrics", "ca"));
+    let ca_end = end_of(&ca.certificate);
+    assert_eq!(ends(), (end_of(&first), ca_end));
+    assert_eq!(shows(&mutual), first);
+    let second = write(&dir, 200, "");
+    look();
+    assert_eq!(ends(), (end_of(&second), ca_end));
+    assert_eq!(shows(&mutual), second);
+
+    let (alone, behind) = (root.path().join("alone"), root.path().join("behind"));
+    let old = write(&alone, 300, "");
+    write(&behind, 300, &ca.pem);
+    let (unproved, proved) = (acceptor(&alone, None), acceptor(&behind, None));
+    let before = counts("metrics");
+    write(&alone, 400, "");
+    let new = write(&behind, 400, &ca.pem);
+    look();
+    assert_eq!(shows(&unproved), old, "nothing says who signed it");
+    assert_eq!(shows(&proved), new);
+    let [renewed, waits, failed] = before;
+    assert_eq!(counts("metrics"), [renewed + 1, waits + 1, failed]);
+}
+
 /// Two planes can start with copies of one certificate, and each copy is renewed
 /// on its own. They show the same one then, and both have its date.
 #[test]
@@ -789,29 +932,34 @@ fn every_plane_has_the_date_of_what_it_shows() {
 
 /// Two planes have one pair of files, and only one of them has loaded the CA. It
 /// does not matter which of the two looks first, and nothing waits for a restart.
+/// The other one can be a metrics endpoint with no client CA.
 #[test]
 fn planes_that_show_one_certificate_share_what_they_know_of_its_issuer() {
     let _one = locked(&PROCESS);
     let (ca, stranger) = (Authority::new("ca"), Authority::new("stranger"));
-    let both = |days: i64| {
-        let knows = files(&ca, days);
-        let does_not = Files {
-            ca: vec![stranger.certificate.clone()],
-            ..knows.clone()
-        };
-        (knows, does_not)
-    };
-    for (name, order) in [("pair-1", [0, 1]), ("pair-2", [1, 0])] {
+    let stranger = (
+        Some(PathBuf::from("/stranger.pem")),
+        vec![stranger.certificate.clone()],
+    );
+    for (name, order, other) in [
+        ("pair-1", [0, 1], stranger.clone()),
+        ("pair-2", [1, 0], stranger),
+        ("pair-3", [1, 0], (None, Vec::new())),
+    ] {
         let knows = paths(name);
         let does_not = Paths {
-            ca: PathBuf::from("/stranger.pem"),
+            ca: other.0,
             ..paths(name)
         };
         let set = |days: i64| {
-            let files = both(days);
-            put(&knows, Ok(files.0.clone()));
-            put(&does_not, Ok(files.1));
-            files.0
+            let files = files(&ca, days);
+            put(&knows, Ok(files.clone()));
+            let without = Files {
+                ca: other.1.clone(),
+                ..files.clone()
+            };
+            put(&does_not, Ok(without));
+            files
         };
         set(100);
         let planes = [(Plane::MetaPeer, &knows), (Plane::MetaAdmin, &does_not)];
@@ -879,7 +1027,7 @@ fn a_read_that_hangs_holds_up_nothing_and_is_said() {
     assert_eq!(said[0].0, Path::new("/stuck.pem"));
     let line = &said[0].1;
     assert!(
-        line.contains("/stuck.pem, /stuck-key.pem and /ca.pem"),
+        line.contains("/stuck.pem, /stuck-key.pem, /ca.pem takes longer than a minute"),
         "{line}"
     );
     assert!(line.contains("does not answer"), "{line}");
