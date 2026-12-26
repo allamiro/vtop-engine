@@ -476,8 +476,46 @@ impl CandidateLocalView for vtop_broker::replication::InProcessFollower {
     }
 }
 
+/// A local view whose every call steps aside from the runtime's workers.
+///
+/// Each of them waits for a lock that an append holds over its fsync, or
+/// writes itself, and the lease agent makes them on its own task. On a disk
+/// that hangs, the node's other tasks went on only if another worker was left
+/// to run them (#727).
+struct BesideTheRuntime(Arc<dyn CandidateLocalView>);
+
+impl CandidateLocalView for BesideTheRuntime {
+    fn local_committed_offset(&self) -> u64 {
+        beside_the_runtime(|| self.0.local_committed_offset())
+    }
+
+    fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
+        beside_the_runtime(|| self.0.epoch_starts())
+    }
+
+    fn sealed_prefix_end(&self) -> Option<u64> {
+        beside_the_runtime(|| self.0.sealed_prefix_end())
+    }
+
+    fn local_next_offset(&self) -> Option<u64> {
+        beside_the_runtime(|| self.0.local_next_offset())
+    }
+
+    fn seen_mark(&self) -> Option<u64> {
+        beside_the_runtime(|| self.0.seen_mark())
+    }
+
+    fn fence_for_probe(&self, fencing_epoch: u64) -> Result<u64, String> {
+        beside_the_runtime(|| self.0.fence_for_probe(fencing_epoch))
+    }
+
+    fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
+        beside_the_runtime(|| self.0.adopt_attested_history(fencing_epoch))
+    }
+}
+
 pub struct ReplicaPlaneProbe {
-    view: Arc<dyn CandidateLocalView>,
+    view: BesideTheRuntime,
     node_uuid: Uuid,
     client: vtop_broker::replication::ReplicaStatusClient,
     followers: Vec<FollowerEndpoint>,
@@ -529,7 +567,7 @@ impl ReplicaPlaneProbe {
         range: vtop_protocol::RangeIdentity,
     ) -> Self {
         Self {
-            view,
+            view: BesideTheRuntime(view),
             node_uuid,
             client,
             followers,
@@ -777,14 +815,14 @@ impl ReplicaPlaneProbe {
         // next grant or retry re-probes.
         self.lock_histories().clear();
         let mut own_holds = None;
-        let fenced = beside_the_runtime(|| self.view.fence_for_probe(fencing_epoch));
+        let fenced = self.view.fence_for_probe(fencing_epoch);
         let local_committed_offset = match fenced {
             // The vote arrives FROM the fence — measured inside the same
             // critical section that stopped the log, because a rival
             // adoption right after the fence reopens it (review). Blocking
             // is fine here: promotion is a request handler, not a scrape,
-            // and it is allowed to queue behind an append. It waits beside the
-            // runtime, so that the other tasks go on.
+            // and it is allowed to queue behind an append. Like every call
+            // of the view, it waits beside the runtime.
             Ok(offset) => Some(offset),
             Err(reason) => {
                 own_holds = vtop_broker::replication::held_epoch_in(&reason);
@@ -4291,7 +4329,7 @@ impl LeaseAgent {
     /// still carries the sealed prefix the node knows (#240 item 5). A
     /// replicated range's probe carries its view already.
     pub fn with_local_view(mut self, view: Arc<dyn CandidateLocalView>) -> Self {
-        self.promoter.local_view = Some(view);
+        self.promoter.local_view = Some(Arc::new(BesideTheRuntime(view)));
         self
     }
 

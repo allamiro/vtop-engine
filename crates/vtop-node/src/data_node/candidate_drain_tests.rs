@@ -1,6 +1,7 @@
 //! A candidate that cannot open its range again to follow stops, and hands the
 //! lease back before it does (#727). Until it is handed back, no other replica
-//! can serve the range.
+//! can serve the range. The same for one that is told to stop while its disk
+//! hangs, and until then its other tasks go on.
 
 use super::*;
 use std::sync::Mutex;
@@ -27,6 +28,7 @@ struct Leases {
     /// What `now` becomes, and after how many reads of it.
     then: Option<(usize, Lease)>,
     highest: u64,
+    renewals: usize,
     /// It answers nothing more from the first release on, as metadata without
     /// a majority does.
     silent_at_release: bool,
@@ -43,6 +45,7 @@ impl Metadata {
             now: Some((RIVAL, EPOCH - 1)),
             then: None,
             highest: EPOCH - 1,
+            renewals: 0,
             silent_at_release: false,
             silent_since: None,
         })))
@@ -53,6 +56,9 @@ impl Metadata {
     /// The highest epoch it ever granted.
     fn highest(&self) -> u64 {
         self.0.lock().unwrap().highest
+    }
+    fn renewals(&self) -> usize {
+        self.0.lock().unwrap().renewals
     }
     async fn answers(&self) {
         if self.0.lock().unwrap().silent_since.is_some() {
@@ -112,6 +118,7 @@ impl vtop_meta::AdminHandler for Metadata {
                 expected_fencing_epoch,
                 ..
             } if leases.now == Some((holder_node_uuid, expected_fencing_epoch)) => {
+                leases.renewals += 1;
                 MetadataResponse::LeaseGranted {
                     fencing_epoch: expected_fencing_epoch,
                 }
@@ -240,24 +247,34 @@ struct Running {
     _others: [tempfile::TempDir; 2],
     metadata: Arc<Metadata>,
     observability: Arc<NodeObservability>,
-    node: std::thread::JoinHandle<()>,
+    has_ended: Box<dyn Fn() -> bool + Send + Sync>,
     /// What the node ended with, and the lease at that moment.
     ended: tokio::sync::oneshot::Receiver<(Result<(), String>, Lease)>,
-    _shutdown: tokio::sync::watch::Sender<bool>,
+    shutdown: tokio::sync::watch::Sender<bool>,
     _peer: tokio::sync::oneshot::Sender<()>,
     _serving: Aborting,
+}
+
+/// Where a node runs.
+enum On {
+    /// A thread of its own, as the main thread of a `vtop-node` process is. For
+    /// a start whose files hang: a node reads them where it runs, and a worker
+    /// may be the one that waits for all timers and sockets.
+    AThread,
+    /// A worker, which the node's other tasks need too.
+    AWorker,
 }
 
 impl Running {
     /// Started, and following the rival.
     async fn start() -> Self {
-        let running = Self::launch(tempfile::tempdir().unwrap()).await;
+        let running = Self::launch(tempfile::tempdir().unwrap(), On::AWorker).await;
         running.exports("vtop_broker_local_committed_offset").await;
         running
     }
 
     /// Started in `dir`, while the rival leads.
-    async fn launch(dir: tempfile::TempDir) -> Self {
+    async fn launch(dir: tempfile::TempDir, on: On) -> Self {
         let [peer_dir, tls_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
         // A candidate fences its peers, and only TLS says who asks for that.
         let certificates = [SELF, LIVE_PEER].map(certificate);
@@ -317,26 +334,33 @@ impl Running {
         let observability =
             Arc::new(NodeObservability::new("data-candidate", &SELF.to_string()).unwrap());
         let (shutdown, watched) = tokio::sync::watch::channel(false);
-        // On a thread of its own, as the main thread of a `vtop-node` process
-        // runs it. The node reads its files where it runs. As a task it could
-        // hold up the one worker that waits for all timers and sockets.
         let (tell, ended) = tokio::sync::oneshot::channel();
-        let node = std::thread::spawn({
+        let node = {
             let (metadata, observability) = (Arc::clone(&metadata), Arc::clone(&observability));
-            let runtime = tokio::runtime::Handle::current();
-            move || {
-                let result = runtime.block_on(serve(config, &observability, None, watched));
+            async move {
+                let result = serve(config, &observability, None, watched).await;
                 let _ = tell.send((result, metadata.lease()));
             }
-        });
+        };
+        let has_ended: Box<dyn Fn() -> bool + Send + Sync> = match on {
+            On::AThread => {
+                let runtime = tokio::runtime::Handle::current();
+                let node = std::thread::spawn(move || runtime.block_on(node));
+                Box::new(move || node.is_finished())
+            }
+            On::AWorker => {
+                let node = tokio::spawn(node);
+                Box::new(move || node.is_finished())
+            }
+        };
         Self {
             dir,
             _others: [peer_dir, tls_dir],
             metadata,
             observability,
-            node,
+            has_ended,
             ended,
-            _shutdown: shutdown,
+            shutdown,
             _peer: stop_peer,
             _serving: serving,
         }
@@ -364,7 +388,7 @@ impl Running {
     async fn wait_for(&self, what: &str, is_so: impl Fn() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while !is_so() {
-            assert!(!self.node.is_finished(), "the node ended before: {what}");
+            assert!(!(self.has_ended)(), "the node ended before: {what}");
             assert!(std::time::Instant::now() < deadline, "never: {what}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -380,11 +404,15 @@ impl Running {
 
     /// The error it ends with, and the lease at that moment.
     async fn ends(self, within: Duration) -> (String, Lease) {
-        let (ended, lease) = tokio::time::timeout(within, self.ended)
+        let (ended, lease) = self.result(within).await;
+        (ended.expect_err("the node cannot open its files"), lease)
+    }
+
+    async fn result(self, within: Duration) -> (Result<(), String>, Lease) {
+        tokio::time::timeout(within, self.ended)
             .await
             .expect("the node ends")
-            .unwrap();
-        (ended.expect_err("the node cannot open its files"), lease)
+            .unwrap()
     }
 }
 
@@ -464,6 +492,127 @@ async fn a_candidate_that_lost_the_range_in_the_build_hands_it_back_before_it_st
     running.ends_with_the_range_handed_back("epochs").await;
 }
 
+/// A read that hangs until this is dropped, or for at most a minute. The limit
+/// is for a node that hangs with it: the test must get to say so.
+#[cfg(unix)]
+struct HangingRead {
+    let_go: std::sync::mpsc::Sender<()>,
+    in_time: std::thread::JoinHandle<bool>,
+}
+
+#[cfg(unix)]
+impl HangingRead {
+    fn of(writer: std::fs::File) -> Self {
+        let (let_go, told) = std::sync::mpsc::channel::<()>();
+        let in_time = std::thread::spawn(move || {
+            let told = told.recv_timeout(Duration::from_secs(60));
+            drop(writer);
+            told != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        });
+        Self { let_go, in_time }
+    }
+
+    /// All that was seen until now was seen while the read hung.
+    fn ends(self) {
+        drop(self.let_go);
+        let in_time = self.in_time.join().unwrap();
+        assert!(in_time, "the node did nothing until the read returned");
+    }
+}
+
+/// What the node answers at `path` of its health and metrics port.
+async fn answer(port: std::net::SocketAddr, path: &str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let ask = async {
+        let mut stream = tokio::net::TcpStream::connect(port).await.unwrap();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: node\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    };
+    tokio::time::timeout(Duration::from_secs(20), ask)
+        .await
+        .expect("the port answers")
+}
+
+/// The read of `file` hangs in the take-over, on a node with one worker thread.
+/// It keeps the lease, says that it does not serve, and stops when it is told
+/// to.
+#[cfg(unix)]
+async fn a_take_over_hangs_at(file: &str) {
+    let running = Running::start().await;
+    let port = crate::config::ObservabilityConfig {
+        listen: Some("127.0.0.1:0".to_owned()),
+        tls: None,
+    };
+    let port = running.observability.serve(&port).await.unwrap().unwrap();
+    let pipe = running.path(file);
+    make_pipe(&pipe);
+    running.metadata.is_free();
+    let read = HangingRead::of(opened_by_a_reader(&pipe).await);
+
+    let renewals = running.metadata.renewals();
+    running
+        .wait_for("two more renewals", || {
+            running.metadata.renewals() >= renewals + 2
+        })
+        .await;
+    assert_eq!(running.metadata.lease(), Some((SELF, EPOCH)));
+    assert!(answer(port, "/healthz").await.contains(" 200 "));
+    assert!(answer(port, "/metrics").await.contains(" 200 "));
+    let ready = answer(port, "/readyz").await;
+    assert!(ready.contains("role transition in progress"), "{ready}");
+
+    running.shutdown.send(true).unwrap();
+    let (ended, lease) = running.result(Duration::from_secs(20)).await;
+    assert_eq!(ended, Ok(()));
+    assert_eq!(lease, None, "the node ended and still holds the range");
+    read.ends();
+}
+
+/// This file is read when the range is opened, before the streams start.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_candidate_whose_disk_hangs_as_it_opens_the_range_to_lead_goes_on_and_stops() {
+    a_take_over_hangs_at("committed-floor").await;
+}
+
+/// And this one when the leader is built, after them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_candidate_whose_disk_hangs_as_it_builds_the_leader_goes_on_and_stops() {
+    a_take_over_hangs_at("fencing-epochs.broken").await;
+}
+
+/// The same on the way back, while metadata has given it the range once more.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_demoted_leader_whose_disk_hangs_goes_on_and_stops() {
+    let running = Running::start().await;
+    let port = crate::config::ObservabilityConfig {
+        listen: Some("127.0.0.1:0".to_owned()),
+        tls: None,
+    };
+    let port = running.observability.serve(&port).await.unwrap().unwrap();
+    running.metadata.is_free();
+    running.exports("vtop_broker_follower_connected").await;
+    let pipe = running.path("fencing-epochs.broken");
+    make_pipe(&pipe);
+    running.metadata.is_lost_and_won_again(1);
+    let read = HangingRead::of(opened_by_a_reader(&pipe).await);
+
+    assert!(answer(port, "/healthz").await.contains(" 200 "));
+    let ready = answer(port, "/readyz").await;
+    assert!(ready.contains("role transition in progress"), "{ready}");
+
+    running.shutdown.send(true).unwrap();
+    let (ended, lease) = running.result(Duration::from_secs(30)).await;
+    assert_eq!(ended, Ok(()));
+    assert_eq!(lease, None, "the node ended and still holds the range");
+    read.ends();
+}
+
 /// Metadata that lost its majority does not answer the release: the agent gives
 /// up, and the node ends with the same error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -493,7 +642,7 @@ async fn a_candidate_that_cannot_open_its_files_never_asks_for_the_range() {
     drop(open_range(dir.path(), first, &range(), roll(), creation(SELF)).unwrap());
     let pipe = dir.path().join("fencing-epochs.broken");
     make_pipe(&pipe);
-    let running = Running::launch(dir).await;
+    let running = Running::launch(dir, On::AThread).await;
     running.metadata.is_free();
     // The start waits in the read of the first file, and then fails at the next.
     let writer = opened_by_a_reader(&pipe).await;

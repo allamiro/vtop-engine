@@ -37,7 +37,7 @@ impl AdminAuthorizationConfig {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsPaths {
     pub ca: PathBuf,
@@ -94,7 +94,7 @@ impl Default for MetaTimersConfig {
 /// bind failure is fatal — the operator asked for this endpoint, and a node
 /// that silently came up unscrapeable would pass its own health gate while
 /// being invisible to the one thing meant to watch it.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservabilityConfig {
     /// `host:port` for `/metrics`, `/healthz`, and `/readyz`. Bind it to a
@@ -1172,7 +1172,7 @@ pub fn refuse_kafka_gateway_misuse(
 }
 
 /// The observability endpoint's TLS material (#294 slice 4).
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ObservabilityTls {
     pub cert: PathBuf,
@@ -1411,7 +1411,7 @@ pub enum DataRole {
     Candidate,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RangeConfig {
     pub topic: String,
@@ -1484,7 +1484,7 @@ pub enum SegmentFormatConfig {
 }
 
 /// A data-plane node process (one range, mirroring the library harnesses).
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DataNodeConfig {
     pub role: DataRole,
@@ -1815,7 +1815,7 @@ pub fn refuse_group_commit_misuse(
 
 /// What a range keeps on disk before its oldest sealed segments are
 /// reclaimed (#290).
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionConfig {
     /// Total bytes the range may hold: encoded record frames (sealed content
@@ -1836,7 +1836,7 @@ pub struct RetentionConfig {
 }
 
 /// Where to reach the metadata admin endpoint, and how hard to hold the lease.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeaseConfig {
     /// `host:port` of any metadata node's admin listener.
