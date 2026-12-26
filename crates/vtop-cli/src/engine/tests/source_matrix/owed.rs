@@ -167,6 +167,43 @@ impl Rig {
         assert_eq!(arrived, wanted);
     }
 
+    /// Run `sql` on the ledger that the next engine opens.
+    async fn on_the_ledger(&self, sql: String) {
+        change_ledger(&self.cfg, sql).await;
+    }
+
+    /// So many more committed batches at the path, of the file that has the
+    /// newest one, and as new as that one. They hold what it holds.
+    async fn crowd_the_path(&self, batches: usize) {
+        let newest = "(SELECT batch_id FROM batches WHERE state = 'source_committed' \
+                       ORDER BY created_at DESC, batch_id DESC LIMIT 1)";
+        self.on_the_ledger(format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {batches}) \
+             INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+                                  progress_start_json, progress_end_json, object_uri, \
+                                  object_sha256, created_at, updated_at) \
+             SELECT batch_id || '-crowd-' || i, tenant, source_type, source_name, format, \
+                    'batching', progress_start_json, progress_end_json, object_uri, \
+                    object_sha256, created_at, updated_at \
+               FROM batches, n WHERE batch_id = {newest}; \
+             UPDATE batches SET state = 'verified' WHERE batch_id LIKE '%-crowd-%'; \
+             UPDATE batches SET state = 'source_committed' WHERE batch_id LIKE '%-crowd-%';"
+        ))
+        .await;
+    }
+
+    /// The rows as v0.12 wrote them: its markers had no digest.
+    async fn as_v0_12_wrote_them(&self) {
+        let ledger = self.cfg.resolve_state_store().unwrap();
+        let without = |column: &str| match ledger.is_postgres() {
+            true => format!("{column} = ({column}::jsonb - 'prefix_digest')::text"),
+            false => format!("{column} = json_remove({column}, '$.prefix_digest')"),
+        };
+        let (start, end) = (without("progress_start_json"), without("progress_end_json"));
+        self.on_the_ledger(format!("UPDATE batches SET {start}, {end};"))
+            .await;
+    }
+
     /// Start again, with the file open.
     async fn restart(&mut self) {
         if self.engine.is_some() {
@@ -1001,6 +1038,48 @@ async fn a_range_that_was_read_again_is_retired_without_its_file() {
             if after != "renamed" || source == Source::SyslogSpool {
                 rig.row_of(0, BatchState::Superseded).await;
             }
+        }
+    }
+}
+
+/// More batches of the path were archived since the range failed than the ledger
+/// reads for the answer, and none that it read holds the range. The range was
+/// archived, but that is not known: it is read again where the file is there, and
+/// where it is gone the log does not call it lost without saying so.
+#[tokio::test]
+async fn a_range_among_too_many_batches_is_not_known_to_be_archived() {
+    const NOT_KNOWN: &str = "is archived is not known";
+    for source in FILES {
+        for (part, gone) in [(false, false), (false, true), (true, false), (true, true)] {
+            let at = format!("{source:?}, part: {part}, gone: {gone}");
+            let mut rig = rig(source, "owed-too-many", 2).await;
+            rig.write(APP, "failed", 2).await;
+            rig.fail_batches(1, None).await;
+            rig.settle().await;
+            rig.write(APP, "above", 2).await;
+            rig.settle().await;
+            rig.assert_once(&at).await;
+            rig.stop();
+            if gone {
+                std::fs::remove_file(rig.path(APP)).unwrap();
+            }
+            let mut engine = rig.new_engine().await;
+            let ledger = FaultyLedger::install(&mut engine, &[]).await;
+            ledger
+                .only_part
+                .store(part, std::sync::atomic::Ordering::Relaxed);
+            rig.recover(engine).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+            assert_eq!(times(&rig, NOT_KNOWN), usize::from(part), "{at}");
+            assert_eq!(rig.refused(), u64::from(part && gone), "{at}");
+            assert_eq!(times(&rig, "are not in the archive"), 0, "{at}");
+            // Read again it is the same batch, and replaces its own object.
+            rig.assert_once(&at).await;
+            let mut ranges = rig.committed_ranges().await;
+            ranges.retain(|&(start, _)| start == 0);
+            let times = 1 + usize::from(part && !gone);
+            assert_eq!(ranges.len(), times, "{at}: archived again");
         }
     }
 }
@@ -4693,5 +4772,507 @@ async fn a_short_file_written_anew_that_fails_at_the_same_byte_is_archived() {
         assert_eq!(rig.refused(), 1, "{source:?}: the old one is named");
         let twice = rig.groups(|copies| copies > 1).await;
         assert_eq!(twice, Vec::<String>::new(), "{source:?}");
+    }
+}
+
+/// A range failed, later ones of its file are committed, the file was rotated,
+/// and the new file at the path has more batches than the ledger looks through
+/// for the newest one of a file. The range was archived nowhere. It is archived
+/// once, by an engine that runs on and by the next start, also from the rows that
+/// v0.12 left. The engine looks through a hundredth of what it does look through.
+#[tokio::test]
+async fn a_range_whose_file_was_rotated_long_ago_is_archived_once() {
+    if no_mode_stops_us() {
+        return;
+    }
+    const PAGE: u32 = 100;
+    const CROWD: usize = 101;
+    let mut wrong = Vec::new();
+    for source in [Source::File, Source::WholeFile] {
+        for (starts, v0_12) in [(true, false), (true, true), (false, false)] {
+            let mut rig = rig(source, "owed-crowded", 2).await;
+            rig.leave_behind(APP, "failed", 2, "above", true).await;
+            rotate(&rig.path(APP));
+            for _ in 0..2 {
+                rig.write(APP, "new", 1).await;
+                rig.pass_unforced().await;
+            }
+            rig.pass_unforced().await;
+            assert_eq!(rig.lines_lost().await, ["failed"], "{source:?}");
+            if starts {
+                rig.stop();
+            }
+            rig.crowd_the_path(CROWD).await;
+            if v0_12 {
+                rig.as_v0_12_wrote_them().await;
+            }
+            let_in(&rig.path("app.log.1"));
+            if starts {
+                let mut engine = rig.new_engine().await;
+                engine.owed.rows_of_a_page = PAGE;
+                rig.recover(engine).await;
+            } else {
+                rig.engine().owed.rows_of_a_page = PAGE;
+            }
+            let until = Instant::now() + Duration::from_secs(20);
+            while !rig.lines_lost().await.is_empty() && Instant::now() < until {
+                let _ = rig.pass(false).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            rig.settle().await;
+            let lost = rig.lines_lost().await;
+            let twice = rig.groups(|copies| copies > 1).await;
+            let refused = rig.refused();
+            if (lost.len(), twice.len(), refused) != (0, 0, 0) {
+                wrong.push(format!(
+                    "{source:?}, starts: {starts}, v0.12: {v0_12}: lost {lost:?}, twice \
+                     {twice:?}, refused {refused}, named {:?}",
+                    alarms(&rig)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same, and no pass has time to go through all of the path. The search goes
+/// on in the next one. Until it is over the range is neither handed back nor
+/// given up, and the log names it like any other that does not get archived.
+#[tokio::test]
+async fn a_range_waits_for_the_last_batch_of_its_file_to_be_found() {
+    if no_mode_stops_us() {
+        return;
+    }
+    const NOT_FOUND: &str = "was not found yet: the state store has very many batches";
+    const NAMED: &str = "failed and could not be read again for";
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = rig(source, "owed-crowded-slow", 2).await;
+        let (logs, _capturing) = CapturedLogs::start_at(tracing::Level::INFO);
+        rig.logs = logs;
+        rig.leave_behind(APP, "failed", 2, "above", true).await;
+        rotate(&rig.path(APP));
+        for _ in 0..2 {
+            rig.write(APP, "new", 1).await;
+            rig.pass_unforced().await;
+        }
+        rig.pass_unforced().await;
+        assert_eq!(rig.lines_lost().await, ["failed"], "{at}");
+        rig.crowd_the_path(450).await;
+        rig.engine().owed.rows_of_a_page = 100;
+        rig.engine().owed.patience = Duration::ZERO;
+        rig.engine().owed.report_after = Duration::ZERO;
+        let_in(&rig.path("app.log.1"));
+        let refused = rig.refused();
+        let mut waited = 0;
+        let until = Instant::now() + Duration::from_secs(60);
+        while !rig.lines_lost().await.is_empty() && Instant::now() < until {
+            let _ = rig.pass(false).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let is_owed = rig.engine().ranges_owed(&source.source_type()) == 1;
+            waited += usize::from(is_owed && times(&rig, NOT_FOUND) > 0);
+        }
+        // Five pages, one for each try.
+        assert!(waited >= 4, "{at}: {waited}");
+        assert_eq!(times(&rig, NOT_FOUND), 1, "{at}");
+        assert_eq!(times(&rig, NAMED), 1, "{at}");
+        // Because of that, and not after a hand-back that came to nothing.
+        let why = times(&rig, "was not found yet in the state store");
+        assert_eq!(why, 1, "{at}: another reason");
+        assert_eq!(rig.refused(), refused + 1, "{at}");
+        rig.settle().await;
+        rig.assert_once(&at).await;
+    }
+}
+
+/// The last batch of a file was archived, and the ledger did not record it at
+/// first. Meanwhile the engine looks for the newest one of the file, and passes the
+/// place of that batch. When it is recorded, the search begins again: with what it
+/// had, a batch further down is taken for the newest one, and a range between the
+/// two is handed back to a source that is past it. One time a page gets no answer
+/// just before. And one time the batch waited for the object store.
+#[tokio::test]
+async fn a_batch_recorded_late_begins_the_search_again() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        for case in [
+            "a page is refused",
+            "plain",
+            "settles first",
+            "waits for the store",
+        ] {
+            let at = format!("{source:?}, {case}");
+            let waits_for_the_store = case == "waits for the store";
+            let mut rig = rig(source, "owed-late", 2).await;
+            let is_committed = |row: &BatchRecord| row.state == BatchState::SourceCommitted;
+            for _ in 0..2 {
+                rig.write(APP, "first", 1).await;
+                rig.pass_unforced().await;
+            }
+            rig.passes_until("the first lines are committed", |rows| {
+                rows.iter().any(is_committed)
+            })
+            .await;
+            let first = rig.rows().await.remove(0);
+            rig.leave_behind(APP, "failed", 2, "above", true).await;
+            let mut rows = rig.rows().await;
+            rows.retain(|row| is_committed(row) && row.batch_id != first.batch_id);
+            let above = rows.remove(0);
+            assert!(rows.is_empty(), "{at}: {rows:?}");
+            rotate(&rig.path(APP));
+            for _ in 0..2 {
+                rig.write(APP, "new", 1).await;
+                rig.pass_unforced().await;
+            }
+            rig.passes_until("the new file is committed", |rows| {
+                rows.iter().filter(|row| is_committed(row)).count() == 3
+            })
+            .await;
+            rig.pass_until_none_is_under_way().await;
+            assert_eq!(rig.lines_lost().await, ["failed"], "{at}");
+            // Batches of the new file above that last batch, and 200 of them below.
+            rig.crowd_the_path(600).await;
+            let just_after = first.created_at.parse::<chrono::DateTime<Utc>>().unwrap()
+                + chrono::Duration::nanoseconds(1);
+            let just_after = just_after.format("%Y-%m-%dT%H:%M:%S%.9f+00:00").to_string();
+            assert_eq!(just_after.len(), above.created_at.len(), "{at}");
+            assert!(just_after < above.created_at, "{at}");
+            let id = above.batch_id.replace('\'', "''");
+            rig.on_the_ledger(format!(
+                "UPDATE batches SET created_at = '{just_after}' \
+                    WHERE batch_id LIKE '%-crowd-1__' OR batch_id LIKE '%-crowd-2__'; \
+                 UPDATE batches SET state = 'verified' WHERE batch_id = '{id}';"
+            ))
+            .await;
+            let engine = rig.engine();
+            // The store does not answer about it.
+            let no_answer = engine.late.hang();
+            if waits_for_the_store {
+                engine.hold_for_the_store(&above, None);
+            } else {
+                let mut held = Unsettled::commit_failed(
+                    &above.batch_id,
+                    &source.source_type(),
+                    &above.source_name,
+                );
+                // The next pass does not try to record it.
+                held.held_back = true;
+                held.committed_at_hold = Some(i128::MAX);
+                engine.unsettled.push(held);
+            }
+            engine.owed.rows_of_a_page = 100;
+            engine.owed.patience = Duration::ZERO;
+            engine.owed.last_patience = Duration::ZERO;
+            let ledger = FaultyLedger::install(engine, &[]).await;
+            let_in(&rig.path("app.log.1"));
+            let is_past = |row: &BatchRecord| {
+                let to = ledger.paged_to.lock().unwrap().clone();
+                to.is_some_and(|to| to < (row.created_at.clone(), row.batch_id.clone()))
+            };
+            let until = Instant::now() + Duration::from_secs(60);
+            while !is_past(&above) {
+                assert!(Instant::now() < until, "{at}: the search does not get on");
+                let _ = rig.pass(true).await;
+            }
+            assert!(!is_past(&first), "{at}: the search is over");
+            assert_eq!(rig.engine().ranges_owed(&source.source_type()), 1, "{at}");
+            let source_type = source.source_type();
+            let waits =
+                |engine: &Engine| engine.unsettled.len() + engine.batches_waiting(&source_type);
+            assert_eq!(waits(rig.engine()), 1, "{at}: it is recorded");
+            if case == "a page is refused" {
+                ledger.armed.lock().unwrap().push(LedgerWrite::Page);
+                let _ = rig.pass(true).await;
+                assert!(ledger.armed.lock().unwrap().is_empty(), "{at}: not asked");
+            }
+            rig.on_the_ledger(format!(
+                "UPDATE batches SET state = 'source_committed' WHERE batch_id = '{id}';"
+            ))
+            .await;
+            if waits_for_the_store {
+                let engine = rig.engine();
+                engine.act_on_an_early_answer(&source_type).await;
+            } else if case == "settles first" {
+                rig.engine().owed.put_off();
+                rig.pass_unforced().await;
+            }
+            if waits_for_the_store || case == "settles first" {
+                assert_eq!(waits(rig.engine()), 0, "{at}: it is not settled");
+                assert_eq!(rig.lines_lost().await, ["failed"], "{at}");
+            }
+            drop(no_answer);
+            let until = Instant::now() + Duration::from_secs(20);
+            while !rig.lines_lost().await.is_empty() && Instant::now() < until {
+                let _ = rig.pass(true).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            rig.settle().await;
+            rig.assert_once(&at).await;
+            assert_eq!(rig.refused(), 0, "{at}");
+        }
+    }
+}
+
+/// The real source, but the first time it is asked after a hand-back it does not
+/// say where it reads on, as when the file was renamed just then.
+struct SaysNothing {
+    inner: Box<dyn SourceAdapter>,
+    is_silent: std::sync::atomic::AtomicBool,
+}
+
+impl SaysNothing {
+    fn install(engine: &mut Engine, source_type: &SourceType) {
+        let silent = SaysNothing {
+            inner: engine.adapters.remove(source_type).unwrap(),
+            is_silent: false.into(),
+        };
+        engine
+            .adapters
+            .insert(source_type.clone(), Box::new(silent));
+    }
+}
+
+#[async_trait::async_trait]
+impl SourceAdapter for SaysNothing {
+    async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+        self.inner.discover_sources().await
+    }
+    async fn read_batch_candidates(
+        &mut self,
+        source: &DiscoveredSource,
+        max_records: usize,
+        max_bytes: usize,
+        max_wait: Duration,
+    ) -> Result<Vec<ReadResult>, VtopError> {
+        self.inner
+            .read_batch_candidates(source, max_records, max_bytes, max_wait)
+            .await
+    }
+    async fn read_all_batch_candidates(
+        &mut self,
+        sources: &[DiscoveredSource],
+        max_records: usize,
+        max_bytes: usize,
+        max_wait: Duration,
+    ) -> Result<vtop_adapters::base::AdapterReadReport, VtopError> {
+        self.inner
+            .read_all_batch_candidates(sources, max_records, max_bytes, max_wait)
+            .await
+    }
+    async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+        self.inner.commit_progress(marker).await
+    }
+    async fn replay_from_marker(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
+        self.inner.replay_from_marker(marker).await
+    }
+    async fn replay_from_markers(
+        &mut self,
+        markers: &[ProgressMarker],
+    ) -> Vec<Result<(), VtopError>> {
+        let handed_back = self.inner.replay_from_markers(markers).await;
+        *self.is_silent.get_mut() = true;
+        handed_back
+    }
+    fn read_position(&self, marker: &ProgressMarker) -> Option<i128> {
+        let is_silent = &self.is_silent;
+        if is_silent.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.inner.read_position(marker)
+    }
+    fn committed_through(&self, marker: &ProgressMarker) -> Option<i128> {
+        self.inner.committed_through(marker)
+    }
+    async fn reach_range(&self, start: &ProgressMarker, end: &ProgressMarker) -> Option<Reached> {
+        self.inner.reach_range(start, end).await
+    }
+    fn source_replaced(&self, marker: &ProgressMarker) -> bool {
+        self.inner.source_replaced(marker)
+    }
+    fn bound_replays(&mut self, ranges: &[vtop_adapters::ReplayRange]) -> Vec<bool> {
+        self.inner.bound_replays(ranges)
+    }
+    fn source_type(&self) -> SourceType {
+        self.inner.source_type()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self.inner.as_any_mut()
+    }
+}
+
+/// Two engines on one ledger, and the other one has a batch of the file under way
+/// that it made before. It commits that batch when this start has looked for the
+/// newest one of the file. Of a rotated file the start then reads how far it is
+/// archived, and reads on above that batch. What failed below it is archived once
+/// all the same: the start looks again. A file or a spool at its path is read from
+/// before the range, and that batch a second time: into the same object, if it is
+/// cut as before and in the same hour.
+#[tokio::test]
+async fn a_batch_that_another_engine_commits_during_a_start_hides_no_range() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for (source, rotates, is_silent) in [
+        (Source::File, true, false),
+        (Source::File, true, true),
+        (Source::File, false, false),
+        (Source::WholeFile, true, false),
+        (Source::WholeFile, false, false),
+        (Source::SyslogSpool, false, false),
+    ] {
+        let at = format!("{source:?}, rotated: {rotates}, silent: {is_silent}");
+        let mut rig = rig(source, "owed-two-engines", 2).await;
+        rig.leave_behind(APP, "failed", 2, "above", true).await;
+        if rotates {
+            rotate(&rig.path(APP));
+            for _ in 0..2 {
+                rig.write(APP, "new", 1).await;
+                rig.pass_unforced().await;
+            }
+            rig.pass_unforced().await;
+        }
+        assert_eq!(rig.lines_lost().await, ["failed"], "{at}");
+        // The batch above the failed one is the first that was committed.
+        let mut rows = rig.rows().await;
+        rows.retain(|row| row.state == BatchState::SourceCommitted);
+        rows.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+        let id = rows[0].batch_id.replace('\'', "''");
+        assert!(start_position(&rows[0].progress_start) > 0, "{at}");
+        rig.stop();
+        rig.on_the_ledger(format!(
+            "UPDATE batches SET state = 'verified', owner = 'another-engine', \
+                 lease_expires_at = '2999-01-01T00:00:00.000000000+00:00' WHERE batch_id = '{id}';"
+        ))
+        .await;
+        let_in(&rig.path(if rotates { "app.log.1" } else { APP }));
+        let mut engine = rig.new_engine().await;
+        if is_silent {
+            SaysNothing::install(&mut engine, &SourceType::File);
+        }
+        let ledger = FaultyLedger::install(&mut engine, &[]).await;
+        let cfg = rig.cfg.clone();
+        *ledger.after_newest.lock().await = Some(Box::pin(async move {
+            let commit = "UPDATE batches SET state = 'source_committed' WHERE batch_id = ";
+            change_ledger(&cfg, format!("{commit}'{id}';")).await;
+        }));
+        rig.recover(engine).await;
+        let has_run = ledger.after_newest.lock().await.is_none();
+        assert!(has_run, "{at}: not committed while the engine started");
+        rig.settle().await;
+        if rotates {
+            rig.assert_once(&at).await;
+        } else {
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}: lost");
+            let twice = rig.groups(|copies| copies > 1).await;
+            assert!(
+                twice.iter().all(|group| group == "above"),
+                "{at}: {twice:?}"
+            );
+        }
+        assert_eq!(rig.refused(), 0, "{at}");
+    }
+}
+
+/// The engine has committed a file past a failed range, and the rows of its
+/// commits were pruned. The source takes the range back and does not read it: it
+/// never goes below what it committed. The range stays owed and is named, and the
+/// next batch of the file, or the next start, gets it archived. So it is when the
+/// file was rotated and the source still has it open, and when the source does not
+/// say where it reads on.
+#[tokio::test]
+async fn a_range_below_a_commit_whose_row_was_pruned_stays_owed() {
+    if no_mode_stops_us() {
+        return;
+    }
+    const NAMED: &str = "failed and could not be read again for";
+    let committed = |rows: Vec<BatchRecord>| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.state == BatchState::SourceCommitted)
+            .map(|row| format!("'{}'", row.batch_id.replace('\'', "''")))
+            .collect()
+    };
+    for source in [Source::File, Source::WholeFile, Source::SyslogSpool] {
+        for (rotates, starts, is_silent) in [
+            (false, false, false),
+            (false, false, true),
+            (false, true, false),
+            (true, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            if rotates && matches!(source, Source::SyslogSpool) {
+                continue;
+            }
+            let at =
+                format!("{source:?}, rotates: {rotates}, starts: {starts}, silent: {is_silent}");
+            let mut rig = rig(source, "owed-pruned", 2).await;
+            rig.leave_behind(APP, "failed", 2, "above", true).await;
+            // Read on in the file that can be opened again, before the range is tried.
+            rig.engine().owed.put_off();
+            let_in(&rig.path(APP));
+            rig.make_room();
+            let before = committed(rig.rows().await).len();
+            for _ in 0..2 {
+                rig.write(APP, "next", 1).await;
+                rig.pass_unforced().await;
+            }
+            rig.passes_until("the next lines are committed", |rows| {
+                let is_committed = |r: &&BatchRecord| r.state == BatchState::SourceCommitted;
+                rows.iter().filter(is_committed).count() > before
+            })
+            .await;
+            rig.pass_until_none_is_under_way().await;
+            assert_eq!(rig.lines_lost().await, ["failed"], "{at}");
+            // For the engine the same as rows that are gone. They come back for the
+            // count at the end.
+            let ids = committed(rig.rows().await).join(", ");
+            let set =
+                |state| format!("UPDATE batches SET state = '{state}' WHERE batch_id IN ({ids});");
+            if rotates {
+                rotate(&rig.path(APP));
+                let before = committed(rig.rows().await).len();
+                for _ in 0..2 {
+                    rig.write(APP, "new", 1).await;
+                    rig.pass_unforced().await;
+                }
+                rig.passes_until("the new file is committed", |rows| {
+                    let is_committed = |r: &&BatchRecord| r.state == BatchState::SourceCommitted;
+                    rows.iter().filter(is_committed).count() > before
+                })
+                .await;
+                rig.pass_until_none_is_under_way().await;
+            }
+            rig.on_the_ledger(set("superseded")).await;
+            let known = committed(rig.rows().await);
+            rig.engine().owed.report_after = Duration::ZERO;
+            if is_silent {
+                SaysNothing::install(rig.engine(), &source.source_type());
+            }
+            let refused = rig.refused();
+            for _ in 0..3 {
+                rig.pass(true).await.unwrap();
+            }
+            assert_eq!(rig.engine().ranges_owed(&source.source_type()), 1, "{at}");
+            assert_eq!(committed(rig.rows().await), known, "{at}: read again");
+            assert_eq!(times(&rig, NAMED), 1, "{at}");
+            assert_eq!(rig.refused(), refused + 1, "{at}");
+            if starts {
+                rig.restart().await;
+            } else {
+                // Its writer goes on in the file it has open.
+                rig.write(if rotates { "app.log.1" } else { APP }, "last", 2)
+                    .await;
+            }
+            rig.settle().await;
+            rig.on_the_ledger(set("verified") + &set("source_committed"))
+                .await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}: lost");
+            // A start has no row of the file, and reads it from its first byte.
+            if !starts {
+                rig.assert_once(&at).await;
+            }
+        }
     }
 }

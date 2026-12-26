@@ -115,6 +115,15 @@ impl Rig {
         .await;
     }
 
+    /// From now on the ledger has too many rows at the path to read them all for
+    /// what is committed over a range, and those it reads hold nothing of it.
+    async fn reads_a_part(&mut self) {
+        let ledger = FaultyLedger::install(self.engine(), &[]).await;
+        ledger
+            .only_part
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Wait until every batch under way has ended, and make no pass: the next one
     /// would begin another re-read, as long as they fail.
     async fn until_none_is_running(&mut self) {
@@ -449,9 +458,10 @@ async fn batches_that_cannot_be_read_back_are_committed_once_they_can_be() {
 #[tokio::test]
 async fn nothing_is_committed_past_a_failed_range_below() {
     for source in FILES {
-        for is_gone in [true, false] {
-            let at = format!("{source:?}, gone: {is_gone}");
-            let tag = format!("late-below-{is_gone}");
+        // `part`: whether the range below is archived is not known.
+        for (is_gone, part) in [(true, false), (true, true), (false, false)] {
+            let at = format!("{source:?}, gone: {is_gone}, part: {part}");
+            let tag = format!("late-below-{is_gone}-{part}");
             let mut rig = Rig::new(source, &tag, &[APP], in_pairs(source)).await;
             Box::pin(rig.end_before_the_commit(&["failed", "first", "second"], Some("failed")))
                 .await;
@@ -460,6 +470,9 @@ async fn nothing_is_committed_past_a_failed_range_below() {
                 rig.take_away(APP).await;
             }
             rig.start().await;
+            if part {
+                rig.reads_a_part().await;
+            }
             let _ = rig.pass(false).await;
             rig.store.speak();
             if !is_gone {
@@ -484,6 +497,9 @@ async fn nothing_is_committed_past_a_failed_range_below() {
                 }
                 rig.stop();
                 rig.start().await;
+                if part {
+                    rig.reads_a_part().await;
+                }
             }
         }
     }
@@ -513,9 +529,11 @@ async fn say_what_they_wait_for(rig: &mut Rig, at: &str) {
 async fn an_object_that_turns_out_to_be_bad_fails_its_batch_then() {
     for source in FILES {
         for is_missing in [true, false] {
-            for is_gone in [true, false] {
-                let at = format!("{source:?}, missing: {is_missing}, gone: {is_gone}");
-                let tag = format!("late-bad-{is_missing}-{is_gone}");
+            // `part`: whether the range is archived is not known.
+            for (is_gone, part) in [(true, false), (true, true), (false, false)] {
+                let at =
+                    format!("{source:?}, missing: {is_missing}, gone: {is_gone}, part: {part}");
+                let tag = format!("late-bad-{is_missing}-{is_gone}-{part}");
                 let mut rig = Rig::new(source, &tag, &[APP], in_pairs(source)).await;
                 Box::pin(rig.end_before_the_commit(&["first", "second"], None)).await;
                 rig.store.silence(Silence::Forbidden, "");
@@ -523,6 +541,9 @@ async fn an_object_that_turns_out_to_be_bad_fails_its_batch_then() {
                     rig.take_away(APP).await;
                 }
                 rig.start().await;
+                if part {
+                    rig.reads_a_part().await;
+                }
                 let row = rig.verified(1).await;
                 let uri = row.object_uri.clone().unwrap();
                 if is_missing {
@@ -814,10 +835,36 @@ async fn an_older_committed_batch_does_not_count_beside_one_that_waits() {
         let engine = rig.engine();
         let alone = engine.archived_with(&failed, &[]).await.unwrap();
         assert_eq!(alone, Archived::No, "{at}: with no batch that waits");
-        let beside = engine.archived_with(&failed, &[above]).await.unwrap();
+        let beside = engine.archived_with(&failed, std::slice::from_ref(&above));
+        let beside = beside.await.unwrap();
         assert_eq!(beside, Archived::No, "{at}: beside one that waits");
-        let held = engine.archived_with(&failed, &[waiting]).await.unwrap();
+        let held = engine.archived_with(&failed, std::slice::from_ref(&waiting));
+        let held = held.await.unwrap();
         assert_eq!(held, Archived::Yes(Proof::Shown), "{at}: the control");
+        // Too many committed rows to read them all: that is not known then, with no
+        // batch that waits, and beside one. One that has the same object holds it.
+        let mut newer = waiting.clone();
+        newer.created_at = "9999-01-02T00:00:00.000000000+00:00".to_owned();
+        newer.object_sha256 = None;
+        newer.progress_end = newer.progress_end.with_prefix_digest(None);
+        let newer = [newer];
+        let by_pages = engine.archived_with(&failed, &newer).await.unwrap();
+        assert!(by_pages.is_yes(), "{at}: the pages, all rows read");
+        rig.reads_a_part().await;
+        let engine = rig.engine();
+        let alone = engine.archived_with(&failed, &[]).await.unwrap();
+        assert_eq!(alone, Archived::NotKnown, "{at}: a part, alone");
+        let beside = engine.archived_with(&failed, &[above]).await.unwrap();
+        assert_eq!(beside, Archived::NotKnown, "{at}: a part, beside one");
+        // A row that was not read can show that the file was written again.
+        let by_pages = engine.archived_with(&failed, &newer).await.unwrap();
+        assert_eq!(by_pages, Archived::NotKnown, "{at}: a part, the pages");
+        let held = engine.archived_with(&failed, &[waiting]).await.unwrap();
+        assert_eq!(
+            held,
+            Archived::Yes(Proof::Shown),
+            "{at}: a part, the object"
+        );
     }
 }
 

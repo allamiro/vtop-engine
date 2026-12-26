@@ -682,6 +682,55 @@ async fn left_behind(
     }
 }
 
+/// The failed range begins where a batch ends that was committed before it. Its
+/// re-read goes on from the digest of that batch. Without one, nobody could tell
+/// that the archive has the bytes of the file, which would be kept.
+#[tokio::test]
+async fn a_file_is_deleted_when_a_range_above_a_committed_one_was_read_again() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        let mut rig = Rig::new(source, "deleted-above", &[APP], |cfg| {
+            cfg.batching.max_records = 3;
+            cfg.batching.max_bytes = 64 << 20;
+            deleting(cfg);
+            // Not before the range was read again.
+            cfg.sources.file.as_mut().unwrap().delete_quiet_seconds = 3_600;
+        })
+        .await;
+        let (path, src) = (rig.path(APP), rig.path(APP).parent().unwrap().to_owned());
+        rig.write_lines(APP, "head", 3, 5_000).await;
+        rig.settle().await;
+        rig.row_of(0, BatchState::SourceCommitted).await;
+        rig.hold_no_file();
+        let gate = rig.fail_next();
+        for _ in 0..3 {
+            rig.write_lines(APP, "failed", 1, 5_000).await;
+            rig.pass_unforced().await;
+        }
+        rig.commit_past(APP, "above", 0, gate, Some(src.clone()))
+            .await;
+        rig.stop();
+        let_in(&src);
+        rig.cfg.sources.file.as_mut().unwrap().delete_quiet_seconds = 0;
+        rig.start().await;
+        rig.engine().owed.try_now();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while path.exists() {
+            let lines = rig.logs.lines().join("\n");
+            let is_kept = lines.lines().any(|line| line.contains("not deleting"));
+            let is_over = is_kept || Instant::now() >= deadline;
+            assert!(!is_over, "{source:?}: the file is kept: {lines}");
+            rig.pass_unforced().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{source:?}");
+        let failed = rig.row_of(15_000, BatchState::SourceCommitted).await;
+        assert!(failed.progress_end.prefix_digest().is_some(), "{source:?}");
+    }
+}
+
 /// A rotation by rename: the file goes on under a name that a pattern matches,
 /// and there is a new one at its path. Both are deleted once they are archived,
 /// also when a batch of the first one fails meanwhile and is read again through
