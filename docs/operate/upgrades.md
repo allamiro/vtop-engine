@@ -445,8 +445,8 @@ can be upgraded in any order. The image's `latest` tag moves to 0.12.13. The Hel
 
     - The next start names and counts a lost Kafka range once more. It can also name one
       that a later batch had archived: `vtopctl audit-coverage` lists only what is missing.
-    - A file that is removed after its range was handed back can be named only at the next
-      start.
+    - A file that is removed, replaced or cut short after its range was handed back can be
+      named only at the next start.
     - **`VtopSourceReplayRefused` can page at a start after the upgrade although nothing new
       was lost.** That is when the ledger still has a failed batch of a topic that was
       deleted and created again. The start names that batch once and retires it. Run

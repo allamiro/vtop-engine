@@ -299,8 +299,9 @@ WARN line `the brokers do not agree on the id of the kafka topic` follows the ER
 line, go by the ERROR line, because the audit can then pass over the range. A line at
 a start, `was not archived, and its topic was deleted and recreated since`, can name a range that a
 later batch had archived; the audit lists as a `hole` only what is missing. A file
-that is removed after its range was handed back, and before it is read again, can be
-missed while the engine runs. The next start then logs the line and counts the range.
+that is removed, replaced or cut short after its range was handed back, and before it is read again, can be
+missed while the engine runs. The next start then logs the line and counts the range,
+unless it takes the new content for the old ([known limitations](../reference/limitations.md)).
 
 - For a Kafka topic that was deleted and created again it reports a `hole`, once
   the ledger shows that the topic is gone.
