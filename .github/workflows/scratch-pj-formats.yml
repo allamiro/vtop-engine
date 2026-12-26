@@ -1,0 +1,124 @@
+name: scratch formats (throwaway)
+on:
+  push:
+    branches: [scratch/pj-formats]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-pj-formats
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  lint:
+    name: fmt and clippy of the workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: |
+          bad=0
+          cargo fmt --all --check || bad=1
+          cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings || bad=1
+          exit $bad
+  test:
+    needs: lint
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - {name: tests of vtop-core, run: cargo test --locked --no-fail-fast -p vtop-core}
+          - {name: tests of vtop-cli, run: cargo test --locked --no-fail-fast -p vtop-cli}
+          - {name: tests of vtop-upload, run: cargo test --locked --no-fail-fast -p vtop-upload}
+          - {name: the new tests fail without the change, run: bash .github/scratch/fails-without.sh}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
+        shell: bash
+  fuzz:
+    needs: lint
+    name: fuzz targets build and read every seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-07-22
+          targets: x86_64-unknown-linux-gnu
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-fuzz
+      - run: cp Cargo.lock fuzz/Cargo.lock
+      - run: cargo +nightly-2026-07-22 fuzz build --target x86_64-unknown-linux-gnu
+      - name: Every seed once, then 30 seconds of the changed targets
+        run: |
+          set -euo pipefail
+          targets="$(cargo +nightly-2026-07-22 fuzz list)"
+          test -n "$targets"
+          for t in $targets; do
+            echo "seeds of $t"
+            cargo +nightly-2026-07-22 fuzz run "$t" --target x86_64-unknown-linux-gnu -- -runs=0
+          done
+          for t in ledger_rows session_files; do
+            cargo +nightly-2026-07-22 fuzz run "$t" --target x86_64-unknown-linux-gnu -- -max_total_time=30 -print_final_stats=1
+          done
+  cells:
+    needs: [test, fuzz]
+    name: the changed compat cells against the releases, and the fixture script
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+      - id: cosign1
+        continue-on-error: true
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.0.2'
+      - if: steps.cosign1.outcome == 'failure'
+        run: sleep 90
+      - if: steps.cosign1.outcome == 'failure'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.0.2'
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT sqlite3
+      - run: cargo build -p vtop-cli --no-default-features --features postgres --bin vtopctl --locked
+      - name: The cells, both ways
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scratch/cells.sh
+      - name: The ledger fixture of the newest release keeps the audit file and the cursor
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPAT_CACHE: ${{ runner.temp }}/released
+        run: |
+          set -euo pipefail
+          scripts/compat/regenerate-fixtures.sh v0.12.16 x86_64-unknown-linux-gnu
+          python scripts/compat/check_provenance.py .
+          cd crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.12.16
+          ls -l; cat PROVENANCE; test -s audit.jsonl; test -s scrub.cursor
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: formats-fixture-and-logs
+          path: |
+            crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.12.16
+            compat-work/*/logs
+            compat-work/*/*/logs
+          if-no-files-found: ignore
+          retention-days: 7
