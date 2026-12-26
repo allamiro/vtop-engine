@@ -40,8 +40,8 @@ use vtop_log::{
     SegmentDescriptorV2, SegmentSet,
 };
 use vtop_protocol::{
-    Durability, ErrorCode, Message, ProduceRecord, ProduceRequest, RangeIdentity,
-    ReplicaAppendRequest, ReplicaAppendResponse, Role, WireFrame,
+    CommittedHwmUpdate, Durability, ErrorCode, Message, ProduceRecord, ProduceRequest,
+    RangeIdentity, ReplicaAppendRequest, ReplicaAppendResponse, Role, WireFrame,
 };
 
 const SEED: u64 = 0x5eed_0727;
@@ -193,6 +193,12 @@ fn started_failing_first(shape: Shape, first: Option<u64>, fault: FaultPlan) -> 
     for base in 0..BASE {
         node.apply_append(&append(OLD_EPOCH, base, 1)).unwrap();
     }
+    node.observe_hwm(&CommittedHwmUpdate {
+        range: range(),
+        fencing_epoch: OLD_EPOCH,
+        committed_high_watermark: BASE,
+    })
+    .unwrap();
     meta.set(EPOCH);
     node.adopt_fencing_epoch(EPOCH);
     let first_op = sim.op_count();
@@ -232,7 +238,32 @@ enum Next {
     /// is waiting.
     Appends,
     Status,
+    /// The node's own, when it stands for election.
     Fence,
+    /// The one that opens a leader's session, as the replica plane hands it on.
+    LeadersFence,
+    /// A majority without this follower holds the group.
+    Mark,
+    /// A consumer that reads from this follower.
+    Fetch,
+}
+
+/// What a consumer is shown is right, and `None` while the log is closed: the
+/// next write opens it.
+fn shown(node: &InProcessFollower, context: &str) -> Option<u64> {
+    let batch = match node.fetch(0, usize::MAX, usize::MAX) {
+        Ok(batch) => batch,
+        Err(error) => {
+            let closed = LogError::WriterPoisoned.to_string();
+            assert!(error.to_string().contains(&closed), "{error} ({context})");
+            return None;
+        }
+    };
+    let end = batch.next_offset;
+    let values: Vec<_> = batch.records.into_iter().map(|r| r.record.value).collect();
+    let expected: Vec<_> = (0..end).map(value_of).collect();
+    assert_eq!(values, expected, "WRONG RECORDS SHOWN ({context})");
+    Some(end)
 }
 
 fn send(node: &InProcessFollower, next: Next) -> Result<(), (ErrorCode, String)> {
@@ -290,9 +321,37 @@ fn goes_on(case: Case, next: Next, wait: Duration, context: &str) {
             assert_eq!(voted, node.next_offset(), "{context}");
             assert_eq!(node.epoch_starts(), starts(), "{context}");
         }
+        Next::LeadersFence => {
+            let ask = || node.fence_sent_by(Some(LEADER), EPOCH, &starts());
+            let voted = answered(ask, until, context);
+            assert_eq!(
+                voted.local_committed_offset,
+                node.next_offset(),
+                "{context}"
+            );
+            assert_eq!(voted.next_offset, node.next_offset(), "{context}");
+            assert_eq!(voted.epoch_starts, starts(), "{context}");
+        }
+        Next::Mark => {
+            let mark = CommittedHwmUpdate {
+                range: range(),
+                fencing_epoch: EPOCH,
+                committed_high_watermark: END,
+            };
+            let ask = || node.observe_hwm_sent_by(Some(LEADER), &mark);
+            answered(ask, until, context);
+            // Only what it holds for good.
+            let (committed, _) = node.replication_status();
+            assert_eq!(shown(&node, context), Some(committed), "{context}");
+        }
+        Next::Fetch => {
+            let end = shown(&node, context);
+            assert!(end.is_none_or(|end| end == BASE), "{end:?} ({context})");
+        }
         Next::Group | Next::Appends => {}
     }
     answered(|| send(&node, next), until, context);
+    assert!(shown(&node, context) >= Some(BASE), "{context}");
     survives_a_power_loss(&sim, &env, &journal_env, node, context);
 }
 
@@ -362,7 +421,15 @@ fn sweep(shape: Shape, nexts: &[Next], wait: Duration) {
     assert!(refused > 0, "{shape:?}");
 }
 
-const ALL: [Next; 4] = [Next::Group, Next::Appends, Next::Status, Next::Fence];
+const ALL: [Next; 7] = [
+    Next::Group,
+    Next::Appends,
+    Next::Status,
+    Next::Fence,
+    Next::LeadersFence,
+    Next::Mark,
+    Next::Fetch,
+];
 
 /// `last_refused`, in both formats, within one segment and with a roll after
 /// the first and after the second member.
@@ -418,11 +485,23 @@ fn a_follower_goes_on_when_its_epoch_history_is_on_the_disk_that_failed() {
     }
 }
 
+/// Where a node that starts again has the epoch from.
+#[derive(Clone, Copy, Debug)]
+enum Restart {
+    /// It starts below the granted epoch, and adopts that one when it has read
+    /// the lease.
+    WithALease,
+    /// It starts at the epoch in its configuration, and the leader's fence
+    /// names it.
+    Configured,
+    /// The same on a plaintext replica plane: no fence comes.
+    ConfiguredUnfenced,
+}
+
 /// The power went off in the middle of the cut. The node starts again, holds
 /// what it had acknowledged and nothing that the leader did not send, takes the
-/// rest, and goes on. As a node with a lease: it starts below the granted epoch
-/// and adopts that one when it has read the lease.
-fn starts_again(case: Case, context: &str) {
+/// rest, and goes on.
+fn starts_again(case: Case, as_a: Restart, context: &str) {
     let Case {
         sim,
         env,
@@ -443,13 +522,16 @@ fn starts_again(case: Case, context: &str) {
             .unwrap_or_else(|error| panic!("LOST: the log does not open ({context}): {error}"))
             .unwrap_or_else(|| panic!("LOST: the log is gone ({context})")),
     };
-    let meta = MetaFencingEpoch::new_inactive(OLD_EPOCH);
+    let (epoch, meta) = match as_a {
+        Restart::WithALease => (OLD_EPOCH, MetaFencingEpoch::new_inactive(OLD_EPOCH)),
+        Restart::Configured | Restart::ConfiguredUnfenced => (EPOCH, MetaFencingEpoch::new(EPOCH)),
+    };
     let node = InProcessFollower::new(
         FOLLOWER,
         log,
         ProducerEpochJournal::open_in(&journal_env, Path::new(JOURNALS).join("epochs")).unwrap(),
         range(),
-        OLD_EPOCH,
+        epoch,
         meta.clone(),
         ClusterCommittedOffset::new(0),
     )
@@ -458,9 +540,17 @@ fn starts_again(case: Case, context: &str) {
         FencingEpochJournal::open_in(&journal_env, Path::new(JOURNALS).join("fencing-epochs"))
             .unwrap(),
     );
-    meta.observe_holder(EPOCH, LEADER);
-    node.adopt_fencing_epoch(EPOCH);
-    meta.set(EPOCH);
+    match as_a {
+        Restart::WithALease => {
+            meta.observe_holder(EPOCH, LEADER);
+            node.adopt_fencing_epoch(EPOCH);
+            meta.set(EPOCH);
+        }
+        Restart::Configured => {
+            node.fence(EPOCH, &starts()).unwrap();
+        }
+        Restart::ConfiguredUnfenced => {}
+    }
     let (tail, committed) = node.replication_status();
     assert_eq!(tail, committed, "{context}");
     assert!((BASE..=END).contains(&tail), "LOST: at {tail} ({context})");
@@ -514,11 +604,18 @@ fn sweep_the_cut(shape: Shape, nexts: &[Next], wait: Duration) {
                     goes_on(case, *next, wait, &context);
                 }
             }
-            let context = format!("{shape:?} {step:?} fails, then the power, before {op}");
-            let case = started_failing_first(shape, first, FaultPlan::CrashBefore(op));
-            assert!(case.sim.has_crashed(), "{context}");
-            crashed += 1;
-            starts_again(case, &context);
+            for as_a in [
+                Restart::WithALease,
+                Restart::Configured,
+                Restart::ConfiguredUnfenced,
+            ] {
+                let context =
+                    format!("{shape:?} {step:?} fails, then the power, before {op}, {as_a:?}");
+                let case = started_failing_first(shape, first, FaultPlan::CrashBefore(op));
+                assert!(case.sim.has_crashed(), "{context}");
+                crashed += 1;
+                starts_again(case, as_a, &context);
+            }
         }
         assert!(crashed > 0, "the cut has no operation ({shape:?} {step:?})");
     }

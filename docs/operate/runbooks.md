@@ -1646,7 +1646,13 @@ repair` copies only from the node that leads:
    enabled `group_commit`, which a follower refuses. Set the same
    `fencing_epoch` on all of them, higher than before. Then start the new leader
    and the other followers, but not the old leader. Clients need the new address,
-   and native ones the new epoch.
+   and native ones the new epoch. **On a release before v0.13.0** the higher
+   epoch is not written into the epoch history, so the nodes cannot tell the old
+   leader's records from the new leader's. There, start the new leader alone, and
+   rebuild each other replica from it, as in step 4, before that replica starts.
+   A range of three replicas takes no writes until the first rebuilt one is back.
+   Keep the old directory of every replica that you rebuild, not only of those
+   that step 5 names.
 3. Look at the other followers. One that stored the old leader's records cuts
    them where its mark does not cover them. Where it does, it refuses, and the
    new leader's log now says that the new leader is `missing acknowledged
