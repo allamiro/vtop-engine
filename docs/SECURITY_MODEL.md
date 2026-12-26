@@ -221,7 +221,10 @@ with an endpoint set.
   - Before an error message becomes a span status or a log line, every URL in
     it is cut to `scheme://host`, every run of 32 or more hex digits (a MAC, a
     key, a digest) becomes `<hex>`, and every AWS access key id becomes
-    `<key-id>` (`vtop_observe::otel::redact`).
+    `<key-id>` (`vtop_observe::otel::redact`). A password with an `@`, a `/`,
+    a space or a quote has to be percent-encoded in a URL; otherwise a part of
+    it can stay in a message. Text that follows a URL without a space can go
+    with it: `url=https://h:9000;status=503` becomes `url=https://h:<redacted>`.
   - The OTLP exporter's own debug logging, which quotes request URLs and
     collector responses, is compiled out.
   - Tests assert that no exported attribute holds record content or a `://`

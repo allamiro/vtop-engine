@@ -25,6 +25,7 @@ postgres = ["sqlx/postgres", "sqlx/tls-rustls-aws-lc-rs"]
 
 [dependencies]
 vtop-core = { workspace = true }
+vtop-surface = { workspace = true }
 sqlx = { workspace = true }
 async-trait = { workspace = true }
 # Reading a statement's rows as they arrive (#736).

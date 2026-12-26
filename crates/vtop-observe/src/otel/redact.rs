@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use vtop_surface::TextUrl;
+
 /// A message with its secrets taken out, for a span status or a log line:
 ///
 /// * every URL is cut to `scheme://host[:port]`: the user-info can hold a
@@ -12,43 +14,25 @@ use std::time::{Duration, Instant};
 ///   URL) or a token;
 /// * every run of 32 or more hex digits becomes `<hex>`: a MAC, a key or a
 ///   digest is no use to whoever reads a trace and can be a secret;
-/// * every AWS access key id (`AKIA...`, `ASIA...`) becomes `<key-id>`.
+/// * every AWS access key id (`AKIA...`, `ASIA...`) becomes `<key-id>`,
+///   whatever stands in front of it (`%3DAKIA...` in an encoded query).
 pub fn redact(message: &str) -> String {
-    let urls = redact_urls(message);
-    let hex = redact_hex(&urls);
-    redact_key_ids(&hex)
+    // The key ids before the hex runs: a key id starts with a hex digit.
+    redact_hex(&redact_key_ids(&redact_urls(message)))
 }
 
 fn redact_urls(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut rest = message;
-    while let Some(at) = rest.find("://") {
-        let before = &rest[..at];
-        // The scheme is ASCII, so its characters are its bytes. The character
-        // in front of it need not be: it can take up to four bytes, and a cut
-        // one byte after its start is no cut between characters.
-        let scheme_len = before
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-            .count();
-        let (text, scheme) = before.split_at(before.len() - scheme_len);
-        out.push_str(text);
-        let after = &rest[at + 3..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | '`' | ')'))
-            .unwrap_or(after.len());
-        let url = &after[..end];
-        let authority = url.split(['/', '?', '#']).next().unwrap_or_default();
-        let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-        if scheme.is_empty() {
-            out.push_str("://");
-        } else {
-            out.push_str(scheme);
-            out.push_str("://");
+    while let Some((before, after)) = rest.split_once("://") {
+        let url = TextUrl::read(after);
+        out.push_str(before);
+        out.push_str("://");
+        out.push_str(url.host);
+        if url.cut_short {
+            out.push_str(":<redacted>");
         }
-        out.push_str(host);
-        rest = &after[end..];
+        rest = url.rest;
     }
     out.push_str(rest);
     out
@@ -77,27 +61,27 @@ fn redact_hex(message: &str) -> String {
     out
 }
 
-/// The last of what [`redact`] does, for a message whose URLs and digests an
-/// operator needs.
+/// The access key ids alone of what [`redact`] takes out, for a message whose
+/// URLs and digests an operator needs.
 pub fn redact_key_ids(message: &str) -> String {
-    let bytes = message.as_bytes();
     let mut out = String::with_capacity(message.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let is_key = i + 20 <= bytes.len()
-            && (bytes[i..].starts_with(b"AKIA") || bytes[i..].starts_with(b"ASIA"))
-            && bytes[i + 4..i + 20]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
-        if is_key {
-            out.push_str("<key-id>");
-            i += 20;
-        } else {
-            let c = message[i..].chars().next().unwrap_or_default();
-            out.push(c);
-            i += c.len_utf8().max(1);
+    let mut rest = message;
+    while let Some(c) = rest.chars().next() {
+        let mut taken = c.len_utf8();
+        if rest.starts_with("AKIA") || rest.starts_with("ASIA") {
+            let id = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                .count();
+            if id >= 20 {
+                out.push_str("<key-id>");
+                rest = &rest[id..];
+                continue;
+            }
+            taken = 4;
         }
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
     }
     out
 }
@@ -148,6 +132,73 @@ mod tests {
             "dispatch failure: http://minio:9000"
         );
         assert_eq!(redact("no url here"), "no url here");
+    }
+
+    /// A password or a query can hold what usually ends a URL in a message.
+    #[test]
+    fn a_url_loses_all_of_its_password_and_query() {
+        for password in [
+            "SEC/RET",
+            "SEC?RET",
+            "SEC#RET",
+            "SEC'RET",
+            "SEC\"RET",
+            "SEC)RET",
+            "SEC<RET",
+            "SEC>RET",
+            "SEC`RET",
+            "SEC RET",
+            "SEC@RET",
+            "SEC,RET",
+            "SEC:RET",
+            "SEC',\"RET",
+            "9SEC/RET",
+            "!!/SECRET",
+        ] {
+            assert_eq!(
+                redact(&format!("GET https://u:{password}@h.example:9000/p failed")),
+                "GET https://h.example:9000 failed",
+                "{password:?}"
+            );
+        }
+        for (message, expected) in [
+            ("https://u:SECRET%40h.example/p", "https://h.example"),
+            ("https://proxy/https://u:SECRET@h/p", "https://proxy"),
+            ("https://h/p?a=\"b\"&sig=SECRET", "https://h"),
+            ("'https://h/p?a='b'&sig=SECRET'", "'https://h'"),
+            ("(https://h/p?a=(b)&sig=SECRET)", "(https://h)"),
+            ("https://[::1]:9000/p?sig=SECRET", "https://[::1]:9000"),
+            // The end of the message is missing.
+            ("https://u:SECRET", "https://u:<redacted>"),
+            // What stands behind a URL is kept.
+            ("https://h:9000: refused", "https://h:9000: refused"),
+            (
+                r#"{"url":"https://h/p","next":"x"}"#,
+                r#"{"url":"https://h","next":"x"}"#,
+            ),
+            ("<E>https://h/p</E><M>no</M>", "<E>https://h</E><M>no</M>"),
+        ] {
+            assert_eq!(redact(message), expected, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_id_is_removed_whatever_stands_before_it() {
+        for before in ["", " ", "=", "%3D", "%2F", "x", "9", "\u{e9}"] {
+            assert_eq!(
+                redact(&format!("{before}AKIAIOSFODNN7EXAMPLE%2F20261114")),
+                format!("{before}<key-id>%2F20261114"),
+            );
+        }
+        let digest = "9f86d081884c7d659a2feaa0c55ad015";
+        assert_eq!(
+            redact(&format!("{digest}AKIAIOSFODNN7EXAMPLE")),
+            "<hex><key-id>"
+        );
+        assert_eq!(
+            redact("AKIA and ASIA7 are short"),
+            "AKIA and ASIA7 are short"
+        );
     }
 
     /// Characters of two, three and four bytes, one of them a space.

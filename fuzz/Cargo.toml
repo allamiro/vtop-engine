@@ -116,6 +116,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "redact"
+path = "fuzz_targets/redact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "meta_decode"
 path = "fuzz_targets/meta_decode.rs"
 test = false
