@@ -15,7 +15,7 @@
 //! batch that failed, or is not finished, read a part of it and no committed batch
 //! that was made after it holds that part ([`Waiting`]).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,10 +44,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// not answer is not asked for each of the others.
 const MAX_UNANSWERED: usize = 8;
 
-/// How often the whole ledger is read for one round. The first time finds the
-/// rows of a file under its other names, and the row that a copy was read on
-/// from; each further one the rows before such a row, or the row that ends where
-/// the part that is still open does, as for a copy of a copy.
+/// How often the whole ledger is read for one round. Once is enough for files
+/// that were renamed and for copies. Each further time finds what the original
+/// of a copy was itself a copy of.
 const MOST_SCANS: usize = 8;
 
 /// How often a line says how many files are kept.
@@ -92,6 +91,21 @@ pub(crate) struct KeptFiles {
     /// With a range that is not archived ([`Waiting`]).
     pub range_open: Kept,
 }
+
+/// What is held for one file does not grow with its history: its other names,
+/// and the rows that a copy can have been read on from, the newest first. A file
+/// with more names has no answer, and is kept. For more such rows the ledger is
+/// read again.
+const MOST_NAMES: usize = 64;
+const MOST_ENDINGS: usize = 16;
+/// So many batches that were retired as SUPERSEDED, and read a part of the file
+/// that no committed one was found for. With more it has no answer.
+const MOST_RETIRED: usize = 64;
+
+/// Rows of one instant come in no order, and are looked at together. An engine
+/// gives no two rows the same time since v0.12.7. Before that a coarse clock did,
+/// for a few. With more than so many, the search has no answer.
+const MOST_OF_ONE_INSTANT: usize = 1_000;
 
 /// A round that is under way. Dropped, it ends.
 pub(crate) struct Check {
@@ -265,11 +279,13 @@ async fn ask(
     if partly.is_empty() {
         return;
     }
-    stream::iter(under_other_names(&*round.store, partly, &unfinished).await)
-        .map(|(file, rows)| round.found_elsewhere(file, rows))
-        .buffer_unordered(FILES_AT_ONCE)
-        .collect::<()>()
-        .await;
+    let files = partly.len();
+    let scans = round.under_other_names(partly, &unfinished).await;
+    tracing::debug!(
+        files,
+        scans,
+        "looked for the rows of {files} file(s) under other names: read the ledger {scans} time(s)"
+    );
 }
 
 struct Round {
@@ -632,20 +648,195 @@ impl Round {
         Some(file)
     }
 
-    /// Ask for the batches [`under_other_names`] found of `file`.
-    async fn found_elsewhere(&self, mut file: Asked, rows: Result<Vec<BatchRecord>, NoAnswer>) {
-        if self.is_over() {
-            self.skip(file);
-            return;
-        }
-        let found = match rows {
-            Ok(rows) => {
-                file.batches += rows.len();
-                self.wrong_with(rows, file.began).await
+    /// Ask for the batches of `files` under other names: the rows that archived
+    /// the bytes their own rows do not cover. Two kinds count:
+    ///
+    /// - Rows of its inode that recorded the pages the file has. It was renamed.
+    /// - A row that ends where a part without a row ends, with the digest of
+    ///   every byte of the file below that. The file is a copy, and was read on
+    ///   from that row. And the rows of the original before it.
+    ///
+    /// There is no index for either, so the ledger is read from end to end, once
+    /// for all the files. That notes only under which names to look. The rows
+    /// are then read by those, a page at a time, and asked for as they come: a
+    /// file can have had more batches than fit in memory. What is not found was
+    /// pruned (`engine.ledger_retention_days`) and cannot be asked for.
+    ///
+    /// A part that is still open then can have been read by a batch that was
+    /// retired ([`Waiting`]). If the file or an original of it has such batches,
+    /// one more scan looks at them.
+    ///
+    /// Returns how often the ledger was read.
+    async fn under_other_names(&self, files: Vec<Asked>, unfinished: &Arc<Unfinished>) -> usize {
+        let (copy, unfinished) = (files.clone(), Arc::clone(unfinished));
+        let mut searches = match blocking(move || searches_of(files, &unfinished)).await {
+            Ok(searches) => searches,
+            Err(why) => {
+                for file in copy {
+                    self.send(file, Err(why.clone())).await;
+                }
+                return 0;
             }
-            Err(why) => Err(why),
         };
-        self.send(file, found).await;
+        let mut seen = Seen::new();
+        for scan in 0..MOST_SCANS {
+            if searches.is_empty() {
+                return scan;
+            }
+            if self.is_over() {
+                for search in searches {
+                    self.skip(search.file);
+                }
+                return scan;
+            }
+            if let Err(e) = scan_ledger(&*self.store, &mut searches, &mut seen).await {
+                for search in searches {
+                    self.send(search.file, Err(unread(&e))).await;
+                }
+                return scan + 1;
+            }
+            let looked = stream::iter(searches).map(|search| self.look(search, &seen));
+            let looked = looked.buffer_unordered(FILES_AT_ONCE);
+            let looked: Vec<Option<Search>> = looked.collect().await;
+            searches = looked.into_iter().flatten().collect();
+        }
+        // Not looked for to the end, so nothing says that the rest was pruned.
+        let why = "it is a copy of a copy, too many times over, or its original was written anew \
+                   too often";
+        let why = NoAnswer::File(why.to_owned());
+        for search in searches {
+            self.send(search.file, Err(why.clone())).await;
+        }
+        MOST_SCANS
+    }
+
+    /// Ask for the rows that the last scan led to. Gives the search back if
+    /// another scan can find more; else the file has its answer.
+    async fn look(&self, mut search: Search, seen: &Seen) -> Option<Search> {
+        if self.is_over() {
+            self.skip(search.file);
+            return None;
+        }
+        if search.is_for_retired {
+            let found = search.hold_retired();
+            self.send(search.file, found).await;
+            return None;
+        }
+        let found = match self.found_of(&mut search).await {
+            Ok(()) if search.file.open.is_empty() => Ok(None),
+            Ok(()) if search.more_names => Err(NoAnswer::File(format!(
+                "it was archived under more than {MOST_NAMES} other names, which are too many to \
+                 look for. It stays until you remove it. `vtopctl scrub` says whether its objects \
+                 are there"
+            ))),
+            Ok(()) if search.needs_a_scan(seen) => return Some(search),
+            Ok(()) => Ok(None),
+            Err(found) => found,
+        };
+        self.send(search.file, found).await;
+        None
+    }
+
+    /// Hold the rows that the last scan led to against the file, take out what
+    /// they cover, and ask the store for them. An error is the answer: a batch is
+    /// missing, or something could not be read.
+    async fn found_of(&self, search: &mut Search) -> Result<(), Found> {
+        if let (Err(e), true) = (&search.page, search.unread) {
+            return Err(Err(unreadable(e)));
+        }
+        if search.names.is_empty() && search.endings.is_empty() {
+            return Ok(());
+        }
+        let file = search.file.clone();
+        let inode = file.question.inode;
+        let mut held = compared(move || Held::of(file)).await?;
+        if std::mem::take(&mut search.is_first) {
+            held = self.walk(search, held, inode, None).await?;
+        }
+        for ending in std::mem::take(&mut search.endings) {
+            search.looked_at(&ending.at);
+            if !held.file.open.iter().any(|&(_, to)| to == ending.end_byte) {
+                continue;
+            }
+            let end = ending.end;
+            let (now, is_copy) = compared(move || {
+                let is_copy = held.bytes.has_digest_of(&end)?;
+                Ok((held, is_copy))
+            })
+            .await?;
+            held = now;
+            if !is_copy {
+                continue;
+            }
+            let row = self.store.get_batch(&ending.at.1).await;
+            // The rows before it may be there, and nothing leads to them now.
+            let Some(row) = row.map_err(|e| ledger_unread(&e))? else {
+                let why = "rows of it were pruned from the ledger while it was looked for";
+                return Err(Err(NoAnswer::File(why.to_owned())));
+            };
+            let Some(range) = Range::of(&row) else {
+                continue;
+            };
+            held.file.archived(&row, &range);
+            held.shown = HashSet::from([range.path.to_owned()]);
+            let original = range.inode;
+            search.originals.extend(original);
+            // What the original could not archive, the copy was not read for.
+            let open = held.file.open.clone();
+            for other in search.unfinished.of(original, range.path) {
+                if let Some(theirs) = Range::of(other) {
+                    held.file.waits_for(other, &theirs, &open);
+                }
+            }
+            self.ask_for(&mut held.file, vec![row]).await?;
+            if let Some(original) = original {
+                let before = Some(&*ending.at.0);
+                held = self.walk(search, held, original, before).await?;
+            }
+        }
+        search.file = held.file;
+        Ok(())
+    }
+
+    /// Take the rows of the file `inode`, up to those created at `before`, under
+    /// the names that the scan noted, the newest first, until nothing is open.
+    async fn walk(
+        &self,
+        search: &Search,
+        mut held: Held,
+        inode: u64,
+        before: Option<&str>,
+    ) -> Result<Held, Found> {
+        let mut names = search.names_of(inode, before);
+        let page = (ROWS_PER_PAGE / u32::try_from(names.len().max(1)).unwrap_or(u32::MAX)).max(16);
+        while !held.file.open.is_empty() {
+            for name in &mut names {
+                name.fill(&*self.store, page)
+                    .await
+                    .map_err(|e| ledger_unread(&e))?;
+            }
+            let rows = newest_of(&mut names);
+            if rows.is_empty() {
+                break;
+            }
+            let (now, rows) = compared(move || {
+                let rows = held.take(rows)?;
+                Ok((held, rows))
+            })
+            .await?;
+            held = now;
+            self.ask_for(&mut held.file, rows).await?;
+        }
+        Ok(held)
+    }
+
+    /// Ask for `rows` of `file`. An error is the answer for the file.
+    async fn ask_for(&self, file: &mut Asked, rows: Vec<BatchRecord>) -> Result<(), Found> {
+        file.batches += rows.len();
+        match self.wrong_with(rows, file.began).await {
+            Ok(None) => Ok(()),
+            found => Err(found),
+        }
     }
 
     /// `None` if the store has the object and the manifest of each of `rows`,
@@ -701,8 +892,38 @@ fn not_compared() -> NoAnswer {
     NoAnswer::File(why.to_owned())
 }
 
+/// The same as the answer for a file.
+fn ledger_unread(e: &VtopError) -> Found {
+    Err(unread(e))
+}
+
+/// Run `work`, which reads a file.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, NoAnswer> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(|_| not_compared())
+}
+
+/// The same. An error is the answer for the file: it waits, else it would be
+/// asked for again at once.
+async fn compared<T: Send + 'static>(
+    work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, Found> {
+    match blocking(work).await {
+        Ok(done) => done.map_err(|e| Err(unreadable(&e))),
+        Err(why) => Err(Err(why)),
+    }
+}
+
+/// What is known of a file at the end: what is wrong with its archive, if
+/// anything. An error is no answer.
+type Found = Result<Option<String>, NoAnswer>;
+
 /// Where a row is in the order of the ledger, `(created_at, batch_id)`.
-fn position(row: &BatchRecord) -> (String, String) {
+type Position = (String, String);
+
+fn position(row: &BatchRecord) -> Position {
     (row.created_at.clone(), row.batch_id.clone())
 }
 
@@ -764,27 +985,59 @@ fn take_out(open: &mut Vec<(u64, u64)>, start: u64, end: u64) -> bool {
 
 /// A file that the rows of its own path do not cover. It was renamed, or it is
 /// a copy, and was read on where its original was archived to. Or the rows were
-/// pruned.
+/// pruned. What a scan of the ledger notes for it is bounded.
 struct Search {
     file: Asked,
     /// The file's first page, or why it could not be read, and whether a row was
     /// found that it was needed for.
     page: std::io::Result<FirstPage>,
     unread: bool,
-    /// The rows found of it.
-    found: Vec<BatchRecord>,
-    /// The inode of the file whose rows are looked for, and the row before
-    /// which they are.
-    original: Option<(u64, Option<(String, String)>)>,
-    /// The names under which that file is known to have been archived.
-    names: HashSet<String>,
-    /// The rows of the last scan: of that file, and those that end where a part
-    /// without a row does, the newest of each digest. A copy was read on from
-    /// one of these.
-    of_original: Vec<BatchRecord>,
-    ending: Vec<BatchRecord>,
-    digests: HashSet<(u64, String)>,
+    /// Nothing was looked for yet.
+    is_first: bool,
+    /// Where the open parts ended when the scan began.
+    asked: Vec<u64>,
+    /// The endings that were looked at: all that were created after this instant,
+    /// and these of it.
+    below: Option<(String, HashSet<String>)>,
+    /// The inodes whose names are noted: its own at first, and those of `endings`.
+    inodes: HashSet<u64>,
+    names: Vec<Name>,
+    endings: Vec<Ending>,
+    /// A name with a page was left out, with nothing to ask for so far.
+    left_out: bool,
+    /// There were more than are held.
+    more_names: bool,
+    more_endings: bool,
     unfinished: Arc<Unfinished>,
+    /// The inodes of the file and of the originals that were found.
+    originals: HashSet<u64>,
+    /// All committed rows were looked for: the scan is for the retired ones that
+    /// `originals` have.
+    is_for_retired: bool,
+    retired: Vec<BatchRecord>,
+    more_retired: bool,
+}
+
+/// A name that a file was archived under, with the first page of the one that is
+/// looked for, or with none recorded.
+struct Name {
+    inode: u64,
+    path: String,
+    /// When the newest such row was created, where reading starts.
+    newest: String,
+    /// When the oldest one with bytes of an open part was, where it ends. With
+    /// none there is nothing to read.
+    oldest: Option<String>,
+}
+
+/// A row that ends where a part without a row does, the newest of its digest. A
+/// copy was read on from one of these.
+struct Ending {
+    at: Position,
+    path: String,
+    inode: Option<u64>,
+    end_byte: u64,
+    end: ProgressMarker,
 }
 
 impl Search {
@@ -793,136 +1046,367 @@ impl Search {
         Self {
             page: FirstPage::of(&file.question.path, file.question.inode),
             unread: false,
-            original: Some((file.question.inode, None)),
-            file,
-            found: Vec::new(),
-            names: HashSet::new(),
-            of_original: Vec::new(),
-            ending: Vec::new(),
-            digests: HashSet::new(),
+            is_first: true,
+            asked: Vec::new(),
+            below: None,
+            inodes: HashSet::from([file.question.inode]),
+            names: Vec::new(),
+            endings: Vec::new(),
+            left_out: false,
+            more_names: false,
+            more_endings: false,
             unfinished,
+            originals: HashSet::from([file.question.inode]),
+            is_for_retired: false,
+            retired: Vec::new(),
+            more_retired: false,
+            file,
         }
     }
 
-    /// Take the row that was retired as SUPERSEDED, if it is of this file or of
-    /// its original and read bytes that no committed row was found for yet.
-    fn retired(&mut self, row: &BatchRecord, range: &Range<'_>) {
-        let original = self.original.as_ref().map(|(inode, _)| *inode);
-        if range.inode != original || range.inode.is_none() {
-            return;
-        }
-        // Without the page nothing is known of the file, and `look` says so.
-        let Ok(page) = &mut self.page else {
-            self.unread = true;
-            return;
-        };
-        if page.matches(&row.progress_end) != Some(false) {
-            let open = self.file.open.clone();
-            self.file.waits_for(row, range, &open);
-        }
-    }
-
-    /// Take the committed row if it can be of the file's bytes. Looks at no
-    /// file. The rows come the newest first. An inode that `copytruncate` keeps
-    /// has the rows of everything the file ever held, so a row with another
-    /// first page is not kept.
-    fn offer(&mut self, row: &BatchRecord, range: &Range<'_>) {
+    /// Whether the row recorded a page, if it can be of the file's bytes: not when
+    /// it has another first page, as the rows of what a file held before
+    /// `copytruncate`. Looks at no file.
+    fn can_be_of_it(&mut self, row: &BatchRecord, range: &Range<'_>) -> Option<bool> {
         let question = &self.file.question;
         if range.path == question.path && range.inode == Some(question.inode) {
-            return; // seen before the scan
+            return None; // seen before the scan
         }
-        let of_original = self.original.as_ref().is_some_and(|(inode, before)| {
-            let at = (&row.created_at, &row.batch_id);
-            range.inode == Some(*inode) && before.as_ref().is_none_or(|(time, id)| at < (time, id))
+        let Ok(page) = &mut self.page else {
+            self.unread = true;
+            return None;
+        };
+        let same_page = page.matches(&row.progress_end);
+        (same_page != Some(false)).then_some(same_page.is_some())
+    }
+
+    /// Note the committed row if a copy can have been read on from it. The rows
+    /// come the newest first. Returns an inode whose rows are to be offered from
+    /// this instant on: those of the original.
+    fn offer_ending(&mut self, row: &BatchRecord, range: &Range<'_>) -> Option<u64> {
+        let digest = range.digest?;
+        if !self.asked.contains(&range.end) || self.was_looked_at(row) {
+            return None;
+        }
+        self.can_be_of_it(row, range)?;
+        let is_known = |ending: &Ending| {
+            let known = ending.end.prefix_digest();
+            ending.end_byte == range.end && known.is_some_and(|known| *known.sha256 == *digest)
+        };
+        if self.endings.iter().any(is_known) {
+            return None;
+        }
+        if self.endings.len() == MOST_ENDINGS {
+            self.more_endings = true;
+            return None;
+        }
+        self.endings.push(Ending {
+            at: position(row),
+            path: range.path.to_owned(),
+            inode: range.inode,
+            end_byte: range.end,
+            end: row.progress_end.clone(),
         });
-        let open = &self.file.open;
-        let digest = range
-            .digest
-            .filter(|_| open.iter().any(|&(_, to)| to == range.end));
-        if !of_original && digest.is_none() {
+        range.inode.filter(|inode| self.inodes.insert(*inode))
+    }
+
+    fn was_looked_at(&self, row: &BatchRecord) -> bool {
+        self.below.as_ref().is_some_and(|(at, ids)| {
+            row.created_at > *at || row.created_at == *at && ids.contains(&row.batch_id)
+        })
+    }
+
+    /// The ending at `at` was looked at, and so were those before it.
+    fn looked_at(&mut self, (at, id): &Position) {
+        match &mut self.below {
+            Some((instant, ids)) if instant == at => {
+                ids.insert(id.clone());
+            }
+            below => *below = Some((at.clone(), HashSet::from([id.clone()]))),
+        }
+    }
+
+    /// Note the name of the committed row if it can be of the file's bytes, or of
+    /// those of an original. A row of an old release has no page. It counts only
+    /// under a name that a later row, or the one a copy was read on from, has
+    /// shown to be of the file, so another name is not noted for it. If names were
+    /// left out, it can be one of those.
+    fn offer_name(&mut self, row: &BatchRecord, range: &Range<'_>) {
+        let Some(inode) = range.inode.filter(|inode| self.inodes.contains(inode)) else {
+            return;
+        };
+        let Some(has_page) = self.can_be_of_it(row, range) else {
+            return;
+        };
+        // One that covers nothing can still show a name to be of this file.
+        let covers = overlaps(&self.file.open, range);
+        let is_it = |name: &Name| name.inode == inode && name.path == range.path;
+        let is_shown = |ending: &Ending| ending.inode == Some(inode) && ending.path == range.path;
+        let n = match self.names.iter().position(is_it) {
+            Some(n) => n,
+            None if !has_page && !self.endings.iter().any(is_shown) => {
+                self.more_names |= covers && self.left_out;
+                return;
+            }
+            None if self.names.len() == MOST_NAMES => {
+                self.more_names |= covers;
+                self.left_out |= has_page;
+                return;
+            }
+            None => {
+                self.names.push(Name {
+                    inode,
+                    path: range.path.to_owned(),
+                    newest: row.created_at.clone(),
+                    oldest: None,
+                });
+                self.names.len() - 1
+            }
+        };
+        if covers {
+            let oldest = self.names[n].oldest.get_or_insert_default();
+            oldest.clone_from(&row.created_at);
+        }
+    }
+
+    /// Note the retired row of this file, or of an original, if it read bytes that
+    /// no committed row was found for.
+    fn offer_retired(&mut self, row: &BatchRecord, range: &Range<'_>) {
+        if !overlaps(&self.file.open, range) {
             return;
         }
+        // Without the page nothing is known of the file.
         let Ok(page) = &mut self.page else {
             self.unread = true;
             return;
         };
-        let same_page = page.matches(&row.progress_end);
-        if same_page == Some(false) {
+        if page.matches(&row.progress_end) == Some(false) {
             return;
         }
-        // One that covers nothing can still show a name to be of this file.
-        let covers = open
-            .iter()
-            .any(|&(from, to)| range.start < to && from < range.end);
-        let new_name = same_page.is_some() && !self.names.contains(range.path);
-        if of_original && (covers || new_name) {
-            self.of_original.push(row.clone());
+        if self.retired.len() == MOST_RETIRED {
+            self.more_retired = true;
+            return;
         }
-        if digest.is_some_and(|digest| self.digests.insert((range.end, digest.to_owned()))) {
-            self.ending.push(row.clone());
-        }
+        self.retired.push(row.clone());
     }
 
-    /// Hold the rows of the last scan against the file. Whether another scan
-    /// can find more. Blocking.
-    fn look(&mut self) -> std::io::Result<bool> {
-        let of_original = std::mem::take(&mut self.of_original);
-        let ending = std::mem::take(&mut self.ending);
-        self.original = None;
-        self.digests.clear();
+    /// The file waits for the retired rows that were noted. [`Asked::held`] then
+    /// says whether one is of its bytes.
+    fn hold_retired(&mut self) -> Found {
         if let (Err(e), true) = (&self.page, self.unread) {
-            return Err(std::io::Error::other(e.to_string()));
+            return Err(unreadable(e));
         }
-        if of_original.is_empty() && ending.is_empty() {
-            return Ok(false);
+        if self.more_retired {
+            return Err(NoAnswer::File(format!(
+                "more than {MOST_RETIRED} batches that were retired read a part of it that no \
+                 committed batch was found for"
+            )));
         }
-        let question = &self.file.question;
-        let mut bytes = SameBytes::open(&question.path, question.inode)?;
-        let mut closer = false;
-        for row in of_original {
+        let open = self.file.open.clone();
+        for row in &self.retired {
+            if let Some(range) = Range::of(row) {
+                self.file.waits_for(row, &range, &open);
+            }
+        }
+        Ok(None)
+    }
+
+    /// The names of the file `inode` to read rows by, from the instant of the
+    /// newest row noted on, or from `before` if that is earlier.
+    fn names_of(&self, inode: u64, before: Option<&str>) -> Vec<Pages> {
+        let names = self.names.iter().filter(|name| name.inode == inode);
+        let pages = names.filter_map(|name| {
+            let first = before.map_or(&*name.newest, |before| before.min(&name.newest));
+            Some(Pages {
+                path: name.path.clone(),
+                inode,
+                oldest: name.oldest.clone()?,
+                // Every row of that instant is below this, and none of a later.
+                below: (format!("{first}~"), String::new()),
+                has_more: true,
+                rows: VecDeque::new(),
+            })
+        });
+        pages.collect()
+    }
+
+    /// Whether another scan can find more: a part ends now where no row was
+    /// looked for yet and one does end, or there were more rows than are held.
+    /// Or, at the last, a batch of the file or of an original was retired. Then
+    /// this is made ready for it.
+    fn needs_a_scan(&mut self, seen: &Seen) -> bool {
+        let mut open = self.file.open.iter().map(|&(_, to)| to);
+        let is_new = open.any(|to| !self.asked.contains(&to) && seen.ends.has(to));
+        let mut open = self.file.open.iter().map(|&(_, to)| to);
+        let is_left = self.more_endings && open.any(|to| self.asked.contains(&to));
+        if is_new {
+            self.below = None;
+        }
+        self.inodes.clear();
+        self.names.clear();
+        self.left_out = false;
+        self.more_endings = false;
+        let mut originals = self.originals.iter();
+        let has_retired = originals.any(|inode| seen.retired.has(*inode));
+        self.is_for_retired = !is_new && !is_left && has_retired;
+        is_new || is_left || has_retired
+    }
+}
+
+/// The rows of one file under one name, read a page at a time.
+struct Pages {
+    path: String,
+    inode: u64,
+    /// No row that was created before this is read.
+    oldest: String,
+    below: Position,
+    has_more: bool,
+    rows: VecDeque<BatchRecord>,
+}
+
+impl Pages {
+    /// Where the newest row that is left is in the order of the ledger.
+    fn first(&self) -> Option<(&str, &str)> {
+        let row = self.rows.front()?;
+        Some((&row.created_at, &row.batch_id))
+    }
+
+    /// Read on if no row is left.
+    async fn fill(&mut self, store: &dyn StateStore, page: u32) -> Result<(), VtopError> {
+        while self.rows.is_empty() && self.has_more {
+            let below = Some((&*self.below.0, &*self.below.1));
+            let read = store.committed_batches_of_path(SourceType::File, &self.path, below, page);
+            let rows = read.await?;
+            self.has_more = rows.len() == page as usize;
+            if let Some(last) = rows.last() {
+                self.below = position(last);
+            }
+            for row in rows {
+                if row.created_at < self.oldest {
+                    self.has_more = false;
+                    break;
+                }
+                if Range::of(&row).is_some_and(|range| range.inode == Some(self.inode)) {
+                    self.rows.push_back(row);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The newest rows of all of `names`, in order, up to where one of them has to be
+/// read on.
+fn newest_of(names: &mut [Pages]) -> Vec<BatchRecord> {
+    let mut rows = Vec::new();
+    loop {
+        let with_rows = names.iter_mut().filter(|name| !name.rows.is_empty());
+        let newest = with_rows.max_by(|a, b| a.first().cmp(&b.first()));
+        let Some(name) = newest else {
+            return rows;
+        };
+        rows.extend(name.rows.pop_front());
+        if name.rows.is_empty() && name.has_more {
+            return rows;
+        }
+    }
+}
+
+/// The file, open, while rows are held against it.
+struct Held {
+    bytes: SameBytes,
+    file: Asked,
+    /// The names that a row has shown to be of the file.
+    shown: HashSet<String>,
+}
+
+impl Held {
+    /// Blocking.
+    fn of(file: Asked) -> std::io::Result<Self> {
+        Ok(Self {
+            bytes: SameBytes::open(&file.question.path, file.question.inode)?,
+            file,
+            shown: HashSet::new(),
+        })
+    }
+
+    /// Those of `rows`, which come the newest first, that archived bytes of the
+    /// file that are still open. Blocking.
+    fn take(&mut self, rows: Vec<BatchRecord>) -> std::io::Result<Vec<BatchRecord>> {
+        let mut taken = Vec::new();
+        for row in rows {
             let Some(range) = Range::of(&row) else {
                 continue;
             };
+            if !self.file.needs(&range) && self.shown.contains(range.path) {
+                continue;
+            }
             // A row of an old release has no page to compare. It counts under a
             // name that a later row has shown to be of this file.
-            let is_of_file = match bytes.has_pages_of(&row.progress_end)? {
+            let is_of_file = match self.bytes.has_pages_of(&row.progress_end)? {
                 Some(same) => same,
-                None => self.names.contains(range.path),
+                None => self.shown.contains(range.path),
             };
             if !is_of_file {
                 continue;
             }
-            self.names.insert(range.path.to_owned());
+            self.shown.insert(range.path.to_owned());
             if self.file.archived(&row, &range) {
-                self.found.push(row);
-                closer = true;
+                taken.push(row);
             }
         }
-        for row in ending {
-            let Some(range) = Range::of(&row) else {
-                continue;
-            };
-            let still_open = self.file.open.iter().any(|&(_, to)| to == range.end);
-            if !still_open || !bytes.has_digest_of(&row.progress_end)? {
-                continue;
-            }
-            if !self.file.archived(&row, &range) {
-                continue;
-            }
-            self.names = HashSet::from([range.path.to_owned()]);
-            self.original = range.inode.map(|inode| (inode, Some(position(&row))));
-            // What the original could not archive, the copy was not read for.
-            let open = self.file.open.clone();
-            for other in self.unfinished.of(range.inode, range.path) {
-                if let Some(theirs) = Range::of(other) {
-                    self.file.waits_for(other, &theirs, &open);
-                }
-            }
-            self.found.push(row);
-            return Ok(!self.file.open.is_empty());
-        }
-        // What is open now ends where a row was not looked for yet.
-        Ok(closer && !self.file.open.is_empty())
+        Ok(taken)
+    }
+}
+
+/// Whether `range` has bytes of one of the parts `open`.
+fn overlaps(open: &[(u64, u64)], range: &Range<'_>) -> bool {
+    open.iter()
+        .any(|&(from, to)| range.start < to && from < range.end)
+}
+
+/// What the scans saw of the whole ledger, so that it is not read again for what
+/// it does not have.
+struct Seen {
+    /// Where the committed rows with a digest end. None ends at a part whose rows
+    /// were pruned.
+    ends: Places,
+    /// The inodes of the files that a batch was retired of.
+    retired: Places,
+}
+
+impl Seen {
+    fn new() -> Self {
+        let [ends, retired] = [Places::new(), Places::new()];
+        Self { ends, retired }
+    }
+}
+
+/// A set of numbers in 8 MiB, however many they are. Two can have the same place:
+/// that costs one more scan.
+struct Places(Vec<u64>);
+
+impl Places {
+    const BITS: u32 = 26;
+
+    fn new() -> Self {
+        Self(vec![0; 1 << (Self::BITS - 6)])
+    }
+
+    /// The word and the bit in it.
+    fn place(number: u64) -> (usize, u64) {
+        let n = number.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - Self::BITS);
+        ((n >> 6) as usize, 1 << (n & 63))
+    }
+
+    fn add(&mut self, number: u64) {
+        let (word, bit) = Self::place(number);
+        self.0[word] |= bit;
+    }
+
+    fn has(&self, number: u64) -> bool {
+        let (word, bit) = Self::place(number);
+        self.0[word] & bit != 0
     }
 }
 
@@ -932,109 +1416,112 @@ fn searches_of(files: Vec<Asked>, unfinished: &Arc<Unfinished>) -> Vec<Search> {
     files.into_iter().map(search).collect()
 }
 
-/// It has no answer, and waits: else it would be asked for again at once.
-fn not_looked_for(file: Asked) -> (Asked, Result<Vec<BatchRecord>, NoAnswer>) {
-    (file, Err(not_compared()))
+/// Read the ledger from end to end, and offer its committed rows to `searches`.
+async fn scan_ledger(
+    store: &dyn StateStore,
+    searches: &mut [Search],
+    seen: &mut Seen,
+) -> Result<(), VtopError> {
+    let mut inodes: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut asked: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut retired: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (n, search) in searches.iter_mut().enumerate() {
+        if search.is_for_retired {
+            for inode in &search.originals {
+                retired.entry(*inode).or_default().push(n);
+            }
+            continue;
+        }
+        search.asked = search.file.open.iter().map(|&(_, to)| to).collect();
+        for inode in &search.inodes {
+            inodes.entry(*inode).or_default().push(n);
+        }
+        for to in &search.asked {
+            asked.entry(*to).or_default().push(n);
+        }
+    }
+    let mut noted = Scan {
+        searches,
+        inodes,
+        asked,
+        retired,
+        seen,
+    };
+    let mut instant: Vec<BatchRecord> = Vec::new();
+    store
+        .for_each_batch(&mut |row| {
+            if row.state == BatchState::Superseded {
+                noted.offer_retired(&row);
+            }
+            if row.state != BatchState::SourceCommitted || row.source_type != SourceType::File {
+                return Ok(());
+            }
+            let is_later = |last: &BatchRecord| last.created_at != row.created_at;
+            if instant.last().is_some_and(is_later) {
+                noted.offer(&mut instant);
+            }
+            if instant.len() == MOST_OF_ONE_INSTANT {
+                return Err(VtopError::State(format!(
+                    "more than {MOST_OF_ONE_INSTANT} batches were created at {}",
+                    row.created_at
+                )));
+            }
+            instant.push(row);
+            Ok(())
+        })
+        .await?;
+    noted.offer(&mut instant);
+    Ok(())
 }
 
-/// Of each of `files`, the committed rows under other names that archived the
-/// bytes its own rows do not cover. Two kinds count:
-///
-/// - Rows of its inode that recorded the pages the file has. It was renamed.
-/// - A row that ends where a part without a row ends, with the digest of every
-///   byte of the file below that. The file is a copy, and was read on from that
-///   row. And the rows of the original before it.
-///
-/// There is no index for either, so the ledger is read from end to end, once
-/// for all the files. What is not found was pruned
-/// (`engine.ledger_retention_days`) and cannot be asked for.
-async fn under_other_names(
-    store: &dyn StateStore,
-    files: Vec<Asked>,
-    unfinished: &Arc<Unfinished>,
-) -> Vec<(Asked, Result<Vec<BatchRecord>, NoAnswer>)> {
-    let mut done = Vec::with_capacity(files.len());
-    let (copy, unfinished) = (files.clone(), Arc::clone(unfinished));
-    let opened = tokio::task::spawn_blocking(move || searches_of(files, &unfinished)).await;
-    let Ok(mut searches) = opened else {
-        return copy.into_iter().map(not_looked_for).collect();
-    };
-    for _ in 0..MOST_SCANS {
-        if searches.is_empty() {
-            break;
-        }
-        let mut inodes: HashMap<u64, Vec<usize>> = HashMap::new();
-        let mut ends: HashMap<u64, Vec<usize>> = HashMap::new();
-        for (n, search) in searches.iter().enumerate() {
-            if let Some((inode, _)) = search.original {
-                inodes.entry(inode).or_default().push(n);
-            }
-            for &(_, to) in &search.file.open {
-                ends.entry(to).or_default().push(n);
-            }
-        }
-        let read = store
-            .for_each_batch(&mut |row| {
-                let retired = row.state == BatchState::Superseded;
-                if !retired && row.state != BatchState::SourceCommitted {
-                    return Ok(());
-                }
-                let Some(range) = Range::of(&row) else {
-                    return Ok(());
-                };
-                let same_inode = range.inode.and_then(|inode| inodes.get(&inode));
-                if retired {
-                    for n in same_inode.into_iter().flatten() {
-                        searches[*n].retired(&row, &range);
-                    }
-                    return Ok(());
-                }
-                let same_end = range.digest.and_then(|_| ends.get(&range.end));
-                let wanted: BTreeSet<usize> = [same_inode, same_end]
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .copied()
-                    .collect();
-                for n in wanted {
-                    searches[n].offer(&row, &range);
-                }
-                Ok(())
-            })
-            .await;
-        if let Err(e) = read {
-            let why = unread(&e);
-            done.extend(searches.into_iter().map(|s| (s.file, Err(why.clone()))));
-            return done;
-        }
-        let copy: Vec<Asked> = searches.iter().map(|search| search.file.clone()).collect();
-        let looked = tokio::task::spawn_blocking(move || {
-            let look = |mut search: Search| {
-                let more = search.look();
-                (search, more)
-            };
-            searches.into_iter().map(look).collect::<Vec<_>>()
-        });
-        let Ok(looked) = looked.await else {
-            done.extend(copy.into_iter().map(not_looked_for));
-            return done;
+/// The ledger is being read for `searches`: which of them want a row, by its
+/// inode and by where it ends, or a retired one by its inode.
+struct Scan<'s> {
+    searches: &'s mut [Search],
+    inodes: HashMap<u64, Vec<usize>>,
+    asked: HashMap<u64, Vec<usize>>,
+    retired: HashMap<u64, Vec<usize>>,
+    seen: &'s mut Seen,
+}
+
+impl Scan<'_> {
+    fn offer_retired(&mut self, row: &BatchRecord) {
+        let Some((range, inode)) = Range::of(row).and_then(|r| r.inode.map(|inode| (r, inode)))
+        else {
+            return;
         };
-        searches = Vec::new();
-        for (search, more) in looked {
-            match more {
-                Ok(true) => searches.push(search),
-                Ok(false) => done.push((search.file, Ok(search.found))),
-                Err(e) => {
-                    done.push((search.file, Err(unreadable(&e))));
+        self.seen.retired.add(inode);
+        for &n in self.retired.get(&inode).into_iter().flatten() {
+            self.searches[n].offer_retired(row, &range);
+        }
+    }
+
+    /// Offer the committed rows of one instant. First those that a copy can have
+    /// been read on from: they say whose names are wanted, also of this instant.
+    fn offer(&mut self, instant: &mut Vec<BatchRecord>) {
+        // As the pages of a name have them.
+        instant.sort_by(|a, b| b.batch_id.cmp(&a.batch_id));
+        for row in &*instant {
+            let Some(range) = Range::of(row).filter(|range| range.digest.is_some()) else {
+                continue;
+            };
+            self.seen.ends.add(range.end);
+            for &n in self.asked.get(&range.end).into_iter().flatten() {
+                if let Some(inode) = self.searches[n].offer_ending(row, &range) {
+                    self.inodes.entry(inode).or_default().push(n);
                 }
+            }
+        }
+        for row in instant.drain(..) {
+            let Some(range) = Range::of(&row) else {
+                continue;
+            };
+            let wanted = range.inode.and_then(|inode| self.inodes.get(&inode));
+            for &n in wanted.into_iter().flatten() {
+                self.searches[n].offer_name(&row, &range);
             }
         }
     }
-    // Not looked for to the end, so nothing says that the rest was pruned.
-    let why = "it is a copy of a copy, too many times over";
-    let why = NoAnswer::File(why.to_owned());
-    done.extend(searches.into_iter().map(|s| (s.file, Err(why.clone()))));
-    done
 }
 
 /// `None` if the store has `uri`, else what it says of it. An error is no
@@ -1065,6 +1552,13 @@ async fn missing(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod bounds;
+    #[cfg(unix)]
+    mod histories;
+    #[cfg(target_os = "linux")]
+    mod measure;
+
     use super::*;
     use std::path::Path;
     use std::sync::Mutex;
@@ -1082,6 +1576,7 @@ mod tests {
     struct Bucket {
         sizes: Mutex<HashMap<String, u64>>,
         asked: AtomicUsize,
+        uris: Mutex<std::collections::BTreeSet<String>>,
         /// The keys it does not answer for.
         silent_on: Option<&'static str>,
         /// It cannot tell a missing object from a refused request.
@@ -1110,7 +1605,11 @@ mod tests {
         }
         async fn head_object(&self, uri: &str) -> Result<ObjectHead, VtopError> {
             self.asked.fetch_add(1, Ordering::Relaxed);
-            tokio::time::sleep(self.takes).await;
+            self.uris.lock().unwrap().insert(uri.to_owned());
+            // A sleep of no time waits for the next tick of the timer.
+            if !self.takes.is_zero() {
+                tokio::time::sleep(self.takes).await;
+            }
             if self.silent_on.is_some_and(|key| uri.contains(key)) {
                 return Err(VtopError::Upload("test: http 503".into()));
             }
@@ -1156,14 +1655,14 @@ mod tests {
         }
     }
 
-    async fn ledger() -> Arc<SqliteStateStore> {
+    async fn ledger() -> Arc<dyn StateStore> {
         Arc::new(SqliteStateStore::connect("sqlite::memory:").await.unwrap())
     }
 
     /// Batch `n` of `path`, bytes `from..to` of the file with `inode`,
     /// committed; its object and manifest are put into `bucket`.
     async fn commit(
-        store: &SqliteStateStore,
+        store: &dyn StateStore,
         bucket: &Bucket,
         path: &str,
         inode: Option<u64>,
@@ -1173,19 +1672,83 @@ mod tests {
         commit_of(store, bucket, path, inode, n, range, None).await;
     }
 
-    /// The first row of a batch of a file that held `text`: it has its pages and
-    /// digest.
-    fn row_of(
+    /// The same, of a file that held `text`: the row has its pages and digest.
+    async fn commit_of(
+        store: &dyn StateStore,
+        bucket: &Bucket,
         path: &str,
         inode: Option<u64>,
         n: u32,
-        (from, to): (u64, u64),
+        range: (u64, u64),
         text: Option<&[u8]>,
-    ) -> BatchRecord {
+    ) {
+        let batch = batch_of(path, inode, n, range, text);
+        commit_row(store, bucket, batch).await;
+    }
+
+    fn batch_of<'c>(
+        path: &'c str,
+        inode: Option<u64>,
+        n: u32,
+        range: (u64, u64),
+        text: Option<&'c [u8]>,
+    ) -> Committed<'c> {
+        Committed {
+            path,
+            inode,
+            n,
+            at: n,
+            state: BatchState::SourceCommitted,
+            range,
+            text: text.unwrap_or_default(),
+            records: text.map_or(Records::Nothing, |_| Records::Digest),
+        }
+    }
+
+    /// What a row has of the file's bytes.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Records {
+        Nothing,
+        /// Its pages, as after a range that was read again.
+        Pages,
+        /// And the digest of all bytes below its end.
+        Digest,
+    }
+
+    struct Committed<'c> {
+        path: &'c str,
+        inode: Option<u64>,
+        n: u32,
+        /// When it was created, which can be the same for two rows.
+        at: u32,
+        /// `SOURCE_COMMITTED`, or another state it stays in.
+        state: BatchState,
+        range: (u64, u64),
+        text: &'c [u8],
+        records: Records,
+    }
+
+    fn created_at(at: u32) -> String {
+        format!("2026-01-01T00:00:00.{at:09}+00:00")
+    }
+
+    /// The first row of `batch`.
+    fn row_of(batch: &Committed<'_>) -> BatchRecord {
+        let &Committed {
+            path,
+            inode,
+            n,
+            at,
+            range: (from, to),
+            text,
+            records,
+            ..
+        } = batch;
+        let text = (records != Records::Nothing).then_some(text);
         let below = |end: u64| text.map(|text| &text[..end as usize]);
         let digest = |end| {
             let mut chain = PrefixChain::new();
-            chain.update(below(end)?);
+            chain.update(below(end).filter(|_| records == Records::Digest)?);
             Some(chain.digest())
         };
         let id = format!("{}-{n:05}", path.trim_start_matches('/'));
@@ -1201,7 +1764,7 @@ mod tests {
             ctime: None,
             prefix_digest: digest(end_byte),
         };
-        let at = format!("2026-01-01T00:00:00.{n:09}+00:00");
+        let at = created_at(at);
         BatchRecord {
             batch_id: id,
             tenant: "default".into(),
@@ -1230,29 +1793,26 @@ mod tests {
         }
     }
 
-    /// [`commit`], of a file that held `text`.
-    async fn commit_of(
-        store: &SqliteStateStore,
-        bucket: &Bucket,
-        path: &str,
-        inode: Option<u64>,
-        n: u32,
-        range: (u64, u64),
-        text: Option<&[u8]>,
-    ) {
-        let row = row_of(path, inode, n, range, text);
+    async fn commit_row(store: &dyn StateStore, bucket: &Bucket, batch: Committed<'_>) {
+        let row = row_of(&batch);
         store.save_batch_state(&row).await.unwrap();
         let id = row.batch_id;
         let (object, manifest) = (format!("s3://b/{id}.log"), format!("s3://b/{id}.json"));
-        for state in [
+        let mut states = vec![
             BatchState::Sealed,
             BatchState::Compressed,
             BatchState::Checksummed,
             BatchState::ObjectUploaded,
             BatchState::ManifestUploaded,
             BatchState::Verified,
-            BatchState::SourceCommitted,
-        ] {
+        ];
+        match batch.state {
+            BatchState::Batching => states.clear(),
+            BatchState::Verified => {}
+            BatchState::Superseded => states.extend([BatchState::Failed, batch.state]),
+            _ => states.push(batch.state),
+        }
+        for state in states {
             let uploaded = state == BatchState::ObjectUploaded;
             let patch = BatchPatch {
                 object_uri: uploaded.then(|| object.clone()),
@@ -1276,7 +1836,7 @@ mod tests {
     }
 
     async fn round(
-        store: &Arc<SqliteStateStore>,
+        store: &Arc<dyn StateStore>,
         bucket: &Arc<Bucket>,
         questions: Vec<ArchiveQuestion>,
     ) -> Vec<Answered> {
@@ -1287,7 +1847,7 @@ mod tests {
 
     /// What is said of one file, and how many requests it took.
     async fn said(
-        store: &Arc<SqliteStateStore>,
+        store: &Arc<dyn StateStore>,
         bucket: &Arc<Bucket>,
         question: ArchiveQuestion,
     ) -> (Answered, usize) {
@@ -1298,7 +1858,7 @@ mod tests {
     }
 
     async fn answer(
-        store: &Arc<SqliteStateStore>,
+        store: &Arc<dyn StateStore>,
         bucket: &Arc<Bucket>,
         question: ArchiveQuestion,
     ) -> (ArchiveAnswer, usize) {
@@ -1315,11 +1875,11 @@ mod tests {
         let (store, mut bucket) = (ledger().await, Bucket::default());
         for n in 0..3 {
             let range = (u64::from(n) * 10, u64::from(n) * 10 + 10);
-            commit(&store, &bucket, "/a", Some(7), n, range).await;
+            commit(&*store, &bucket, "/a", Some(7), n, range).await;
         }
         // The file that was at the path before, and one at another path.
-        commit(&store, &bucket, "/a", Some(8), 3, (0, 90)).await;
-        commit(&store, &bucket, "/b", Some(7), 4, (0, 90)).await;
+        commit(&*store, &bucket, "/a", Some(8), 3, (0, 90)).await;
+        commit(&*store, &bucket, "/b", Some(7), 4, (0, 90)).await;
         for other in ["a-00003", "b-00004"] {
             let mut sizes = bucket.sizes.lock().unwrap();
             sizes.retain(|uri, _| !uri.contains(other));
@@ -1364,9 +1924,9 @@ mod tests {
     #[tokio::test]
     async fn an_older_batch_of_a_range_a_newer_one_covers_is_not_asked_for() {
         let (store, bucket) = (ledger().await, Bucket::default());
-        commit(&store, &bucket, "/a", Some(7), 0, (0, 100)).await;
-        commit(&store, &bucket, "/a", Some(7), 1, (0, 10)).await;
-        commit(&store, &bucket, "/a", Some(7), 2, (10, 30)).await;
+        commit(&*store, &bucket, "/a", Some(7), 0, (0, 100)).await;
+        commit(&*store, &bucket, "/a", Some(7), 1, (0, 10)).await;
+        commit(&*store, &bucket, "/a", Some(7), 2, (10, 30)).await;
         bucket.sizes.lock().unwrap().remove("s3://b/a-00000.log");
         let bucket = Arc::new(bucket);
         let found = answer(&store, &bucket, file("/a", 30)).await;
@@ -1381,9 +1941,9 @@ mod tests {
     #[tokio::test]
     async fn the_rows_that_are_left_decide() {
         let (store, bucket) = (ledger().await, Bucket::default());
-        commit(&store, &bucket, "/a", Some(7), 5, (20, 30)).await;
+        commit(&*store, &bucket, "/a", Some(7), 5, (20, 30)).await;
         // A row from before the inode was recorded can be of this file.
-        commit(&store, &bucket, "/a", None, 4, (10, 20)).await;
+        commit(&*store, &bucket, "/a", None, 4, (10, 20)).await;
         let bucket = Arc::new(bucket);
         let (found, requests) = said(&store, &bucket, file("/a", 30)).await;
         assert_eq!((found.answer, requests), (ArchiveAnswer::There, 4));
@@ -1398,7 +1958,7 @@ mod tests {
     async fn a_round_ends_when_the_store_does_not_answer() {
         let (store, mut bucket) = (ledger().await, Bucket::default());
         for n in 0..40 {
-            commit(&store, &bucket, &format!("/f{n}"), Some(7), n, (0, 10)).await;
+            commit(&*store, &bucket, &format!("/f{n}"), Some(7), n, (0, 10)).await;
         }
         bucket.silent_on = Some("s3://");
         let questions = (0..40).map(|n| file(&format!("/f{n}"), 10)).collect();
@@ -1430,8 +1990,8 @@ mod tests {
             std::fs::write(&path, &text).unwrap();
             let inode = std::fs::metadata(&path).unwrap().ino();
             let text = Some(text.as_bytes());
-            commit_of(&store, &bucket, "/log", Some(inode), n, (0, 10), text).await;
-            commit_of(&store, &bucket, &path, Some(inode), n, (10, 20), text).await;
+            commit_of(&*store, &bucket, "/log", Some(inode), n, (0, 10), text).await;
+            commit_of(&*store, &bucket, &path, Some(inode), n, (10, 20), text).await;
             questions.push(ArchiveQuestion {
                 path,
                 inode,
@@ -1447,7 +2007,7 @@ mod tests {
     }
 
     /// `copytruncate` keeps the inode, so the ledger has a row of it for all the
-    /// file ever held. Only those with the first page of the copy are kept.
+    /// file ever held. Only those with the first page of the copy are noted.
     #[cfg(unix)]
     #[tokio::test]
     async fn rows_of_what_the_original_held_at_other_times_are_not_kept() {
@@ -1464,29 +2024,26 @@ mod tests {
                 n => format!("{n:020}"),
             };
             let text = Some(text.as_bytes());
-            commit_of(&store, &bucket, "/log", Some(1), n, (0, 10), text).await;
+            commit_of(&*store, &bucket, "/log", Some(1), n, (0, 10), text).await;
         }
         let question = ArchiveQuestion {
             path,
             inode,
             end_byte: 10,
         };
-        let mut search = Search::of(Asked::new(question, &Unfinished::default()), Arc::default());
-        search.original = Some((1, None));
-        store
-            .for_each_batch(&mut |row| {
-                if let Some(range) = Range::of(&row) {
-                    search.offer(&row, &range);
-                }
-                Ok(())
-            })
+        let file = Asked::new(question, &Unfinished::default());
+        let mut searches = [Search::of(file, Arc::default())];
+        scan_ledger(&*store, &mut searches, &mut Seen::new())
             .await
             .unwrap();
-        let ids = |rows: &[BatchRecord]| -> Vec<String> {
-            rows.iter().map(|row| row.batch_id.clone()).collect()
-        };
-        assert_eq!(ids(&search.of_original), ["log-00020"]);
-        assert_eq!(ids(&search.ending), ["log-00020"]);
+        let [search] = searches;
+        let endings: Vec<&str> = search.endings.iter().map(|row| &*row.at.1).collect();
+        assert_eq!(endings, ["log-00020"]);
+        // Reading by name begins with that row's own instant, and none is older.
+        let at = &search.endings[0].at.0;
+        let names = search.names.iter();
+        let names: Vec<_> = names.map(|n| (&*n.path, &n.newest, &n.oldest)).collect();
+        assert_eq!(names, [("/log", at, &Some(at.clone()))]);
     }
 
     /// The round goes on, but a file can be deleted on the answer it has. So it
@@ -1705,11 +2262,11 @@ mod tests {
             for (n, (at, inode, range, bytes)) in (0..).zip(case.rows) {
                 let inode = if *inode == 0 { own } else { own + inode };
                 let bytes = bytes.map(|ours| if ours { &text[..] } else { &other[..] });
-                commit_of(&store, &bucket, at, Some(inode), n, *range, bytes).await;
+                commit_of(&*store, &bucket, at, Some(inode), n, *range, bytes).await;
                 objects.push(format!("s3://b/{}-{n:05}.log", at.trim_start_matches('/')));
             }
             let (inode, bytes) = (Some(own), Some(&text[..]));
-            commit_of(&store, &bucket, &path, inode, 90, (200, 300), bytes).await;
+            commit_of(&*store, &bucket, &path, inode, 90, (200, 300), bytes).await;
             let question = ArchiveQuestion {
                 path,
                 inode: own,
@@ -1739,8 +2296,8 @@ mod tests {
     #[tokio::test]
     async fn a_file_that_cannot_be_read_has_no_answer() {
         let (store, bucket) = (ledger().await, Bucket::default());
-        commit(&store, &bucket, "/none/log", Some(7), 1, (0, 200)).await;
-        commit(&store, &bucket, "/none/log.1", Some(7), 2, (200, 300)).await;
+        commit(&*store, &bucket, "/none/log", Some(7), 1, (0, 200)).await;
+        commit(&*store, &bucket, "/none/log.1", Some(7), 2, (200, 300)).await;
         let (found, _) = said(&store, &Arc::new(bucket), file("/none/log.1", 300)).await;
         assert_eq!(found.answer, ArchiveAnswer::Unknown);
         let why = found.why.unwrap();
@@ -1749,13 +2306,13 @@ mod tests {
 
     /// Batch `n` of engine `a`, whose claim still runs, in `state`.
     async fn left(
-        store: &SqliteStateStore,
+        store: &dyn StateStore,
         (path, inode, n): (&str, u64, u32),
         range: (u64, u64),
         text: Option<&[u8]>,
         state: BatchState,
     ) {
-        let mut row = row_of(path, Some(inode), n, range, text);
+        let mut row = row_of(&batch_of(path, Some(inode), n, range, text));
         row.owner = Some("a".into());
         row.lease_expires_at = Some("2100-01-01T00:00:00+00:00".into());
         store.save_batch_state(&row).await.unwrap();
@@ -1927,6 +2484,44 @@ mod tests {
                 None,
             ),
             (
+                "renamed, and read again before that",
+                &[
+                    ("/log", 0, (0, 100), OURS, Failed),
+                    ("/log", 0, (0, 100), OURS, SourceCommitted),
+                    ("/log", 0, (100, 200), OURS, SourceCommitted),
+                    ("", 0, (200, 300), OURS, SourceCommitted),
+                ],
+                None,
+            ),
+            (
+                "a copy, whose original was retired by the position",
+                &[
+                    ("/log", 1, (0, 100), OURS, Superseded),
+                    ("/log", 1, (100, 200), OURS, SourceCommitted),
+                    ("", 0, (200, 300), OURS, SourceCommitted),
+                ],
+                Some((0, 100)),
+            ),
+            (
+                "the same, retired after the batch that the copy was read on from",
+                &[
+                    ("/log", 1, (100, 200), OURS, SourceCommitted),
+                    ("/log", 1, (0, 100), OURS, Superseded),
+                    ("", 0, (200, 300), OURS, SourceCommitted),
+                ],
+                Some((0, 100)),
+            ),
+            (
+                "a copy of a copy, whose first original failed",
+                &[
+                    ("/log", 1, (0, 100), OURS, Failed),
+                    ("/log", 1, (100, 150), OURS, SourceCommitted),
+                    ("/log.1", 2, (150, 200), OURS, SourceCommitted),
+                    ("", 0, (200, 300), OURS, SourceCommitted),
+                ],
+                Some((0, 100)),
+            ),
+            (
                 "a file on another filesystem with its inode number",
                 &[("/mnt/x", 0, (0, 100), OTHER, Failed), REST],
                 None,
@@ -1954,9 +2549,9 @@ mod tests {
                 let inode = if *inode == 0 { own } else { own + inode };
                 let bytes = bytes.map(|ours| if ours { &text[..] } else { &other[..] });
                 if *state == SourceCommitted {
-                    commit_of(&store, &bucket, at, Some(inode), n, *range, bytes).await;
+                    commit_of(&*store, &bucket, at, Some(inode), n, *range, bytes).await;
                 } else {
-                    left(&store, (at, inode, n), *range, bytes, *state).await;
+                    left(&*store, (at, inode, n), *range, bytes, *state).await;
                 }
             }
             let question = ArchiveQuestion {
@@ -2001,11 +2596,18 @@ mod tests {
             let inode = std::fs::metadata(&path).unwrap().ino();
             let text = Some(text.as_bytes());
             if n < kept {
-                left(&store, (&path, inode, 0), (0, 10), text, BatchState::Failed).await;
+                left(
+                    &*store,
+                    (&path, inode, 0),
+                    (0, 10),
+                    text,
+                    BatchState::Failed,
+                )
+                .await;
             } else {
-                commit_of(&store, &bucket, &path, Some(inode), 0, (0, 10), text).await;
+                commit_of(&*store, &bucket, &path, Some(inode), 0, (0, 10), text).await;
             }
-            commit_of(&store, &bucket, &path, Some(inode), 1, (10, 20), text).await;
+            commit_of(&*store, &bucket, &path, Some(inode), 1, (10, 20), text).await;
             questions.push(ArchiveQuestion {
                 path,
                 inode,
@@ -2030,7 +2632,7 @@ mod tests {
         for n in 0..gone {
             let path = dir.path().join(n.to_string()).display().to_string();
             commit_of(
-                &store,
+                &*store,
                 &bucket,
                 &path,
                 Some(7),
@@ -2041,7 +2643,7 @@ mod tests {
             .await;
             questions.push(file(&path, 10));
         }
-        commit(&store, &bucket, "/there", Some(7), gone, (0, 10)).await;
+        commit(&*store, &bucket, "/there", Some(7), gone, (0, 10)).await;
         questions.push(file("/there", 10));
         let answers = round(&store, &Arc::new(bucket), questions).await;
         let of = |answer| answers.iter().filter(|a| a.answer == answer).count();
@@ -2061,10 +2663,18 @@ mod tests {
         let (store, mut bucket) = (ledger().await, Bucket::default());
         for n in 0..1_000 {
             let range = (u64::from(n) * 10, u64::from(n) * 10 + 10);
-            commit(&store, &bucket, "/large", Some(7), n, range).await;
+            commit(&*store, &bucket, "/large", Some(7), n, range).await;
         }
         for n in 0..10_000 {
-            commit(&store, &bucket, &format!("/small-{n}"), Some(7), n, (0, 10)).await;
+            commit(
+                &*store,
+                &bucket,
+                &format!("/small-{n}"),
+                Some(7),
+                n,
+                (0, 10),
+            )
+            .await;
         }
         let dir = tempfile::tempdir().unwrap();
         let mut renamed = Vec::new();
@@ -2074,8 +2684,8 @@ mod tests {
             std::fs::write(&path, &text).unwrap();
             let inode = std::fs::metadata(&path).unwrap().ino();
             let text = Some(text.as_bytes());
-            commit_of(&store, &bucket, "/log", Some(inode), n, (0, 10), text).await;
-            commit_of(&store, &bucket, &path, Some(inode), n, (10, 20), text).await;
+            commit_of(&*store, &bucket, "/log", Some(inode), n, (0, 10), text).await;
+            commit_of(&*store, &bucket, &path, Some(inode), n, (10, 20), text).await;
             renamed.push(ArchiveQuestion {
                 path,
                 inode,
