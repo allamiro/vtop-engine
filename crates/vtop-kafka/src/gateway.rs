@@ -479,6 +479,71 @@ async fn until<T>(
     }
 }
 
+/// The topics a connection has a bridge read running for. A read cannot be
+/// cancelled, so a connection has one at a time for a topic. A further request
+/// does not start another beside one that hangs. Past the ceiling the read runs
+/// on, on a thread of its own, until it has ended. A read that ends in time makes
+/// nobody wait: the requests of a connection, and the partitions of a request, are
+/// served one after the other anyway.
+type Reads = std::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>;
+
+/// The turn of `topic` in `reads`: taken for as long as its read runs.
+fn turn_of(reads: &Reads, topic: &str) -> Arc<tokio::sync::Semaphore> {
+    let mut reads = reads
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    reads.retain(|_, turn| turn.available_permits() == 0);
+    let turn = reads
+        .entry(topic.to_owned())
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(1)));
+    Arc::clone(turn)
+}
+
+/// What a Fetch answers for a read that gave no verdict about the partition: it
+/// was not done in time, or a broker behind the bridge did not answer. Clients
+/// repeat `KAFKA_STORAGE_ERROR`; the Java consumer ends on the others.
+fn read_again(error: ErrorCode) -> ErrorCode {
+    match error {
+        ErrorCode::RequestTimedOut
+        | ErrorCode::BrokerNotAvailable
+        | ErrorCode::LeaderNotAvailable => ErrorCode::KafkaStorageError,
+        other => other,
+    }
+}
+
+/// What an OffsetCommit answers when the bridge or the store gave no verdict about
+/// the offset. The Java client repeats the two codes; the others of a partition
+/// are "unexpected" in a commit, and `commitSync` throws.
+fn commit_again(error: ErrorCode) -> ErrorCode {
+    match error {
+        ErrorCode::NotLeaderOrFollower => ErrorCode::NotCoordinator,
+        ErrorCode::BrokerNotAvailable
+        | ErrorCode::LeaderNotAvailable
+        | ErrorCode::KafkaStorageError
+        | ErrorCode::CorruptMessage => ErrorCode::RequestTimedOut,
+        other => other,
+    }
+}
+
+/// The same for a Produce: the Java producer gives the records of a
+/// `BROKER_NOT_AVAILABLE` back to the application as failed, and repeats a
+/// timeout.
+///
+/// The cluster behind the bridge may have written the records when only its answer
+/// was lost. The repeat of an idempotent producer goes there with the same producer
+/// id and sequence, and is stored once. Without idempotence it can be stored twice,
+/// as after a timeout, and as on a Kafka cluster that the producer asks itself.
+fn produce_again(error: ErrorCode) -> ErrorCode {
+    match error {
+        ErrorCode::BrokerNotAvailable => ErrorCode::RequestTimedOut,
+        other => other,
+    }
+}
+
+/// How many poll intervals pass before a read that failed is tried again within
+/// one Fetch.
+const FAILED_READ_POLLS: u32 = 10;
+
 /// A broker Metadata lists (#751): a member of the cluster a client may be
 /// sent to, with the address clients reach it at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -590,6 +655,9 @@ pub struct Gateway {
     /// other (#596): each named key gets its own rate limit, so a client's
     /// CreateTopics retries do not hide its first DescribeConfigs.
     unserved_by_key: [std::sync::atomic::AtomicU64; UNSERVED_API_NAMES.len() + 1],
+    /// Commits answered with another code than the one they failed with
+    /// ([`commit_again`]), for the pace of the line that names it.
+    commits_again: std::sync::atomic::AtomicU64,
     /// Which backend answers each Kafka topic (#458): one bridge for every
     /// name unless a topic map was given.
     topics: TopicMap,
@@ -874,6 +942,54 @@ impl Gateway {
         );
     }
 
+    /// The code a failed commit is answered with ([`commit_again`]). A client
+    /// repeats it and shows a timeout at most, so the code it failed with is said
+    /// here, under a rate limit.
+    fn commit_refused(&self, group: &str, topic: &str, error: ErrorCode) -> ErrorCode {
+        let told = commit_again(error);
+        if told != error {
+            let total = 1 + self
+                .commits_again
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if total.is_power_of_two() {
+                tracing::warn!(
+                    api = "OffsetCommit",
+                    group,
+                    topic,
+                    ?error,
+                    ?told,
+                    refused = total,
+                    suppressed = (total / 2).saturating_sub(1),
+                    "kafka OffsetCommit refused topic={topic}: it failed with `error` and was \
+                     not acknowledged. The client was answered `told`, which it repeats. If it \
+                     persists, `error` is what to look for."
+                );
+            }
+        }
+        told
+    }
+
+    /// A Fetch answered `KAFKA_STORAGE_ERROR`: counted, and said under a rate
+    /// limit. A client repeats it without a word, so this is where a disk that
+    /// does not answer shows.
+    fn not_read(&self, topic: &str) {
+        let refusal = Refusal::FetchNotRead;
+        let total = self.refusals.count(refusal);
+        if !total.is_power_of_two() {
+            return;
+        }
+        tracing::warn!(
+            api = refusal.api(),
+            topic,
+            refused = total,
+            suppressed = (total / 2).saturating_sub(1),
+            "kafka fetch refused topic={topic}: the log could not be read, or the read was not done \
+             after {:?}. Answered KAFKA_STORAGE_ERROR; the consumer asks again and skips nothing. \
+             If it persists, look at the disk that holds the range.",
+            self.config.max_fetch_wait
+        );
+    }
+
     /// The refusal a fenced gateway gives the group protocol: retriable, and
     /// the client's next FindCoordinator (here or at another broker) is what
     /// finds the holder.
@@ -924,6 +1040,7 @@ impl Gateway {
             jobs: Arc::new(Jobs::default()),
             refusals: Arc::new(Refusals::default()),
             unserved_by_key: Default::default(),
+            commits_again: Default::default(),
             closed: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -1109,6 +1226,7 @@ impl Gateway {
         mut socket: TcpStream,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> std::io::Result<()> {
+        let reads = Reads::default();
         loop {
             // Between frames is where shutdown is heard (review): a request
             // already read is answered before the connection closes.
@@ -1176,7 +1294,7 @@ impl Gateway {
                 tracing::debug!("kafka request arrived after the gateway closed; dropped");
                 return Ok(());
             }
-            match self.answer(&body).await {
+            match self.answer(&body, &reads).await {
                 Answer::Reply(bytes) => {
                     // A peer that stops reading holds this session, and a
                     // slot, only for the idle limit: the reads are bounded
@@ -1197,7 +1315,7 @@ impl Gateway {
         }
     }
 
-    async fn answer(&self, body: &[u8]) -> Answer {
+    async fn answer(&self, body: &[u8], reads: &Reads) -> Answer {
         let mut d = Decoder::new(body);
         let header = match RequestHeader::decode(&mut d) {
             Ok(HeaderVerdict::Serve(header)) => header,
@@ -1238,7 +1356,7 @@ impl Gateway {
                 Ok(None)
             }
             ApiKey::Metadata => match consumed(decode_metadata(&mut d, version), &d, "Metadata") {
-                Ok(request) => match self.metadata(request).await {
+                Ok(request) => match self.metadata(request, reads).await {
                     Ok(response) => {
                         encode_metadata(&mut out, version, &response);
                         Ok(None)
@@ -1259,7 +1377,7 @@ impl Gateway {
             },
             ApiKey::Fetch => match consumed(decode_fetch(&mut d, version), &d, "Fetch") {
                 Ok(request) => {
-                    let topics = self.fetch(request).await;
+                    let topics = self.fetch(request, reads).await;
                     encode_fetch(&mut out, version, &topics);
                     Ok(None)
                 }
@@ -1268,7 +1386,7 @@ impl Gateway {
             ApiKey::ListOffsets => {
                 match consumed(decode_list_offsets(&mut d, version), &d, "ListOffsets") {
                     Ok(request) => {
-                        let topics = self.list_offsets(request).await;
+                        let topics = self.list_offsets(request, reads).await;
                         encode_list_offsets(&mut out, version, &topics);
                         Ok(None)
                     }
@@ -1371,7 +1489,7 @@ impl Gateway {
             ApiKey::OffsetCommit => {
                 match consumed(decode_offset_commit(&mut d, version), &d, "OffsetCommit") {
                     Ok(request) => {
-                        let topics = self.offset_commit(request).await;
+                        let topics = self.offset_commit(request, reads).await;
                         encode_offset_commit(&mut out, version, &topics);
                         Ok(None)
                     }
@@ -1412,24 +1530,106 @@ impl Gateway {
         &self,
         name: &str,
         deadline: tokio::time::Instant,
+        reads: &Reads,
     ) -> Result<(i64, i64), ErrorCode> {
         let resolved = self.resolve(name)?;
-        until(
-            deadline,
-            self.jobs
-                .blocking(move || resolved.backend.bounds(&resolved.backend_topic)),
-        )
+        self.read_in_turn(deadline, reads, name, move || {
+            resolved.backend.bounds(&resolved.backend_topic)
+        })
         .await
+    }
+
+    /// One bridge read of `topic`, after the one that the connection has running
+    /// for it ([`Reads`]). `deadline` bounds both.
+    async fn read_in_turn<T: Send + 'static>(
+        &self,
+        deadline: tokio::time::Instant,
+        reads: &Reads,
+        topic: &str,
+        call: impl FnOnce() -> Result<T, ErrorCode> + Send + 'static,
+    ) -> Result<T, ErrorCode> {
+        let turn = turn_of(reads, topic).acquire_owned();
+        let Ok(Ok(turn)) = tokio::time::timeout_at(deadline, turn).await else {
+            return Err(ErrorCode::RequestTimedOut);
+        };
+        self.read(deadline, turn, call).await
+    }
+
+    /// Whether this node serves `name`, for Metadata. The bridge says it from
+    /// memory where it can: a node whose disk does not answer still leads the
+    /// range. A client told of an error for the topic drops it, and the leader of
+    /// a consumer group then starts a round that assigns nothing. Where the bridge
+    /// has to ask, an answer that does not come is `LEADER_NOT_AVAILABLE`. The Java
+    /// client asks again after that one and the three below it, and after no other
+    /// that a bridge gives.
+    async fn serves(
+        &self,
+        name: &str,
+        deadline: tokio::time::Instant,
+        reads: &Reads,
+    ) -> Result<(), ErrorCode> {
+        let resolved = self.resolve(name)?;
+        if let Some(served) = resolved.backend.serves(&resolved.backend_topic) {
+            return served;
+        }
+        match self.bounds(name, deadline, reads).await {
+            Ok(_) => Ok(()),
+            Err(
+                error @ (ErrorCode::UnknownTopicOrPartition
+                | ErrorCode::NotLeaderOrFollower
+                | ErrorCode::KafkaStorageError),
+            ) => Err(error),
+            Err(_) => Err(ErrorCode::LeaderNotAvailable),
+        }
+    }
+
+    /// One bridge read, awaited to `ceiling` at most. It holds its topic's turn
+    /// ([`Reads`]) until it has ended.
+    async fn read<T: Send + 'static>(
+        &self,
+        ceiling: tokio::time::Instant,
+        turn: tokio::sync::OwnedSemaphorePermit,
+        call: impl FnOnce() -> Result<T, ErrorCode> + Send + 'static,
+    ) -> Result<T, ErrorCode> {
+        let running = self.jobs.blocking(move || {
+            let _turn = turn;
+            call()
+        });
+        until(ceiling, running).await
+    }
+
+    /// The same for one partition of a Fetch. It does not wait for a read of the
+    /// topic that an earlier Fetch gave up: the topics behind it in the request
+    /// would get no time, in every request, for as long as that one hangs.
+    async fn read_partition(
+        &self,
+        ceiling: tokio::time::Instant,
+        reads: &Reads,
+        topic: &str,
+        call: impl FnOnce() -> Result<Fetched, ErrorCode> + Send + 'static,
+    ) -> Result<Fetched, ErrorCode> {
+        let Ok(turn) = turn_of(reads, topic).try_acquire_owned() else {
+            return Err(ErrorCode::KafkaStorageError);
+        };
+        // Started now, it would be late on any disk.
+        if tokio::time::Instant::now() >= ceiling {
+            return Err(ErrorCode::KafkaStorageError);
+        }
+        self.read(ceiling, turn, call).await.map_err(read_again)
     }
 
     /// `Err` closes the connection: a Metadata naming no topics has no slot
     /// for a code when the bridge does not enumerate its topics in time
     /// (audit) — an empty list would read as "no topics", which is not known.
-    async fn metadata(&self, request: MetadataRequest) -> Result<MetadataResponse, String> {
+    async fn metadata(
+        &self,
+        request: MetadataRequest,
+        reads: &Reads,
+    ) -> Result<MetadataResponse, String> {
         let ceiling = tokio::time::Instant::now() + self.config.max_fetch_wait;
         let names = match request.topics {
             Some(names) => names,
-            // Under the same ceiling as the bounds lookups below (review): a
+            // Under the same ceiling as the lookups below (review): a
             // Metadata naming no topics waits on the bridge no longer than one
             // naming them all. Not done in time: the connection closes
             // (audit), the protocol's form of a refusal it cannot answer, and
@@ -1478,23 +1678,23 @@ impl Gateway {
         let holder = self.reachable_holder(&brokers);
         let mut topics = Vec::with_capacity(names.len());
         for name in names {
-            let bounds = self.bounds(&name, ceiling).await;
+            let served = self.serves(&name, ceiling, reads).await;
             // A node that can name the holder answers for a topic it cannot
             // read itself (#751): its bridge is empty, or its lease is gone,
             // and the client is told where the range is rather than that
             // this node is not it. `NOT_LEADER_OR_FOLLOWER` from the bridge is
             // the topic existing and not being led here, which is exactly
             // what this branch is for; any other refusal is the topic's own.
-            let held_here = leads && bounds.is_ok();
+            let held_here = leads && served.is_ok();
             if self.holders.is_some()
                 && !held_here
-                && matches!(bounds, Ok(_) | Err(ErrorCode::NotLeaderOrFollower))
+                && matches!(served, Ok(()) | Err(ErrorCode::NotLeaderOrFollower))
             {
                 topics.push(self.topic_behind_the_holder(name, state, holder));
                 continue;
             }
-            topics.push(match bounds {
-                Ok(_) if !leads => {
+            topics.push(match served {
+                Ok(()) if !leads => {
                     let map = self.partition_map();
                     if map.len() <= 1 {
                         MetadataTopic {
@@ -1526,7 +1726,7 @@ impl Gateway {
                         }
                     }
                 }
-                Ok(_) => MetadataTopic {
+                Ok(()) => MetadataTopic {
                     error: ErrorCode::None,
                     name,
                     partitions: self
@@ -1915,12 +2115,15 @@ impl Gateway {
     /// assignment judged against ONE enumeration of the topics (review), made
     /// only when an assignment names anything, so a SyncGroup of a thousand
     /// assignments is one bridge call, not a thousand. An assignment that
-    /// names more is `InconsistentGroupProtocol`, with the member it was for;
-    /// a bridge that did not enumerate its topics by the deadline is
-    /// `RequestTimedOut` — its own code, not the assignment's (review). Only
-    /// assignments for current `members` are judged (review): one for an id
-    /// that is not a member is ignored when applied, as Kafka ignores it, so
-    /// its bytes carry no verdict for the group.
+    /// names more is `InconsistentGroupProtocol`, with the member it was for.
+    /// A bridge that did not enumerate its topics by the deadline says nothing
+    /// about the assignment, so its topics are taken as they are: the Java
+    /// client ends on a code such as `RequestTimedOut` here, and every code it
+    /// does not end on starts the next round, which would fail the same way. A
+    /// topic that is not served is refused when it is fetched. Only assignments
+    /// for current `members` are judged (review): one for an id that is not a
+    /// member is ignored when applied, as Kafka ignores it, so its bytes carry
+    /// no verdict for the group.
     async fn assignments_served(
         &self,
         assignments: &[(String, Vec<u8>)],
@@ -1959,17 +2162,20 @@ impl Gateway {
         if decoded.is_empty() {
             return Ok(());
         }
-        let served = self.served_topics(deadline).await.map_err(|error| {
-            (
-                error,
-                String::new(),
-                "the bridge did not enumerate its topics within the ceiling".to_owned(),
-            )
-        })?;
+        let served = self.served_topics(deadline).await.ok();
+        if served.is_none() {
+            tracing::warn!(
+                "kafka SyncGroup: the topics could not be listed within {:?}, so the assignment is \
+                 taken without a look at its topics; one that is not served is refused when it is \
+                 fetched",
+                self.config.max_offset_wait
+            );
+        }
         for (member, topics) in decoded {
             for (topic, partitions) in topics {
                 for partition in partitions {
-                    if !self.known_partition(partition) || !served.contains(&topic) {
+                    let absent = served.as_ref().is_some_and(|names| !names.contains(&topic));
+                    if !self.known_partition(partition) || absent {
                         return Err((
                             ErrorCode::InconsistentGroupProtocol,
                             member.clone(),
@@ -2056,7 +2262,11 @@ impl Gateway {
     /// held until every write has ENDED — not merely until the request's
     /// deadline (review): a write the deadline abandoned may still land, and
     /// nothing newer is judged or written before it has.
-    async fn offset_commit(&self, request: OffsetCommitRequest) -> Vec<OffsetCommitTopicResponse> {
+    async fn offset_commit(
+        &self,
+        request: OffsetCommitRequest,
+        reads: &Reads,
+    ) -> Vec<OffsetCommitTopicResponse> {
         // One deadline for the whole request (review): the cap bounds the
         // request, not each of up to 4 096 entries in turn — the turn, the
         // topic enumeration, the watermark lookups and the waits on the
@@ -2068,7 +2278,7 @@ impl Gateway {
             commit_turn_done(&self.commit_order, &request.group_id, order);
             return every_partition(&request, ErrorCode::RequestTimedOut);
         };
-        let (topics, outstanding) = self.commit_in_turn(&request, deadline).await;
+        let (topics, outstanding) = self.commit_in_turn(&request, deadline, reads).await;
         if outstanding.is_empty() {
             drop(turn);
             commit_turn_done(&self.commit_order, &request.group_id, order);
@@ -2105,6 +2315,7 @@ impl Gateway {
         &self,
         request: &OffsetCommitRequest,
         deadline: tokio::time::Instant,
+        reads: &Reads,
     ) -> (
         Vec<OffsetCommitTopicResponse>,
         Vec<tokio::task::JoinHandle<Result<(), ErrorCode>>>,
@@ -2270,18 +2481,15 @@ impl Gateway {
             } else {
                 match self.resolve(&topic.name) {
                     Err(error) => Err(error),
-                    Ok(resolved) => tokio::time::timeout_at(
-                        deadline,
-                        self.jobs.blocking(move || {
+                    Ok(resolved) => {
+                        self.read_in_turn(deadline, reads, &topic.name, move || {
                             let waits = resolved.backend.mark_waits(&resolved.backend_topic);
                             let watermark =
                                 resolved.backend.high_watermark(&resolved.backend_topic)?;
                             Ok((watermark, waits))
-                        }),
-                    )
-                    .await
-                    .map(|joined| joined.unwrap_or(Err(ErrorCode::RequestTimedOut)))
-                    .unwrap_or(Err(ErrorCode::RequestTimedOut)),
+                        })
+                        .await
+                    }
                 }
             };
             watermarks.insert(topic.name.clone(), watermark);
@@ -2349,7 +2557,8 @@ impl Gateway {
                         }
                     }
                 };
-                partitions.push((p.partition, error));
+                let told = self.commit_refused(&request.group_id, &topic.name, error);
+                partitions.push((p.partition, told));
             }
             topics.push(OffsetCommitTopicResponse {
                 name: topic.name.clone(),
@@ -2874,9 +3083,10 @@ impl Gateway {
         });
         match tokio::time::timeout_at(deadline, append).await {
             Ok(Ok(Ok(appended))) => Ok(appended),
-            Ok(Ok(Err(code))) => {
-                Err((code, format!("the bridge refused the append with {code:?}")))
-            }
+            Ok(Ok(Err(code))) => Err((
+                produce_again(code),
+                format!("the bridge refused the append with {code:?}"),
+            )),
             Ok(Err(join)) => Err((
                 ErrorCode::RequestTimedOut,
                 format!("produce task failed: {join}"),
@@ -2890,17 +3100,20 @@ impl Gateway {
         }
     }
 
-    async fn fetch(&self, request: FetchRequest) -> Vec<FetchTopicResponse> {
+    async fn fetch(&self, request: FetchRequest, reads: &Reads) -> Vec<FetchTopicResponse> {
         // Read committed is served as read uncommitted, honestly: with no
         // transactions anywhere the stable offset IS the high watermark, so
         // the two isolation levels see the same records.
+        //
+        // The wait ends before the ceiling, so that its last read has time: a
+        // read that starts at the ceiling is late on any disk.
         let wait = Duration::from_millis(request.max_wait_ms.max(0) as u64)
-            .min(self.config.max_fetch_wait);
+            .min(self.config.max_fetch_wait * 4 / 5);
         let deadline = tokio::time::Instant::now() + wait;
         // Every bridge call of this request is awaited to the configured
         // maximum at most (review), whatever the client asked: a bridge
-        // stuck behind a slow fsync answers `REQUEST_TIMED_OUT` at the
-        // ceiling instead of holding the response open.
+        // stuck behind a slow fsync is answered for at the ceiling instead of
+        // holding the response open.
         let ceiling = tokio::time::Instant::now() + self.config.max_fetch_wait;
         let min_bytes = usize::try_from(request.min_bytes.max(0)).unwrap_or(usize::MAX);
         // Enumerated at most once for the whole fetch, long poll included:
@@ -2915,6 +3128,9 @@ impl Gateway {
             let mut remaining = fetch_response_budget(request.max_bytes);
             let mut total = 0_usize;
             let mut any_error = false;
+            // A read that failed, and that can work a moment later.
+            let mut failed = false;
+            let mut not_read = None;
             for topic in &request.topics {
                 let mut partitions = Vec::with_capacity(topic.partitions.len());
                 for partition in &topic.partitions {
@@ -2935,28 +3151,25 @@ impl Gateway {
                             Err(error) => Err(error),
                             Ok(resolved) => {
                                 let offset = partition.fetch_offset;
-                                until(
-                                    ceiling,
-                                    self.jobs.blocking(move || {
-                                        let waits =
-                                            resolved.backend.mark_waits(&resolved.backend_topic);
-                                        let (log_start_offset, high_watermark) =
-                                            resolved.backend.bounds(&resolved.backend_topic)?;
-                                        if offset > high_watermark && waits {
-                                            // As a fetch with a budget is
-                                            // told then (#727).
-                                            return Err(ErrorCode::OffsetNotAvailable);
-                                        }
-                                        if offset < log_start_offset || offset > high_watermark {
-                                            return Err(ErrorCode::OffsetOutOfRange);
-                                        }
-                                        Ok(Fetched {
-                                            records: Vec::new(),
-                                            high_watermark,
-                                            log_start_offset,
-                                        })
-                                    }),
-                                )
+                                self.read_partition(ceiling, reads, &topic.name, move || {
+                                    let waits =
+                                        resolved.backend.mark_waits(&resolved.backend_topic);
+                                    let (log_start_offset, high_watermark) =
+                                        resolved.backend.bounds(&resolved.backend_topic)?;
+                                    if offset > high_watermark && waits {
+                                        // As a fetch with a budget is
+                                        // told then (#727).
+                                        return Err(ErrorCode::OffsetNotAvailable);
+                                    }
+                                    if offset < log_start_offset || offset > high_watermark {
+                                        return Err(ErrorCode::OffsetOutOfRange);
+                                    }
+                                    Ok(Fetched {
+                                        records: Vec::new(),
+                                        high_watermark,
+                                        log_start_offset,
+                                    })
+                                })
                                 .await
                             }
                         }
@@ -2968,16 +3181,11 @@ impl Gateway {
                                 let budget = usize::try_from(partition.max_bytes.max(1))
                                     .unwrap_or(usize::MAX)
                                     .min(remaining);
-                                until(
-                                    ceiling,
-                                    self.jobs.blocking(move || {
-                                        resolved.backend.fetch(
-                                            &resolved.backend_topic,
-                                            offset,
-                                            budget,
-                                        )
-                                    }),
-                                )
+                                self.read_partition(ceiling, reads, &topic.name, move || {
+                                    resolved
+                                        .backend
+                                        .fetch(&resolved.backend_topic, offset, budget)
+                                })
                                 .await
                             }
                         }
@@ -3004,7 +3212,20 @@ impl Gateway {
                             {
                                 self.not_leader(Refusal::FetchNotLeader, &topic.name);
                             }
-                            any_error = true; // an error is an answer; do not wait on it
+                            if error == ErrorCode::KafkaStorageError {
+                                not_read = Some(&topic.name);
+                            }
+                            // An error is an answer; do not wait on it. But the
+                            // Java client repeats one of these at once, so they
+                            // wait for the poll to end, or for the read to work.
+                            // The longer pause between two looks is for all
+                            // topics of the request.
+                            match error {
+                                ErrorCode::KafkaStorageError | ErrorCode::OffsetNotAvailable => {
+                                    failed = true;
+                                }
+                                _ => any_error = true,
+                            }
                             FetchPartitionResponse {
                                 index: partition.index,
                                 error,
@@ -3025,19 +3246,28 @@ impl Gateway {
             // here, by asking again until `min_bytes` is met (review) — zero
             // returns at once — or the wait is up, when whatever is there is
             // the answer.
-            if any_error || total >= min_bytes || tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            let enough = total >= min_bytes && (total > 0 || !failed);
+            if any_error || enough || now >= deadline {
+                if let Some(topic) = not_read {
+                    self.not_read(topic);
+                }
                 return topics;
             }
-            tokio::time::sleep(
-                self.config
-                    .fetch_poll_interval
-                    .min(deadline - tokio::time::Instant::now()),
-            )
-            .await;
+            let pause = if failed {
+                self.config.fetch_poll_interval * FAILED_READ_POLLS
+            } else {
+                self.config.fetch_poll_interval
+            };
+            tokio::time::sleep(pause.min(deadline - now)).await;
         }
     }
 
-    async fn list_offsets(&self, request: ListOffsetsRequest) -> Vec<ListOffsetsTopicResponse> {
+    async fn list_offsets(
+        &self,
+        request: ListOffsetsRequest,
+        reads: &Reads,
+    ) -> Vec<ListOffsetsTopicResponse> {
         // One ceiling for the request, and one topic enumeration under it,
         // fetched only if a redirect is ever considered.
         let ceiling = tokio::time::Instant::now() + self.config.max_fetch_wait;
@@ -3060,7 +3290,7 @@ impl Gateway {
                     // LATEST is the watermark, EARLIEST the retained floor:
                     // both are one snapshot of the bridge's bounds, and
                     // `-o beginning` on a stock client is the latter.
-                    match self.bounds(&topic.name, ceiling).await {
+                    match self.bounds(&topic.name, ceiling, reads).await {
                         Ok((log_start, high_watermark)) => (
                             ErrorCode::None,
                             if partition.timestamp == TIMESTAMP_LATEST {
@@ -4074,10 +4304,11 @@ mod tests {
         );
     }
 
-    /// A bridge stuck past the fetch ceiling answers `REQUEST_TIMED_OUT` at
-    /// the ceiling (review), whatever `max_wait_ms` asked.
+    /// A bridge stuck past the fetch ceiling is answered for at the ceiling
+    /// (review), whatever `max_wait_ms` asked, with a code the Java consumer
+    /// repeats.
     #[tokio::test]
-    async fn a_bridge_stuck_past_the_ceiling_times_the_fetch_out_at_the_ceiling() {
+    async fn a_bridge_stuck_past_the_ceiling_is_answered_for_at_the_ceiling() {
         let (addr, _stop) = start(Arc::new(Behind {
             inner: MemoryBridge::with_topics(["events"]),
             pause: Duration::from_millis(1_200),
@@ -4089,12 +4320,654 @@ mod tests {
             .await
             .unwrap();
         let (error, _, _) = read_fetch(&reply, 4);
-        assert_eq!(error, ErrorCode::RequestTimedOut.as_i16());
+        assert_eq!(error, ErrorCode::KafkaStorageError.as_i16());
         assert!(
             started.elapsed() < Duration::from_millis(1_000),
             "answered at the 500 ms ceiling, not after the 1.2 s bridge: {:?}",
             started.elapsed()
         );
+    }
+
+    /// A bridge whose reads take what the test says: each takes the first of
+    /// `script`, a pause and a code, and works at once when it is empty.
+    struct Disk {
+        inner: MemoryBridge,
+        script: std::sync::Mutex<Vec<(Duration, Option<ErrorCode>)>>,
+        reads: std::sync::atomic::AtomicUsize,
+        running: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+        /// It says from memory which topics it serves.
+        knows: std::sync::atomic::AtomicBool,
+    }
+    impl Disk {
+        fn new(script: Vec<(Duration, Option<ErrorCode>)>) -> Arc<Self> {
+            let inner = MemoryBridge::with_topics(["events", "audit"]);
+            let batch = RecordBatch::decode(&batch_bytes(&["a"], false)).unwrap();
+            inner.produce("events", &[batch], None).unwrap();
+            Arc::new(Self {
+                inner,
+                script: std::sync::Mutex::new(script),
+                reads: Default::default(),
+                running: Default::default(),
+                most: Default::default(),
+                knows: Default::default(),
+            })
+        }
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn read<T>(
+            &self,
+            then: impl FnOnce(&MemoryBridge) -> Result<T, ErrorCode>,
+        ) -> Result<T, ErrorCode> {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.reads.fetch_add(1, SeqCst);
+            self.most
+                .fetch_max(self.running.fetch_add(1, SeqCst) + 1, SeqCst);
+            let next = {
+                let mut script = self.script.lock().unwrap();
+                (!script.is_empty()).then(|| script.remove(0))
+            };
+            let (pause, error) = next.unwrap_or_default();
+            std::thread::sleep(pause);
+            self.running.fetch_sub(1, SeqCst);
+            error.map_or_else(|| then(&self.inner), Err)
+        }
+    }
+    impl Bridge for Disk {
+        fn topics(&self) -> Vec<String> {
+            self.inner.topics()
+        }
+        fn produce(
+            &self,
+            topic: &str,
+            batches: &[RecordBatch],
+            sequenced: Option<Sequenced>,
+        ) -> Result<crate::bridge::Appended, ErrorCode> {
+            self.inner.produce(topic, batches, sequenced)
+        }
+        fn fetch(&self, topic: &str, offset: i64, max_bytes: usize) -> Result<Fetched, ErrorCode> {
+            self.read(|inner| inner.fetch(topic, offset, max_bytes))
+        }
+        fn bounds(&self, topic: &str) -> Result<(i64, i64), ErrorCode> {
+            self.read(|inner| inner.bounds(topic))
+        }
+        fn serves(&self, topic: &str) -> Option<Result<(), ErrorCode>> {
+            self.knows
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then(|| self.inner.bounds(topic).map(|_| ()))
+        }
+    }
+
+    /// A gateway over `disk`, and its refusals.
+    async fn start_on(
+        disk: Arc<Disk>,
+    ) -> (SocketAddr, Arc<Refusals>, tokio::sync::watch::Sender<bool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let gateway = Gateway::new(
+            disk,
+            GatewayConfig {
+                advertised_port: i32::from(addr.port()),
+                max_fetch_wait: Duration::from_millis(500),
+                fetch_poll_interval: Duration::from_millis(10),
+                ..GatewayConfig::default()
+            },
+        );
+        let refusals = gateway.refusals();
+        tokio::spawn(gateway.serve(listener, stopped));
+        (addr, refusals, stop)
+    }
+
+    /// Reads that do not come back: the client is told a code it repeats, the
+    /// node counts it, and a client that repeats it on its connection holds one
+    /// read, not one for each try. When the disk answers again, so does the
+    /// node, with the record that was asked for.
+    #[tokio::test]
+    async fn a_disk_that_does_not_answer_holds_one_read_for_a_connection() {
+        let disk = Disk::new(vec![(Duration::from_millis(1_600), None)]);
+        let (addr, refusals, _stop) = start_on(Arc::clone(&disk)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        for turn in 1..=2 {
+            let started = std::time::Instant::now();
+            let reply = exchange(
+                &mut stream,
+                &request(1, 4, turn, &fetch_body(4, "events", 0, 0, 400)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_fetch(&reply[4..], 4).0,
+                ErrorCode::KafkaStorageError.as_i16()
+            );
+            assert!(
+                started.elapsed() >= Duration::from_millis(390),
+                "not at once: {:?}",
+                started.elapsed()
+            );
+            assert_eq!(disk.reads(), 1, "no second read beside the first");
+            assert_eq!(refusals.get(Refusal::FetchNotRead), turn as u64);
+            if turn == 1 {
+                // What a client asks after that error.
+                let mut named = Encoder::new();
+                named.array_len(1);
+                named.string("events");
+                exchange(&mut stream, &request(3, 1, 9, &named.into_vec()))
+                    .await
+                    .unwrap();
+                assert_eq!(disk.reads(), 1, "nor one for the metadata");
+            }
+        }
+        let reply = exchange(
+            &mut stream,
+            &request(1, 4, 3, &fetch_body(4, "events", 0, 0, 400)),
+        )
+        .await
+        .unwrap();
+        let (error, watermark, records) = read_fetch(&reply[4..], 4);
+        assert_eq!((error, watermark), (0, 1));
+        assert!(!records.is_empty(), "the record it asked for at first");
+        assert_eq!(disk.most.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(refusals.get(Refusal::FetchNotRead), 2);
+    }
+
+    /// The same for a consumer that commits: the look at the end of the log is a
+    /// read too. The client is told a code it repeats, in the time a commit has,
+    /// and its repeats hold one read. A commit for another topic is taken
+    /// meanwhile, and the first one when the disk answers again.
+    #[tokio::test]
+    async fn a_commit_that_is_repeated_while_a_disk_hangs_holds_one_read() {
+        let disk = Disk::new(vec![(Duration::from_millis(2_000), None)]);
+        let store = Arc::new(crate::offsets::MemoryOffsetStore::default());
+        let (addr, _stop) = start_groups_tuned(
+            Arc::clone(&disk) as Arc<dyn Bridge>,
+            Some(store),
+            |config| {
+                config.max_offset_wait = Duration::from_millis(600);
+            },
+        )
+        .await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let commit = offset_commit_body(7, "g", -1, "", "events", 0, 1, None);
+        for turn in 1..=2 {
+            let started = std::time::Instant::now();
+            let reply = exchange(&mut stream, &request(8, 7, turn, &commit))
+                .await
+                .unwrap();
+            assert_eq!(
+                read_offset_commit(&reply[4..], 7),
+                vec![(0, ErrorCode::RequestTimedOut.as_i16())]
+            );
+            let took = started.elapsed();
+            assert!(took < Duration::from_millis(900), "in its time: {took:?}");
+            assert_eq!(disk.reads(), 1, "no second read beside the first");
+        }
+        let other = offset_commit_body(7, "g", -1, "", "audit", 0, 0, None);
+        let started = std::time::Instant::now();
+        let reply = exchange(&mut stream, &request(8, 7, 3, &other))
+            .await
+            .unwrap();
+        assert_eq!(read_offset_commit(&reply[4..], 7), vec![(0, 0)]);
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(300), "at once: {took:?}");
+        assert_eq!(disk.reads(), 2, "one for each topic");
+        let mut told = Vec::new();
+        for turn in 4..=8 {
+            let reply = exchange(&mut stream, &request(8, 7, turn, &commit))
+                .await
+                .unwrap();
+            told = read_offset_commit(&reply[4..], 7);
+            if told == vec![(0, 0)] {
+                break;
+            }
+        }
+        assert_eq!(told, vec![(0, 0)], "taken when the disk answers again");
+        assert_eq!(disk.reads(), 3);
+    }
+
+    /// Metadata while a read of the log hangs, asked on the connection the read
+    /// belongs to and on another one. A bridge that knows its topics names this
+    /// node as the leader at once. From one that has to ask, the topic has no
+    /// leader for now, which a client asks about again.
+    #[tokio::test]
+    async fn metadata_names_the_leader_while_a_read_of_its_log_hangs() {
+        for knows in [true, false] {
+            let disk = Disk::new(vec![(Duration::from_millis(1_800), None); 8]);
+            disk.knows.store(knows, std::sync::atomic::Ordering::SeqCst);
+            let (addr, _, _stop) = start_on(Arc::clone(&disk)).await;
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            exchange(
+                &mut stream,
+                &request(1, 4, 1, &fetch_body(4, "events", 0, 0, 0)),
+            )
+            .await
+            .unwrap();
+            let mut other = TcpStream::connect(addr).await.unwrap();
+            for socket in [&mut stream, &mut other] {
+                let mut named = Encoder::new();
+                named.array_len(2);
+                named.string("events");
+                named.string("absent");
+                let started = std::time::Instant::now();
+                let reply = exchange(socket, &request(3, 1, 2, &named.into_vec()))
+                    .await
+                    .unwrap();
+                let mut d = Decoder::new(&reply[4..]);
+                assert_eq!(d.array_len("brokers").unwrap(), Some(1));
+                let node = d.i32("node").unwrap();
+                d.string("host").unwrap();
+                d.i32("port").unwrap();
+                d.nullable_string("rack").unwrap();
+                d.i32("controller").unwrap();
+                assert_eq!(d.array_len("topics").unwrap(), Some(2));
+                let error = d.i16("error").unwrap();
+                assert_eq!(d.string("name").unwrap(), "events");
+                d.bool("internal").unwrap();
+                let partitions = d.array_len("partitions").unwrap();
+                if knows {
+                    assert_eq!((error, partitions), (0, Some(1)));
+                    assert_eq!(d.i16("error").unwrap(), 0);
+                    assert_eq!(d.i32("index").unwrap(), 0);
+                    assert_eq!(d.i32("leader").unwrap(), node);
+                    assert!(
+                        started.elapsed() < Duration::from_millis(250),
+                        "it does not wait for the read: {:?}",
+                        started.elapsed()
+                    );
+                    for list in ["replicas", "in sync"] {
+                        for _ in 0..d.array_len(list).unwrap().unwrap() {
+                            d.i32(list).unwrap();
+                        }
+                    }
+                    assert_eq!(
+                        d.i16("error").unwrap(),
+                        ErrorCode::UnknownTopicOrPartition.as_i16(),
+                        "a topic that is not served stays unknown"
+                    );
+                } else {
+                    let later = ErrorCode::LeaderNotAvailable.as_i16();
+                    assert_eq!((error, partitions), (later, Some(0)));
+                }
+            }
+        }
+    }
+
+    /// The read of one topic hangs, and it comes first in every request. The
+    /// others get no time in the request whose read it is, and are served in the
+    /// next one, while it still hangs.
+    #[tokio::test]
+    async fn a_read_that_hangs_does_not_hold_the_other_topics_of_its_connection() {
+        let disk = Disk::new(vec![(Duration::from_millis(2_000), None)]);
+        let (addr, _, _stop) = start_on(Arc::clone(&disk)).await;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let hangs = ErrorCode::KafkaStorageError.as_i16();
+        let both = [("events", 0, 0), ("audit", 0, 0)];
+        for (turn, expected) in [(1, vec![hangs, hangs]), (2, vec![hangs, 0])] {
+            let body = fetch_body_sized(4, &both, 0, 1, 1 << 20);
+            let reply = exchange(&mut stream, &request(1, 4, turn, &body))
+                .await
+                .unwrap();
+            let codes: Vec<i16> = read_fetch_all(&reply[4..], 4)
+                .into_iter()
+                .map(|(error, _, _)| error)
+                .collect();
+            assert_eq!(codes, expected, "request {turn}");
+        }
+        assert_eq!(
+            disk.running.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the first read still hangs"
+        );
+    }
+
+    /// A read that fails at once is not answered at once: the Java consumer
+    /// repeats these codes without a pause. The answer waits as an empty one
+    /// does, and the read is tried again in that time. A client that does not
+    /// want to wait is answered at once.
+    #[tokio::test]
+    async fn a_read_that_fails_waits_as_long_as_the_client_allows() {
+        for (code, told, counted) in [
+            (
+                ErrorCode::KafkaStorageError,
+                ErrorCode::KafkaStorageError,
+                1,
+            ),
+            (ErrorCode::RequestTimedOut, ErrorCode::KafkaStorageError, 1),
+            (
+                ErrorCode::BrokerNotAvailable,
+                ErrorCode::KafkaStorageError,
+                1,
+            ),
+            (
+                ErrorCode::LeaderNotAvailable,
+                ErrorCode::KafkaStorageError,
+                1,
+            ),
+            (
+                ErrorCode::OffsetNotAvailable,
+                ErrorCode::OffsetNotAvailable,
+                0,
+            ),
+        ] {
+            let disk = Disk::new(vec![(Duration::ZERO, Some(code)); 100]);
+            let (addr, refusals, _stop) = start_on(Arc::clone(&disk)).await;
+            let started = std::time::Instant::now();
+            let reply = call(addr, 1, 4, 1, &fetch_body(4, "events", 0, 0, 250))
+                .await
+                .unwrap();
+            assert_eq!(read_fetch(&reply, 4).0, told.as_i16(), "{code:?}");
+            assert!(
+                started.elapsed() >= Duration::from_millis(250),
+                "{code:?} answered after {:?}",
+                started.elapsed()
+            );
+            assert!(disk.reads() <= 4, "{code:?}: {} reads", disk.reads());
+            assert_eq!(refusals.get(Refusal::FetchNotRead), counted, "{code:?}");
+            // No wait allowed, and none given.
+            let reads = disk.reads();
+            call(addr, 1, 4, 2, &fetch_body(4, "events", 0, 0, 0))
+                .await
+                .unwrap();
+            assert_eq!(disk.reads(), reads + 1);
+        }
+        // It works again while the client waits: the record, not the error.
+        let disk = Disk::new(vec![(Duration::ZERO, Some(ErrorCode::KafkaStorageError))]);
+        let (addr, refusals, _stop) = start_on(disk).await;
+        let reply = call(addr, 1, 4, 3, &fetch_body(4, "events", 0, 0, 400))
+            .await
+            .unwrap();
+        let (error, _, records) = read_fetch(&reply, 4);
+        assert_eq!((error, records.is_empty()), (0, false));
+        assert_eq!(refusals.get(Refusal::FetchNotRead), 0);
+    }
+
+    /// A client that waits as long as the ceiling, or longer, at the end of the
+    /// log: an empty answer. The last read of the poll has time to be done.
+    #[tokio::test]
+    async fn a_long_poll_up_to_the_ceiling_ends_empty_and_not_as_an_error() {
+        let disk = Disk::new(vec![(Duration::from_millis(20), None); 100]);
+        let (addr, refusals, _stop) = start_on(disk).await;
+        for wait in [500, 30_000] {
+            let started = std::time::Instant::now();
+            let reply = call(addr, 1, 4, 1, &fetch_body(4, "events", 0, 1, wait))
+                .await
+                .unwrap();
+            let (error, watermark, records) = read_fetch(&reply, 4);
+            assert_eq!((error, watermark, records.len()), (0, 1, 0));
+            assert!(started.elapsed() >= Duration::from_millis(350));
+        }
+        assert_eq!(refusals.get(Refusal::FetchNotRead), 0);
+    }
+
+    /// The topics cannot be listed in time: the group's round completes with
+    /// the leader's assignment. A code here ends a Java consumer, or starts a
+    /// round that fails the same way. What is wrong without the list is refused
+    /// as before, and so is every use of a topic that is not served.
+    #[tokio::test]
+    async fn a_group_completes_its_round_when_the_topics_cannot_be_listed() {
+        let (addr, _stop) = start_groups_tuned(
+            Arc::new(StalledTopicsBridge(MemoryBridge::with_topics(["events"]))),
+            Some(Arc::new(crate::offsets::MemoryOffsetStore::default())),
+            |c| c.max_offset_wait = Duration::from_millis(100),
+        )
+        .await;
+        let protocols: &[(&str, &[u8])] = &[("range", b"s")];
+        for (group, topic, partition, expected) in [
+            ("good", "events", 0, ErrorCode::None),
+            ("bad", "events", 5, ErrorCode::InconsistentGroupProtocol),
+            ("absent", "absent", 0, ErrorCode::None),
+        ] {
+            let joined = call(addr, 11, 2, 1, &join_body(2, group, "", protocols))
+                .await
+                .unwrap();
+            let joined = read_join(&joined, 2);
+            assert_eq!(joined.error, 0);
+            let assignment = consumer_assignment(topic, &[partition]);
+            let reply = call(
+                addr,
+                14,
+                1,
+                2,
+                &sync_body(
+                    1,
+                    group,
+                    joined.generation,
+                    &joined.member_id,
+                    &[(&joined.member_id, &assignment)],
+                ),
+            )
+            .await
+            .unwrap();
+            let (error, given) = read_sync(&reply, 1);
+            assert_eq!(error, expected.as_i16(), "{group}");
+            if expected == ErrorCode::None {
+                assert_eq!(given, assignment);
+            }
+        }
+        let unknown = ErrorCode::UnknownTopicOrPartition.as_i16();
+        let reply = call(addr, 1, 4, 3, &fetch_body(4, "absent", 0, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(read_fetch(&reply, 4).0, unknown, "Fetch");
+        let mut offsets = Encoder::new();
+        offsets.i32(-1);
+        offsets.array_len(1);
+        offsets.string("absent");
+        offsets.array_len(1);
+        offsets.i32(0);
+        offsets.i64(TIMESTAMP_EARLIEST);
+        let reply = call(addr, 2, 1, 4, offsets.as_slice()).await.unwrap();
+        let mut d = Decoder::new(&reply);
+        d.array_len("topics").unwrap();
+        d.string("name").unwrap();
+        d.array_len("partitions").unwrap();
+        d.i32("partition").unwrap();
+        assert_eq!(d.i16("error").unwrap(), unknown, "ListOffsets");
+        // The topics cannot be listed, so a commit is refused, and not kept.
+        let commit = offset_commit_body(7, "other", -1, "", "absent", 0, 7, None);
+        let reply = call(addr, 8, 7, 5, &commit).await.unwrap();
+        assert_eq!(
+            read_offset_commit(&reply, 7),
+            vec![(0, ErrorCode::RequestTimedOut.as_i16())]
+        );
+        let asked = offset_fetch_body(5, "other", Some(&[("absent", &[0])]));
+        let reply = call(addr, 9, 5, 6, &asked).await.unwrap();
+        assert_eq!(
+            read_offset_fetch(&reply, 5),
+            (0, vec![("absent".to_owned(), vec![(0, -1, None, 0)])])
+        );
+    }
+
+    /// The external cluster behind a bridge does not answer. Each request gets a
+    /// code that the Java client repeats: `BROKER_NOT_AVAILABLE` is none of them.
+    #[tokio::test]
+    async fn a_cluster_that_is_away_is_asked_again_by_the_client() {
+        let remote = crate::remote::RemoteBridge::new(crate::remote::RemoteConfig {
+            bootstrap: vec!["127.0.0.1:1".to_owned()],
+            topics: vec!["events".to_owned()],
+            timeout: Duration::from_millis(50),
+        })
+        .unwrap();
+        let store = Arc::new(crate::offsets::MemoryOffsetStore::default());
+        let (addr, _stop) = start_groups(Arc::new(remote), Some(store)).await;
+        let mut named = Encoder::new();
+        named.array_len(1);
+        named.string("events");
+        let reply = call(addr, 3, 1, 1, &named.into_vec()).await.unwrap();
+        let mut d = Decoder::new(&reply);
+        d.array_len("brokers").unwrap();
+        d.i32("node").unwrap();
+        d.string("host").unwrap();
+        d.i32("port").unwrap();
+        d.nullable_string("rack").unwrap();
+        d.i32("controller").unwrap();
+        d.array_len("topics").unwrap();
+        assert_eq!(
+            d.i16("error").unwrap(),
+            ErrorCode::LeaderNotAvailable.as_i16()
+        );
+        let again = ErrorCode::RequestTimedOut.as_i16();
+        let body = produce_body("events", 0, -1, None, &batch_bytes(&["a"], false));
+        let reply = call(addr, 0, 8, 2, &body).await.unwrap();
+        assert_eq!(read_produce(&reply, 8).0, again, "no identity");
+        let body = produce_body(
+            "events",
+            0,
+            -1,
+            None,
+            &sequenced_batch_bytes(&["a"], 7, 0, 0),
+        );
+        let reply = call(addr, 0, 8, 5, &body).await.unwrap();
+        assert_eq!(read_produce(&reply, 8).0, again, "idempotent");
+        let body = offset_commit_body(7, "g", -1, "", "events", 0, 0, None);
+        let reply = call(addr, 8, 7, 3, &body).await.unwrap();
+        assert_eq!(read_offset_commit(&reply, 7), vec![(0, again)]);
+        let reply = call(addr, 1, 4, 4, &fetch_body(4, "events", 0, 0, 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_fetch(&reply, 4).0,
+            ErrorCode::KafkaStorageError.as_i16()
+        );
+    }
+
+    /// An external cluster that writes the records of the first Produce request, and
+    /// whose answer to it never arrives.
+    async fn cluster_that_loses_an_answer() -> (
+        Arc<MemoryBridge>,
+        crate::remote::RemoteConfig,
+        tokio::sync::watch::Sender<bool>,
+    ) {
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        let log = Arc::new(MemoryBridge::with_topics(["events"]));
+        // The cluster names the relay as its leader, so everything goes through it.
+        let (cluster, stop) = start_with(Arc::clone(&log) as Arc<dyn Bridge>, |config| {
+            config.advertised_port = i32::from(port);
+        })
+        .await;
+        tokio::spawn(async move {
+            let mut lost = false;
+            loop {
+                let (mut client, _) = relay.accept().await.unwrap();
+                let mut len = [0_u8; 4];
+                client.read_exact(&mut len).await.unwrap();
+                let mut asked = len.to_vec();
+                asked.resize(4 + u32::from_be_bytes(len) as usize, 0);
+                client.read_exact(&mut asked[4..]).await.unwrap();
+                let mut leader = TcpStream::connect(cluster).await.unwrap();
+                leader.write_all(&asked).await.unwrap();
+                leader.read_exact(&mut len).await.unwrap();
+                let mut reply = len.to_vec();
+                reply.resize(4 + u32::from_be_bytes(len) as usize, 0);
+                leader.read_exact(&mut reply[4..]).await.unwrap();
+                // Produce is API key 0. The cluster has answered, so it has written.
+                if asked[4..6] == [0, 0] && !lost {
+                    lost = true;
+                    continue;
+                }
+                client.write_all(&reply).await.unwrap();
+            }
+        });
+        let config = crate::remote::RemoteConfig {
+            bootstrap: vec![format!("127.0.0.1:{port}")],
+            topics: vec!["events".to_owned()],
+            timeout: Duration::from_secs(5),
+        };
+        (log, config, stop)
+    }
+
+    /// The external cluster writes a batch and its answer is lost. An idempotent
+    /// producer is told to send the batch again, and it stays there once: the
+    /// repeat carries the same producer id and sequence to that cluster.
+    #[tokio::test]
+    async fn a_lost_answer_of_the_external_cluster_leaves_an_idempotent_batch_there_once() {
+        let (log, config, _cluster) = cluster_that_loses_an_answer().await;
+        let remote = crate::remote::RemoteBridge::new(config.clone()).unwrap();
+        let (addr, _stop) = start(Arc::new(remote)).await;
+        let first = produce_body(
+            "events",
+            0,
+            -1,
+            None,
+            &sequenced_batch_bytes(&["a", "b"], 7, 0, 0),
+        );
+        let reply = call(addr, 0, 8, 1, &first).await.unwrap();
+        assert_eq!(
+            read_produce(&reply, 8).0,
+            ErrorCode::RequestTimedOut.as_i16()
+        );
+        assert_eq!(log.bounds("events"), Ok((0, 2)), "it is written");
+        let reply = call(addr, 0, 8, 2, &first).await.unwrap();
+        let (error, base, _) = read_produce(&reply, 8);
+        assert_eq!((error, base), (0, 0), "the offset of the first time");
+        assert_eq!(log.bounds("events"), Ok((0, 2)), "and it is there once");
+        let next = produce_body(
+            "events",
+            0,
+            -1,
+            None,
+            &sequenced_batch_bytes(&["c"], 7, 0, 2),
+        );
+        let reply = call(addr, 0, 8, 3, &next).await.unwrap();
+        let (error, base, _) = read_produce(&reply, 8);
+        assert_eq!((error, base), (0, 2));
+
+        // The id that the external cluster knows the producer by is in memory. A
+        // gateway that started again takes a new one, and the repeat is a new batch.
+        let restarted = crate::remote::RemoteBridge::new(config).unwrap();
+        let (addr, _stop) = start(Arc::new(restarted)).await;
+        let reply = call(addr, 0, 8, 4, &next).await.unwrap();
+        let (error, base, _) = read_produce(&reply, 8);
+        assert_eq!((error, base), (0, 3));
+    }
+
+    /// The same for a producer without idempotence. Nothing recognises its repeat, so
+    /// the batch is there twice: what the gateway does not promise, and says.
+    #[tokio::test]
+    async fn a_lost_answer_of_the_external_cluster_can_store_a_batch_twice_without_idempotence() {
+        let (log, config, _cluster) = cluster_that_loses_an_answer().await;
+        let remote = crate::remote::RemoteBridge::new(config).unwrap();
+        let (addr, _stop) = start(Arc::new(remote)).await;
+        let body = produce_body("events", 0, -1, None, &batch_bytes(&["a"], false));
+        let reply = call(addr, 0, 8, 1, &body).await.unwrap();
+        assert_eq!(
+            read_produce(&reply, 8).0,
+            ErrorCode::RequestTimedOut.as_i16()
+        );
+        assert_eq!(log.bounds("events"), Ok((0, 1)), "it is written");
+        let reply = call(addr, 0, 8, 2, &body).await.unwrap();
+        assert_eq!(read_produce(&reply, 8).0, 0);
+        assert_eq!(log.bounds("events"), Ok((0, 2)), "a second time");
+    }
+
+    /// A commit that comes while this node's place for a bridge is empty, between
+    /// a lease and its bridge: the client looks for the coordinator again. An
+    /// offset that is wrong is refused as before.
+    #[tokio::test]
+    async fn a_commit_without_a_bridge_looks_for_the_coordinator() {
+        for (code, told) in [
+            (ErrorCode::NotLeaderOrFollower, ErrorCode::NotCoordinator),
+            (ErrorCode::LeaderNotAvailable, ErrorCode::RequestTimedOut),
+            (ErrorCode::KafkaStorageError, ErrorCode::RequestTimedOut),
+            (ErrorCode::OffsetOutOfRange, ErrorCode::OffsetOutOfRange),
+        ] {
+            let bridge = Arc::new(Behind {
+                inner: MemoryBridge::with_topics(["events"]),
+                pause: Duration::ZERO,
+                bounds: Some(code),
+            });
+            let store = Arc::new(crate::offsets::MemoryOffsetStore::default());
+            let (addr, _stop) = start_groups(bridge, Some(store)).await;
+            let body = offset_commit_body(7, "g", -1, "", "events", 0, 0, None);
+            let reply = call(addr, 8, 7, 1, &body).await.unwrap();
+            assert_eq!(
+                read_offset_commit(&reply, 7),
+                vec![(0, told.as_i16())],
+                "{code:?}"
+            );
+        }
     }
 
     /// A topic the bridge knows but cannot vouch for keeps the bridge's code
@@ -7390,6 +8263,66 @@ mod tests {
         }
         assert_eq!(refusals.get(Refusal::OffsetCommitWithoutStore), 3);
         assert_eq!(refusals.get(Refusal::UnservedApi), 0);
+    }
+
+    /// A commit answered with a code the client repeats: the node names the one it
+    /// failed with, at powers of two. A refusal that is passed on says nothing.
+    #[test]
+    fn a_commit_that_fails_is_logged_with_the_code_it_failed_with() {
+        let gateway = Gateway::new(
+            Arc::new(MemoryBridge::with_topics(["events"])),
+            GatewayConfig::default(),
+        );
+        let ((), lines) = logged(|| {
+            for _ in 0..4 {
+                gateway.commit_refused("billing", "events", ErrorCode::KafkaStorageError);
+            }
+            for passed in [ErrorCode::None, ErrorCode::OffsetOutOfRange] {
+                assert_eq!(gateway.commit_refused("billing", "events", passed), passed);
+            }
+        });
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("kafka OffsetCommit refused"))
+            .collect();
+        assert_eq!(said.len(), 3, "logged at 1, 2 and 4: {lines:#?}");
+        for part in [
+            "WARN",
+            "topic=events",
+            "group=billing",
+            "error=KafkaStorageError",
+            "told=RequestTimedOut",
+            "refused=1",
+        ] {
+            assert!(said[0].contains(part), "{part:?} missing from {}", said[0]);
+        }
+    }
+
+    /// A refusal of the external cluster that has no name here, such as 29 (not
+    /// authorized): the node says the number, at powers of two.
+    #[test]
+    fn a_refusal_of_the_external_cluster_without_a_name_here_is_logged_with_its_number() {
+        let remote = crate::remote::RemoteBridge::new(crate::remote::RemoteConfig {
+            bootstrap: vec!["127.0.0.1:1".to_owned()],
+            topics: vec!["events".to_owned()],
+            timeout: Duration::from_millis(50),
+        })
+        .unwrap();
+        let (codes, lines) =
+            logged(|| [29, 29, 29, 6].map(|raw| remote.refused("ListOffsets", "events", raw)));
+        let unnamed = ErrorCode::KafkaStorageError;
+        assert_eq!(
+            codes,
+            [unnamed, unnamed, unnamed, ErrorCode::NotLeaderOrFollower]
+        );
+        let said: Vec<&String> = lines
+            .iter()
+            .filter(|l| l.contains("kafka remote"))
+            .collect();
+        assert_eq!(said.len(), 2, "logged at 1 and 2: {lines:#?}");
+        for part in ["WARN", "code=29", "topic=events", "ListOffsets"] {
+            assert!(said[0].contains(part), "{part:?} missing from {}", said[0]);
+        }
     }
 
     /// The refusal's log line says what happened, what the gateway did and

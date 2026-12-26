@@ -176,6 +176,13 @@ impl Bridge for BridgeSlot {
         }
     }
 
+    fn serves(&self, topic: &str) -> Option<Result<(), ErrorCode>> {
+        match self.current() {
+            Some(bridge) => bridge.serves(topic),
+            None => Some(Err(self.refusal(topic))),
+        }
+    }
+
     fn mark_waits(&self, topic: &str) -> bool {
         self.current()
             .is_some_and(|bridge| bridge.mark_waits(topic))
@@ -312,6 +319,10 @@ mod tests {
             Err(ErrorCode::NotLeaderOrFollower)
         );
         assert_eq!(slot.bounds("events"), Err(ErrorCode::NotLeaderOrFollower));
+        for topic in ["events", "other"] {
+            let refused = slot.bounds(topic).map(|_| ());
+            assert_eq!(slot.serves(topic), Some(refused));
+        }
         // A name it was not built for is not a topic this range has, whoever
         // holds the range.
         assert_eq!(
@@ -330,6 +341,11 @@ mod tests {
         let appended = slot.produce("events", &[batch(b"a")], None).unwrap();
         assert_eq!(appended.base_offset, 0);
         assert_eq!(slot.bounds("events"), Ok((0, 1)));
+        assert_eq!(
+            slot.serves("events"),
+            None,
+            "what the bridge says of itself"
+        );
 
         let retired = slot.clear();
         assert!(retired.is_some(), "the caller gets the bridge back");

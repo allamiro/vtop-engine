@@ -3943,6 +3943,7 @@ mod tests {
             r#"vtop_kafka_requests_refused_total{api="fetch",reason="not_leader"} 0"#,
             r#"vtop_kafka_requests_refused_total{api="list_offsets",reason="not_leader"} 0"#,
             r#"vtop_kafka_requests_refused_total{api="offset_fetch",reason="not_read"} 0"#,
+            r#"vtop_kafka_requests_refused_total{api="fetch",reason="not_read"} 0"#,
         ] {
             assert!(text.contains(series), "{series} missing: {text}");
         }

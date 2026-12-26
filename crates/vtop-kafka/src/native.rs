@@ -979,6 +979,10 @@ impl Bridge for NativeBridge {
         Ok((floor as i64, high_watermark as i64))
     }
 
+    fn serves(&self, topic: &str) -> Option<Result<(), ErrorCode>> {
+        Some(self.known(topic))
+    }
+
     fn mark_waits(&self, _topic: &str) -> bool {
         self.broker.mark_waits()
     }
@@ -998,9 +1002,7 @@ mod tests {
         broker_over(Vec::new())
     }
 
-    /// A broker opened over a log that already holds `records`, committed.
-    fn broker_over(records: Vec<LogRecord>) -> (TempDir, Arc<LocalBroker>) {
-        let dir = tempfile::tempdir().unwrap();
+    fn a_range() -> (RangeIdentity, SegmentDescriptor) {
         let range_id = Uuid::from_u128(10);
         let range = RangeIdentity {
             topic: "events".to_owned(),
@@ -1020,6 +1022,13 @@ mod tests {
             },
             base_offset: 0,
         };
+        (range, descriptor)
+    }
+
+    /// A broker opened over a log that already holds `records`, committed.
+    fn broker_over(records: Vec<LogRecord>) -> (TempDir, Arc<LocalBroker>) {
+        let dir = tempfile::tempdir().unwrap();
+        let (range, descriptor) = a_range();
         let mut segment = ActiveSegment::create(
             dir.path().join("events.active"),
             descriptor,
@@ -1037,6 +1046,46 @@ mod tests {
         let epochs = ProducerEpochJournal::open(dir.path().join("events.epochs")).unwrap();
         let broker = Arc::new(LocalBroker::new(segment, epochs, range, 7).unwrap());
         (dir, broker)
+    }
+
+    /// The disk refuses every write and the log is closed for writing. The node
+    /// still leads the range, nobody else does, and Metadata names it: a Produce is
+    /// refused by itself, and what the log holds can be read.
+    #[test]
+    fn a_leader_whose_log_is_closed_says_that_it_serves_its_topic() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        const ROOT: &str = "/range";
+        let dir = tempfile::tempdir().unwrap();
+        let sim = SimStorage::new();
+        sim.create_dir_all(std::path::Path::new(ROOT));
+        let (range, descriptor) = a_range();
+        let log = vtop_log::SegmentSet::create_in(
+            &sim.env(1),
+            ROOT,
+            descriptor,
+            SegmentConfig::default(),
+        )
+        .unwrap();
+        let epochs = ProducerEpochJournal::open(dir.path().join("events.epochs")).unwrap();
+        let broker = Arc::new(LocalBroker::new(log, epochs, range, 7).unwrap());
+        let bridge =
+            NativeBridge::new(Arc::clone(&broker), config(Durability::LocalFsync)).unwrap();
+        bridge
+            .produce("events", &[batch(&[("a", None)])], None)
+            .unwrap();
+        sim.set_fault(FaultPlan::FailOpsFrom {
+            op: sim.op_count(),
+            kind: std::io::ErrorKind::Other,
+        });
+        assert_eq!(
+            bridge
+                .produce("events", &[batch(&[("b", None)])], None)
+                .err(),
+            Some(ErrorCode::RequestTimedOut)
+        );
+        assert!(broker.log_failing().append);
+        assert_eq!(bridge.serves("events"), Some(Ok(())));
+        assert_eq!(bridge.bounds("events"), Ok((0, 1)), "the same verdict");
     }
 
     fn config(durability: Durability) -> NativeBridgeConfig {
@@ -1069,6 +1118,9 @@ mod tests {
         let appended = bridge.produce("events", &[batch(&records)], None).unwrap();
         assert_eq!(appended.base_offset, 0);
         assert_eq!(bridge.bounds("events").unwrap(), (0, 5));
+        assert_eq!(bridge.serves("events"), Some(Ok(())));
+        let unknown = Err(ErrorCode::UnknownTopicOrPartition);
+        assert_eq!(bridge.serves("nope"), Some(unknown));
         assert_eq!(
             bridge.next_sequence(),
             5,
