@@ -6481,6 +6481,14 @@ impl MetaStateMachine {
     /// canonical byte string. Identical states always produce identical
     /// bytes, which the snapshot determinism tests pin.
     pub fn encode_snapshot(&self) -> Result<Vec<u8>, CodecError> {
+        let payload = self.encode_unchecked()?;
+        Self::check_snapshot(&payload)?;
+        Ok(payload)
+    }
+
+    /// The payload without the [`Self::check_snapshot`] it needs before it is
+    /// used: a caller that holds a lock on the state checks it afterwards.
+    pub(crate) fn encode_unchecked(&self) -> Result<Vec<u8>, CodecError> {
         let mut out = Vec::with_capacity(64 + self.records.len() * 64);
         put_u16(&mut out, SNAPSHOT_PAYLOAD_VERSION);
         let record_count = u32::try_from(self.records.len())
@@ -6492,7 +6500,6 @@ impl MetaStateMachine {
                 maximum: MAX_SNAPSHOT_RECORDS as usize,
             })?;
         put_u32(&mut out, record_count);
-        let mut audit_entries = 0usize;
         for (key, value) in &self.records {
             if key.len() > MAX_SNAPSHOT_KEY_BYTES {
                 return Err(CodecError::BoundExceeded {
@@ -6504,13 +6511,6 @@ impl MetaStateMachine {
             put_u16(&mut out, key.len() as u16);
             out.extend_from_slice(key);
             let encoded = value.encode()?;
-            // Read back exactly as `decode_snapshot` will (#657). A record
-            // the reader refuses fails HERE, where it was written, and not
-            // on the restart of a voter or the catch-up of a follower that
-            // is sent it - each of which costs the metadata tier a member.
-            let typed_key = MetaKey::decode(key)?;
-            read_snapshot_record(&typed_key, &encoded)?;
-            count_audit_entry(&typed_key, &mut audit_entries)?;
             put_u32(&mut out, encoded.len() as u32);
             out.extend_from_slice(&encoded);
         }
@@ -6522,91 +6522,135 @@ impl MetaStateMachine {
                 .expect("dedup order and dedup responses always agree");
             put_uuid(&mut out, *request_id);
             let encoded = response.encode()?;
-            read_snapshot_response(&encoded)?;
             put_u32(&mut out, encoded.len() as u32);
             out.extend_from_slice(&encoded);
         }
         Ok(out)
     }
 
+    /// Read a payload back exactly as [`Self::decode_snapshot`] will (#657).
+    /// A record the reader refuses fails HERE, where it was written, and not
+    /// on the restart of a voter or the catch-up of a follower that is sent
+    /// it - each of which costs the metadata tier a member.
+    pub(crate) fn check_snapshot(bytes: &[u8]) -> Result<(), CodecError> {
+        read_snapshot(bytes, |_, _| {}).map(drop)
+    }
+
+    /// A state whose payload no reader takes: a range with three parents.
+    #[cfg(test)]
+    pub(crate) fn refused_by_its_reader_for_test() -> Self {
+        let mut machine = Self::new();
+        let topic_uuid = Uuid::from_u128(20);
+        let key = MetaKey::Range {
+            topic_uuid,
+            range_uuid: Uuid::from_u128(21),
+        };
+        let range = RangeRecord {
+            generation: 1,
+            key_prefix: 0,
+            key_prefix_bits: 0,
+            fencing_epoch: 0,
+            lineage_generation: 0,
+            parents: (100..103).map(Uuid::from_u128).collect(),
+            sealed_at: None,
+            lease: None,
+        };
+        machine
+            .records
+            .insert(key.encode(), MetaValue::Range(range));
+        machine
+    }
+
     /// Decode a snapshot payload, enforcing canonical form: strictly
     /// ascending unique keys, value tags that match their key category,
     /// bounded lengths, and no trailing bytes.
     pub fn decode_snapshot(bytes: &[u8]) -> Result<Self, CodecError> {
-        let mut reader = Reader::new(bytes);
-        let version = reader.u16("snapshot payload version")?;
-        if version != SNAPSHOT_PAYLOAD_VERSION {
-            return Err(CodecError::UnknownTag {
-                what: "snapshot payload version",
-                tag: u32::from(version),
-            });
-        }
-        let record_count = reader.u32("snapshot record count")?;
-        if record_count > MAX_SNAPSHOT_RECORDS {
-            return Err(CodecError::BoundExceeded {
-                what: "snapshot record count",
-                actual: record_count as usize,
-                maximum: MAX_SNAPSHOT_RECORDS as usize,
-            });
-        }
         let mut records = BTreeMap::new();
-        let mut previous_key: Option<Vec<u8>> = None;
-        let mut audit_entries = 0usize;
-        for _ in 0..record_count {
-            let key_len = reader.u16("snapshot key length")? as usize;
-            if key_len > MAX_SNAPSHOT_KEY_BYTES {
-                return Err(CodecError::BoundExceeded {
-                    what: "snapshot key",
-                    actual: key_len,
-                    maximum: MAX_SNAPSHOT_KEY_BYTES,
-                });
-            }
-            let key = reader.take(key_len, "snapshot key")?.to_vec();
-            if previous_key.as_ref().is_some_and(|prior| *prior >= key) {
-                return Err(CodecError::InvalidValue {
-                    what: "snapshot key order",
-                    reason: "keys must be strictly ascending",
-                });
-            }
-            let typed_key = MetaKey::decode(&key)?;
-            count_audit_entry(&typed_key, &mut audit_entries)?;
-            let value_len = reader.u32("snapshot value length")? as usize;
-            check_snapshot_value_len(value_len)?;
-            let value =
-                read_snapshot_record(&typed_key, reader.take(value_len, "snapshot value")?)?;
-            previous_key = Some(key.clone());
-            records.insert(key, value);
-        }
-        let dedup_count = reader.u32("dedup entry count")?;
-        if dedup_count as usize > DEDUP_CAPACITY {
-            return Err(CodecError::BoundExceeded {
-                what: "dedup entry count",
-                actual: dedup_count as usize,
-                maximum: DEDUP_CAPACITY,
-            });
-        }
-        let mut dedup_order = VecDeque::with_capacity(dedup_count as usize);
-        let mut dedup_responses = HashMap::with_capacity(dedup_count as usize);
-        for _ in 0..dedup_count {
-            let request_id = reader.uuid("dedup request id")?;
-            let response_len = reader.u32("dedup response length")? as usize;
-            check_snapshot_response_len(response_len)?;
-            let response = read_snapshot_response(reader.take(response_len, "dedup response")?)?;
-            if dedup_responses.insert(request_id, response).is_some() {
-                return Err(CodecError::InvalidValue {
-                    what: "dedup entry",
-                    reason: "request id appears twice in the FIFO",
-                });
-            }
-            dedup_order.push_back(request_id);
-        }
-        reader.finish()?;
+        let (dedup_order, dedup_responses) = read_snapshot(bytes, |key, value| {
+            records.insert(key.to_vec(), value);
+        })?;
         Ok(Self {
             records,
             dedup_order,
             dedup_responses,
         })
     }
+}
+
+type DedupTail = (VecDeque<Uuid>, HashMap<Uuid, MetadataResponse>);
+
+/// Read a snapshot payload, handing each record to `on_record` in key order.
+fn read_snapshot(
+    bytes: &[u8],
+    mut on_record: impl FnMut(&[u8], MetaValue),
+) -> Result<DedupTail, CodecError> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.u16("snapshot payload version")?;
+    if version != SNAPSHOT_PAYLOAD_VERSION {
+        return Err(CodecError::UnknownTag {
+            what: "snapshot payload version",
+            tag: u32::from(version),
+        });
+    }
+    let record_count = reader.u32("snapshot record count")?;
+    if record_count > MAX_SNAPSHOT_RECORDS {
+        return Err(CodecError::BoundExceeded {
+            what: "snapshot record count",
+            actual: record_count as usize,
+            maximum: MAX_SNAPSHOT_RECORDS as usize,
+        });
+    }
+    let mut previous_key: Option<&[u8]> = None;
+    let mut audit_entries = 0usize;
+    for _ in 0..record_count {
+        let key_len = reader.u16("snapshot key length")? as usize;
+        if key_len > MAX_SNAPSHOT_KEY_BYTES {
+            return Err(CodecError::BoundExceeded {
+                what: "snapshot key",
+                actual: key_len,
+                maximum: MAX_SNAPSHOT_KEY_BYTES,
+            });
+        }
+        let key = reader.take(key_len, "snapshot key")?;
+        if previous_key.is_some_and(|prior| prior >= key) {
+            return Err(CodecError::InvalidValue {
+                what: "snapshot key order",
+                reason: "keys must be strictly ascending",
+            });
+        }
+        let typed_key = MetaKey::decode(key)?;
+        count_audit_entry(&typed_key, &mut audit_entries)?;
+        let value_len = reader.u32("snapshot value length")? as usize;
+        check_snapshot_value_len(value_len)?;
+        let value = read_snapshot_record(&typed_key, reader.take(value_len, "snapshot value")?)?;
+        previous_key = Some(key);
+        on_record(key, value);
+    }
+    let dedup_count = reader.u32("dedup entry count")?;
+    if dedup_count as usize > DEDUP_CAPACITY {
+        return Err(CodecError::BoundExceeded {
+            what: "dedup entry count",
+            actual: dedup_count as usize,
+            maximum: DEDUP_CAPACITY,
+        });
+    }
+    let mut dedup_order = VecDeque::with_capacity(dedup_count as usize);
+    let mut dedup_responses = HashMap::with_capacity(dedup_count as usize);
+    for _ in 0..dedup_count {
+        let request_id = reader.uuid("dedup request id")?;
+        let response_len = reader.u32("dedup response length")? as usize;
+        check_snapshot_response_len(response_len)?;
+        let response = read_snapshot_response(reader.take(response_len, "dedup response")?)?;
+        if dedup_responses.insert(request_id, response).is_some() {
+            return Err(CodecError::InvalidValue {
+                what: "dedup entry",
+                reason: "request id appears twice in the FIFO",
+            });
+        }
+        dedup_order.push_back(request_id);
+    }
+    reader.finish()?;
+    Ok((dedup_order, dedup_responses))
 }
 
 /// Count one entry of the attributed tail, refusing a snapshot that holds more

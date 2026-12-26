@@ -29,6 +29,21 @@ pub(crate) fn raft_log_id(term: u64, raft_index: u64) -> LogId<NodeId> {
     LogId::new(CommittedLeaderId::new(term, 0), raft_index)
 }
 
+/// The id of the membership a snapshot or a store holds, `through` being the
+/// last entry that is in it. A release without this limit wrote and sent the
+/// id of a later entry. openraft then takes the members for newer than those of
+/// the next snapshot and keeps them.
+pub(crate) fn not_after(
+    id: Option<LogId<NodeId>>,
+    through: Option<LogId<NodeId>>,
+) -> Option<LogId<NodeId>> {
+    if through.is_some() {
+        id.min(through)
+    } else {
+        id
+    }
+}
+
 pub(crate) fn sto_err_logs(error: impl std::fmt::Display) -> StorageError<NodeId> {
     StorageIOError::write_logs(AnyError::error(format!("{error}"))).into()
 }

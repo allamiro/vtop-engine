@@ -9,8 +9,8 @@
 //! corruption, never as a state to limp along with.
 
 use super::{
-    codec_corrupt, corrupt, io_error, is_atomic_temp_name, refuse_newer_level, write_atomic,
-    MetaStoreError, MetaStoreResult,
+    cannot_encode, codec_corrupt, corrupt, io_error, is_atomic_temp_name, refuse_newer_level,
+    sync_parent, write_atomic, write_new, MetaStoreError, MetaStoreResult,
 };
 use crate::storage::log::MetaMembership;
 use crate::storage::membership_log_id::MembershipLogId;
@@ -255,6 +255,125 @@ pub(crate) fn decode_snapshot_file(
     ))
 }
 
+/// What the temporary file of a build is named after. The one of an install
+/// is named after the file it becomes (`write_atomic`), so the two cannot
+/// meet, also when both are for the same index and term.
+const BUILD_TEMP: &str = "snapshot-build";
+
+/// Whether `name` is a temporary file of a snapshot that was never
+/// published: `.{snapshot file or BUILD_TEMP}.{uuid}.tmp`.
+fn is_unfinished_snapshot(name: &str) -> bool {
+    let of = || {
+        let (of, id) = name
+            .strip_prefix('.')?
+            .strip_suffix(".tmp")?
+            .rsplit_once('.')?;
+        let ours = Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id);
+        ours.then_some(of)
+    };
+    of().is_some_and(|of| of == BUILD_TEMP || parse_snapshot_file_name(of).is_some())
+}
+
+/// Delete what killed builds and installs left behind. Each can be as large
+/// as the state, and nothing reads them.
+///
+/// Only for the one process that has the directory to itself, and before it
+/// opens the store: the file of a running build looks the same. Returns what
+/// could not be deleted, and why.
+pub(crate) fn remove_unfinished(env: &Env, dir: &Path) -> Vec<MetaStoreError> {
+    let entries = match env.storage.read_dir(dir) {
+        Ok(entries) => entries,
+        Err(source) => return vec![io_error(dir, source)],
+    };
+    let unfinished = entries.into_iter().filter(|entry| {
+        let name = entry.path.file_name().and_then(|name| name.to_str());
+        entry.is_regular_file && name.is_some_and(is_unfinished_snapshot)
+    });
+    unfinished
+        .filter_map(|entry| {
+            let removed = env.storage.remove_file(&entry.path);
+            removed.err().map(|source| io_error(&entry.path, source))
+        })
+        .collect()
+}
+
+/// The state at one index, encoded and not yet checked.
+pub(crate) struct EncodedSnapshot {
+    env: Env,
+    dir: PathBuf,
+    cluster_id: Uuid,
+    last_index: u64,
+    last_term: u64,
+    membership: MetaMembership,
+    membership_log_id: Option<MembershipLogId>,
+    snapshot_id: String,
+    payload: Vec<u8>,
+}
+
+impl EncodedSnapshot {
+    /// Check every record as a reader will, write the snapshot to a temporary
+    /// file, and check the file. Needs nothing of the store it is from.
+    pub(crate) fn write(self) -> MetaStoreResult<WrittenSnapshot> {
+        crate::state::MetaStateMachine::check_snapshot(&self.payload).map_err(cannot_encode)?;
+        let bytes = encode_snapshot_file(
+            self.cluster_id,
+            self.last_index,
+            self.last_term,
+            &self.membership,
+            &self.snapshot_id,
+            &self.payload,
+            self.membership_log_id,
+        )?;
+        drop(self.payload);
+        let temporary = self
+            .dir
+            .join(format!(".{BUILD_TEMP}.{}.tmp", self.snapshot_id));
+        write_new(&self.env, &temporary, &bytes)?;
+        drop(bytes);
+        let mut written = WrittenSnapshot {
+            env: self.env,
+            temporary: Some(temporary.clone()),
+            meta: SnapshotMeta {
+                last_index: self.last_index,
+                last_term: self.last_term,
+                membership: self.membership,
+                membership_log_id: self.membership_log_id,
+                snapshot_id: self.snapshot_id,
+                path: self
+                    .dir
+                    .join(snapshot_file_name(self.last_index, self.last_term)),
+                bytes: 0,
+            },
+            bytes: Vec::new(),
+        };
+        written.bytes = written
+            .env
+            .storage
+            .read(&temporary)
+            .map_err(|source| io_error(&temporary, source))?;
+        written.meta.bytes = written.bytes.len() as u64;
+        decode_snapshot_file(&temporary, self.cluster_id, &written.bytes)?;
+        Ok(written)
+    }
+}
+
+/// A complete, synced and checked snapshot under a temporary name. Dropped
+/// unpublished, it takes its file with it.
+pub(crate) struct WrittenSnapshot {
+    env: Env,
+    temporary: Option<PathBuf>,
+    meta: SnapshotMeta,
+    bytes: Vec<u8>,
+}
+
+impl Drop for WrittenSnapshot {
+    fn drop(&mut self) {
+        if let Some(temporary) = &self.temporary {
+            let _ = self.env.storage.remove_file(temporary);
+        }
+    }
+}
+
 /// Manager of the published snapshot set for one directory.
 pub struct MetaSnapshots {
     env: Env,
@@ -334,16 +453,59 @@ impl MetaSnapshots {
         payload: &[u8],
         membership_log_id: Option<MembershipLogId>,
     ) -> MetaStoreResult<SnapshotMeta> {
-        let bytes = encode_snapshot_file(
-            self.cluster_id,
+        let encoded = self.encoded(
             last_index,
             last_term,
-            &membership,
+            membership,
+            snapshot_id.to_owned(),
+            payload.to_vec(),
+            membership_log_id,
+        );
+        Ok(self.publish_written(encoded.write()?)?.0)
+    }
+
+    /// A payload with all that its file needs, to write it without this.
+    pub(super) fn encoded(
+        &self,
+        last_index: u64,
+        last_term: u64,
+        membership: MetaMembership,
+        snapshot_id: String,
+        payload: Vec<u8>,
+        membership_log_id: Option<MembershipLogId>,
+    ) -> EncodedSnapshot {
+        EncodedSnapshot {
+            env: self.env.clone(),
+            dir: self.dir.clone(),
+            cluster_id: self.cluster_id,
+            last_index,
+            last_term,
+            membership,
+            membership_log_id,
             snapshot_id,
             payload,
-            membership_log_id,
-        )?;
-        self.publish(last_index, last_term, membership, snapshot_id, &bytes)
+        }
+    }
+
+    /// Atomically publish a snapshot that was written before, then retire
+    /// everything but the newest [`KEEP_NEWEST`] published files.
+    ///
+    /// One that was installed meanwhile and covers more stays the newest.
+    pub(super) fn publish_written(
+        &mut self,
+        mut written: WrittenSnapshot,
+    ) -> MetaStoreResult<(SnapshotMeta, Vec<u8>)> {
+        let meta = written.meta.clone();
+        if let Some(temporary) = &written.temporary {
+            self.env
+                .storage
+                .rename(temporary, &meta.path)
+                .map_err(|source| io_error(&meta.path, source))?;
+        }
+        written.temporary = None;
+        sync_parent(self.env.storage.as_ref(), &meta.path)?;
+        self.list(meta.clone())?;
+        Ok((meta, std::mem::take(&mut written.bytes)))
     }
 
     /// Install snapshot bytes received from elsewhere (a leader, in PR 3).
@@ -396,15 +558,20 @@ impl MetaSnapshots {
             membership,
             membership_log_id: decoded.membership_log_id,
             snapshot_id: snapshot_id.to_owned(),
-            path: path.clone(),
+            path,
             bytes: bytes.len() as u64,
         };
-        self.published.retain(|existing| existing.path != path);
-        self.published.push(meta.clone());
+        self.list(meta.clone())?;
+        Ok(meta)
+    }
+
+    /// Add a published snapshot to the list, and retire what is too old.
+    fn list(&mut self, meta: SnapshotMeta) -> MetaStoreResult<()> {
+        self.published.retain(|existing| existing.path != meta.path);
+        self.published.push(meta);
         self.published
             .sort_by_key(|meta| (meta.last_index, meta.last_term));
-        self.retire_old()?;
-        Ok(meta)
+        self.retire_old()
     }
 
     fn retire_old(&mut self) -> MetaStoreResult<()> {

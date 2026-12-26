@@ -25,7 +25,7 @@ use hardstate::{HardState, HardStateFile};
 use log::{MetaLog, MetaLogConfig, MetaLogEntry, MetaLogPayload, MetaMembership};
 use membership_log_id::{MembershipLogId, MembershipLogIdFile, MEMBERSHIP_LOG_ID_FILE_NAME};
 use purged::{PurgedFrontierFile, PurgedLogId, PURGED_FILE_NAME};
-use snapshot::{MetaSnapshots, SnapshotMeta};
+use snapshot::{EncodedSnapshot, MetaSnapshots, SnapshotMeta, WrittenSnapshot};
 use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -244,6 +244,10 @@ pub(crate) fn is_newer_format(error: &CodecError) -> bool {
     )
 }
 
+fn cannot_encode(error: CodecError) -> MetaStoreError {
+    MetaStoreError::InvalidConfig(format!("cannot encode state snapshot: {error}"))
+}
+
 pub(crate) fn sync_parent(storage: &dyn Storage, path: &Path) -> MetaStoreResult<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     storage
@@ -265,21 +269,26 @@ pub(crate) fn write_atomic(env: &Env, path: &Path, bytes: &[u8]) -> MetaStoreRes
         ".{file_name}.{}.tmp",
         Uuid::from_u128(env.rng.next_u128())
     ));
-    let mut file = env
-        .storage
-        .open(&temporary, OpenMode::CreateNew)
-        .map_err(|source| io_error(&temporary, source))?;
-    let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_data());
-    drop(file);
-    if let Err(source) = written {
-        let _ = env.storage.remove_file(&temporary);
-        return Err(io_error(&temporary, source));
-    }
+    write_new(env, &temporary, bytes)?;
     if let Err(source) = env.storage.rename(&temporary, path) {
         let _ = env.storage.remove_file(&temporary);
         return Err(io_error(path, source));
     }
     sync_parent(env.storage.as_ref(), path)
+}
+
+/// Write and sync a file that is not there yet. A failed write leaves none.
+fn write_new(env: &Env, path: &Path, bytes: &[u8]) -> MetaStoreResult<()> {
+    let mut file = env
+        .storage
+        .open(path, OpenMode::CreateNew)
+        .map_err(|source| io_error(path, source))?;
+    let written = std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_data());
+    drop(file);
+    written.map_err(|source| {
+        let _ = env.storage.remove_file(path);
+        io_error(path, source)
+    })
 }
 
 /// Whether a directory entry is an in-flight atomic-write temporary
@@ -446,6 +455,11 @@ impl MetaStorage {
         &self.state
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_state_for_test(&mut self, state: MetaStateMachine) {
+        self.state = state;
+    }
+
     pub fn hard_state(&self) -> &HardState {
         self.hardstate.state()
     }
@@ -573,18 +587,33 @@ impl MetaStorage {
     /// Write a snapshot of the current applied state and retire all but the
     /// newest two snapshot files.
     pub fn write_snapshot(&mut self) -> MetaStoreResult<SnapshotMeta> {
-        let payload = self.state.encode_snapshot().map_err(|error| {
-            MetaStoreError::InvalidConfig(format!("cannot encode state snapshot: {error}"))
-        })?;
-        let snapshot_id = Uuid::from_u128(self.env.rng.next_u128()).to_string();
-        self.snapshots.write(
+        let written = self.encode_snapshot()?.write()?;
+        Ok(self.publish_snapshot(written)?.0)
+    }
+
+    /// The first of the three steps of [`Self::write_snapshot`], for a caller
+    /// that shares this store: only this one and [`Self::publish_snapshot`]
+    /// need the store. What takes long in between,
+    /// [`EncodedSnapshot::write`], does not.
+    pub(crate) fn encode_snapshot(&self) -> MetaStoreResult<EncodedSnapshot> {
+        let payload = self.state.encode_unchecked().map_err(cannot_encode)?;
+        Ok(self.snapshots.encoded(
             self.last_applied_index,
             self.last_applied_term,
             self.membership.clone(),
-            &snapshot_id,
-            &payload,
+            Uuid::from_u128(self.env.rng.next_u128()).to_string(),
+            payload,
             self.membership_log_id.get(),
-        )
+        ))
+    }
+
+    /// Publish a written snapshot, and return it with its bytes. Until then
+    /// nothing uses it: not a restart, not a purge of the log.
+    pub(crate) fn publish_snapshot(
+        &mut self,
+        written: WrittenSnapshot,
+    ) -> MetaStoreResult<(SnapshotMeta, Vec<u8>)> {
+        self.snapshots.publish_written(written)
     }
 
     /// Delete whole log chunks at or below `index`. Purging is only legal

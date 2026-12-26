@@ -150,6 +150,47 @@ mod tests {
         start(dir.path()).await.map(drop).unwrap();
     }
 
+    /// What a killed process left of its snapshots goes at the next start, and
+    /// nothing else does. Without the lock all of it stays: another process may
+    /// be writing one of them.
+    #[tokio::test]
+    async fn a_start_deletes_unfinished_snapshots_only_under_the_lock() {
+        let id = "0d6c1f3e-5a4b-4c2d-8e9f-001122334455";
+        let snapshot = "snapshot-00000000000000000007-00000000000000000001.vmsnap";
+        let left = [
+            format!(".snapshot-build.{id}.tmp"),
+            format!(".{snapshot}.{id}.tmp"),
+        ];
+        let others = [
+            format!(".meta.applied.{id}.tmp"),
+            ".snapshot-build.7E57ABCD-5A4B-4C2D-8E9F-001122334455.tmp".to_owned(),
+            format!(".snapshot-build.{id}.tmp.old"),
+            format!("snapshot-build.{id}.tmp"),
+            ".snapshot-build.tmp".to_owned(),
+            ".snapshot-7-1.vmsnap.tmp".to_owned(),
+        ];
+        for locked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            if !locked {
+                // The file cannot be made or opened, so the node goes on
+                // without a lock.
+                std::os::unix::fs::symlink(dir.join("gone/lock"), dir.join(FILE_NAME)).unwrap();
+            }
+            for name in left.iter().chain(&others) {
+                std::fs::write(dir.join(name), "half a snapshot").unwrap();
+            }
+            let node = start(dir).await.unwrap();
+            for name in &left {
+                assert_eq!(dir.join(name).exists(), !locked, "{name}, {locked}");
+            }
+            for name in &others {
+                assert!(dir.join(name).exists(), "{name}, {locked}");
+            }
+            drop(node);
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_filesystem_without_locks_does_not_stop_a_node() {
         let dir = tempfile::tempdir().unwrap();
