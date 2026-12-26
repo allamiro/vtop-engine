@@ -460,9 +460,10 @@ show the range as lost. For Kafka, the audit decides, with one exception: if the
 WARN line `the brokers do not agree on the id of the kafka topic` follows the ERROR
 line, go by the ERROR line, because the audit can then pass over the range. A line at
 a start, `was not archived, and its topic was deleted and recreated since`, can name a range that a
-later batch had archived; the audit lists as a `hole` only what is missing. A file
-that is removed after its range was handed back, and before it is read again, can be
-missed while the engine runs. The next start then logs the line and counts the range.
+later batch had archived; the audit lists as a `hole` only what is missing. A spool
+that is removed after its range was handed back, and before it is read again, and a
+removed file that the engine does not hold open, can be missed while the engine runs.
+The next start then logs the line and counts the range.
 
 For a file, whole-file or syslog spool source, the line `recovery could not hand an
 incomplete range back to its source` can name a range that a later batch archived
