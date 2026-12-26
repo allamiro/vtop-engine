@@ -387,6 +387,10 @@ retained segment's sidecar. With 4 MiB segments under a 64 MiB bound, one busy
 producer takes the range to about 112 MiB, not 64. Larger segments mean fewer
 copies: the same bound with 32 MiB segments has two or three.
 
+A retention pass runs after every append. While the producer epoch journal is 70%
+full or more, one also runs every ten seconds without an append, down to the same
+bound.
+
 Not bounded: the number of producers. Every one ever seen by the range has its
 own window and stays in the state. Two common cases count as new producers, so
 a range still grows with them:
@@ -397,6 +401,42 @@ a range still grows with them:
   Kafka gateway gives each start a new producer ID.
 
 In a v2 range an old epoch of a native producer keeps only its 52-byte entry.
+
+This is the log's memory for duplicates. The producer epoch journal, the file
+`epochs`, is another one: it refuses the sessions a producer has replaced, and on
+a v1 range it says whose the records are. It does shorten itself (#727). An entry
+goes when it protects nothing any more: epoch 0 on a v2 range, epoch 0 on a v1
+range once the log has no record of the producer, and an epoch that was replaced
+once the newer one has a committed record. The newest epoch of a producer stays if
+it is above 0.
+
+The journal takes 1,198,372 entries (64 MiB). No metric shows how full it is.
+Look at the size of `epochs` in the data directory of each replica: 47 MB is 70%.
+From there on it is looked through again and again.
+
+**When it is full,** producers whose epoch it holds go on. One that needs an entry
+is refused with `producer epoch journal reached its explicit size ceiling`. For a
+Kafka client the node that leads the range logs this with `native produce refused`.
+A native client gets the text in its answer. No log line names the full journal of
+a follower, only the size of its `epochs` shows it.
+
+**What makes room.** A v1 range without `retention` keeps every record, and so every
+entry. There are two ways out:
+
+- Set `retention` on the range's data nodes, one node at a time, the followers
+  first. It takes a restart of the node. Then each replica removes old records and
+  after them entries, by itself. This makes no room while the whole log fits into
+  `max_total_bytes`, or while the producers are all in the newest segment, which is
+  never removed.
+- Move to a new topic with `segment_format: v2`. There a Kafka client adds no entry.
+
+**After a disk error.** Looking through the journal needs room for a second copy of
+the file. If the disk refuses it, the log says `could not be shortened`: make room
+on the disk and wait, it is tried again every five minutes. After a write or a read
+of the range's log that failed, a replica removes neither records nor entries until
+its log takes a write again, and a full journal can keep every write out. Fix the
+disk, then restart the node. Do it one node at a time, and only while the other
+replicas are connected.
 
 A sidecar written before v2 epochs shared a window can hold up to 3 MiB per
 epoch. It is read as it is and never rewritten, so it goes when its segment

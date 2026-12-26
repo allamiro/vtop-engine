@@ -1141,6 +1141,16 @@ impl SegmentSet {
         self.active.is_none()
     }
 
+    /// Whether what this value says about the range's records is what a restart
+    /// would find. Not after a write failed: records the caller was told are
+    /// not written can be on disk, and [`Self::knows_producer`] does not know
+    /// of them. And not without a tail. The next write that succeeds settles it.
+    pub fn is_settled(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|tail| !tail.is_poisoned() && !tail.is_sealed())
+    }
+
     fn tail_base(&self) -> u64 {
         self.active
             .as_ref()
@@ -1194,6 +1204,11 @@ impl SegmentSet {
         self.active
             .as_ref()
             .map_or(0, |tail| tail.next_sequence(producer_id, producer_epoch))
+    }
+
+    /// [`ActiveSegment::remembered_offsets`] of the tail.
+    pub fn remembered_offsets(&self, producer_id: Uuid, producer_epoch: u64) -> Option<(u64, u64)> {
+        self.tail().remembered_offsets(producer_id, producer_epoch)
     }
 
     pub fn active_mut(&mut self) -> &mut ActiveSegment {

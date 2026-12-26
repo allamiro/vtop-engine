@@ -146,7 +146,8 @@ groups:
             bound is smaller than one segment.
           runbook_url: "https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#retention-blocked"
 
-      # A retention pass that fails outright is retried after the next append. The
+      # A retention pass that fails outright is retried after the next append, and
+      # every 10 seconds while the producer epoch journal is 70% full or more. The
       # gauge holds the LATEST pass's result, so it stays 1 until a pass succeeds:
       # this fires on a failure unresolved for ten minutes - with no appends, one
       # failure is enough (#561, review of #572).
@@ -199,8 +200,9 @@ groups:
           summary: "Range retention failure unresolved"
           description: >-
             The latest retention pass on range {{ $labels.range }} of {{ $labels.topic }} failed, and
-            none has succeeded in the ten minutes since (a pass runs after each append, so an idle
-            range keeps its last failure). The node's log names the error.
+            none has succeeded in the ten minutes since (a pass runs after each append, and every
+            10 seconds while the producer epoch journal is 70% full or more, so most idle ranges
+            keep their last failure). The node's log names the error.
           runbook_url: "https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#retention-blocked"
 
       # The leader holds no replication stream to a follower. Two minutes rides out
