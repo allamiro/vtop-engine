@@ -1,6 +1,7 @@
 //! A leader's publisher waits for the lease view, and an append holds that
-//! view's lock over its fsync. On a disk that hangs the wait has no end the
-//! agent could set, so it must cost nobody but the agent (#727).
+//! view's lock over its fsync. So does what the agent asks the replica of its
+//! own node. On a disk that hangs the wait has no end the agent could set, so
+//! it must cost nobody but the agent (#727).
 
 use super::*;
 use crate::wedged_range::{node_id, Metadata, RANGE, TOPIC};
@@ -52,35 +53,159 @@ const CALLS: [(&str, Call); 3] = [
     ("demote", |publisher| publisher.demote(FENCING_EPOCH)),
 ];
 
+/// The one worker thread runs `work`, which waits for the lock of `view` that an
+/// append holds, and other tasks go on.
+fn leaves_the_threads_to_other_work(
+    runtime: &Runtime,
+    view: &vtop_broker::MetaFencingEpoch,
+    name: &str,
+    work: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    let append = HangingAppend::over(view);
+    let (asks, asked) = channel();
+    let agent = runtime.spawn(async move {
+        asks.send(()).unwrap();
+        work.await;
+    });
+    asked.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!agent.is_finished(), "{name} waits for the append");
+    let (works, worked) = channel();
+    let other = runtime.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        works.send(()).unwrap();
+    });
+    let answered = worked.recv_timeout(Duration::from_secs(10));
+    append.ends();
+    runtime.block_on(async {
+        agent.await.unwrap();
+        other.await.unwrap();
+    });
+    assert!(answered.is_ok(), "{name} held the only worker thread");
+}
+
 #[test]
 fn a_leader_that_waits_for_its_lease_view_leaves_the_threads_to_other_work() {
     let runtime = one_worker();
     let h = replicated_v2_harness();
     let publisher = Arc::new(BrokerLeasePublisher::new(Arc::clone(&h.leader)));
     for (name, call) in CALLS {
-        let append = HangingAppend::over(&h.meta);
-        let (asks, asked) = channel();
         let caller = Arc::clone(&publisher);
-        let agent = runtime.spawn(async move {
-            asks.send(()).unwrap();
-            call(&caller);
-        });
-        asked.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert!(!agent.is_finished(), "{name} waits for the append");
-        let (works, worked) = channel();
-        let other = runtime.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            works.send(()).unwrap();
-        });
-        let answered = worked.recv_timeout(Duration::from_secs(10));
-        append.ends();
-        runtime.block_on(async {
-            agent.await.unwrap();
-            other.await.unwrap();
-        });
-        assert!(answered.is_ok(), "{name} held the only worker thread");
+        leaves_the_threads_to_other_work(&runtime, &h.meta, name, async move { call(&caller) });
     }
+}
+
+/// A replica whose every answer waits for the lock that an append holds over
+/// its fsync.
+struct Appending(vtop_broker::MetaFencingEpoch);
+
+impl CandidateLocalView for Appending {
+    fn local_committed_offset(&self) -> u64 {
+        let _lock = self.0.hold_for_test();
+        0
+    }
+    fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
+        let _lock = self.0.hold_for_test();
+        Vec::new()
+    }
+    fn sealed_prefix_end(&self) -> Option<u64> {
+        let _lock = self.0.hold_for_test();
+        Some(0)
+    }
+    fn local_next_offset(&self) -> Option<u64> {
+        let _lock = self.0.hold_for_test();
+        Some(0)
+    }
+    fn seen_mark(&self) -> Option<u64> {
+        let _lock = self.0.hold_for_test();
+        Some(0)
+    }
+    fn fence_for_probe(&self, _: u64) -> Result<u64, String> {
+        let _lock = self.0.hold_for_test();
+        Ok(0)
+    }
+    fn adopt_attested_history(&self, _: u64) -> Result<bool, String> {
+        let _lock = self.0.hold_for_test();
+        Ok(true)
+    }
+}
+
+/// What the agent asks the replica of its own node, a look at the replicas
+/// while a campaign is held back included.
+#[test]
+fn an_agent_that_waits_for_its_own_replica_leaves_the_threads_to_other_work() {
+    type Question = fn(&dyn CandidateLocalView);
+    const QUESTIONS: [(&str, Question); 7] = [
+        ("local_committed_offset", |view| {
+            view.local_committed_offset();
+        }),
+        ("epoch_starts", |view| {
+            view.epoch_starts();
+        }),
+        ("sealed_prefix_end", |view| {
+            view.sealed_prefix_end();
+        }),
+        ("local_next_offset", |view| {
+            view.local_next_offset();
+        }),
+        ("seen_mark", |view| {
+            view.seen_mark();
+        }),
+        ("fence_for_probe", |view| {
+            view.fence_for_probe(FENCING_EPOCH).unwrap();
+        }),
+        ("adopt_attested_history", |view| {
+            view.adopt_attested_history(FENCING_EPOCH).unwrap();
+        }),
+    ];
+    let runtime = one_worker();
+    let append = vtop_broker::MetaFencingEpoch::new(FENCING_EPOCH);
+    let replica = || Arc::new(Appending(append.clone())) as Arc<dyn CandidateLocalView>;
+    let probe = Arc::new(ReplicaPlaneProbe::new(
+        replica(),
+        node_id(1),
+        vtop_broker::replication::ReplicaStatusClient::plaintext(),
+        Vec::new(),
+        vtop_protocol::RangeIdentity {
+            topic: "events.v1".to_owned(),
+            topic_epoch: 1,
+            range_id: RANGE,
+            range_generation: 0,
+        },
+    ));
+    for (name, ask) in QUESTIONS {
+        let probe = Arc::clone(&probe);
+        leaves_the_threads_to_other_work(&runtime, &append, name, async move { ask(&probe.view) });
+    }
+
+    let peeks = Arc::clone(&probe);
+    leaves_the_threads_to_other_work(&runtime, &append, "a peek", async move {
+        assert_eq!(peeks.peek(None, None).await.len(), 1);
+    });
+    leaves_the_threads_to_other_work(&runtime, &append, "the probe", async move {
+        assert_eq!(probe.probe(FENCING_EPOCH).await.len(), 1);
+    });
+
+    // A leader without followers has no probe, and gives the agent its view.
+    let dir = tempfile::tempdir().unwrap();
+    let agent = LeaseAgent::over(
+        Metadata::with_the_range() as Arc<dyn LeaseMetadata>,
+        race_config(),
+        node_id(1),
+        TOPIC,
+        RANGE,
+        Arc::new(BrokerLeasePublisher::new(Arc::new(test_broker(
+            dir.path(),
+            0,
+        )))),
+        None,
+    )
+    .unwrap()
+    .with_local_view(replica());
+    let view = agent.promoter.local_view.clone().unwrap();
+    leaves_the_threads_to_other_work(&runtime, &append, "the view of the agent", async move {
+        assert_eq!(view.sealed_prefix_end(), Some(0));
+    });
 }
 
 /// Where no worker thread can be given up the call does its work on the thread
