@@ -19,7 +19,9 @@
 # 0.4 runs, <run>.receipt.json, copied as the release stored them, and a
 # <run>/ working directory (config, ledger, archive) beside them.
 # Needs a release with manifest.write_version and
-# manifest.verification_receipts (v0.10.0 and later).
+# manifest.verification_receipts (v0.10.0 and later). For an older one,
+# MANIFEST_SCENARIO_ONLY names the one version it writes: two runs,
+# <version>-unsigned and <version>-signed, with no `manifest` section.
 set -euo pipefail
 
 [[ $# -eq 2 ]] || { echo "usage: manifest-scenario.sh <vtopctl> <dir>" >&2; exit 2; }
@@ -35,7 +37,10 @@ fail() { echo "[manifest-scenario] FAIL: $*" >&2; exit 1; }
 VTOP_FIXTURE_MAC="$(printf '11%.0s' $(seq 32))"
 export VTOP_FIXTURE_MAC
 
-for run in 0.3-unsigned 0.3-signed 0.4-unsigned 0.4-signed; do
+ONLY="${MANIFEST_SCENARIO_ONLY:-}"
+runs=(0.3-unsigned 0.3-signed 0.4-unsigned 0.4-signed)
+[[ -z "$ONLY" ]] || runs=("$ONLY-unsigned" "$ONLY-signed")
+for run in "${runs[@]}"; do
   version="${run%%-*}"
   R="$D/work-$run"
   mkdir -p "$R/store" "$R/work"
@@ -44,6 +49,8 @@ for run in 0.3-unsigned 0.3-signed 0.4-unsigned 0.4-signed; do
   [[ "$run" == *-signed ]] && key="manifest_mac_key_env: VTOP_FIXTURE_MAC"
   receipts=false
   [[ "$version" == 0.4 ]] && receipts=true
+  section="manifest: {write_version: \"$version\", verification_receipts: $receipts}"
+  [[ -z "$ONLY" ]] || section=""
   cat > "$R/config.yaml" <<YAML
 engine:
   name: compat-manifest
@@ -53,9 +60,7 @@ batching: {}
 compression: {type: none}
 checksum: {algorithm: sha256}
 $key
-manifest:
-  write_version: "$version"
-  verification_receipts: $receipts
+$section
 sources:
   file:
     enabled: true

@@ -27,6 +27,10 @@ fails when:
 * a golden file (a committed fixture, snapshot or golden fuzz seed) differs
   from the SHA-256 the lock records, has no row in it, is gone, or is named
   by no format: the byte lock (policy rule 6);
+* a test an entry names under ``marker_tests`` is not a test in the file it
+  names, or is ignored; or a closed enum recorded under ``enums`` has gained
+  or lost a variant, or stores one under another spelling: a value an older
+  reader has never seen is a format change;
 * an entry's ``state`` is not one of ``unfrozen`` and ``frozen``, a frozen
   entry lacks what freezing needs, or a frozen entry's constants, tags,
   magics or golden bytes no longer match the digest recorded when it froze
@@ -54,9 +58,21 @@ Changing one of them deliberately is a registry-side act:
 ``check-format-registry.py --write-lock`` rewrites the lock, and the diff
 of the lock is what a reviewer reads.
 
+What a freeze needs. ``freeze_gaps`` holds the policy's conditions as far as a
+file can show them: a named test that the marker is read first, a golden file
+written by a released binary (in a ``vX.Y.Z`` directory whose ``PROVENANCE``
+names that tag), cells both ways, a fuzz target, a recorded enum review, and
+golden files for the byte lock. A frozen entry that lacks one, and has no
+reason for it under ``frozen.waive``, fails; ``--readiness`` prints the same
+list for every format while they are unfrozen. It also prints what a person
+must read, because no name shows it: that a test asserts what it is named for,
+that a cell, a fuzz target and a fixture belong to the format they stand
+under, that every version written since the baseline has its fixture, and that
+no closed enum is missing.
+
 Frozen formats. ``state: frozen`` with a ``frozen`` block records the release
 it froze at and a digest of everything that defines the format here: its
-constants, magics, tag sets and the SHA-256 of its golden files
+constants, magics, tag sets, closed enums and the SHA-256 of its golden files
 (``--digest ID`` prints it). After that the digest must not move, so a
 version bump, a new tag or a changed golden file fails until the change is
 recorded as an exception in ``frozen.exceptions`` (the new digest, a
@@ -69,6 +85,7 @@ Usage:
     check-format-registry.py --write        regenerate the page's inventory table
     check-format-registry.py --write-lock   regenerate the golden-file lock
     check-format-registry.py --digest ID    print a format's freeze digest
+    check-format-registry.py --readiness    print what each format still lacks for a freeze
     check-format-registry.py --base REV     also compare frozen states with REV
 """
 
@@ -89,6 +106,10 @@ PAGE = pathlib.Path("docs/reference/compatibility.md")
 BEGIN = "<!-- inventory:begin -->"
 END = "<!-- inventory:end -->"
 STATES = ("unfrozen", "frozen")
+# The policy's conditions a frozen entry may waive, each with a reason. The
+# byte lock is not one of them: a frozen format always has golden files.
+WAIVABLE = ("marker", "fixtures", "cells", "fuzz", "enums")
+RELEASE_DIR = re.compile(r"^v\d+\.\d+\.\d+$")
 # Where golden files live, whatever an entry names: every file found here
 # must belong to a format (the byte lock, policy rule 6).
 GOLDEN_GLOBS = (
@@ -124,6 +145,8 @@ TOKENS = (
 )
 # A raw string, also as a byte or C string (br"..", cr#".."#).
 RAW_STRING = re.compile(r'[bc]?r(#*)"')
+# A Rust attribute, with strings that may hold a bracket.
+ATTRIBUTE = r'#\[(?:[^\]"]|"(?:[^"\\]|\\.)*")*\]'
 CHAR_LITERAL = re.compile(r"'(\\.|[^\\'])'")
 # Indented too: rustfmt indents a test module nested in an inline module.
 TEST_MODULE = re.compile(r"^[ \t]*#\[cfg\(test\)\]\s*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*", re.M)
@@ -312,6 +335,16 @@ def load(root: pathlib.Path) -> dict:
         return yaml.safe_load(handle)
 
 
+def load_cells(root: pathlib.Path) -> dict:
+    """The compatibility matrix's cells; empty when the root has no matrix."""
+    import yaml  # PyYAML, pinned in scripts/compat/requirements.txt
+
+    path = root / EXPECTED
+    if not path.is_file():
+        return {}
+    return (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("cells") or {}
+
+
 def sha256_of(path: pathlib.Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
@@ -471,7 +504,222 @@ def entry_digest(root: pathlib.Path, entry: dict) -> str:
         ),
         "golden": [[file, sha256_of(root / file)] for file in entry_golden(root, entry)],
     }
+    if entry.get("enums"):
+        payload["enums"] = sorted(
+            [item["file"], item["name"], sorted((k, sorted(v)) for k, v in recorded_values(item).items())]
+            for item in entry["enums"]
+        )
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _snake(name: str) -> str:
+    return re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower()
+
+
+# serde's rename_all rules, on a variant's name.
+RENAME_ALL = {
+    "lowercase": str.lower,
+    "UPPERCASE": str.upper,
+    "PascalCase": str,
+    "camelCase": lambda name: name[:1].lower() + name[1:],
+    "snake_case": _snake,
+    "SCREAMING_SNAKE_CASE": lambda name: _snake(name).upper(),
+    "kebab-case": lambda name: _snake(name).replace("_", "-"),
+    "SCREAMING-KEBAB-CASE": lambda name: _snake(name).upper().replace("_", "-"),
+}
+
+
+def _serde_name(attributes: str, key: str) -> str | None:
+    """``key = "..."`` of the serde attributes in ``attributes``."""
+    for attribute in re.findall(ATTRIBUTE, attributes):
+        found = re.match(rf'#\[\s*serde\b.*?\b{key}\s*=\s*"([^"]*)"', attribute, re.S)
+        if found:
+            return found.group(1)
+    return None
+
+
+def enum_values(text: str, name: str) -> dict[str, list[str]] | None:
+    """Each variant of ``enum name`` in comment-free Rust source, with every
+    spelling it is stored under: serde's when the enum derives Serialize or
+    Deserialize, and the one its ``as_str`` gives. None when it is not there."""
+    found = re.search(
+        rf"((?:{ATTRIBUTE}\s*)*)(?:pub(?:\([^)]*\))?\s+)?\benum\s+{re.escape(name)}\s*\{{", text)
+    if found is None:
+        return None
+    body = text[found.end(): _block_end(text, found.end() - 1) - 1]
+    serde = re.search(r"\b(?:Des|S)erialize\b", found.group(1))
+    rule = _serde_name(found.group(1), "rename_all") or "PascalCase"
+    values: dict[str, list[str]] = {}
+    variant = re.compile(rf"((?:\s*{ATTRIBUTE})*)\s*([A-Za-z_]\w*)")
+    i = 0
+    while (match := variant.match(body, i)) is not None:
+        spelled = values.setdefault(match.group(2), [])
+        if serde:
+            own = _serde_name(match.group(1), "rename")
+            if own is None:
+                own = RENAME_ALL[rule](match.group(2)) if rule in RENAME_ALL else f"whatever the rule {rule} gives"
+            spelled.append(own)
+        # To the comma that ends the variant, past its fields.
+        i, depth = match.end(), 0
+        while i < len(body) and (depth or body[i] != ","):
+            skipped = _literal_or_comment(body, i)
+            if skipped is not None:
+                i = skipped[1]
+                continue
+            depth += (body[i] in "([{") - (body[i] in ")]}")
+            i += 1
+        i += 1
+    for block in re.finditer(rf"\bimpl\s+{re.escape(name)}\s*\{{", text):
+        inside = text[block.end(): _block_end(text, block.end() - 1) - 1]
+        method = re.search(r"\bfn\s+as_str\s*\([^{]*\{", inside)
+        if method is None:
+            continue
+        arms = inside[method.end(): _block_end(inside, method.end() - 1) - 1]
+        for arm in re.finditer(rf'\b(?:Self|{re.escape(name)})::(\w+)[^=,]*=>\s*"([^"]*)"', arms):
+            if arm.group(2) not in values.setdefault(arm.group(1), []):
+                values[arm.group(1)].append(arm.group(2))
+    return values
+
+
+def recorded_values(item: dict) -> dict[str, list[str]]:
+    """An ``enums`` row's values: Rust name to stored spelling, or to a list
+    of them when two documents spell it differently."""
+    return {
+        str(variant): [str(s) for s in (stored if isinstance(stored, list) else [stored])]
+        for variant, stored in item["values"].items()
+    }
+
+
+def marker_problem(root: pathlib.Path, named: str) -> str | None:
+    """Why ``file::test_name`` is not a test that runs, or None."""
+    file, _, test = named.partition("::")
+    path = root / file
+    source = without_comments(path.read_text(encoding="utf-8")) if test and path.is_file() else ""
+    found = re.search(
+        rf"((?:{ATTRIBUTE}\s*)+)(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+{re.escape(test)}\s*\(", source)
+    attributes = re.findall(ATTRIBUTE, found.group(1)) if found else []
+    # `#[test]`, `#[tokio::test(..)]`; not `#[cfg(test)]`, which marks a helper.
+    if not any(re.match(r"#\[\s*(?:\w+::)*test\s*[\](]", attribute) for attribute in attributes):
+        return "is not a test in the sources (write it as file::test_name)"
+    if any(re.match(r"#\[\s*(?:ignore\b|cfg_attr\b.*\bignore\b)", attribute, re.S) for attribute in attributes):
+        return "is ignored, so no run shows it passes"
+    return None
+
+
+def check_evidence(root: pathlib.Path, entry: dict) -> list[str]:
+    """``marker_tests`` and ``enums``: what they name is in the sources."""
+    label = f"format {entry.get('id')} ({entry.get('name')})"
+    problems: list[str] = []
+    for named in entry.get("marker_tests") or []:
+        why = marker_problem(root, str(named))
+        if why:
+            problems.append(f"{label}: marker test {named} {why}")
+    if "enums" not in entry:
+        return problems
+    rows = entry["enums"]
+    if not isinstance(rows, list):
+        return [*problems, f"{label}: enums must be a list of the closed enums it holds"]
+    if bool(rows) == bool(entry.get("no_enums")):
+        problems.append(
+            f"{label}: `enums: []` says the review found none and needs the reason in no_enums, "
+            "which goes with no other enums"
+        )
+    for item in rows:
+        if not isinstance(item, dict) or not all(item.get(k) for k in ("file", "name", "values", "unknown")):
+            problems.append(f"{label}: an enums row needs file, name, values and unknown (how an unknown value reads)")
+            continue
+        if not isinstance(item["values"], dict):
+            problems.append(f"{label}: the values of enum {item['name']} map each variant to what is stored for it")
+            continue
+        path = root / item["file"]
+        found = enum_values(without_comments(path.read_text(encoding="utf-8")), item["name"]) if path.is_file() else None
+        if found is None:
+            problems.append(f"{label}: {item['file']} has no enum {item['name']}")
+            continue
+        recorded = recorded_values(item)
+        changed = [
+            f"{variant} (stored as {' and '.join(found[variant]) or 'nothing this check can read'} in the sources, "
+            f"{' and '.join(recorded[variant])} in the registry)"
+            if variant in found and variant in recorded
+            else f"{variant} (only in the {'sources' if variant in found else 'registry'})"
+            for variant in sorted({*found, *recorded})
+            if sorted(found.get(variant) or ()) != sorted(recorded.get(variant) or ())
+            or not found.get(variant)
+        ]
+        if changed:
+            problems.append(
+                f"{label}: enum {item['name']} in {item['file']} differs from {REGISTRY}: {', '.join(changed)}. "
+                "A new or respelled value of a closed enum is a format change: an older reader does not know "
+                "it. Say how it reads there (behind a newer version, or as unknown), and edit the registry in "
+                "the same change"
+            )
+    return problems
+
+
+def released_files(root: pathlib.Path, golden: list[str]) -> tuple[list[str], list[str]]:
+    """An entry's fixtures, split: those in a ``vX.Y.Z`` directory whose
+    PROVENANCE names that tag, and the others under ``tests/fixtures``."""
+    released, other = [], []
+    for file in golden:
+        if file.endswith("/PROVENANCE"):
+            continue
+        tags = [up for up in pathlib.PurePosixPath(file).parents if RELEASE_DIR.match(up.name)]
+        provenance = root / tags[0] / "PROVENANCE" if tags else None
+        if provenance and provenance.is_file() and re.search(
+            rf"^tag:\s*{re.escape(tags[0].name)}\s*$", provenance.read_text(encoding="utf-8"), re.M
+        ):
+            released.append(file)
+        elif "/tests/fixtures/" in file:
+            other.append(file)
+    return released, other
+
+
+def freeze_gaps(root: pathlib.Path, entry: dict, cells: dict) -> dict[str, str]:
+    """What the entry lacks of the policy's conditions for a freeze ("What
+    frozen means"), by condition."""
+    gaps: dict[str, str] = {}
+    golden = entry_golden(root, entry)
+    if not golden:
+        gaps["golden"] = "no golden files: the byte lock has nothing to hold"
+    if not entry.get("marker_tests"):
+        gaps["marker"] = "no marker_tests: nothing shows its reader checks the version before it decodes the rest"
+    if not released_files(root, golden)[0]:
+        gaps["fixtures"] = "no fixture written by a released binary (a vX.Y.Z directory whose PROVENANCE names that tag)"
+    directions = {
+        d for name in entry.get("cells") or [] for d in (cells.get(name) or {}).get("directions") or []
+    }
+    if directions != {"upgrade", "forward"}:
+        gaps["cells"] = f"without upgrade and forward cells in {EXPECTED} (it has {', '.join(sorted(directions)) or 'none'})"
+    if not entry.get("fuzz"):
+        gaps["fuzz"] = "no fuzz target"
+    if "enums" not in entry:
+        gaps["enums"] = "no enum review (enums: the closed enums it holds, or [] with the reason in no_enums)"
+    return gaps
+
+
+def by_hand(root: pathlib.Path, entry: dict) -> list[str]:
+    """What a person still reads before a freeze, for what the entry names:
+    this check sees that a test, cell, target or fixture is there, not that it
+    is this format's or enough."""
+    lines = []
+    if entry.get("marker_tests"):
+        lines.append(f"that {', '.join(t.partition('::')[2] for t in entry['marker_tests'])} asserts that a newer "
+                     "version is told from damage, whatever else the document holds")
+    released, other = released_files(root, entry_golden(root, entry))
+    if released:
+        tags = sorted({up.name for f in released for up in pathlib.PurePosixPath(f).parents if RELEASE_DIR.match(up.name)},
+                      key=lambda tag: [int(n) for n in tag[1:].split(".")])
+        lines.append(f"that the fixtures of {', '.join(tags)} hold every version written since the baseline")
+    if other:
+        lines.append(f"who wrote these fixtures, which no PROVENANCE says: {', '.join(other)}")
+    if entry.get("cells"):
+        lines.append(f"that the matrix cells {', '.join(entry['cells'])} exchange this format")
+    if entry.get("fuzz"):
+        lines.append(f"that the fuzz targets {', '.join(entry['fuzz'])} drive this format's reader, with the fixtures as seeds")
+    if "enums" in entry:
+        lines.append("that no closed enum, and no string parsed into one, is missing from enums, and that `unknown` "
+                     "says what the reader does")
+    return lines
 
 
 def check_state(root: pathlib.Path, entry: dict, cells: dict) -> list[str]:
@@ -496,26 +744,16 @@ def check_state(root: pathlib.Path, entry: dict, cells: dict) -> list[str]:
     if not isinstance(recorded, str) or not HEX64.match(recorded):
         problems.append(f"{label}: frozen.digest must be 64 hex digits (scripts/check-format-registry.py --digest {entry.get('id')})")
     waive = block.get("waive") or {}
-    if not isinstance(waive, dict) or set(waive) - {"cells", "fuzz"}:
-        problems.append(f"{label}: frozen.waive may hold only cells and fuzz, each with a reason")
+    if not isinstance(waive, dict) or set(waive) - set(WAIVABLE):
+        problems.append(f"{label}: frozen.waive may hold only {', '.join(WAIVABLE)}, each with a reason")
         waive = {}
     for key, why in waive.items():
         if not why:
             problems.append(f"{label}: frozen.waive.{key} needs a reason")
-    if not entry_golden(root, entry):
-        problems.append(f"{label} is frozen with no golden files: the byte lock has nothing to hold")
-    directions = {
-        d for cell in entry.get("cells") or [] for d in (cells.get(cell) or {}).get("directions") or []
-    }
-    if directions != {"upgrade", "forward"} and "cells" not in waive:
-        problems.append(
-            f"{label} is frozen without upgrade and forward cells in {EXPECTED} (it has "
-            f"{sorted(directions) or 'none'}); add them, or record frozen.waive.cells with the reason"
-        )
-    if not entry.get("fuzz") and "fuzz" not in waive:
-        problems.append(
-            f"{label} is frozen with no fuzz target; add one, or record frozen.waive.fuzz with the reason"
-        )
+    for key, gap in freeze_gaps(root, entry, cells).items():
+        if key not in waive:
+            remedy = f", or record frozen.waive.{key} with the reason" if key in WAIVABLE else ""
+            problems.append(f"{label} is frozen with a condition unmet: {gap}; add what is missing{remedy}")
     current = [recorded] if isinstance(recorded, str) else []
     for index, row in enumerate(block.get("exceptions") or []):
         where = f"{label}: frozen.exceptions[{index}]"
@@ -534,7 +772,7 @@ def check_state(root: pathlib.Path, entry: dict, cells: dict) -> list[str]:
         now = entry_digest(root, entry)
         if now != current[-1]:
             problems.append(
-                f"{label} is frozen at {at}, and its constants, tags, magics or golden files no longer "
+                f"{label} is frozen at {at}, and its constants, tags, magics, enums or golden files no longer "
                 f"match the frozen state (digest {now[:12]}, recorded {current[-1][:12]}). A frozen "
                 f"format changes only by a recorded exception: add "
                 f'{{digest: "{now}", ref: "<issue or PR>", why: "<reason>"}} to its frozen.exceptions '
@@ -614,15 +852,8 @@ def check_source(root: pathlib.Path, registry: dict) -> list[str]:
     claimed_magics: set[tuple[str, str]] = set()
     seen_ids = set()
     named_cells: set[str] = set()
-    expected_path = root / EXPECTED
-    matrix_cells: set[str] = set()
-    cell_table: dict = {}
-    if expected_path.is_file():
-        import yaml  # PyYAML, pinned in scripts/compat/requirements.txt
-
-        with open(expected_path, encoding="utf-8") as handle:
-            cell_table = (yaml.safe_load(handle) or {}).get("cells") or {}
-        matrix_cells = set(cell_table)
+    cell_table = load_cells(root)
+    matrix_cells = set(cell_table)
     for entry in registry.get("formats") or []:
         label = f"format {entry.get('id')} ({entry.get('name')})"
         for key in ("id", "name", "class", "marker", "status", "at_1_0"):
@@ -675,6 +906,7 @@ def check_source(root: pathlib.Path, registry: dict) -> list[str]:
                     )
             for name in sorted(set(want) - set(found)):
                 problems.append(f"{label}: {name} is in the registry but not in {item['file']}")
+        problems.extend(check_evidence(root, entry))
         problems.extend(check_state(root, entry, cell_table))
         for fixture in entry.get("fixtures") or []:
             if not (root / fixture).exists():
@@ -795,6 +1027,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--write-lock", action="store_true",
                         help="regenerate the golden-file lock, deliberately accepting every golden file as it is")
     parser.add_argument("--digest", type=int, metavar="ID", help="print the freeze digest of format ID")
+    parser.add_argument("--readiness", action="store_true",
+                        help="print what each format still lacks for a freeze and what a person must read, and change nothing")
     parser.add_argument("--base", metavar="REV",
                         help="also compare frozen states with the registry at this git revision")
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
@@ -807,6 +1041,17 @@ def main(argv: list[str]) -> int:
             print(f"error: {REGISTRY} has no format {args.digest}", file=sys.stderr)
             return 1
         print(entry_digest(root, wanted[0]))
+        return 0
+    if args.readiness:
+        cells = load_cells(root)
+        for entry in sorted(registry["formats"], key=lambda e: e["id"]):
+            print(f"{entry['id']}. {entry['name']} (class {entry['class']}, {entry.get('state', 'unfrozen')}; "
+                  f"at 1.0: {entry['at_1_0']})")
+            waive = (entry.get("frozen") or {}).get("waive") or {}
+            for key, gap in freeze_gaps(root, entry, cells).items():
+                print(f"   {key}: {'waived, ' + str(waive[key]) if key in waive else gap}")
+            for line in by_hand(root, entry):
+                print(f"   by hand: {line}")
         return 0
     if args.write_lock:
         if not registry.get("golden_lock"):

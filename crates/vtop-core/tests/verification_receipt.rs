@@ -247,6 +247,14 @@ fn a_receipt_refuses_duplicate_keys_fractions_oversize_and_says_when_it_is_newer
         e.to_string().contains("newer than this build reads"),
         "a newer receipt is not called corrupt: {e}"
     );
+    // Whatever else the later version changed: fields gone, or of another type.
+    for later in [
+        r#"{"protocol":"VTOP","receipt_version":"2"}"#,
+        r#"{"protocol":"VTOP","receipt_version":"2","object":"s3://b/o","verified_at":7}"#,
+    ] {
+        let e = ParsedReceipt::from_slice(later.as_bytes()).unwrap_err();
+        assert!(e.to_string().contains("newer than this build reads"), "{e}");
+    }
     doc["receipt_version"] = serde_json::json!("1x");
     let e = ParsedReceipt::from_slice(&serde_json::to_vec(&doc).unwrap()).unwrap_err();
     assert!(e.to_string().contains("malformed"), "{e}");
