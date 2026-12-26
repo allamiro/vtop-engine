@@ -1,0 +1,25 @@
+{
+  "protocol": "VTOP",
+  "receipt_version": "1",
+  "batch_id": "vtop-20261210T094608Z-_out_run_work-0_4-unsigned_input_log-b0-39-d70931e7",
+  "manifest": {
+    "uri": "s3://telemetry-data/tenant=default/source=_out_run_work-0.4-unsigned_input.log/format=raw/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-_out_run_work-0_4-unsigned_input_log-b0-39-d70931e7.manifest.json",
+    "sha256": "9373a3b6dea6fa656f6bf052f80488e9c48264e57e71c8eb1d295b5b5afdbc22"
+  },
+  "object": {
+    "uri": "s3://telemetry-data/tenant=default/source=_out_run_work-0.4-unsigned_input.log/format=raw/year=2026/month=12/day=10/hour=09/vtop-compat-manifest-_out_run_work-0_4-unsigned_input_log-b0-39-i8279606-c8c86db7e455b134b7f26567863122c9.raw",
+    "size_bytes": 39,
+    "checksum_algorithm": "sha256",
+    "checksum": "c8c86db7e455b134b7f26567863122c9a7bb6ef4159cd99de1e7391365d8909e"
+  },
+  "verification": {
+    "class": "strong",
+    "method": "read_back"
+  },
+  "verified_at": "2026-12-10T09:46:08.554251883+00:00",
+  "verified_by": "compat-manifest",
+  "origin": "engine",
+  "receipt": {
+    "sha256": "506b21fd2a093123808a7ebc8c26358943650a4593348f1a99eb858ef63d4323"
+  }
+}

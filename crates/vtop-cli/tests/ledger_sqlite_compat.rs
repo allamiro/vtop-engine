@@ -17,7 +17,9 @@
 //!   a further `process_once` over new input;
 //! - read the release's prune digest byte for byte as it was written, and
 //!   find that the ledger's committed ranges and the digest's tile the source
-//!   with no hole (`vtopctl audit-coverage`'s check).
+//!   with no hole (`vtopctl audit-coverage`'s check);
+//! - read every audit record the release wrote, as the version it is, and find
+//!   the hash chain over them whole (`vtopctl audit list` and `audit verify`).
 //!
 //! The fixtures' markers name the path and inode of the input where the
 //! release wrote it. The test writes the same input where it can, and
@@ -38,8 +40,10 @@ use vtop_cli::coverage;
 use vtop_cli::testkit::file_config;
 use vtop_cli::Engine;
 use vtop_core::config::StreamsConfig;
+use vtop_core::manifest::ManifestKeyring;
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::{ProgressMarker, SourceType};
+use vtop_observe::audit::{read_record, ReadRecord};
 use vtop_state::BatchRecord;
 use vtop_upload::{MockBackend, UploadBackend};
 
@@ -346,4 +350,43 @@ async fn a_release_digest_reads_and_tiles_the_source_with_its_ledger() {
             "{tag}: the archive stops short: {report:?}"
         );
     }
+}
+
+/// The audit trail starts with v0.10.0, and the scenario's prune leaves its
+/// attempt and its outcome in it.
+#[tokio::test]
+async fn a_release_audit_trail_reads_and_its_chain_verifies() {
+    let mut with_a_trail = Vec::new();
+    for tag in tags() {
+        let o = open(&tag).await;
+        let rows = o.engine.store.list_audit(0, 1_000).await.unwrap();
+        let since_v0_10_0 = !["v0.7.0", "v0.8.0", "v0.9.0"].contains(&tag.as_str());
+        assert_eq!(rows.is_empty(), !since_v0_10_0, "{tag}: {rows:?}");
+        if rows.is_empty() {
+            continue;
+        }
+        for row in &rows {
+            match read_record(&row.record) {
+                ReadRecord::V1(event) => {
+                    assert_eq!(event.audit_id, row.audit_id, "{tag}");
+                    assert_eq!(event.action.as_str(), "ledger.prune", "{tag}");
+                }
+                other => panic!("{tag}: a released record did not read as version 1: {other:?}"),
+            }
+        }
+        let report = vtop_state::verify_chain(&rows, &ManifestKeyring::default());
+        assert!(report.problems.is_empty(), "{tag}: {:?}", report.problems);
+        assert_eq!(report.rows, rows.len() as u64, "{tag}");
+        // The check above is a real one: an edited record breaks the chain.
+        let mut edited = rows.clone();
+        edited[0].record = edited[0].record.replace("ledger.prune", "ledger.replay");
+        assert_ne!(edited[0].record, rows[0].record, "{tag}");
+        let report = vtop_state::verify_chain(&edited, &ManifestKeyring::default());
+        assert!(
+            !report.problems.is_empty(),
+            "{tag}: an edited record passes"
+        );
+        with_a_trail.push(tag);
+    }
+    assert!(with_a_trail.len() >= 2, "{with_a_trail:?}");
 }
