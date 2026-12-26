@@ -267,7 +267,8 @@ pub struct Metrics {
     /// Ranges recovery held instead of rewinding (#639, #782), by tenant,
     /// source type and [`RECOVERY_HOLD_REASONS`]. A held range holds back
     /// every VERIFIED range above it in its source unit, and lowers every
-    /// rewind above it to its start.
+    /// rewind above it to its start. One of a file or spool below what is
+    /// committed does neither: only the next start reads it again.
     /// `ledger_write_failed` above zero means the state store is refusing
     /// writes.
     pub recovery_held_total: IntCounterVec,
@@ -613,7 +614,7 @@ impl Metrics {
         )?;
         let recovery_held_total = cv(
             "recovery_held_total",
-            "Ranges recovery held instead of rewinding, by reason (ledger_write_failed: the state store refused the replay decision; newer_manifest: a newer release wrote the batch); a held range holds back every VERIFIED range above it in its source unit, and a rewind above it starts at it instead (#782)",
+            "Ranges recovery held instead of rewinding, by reason (ledger_write_failed: the state store refused the replay decision; newer_manifest: a newer release wrote the batch); a held range holds back every VERIFIED range above it in its source unit, and a rewind above it starts at it instead (#782); one of a file or spool below what is committed is read again only by the next start",
             vec!["tenant", "source_type", "reason"],
         )?;
         let recovery_rewinds_lowered_total = cv(
