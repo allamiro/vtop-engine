@@ -240,11 +240,13 @@ impl StateStore for DeadlineStore {
         path: &str,
         inode: u64,
         range: std::ops::Range<u64>,
+        after: (&str, &str),
     ) -> Result<CommittedOver, VtopError> {
         self.within(
             "committed_over",
             self.scan,
-            self.inner.committed_over(source_type, path, inode, range),
+            self.inner
+                .committed_over(source_type, path, inode, range, after),
         )
         .await
     }
@@ -793,7 +795,7 @@ mod tests {
         );
         assert_expired(
             store
-                .committed_over(SourceType::File, "/a.log", 1, 0..1)
+                .committed_over(SourceType::File, "/a.log", 1, 0..1, ("", ""))
                 .await,
             "committed_over",
         );

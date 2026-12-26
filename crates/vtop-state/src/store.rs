@@ -136,6 +136,20 @@ pub(crate) fn canonical_created_at(s: &str) -> String {
         .unwrap_or_else(|_| s.to_owned())
 }
 
+/// `created_at` cut to its second, to compare the column with: nothing that was
+/// written later sorts below it, in any of the forms that releases wrote, and
+/// under a collation that leaves out the signs between the digits.
+/// [`is_after`] then decides about the rows of that second.
+pub(crate) fn to_the_second(created_at: &str) -> &str {
+    const SECOND: usize = "2026-01-01T00:00:00".len();
+    created_at.get(..SECOND).unwrap_or(created_at)
+}
+
+/// Whether `row` comes after the row with this `created_at` and `batch_id`.
+pub(crate) fn is_after(row: &BatchRecord, after: (&str, &str)) -> bool {
+    (row.created_at.as_str(), row.batch_id.as_str()) > after
+}
+
 /// [`StateStore::newest_created_at`] from the text a store answered.
 pub(crate) fn parse_newest_created_at(
     newest: Option<String>,
@@ -455,18 +469,23 @@ pub trait StateStore: Send + Sync {
     }
 
     /// Of the committed rows of one file, the source `path` and `inode`: the
-    /// newest, and those that overlap `range` (bytes). Recovery asks it before
-    /// it retires a range that failed: only rows that hold the range show that
-    /// it was archived since, not a position above it.
+    /// newest, and those that overlap `range` (bytes) and come after `after`,
+    /// the `created_at` and `batch_id` of the row of a range that failed.
+    /// Recovery asks it before it retires that range: only rows that hold the
+    /// range show that it was archived since, not a position above it, and none
+    /// from before it failed.
     ///
-    /// The default reads the whole ledger; the SQL stores ask for the path's
-    /// rows, and a store that wraps another forwards it.
+    /// It is asked again and again while a range is owed, and a path can have
+    /// some hundred thousand rows. The SQL stores read those that were written
+    /// at the path since the range failed, and since the file's newest one. The
+    /// default reads the whole ledger; a store that wraps another forwards it.
     async fn committed_over(
         &self,
         source_type: SourceType,
         path: &str,
         inode: u64,
         range: std::ops::Range<u64>,
+        after: (&str, &str),
     ) -> Result<CommittedOver, VtopError> {
         let span = |marker: &ProgressMarker| match marker {
             ProgressMarker::File {
@@ -496,7 +515,9 @@ pub trait StateStore: Send + Sync {
         rows.retain(|row| {
             let from = span(&row.progress_start).map(|(_, _, start, _)| start);
             let to = span(&row.progress_end).map(|(_, _, _, end)| end);
-            from.is_some_and(|from| from < range.end) && to.is_some_and(|to| to > range.start)
+            from.is_some_and(|from| from < range.end)
+                && to.is_some_and(|to| to > range.start)
+                && is_after(row, after)
         });
         Ok(CommittedOver { newest, over: rows })
     }

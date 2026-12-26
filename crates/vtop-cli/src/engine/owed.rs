@@ -660,9 +660,16 @@ impl Engine {
         };
         let range = (start_position(start), end_position(end));
         let to = u64::try_from(range.1).unwrap_or_default();
+        let failed = (rec.created_at.as_str(), rec.batch_id.as_str());
         let committed = self
             .store
-            .committed_over(rec.source_type.clone(), path, *inode, *start_byte..to)
+            .committed_over(
+                rec.source_type.clone(),
+                path,
+                *inode,
+                *start_byte..to,
+                failed,
+            )
             .await?;
         let same_end = |row: &BatchRecord| {
             let tail = end.tail_fingerprint();
@@ -677,9 +684,6 @@ impl Engine {
                 start_position(&row.progress_start),
                 end_position(&row.progress_end),
             );
-            if (&row.created_at, &row.batch_id) <= (&rec.created_at, &rec.batch_id) {
-                continue;
-            }
             let same_object = crate::rebuild::recorded_digest(rec.object_sha256.as_deref())
                 .is_some_and(|digest| {
                     crate::rebuild::recorded_digest(row.object_sha256.as_deref()) == Some(digest)
@@ -862,7 +866,8 @@ impl Engine {
             return vec![id.clone()];
         }
         let place = ByRange::<()>::place(window);
-        let rows = self.store.list_incomplete_batches().await;
+        let source_type = window.start.source_type();
+        let rows = self.store.list_incomplete_batches_of(source_type).await;
         let rows = rows.unwrap_or_default().into_iter().filter(|row| {
             row.source_name == window.source()
                 && ByRange::<()>::place(&RecordedWindow::from_row(row)) == place
@@ -888,13 +893,13 @@ impl Engine {
         }
         let all = |found: &ByRange<Range>| found.values().cloned().collect::<Vec<Range>>();
         // The hand-back was accepted, so most rows are REPLAY_REQUIRED by now.
-        let rows = match self.store.list_incomplete_batches().await {
+        let of_source = self.store.list_incomplete_batches_of(source_type.clone());
+        let rows = match of_source.await {
             Ok(rows) => rows,
             Err(e) => return (all(&found), Some(e)),
         };
         for row in rows {
-            if row.source_type != *source_type
-                || row.source_name != path
+            if row.source_name != path
                 || !matches!(row.state, BatchState::Failed | BatchState::ReplayRequired)
             {
                 continue;
@@ -1037,12 +1042,14 @@ impl Engine {
         }
         left.extend(handed_back.values_mut().filter(|owed| owed.rows.is_empty()));
         // Read once more since, its rows can be cut in another way.
-        let rows = if left.is_empty() {
-            Vec::new()
-        } else {
-            let rows = self.store.list_incomplete_batches().await;
-            rows.unwrap_or_default()
-        };
+        let mut rows = Vec::new();
+        for source_type in [SourceType::File, SourceType::SyslogSpool] {
+            let mut types = left.iter().map(|owed| owed.window.start.source_type());
+            if types.any(|of| of == source_type) {
+                let open = self.store.list_incomplete_batches_of(source_type).await;
+                rows.extend(open.unwrap_or_default());
+            }
+        }
         for owed in left {
             let window = &owed.window;
             let source_type = window.start.source_type();
@@ -1126,6 +1133,7 @@ impl Engine {
                 path,
                 inode.unwrap_or_default(),
                 bytes(range.0)..bytes(range.1),
+                failed,
             )
             .await?;
         let mut judged = Judged::default();

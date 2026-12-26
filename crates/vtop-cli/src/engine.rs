@@ -15819,9 +15819,10 @@ mod tests {
             path: &str,
             inode: u64,
             range: std::ops::Range<u64>,
+            after: (&str, &str),
         ) -> Result<vtop_state::CommittedOver, VtopError> {
             self.inner
-                .committed_over(source_type, path, inode, range)
+                .committed_over(source_type, path, inode, range, after)
                 .await
         }
         async fn for_each_committed_path(
