@@ -5371,6 +5371,11 @@ impl Engine {
         }
         // The pass deletes the files the store has answered for.
         self.ask_for_archives(adapter).await;
+        // `run` reads again at once. `process-once` and the flush at a stop
+        // do not, and give every source its turn in this one pass.
+        if !force_flush {
+            adapter.another_pass_follows();
+        }
         let read_started = Instant::now();
         match adapter
             .read_all_batch_candidates(
@@ -21699,6 +21704,78 @@ mod tests {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
+    }
+
+    /// Notes for each pass whether the engine said that another one follows.
+    struct NotesWhatFollows {
+        said: bool,
+        passes: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for NotesWhatFollows {
+        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+            Ok(vec![DiscoveredSource {
+                source_type: SourceType::Kafka,
+                source_name: "t".into(),
+                format: vtop_core::types::TelemetryFormat::Raw,
+            }])
+        }
+        async fn read_batch_candidates(
+            &mut self,
+            _source: &DiscoveredSource,
+            _max_records: usize,
+            _max_bytes: usize,
+            _max_wait: Duration,
+        ) -> Result<Vec<ReadResult>, VtopError> {
+            let said = std::mem::take(&mut self.said);
+            self.passes.lock().unwrap().push(said);
+            Ok(Vec::new())
+        }
+        fn another_pass_follows(&mut self) {
+            self.said = true;
+        }
+        async fn commit_progress(&mut self, _marker: &ProgressMarker) -> Result<(), VtopError> {
+            Ok(())
+        }
+        async fn replay_from_marker(&mut self, _marker: &ProgressMarker) -> Result<(), VtopError> {
+            Ok(())
+        }
+        fn source_type(&self) -> SourceType {
+            SourceType::Kafka
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A pass may leave a topic for the next one only if there is a next one:
+    /// not in `process-once`, and not in the flush at a stop.
+    #[tokio::test]
+    async fn only_the_passes_of_run_say_that_another_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = SourceType::Kafka;
+        let mut engine = ScriptedEngine::new(dir.path(), "follows", of.clone(), false, 0)
+            .await
+            .engine;
+        let passes: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+        let source = NotesWhatFollows {
+            said: false,
+            passes: Arc::clone(&passes),
+        };
+        engine.adapters.insert(of.clone(), Box::new(source));
+        let noted = || std::mem::take(&mut *passes.lock().unwrap());
+
+        engine.process_once(of.clone()).await.unwrap();
+        let once = noted();
+        assert!(!once.is_empty() && !once.contains(&true), "{once:?}");
+        engine.run_source(of.clone(), false).await.unwrap();
+        assert_eq!(noted(), [true], "a pass of `run`");
+
+        let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
+        stop.send("test-stop").unwrap();
+        engine.run_until(ChannelShutdown(requests)).await.unwrap();
+        assert_eq!(noted(), [false], "the flush at a stop");
     }
 
     /// An engine over a [`ScriptedSource`], which uploads one batch at a time,

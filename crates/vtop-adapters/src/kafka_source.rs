@@ -379,6 +379,11 @@ struct MultiTopicAcc {
     total_records: usize,
     max_records: usize,
     max_bytes: usize,
+    /// Whether the pass ends once one topic is at its budget: another pass
+    /// follows ([`SourceAdapter::another_pass_follows`]).
+    ends_at_a_full_topic: bool,
+    /// Whether a topic failed in this pass ([`Self::fail_topic`]).
+    failed: bool,
 }
 
 impl MultiTopicAcc {
@@ -393,7 +398,20 @@ impl MultiTopicAcc {
             total_records: 0,
             max_records,
             max_bytes,
+            ends_at_a_full_topic: false,
+            failed: false,
         }
+    }
+
+    /// Whether the pass leaves the rest to the one that follows, because a
+    /// topic is at its budget.
+    ///
+    /// Not once a topic failed. The next pass then assigns every partition
+    /// again, which starts all fetches over, and it comes to the same record
+    /// again. Passes that end early would do that many times as often, and the
+    /// other topics would be read less, not more.
+    fn leaves_the_rest(&self) -> bool {
+        self.ends_at_a_full_topic && self.full_topics > 0 && !self.failed
     }
 
     /// Keep `payload` for `(topic_idx, partition)` unless the topic is at
@@ -475,6 +493,7 @@ impl MultiTopicAcc {
     /// Discard a topic's accumulated prefix after a source-local failure.
     /// Other topics in the multiplexed pass remain independently returnable.
     fn fail_topic(&mut self, topic_idx: usize) {
+        self.failed = true;
         let keys = self
             .parts
             .keys()
@@ -1820,6 +1839,8 @@ pub struct KafkaSource {
     /// Partitions paused mid-pass (topic hit its budget); resumed at the
     /// start of the next pass.
     paused: Vec<(String, i32)>,
+    /// Set for one pass by [`SourceAdapter::another_pass_follows`].
+    another_pass_follows: bool,
     /// Per partition, the ends (inclusive) of the windows handed back to be
     /// rebuilt exactly (#626), with each window's start.
     cuts: HashMap<(String, i32), BTreeMap<i64, i64>>,
@@ -2002,6 +2023,7 @@ impl KafkaSource {
             pending_lost: BTreeMap::new(),
             said_not_kept: HashMap::new(),
             paused: Vec::new(),
+            another_pass_follows: false,
             cuts: HashMap::new(),
             handed_back: HashMap::new(),
             not_started: BTreeSet::new(),
@@ -2326,8 +2348,9 @@ impl KafkaSource {
             records_lost = lost,
             "retention removed records this source had not read: the commit rule \
              covers records the engine read, and these were never read, never \
-             manifested and never verified. Size retention above worst-case lag \
-             and monitor consumer lag independently (#361)"
+             manifested and never verified. records_lost is the most it can be: \
+             what the client had fetched before is still archived. Size retention \
+             above worst-case lag and monitor consumer lag independently (#361)"
         );
     }
 
@@ -5650,6 +5673,8 @@ impl SourceAdapter for KafkaSource {
     ) -> Result<AdapterReadReport, VtopError> {
         let group = self.cfg.consumer_group.clone();
         let started = std::time::Instant::now();
+        // Taken first: a pass that returns early must not leave it to the next.
+        let another_pass_follows = std::mem::take(&mut self.another_pass_follows);
 
         // Demux target: topic name -> index into `sources`.
         let topic_index: HashMap<&str, usize> = sources
@@ -6033,7 +6058,17 @@ impl SourceAdapter for KafkaSource {
         // busy topic monopolise the whole topic-count multiple in a single
         // in-memory unit. Messages for a full topic are skipped and re-read
         // next pass; the loop stops early once every assigned topic is full.
+        //
+        // If another pass follows, it stops once ONE topic is full, and pauses
+        // nothing. A pause drops what the client has fetched of the partition,
+        // and the resume puts all of them back in the client's own order: with
+        // one topic of 60 partitions every pass began at the first ones again,
+        // the broker sent many times what was read, and the last partitions
+        // were not read while the backlog lasted. What the client holds now
+        // stays in its queue, in the order it was fetched, for the next pass.
+        // That is no progress: only what a pass returns moves a cursor.
         let mut acc = MultiTopicAcc::new(sources.len(), max_records, max_bytes);
+        acc.ends_at_a_full_topic = another_pass_follows;
         // A partition rebuilding a window handed back stops at its recorded
         // end (#626). Cuts the cursor has passed are forgotten.
         for (idx, source) in sources.iter().enumerate() {
@@ -6109,7 +6144,10 @@ impl SourceAdapter for KafkaSource {
                         // results already accumulated for other topics remain
                         // returnable from the shared pass.
                         source_errors[idx] = Some(VtopError::Source(format!(
-                            "Kafka record {}-{}@{} is {} bytes, exceeding max_bytes={max_bytes}",
+                            "Kafka record {}-{}@{} is {} bytes, exceeding max_bytes={max_bytes}. \
+                             Its partition is not read past it until max_bytes is raised. \
+                             Meanwhile other partitions can wait longer, also of other topics: \
+                             each pass that comes to it starts all of them again",
                             msg.topic(),
                             msg.partition(),
                             msg.offset(),
@@ -6162,6 +6200,9 @@ impl SourceAdapter for KafkaSource {
                                     .push((sources[idx].source_name.clone(), msg.partition()));
                             }
                         }
+                    }
+                    if acc.leaves_the_rest() {
+                        return Ok(true);
                     }
                     // A full topic keeps DELIVERING otherwise: rdkafka would
                     // go on fetching its tail, and every discarded message is
@@ -6483,6 +6524,10 @@ impl SourceAdapter for KafkaSource {
             failed_ms: meta_failed_ms.saturating_add(poll_failed_ms),
             retention_lost,
         })
+    }
+
+    fn another_pass_follows(&mut self) {
+        self.another_pass_follows = true;
     }
 
     async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
@@ -11534,6 +11579,42 @@ mod tests {
             .unwrap();
         assert_eq!(busy_p0.2.end_offset, 1);
         assert_eq!(busy_p0.2.records.len(), 2);
+    }
+
+    /// One full topic ends a pass that another one follows, by its records or
+    /// by its bytes. `process-once` reads on until every topic had its turn.
+    #[test]
+    fn one_full_topic_ends_a_pass_that_another_follows() {
+        for follows in [true, false] {
+            let mut acc = MultiTopicAcc::new(2, 2, 100);
+            acc.ends_at_a_full_topic = follows;
+            assert!(acc.push(0, 0, 0, b"a".to_vec()));
+            assert!(!acc.leaves_the_rest(), "no topic is full");
+            assert!(acc.push(0, 0, 1, b"b".to_vec()));
+            assert_eq!(acc.leaves_the_rest(), follows, "at its records");
+            assert!(!acc.all_full(2));
+
+            let mut acc = MultiTopicAcc::new(2, 10, 5);
+            acc.ends_at_a_full_topic = follows;
+            assert!(acc.push(0, 0, 0, b"four".to_vec()));
+            assert!(!acc.leaves_the_rest(), "one byte is left");
+            assert!(!acc.push(0, 0, 1, b"four".to_vec()));
+            assert_eq!(acc.leaves_the_rest(), follows, "the next does not fit");
+        }
+    }
+
+    /// A topic that failed makes the next pass assign everything again, so this
+    /// one goes on for the others.
+    #[test]
+    fn a_failed_topic_keeps_the_pass_going() {
+        let mut acc = MultiTopicAcc::new(3, 1, 100);
+        acc.ends_at_a_full_topic = true;
+        acc.fail_topic(2);
+        assert!(!acc.leaves_the_rest());
+        assert!(acc.push(0, 0, 0, b"a".to_vec()));
+        assert!(!acc.leaves_the_rest(), "topic 1 still has its turn");
+        assert!(acc.push(1, 0, 0, b"a".to_vec()));
+        assert!(acc.all_full(3));
     }
 
     #[test]
