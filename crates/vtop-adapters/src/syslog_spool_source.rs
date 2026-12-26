@@ -10,7 +10,8 @@ use crate::base::{
 };
 use crate::continuity::{self, Discontinuity, Observed};
 use crate::file_source::{
-    CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting, MAX_LOST_NAMED,
+    recorded_ctime, CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting,
+    MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
 use crate::lost_range::{Evidence, Kind, Reached};
@@ -43,6 +44,58 @@ struct SpoolCursor {
     /// cursor; valid only while `read_byte` is still where the rewind put it, and
     /// the path has no new spool.
     rewound_for: Option<(u64, u64)>,
+    /// How many reads in a row found a spool that differs from the one before
+    /// in the time it was made alone ([`MAX_OTHER_BIRTHS`]).
+    other_births: u8,
+}
+
+/// After that many reads in a row that found the spool made at another time, and
+/// nothing else of it changed, its times are no longer looked at. A filesystem
+/// that makes them up, from the times of the last access and change, would have
+/// the spool read from its start whenever a line is added.
+const MAX_OTHER_BIRTHS: u8 = 3;
+
+impl SpoolCursor {
+    fn trusts_births(&self) -> bool {
+        self.other_births < MAX_OTHER_BIRTHS
+    }
+
+    /// What the next read is judged against.
+    fn observed(&self) -> Option<Observed> {
+        let mut observed = self.seen.as_ref().map(SpoolSeen::observed)?;
+        if !self.trusts_births() {
+            observed.born = None;
+        }
+        Some(observed)
+    }
+
+    /// A read found `why` where `seen` is now. Before that becomes what the
+    /// cursor has seen.
+    fn count_births(&mut self, path: &str, why: Option<Discontinuity>, seen: &SpoolSeen) {
+        match why {
+            Some(Discontinuity::MadeAgain { .. }) => {
+                self.other_births += 1;
+                if !self.trusts_births() {
+                    tracing::warn!(
+                        path,
+                        "{MAX_OTHER_BIRTHS} reads in a row found {path} made at another time, with \
+                         the same inode number and the same first bytes. The filesystem probably \
+                         does not keep the time a file was made, so it is not looked at any more \
+                         for this spool until the next start. If the spool is replaced by a new \
+                         one that has all this too and is no shorter, the first lines of that one \
+                         are not archived: rotate the spool to another name"
+                    );
+                }
+            }
+            Some(_) => self.other_births = 0,
+            None => {
+                let was = self.seen.as_ref().and_then(|seen| seen.born);
+                if self.trusts_births() && was.is_some() && was == seen.born {
+                    self.other_births = 0;
+                }
+            }
+        }
+    }
 }
 
 /// Identity of a spool file as a read last observed it: enough to prove,
@@ -55,10 +108,12 @@ struct SpoolSeen {
     /// The fingerprint of the spool's first bytes (#578); `None` from a stat,
     /// for an empty spool, and for a seed from a row that recorded none.
     content: Option<ContentFingerprint>,
+    /// When it was made; `None` where the filesystem does not say, and for a
+    /// seed from a row that recorded none.
+    born: Option<DateTime<Utc>>,
 }
 
 impl SpoolSeen {
-    /// What the next read is judged against.
     fn observed(&self) -> Observed {
         Observed {
             inode: self.inode,
@@ -68,6 +123,7 @@ impl SpoolSeen {
             // source); its cursor is judged by inode, length and first page.
             tail: None,
             ctime: None,
+            born: self.born,
         }
     }
 }
@@ -87,6 +143,8 @@ pub struct SyslogSpoolSource {
     cuts: HashMap<String, std::collections::BTreeMap<u64, (u64, Option<u64>)>>,
     /// Windows a read could not rebuild as cut, for the engine to count.
     refused_cuts: Vec<RefusedCut>,
+    /// See [`Self::take_replaced`].
+    replaced: HashSet<String>,
     /// See [`Self::take_unfinished`].
     unfinished: HashSet<String>,
     /// See [`Self::take_at_end`].
@@ -131,6 +189,7 @@ impl SyslogSpoolSource {
             cursors: HashMap::new(),
             cuts: HashMap::new(),
             refused_cuts: Vec::new(),
+            replaced: Default::default(),
             unfinished: Default::default(),
             at_end: Default::default(),
             pass_limit: None,
@@ -539,7 +598,7 @@ impl SyslogSpoolSource {
             let short_of_room = budget < max_bytes - bytes;
             let cursor = self.cursors.entry(path.to_string()).or_default();
             let start = cursor.read_byte;
-            let last_seen = cursor.seen.as_ref().map(SpoolSeen::observed);
+            let last_seen = cursor.observed();
             let cut = self.next_cut(path, start);
             match Self::read_slice(
                 path.to_string(),
@@ -606,6 +665,7 @@ impl SyslogSpoolSource {
                 file_size: observed_size.unwrap_or(0),
                 mtime: String::new(),
                 content,
+                born: None,
             });
         }
     }
@@ -619,6 +679,21 @@ impl SyslogSpoolSource {
         if let Some(cursor) = self.cursors.get_mut(path) {
             cursor.confirmed_for = None;
         }
+    }
+
+    /// When the spool of [`Self::seed_committed_from`] was made, if its row says
+    /// so: a new spool with the inode number, the first page and the length of
+    /// the old one is then not taken for that one. Before v0.13.0 no row did.
+    pub fn seed_birth(&mut self, path: &str, born: Option<DateTime<Utc>>) {
+        let seen = self.cursors.get_mut(path).and_then(|c| c.seen.as_mut());
+        if let Some(seen) = seen {
+            seen.born = born;
+        }
+    }
+
+    /// As [`crate::FileSource::take_replaced`].
+    pub fn take_replaced(&mut self) -> std::collections::HashSet<String> {
+        std::mem::take(&mut self.replaced)
     }
 
     /// A read failed after finding the spool replaced or truncated: restart the
@@ -638,7 +713,9 @@ impl SyslogSpoolSource {
             cursor.rewound_for = None;
             cursor.read_byte = 0;
             cursor.generations.discontinuity();
+            cursor.count_births(path, Some(why), &seen);
             cursor.seen = Some(seen);
+            self.replaced.insert(path.to_string());
         }
         failed.error
     }
@@ -653,21 +730,25 @@ impl SyslogSpoolSource {
             start,
             end,
             seen,
-            born,
             discontinuity,
             cut: _,
             at_end,
         } = slice;
         let progress_start = Self::marker(path, &seen, start, start);
-        let born = born.map(|at| at.to_rfc3339());
-        let progress_end = Self::timed_marker(path, &seen, start, end, &times).with_born(born);
+        let progress_end = Self::timed_marker(path, &seen, start, end, &times);
         let cursor = self.cursors.entry(path.to_string()).or_default();
         if let Some(why) = discontinuity {
-            tracing::warn!(path, previous_read_byte = cursor.read_byte, "{why}");
+            tracing::warn!(
+                path,
+                previous_read_byte = cursor.read_byte,
+                previous_size = cursor.seen.as_ref().map(|seen| seen.file_size),
+                "{why}"
+            );
             cursor.committed_byte = 0;
             cursor.confirmed_for = None;
             cursor.rewound_for = None;
             cursor.generations.discontinuity();
+            self.replaced.insert(path.to_string());
         }
         // As in `FileSource::apply_slice`.
         if at_end && !records.is_empty() {
@@ -686,6 +767,7 @@ impl SyslogSpoolSource {
         cursor.generations.issue(start, end);
         cursor.read_byte = end;
         // What the read ACTUALLY observed, not what a stat saw before it.
+        cursor.count_births(path, discontinuity, &seen);
         cursor.seen = Some(seen);
         ReadResult {
             progress_start,
@@ -737,6 +819,7 @@ impl SyslogSpoolSource {
             && !seen.mtime.is_empty()
             && seen.mtime == current.mtime
             && cursor.read_byte == current.file_size
+            && !(cursor.trusts_births() && continuity::is_other_birth(seen.born, current.born))
     }
 
     /// Stat a path without opening it, for the skip decision. A path that
@@ -754,6 +837,7 @@ impl SyslogSpoolSource {
             file_size: md.len(),
             mtime: continuity::modified(md).map_or_else(String::new, |at| at.to_rfc3339()),
             content: None,
+            born: continuity::born_of(md),
         }
     }
 
@@ -791,7 +875,7 @@ impl SyslogSpoolSource {
             received_time_end: times.latest(),
             file_size: Some(seen.file_size),
             content_fingerprint: seen.content.clone(),
-            born: None,
+            born: seen.born.map(|at| at.to_rfc3339()),
         }
     }
 
@@ -814,12 +898,10 @@ impl SyslogSpoolSource {
         let mut file = continuity::open_regular_async(Path::new(&path))
             .await
             .map_err(SpoolReadError::before_judged)?;
-        let mut opened = Self::seen_of(
-            &file
-                .metadata()
-                .await
-                .map_err(SpoolReadError::before_judged)?,
-        );
+        let md = file.metadata().await;
+        let md = md.map_err(SpoolReadError::before_judged)?;
+        let mut opened = Self::seen_of(&md);
+        opened.born = continuity::born_beside(&file, &md);
         // The first page, through the same descriptor (#578; see
         // `FileSource::read_slice`).
         let head = continuity::read_head(&mut file)
@@ -832,7 +914,8 @@ impl SyslogSpoolSource {
             opened.file_size,
             &head,
             start,
-        );
+        )
+        .or_else(|| continuity::made_again(last_seen.as_ref(), opened.born));
         let start = if discontinuity.is_some() { 0 } else { start };
         // A failure from here still restarts the cursor on what the judgement
         // found (see `FileSource::read_slice`, review of #564).
@@ -881,7 +964,6 @@ impl SyslogSpoolSource {
             times,
             end,
             mut seen,
-            born,
             at_end,
             cut,
             ..
@@ -892,8 +974,7 @@ impl SyslogSpoolSource {
         seen.content = ContentFingerprint::of(&head);
         Ok(Some(ReadResult {
             progress_start: Self::marker(path, &seen, from, from),
-            progress_end: Self::timed_marker(path, &seen, from, end, &times)
-                .with_born(born.map(|at| at.to_rfc3339())),
+            progress_end: Self::timed_marker(path, &seen, from, end, &times),
             records,
             first_timestamp: None,
             last_timestamp: None,
@@ -982,7 +1063,8 @@ impl SyslogSpoolSource {
         // cycle's skip decision must compare against (#101).
         let file = reader.get_ref().get_ref();
         let md = file.metadata().await?;
-        let seen = Self::seen_of(&md);
+        let mut seen = Self::seen_of(&md);
+        seen.born = continuity::born_beside(file, &md);
         if let (CutOutcome::None, Some(c)) = (&cut_outcome, cut) {
             if pos == c {
                 cut_outcome = CutOutcome::Reached(c);
@@ -996,7 +1078,6 @@ impl SyslogSpoolSource {
             // A read that a limit stopped exactly at the end is at it too.
             at_end: no_more_lines || pos >= seen.file_size,
             seen,
-            born: continuity::born_beside(file, &md),
             discontinuity,
             cut: cut_outcome,
         })
@@ -1031,8 +1112,6 @@ struct SpoolSlice {
     /// Whether nothing complete was left in the spool after it.
     at_end: bool,
     seen: SpoolSeen,
-    /// When the spool was made.
-    born: Option<DateTime<Utc>>,
     discontinuity: Option<Discontinuity>,
     /// What became of the cut the read was given (#626).
     cut: CutOutcome,
@@ -1249,11 +1328,7 @@ impl SourceAdapter for SyslogSpoolSource {
         } else if let Some(why) = self.unseen.get_mut().ok().and_then(|u| u.get(&path)) {
             return Err(unseen_error(&path, why));
         }
-        let last_seen = self
-            .cursors
-            .get(&path)
-            .and_then(|c| c.seen.as_ref())
-            .map(SpoolSeen::observed);
+        let last_seen = self.cursors.get(&path).and_then(SpoolCursor::observed);
         let cut = self.next_cut(&path, start);
         match Self::read_slice(path.clone(), start, max_records, max_bytes, last_seen, cut).await {
             Ok(slice) => {
@@ -1308,7 +1383,7 @@ impl SourceAdapter for SyslogSpoolSource {
                     unchanged.push(found);
                 }
                 (current, found) => {
-                    let last_seen = cursor.seen.as_ref().map(SpoolSeen::observed);
+                    let last_seen = cursor.observed();
                     let want = current.map_or(0, |current| {
                         let inode = last_seen.as_ref().and_then(|seen| seen.inode);
                         let same = current.inode.is_some() && current.inode == inode;
@@ -1490,17 +1565,17 @@ impl SourceAdapter for SyslogSpoolSource {
         // truncation must not carry the restarted cursor to an offset in a
         // spool that is no longer there (#558), nor one read before a
         // replacement at the same inode (#578).
-        let (current_inode, current_size, current_head) = match continuity::probe(Path::new(path)) {
-            Some((md, head)) => (inode_of(&md), md.len(), head),
-            None => (None, 0, Vec::new()),
+        let found = continuity::probe_with_birth(Path::new(path));
+        let (current_inode, current_size, current_head, current_born) = match found {
+            Some((md, head, born)) => (inode_of(&md), md.len(), head, born),
+            None => (None, 0, Vec::new(), None),
         };
-        let generation = self
-            .cursors
-            .entry(path.clone())
-            .or_default()
-            .generations
-            .settle(*start_byte, *end_byte);
+        let born = marker.born().and_then(recorded_ctime);
+        let cursor = self.cursors.entry(path.clone()).or_default();
+        let is_other = cursor.trusts_births() && continuity::is_other_birth(born, current_born);
+        let generation = cursor.generations.settle(*start_byte, *end_byte);
         if generation != continuity::Settled::Stale
+            && !is_other
             && continuity::commit_is_current(
                 *marker_inode,
                 marker_content.as_ref(),
@@ -1555,14 +1630,15 @@ impl SourceAdapter for SyslogSpoolSource {
                 let inode = (*marker_inode)
                     .or(prior.and_then(|seen| seen.inode))
                     .or(current_inode);
-                let kept = prior
-                    .filter(|seen| seen.inode == inode)
-                    .and_then(|seen| seen.content.clone());
+                let kept = prior.filter(|seen| seen.inode == inode);
+                let kept_born = kept.and_then(|seen| seen.born);
+                let kept = kept.and_then(|seen| seen.content.clone());
                 c.seen = Some(SpoolSeen {
                     inode,
                     file_size: marker_file_size.unwrap_or(0),
                     mtime: String::new(),
                     content: marker_content.clone().or(kept),
+                    born: born.or(kept_born),
                 });
             }
             tracing::info!(path, end_byte, "syslog spool progress committed");
@@ -1570,8 +1646,8 @@ impl SourceAdapter for SyslogSpoolSource {
             tracing::warn!(
                 path,
                 end_byte,
-                "committed batch belongs to a spool that was rotated or truncated since it was read; \
-                 the archive has it, the read position is left on the current spool"
+                "committed batch belongs to a spool that was rotated, replaced or truncated since it \
+                 was read; the archive has it, the read position is left on the current spool"
             );
         }
         Ok(())
@@ -1604,12 +1680,24 @@ impl SourceAdapter for SyslogSpoolSource {
         }
         let head = continuity::read_head(&mut file).await?;
         let c = self.cursors.entry(path.clone()).or_default();
+        let born = marker.born().and_then(recorded_ctime);
+        let current_born = continuity::born_beside(&file, &metadata);
+        let trusts_births = c.trusts_births();
+        if trusts_births && continuity::is_other_birth(born, current_born) {
+            return Err(VtopError::Source(format!(
+                "cannot replay syslog spool {path}: it was made at another time than the spool \
+                 this range was read from (replaced at the same inode)"
+            )));
+        }
         // What is committed counts only when it is of this spool. After a start
         // the cursor can be of the one before it: the seed is the newest
         // committed row of the path, and this spool may have none yet. Judged as
         // the next read judges it, which then begins at byte 0.
         let is_of_another = c.committed_byte > *start_byte
             && c.seen.as_mut().is_some_and(|seen| {
+                if trusts_births && continuity::is_other_birth(seen.born, current_born) {
+                    return true;
+                }
                 let (inode, len) = (current_inode, metadata.len());
                 let of = Some(seen.observed());
                 let found = continuity::check(of.as_ref(), inode, len, &head, c.committed_byte);
@@ -1657,15 +1745,22 @@ impl SourceAdapter for SyslogSpoolSource {
             return None;
         };
         let c = self.cursors.get(path)?;
-        let (identity, content) = match c.rewound_for {
+        let (identity, content, born) = match c.rewound_for {
             // A rewind checked the marker against the spool it rewound.
-            Some((inode, at)) if at == c.read_byte => (Some(inode), None),
-            _ => (
-                c.seen.as_ref().and_then(|seen| seen.inode),
-                c.seen.as_ref().and_then(|seen| seen.content.as_ref()),
-            ),
+            Some((inode, at)) if at == c.read_byte => (Some(inode), None, None),
+            _ => {
+                let seen = c.seen.as_ref();
+                let born = seen
+                    .filter(|_| c.trusts_births())
+                    .and_then(|seen| seen.born);
+                let content = seen.and_then(|seen| seen.content.as_ref());
+                (seen.and_then(|seen| seen.inode), content, born)
+            }
         };
         if marker_inode.is_some() && identity != *marker_inode {
+            return None;
+        }
+        if continuity::is_other_birth(born, marker.born().and_then(recorded_ctime)) {
             return None;
         }
         // The cursor read other content at that inode since (#578) - or
@@ -1689,7 +1784,7 @@ impl SourceAdapter for SyslogSpoolSource {
             None::<fn(&str, u64) -> (Vec<std::path::PathBuf>, Option<std::io::Error>)>,
             Kind::Spool,
             &TelemetryFormat::Syslog,
-            // A spool's markers have no ctime, so none is taken for a new one.
+            // A spool's markers have no ctime: it is told by when it was made.
             &Default::default(),
         ))
     }
@@ -1715,6 +1810,10 @@ impl SourceAdapter for SyslogSpoolSource {
         let c = self.cursors.get(path)?;
         let seen = c.seen.as_ref()?;
         if seen.inode != Some(*marker_inode) {
+            return None;
+        }
+        let born = marker.born().and_then(recorded_ctime);
+        if c.trusts_births() && continuity::is_other_birth(seen.born, born) {
             return None;
         }
         let seen_content = seen.content.as_ref()?;
@@ -1802,6 +1901,7 @@ fn inode_of(_md: &std::fs::Metadata) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::continuity::NO_BIRTH_TIME;
     use std::io::Write;
 
     /// #736: the same answer as a file source's (`FileSource::take_at_end`).
@@ -2508,6 +2608,7 @@ mod tests {
             file_size,
             mtime: mtime.to_string(),
             content: None,
+            born: None,
         }
     }
 
@@ -2550,6 +2651,27 @@ mod tests {
             "a rotation that reused the name at the same size is a different \
              file with 100 unread bytes; a size-keyed skip would never read it"
         );
+    }
+
+    /// The new one has the inode number, the size and the mtime of the old one: a
+    /// tool that copies the times made it. A time that is not known says nothing.
+    #[test]
+    fn a_spool_made_at_another_time_is_not_skippable() {
+        let at = |second| DateTime::from_timestamp(second, 0);
+        let made = |born| SpoolSeen {
+            born,
+            ..seen(Some(7), 100, "2026-08-28T12:00:00+00:00")
+        };
+        let skips = |cursor: &SpoolCursor, now| SyslogSpoolSource::can_skip(cursor, &made(now));
+        for was in [None, at(5)] {
+            let mut cursor = caught_up_cursor(100, made(was));
+            for now in [None, at(5), at(6)] {
+                let is_other = was.is_some() && now == at(6);
+                assert_eq!(skips(&cursor, now), !is_other, "{was:?}, {now:?}");
+            }
+            cursor.other_births = MAX_OTHER_BIRTHS;
+            assert!(skips(&cursor, at(6)), "its times are not looked at");
+        }
     }
 
     #[test]
@@ -3095,6 +3217,7 @@ mod tests {
                     file_size: 4,
                     mtime: String::new(),
                     content: None,
+                    born: None,
                 };
                 let why = Discontinuity::Rotated { from: old, to: new };
                 let failed = SpoolReadError {
@@ -3359,6 +3482,232 @@ mod tests {
             );
             assert_eq!(next[0].records.len(), 8);
         }
+    }
+
+    // ---- a new spool with the inode number and the first page of the old one ---
+
+    /// `n` lines of 13 bytes. The first page of 400 ends in line 315; from line
+    /// 350 on they have `mark`.
+    fn long_spool(n: usize, mark: char) -> String {
+        let mark = |i| if i < 350 { 'l' } else { mark };
+        (0..n)
+            .map(|i| format!("<13>{}-{i:06}\n", mark(i)))
+            .collect()
+    }
+
+    /// As if the spool the cursor saw had been made an hour before the one that is
+    /// there: which inode number a new file gets is not up to a test.
+    fn saw_an_older_one(spool: &mut SyslogSpoolSource, path: &str) {
+        let cursor = spool.cursors.get_mut(path).unwrap();
+        let seen = cursor.seen.as_mut().unwrap();
+        let born = seen.born.expect("the file system keeps birth times");
+        seen.born = Some(born - chrono::Duration::hours(1));
+    }
+
+    fn older(marker: &ProgressMarker) -> ProgressMarker {
+        let born = marker.born().and_then(recorded_ctime).unwrap();
+        let older = born - chrono::Duration::hours(1);
+        marker.clone().with_born(Some(older.to_rfc3339()))
+    }
+
+    async fn read_on(spool: &mut SyslogSpoolSource, path: &str) -> Vec<ReadResult> {
+        spool
+            .read_batch_candidates(&spool_source(path), 10_000, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap()
+    }
+
+    fn seed(spool: &mut SyslogSpoolSource, end: &ProgressMarker) {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode,
+            end_byte,
+            file_size,
+            content_fingerprint,
+            ..
+        } = end
+        else {
+            panic!("a spool marker");
+        };
+        let page = content_fingerprint.clone();
+        spool.seed_committed_from(path, *end_byte, *inode, *file_size, page);
+        spool.seed_birth(path, end.born().and_then(recorded_ctime));
+    }
+
+    /// The spool is replaced by one with its inode number, its first page and its
+    /// length, or a longer one. That it was made at another time is all that tells
+    /// them apart. It was read on at the old position, and its lines between the
+    /// first page and there were in no batch.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_spool_made_at_another_time_is_read_from_byte_zero() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum How {
+            Read,
+            Pass,
+            Seeded,
+        }
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Born {
+            Later,
+            Same,
+            NotKnown,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for how in [How::Read, How::Pass, How::Seeded] {
+            for born in [Born::Later, Born::Same, Born::NotKnown] {
+                for lines in [400, 403] {
+                    let case = format!("{how:?}, {born:?}, {lines}");
+                    let path = dir.path().join(format!("{case}.log"));
+                    let path = path.to_string_lossy().into_owned();
+                    std::fs::write(&path, long_spool(400, 'a')).unwrap();
+                    let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+                    let first = read_on(&mut spool, &path).await;
+                    assert_eq!(spool_lines(&first).len(), 400, "{case}");
+                    if how == How::Seeded {
+                        spool = SyslogSpoolSource::new(vec![path.clone()]);
+                        seed(&mut spool, &first[0].progress_end);
+                    } else {
+                        spool.commit_progress(&first[0].progress_end).await.unwrap();
+                    }
+
+                    // Another mtime, so that no pass skips it.
+                    std::thread::sleep(Duration::from_millis(20));
+                    std::fs::write(&path, long_spool(lines, 'b')).unwrap();
+                    if born != Born::Same {
+                        saw_an_older_one(&mut spool, &path);
+                    }
+                    NO_BIRTH_TIME.set(born == Born::NotKnown);
+                    let next = if how == How::Pass {
+                        let mut report =
+                            pass(&mut spool, std::slice::from_ref(&path), None, 1 << 20).await;
+                        report.outcomes.remove(0).result.unwrap()
+                    } else {
+                        read_on(&mut spool, &path).await
+                    };
+                    // Appended to, it is the same spool.
+                    append(&path, "<13>one more\n");
+                    let last = read_on(&mut spool, &path).await;
+                    NO_BIRTH_TIME.set(false);
+
+                    let all = long_spool(lines, 'b');
+                    let all: Vec<&str> = all.lines().collect();
+                    let from = if born == Born::Later { 0 } else { 400 };
+                    assert_eq!(spool_lines(&next), all[from..], "{case}");
+                    assert_eq!(spool_lines(&last), ["<13>one more"], "{case}");
+                    if born == Born::Later {
+                        let start = &next[0].progress_start;
+                        assert_eq!(start.born(), next[0].progress_end.born(), "{case}");
+                        assert_eq!(start.born(), first[0].progress_end.born(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A batch of the old spool that is committed once the new one is there does
+    /// not move the position in it, and neither it nor its position is taken for
+    /// one of the new spool. A failed range of it is not read from the new one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_range_of_a_spool_made_at_another_time_is_not_one_of_this() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.log").to_string_lossy().into_owned();
+        std::fs::write(&path, long_spool(400, 'b')).unwrap();
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        let read = read_on(&mut spool, &path).await;
+        let (start, end) = (&read[0].progress_start, &read[0].progress_end);
+        let old = (older(start), older(end));
+
+        assert_eq!(spool.read_position(end), Some(5_200));
+        assert_eq!(spool.read_position(&old.1), None);
+        assert!(matches!(
+            spool.reach_range(start, end).await,
+            Some(Reached::Same(_))
+        ));
+        for half in [(&old.0, &old.1), (start, &old.1)] {
+            let reached = spool.reach_range(half.0, half.1).await;
+            assert!(
+                matches!(reached, Some(Reached::Other { .. })),
+                "{reached:?}"
+            );
+        }
+        let err = spool.replay_from_marker(&old.0).await.unwrap_err();
+        let text = "made at another time than the spool this range was read from";
+        assert!(err.to_string().contains(text), "{err}");
+        spool.replay_from_marker(start).await.unwrap();
+        assert_eq!(spool.read_position(end), Some(0), "handed back");
+        read_on(&mut spool, &path).await;
+        spool.commit_progress(end).await.unwrap();
+        assert_eq!(spool.committed_through(end), Some(5_200));
+        assert_eq!(spool.committed_through(&old.1), None);
+
+        // At a start, with no position of the path in the ledger.
+        for (marker, lines) in [(&old.1, 400), (end, 0)] {
+            let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+            spool.commit_progress(marker).await.unwrap();
+            let read = read_on(&mut spool, &path).await;
+            assert_eq!(spool_lines(&read).len(), lines, "{marker:?}");
+        }
+        // At a start whose position is of the new one: it is not read once more.
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        seed(&mut spool, end);
+        spool.commit_progress(&old.1).await.unwrap();
+        assert_eq!(spool_lines(&read_on(&mut spool, &path).await).len(), 0);
+    }
+
+    /// The position a start finds in the ledger is of the old spool, and a batch of
+    /// the new one is still to be committed or to be read again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_batch_of_the_new_spool_is_recovered_over_a_seed_of_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.log").to_string_lossy().into_owned();
+        std::fs::write(&path, long_spool(400, 'b')).unwrap();
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        let read = read_on(&mut spool, &path).await;
+        let (start, end) = (&read[0].progress_start, &read[0].progress_end);
+        for commits in [true, false] {
+            let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+            seed(&mut spool, &older(end));
+            if commits {
+                spool.commit_progress(end).await.unwrap();
+            } else {
+                spool.replay_from_marker(start).await.unwrap();
+                assert_eq!(spool.read_position(end), Some(0));
+            }
+            append(&path, "<13>one more\n");
+            let lines = spool_lines(&read_on(&mut spool, &path).await);
+            assert_eq!(lines.last().unwrap(), "<13>one more");
+            let new = if commits { 1 } else { 402 };
+            assert_eq!(lines.len(), new, "commits: {commits}");
+        }
+    }
+
+    /// A filesystem that makes the time up has the spool made again with every line
+    /// that is added. It is not read from its start for ever.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn birth_times_that_change_with_every_read_are_no_longer_looked_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "<13>0\n").unwrap();
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        let mut read = vec![spool_lines(&read_on(&mut spool, &path).await).len()];
+        for n in 1..9 {
+            append(&path, &format!("<13>{n}\n"));
+            // The third read finds the time it knows: it begins to count again.
+            if n != 3 {
+                saw_an_older_one(&mut spool, &path);
+            }
+            read.push(spool_lines(&read_on(&mut spool, &path).await).len());
+        }
+        assert_eq!(read, [1, 2, 3, 1, 5, 6, 7, 1, 1]);
+        assert!(!spool.cursors[&path].trusts_births());
+        // A spool that is truncated is another one: its times count again.
+        std::fs::write(&path, "<13>new\n").unwrap();
+        assert_eq!(read_on(&mut spool, &path).await[0].records.len(), 1);
+        assert!(spool.cursors[&path].trusts_births());
     }
 
     // The bounded read pass (#736). The rules are the file source's, whose
@@ -4051,8 +4400,8 @@ mod tests {
                 file_size: 99,
                 mtime: String::new(),
                 content: None,
+                born: None,
             },
-            born: None,
             discontinuity: None,
             cut: CutOutcome::None,
         };
