@@ -150,6 +150,9 @@ pipeline allows.
   `vtop_upload_throttled_total`, and `vtop_stage_duration_seconds{stage}` for
   the slowest stage.
 - Whether batches are failing and being replayed (`VtopReplayRateSpike`).
+- Whether single partitions stand still while others move on. A partition without an
+  offset is not in this alert at all:
+  [partitions that wait behind a backlog](troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog).
 - The topic's retention against the current lag: when lag reaches retention,
   records are deleted before they are read (`VtopRetentionLoss`).
 
@@ -262,7 +265,9 @@ records this source had not read*). It cannot recover them. See
 
 **What to check.** The WARN line for the topic, partition and offsets; the
 consumer lag against the topic's `retention.ms` (`VtopSourceLagGrowing`); why
-the engine fell behind.
+the engine fell behind. If only some partitions of a topic lost records, others
+can have lost some without being counted: see
+[Kafka partitions that wait behind a backlog](troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog).
 
 **What to do.** Record the loss (topic, partition, offset range, time) for
 whoever relies on the archive. Raise the topic's retention above the engine's

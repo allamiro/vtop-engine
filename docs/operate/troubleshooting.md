@@ -57,6 +57,61 @@ entrypoint or the chart prints. Build and library-loading errors are on
 `vtopctl status` and `vtopctl list-batches --json` show where each batch is in
 its lifecycle. `vtopctl replay --batch-id <id>` runs recovery for one batch.
 
+### Kafka partitions that wait behind a backlog
+
+With a backlog in many partitions of one topic, every release up to v0.12.16 reads some of
+them over and over and the others not at all until the backlog is gone
+([Known limitations](../reference/limitations.md#known-limitations), *Kafka topic with many
+partitions and a backlog*). The topic's retention can remove their records before that.
+
+**How to see it:**
+
+1. **The engine's log**, from v0.8.0 on: a WARN line `kafka partition re-assigned after
+   stall` or `kafka consumer rebuilt after stall`, with `topic`, `partition`, `next_offset`
+   and `lag`. In our run it named 50 of 60 partitions within 16 seconds. Many partitions of
+   one topic at once, beside a backlog, are partitions that wait. A single one can have
+   another cause. The engine says it twice for each partition and then only after new
+   records were written to it, so no new line does not mean that it is read.
+2. **The group's offsets**, twice, a few minutes apart and longer than
+   `batching.max_batch_age_seconds`:
+   `kafka-consumer-groups.sh --bootstrap-server BROKER --describe --group vtop-engine` (or
+   your `consumer_group`). Partitions that wait stand still while others of the topic move
+   on. A partition that nothing was archived of yet has no offset and **is not in the list**:
+   compare with `kafka-topics.sh --bootstrap-server BROKER --describe --topic TOPIC`.
+   An empty partition is not in it either; `kafka-get-offsets.sh` tells the two apart.
+3. **kafka-exporter**: look at `kafka_consumergroup_lag` for each partition. One without an
+   offset has a lag of -1 and is left out of the topic's sum, so `VtopSourceLagGrowing` does
+   not see it.
+
+`vtop_retention_lost_records_total` and `VtopRetentionLoss` tell you what was lost, and only
+for partitions with an offset. A partition that nothing was archived of yet can lose records
+without either. If its oldest offset
+(`kafka-get-offsets.sh --bootstrap-server BROKER --topic TOPIC --time earliest`) rises before
+anything of it is archived, records are gone.
+
+**What to do:**
+
+- **Raise the topic's retention**, both `retention.ms` and `retention.bytes`, before the
+  backlog is worked off. It has to be longer than the whole backlog takes at the pace the
+  engine archives **now**. That pace is low while this lasts: 4 MiB/s in our run. If more is
+  written than archived, the backlog does not end and no retention is long enough.
+- **With `auto_offset_reset: latest`, do not restart the engine** while partitions wait. Up to
+  v0.12.16 a start goes to the end of a partition that nothing was archived of yet, and skips
+  what is in it.
+- **Do not start a second engine to share the work.** Engines do not divide the partitions of a
+  topic: each reads all of them, and everything is archived twice.
+- **To save single partitions** before retention reaches them, a second engine can archive just
+  those: with its own `engine.name`, `consumer_group`, ledger and work directory, and with an
+  offset set for **every** partition of the topic before its first start. The ones to save get
+  their oldest offset, or the first engine's if it has one, and all others the end. Take a few
+  at a time, since the second engine has the same fault. Use the steps under *What to do
+  for Kafka* in [The host's clock was set back](#the-hosts-clock-was-set-back) (not tested for
+  this case), with the first engine running. Two things differ. Before step 2, set the end for
+  all partitions, with `--topic TOPIC --reset-offsets --to-latest --execute`; then do step 2 for
+  each one to save. In step 3 there is no `to_byte`: stop when the group's offset is where the
+  first engine has begun to read by now, or at the partition's end. What it reads is archived again when the first engine gets there,
+  so readers have to drop the duplicates.
+
 ## The host's clock was set back
 
 The engine resumes a source from the ledger row created last. Releases v0.7.0
