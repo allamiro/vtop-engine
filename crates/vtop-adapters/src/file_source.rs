@@ -501,14 +501,12 @@ fn is_the_one_read(
     seen: Option<DateTime<Utc>>,
     content: &ContentFingerprint,
 ) -> bool {
-    let born = continuity::born(file);
-    let changed = file.metadata().ok().as_ref().and_then(ctime_at);
-    let is = continuity::can_be_the_one_seen(born, changed, seen, content);
+    let is = can_be_the_one_read(file, seen, content);
     if !is {
         tracing::info!(
             path,
             from_path = from,
-            born = ?born,
+            born = ?continuity::born(file),
             seen = ?seen,
             "{path} has the inode number of the file archived as {from} and starts with the same \
              bytes, but nothing shows that it is that file renamed and not a new one; it is read \
@@ -516,6 +514,17 @@ fn is_the_one_read(
         );
     }
     is
+}
+
+/// The same without a word: for a file that has a position of its own, which
+/// stands whatever this answers.
+fn can_be_the_one_read(
+    file: &std::fs::File,
+    seen: Option<DateTime<Utc>>,
+    content: &ContentFingerprint,
+) -> bool {
+    let changed = file.metadata().ok().as_ref().and_then(ctime_at);
+    continuity::can_be_the_one_seen(continuity::born(file), changed, seen, content)
 }
 
 /// How many names (hard links) a file has; `None` without that notion.
@@ -1273,9 +1282,16 @@ pub struct FileSource {
     /// Paths of renamed files whose handed-back range has just begun to fail,
     /// and is tried again here ([`Self::take_failing_rereads`]).
     failing_rereads: Vec<String>,
-    /// Where [`Self::recognise`] resumed a file, by its path: what is below is
-    /// archived under the path the file had before.
+    /// Where [`Self::recognise`], or an earlier start, resumed a file, by its
+    /// path: what is below is archived under the path the file had before. It is
+    /// not where the file is read from.
     resumed: HashMap<String, ProgressMarker>,
+    /// The inodes of files, by path, that have a position of their own and are
+    /// looked at once more for what is archived under another path
+    /// ([`Self::look_again_at`]).
+    looked_at_again: HashMap<String, u64>,
+    /// How many files a start has hashed ([`prove_copy`]).
+    hashed: usize,
     /// Files a delete must wait for ([`missing`]).
     missing: missing::MissingRanges,
     /// How long a file that was renamed or removed is looked at after it last
@@ -1596,6 +1612,15 @@ impl CommittedFile {
                 is_the_one_read(&file, path, &self.path, self.ctime, content)
             })
     }
+
+    /// The same without a word ([`can_be_the_one_read`]).
+    fn can_be_at(&self, path: &str) -> bool {
+        let file = continuity::open_regular(Path::new(path)).ok();
+        let content = self.archived.content.as_ref();
+        file.zip(content).is_some_and(|(file, content)| {
+            self.archived.proves(&file) && can_be_the_one_read(&file, self.ctime, content)
+        })
+    }
 }
 
 /// How many files with no seed of their own [`FileSource::wanted_rows`] tells
@@ -1698,6 +1723,9 @@ struct Unnamed {
     dev: u64,
     inode: u64,
     len: u64,
+    /// Its path's cursor does name it: only what is archived of it under
+    /// another path is looked for ([`FileSource::look_again_at`]).
+    again: bool,
 }
 
 /// The rows [`FileSource::recognise_rotated`] tries to prove the file
@@ -1783,6 +1811,30 @@ fn copied_rows<'r>(
                 .is_some_and(|content| content.matches_head(head))
             && !row.archived.proves_at(Path::new(&row.path))
     })
+}
+
+/// The rows that `file`, which starts with `head`, is hashed to prove. For one
+/// with a position of its own ([`FileSource::look_again_at`]) that can be a row
+/// of the file itself, renamed since: the same tests as for any renamed file
+/// ([`rotated_rows`], [`CommittedFile::is_now_at`]), and then every byte below
+/// the row's end like those of a copy. The rows of its own path say nothing
+/// about another one. Of several, the one that ends first.
+fn rows_to_prove<'r>(
+    alike: impl Iterator<Item = &'r CommittedFile>,
+    file: &'r Unnamed,
+    head: &'r [u8],
+) -> Vec<&'r CommittedFile> {
+    let alike: Vec<&CommittedFile> = alike.collect();
+    if file.again {
+        let renamed = rotated_rows(alike.iter().copied(), file.dev, file.inode)
+            .filter(|row| row.path != file.path && row.archived.end_byte > 0)
+            .filter(|row| row.prefix.is_some() && row.can_be_at(&file.path))
+            .min_by_key(|row| row.archived.end_byte);
+        if let Some(row) = renamed {
+            return vec![row];
+        }
+    }
+    copied_rows(alike, &file.path, file.inode, file.len, head).collect()
 }
 
 /// What [`prove_copy`] holds a file to: one committed row of another file.
@@ -2017,6 +2069,8 @@ impl FileSource {
             refused_rereads: Vec::new(),
             failing_rereads: Vec::new(),
             resumed: HashMap::new(),
+            looked_at_again: HashMap::new(),
+            hashed: 0,
             missing: Default::default(),
             linger: rotated::LINGER,
             left_for_listed: std::collections::HashSet::new(),
@@ -2173,9 +2227,59 @@ impl FileSource {
                     dev,
                     inode,
                     len,
+                    again: false,
                 })
             })
             .collect()
+    }
+
+    /// Look at the files `asked` (paths and inodes) as at those no seed names
+    /// ([`Self::unnamed_files`]), though theirs does: a batch of each failed and
+    /// begins below everything that is archived under its path. An earlier start
+    /// may have recognised the file, resumed it above that byte, and stopped
+    /// before it closed the row of the batch. Only that start knew it, so this
+    /// one finds it out again. The position of the file stays as it is. What is
+    /// found is only where the bytes below it are archived
+    /// ([`Self::note_resumed`]). Called once every path has its own seed.
+    pub fn look_again_at(&mut self, asked: impl IntoIterator<Item = (String, u64)>) {
+        if self.delete_after_commit {
+            return;
+        }
+        self.looked_at_again = asked
+            .into_iter()
+            .filter(|(path, inode)| {
+                let cursor = self.cursors.get(path);
+                let seen = cursor.and_then(|cursor| cursor.seen.as_ref());
+                seen.and_then(|seen| seen.inode) == Some(*inode)
+            })
+            .collect();
+    }
+
+    /// How many files were hashed to compare them with what is archived under
+    /// other paths.
+    pub fn files_hashed(&self) -> usize {
+        self.hashed
+    }
+
+    /// [`Self::unnamed_files`], and after them the files of
+    /// [`Self::look_again_at`] that are still at their paths and were not
+    /// compared yet. Of two files that hold the same bytes, the new one is so
+    /// the first to be resumed.
+    fn files_to_compare(&self) -> Vec<Unnamed> {
+        let mut files = self.unnamed_files();
+        let again = self.looked_at_again.iter();
+        files.extend(again.filter_map(|(path, asked)| {
+            let md = std::fs::metadata(path).ok().filter(|md| md.is_file())?;
+            let (dev, inode) = dev_ino(&md)?;
+            (inode == *asked).then(|| Unnamed {
+                path: path.clone(),
+                dev,
+                inode,
+                len: md.len(),
+                again: true,
+            })
+        }));
+        files
     }
 
     /// The committed rows [`Self::recognise`] needs, once every path has its
@@ -2191,7 +2295,7 @@ impl FileSource {
         if self.cursors.is_empty() {
             return None;
         }
-        let mut files = self.unnamed_files();
+        let mut files = self.files_to_compare();
         files.retain(|file| file.len > 0);
         if files.is_empty() {
             return None;
@@ -2343,6 +2447,7 @@ impl FileSource {
             dev,
             inode,
             len,
+            ..
         } in unseeded
         {
             if len == 0 {
@@ -2488,25 +2593,25 @@ impl FileSource {
         let mut recognised = Vec::new();
         let mut undecided = std::collections::HashSet::new();
         let by_head = ByHead::of(committed);
-        for Unnamed {
-            path, inode, len, ..
-        } in self.unnamed_files()
-        {
-            let decided = |left: &std::collections::HashSet<String>| !left.contains(&path);
-            if len == 0 || wanted.left.as_ref().is_some_and(decided) {
+        for unnamed in self.files_to_compare() {
+            let decided = |left: &std::collections::HashSet<String>| !left.contains(&unnamed.path);
+            if unnamed.len == 0 || wanted.left.as_ref().is_some_and(decided) {
                 continue;
             }
-            let Some((file, head)) = first_page(&path) else {
+            let Some((file, head)) = first_page(&unnamed.path) else {
                 continue;
             };
-            if !wanted.has_all_starting_like(&head) {
-                undecided.insert(path);
+            let has_all = wanted.has_all_starting_like(&head)
+                && (!unnamed.again || wanted.has_all_of_inode(unnamed.inode));
+            if !has_all {
+                undecided.insert(unnamed.path);
                 continue;
             }
             let alike = by_head.starting(&head).into_iter().map(|n| &committed[n]);
-            let alike: Vec<&CommittedFile> = copied_rows(alike, &path, inode, len, &head).collect();
+            let alike = rows_to_prove(alike, &unnamed, &head);
+            let (path, inode, again) = (&unnamed.path, unnamed.inode, unnamed.again);
             let [row] = alike.as_slice() else {
-                if alike.len() > 1 {
+                if alike.len() > 1 && !again {
                     tracing::info!(
                         path = %path,
                         candidates = alike.len(),
@@ -2522,21 +2627,64 @@ impl FileSource {
                 continue;
             };
             let end = of.end;
+            // Each of these is hashed once, whatever comes of it.
+            self.looked_at_again.remove(path);
+            self.hashed += 1;
             let (proving, known) = (path.clone(), rows.of(row));
             let proving = move || prove_copy(&file, &of, known, &proving);
             let Ok(Some(copy)) = tokio::task::spawn_blocking(proving).await else {
                 tracing::debug!(
                     path = %path,
                     from_path = %row.path,
+                    again,
                     "{path} starts like the file archived under {} but is not proven to hold \
-                     its first {end} bytes; it is read from byte 0",
+                     its first {end} bytes; they are read under its own name",
                     row.path
                 );
                 continue;
             };
+            if again {
+                self.note_archived_elsewhere(path, inode, row, copy);
+                continue;
+            }
             recognised.extend(self.resume_copy(path.clone(), inode, row, copy));
         }
         (recognised, undecided)
+    }
+
+    /// The file `inode` at `path`, which has a position of its own, holds what
+    /// was read up to the end of `row` under another path, and so much of that is
+    /// archived. That is noted, and the position stays: a start resumed the file
+    /// there before.
+    fn note_archived_elsewhere(
+        &mut self,
+        path: &str,
+        inode: u64,
+        row: &CommittedFile,
+        copy: ProvenCopy,
+    ) {
+        let Archived { end, digest, .. } = copy.archived;
+        let Some(digest) = digest else {
+            return;
+        };
+        let at = ArchivedEnd {
+            inode: Some(inode),
+            end_byte: end,
+            content: row.archived.content.clone(),
+            tail: copy.tail,
+        };
+        self.note_resumed(path, at, row, Some(digest), copy.ctime);
+        tracing::info!(
+            path,
+            from_path = %row.path,
+            inode,
+            archived_bytes = end,
+            "the first {end} bytes of {path} are archived under {} (every byte hashes to the \
+             digests that its committed rows recorded). An earlier start went on above them and \
+             stopped before it closed the row of a failed batch that begins below; they are not \
+             archived again",
+            row.path
+        );
     }
 
     /// Resume the file `inode` at `path`, a proven copy of what was read up to
@@ -8212,6 +8360,8 @@ mod replaced_tests;
 #[cfg(all(test, unix))]
 mod reused_tests;
 mod same_bytes;
+#[cfg(all(test, unix))]
+mod seen_again_tests;
 
 #[cfg(test)]
 mod tests {

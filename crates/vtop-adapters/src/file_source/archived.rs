@@ -66,6 +66,8 @@ pub struct LedgerRows {
     /// The place of each row that proves a content a file held before, among
     /// the rows of its path, by its batch.
     proving: HashMap<String, Option<usize>>,
+    /// How many files are hashed for them, and how many bytes, at most.
+    to_hash: (usize, u64),
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +82,21 @@ impl LedgerRows {
     /// The paths to read the rows of. Without one there is nothing to read.
     pub fn paths(&self) -> Vec<String> {
         self.of.keys().cloned().collect()
+    }
+
+    /// What to say before the files are hashed, if that is more than `above`
+    /// bytes: a start reads nothing new meanwhile, and one that is silent for
+    /// minutes looks like one that hangs.
+    pub fn long_work(&self, above: u64) -> Option<String> {
+        let (files, bytes) = self.to_hash;
+        (bytes > above).then(|| {
+            format!(
+                "comparing up to {files} file(s), {bytes} bytes in all, with what is archived \
+                 under other names: every byte is read once. The engine reads nothing new until \
+                 that is done, and an orderly stop waits for it. Do not kill the engine for it: \
+                 the next start would begin again. Nothing is lost by that"
+            )
+        })
     }
 
     /// Take the row of `batch_id`, of a file at `path`, if it can be of one
@@ -280,14 +297,25 @@ impl<'r> ByHead<'r> {
 impl WantedRows {
     /// The files whose rows [`FileSource::recognise`] needs.
     pub fn ledger_rows(&self, fs: &FileSource) -> LedgerRows {
-        fs.ledger_rows_of(&self.kept)
+        // Hashed only if one row is like it, and not when it is decided.
+        fs.ledger_rows_of(&self.kept, |file, alike| match alike {
+            [row] if self.left.as_ref().is_none_or(|left| left.contains(file)) => {
+                row.archived.end_byte
+            }
+            _ => 0,
+        })
     }
 }
 
 impl WantedContents {
     /// The files whose rows [`FileSource::recognise_replaced`] needs.
     pub fn ledger_rows(&self, fs: &FileSource) -> LedgerRows {
-        let mut rows = fs.ledger_rows_of(self.kept.iter().map(|content| &content.row));
+        // The one that ends last is tried first.
+        let mut rows =
+            fs.ledger_rows_of(self.kept.iter().map(|content| &content.row), |_, alike| {
+                let ends = alike.iter().map(|row| row.archived.end_byte);
+                ends.max().unwrap_or(0)
+            });
         rows.prove_by(&self.kept);
         rows
     }
@@ -303,17 +331,26 @@ impl LedgerRows {
 impl FileSource {
     /// The files, without their rows, that a file no seed names can be a copy
     /// of by one of `rows`. A file that comes or changes later has none, and is
-    /// read from its start.
-    fn ledger_rows_of<'r>(&self, rows: impl IntoIterator<Item = &'r CommittedFile>) -> LedgerRows {
+    /// read from its start. `hashes` says how much of the file at a path is
+    /// hashed when these rows are like it.
+    fn ledger_rows_of<'r>(
+        &self,
+        rows: impl IntoIterator<Item = &'r CommittedFile>,
+        hashes: impl Fn(&str, &[&CommittedFile]) -> u64,
+    ) -> LedgerRows {
         let rows: Vec<&CommittedFile> = rows.into_iter().collect();
         let by_head = ByHead::of(rows.iter().copied());
         let mut known = LedgerRows::default();
-        for file in self.unnamed_files() {
+        for file in self.files_to_compare() {
             let Some((_, head)) = first_page(&file.path) else {
                 continue;
             };
             let alike = by_head.starting(&head).into_iter().map(|n| rows[n]);
-            for row in copied_rows(alike, &file.path, file.inode, file.len, &head) {
+            let alike = rows_to_prove(alike, &file, &head);
+            let bytes = hashes(&file.path, &alike);
+            known.to_hash.0 += usize::from(bytes > 0);
+            known.to_hash.1 = known.to_hash.1.saturating_add(bytes);
+            for row in alike {
                 known.add_file(row);
             }
         }

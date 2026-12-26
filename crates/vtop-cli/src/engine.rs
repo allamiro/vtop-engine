@@ -8331,6 +8331,12 @@ impl Engine {
             // is there that no seed names, and only the rows that can be one of
             // those files are kept (#736). If a file changed since they were
             // picked, once more, for every row.
+            //
+            // And once more for a file that an earlier start resumed so, when
+            // a failed row of it is still open below that byte.
+            let looks = Instant::now();
+            let again = begun_below(self.store.as_ref()).await?;
+            fs.look_again_at(again);
             let mut wanted = fs.wanted_rows();
             while let Some(mut picked) = wanted {
                 self.store
@@ -8341,6 +8347,7 @@ impl Engine {
                     .await?;
                 let mut rows = picked.ledger_rows(fs);
                 read_ledger_rows(self.store.as_ref(), &mut rows).await?;
+                say_long_work(&rows);
                 (_, wanted) = fs.recognise(&picked, &rows).await;
             }
             // A copy whose original has archived new content since: the row
@@ -8359,7 +8366,19 @@ impl Engine {
                     .await?;
                 let mut rows = wanted.ledger_rows(fs);
                 read_ledger_rows(self.store.as_ref(), &mut rows).await?;
+                say_long_work(&rows);
                 fs.recognise_replaced(wanted, &rows).await;
+            }
+            if looks.elapsed() >= LONG_LOOK {
+                tracing::info!(
+                    event = "recognition_took_long",
+                    seconds = looks.elapsed().as_secs(),
+                    files_hashed = fs.files_hashed(),
+                    "it took {} s to compare files with what is archived under other names; {} \
+                     were hashed. The start goes on",
+                    looks.elapsed().as_secs(),
+                    fs.files_hashed()
+                );
             }
         }
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
@@ -9882,6 +9901,51 @@ fn count_superseded(rec: &BatchRecord) {
             .with_label_values(&[tenant, rec.source_type.as_str(), format, state])
             .inc();
     }
+}
+
+/// How long the files may be compared with what is archived under other names
+/// before a start says how long it took.
+const LONG_LOOK: Duration = Duration::from_secs(10);
+
+/// How many bytes are hashed for that without a word before.
+const MUCH_TO_HASH: u64 = 1 << 30;
+
+fn say_long_work(rows: &LedgerRows) {
+    if let Some(text) = rows.long_work(MUCH_TO_HASH) {
+        tracing::info!(event = "recognition_hashes_much", "{text}");
+    }
+}
+
+/// The files, by path and inode, with an open row that begins below every byte
+/// that is archived under their own path. An earlier start may have resumed such
+/// a file above that row, because what is below is archived under another path
+/// (`FileSource::look_again_at`). One question to the ledger a file.
+async fn begun_below(store: &dyn StateStore) -> Result<Vec<(String, u64)>, VtopError> {
+    let mut lowest: HashMap<(String, u64), u64> = HashMap::new();
+    for row in store.list_incomplete_batches_of(SourceType::File).await? {
+        let ProgressMarker::File {
+            path,
+            inode: Some(inode),
+            start_byte,
+            ..
+        } = row.progress_start
+        else {
+            continue;
+        };
+        let start = lowest.entry((path, inode)).or_insert(start_byte);
+        *start = start_byte.min(*start);
+    }
+    let mut files = Vec::new();
+    for ((path, inode), start) in lowest {
+        let below = 0..start.saturating_add(1);
+        let committed = store
+            .committed_over(SourceType::File, &path, inode, below)
+            .await?;
+        if committed.over.is_empty() && !committed.newest.is_empty() {
+            files.push((path, inode));
+        }
+    }
+    Ok(files)
 }
 
 /// Read the rows of the files that `rows` asks for.
@@ -15573,6 +15637,8 @@ mod tests {
         /// The rows that were asked for, and how long such a question takes
         /// before it fails, while it does.
         asked: std::sync::Mutex<Vec<String>>,
+        /// Of how many files the archived ranges were asked for.
+        overs: std::sync::atomic::AtomicUsize,
         hangs: std::sync::Mutex<Option<Duration>>,
         /// Rows that another engine claimed: their writes are refused as the
         /// real store refuses them.
@@ -15605,6 +15671,7 @@ mod tests {
                 paths_read: Default::default(),
                 after_second: Default::default(),
                 asked: Default::default(),
+                overs: Default::default(),
                 hangs: Default::default(),
                 claimed: Default::default(),
                 at_claim: Default::default(),
@@ -15700,6 +15767,8 @@ mod tests {
             inode: u64,
             range: std::ops::Range<u64>,
         ) -> Result<vtop_state::CommittedOver, VtopError> {
+            self.overs
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner
                 .committed_over(source_type, path, inode, range)
                 .await
