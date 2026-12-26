@@ -1275,9 +1275,10 @@ impl StateStore for SqliteStateStore {
     ) -> Result<Vec<HeldByAnother>, VtopError> {
         let now = crate::store::normalize_rfc3339_utc("now", now)?;
         let rows = sqlx::query(
-            "SELECT owner, COUNT(*) AS batches, MAX(lease_expires_at) AS lease_until \
-             FROM batches WHERE state NOT IN (?1, ?2) \
-             AND owner <> ?3 AND lease_expires_at > ?4 GROUP BY owner ORDER BY owner",
+            "SELECT owner, source_type, COUNT(*) AS batches, \
+             MAX(lease_expires_at) AS lease_until FROM batches WHERE state NOT IN (?1, ?2) \
+             AND owner <> ?3 AND lease_expires_at > ?4 \
+             GROUP BY owner, source_type ORDER BY owner, source_type",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(BatchState::Superseded.as_str())
@@ -1288,6 +1289,7 @@ impl StateStore for SqliteStateStore {
         .map_err(map_sqlx)?;
         let held = rows.into_iter().map(|row| HeldByAnother {
             owner: row.get("owner"),
+            source_type: row.get("source_type"),
             batches: row.get::<i64, _>("batches").unsigned_abs(),
             lease_until: row.get("lease_until"),
         });
@@ -3157,6 +3159,15 @@ mod tests {
             .await
             .unwrap();
         test_battery::every_read_path_returns_whole_rows(&store).await;
+    }
+
+    #[tokio::test]
+    async fn sqlite_counts_a_held_row_of_a_later_source_type() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        test_battery::seed_a_held_row(&store).await;
+        let later = test_battery::A_LATER_SOURCE_TYPE;
+        sqlx::raw_sql(later).execute(&store.pool).await.unwrap();
+        test_battery::a_held_row_of_a_later_source_type_is_counted(&store).await;
     }
 
     /// A value this build does not know - written by a newer release - reads

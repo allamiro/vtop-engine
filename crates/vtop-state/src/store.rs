@@ -464,14 +464,14 @@ pub trait StateStore: Send + Sync {
 
     /// What [`StateStore::claim_incomplete_batches`] leaves to other engine
     /// names at `now`: the open batches whose lease has not run out, one entry
-    /// for each owner, in the order of their names.
+    /// for each owner and source type, in the order of their names.
     async fn batches_held_by_others(
         &self,
         owner: &str,
         now: &str,
     ) -> Result<Vec<HeldByAnother>, VtopError> {
         let now = crate::store::normalize_rfc3339_utc("now", now)?;
-        let mut held = std::collections::BTreeMap::<String, HeldByAnother>::new();
+        let mut held = std::collections::BTreeMap::<(String, &str), HeldByAnother>::new();
         for row in self.list_incomplete_batches().await? {
             let (Some(holder), Some(until)) = (row.owner, row.lease_expires_at) else {
                 continue;
@@ -479,8 +479,10 @@ pub trait StateStore: Send + Sync {
             if holder == owner || until <= now {
                 continue;
             }
-            let entry = held.entry(holder.clone()).or_insert(HeldByAnother {
+            let key = (holder.clone(), row.source_type.as_str());
+            let entry = held.entry(key).or_insert(HeldByAnother {
                 owner: holder,
+                source_type: row.source_type.as_str().to_owned(),
                 batches: 0,
                 lease_until: String::new(),
             });

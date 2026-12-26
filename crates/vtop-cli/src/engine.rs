@@ -4728,6 +4728,22 @@ impl Engine {
         Vec::new()
     }
 
+    /// The Kafka topics of `source_type` that this engine has read and that the
+    /// brokers do not list. Empty for a file or spool.
+    pub fn topics_not_listed(&mut self, source_type: &SourceType) -> Vec<String> {
+        #[cfg(feature = "kafka")]
+        if let Some(kafka) = self
+            .adapters
+            .get_mut(source_type)
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<KafkaSource>())
+        {
+            return kafka.topics_not_listed();
+        }
+        #[cfg(not(feature = "kafka"))]
+        let _ = source_type;
+        Vec::new()
+    }
+
     /// How many files or spools held more than the last read of them took in
     /// (`max_records`, `max_bytes`), after [`Self::process_once`]: it reads
     /// each once, so the rest is for the next run. 0 for Kafka, whose poll
@@ -7075,16 +7091,17 @@ impl Engine {
     async fn warn_of_rows_held_by_others(
         &self,
         now: chrono::DateTime<Utc>,
-    ) -> Result<(), VtopError> {
+    ) -> Result<Vec<vtop_state::HeldByAnother>, VtopError> {
         let name = &self.config.engine.name;
         let held = self
             .store
             .batches_held_by_others(name, &now.to_rfc3339())
             .await?;
-        for held in held {
+        for held in &held {
             tracing::warn!(
                 engine = %name,
                 other_engine = %held.owner,
+                source_type = %held.source_type,
                 batches = held.batches,
                 lease_until = %held.lease_until,
                 "recovery left open batches to another engine name, whose lease has not run out. \
@@ -7093,7 +7110,7 @@ impl Engine {
                  their source ranges may be missing from the archive, so keep rotated files"
             );
         }
-        Ok(())
+        Ok(held)
     }
 
     /// Recovery scan run at startup. Seeds adapters from committed batches and
@@ -7107,8 +7124,9 @@ impl Engine {
         self.row_stamps
             .check(self.store.as_ref(), (self.seal_clock)(), &self.key_notices)
             .await?;
+        let mut summary = RecoverySummary::default();
         // Seed file/syslog/Kafka committed positions from the ledger.
-        self.seed_committed_offsets().await?;
+        self.seed_committed_offsets(&mut summary).await?;
 
         // CLAIM, not list (#93): only batches this engine owns, never owned, or
         // whose previous owner's lease has expired. Recovery on a shared store
@@ -7123,8 +7141,7 @@ impl Engine {
             )
             .await?;
         recovery_span.record("rows", incomplete.len());
-        self.warn_of_rows_held_by_others(now).await?;
-        let mut summary = RecoverySummary::default();
+        summary.held_by_others = self.warn_of_rows_held_by_others(now).await?;
         // Rewinds are COLLECTED, not applied row by row. Each call to
         // `replay_from_marker` overwrites the adapter's read position, so with
         // several incomplete ranges for one source the last row visited used to
@@ -7198,6 +7215,7 @@ impl Engine {
                         );
                         rewinds.hold(&rec.progress_start);
                         summary.still_pending += 1;
+                        summary.newer_release.push(rec.source_type.clone());
                         spans::decide(&row, "held_unsupported_version");
                         continue;
                     }
@@ -7230,6 +7248,7 @@ impl Engine {
                             self.report_lost_decision(&rec, BatchState::Failed, &e);
                             rewinds.hold(&rec.progress_start);
                             summary.still_pending += 1;
+                            summary.undecided.push(rec.source_type.clone());
                             spans::decide_error(&row, "held_ledger_write_failed");
                             continue;
                         }
@@ -7245,6 +7264,7 @@ impl Engine {
                             self.report_lost_decision(&rec, BatchState::ReplayRequired, &e);
                             rewinds.hold(&rec.progress_start);
                             summary.still_pending += 1;
+                            summary.undecided.push(rec.source_type.clone());
                             spans::decide_error(&row, "held_ledger_write_failed");
                             continue;
                         }
@@ -7362,6 +7382,7 @@ impl Engine {
                         self.report_lost_decision(&rec, BatchState::Failed, &e);
                         rewinds.hold(&rec.progress_start);
                         summary.still_pending += 1;
+                        summary.undecided.push(rec.source_type.clone());
                         spans::decide_error(&row, "held_ledger_write_failed");
                         continue;
                     }
@@ -7377,6 +7398,7 @@ impl Engine {
                         self.report_lost_decision(&rec, BatchState::ReplayRequired, &e);
                         rewinds.hold(&rec.progress_start);
                         summary.still_pending += 1;
+                        summary.undecided.push(rec.source_type.clone());
                         spans::decide_error(&row, "held_ledger_write_failed");
                         continue;
                     }
@@ -8134,7 +8156,10 @@ impl Engine {
         Ok(())
     }
 
-    async fn seed_committed_offsets(&mut self) -> Result<(), VtopError> {
+    async fn seed_committed_offsets(
+        &mut self,
+        summary: &mut RecoverySummary,
+    ) -> Result<(), VtopError> {
         // The per-path cursor is computed IN THE STORE. This runs at every
         // startup and the ledger grows without bound, so materialising every
         // row here made recovery memory scale with history (#77).
@@ -8241,9 +8266,14 @@ impl Engine {
                 let current = |topic: &str| k.topic_id_of(topic);
                 for topic in recreated_topics(&committed, &cfg.consumer_group, current) {
                     topic.report();
+                    if !topic.skipped.is_empty() {
+                        summary.recreated_topics.push(topic.topic);
+                    }
                 }
             }
         }
+        #[cfg(not(feature = "kafka"))]
+        let _ = summary;
         warn_of_disagreements(&disagreements);
         Ok(())
     }
@@ -9841,6 +9871,75 @@ pub(crate) fn ranges_unfinished_note(ranges: usize) -> String {
     )
 }
 
+/// What `process-once` says when the ledger did not take recovery's decision to
+/// read failed ranges again. Like [`files_left_note`], it does not quote the
+/// line that ends a drain.
+pub(crate) fn ranges_undecided_note(ranges: usize) -> String {
+    format!(
+        "{ranges} range(s) that failed earlier may be missing from the archive: the ledger did \
+         not take the decision to read them again. Do not delete their source, rotated files \
+         included. The log says which and why: look for \"could not record the replay decision\" \
+         at ERROR. Run process-once again when the ledger takes writes"
+    )
+}
+
+/// What `process-once` says when recovery left open batches to another engine
+/// name. Like [`files_left_note`], it does not quote the line that ends a
+/// drain.
+pub(crate) fn held_by_others_note(held: &[vtop_state::HeldByAnother]) -> String {
+    let batches: u64 = held.iter().map(|held| held.batches).sum();
+    let names = held.iter();
+    let names = names.map(|held| format!("{} (until {})", held.owner, held.lease_until));
+    format!(
+        "{batches} batch(es) that are not committed belong to another engine name, and this run \
+         left them alone: {}. Their ranges may be missing from the archive. Do not delete their \
+         source, rotated files included. If that engine is gone, run process-once again after \
+         that time. If it still runs, stop one of the two: a ledger is for one engine",
+        first_named(&names.collect::<Vec<_>>())
+    )
+}
+
+/// What `process-once` says when recovery left VERIFIED batches to the newer
+/// release that wrote them. Like [`files_left_note`], it does not quote the
+/// line that ends a drain.
+pub(crate) fn newer_release_note(batches: usize) -> String {
+    format!(
+        "{batches} batch(es) of a newer release are not committed: this release cannot read their \
+         manifests, so it could not check them again. Do not delete their source, rotated files \
+         included. The log says which: look for \"a newer release wrote it\" at WARN. Run \
+         process-once again. If it says the same, upgrade first"
+    )
+}
+
+/// What `process-once` says when records of recreated topics were skipped. A
+/// further run does not read them, so this stands beside the line that ends a
+/// drain, as [`open_lines_note`] does.
+pub(crate) fn recreated_topics_note(topics: &[String]) -> String {
+    format!(
+        "records of {} Kafka topic(s) are probably missing from the archive: {}. The topics were \
+         deleted and recreated, and an earlier release did not read them from their beginning. \
+         The log says which offsets. Do not delete the topics: they can still hold these records, \
+         and no run of this engine reads them. Read them once with a second engine, see \
+         VtopKafkaTopicRecreated in the runbooks. This line stays after that",
+        topics.len(),
+        vtop_adapters::open_lines::name(topics)
+    )
+}
+
+/// What `process-once` says when the brokers do not list topics it has read.
+/// A topic that was deleted stays away, so this stands beside the line
+/// that ends a drain, as [`open_lines_note`] does.
+pub(crate) fn topics_not_listed_note(topics: &[String]) -> String {
+    format!(
+        "the brokers do not list {} Kafka topic(s) that this engine has read, so nothing was read \
+         of them: {}. If they still exist, do not delete them: allow the engine's principal to \
+         describe and read them, and run process-once again. If they were deleted, what was not \
+         archived before that is lost, and no run changes it; topic_exclude_regex ends this line",
+        topics.len(),
+        vtop_adapters::open_lines::name(topics)
+    )
+}
+
 /// How many partitions [`partitions_waiting_note`], [`transactions_open_note`]
 /// and [`transactions_unknown_note`] name.
 const MAX_WAITING_NAMED: usize = 20;
@@ -10039,6 +10138,66 @@ pub struct RecoverySummary {
     /// logged at ERROR and is in `still_pending` too, with ranges that only
     /// wait.
     pub not_handed_back: Vec<SourceType>,
+    /// The source type of each range that failed earlier and was not handed
+    /// back, because the ledger did not take that decision. Each is in
+    /// `still_pending` too.
+    pub undecided: Vec<SourceType>,
+    /// Open batches that were left alone because another engine name holds
+    /// them. In none of the counts.
+    pub held_by_others: Vec<vtop_state::HeldByAnother>,
+    /// The source type of each VERIFIED batch that waits for the newer release
+    /// that wrote it. Each is in `still_pending` too.
+    pub newer_release: Vec<SourceType>,
+    /// Kafka topics that were recreated and that an earlier release did not
+    /// read from their beginning.
+    pub recreated_topics: Vec<String>,
+}
+
+impl RecoverySummary {
+    /// The part of it that is about sources of `source_type`.
+    pub(crate) fn left_of(&self, source_type: &SourceType) -> LeftByRecovery {
+        let count = |of: &[SourceType]| of.iter().filter(|of| *of == source_type).count();
+        let others = self.held_by_others.iter();
+        let others = others.filter(|held| held.source_type == source_type.as_str());
+        LeftByRecovery {
+            not_handed_back: count(&self.not_handed_back),
+            undecided: count(&self.undecided),
+            held_by_others: others.cloned().collect(),
+            newer_release: count(&self.newer_release),
+        }
+    }
+}
+
+/// What recovery left of one source type for a later run.
+pub(crate) struct LeftByRecovery {
+    pub(crate) not_handed_back: usize,
+    pub(crate) undecided: usize,
+    pub(crate) held_by_others: Vec<vtop_state::HeldByAnother>,
+    pub(crate) newer_release: usize,
+}
+
+impl LeftByRecovery {
+    pub(crate) fn of_other_engines(&self) -> u64 {
+        self.held_by_others.iter().map(|held| held.batches).sum()
+    }
+
+    /// The notes of `process-once` on it.
+    pub(crate) fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.not_handed_back > 0 {
+            notes.push(ranges_not_handed_back_note(self.not_handed_back));
+        }
+        if self.undecided > 0 {
+            notes.push(ranges_undecided_note(self.undecided));
+        }
+        if !self.held_by_others.is_empty() {
+            notes.push(held_by_others_note(&self.held_by_others));
+        }
+        if self.newer_release > 0 {
+            notes.push(newer_release_note(self.newer_release));
+        }
+        notes
+    }
 }
 
 #[cfg(test)]
@@ -14088,6 +14247,16 @@ mod tests {
         assert!(recreated_topics(&ledger, "another", current).is_empty());
     }
 
+    /// It stands beside the line that ends a drain, and the topic can hold the
+    /// only copy.
+    #[test]
+    fn the_note_on_recreated_topics_says_not_to_delete_them() {
+        let note = recreated_topics_note(&["orders".to_owned()]);
+        assert!(note.contains(": orders. "), "{note}");
+        assert!(note.contains("Do not delete the topics"), "{note}");
+        assert!(note.contains("with a second engine"), "{note}");
+    }
+
     /// Every committed file batch as (inode, start byte, end byte, records).
     async fn committed_file_ranges(engine: &Engine) -> Vec<(Option<u64>, u64, u64, Option<i64>)> {
         let mut got: Vec<_> = engine
@@ -17057,6 +17226,12 @@ mod tests {
             let names: Vec<String> = (0..n).map(|p| format!("t[{p}]")).collect();
             partitions_waiting_note(&names)
         };
+        let held = |owner: &str, batches| vtop_state::HeldByAnother {
+            owner: owner.into(),
+            source_type: "file".into(),
+            batches,
+            lease_until: "2026-01-01T00:00:00Z".into(),
+        };
         for note in [
             files_left_note(7),
             files_left_behind_note(7),
@@ -17069,6 +17244,9 @@ mod tests {
             transactions_unknown_note(&["t[0]"; 7].map(str::to_owned)),
             sources_read_in_part_note(7),
             batches_not_committed_note(7),
+            newer_release_note(7),
+            ranges_undecided_note(7),
+            held_by_others_note(&[held("a", 4), held("b", 3)]),
         ] {
             assert!(note.starts_with("7 "), "{note}");
             assert!(!note.contains("no records available"), "{note}");
@@ -17360,15 +17538,19 @@ mod tests {
                 .await
                 .unwrap();
             let (logs, guard) = CapturedLogs::start();
-            engine.recover().await.unwrap();
+            let summary = engine.recover().await.unwrap();
             drop(guard);
             let case = format!("{name}, {crashed_days_ago} days ago");
+            let of_others = |of: SourceType| summary.left_of(&of).of_other_engines();
+            assert_eq!(of_others(SourceType::File), u64::from(!silent), "{case}");
+            assert_eq!(of_others(SourceType::Kafka), 0, "{case}");
             if silent {
                 assert!(!logs.lines().iter().any(|l| l.contains(said)), "{case}");
                 continue;
             }
             let line = logs.line(said);
-            for part in ["other_engine=before", "batches=1", until.as_str()] {
+            let file = "source_type=file";
+            for part in ["other_engine=before", file, "batches=1", until.as_str()] {
                 assert!(line.contains(part), "{case}: no {part} in {line}");
             }
         }
@@ -20483,6 +20665,9 @@ mod tests {
             summary.still_pending, 2,
             "{case}: A (no decision) and B (held back): {summary:?}"
         );
+        // `process-once` names A.
+        let notes = summary.left_of(&SourceType::File).notes();
+        assert_eq!(notes, [ranges_undecided_note(1)], "{case}");
         drop(second);
 
         // Restart 2: the store answers. A's decision lands, A is re-read.
@@ -22499,6 +22684,11 @@ mod tests {
             Verified,
             "{summary:?}"
         );
+        // `process-once` says so, for this source only.
+        let notes = summary.left_of(&SourceType::File).notes();
+        assert_eq!(notes, [newer_release_note(1)]);
+        let notes = summary.left_of(&SourceType::Kafka).notes();
+        assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(row_at(&second, 7).await.state, Verified, "{summary:?}");
         assert_eq!(
             row_at(&second, 14).await.state,
@@ -22535,6 +22725,7 @@ mod tests {
             "{summary:?}"
         );
         assert_committed_without_a_gap("a newer release's A, restarted", &third, 21).await;
+        assert!(summary.newer_release.is_empty(), "{summary:?}");
     }
 
     fn reach_the_capture_probe() {

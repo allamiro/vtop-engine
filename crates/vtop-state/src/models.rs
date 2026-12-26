@@ -546,6 +546,9 @@ pub(crate) fn unreadable_row(batch_id: &str, error: &VtopError) -> VtopError {
 pub struct HeldByAnother {
     /// The `engine.name` of the holder.
     pub owner: String,
+    /// As the ledger has it: a newer release can have written a type that this
+    /// one does not know.
+    pub source_type: String,
     pub batches: u64,
     /// When the last of these leases runs out (RFC3339).
     pub lease_until: String,

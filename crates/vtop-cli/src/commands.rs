@@ -619,13 +619,13 @@ fn print_sources(
 /// was then, so that no reader takes a part for the whole: the batches that
 /// settled before the error are listed on stderr as text.
 ///
-/// `open_lines` are the files whose last line has no newline. They get a note
-/// too, but do not keep a drain from ending: no further run changes them.
+/// `beside` are notes too, but do not keep a drain from ending: no further run
+/// changes what they are about.
 fn process_once_output(
     source: &SourceKind,
     outcomes: &[crate::engine::BatchOutcome],
     notes: &[String],
-    open_lines: &[String],
+    beside: &[String],
     json: bool,
     failed: bool,
 ) -> Result<(String, String), VtopError> {
@@ -643,10 +643,8 @@ fn process_once_output(
         }
     }
     let drained = outcomes.is_empty() && notes.is_empty() && !failed;
-    let mut notes: String = notes.iter().map(|note| format!("{note}\n")).collect();
-    if !open_lines.is_empty() {
-        let _ = writeln!(notes, "{}", crate::engine::open_lines_note(open_lines));
-    }
+    let notes = notes.iter().chain(beside);
+    let notes: String = notes.map(|note| format!("{note}\n")).collect();
     if json && failed {
         return Ok((String::new(), text + &notes));
     }
@@ -745,18 +743,15 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             };
             // What this run knows it did not archive: files it could not go on
             // to, sources it could not read, ranges that failed earlier and
-            // that a source refused to give again or gave only in part, Kafka
-            // partitions whose start is not known yet or that an open
-            // transaction holds up, and batches that failed. Said after the batches, where it is not
-            // scrolled away by them, and as one event for whoever reads the
-            // log.
+            // that a source refused to give again or gave only in part, or that
+            // the ledger did not let it read again, open batches of another
+            // engine name or of a newer release, Kafka partitions whose start is
+            // not known yet or that an open transaction holds up, and batches
+            // that failed. Said after the batches, where it is not scrolled away
+            // by them, and as one event for whoever reads the log.
             let left = engine.files_left_for_next_run();
             let not_read = engine.sources_not_read();
-            let refused = recovered
-                .not_handed_back
-                .iter()
-                .filter(|of| **of == source_type)
-                .count();
+            let recovered_left = recovered.left_of(&source_type);
             let unfinished = engine.ranges_unfinished(&source_type);
             let waiting = engine.partitions_waiting(&source_type);
             // Asks the brokers, which a run that failed has just had trouble
@@ -786,9 +781,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             if in_part > 0 {
                 notes.push(crate::engine::sources_read_in_part_note(in_part));
             }
-            if refused > 0 {
-                notes.push(crate::engine::ranges_not_handed_back_note(refused));
-            }
+            notes.extend(recovered_left.notes());
             if unfinished > 0 {
                 notes.push(crate::engine::ranges_unfinished_note(unfinished));
             }
@@ -811,7 +804,10 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     sources_not_read = not_read,
                     sources_read_in_part = in_part,
                     files_left_behind = behind,
-                    ranges_not_handed_back = refused,
+                    ranges_not_handed_back = recovered_left.not_handed_back,
+                    ranges_undecided = recovered_left.undecided,
+                    batches_of_another_engine = recovered_left.of_other_engines(),
+                    batches_of_a_newer_release = recovered_left.newer_release,
                     ranges_unfinished = unfinished,
                     partitions_waiting = waiting.len(),
                     transactions_open = open.len(),
@@ -820,12 +816,24 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     "process-once did not archive everything it knows of"
                 );
             }
+            let mut beside = Vec::new();
             let open_lines = engine.open_lines(&source_type);
+            if !open_lines.is_empty() {
+                beside.push(crate::engine::open_lines_note(&open_lines));
+            }
+            let recreated = &recovered.recreated_topics;
+            if source_type == SourceType::Kafka && !recreated.is_empty() {
+                beside.push(crate::engine::recreated_topics_note(recreated));
+            }
+            let not_listed = engine.topics_not_listed(&source_type);
+            if !not_listed.is_empty() {
+                beside.push(crate::engine::topics_not_listed_note(&not_listed));
+            }
             let (stdout, stderr) = process_once_output(
                 source,
                 &outcomes,
                 &notes,
-                &open_lines,
+                &beside,
                 cli.json,
                 error.is_some(),
             )?;
@@ -1900,7 +1908,7 @@ mod tests {
         assert_eq!(output(&[], &[], true, false).0, "[]\n");
 
         // An open last line is said, and does not keep a drain going.
-        let open = ["a.csv (3 bytes)".to_string()];
+        let open = [crate::engine::open_lines_note(&["a.csv (3 bytes)".into()])];
         let output = |notes: &[String], json, failed| {
             process_once_output(&SourceKind::File, &[], notes, &open, json, failed).unwrap()
         };
