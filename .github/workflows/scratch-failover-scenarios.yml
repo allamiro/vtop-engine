@@ -1,0 +1,76 @@
+name: "scratch: proof"
+on:
+  push:
+    branches: ["scratch/failover-scenarios"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-failover-scenarios
+  cancel-in-progress: true
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 .github/workflows/kafka-failover-release.yml
+      - if: ${{ !cancelled() }}
+        run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 -x -P scripts/live-chaos/scenarios \
+            scripts/live-chaos/lib.sh scripts/live-chaos/run-all.sh scripts/live-chaos/scenarios/*.sh scripts/live-chaos/soak/*.sh
+      - if: ${{ !cancelled() }}
+        run: docker run --rm -v "$PWD:/code" -w /code bats/bats:1.13.0 docker/tests/ scripts/tests/
+      - if: ${{ !cancelled() }}
+        run: scripts/check-naming.sh
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CHAOS_PROFILE: debug
+      CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 3 }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq kafkacat
+      - id: build
+        run: cargo build -p vtop-node --bin vtop-node && cargo build -p vtop-cli --no-default-features --bin vtopctl
+      - name: as they are
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          failed=0
+          for n in 14 27 28 30 31 32 33; do
+            CHAOS_WORKDIR="$RUNNER_TEMP/plain/$n" bash scripts/live-chaos/scenarios/$n-*.sh || { echo "::error::$n failed"; failed=1; }
+          done
+          exit $failed
+      - name: with a hand-on
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          failed=0
+          for n in 27 28 30 31 32 33; do
+            FORCE_HAND_ON=1 CHAOS_WORKDIR="$RUNNER_TEMP/forced/$n" bash scripts/live-chaos/scenarios/$n-*.sh > out 2>&1 || { echo "::error::$n failed"; failed=1; }
+            cat out
+            grep -q '^KAFKA_.* hand_ons=[1-9]' out && ! grep -q '^KAFKA_.* hand_ons=0' out || { echo "::error::$n had no hand-on"; failed=1; }
+          done
+          exit $failed
+      - name: with a hand-on, the scenario before the change
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          git show HEAD~2:scripts/live-chaos/scenarios/27-kafka-client-follows-failover.sh > scripts/live-chaos/scenarios/27-kafka-client-follows-failover.sh
+          ! FORCE_HAND_ON=1 CHAOS_WORKDIR="$RUNNER_TEMP/before/27" bash scripts/live-chaos/scenarios/27-*.sh > out 2>&1
+          cat out
+          grep -q 'FAIL: the survivor must become the leader in place: no line matching' out
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs
+          path: ${{ runner.temp }}/*/**/*.log
+          retention-days: 3

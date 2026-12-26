@@ -2975,3 +2975,41 @@ readback_records() {
     || fail "could not copy s3://$bucket/$prefix out of MinIO with mc:
 $(tail -n 10 "$dest.mc.log")"
 }
+
+# scratch: FORCE_HAND_ON=1 makes the first holder after the leader's kill (or
+# pause) one that is behind. B is killed first, so that it misses what A and C
+# take; then A; then B comes back and takes the lease before C can. Split: C is
+# stopped until B holds it. Co-located: C is a voter that has to run, so all
+# nodes ask for the lease rarely from the start, and only the restarted B often.
+if [[ "${FORCE_HAND_ON:-0}" == 1 ]]; then
+  eval "real_$(declare -f kill9_pid)"
+  eval "real_$(declare -f pause_pid)"
+  kill9_pid() { force_hand_on real_kill9_pid "$1"; }
+  pause_pid() { force_hand_on real_pause_pid "$1"; }
+  if [[ "$KAFKA_SHAPE" == colocated ]]; then LEASE_RENEW_MS=100 LEASE_POLL_MS=4500; fi
+  force_hand_on() {
+    local how="$1" pid="$2" a="" b c n holder="" uuid
+    for n in 1 2 3; do [[ "${CAND_PIDS[n]:-}" != "$pid" ]] || a=$n; done
+    if [[ -z "$a" || -e "$WORKDIR/forced" ]]; then "$how" "$pid"; return; fi
+    : > "$WORKDIR/forced"
+    b=$((a % 3 + 1)) c=$((6 - a - a % 3 - 1))
+    stop_node_now "${CAND_PIDS[b]}"
+    sleep 3
+    [[ "$KAFKA_SHAPE" == colocated ]] || kill -STOP "${CAND_PIDS[c]}"
+    "$how" "$pid"
+    if [[ "$KAFKA_SHAPE" == colocated ]]; then
+      CAND_PIDS[b]="$(LEASE_POLL_MS=200 start_colocated_candidate "$b")"
+    else
+      CAND_PIDS[b]="$(start_candidate "$b" "$META_LEADER_ID")"
+      read -r uuid _ <<<"$(candidate_identity "$b")"
+      n=$((SECONDS + 60))
+      until [[ "$holder" == "$uuid" ]]; do
+        [[ $SECONDS -lt $n ]] || fail "forcing: B=$b never took the lease"
+        holder="$(lease_field 1,2,3 "d['lease']['holder_node_uuid'] if d.get('lease') else ''")" || holder=""
+        sleep 0.2
+      done
+      kill -CONT "${CAND_PIDS[c]}"
+    fi
+    log "forced: A=$a gone, B=$b behind, C=$c complete"
+  }
+fi
