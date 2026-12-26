@@ -12,8 +12,8 @@
 //! Cargo feature and implements the exact same trait.
 
 use crate::models::{
-    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
-    VerificationClass,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange,
+    HeldByAnother, ReplacedContent, VerificationClass,
 };
 use crate::sqlite_store::SqliteStateStore;
 use async_trait::async_trait;
@@ -204,6 +204,13 @@ pub type BatchVisitor<'a> = dyn FnMut(BatchRecord) -> Result<(), VtopError> + Se
 /// What [`StateStore::for_each_committed_path`] gives each path's files to.
 pub type CommittedPathVisitor<'a> =
     dyn FnMut(Vec<CommittedCursor>) -> Result<(), VtopError> + Send + 'a;
+
+/// What [`StateStore::for_each_replaced_content`] gives each row to.
+pub type ReplacedContentVisitor<'a> =
+    dyn FnMut(ReplacedContent) -> Result<(), VtopError> + Send + 'a;
+
+/// What [`StateStore::for_each_file_range`] gives each row to.
+pub type FileRangeVisitor<'a> = dyn FnMut(FileRange) -> Result<(), VtopError> + Send + 'a;
 
 /// A durable, replay-safe ledger of batch state transitions.
 ///
@@ -397,6 +404,50 @@ pub trait StateStore: Send + Sync {
             }
             visit(files)?;
         }
+        Ok(())
+    }
+
+    /// The last committed row of each content that a file (a path and an
+    /// inode) held before its present one, in no order. `copytruncate` keeps
+    /// the inode, so [`StateStore::committed_cursors_by_file`] answers with the
+    /// newest content alone, and a copy of an older one has nothing to be
+    /// recognised by. Never a row that one answers with as the file's newest,
+    /// and never a place to resume the file at its own path from.
+    ///
+    /// A content is taken to end where the next committed row of the file, by
+    /// `(created_at, batch_id)`, begins below its end. A range that was read
+    /// again ends one too: then two rows of one content are answered. Rows
+    /// that cannot prove a copy ([`ReplacedContent`]) are left out, and
+    /// history pruning removes these rows like any other.
+    ///
+    /// Read a row at a time, for the reasons and with the rules of
+    /// [`StateStore::for_each_committed_path`]. The default answers nothing,
+    /// which costs a duplicate; a store that wraps another forwards it.
+    async fn for_each_replaced_content(
+        &self,
+        _source_type: SourceType,
+        _visit: &mut ReplacedContentVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        Ok(())
+    }
+
+    /// What every row, in any state, of the files at `paths` says of its range,
+    /// newest first by `(created_at, batch_id)`. Only read, and a row at a
+    /// time: a file can have a hundred thousand of them.
+    ///
+    /// For a copy of one of these files (#748). The digest in a committed row
+    /// is of what was READ below its end. Only the rows themselves tell what of
+    /// that was ARCHIVED. History pruning removes them, and the caller then
+    /// takes less for archived.
+    ///
+    /// The same rules as [`StateStore::for_each_committed_path`], and the same
+    /// default as [`StateStore::for_each_replaced_content`].
+    async fn for_each_file_range(
+        &self,
+        _source_type: SourceType,
+        _paths: &[String],
+        _visit: &mut FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
         Ok(())
     }
 
@@ -901,6 +952,26 @@ mod tests {
     async fn the_default_batch_ids_matching_answers_like_the_sql_stores() {
         let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
         crate::test_battery::a_filter_gives_the_ids_of_the_rows_that_pass_it(&store).await;
+    }
+
+    /// As above, for the reads that do not hold the whole ledger.
+    #[tokio::test]
+    async fn the_default_reads_of_a_row_at_a_time_answer_like_the_sql_stores() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        crate::test_battery::reads_a_row_or_a_page_at_a_time_give_the_whole_list(&store).await;
+        crate::test_battery::committed_cursors_by_file_answer_each_file_that_lived_at_a_path(
+            &store,
+        )
+        .await;
+    }
+
+    /// As above, for `newest_object_uris` and `batches_held_by_others`.
+    #[tokio::test]
+    async fn the_default_newest_uris_and_held_batches_answer_like_the_sql_stores() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        crate::test_battery::the_newest_object_uris_are_the_committed_ones_of_a_bucket(&store)
+            .await;
+        crate::test_battery::claims_respect_live_leases_and_take_over_expired_ones(&store).await;
     }
 
     /// A store with no audit table refuses an audit read by name instead of
