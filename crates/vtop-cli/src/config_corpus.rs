@@ -332,8 +332,8 @@ fn without_placeholders(text: &str) -> String {
         let mut line = line.to_owned();
         if let Some(at) = line.find(PLACEHOLDER) {
             let start = line[..at]
-                .rfind(|c: char| !c.is_ascii_hexdigit())
-                .map_or(0, |i| i + 1);
+                .trim_end_matches(|c: char| c.is_ascii_hexdigit())
+                .len();
             line.replace_range(
                 start..at + PLACEHOLDER.len(),
                 &format!("aaaaaaaa-0000-0000-0000-{:012x}", number + 1),
@@ -343,6 +343,20 @@ fn without_placeholders(text: &str) -> String {
         out.push('\n');
     }
     out
+}
+
+#[test]
+fn a_placeholder_is_replaced_behind_any_character() {
+    const FIRST: &str = "aaaaaaaa-0000-0000-0000-000000000001";
+    for before in ["", "id: ", "id: \"", "“", "é", "😀"] {
+        for digits in ["", "8b1f"] {
+            assert_eq!(
+                without_placeholders(&format!("{before}{digits}...-... # x")),
+                format!("{before}{FIRST} # x\n"),
+                "{before:?} {digits:?}"
+            );
+        }
+    }
 }
 
 fn temp_file(text: &str) -> tempfile::NamedTempFile {
