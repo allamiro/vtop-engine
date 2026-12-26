@@ -1182,6 +1182,14 @@ impl SegmentSet {
         self.tail().knows_producer(producer_id, producer_epoch)
     }
 
+    /// [`ActiveSegment::next_sequence`] of the tail. Zero without a tail, until
+    /// a write path has reopened it.
+    pub fn next_sequence(&self, producer_id: Uuid, producer_epoch: u64) -> u64 {
+        self.active
+            .as_ref()
+            .map_or(0, |tail| tail.next_sequence(producer_id, producer_epoch))
+    }
+
     pub fn active_mut(&mut self) -> &mut ActiveSegment {
         self.tail_mut()
     }

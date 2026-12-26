@@ -2222,6 +2222,30 @@ impl LocalBroker {
         state.producer_epochs.current(producer_id)
     }
 
+    /// The sequence the log expects next from `producer_id` at
+    /// `producer_epoch`: zero if it holds no record of the two.
+    ///
+    /// A refused produce does not say whether its records are in the log: a
+    /// quorum that did not answer, and a lease that ended meanwhile, are found
+    /// out after the append. This does, once [`Self::handle`] has returned,
+    /// because nothing is appended for a request after its answer.
+    pub fn next_sequence_of(&self, producer_id: Uuid, producer_epoch: u64) -> u64 {
+        let (stored_id, stored_epoch) = self.stored_producer(producer_id, producer_epoch);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.segment.next_sequence(stored_id, stored_epoch)
+    }
+
+    /// The producer and epoch a record of the two is written with.
+    fn stored_producer(&self, producer_id: Uuid, producer_epoch: u64) -> (Uuid, u64) {
+        match self.segment_format {
+            SegmentFormat::V1 => (storage_producer_id(producer_id, producer_epoch), 0),
+            SegmentFormat::V2 => (producer_id, producer_epoch),
+        }
+    }
+
     pub fn local_offsets(&self) -> (u64, u64) {
         let state = self
             .state
@@ -2906,13 +2930,7 @@ impl LocalBroker {
                     member_record_counts.push(0);
                     continue;
                 }
-                let (stored_id, stored_epoch) = match self.segment_format {
-                    SegmentFormat::V1 => (
-                        storage_producer_id(item.request.producer_id, item.request.producer_epoch),
-                        0,
-                    ),
-                    SegmentFormat::V2 => (item.request.producer_id, item.request.producer_epoch),
-                };
+                let (stored_id, stored_epoch) = self.stored_producer(producer_id, producer_epoch);
                 let mut member_records = Vec::with_capacity(item.request.records.len());
                 let mut overflow = false;
                 for (index, record) in item.request.records.iter().enumerate() {
