@@ -1,0 +1,33 @@
+name: scratch highest epoch
+on:
+  push:
+    branches: [scratch/highest-epoch]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  proof:
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: fmt and clippy of the workspace
+            run: bad=0; cargo fmt --all --check || bad=1; cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings || bad=1; exit $bad
+          - name: tests of the workspace
+            run: cargo test --workspace --no-fail-fast --locked
+          - name: without one part
+            run: bash .github/highest-without.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 4
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
+        shell: bash
