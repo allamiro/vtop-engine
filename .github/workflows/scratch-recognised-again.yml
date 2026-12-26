@@ -1,0 +1,157 @@
+name: a recognised file is seen again (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/recognised-again-*
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  quick:
+    name: the tests of the change, on both ledgers, and without each part
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+    - run: cargo fmt --all --check
+    - if: ${{ !cancelled() }}
+      run: bash scripts/check-naming.sh
+    - id: check
+      if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-cli --no-default-features --features postgres --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+      run: cargo test -p vtop-cli --no-default-features --features postgres --lib --locked --no-fail-fast -- source_matrix::owed
+    - name: the engine's test on PostgreSQL
+      if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+      run: 'set -o pipefail
+
+        trap ''git checkout -q -- crates'' EXIT
+
+        python3 .github/scratch/table_on_postgres.py
+
+        cargo test -p vtop-cli --no-default-features --features postgres --lib --locked -- source_matrix::owed --nocapture 2>&1 | tee table.log
+
+        grep -c ''matrix ledger: PostgreSQL'' table.log
+
+        '
+    - name: without each part
+      if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+      run: python3 .github/scratch/without.py
+  whole:
+    name: the whole vtop-cli suite (SQLite and PostgreSQL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+    - if: ${{ !cancelled() }}
+      env:
+        VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+      run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
+    - if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-state --features postgres --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      run: cargo test -p vtop-state --features postgres --locked --no-fail-fast
+    - if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-adapters --no-default-features --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      run: cargo test -p vtop-adapters --no-default-features --locked --no-fail-fast
+    - name: two re-reads that fail, 100 times on a busy machine
+      if: ${{ !cancelled() }}
+      env:
+        T: owed::two_failing_re_reads_leave_process_once_a_pass_for_the_file_at_the_path
+      run: |
+        set -uo pipefail
+        cargo test -p vtop-cli --no-default-features --lib --locked --no-run --message-format=json > "$RUNNER_TEMP/build.json" || exit 1
+        exe=$(python3 -c 'import json,sys;print([m["executable"] for m in map(json.loads,open(sys.argv[1])) if m.get("executable") and m["profile"]["test"]][-1])' "$RUNNER_TEMP/build.json") || exit 1
+        cd crates/vtop-cli
+        for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+        export exe
+        seq 100 | xargs -P 8 -I{} bash -c 'out=$("$exe" --test-threads=1 "$T" 2>&1); if echo "$out" | grep -q "test result: ok. 1 passed"; then echo "RUN {} ok"; else echo "$out" | grep -aE "panicked|left:|right:|test result" | cut -c1-300; echo "RUN {} FAILED"; fi' > "$RUNNER_TEMP/many.log" 2>&1
+        kill $(jobs -p)
+        { grep -v " ok$" "$RUNNER_TEMP/many.log" || true; } | head -40
+        n=$(grep -c "^RUN .* ok$" "$RUNNER_TEMP/many.log"); echo "$n ok of 100"
+        [ "$n" = 100 ]
+  below:
+    name: the commit below, B on F4, whole suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - name: the commit below
+      run: |
+        cp .github/scratch/without_below.py "$RUNNER_TEMP"
+        git checkout -q --detach HEAD~2
+        git log -1 --format='%H %s' | tee /dev/stderr | grep -q 'engine: close the row of a recognised copy'
+    - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+    - run: cargo fmt --all --check
+    - if: ${{ !cancelled() }}
+      run: bash scripts/check-naming.sh
+    - if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-cli --no-default-features --features postgres --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      env:
+        VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+      run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
+    - if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-state --features postgres --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      run: cargo test -p vtop-state --features postgres --locked --no-fail-fast
+    - if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-adapters --no-default-features --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      run: cargo test -p vtop-adapters --no-default-features --locked --no-fail-fast
+    - name: without each part of it
+      if: ${{ !cancelled() }}
+      run: python3 "$RUNNER_TEMP/without_below.py"
