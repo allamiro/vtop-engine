@@ -1402,6 +1402,12 @@ client configuration without `peers`, or compare the `node_id` in the answer.
   process as well: `up == 0`, the restart counter of the pod, or the unit's
   failed state. Read the last line of each run, and free space first. A unit
   that systemd has given up on needs `systemctl reset-failed` and a start.
+- **stderr has a panic in `redact.rs` that says a byte index is not a char
+  boundary.** Search all of a run's stderr for it, not only the last line. It is
+  the fault that v0.12.16 fixes, not the disk: do not replace the voter, and
+  follow [Metadata nodes that do not start](upgrades.md#metadata-nodes-that-do-not-start).
+  Treat that stderr, and the log store it goes to, as if it could hold a secret
+  from a request.
 - **It ends after 10 seconds, and the line says `another process holds
   .../meta.lock`.** Most likely the node already runs. Start no second one, and
   look for the first: `fuser` or `lsof` on that file names it. The second one has

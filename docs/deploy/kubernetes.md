@@ -289,6 +289,10 @@ after it the data set.
 Go from one release to the next, never back. Read the
 [upgrade notes](../operate/upgrades.md) of the release first.
 
+**If metadata pods end at every start** with a panic in `redact.rs`, follow
+[Metadata nodes that do not start](../operate/upgrades.md#metadata-nodes-that-do-not-start).
+When most of them are down there is no leader, and the checks of step 4 cannot pass.
+
 **What the chart cannot do** is choose the order: a StatefulSet replaces the highest
 number first, whoever leads. Where an upgrade note asks for the leader to be last, the
 range can change its leader once more than needed. On a `segment_format: v1` range
