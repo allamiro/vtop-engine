@@ -314,6 +314,11 @@ vtopctl scrub --require-receipts flag
 vtopctl scrub --sample value=<SAMPLE>
 vtopctl scrub --seed value=<SEED>
 vtopctl segment
+vtopctl segment compare
+vtopctl segment compare --from-offset value=<OFFSET> default=0
+vtopctl segment compare --limit value=<N> default=1000
+vtopctl segment compare <DIR_A> required position=1
+vtopctl segment compare <DIR_B> required position=2
 vtopctl segment prove-chunk
 vtopctl segment prove-chunk --index value=<N> required
 vtopctl segment prove-chunk --segment value=<PATH> required

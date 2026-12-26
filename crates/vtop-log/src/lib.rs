@@ -29,6 +29,7 @@ pub use catalog::{
     CatalogEntry, CatalogSegmentState, QuarantineReason, QuarantinedArtifacts, StartupCatalog,
 };
 pub use codec_v2::RECORD_FRAME_OVERHEAD_BYTES_V2;
+pub use segment::read_only;
 pub use segment::{
     rebuild_chunk_index, rebuild_chunk_index_in, rebuild_index, rebuild_index_in, roll_in,
     segment_stem, ActiveSegment, SegmentReader, UnfinishedCreation,

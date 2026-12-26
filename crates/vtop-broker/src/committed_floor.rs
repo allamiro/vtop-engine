@@ -280,7 +280,10 @@ fn encode(floor: u64) -> [u8; FRAME_BYTES] {
 /// save costs exactly that frame — the other slot still answers. Only a
 /// file in which NEITHER slot validates carries a reason back for the open
 /// to report. The outer error is a read that failed.
-fn read_floor(env: &Env, path: &Path) -> BrokerResult<Result<Option<(u64, usize)>, String>> {
+pub(crate) fn read_floor(
+    env: &Env,
+    path: &Path,
+) -> BrokerResult<Result<Option<(u64, usize)>, String>> {
     let failed = |source| CommittedFloorFile::io(path, source);
     if !env.storage.exists(path).map_err(failed)? {
         return Ok(Ok(None));
@@ -296,6 +299,22 @@ fn read_floor(env: &Env, path: &Path) -> BrokerResult<Result<Option<(u64, usize)
             bytes.len()
         )),
     })
+}
+
+/// Whether a slot holds something that is not a frame. The higher floor may
+/// have been in it, so what [`read_floor`] found can be too low. A node goes on
+/// with that; a tool that says what may be deleted does not.
+pub(crate) fn has_damaged_frame(env: &Env, path: &Path) -> BrokerResult<bool> {
+    let bytes = env
+        .storage
+        .read(path)
+        .map_err(|source| CommittedFloorFile::io(path, source))?;
+    // The first save leaves the second slot empty.
+    let is_empty = |slot: usize| {
+        let mut frame = bytes.iter().skip(slot * FRAME_BYTES).take(FRAME_BYTES);
+        frame.all(|byte| *byte == 0)
+    };
+    Ok((0..2).any(|slot| !is_empty(slot) && read_frame(&bytes, slot).is_none()))
 }
 
 /// One slot's floor, or `None` for any shape that cannot be trusted: short,

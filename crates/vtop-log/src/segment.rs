@@ -21,6 +21,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+pub mod read_only;
+
 const COMMIT_MAGIC: &[u8; 8] = b"VTOPCMT1";
 const COMMIT_VERSION: u16 = 1;
 const COMMIT_BOUNDARY_LEN: usize = 8 + 2 + 16 + 8 + 8 + 32;
