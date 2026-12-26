@@ -136,13 +136,9 @@ log "candidate $OLD (the leader, pid $OLD_PID) SIGSTOPped with $ACKS_AT_PAUSE re
 
 # 1. A survivor takes the range. The paused process's lease is on record until
 # it lapses, so this waits out the rest of it.
-read -r NEW_HOLDER NEW_EPOCH <<<"$(await_lease_holder_changed "$(lease_readers_without "$OLD")" "$HOLDER" \
-  $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))"
-NEW_LEADER="$(candidate_by_uuid "$NEW_HOLDER")"
-[[ "$NEW_EPOCH" -gt "$EPOCH" ]] || fail "a new hold must mint a newer epoch: old $EPOCH, new $NEW_EPOCH"
+# It must become the leader in place, at a newer epoch.
+await_failover_leader "$OLD" "$EPOCH" "$(lease_readers_without "$OLD")"
 log "candidate $NEW_LEADER took the range at epoch $NEW_EPOCH while candidate $OLD sleeps at epoch $EPOCH"
-await_log_line "$(candidate_log "$NEW_LEADER")" "data_node_role_changed role=leader" \
-  "the survivor must become the leader in place"
 await_log_line "$(candidate_log "$NEW_LEADER")" \
   "kafka gateway for range .* is now serving at epoch $NEW_EPOCH" \
   "the promoted candidate's gateway must say it is serving, at the new epoch"
