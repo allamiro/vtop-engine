@@ -211,6 +211,8 @@ jobs:
               - 'crates/vtop-core/**'
               - 'crates/vtop-surface/**'
               - 'crates/vtop-cli/Cargo.toml'
+              - 'crates/vtop-cli/src/archive_check.rs'
+              - 'crates/vtop-cli/src/archive_check/**'
               - 'crates/vtop-cli/src/row_stamps.rs'
               - 'crates/vtop-cli/tests/clock_steps.rs'
               - 'crates/vtop-cli/tests/postgres_migrate_restore.rs'
