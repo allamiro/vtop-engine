@@ -1134,6 +1134,57 @@ until `delete_quiet_seconds` has passed.
 virus scanner, `tail`), or when the line is the WARN described above. The counter
 cannot tell these apart.
 
+## VtopFileNotArchived
+
+**What it means.** `sources.file.delete_after_commit` was due to delete a file and kept
+it, because a part of it is not in the archive, or not as the file holds it now. Nothing is
+lost while the file is there. The archive can have wrong bytes for it.
+
+**Which sources it covers.** `file` only, in whole-file mode too. It needs
+`delete_after_commit`: without it no file is compared, and nothing tells of this. A syslog
+spool that is written out of order can have the same wrong bytes in the archive, and
+nothing says so.
+
+**What the engine already did.** It kept the file and named it in a WARN line, with
+`not deleting` or, for a range that was given up, with `was not deleted`. It does not archive
+the file again by itself.
+
+**When it comes again.** The line comes once in each run of the engine. After a restart the
+file is compared again, named again and counted again, so the alert comes back too.
+`process-once` without a quiet period reads the file once more in every run. The alert ends by
+itself after an hour. That does not mean that it is done: the file stays, and is still the only
+copy, until you have acted.
+
+**What to check.** What the log line says of the file:
+
+| Log line | What happened | What the archive has |
+|---|---|---|
+| `are not the ones that were archived` | A part was written after the engine had read it: a download in several streams, a copy that sets the length first, late writes over a network, or a rewrite | NUL bytes or the old bytes in that part |
+| Any other | A failed range of the file was given up ([VtopSourceReplayRefused](#vtopsourcereplayrefused)) | Nothing of that range |
+
+**What to do.** Wait until nothing writes to the file any more. Copy it to a new name that
+a source pattern matches: all of it is archived again, and the copy is deleted after that.
+Then remove the old file. The first objects stay in the archive. So that it does not happen
+again, have such files written under a name that no pattern matches, and renamed when they are
+complete. Look for other files that the same program wrote and that were deleted before v0.13.0:
+their records in the archive have long runs of NUL bytes.
+
+**When it is safe to ignore.** Never before the file is archived again: it can be the only
+copy.
+
+**What this alert does not cover.** A file can also stay because the engine cannot tell. It is
+then counted in `vtop_file_delete_decisions_total` as `unprovable` (there is no digest to compare
+it with, as for a file that a release before v0.12.0 archived a part of), or as
+`metadata_changed` (something touched it; from v0.13.0 on the line says whether it was compared
+and is the same. Only that line, with the store asked for the file's archive before, says that the
+file can go). After a restart a file is compared only once the store has said that it has all that
+an earlier run archived of it. Until then the alert stays quiet, also for a file with other bytes.
+It is counted as `archive_unknown` while the store does not answer, while a range of it is open in
+the ledger, or when a command backend does not find an object, because it cannot say that the object
+is missing. It is counted as `archive_missing` if an object is gone. All these files are kept and
+take up disk space, most of them for good. Watch the four counts. The
+[troubleshooting page](troubleshooting.md) says what to do.
+
 ## VtopRecoverySizeOnly
 
 **What it means.** At the last start, recovery looked again at batches that had

@@ -105,7 +105,18 @@ struct Rare {
     /// With [`FileCursor::archived_before`], what the store said last; `None`
     /// before it was asked.
     store_answer: Option<StoreAnswer>,
+    /// The digest of every byte below the committed point and below the end of
+    /// each read after it, by position. What failed is read again from one of
+    /// these, and the cursor's digest is of more by then: it goes on from this
+    /// one. Else the file would have none any more, and none is deleted without
+    /// one. Kept only with `delete_after_commit`.
+    digests: Vec<(u64, SeededDigest)>,
 }
+
+/// How many [`Rare::digests`] are kept: a file with more reads that are not
+/// committed yet can go on without one, and is kept then. As many as there are
+/// records of reads ([`continuity::Generations`]).
+const MAX_DIGESTS: usize = 256;
 
 impl FileCursor {
     fn rewound_for(&self) -> Option<(u64, u64)> {
@@ -162,6 +173,57 @@ impl FileCursor {
         self.set_stopped_short(false);
         self.archived_before = false;
         self.set_store_answer(None);
+        self.set_rare(false, |rare| rare.digests.clear());
+    }
+
+    fn digests(&self) -> &[(u64, SeededDigest)] {
+        match &self.rare {
+            Some(rare) => &rare.digests,
+            None => &[],
+        }
+    }
+
+    /// The bytes from `start` to `end` were read, and `digest` is of all below
+    /// `end`. What was read above `start` before is read again.
+    fn note_digest(&mut self, start: u64, end: u64, digest: Option<SeededDigest>) {
+        self.set_rare(digest.is_some(), |rare| {
+            rare.digests.retain(|(at, _)| *at <= start);
+            if let Some(digest) = digest {
+                rare.digests.retain(|(at, _)| *at != end);
+                rare.digests.push((end, digest));
+            }
+            // The first is that of the committed point.
+            if rare.digests.len() > MAX_DIGESTS {
+                rare.digests.remove(1);
+            }
+        });
+    }
+
+    /// Everything below `at` is committed, and `digest` is of that. Nothing
+    /// below `at` is read again.
+    fn note_committed_digest(&mut self, at: u64, digest: Option<SeededDigest>) {
+        self.set_rare(digest.is_some(), |rare| {
+            rare.digests.retain(|(later, _)| *later > at);
+            if let Some(digest) = digest {
+                rare.digests.insert(0, (at, digest));
+            }
+            // Most files stay like this until they are deleted.
+            rare.digests.shrink_to_fit();
+        });
+    }
+
+    /// The cursor was moved to where it reads on from. If the digest of what is
+    /// below is known, it goes on from there: the next read proves it, as it
+    /// does a restart's.
+    fn take_up_digest(&mut self) {
+        let known = |(at, _): &&(u64, SeededDigest)| *at == self.read_byte;
+        let Some((at, digest)) = self.digests().iter().find(known).copied() else {
+            return;
+        };
+        let hashed = matches!(&self.prefix, Some(PrefixState::Hashed(chain)) if chain.pos() == at);
+        if !hashed {
+            self.prefix = Some(PrefixState::Seeded { at, digest });
+        }
     }
 
     fn store_answer(&self) -> Option<StoreAnswer> {
@@ -205,6 +267,7 @@ impl FileCursor {
             && rare.settled.is_none()
             && !rare.stopped_short
             && rare.store_answer.is_none()
+            && rare.digests.is_empty()
         {
             self.rare = None;
         }
@@ -309,6 +372,15 @@ impl PrefixState {
         };
         (at >= start).then_some((at, digest))
     }
+
+    /// The digest of the bytes below `at`, for another cursor to read on from
+    /// there.
+    fn seed_at(state: Option<&Self>, at: u64) -> Option<SeededDigest> {
+        match state {
+            Some(Self::Seeded { at: seeded, digest }) if *seeded == at => Some(*digest),
+            _ => Self::digest_at(state, at).and_then(|digest| SeededDigest::of(&digest)),
+        }
+    }
 }
 
 /// A file that a committed range covers end to end, and what it looked like
@@ -369,12 +441,74 @@ struct DeleteCandidate {
     /// moves the ctime too; the link count says which, so the file kept for
     /// it is said to be kept for that.
     nlink: Option<u64>,
+    /// What the file is held against before it goes ([`before_delete`]).
+    bytes: before_delete::Bytes,
     /// When the candidate was recorded, on the engine's monotonic clock.
     since: Instant,
-    /// Whether a delete kept back for a reason that repeats (a process has
-    /// it open, the rename aside fails, an operation failed) has been
-    /// reported at warn/info already; repeats are logged at debug.
-    told: bool,
+    /// The reasons that repeat (a process has it open, the rename aside fails,
+    /// an operation failed) for which a delete kept back has been reported at
+    /// warn/info already; repeats of each are logged at debug.
+    told: Vec<&'static str>,
+    /// The file's times are not those of the read that archived its end: it is
+    /// kept, and compared only to say whether what it holds is archived.
+    touched: Option<Touched>,
+}
+
+/// When the mtime or ctime of a file moved that is otherwise as it was archived.
+/// A touch or a chmod does that. So does a write between its first page and its
+/// last: a download that sets the length first and fills the file after it was
+/// read changes nothing else, and the archive has NUL bytes in that place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Touched {
+    /// Between the read and the commit.
+    SinceRead,
+    /// After the commit, or it is not known what the read saw.
+    SinceCommit,
+    /// Before the engine was started again.
+    BeforeTheStart,
+}
+
+impl Touched {
+    /// Why `path` is kept, and what to do. `compared`: it holds the bytes that
+    /// were read, and the store has all that the ledger names of them. Else
+    /// not both are known, and the line must not say that the file is archived: a
+    /// range that another engine read can be open, or an object be gone.
+    fn message(self, path: &str, archived: u64, compared: bool) -> String {
+        let were = if compared {
+            "were archived"
+        } else {
+            "were read and committed"
+        };
+        let what = match self {
+            Touched::SinceRead => format!(
+                "its {archived} bytes {were}, but its mtime or ctime is not the one the \
+                 archiving batch recorded when it read the file (a touch, a chmod, a hard link \
+                 made or removed, or a rewrite since the read - which cannot be told apart)"
+            ),
+            Touched::SinceCommit => format!(
+                "its {archived} bytes look archived, but its mtime or ctime changed since they \
+                 were read (a touch, a chmod, or a rewrite between the first page and the last, \
+                 which cannot be told apart)"
+            ),
+            Touched::BeforeTheStart => format!(
+                "its {archived} bytes {were} before the restart, but its mtime or ctime \
+                 is not the one the archiving batch recorded (a touch, a chmod, a hard link made \
+                 or removed, a rewrite while the engine was down, or an earlier delete attempt \
+                 of this engine that moved it aside and put it back - which cannot be told apart)"
+            ),
+        };
+        let compared = if compared {
+            ". It was compared just now with what was archived and is the same"
+        } else {
+            ". It is not known to hold what was archived: copy the file to a new name that a \
+             source pattern matches, which archives it again, before you remove this one"
+        };
+        format!(
+            "not deleting {path}: {what}; it is KEPT, and deleted only if a later commit covers \
+             it unchanged - otherwise remove it by hand once you know it holds nothing \
+             new{compared}"
+        )
+    }
 }
 
 /// What the store said when it was asked for everything the ledger has of a
@@ -571,6 +705,11 @@ enum Kept {
     Gone,
     /// The path is a symbolic link.
     Symlink,
+    /// The length, the pages and the times are those of the last read, but
+    /// some byte is not the one that was archived.
+    OtherBytes,
+    /// Nothing recorded a digest of what was archived.
+    NoDigest,
 }
 
 impl Kept {
@@ -586,6 +725,8 @@ impl Kept {
             Kept::LinksChanged { .. } => "links_changed",
             Kept::Gone => "gone",
             Kept::Symlink => "symlink",
+            Kept::OtherBytes => "not_archived",
+            Kept::NoDigest => "unprovable",
         }
     }
 
@@ -640,13 +781,7 @@ impl Kept {
             ),
             Kept::MetadataMoved => (
                 Level::WARN,
-                format!(
-                    "not deleting {path}: its {archived} bytes look archived, but its mtime or \
-                     ctime changed since they were read (a touch, a chmod, or a rewrite between \
-                     the first page and the last, which cannot be told apart); it is KEPT, and \
-                     deleted only if a later commit covers it unchanged - otherwise remove it by \
-                     hand once you know it holds nothing new"
-                ),
+                Touched::SinceCommit.message(path, archived, false),
             ),
             Kept::LinksChanged { then, now } => (
                 Level::WARN,
@@ -672,6 +807,31 @@ impl Kept {
                     "not deleting {path}: the path is a symbolic link; removing the link would \
                      leave its target, and the target has other names to answer to; it is \
                      KEPT - point the pattern at the target to have it deleted"
+                ),
+            ),
+            Kept::OtherBytes => (
+                Level::WARN,
+                format!(
+                    "not deleting {path}: its {archived} bytes are not the ones that were \
+                     archived. A part of it was written after the engine had read that part: a \
+                     download or a copy that does not write from the start to the end, or a \
+                     rewrite. The file can be the only copy of that part and is KEPT. Copy it to \
+                     a new name that a source pattern matches, which archives it again, and \
+                     remove this one after that. Have such files written under a name that no \
+                     pattern matches, and renamed when they are complete"
+                ),
+            ),
+            Kept::NoDigest => (
+                Level::WARN,
+                format!(
+                    "not deleting {path}: nothing recorded a digest of the {archived} bytes that \
+                     were archived (a release before v0.12.0 archived a part of the file, a batch \
+                     of it was on its way when the file was renamed, or the bytes just below the \
+                     point a restart read on from had changed), so the file cannot be compared \
+                     with them. It is KEPT: copy it to a new name that a source pattern matches, \
+                     which archives it again, and remove this one after that. Further files like \
+                     this are named at INFO for an hour, and all are counted in \
+                     vtop_file_delete_decisions_total with the outcome `unprovable`"
                 ),
             ),
         }
@@ -760,6 +920,27 @@ impl DeleteCandidate {
         }
         Compared::Unchanged
     }
+
+    /// The times of `file` moved: from now on it is held against those it has.
+    fn touch(&mut self, file: &std::fs::File) {
+        let Ok(md) = file.metadata() else {
+            return;
+        };
+        self.mtime = md.modified().ok();
+        self.ctime = ctime_of(&md);
+        self.nlink = nlink_of(&md);
+        self.touched.get_or_insert(Touched::SinceCommit);
+    }
+
+    /// Why the file is kept, before it was moved aside. If its times moved
+    /// that is not known yet: it is compared first.
+    fn kept(&self, why: Kept) -> DeleteAttempt {
+        if why == Kept::MetadataMoved && self.bytes.archived.is_some() {
+            DeleteAttempt::Touched
+        } else {
+            DeleteAttempt::Kept(why)
+        }
+    }
 }
 
 /// See [`DeleteAttempt::Deleted`]'s `opened_at_unlink`.
@@ -811,6 +992,26 @@ enum DeleteAttempt {
         what: String,
         ctime: Option<(i64, i64)>,
     },
+    /// Kept because it cannot be read at this byte. The candidate stands, and
+    /// its wait starts again: a disk can take many seconds to report a bad
+    /// block, and nothing else is read meanwhile.
+    Unreadable { at: u64, error: std::io::Error },
+    /// Kept because its times moved while it was looked at: it is written to,
+    /// or touched. The candidate stands, and its wait starts again.
+    Touched,
+    /// Not yet: the file is long, and is hashed further in the next pass.
+    Comparing,
+}
+
+/// One attempt, and what the next one goes on from.
+struct Attempted {
+    came_to: DeleteAttempt,
+    /// See [`before_delete::Bytes::hashed`].
+    hashed: Option<Box<PrefixChain>>,
+    /// For how long the file was hashed.
+    hashing: Duration,
+    /// The candidate with the times it was held against, if those had moved.
+    touched: Option<DeleteCandidate>,
 }
 
 /// One delete, packaged to run off the async executor (review of #631): it
@@ -828,6 +1029,8 @@ struct DeleteJob {
     /// `delete_without_open_check`: where no open-file check is possible,
     /// delete on the quiet period alone.
     without_open_check: bool,
+    /// For how long this attempt hashes it.
+    time: before_delete::Time,
     #[cfg(test)]
     no_open_check: bool,
     #[cfg(test)]
@@ -835,11 +1038,53 @@ struct DeleteJob {
     #[cfg(test)]
     first_aside: Option<PathBuf>,
     #[cfg(test)]
+    while_hashed: Option<DeleteHook>,
+    #[cfg(test)]
     after_lease: Option<DeleteHook>,
     #[cfg(test)]
     after_aside: Option<DeleteHook>,
     #[cfg(test)]
     before_unlink: Option<DeleteHook>,
+}
+
+/// A file whose delete is due and that is not compared to its end yet.
+#[derive(Debug, Clone)]
+pub struct ToCompare {
+    pub source: DiscoveredSource,
+    /// Since when it waits for its delete. Another one for the same path is
+    /// another delete: more of the file was committed, or it was opened.
+    pub since: Instant,
+    /// How many bytes of it are still to be compared.
+    pub bytes: u64,
+}
+
+/// The order deletes are started in: the one that has waited longest, the one
+/// with the least left to compare, the next of the first kind, and so on. Small
+/// files then do not wait for large ones, and every large one comes to its end:
+/// it is ahead of all that became due after it. Taking the files in turn, a part
+/// of each in every pass, would delete none of many large files for as long as
+/// all of them take.
+fn in_turns(due: Vec<(usize, DeleteJob)>) -> Vec<(usize, DeleteJob)> {
+    let sorted = |key: &dyn Fn(&DeleteJob) -> (Option<Instant>, u64)| {
+        let mut order: Vec<usize> = (0..due.len()).collect();
+        order.sort_by_key(|n| key(&due[*n].1));
+        order
+    };
+    let longest = sorted(&|job| (Some(job.candidate.since), 0));
+    let least = sorted(&|job| (None, job.rest()));
+    let turns = longest.into_iter().zip(least);
+    let mut due: Vec<Option<(usize, DeleteJob)>> = due.into_iter().map(Some).collect();
+    turns
+        .flat_map(|(one, other)| [one, other])
+        .filter_map(|n| due[n].take())
+        .collect()
+}
+
+/// Whether the delete whose `turn` it is may start in a pass that has compared
+/// files for `spent` already: the first always, the others until each place of
+/// the pool has had `each`.
+fn may_start(turn: usize, spent: Duration, each: Duration) -> bool {
+    turn == 0 || spent < each * FILE_READ_CONCURRENCY as u32
 }
 
 /// The name of a rename error that will not pass by itself, if it is one.
@@ -867,14 +1112,56 @@ fn stuck_rename(error: &std::io::Error) -> Option<&'static str> {
 }
 
 impl DeleteJob {
+    /// Why the file is kept after it was hashed. That can take a while, and a
+    /// rename in it moves the ctime and nothing else of `file`: then the path
+    /// says what happened.
+    fn or_it_left(&self, file: &std::fs::File, why: Kept) -> Kept {
+        if why != Kept::MetadataMoved {
+            return why;
+        }
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(md) if dev_ino(&md) != file.metadata().ok().as_ref().and_then(dev_ino) => {
+                Kept::OtherFile {
+                    inode: inode_of(&md),
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Kept::Gone,
+            _ => why,
+        }
+    }
+
     /// Run [`Self::run`] on the blocking pool.
-    async fn run_blocking(self) -> DeleteAttempt {
+    async fn run_blocking(self) -> Attempted {
         tokio::task::spawn_blocking(move || self.run())
             .await
-            .unwrap_or_else(|error| DeleteAttempt::Failed {
-                what: format!("the delete task failed: {error}"),
-                ctime: None,
+            .unwrap_or_else(|error| Attempted {
+                came_to: DeleteAttempt::Failed {
+                    what: format!("the delete task failed: {error}"),
+                    ctime: None,
+                },
+                hashed: None,
+                hashing: Duration::ZERO,
+                touched: None,
             })
+    }
+
+    /// How many bytes are still to be compared.
+    fn rest(&self) -> u64 {
+        let done = self.candidate.bytes.done();
+        self.candidate.end_byte.saturating_sub(done)
+    }
+
+    fn run(mut self) -> Attempted {
+        let mut hashed = self.candidate.bytes.hashed.take();
+        let mut hashing = Duration::ZERO;
+        let mut touched = None;
+        let came_to = self.attempt(&mut hashed, &mut hashing, &mut touched);
+        Attempted {
+            came_to,
+            hashed,
+            hashing,
+            touched,
+        }
     }
 
     /// The write lease that proves no other process has `file` open.
@@ -900,7 +1187,12 @@ impl DeleteJob {
     ///    can be had at all, the delete is refused, unless the operator has
     ///    chosen the quiet period alone. The file is checked again under the
     ///    lease, ctime included: from here on nothing can change it without
-    ///    opening (or truncating) it, which breaks the lease.
+    ///    opening (or truncating) it, which breaks the lease. Then all of it
+    ///    is hashed and compared with what was archived ([`before_delete`]),
+    ///    and once more with the candidate, for where there is no lease. A long
+    ///    file is hashed in several attempts. What changes it between two moves
+    ///    its ctime, or it is hashed in one
+    ///    ([`before_delete::shows_every_write`]).
     /// 4. The file is renamed to a hidden name beside it. A writer whose open
     ///    of the path starts from now on creates a new file there, which is
     ///    read as one.
@@ -931,9 +1223,14 @@ impl DeleteJob {
     /// directory (`.vtop-delete.<nanos>.<n>`), never deleted; discovery finds
     /// it and archives it again (a duplicate of what was archived, plus any
     /// late write), then deletes it like any other file.
-    fn run(self) -> DeleteAttempt {
+    fn attempt(
+        &self,
+        hashed: &mut Option<Box<PrefixChain>>,
+        hashing: &mut Duration,
+        touched: &mut Option<DeleteCandidate>,
+    ) -> DeleteAttempt {
         let path = Path::new(&self.path);
-        let candidate = &self.candidate;
+        let mut candidate = &self.candidate;
         match std::fs::symlink_metadata(path) {
             Ok(md) if md.file_type().is_symlink() => return DeleteAttempt::Kept(Kept::Symlink),
             // A FIFO or device swapped in at the path: never opened, since an
@@ -970,9 +1267,27 @@ impl DeleteJob {
                 }
             }
         };
-        if let Compared::Kept(why) = candidate.compare(&opened, true) {
-            return DeleteAttempt::Kept(why);
+        let mut found = candidate.compare(&opened, true);
+        if candidate.bytes.archived.is_some()
+            && matches!(found, Compared::Kept(Kept::MetadataMoved))
+        {
+            let now = touched.insert(candidate.clone());
+            now.touch(&opened);
+            // What was hashed before can have been written to since. A file
+            // whose times move again and again would be hashed from its start in
+            // every pass, and never to its end: it waits first.
+            if hashed.take().is_some() {
+                return DeleteAttempt::Touched;
+            }
+            candidate = now;
+            found = candidate.compare(&opened, true);
         }
+        if let Compared::Kept(why) = found {
+            return candidate.kept(why);
+        }
+        let Some(archived) = candidate.bytes.archived else {
+            return DeleteAttempt::Kept(Kept::NoDigest);
+        };
         #[cfg(test)]
         if let Some(hook) = &self.hook {
             hook(path);
@@ -996,7 +1311,10 @@ impl DeleteJob {
                     ctime: None,
                 }
             }
-            write_lease::Sole::Unknown(why) if self.without_open_check => {
+            // A file whose times moved is not deleted below.
+            write_lease::Sole::Unknown(why)
+                if self.without_open_check || candidate.touched.is_some() =>
+            {
                 unchecked = Some(why);
                 None
             }
@@ -1011,7 +1329,53 @@ impl DeleteJob {
         // Checked again under the lease: a write between the check above and
         // the grant, from a descriptor since closed, shows here.
         if let Compared::Kept(why) = candidate.compare(file, true) {
-            return DeleteAttempt::Kept(why);
+            return candidate.kept(why);
+        }
+        let mut time = self.time;
+        if !before_delete::shows_every_write(file) {
+            *hashed = None;
+            if matches!(time, before_delete::Time::Until(_)) {
+                time = before_delete::Time::All;
+            }
+        }
+        let started = Instant::now();
+        let compared = before_delete::compare(
+            file,
+            candidate.end_byte,
+            archived,
+            hashed.get_or_insert_default(),
+            time,
+            || {
+                #[cfg(test)]
+                if let Some(hook) = &self.while_hashed {
+                    hook(path);
+                }
+                lease.as_ref().is_some_and(|lease| !lease.intact())
+            },
+        );
+        *hashing = started.elapsed();
+        match compared {
+            before_delete::Compared::Same => {}
+            before_delete::Compared::Other => return DeleteAttempt::Kept(Kept::OtherBytes),
+            before_delete::Compared::EndsAt(len) => {
+                return DeleteAttempt::Kept(Kept::Shrank { len })
+            }
+            before_delete::Compared::Unreadable(at, error) => {
+                return DeleteAttempt::Unreadable { at, error }
+            }
+            before_delete::Compared::Opened => {
+                return DeleteAttempt::Open {
+                    during: false,
+                    ctime: None,
+                }
+            }
+            before_delete::Compared::NotYet => return DeleteAttempt::Comparing,
+        }
+        if let Compared::Kept(why) = candidate.compare(file, true) {
+            return candidate.kept(self.or_it_left(file, why));
+        }
+        if candidate.touched.is_some() {
+            return DeleteAttempt::Kept(Kept::MetadataMoved);
         }
         #[cfg(test)]
         if let Some(hook) = &self.after_lease {
@@ -1133,12 +1497,38 @@ impl DeleteJob {
 /// and 50 ms both lost nothing where no grace lost lines.
 const DELETE_GRACE: Duration = Duration::from_millis(50);
 
+/// For how long a pass reads one file to compare it with what was archived, and
+/// for how long, on average, each of the [`FILE_READ_CONCURRENCY`] deletes that
+/// run at once does so for all their files. Nothing else is read meanwhile
+/// ([`FileSource::delete_due`]).
+const HASH_FOR: Duration = Duration::from_secs(1);
+
 /// The level of a `deleted_unchecked` message (#619): WARN the first time
 /// in a process, INFO after, so a directory of thousands of files under the
 /// opt-in does not log thousands of warnings. Each is counted.
 fn unchecked_delete_level() -> tracing::Level {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     warn_once(&WARNED)
+}
+
+/// The level for a file that nothing recorded a digest of: WARN for the first in
+/// an hour, INFO for the others. After an upgrade from a release that wrote none
+/// it can be every file. Each is decided once in a process: a WARN comes again
+/// only for another such file, or after a restart.
+fn no_digest_level() -> tracing::Level {
+    static WARNED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let mut warned = WARNED.lock().unwrap_or_else(|held| held.into_inner());
+    hourly(&mut warned, Instant::now())
+}
+
+/// WARN if that was not the answer in the hour before `now`, INFO else.
+fn hourly(warned: &mut Option<Instant>, now: Instant) -> tracing::Level {
+    let hour = Duration::from_secs(3_600);
+    if warned.is_some_and(|at| now.duration_since(at) < hour) {
+        return tracing::Level::INFO;
+    }
+    *warned = Some(now);
+    tracing::Level::WARN
 }
 
 /// WARN the first time `warned` is consulted, INFO after.
@@ -1165,6 +1555,10 @@ fn count_delete_decision(outcome: &'static str) {
             .with_label_values(&[outcome])
             .inc();
     }
+}
+
+fn nanos(time: Duration) -> u64 {
+    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
 }
 
 /// Whether two descriptors are on the same file (device and inode).
@@ -1209,6 +1603,11 @@ pub struct FileSource {
     /// How long a fully archived file must stay unwritten before
     /// `delete_after_commit` removes it (#619, see [`DeleteCandidate`]).
     delete_quiet: Duration,
+    /// For how long the deletes of a pass hash files ([`HASH_FOR`]).
+    hash_for: Duration,
+    /// The files whose delete is due and that are not compared to their ends
+    /// yet: what [`Self::still_to_compare`] goes on with.
+    to_compare: std::collections::BTreeSet<String>,
     /// Files whose archive is gone: how many were named at WARN since when, and
     /// how many it has not told of yet ([`Self::missing_unnamed`]).
     missing_named: usize,
@@ -1222,6 +1621,9 @@ pub struct FileSource {
     /// is already taken.
     #[cfg(test)]
     first_aside: Option<PathBuf>,
+    /// Runs after each part of the file that is hashed before it is deleted.
+    #[cfg(test)]
+    while_hashed: Option<DeleteHook>,
     /// Runs once the delete holds its proof that no other process has the
     /// file open, before the file is moved aside (#619).
     #[cfg(test)]
@@ -1422,6 +1824,8 @@ struct Departed {
     min_len: u64,
     /// Its ctime at that read ([`is_the_one_read`]).
     ctime: Option<DateTime<Utc>>,
+    /// The digest of the bytes below `committed`, if it is known there.
+    digest: Option<SeededDigest>,
 }
 
 impl Departed {
@@ -1464,6 +1868,7 @@ impl Departed {
             ctime: seen.ctime,
             content,
             tail,
+            digest: PrefixState::seed_at(cursor.prefix.as_ref(), committed),
         })
     }
 
@@ -2051,6 +2456,8 @@ impl FileSource {
             pass_no: 0,
             lost_while_left: LostWhileLeft::default(),
             delete_quiet: DEFAULT_DELETE_QUIET,
+            hash_for: HASH_FOR,
+            to_compare: std::collections::BTreeSet::new(),
             missing_named: 0,
             missing_named_since: None,
             missing_unnamed: 0,
@@ -2058,6 +2465,8 @@ impl FileSource {
             before_delete: None,
             #[cfg(test)]
             first_aside: None,
+            #[cfg(test)]
+            while_hashed: None,
             #[cfg(test)]
             after_lease: None,
             #[cfg(test)]
@@ -2783,9 +3192,11 @@ impl FileSource {
     /// A row written before the marker recorded a ctime has none, and arms
     /// as it always did: the candidate takes the file's ctime now. For those
     /// rows a rewrite while the engine was down that also set the mtime back
-    /// is still the one change this cannot see; refusing them instead would
-    /// keep every file archived within the last quiet period before the
-    /// upgrade until someone removed it by hand.
+    /// is the one change this cannot see. They have no digest either, and the
+    /// file is kept for that when the wait ends ([`before_delete`]).
+    ///
+    /// With other times, and a digest, the file is not deleted, but it is
+    /// compared all the same: see [`Touched`].
     pub fn arm_delete_from_seed(
         &mut self,
         path: &str,
@@ -2814,6 +3225,7 @@ impl FileSource {
         let Ok(md) = std::fs::metadata(path) else {
             return;
         };
+        let digest = PrefixState::seed_at(cursor.prefix.as_ref(), committed_byte);
         // The seed's tail, when it is the one ending at the committed offset.
         let tail = seen.pages.tail().filter(|tail| tail.end == committed_byte);
         let pages = continuity::Pages::new(seen.pages.content().as_ref(), tail.as_ref());
@@ -2824,22 +3236,15 @@ impl FileSource {
         if now.inode != inode || now.file_size != committed_byte {
             return;
         }
-        if !same_mtime || !same_ctime {
+        let touched = (!same_mtime || !same_ctime).then_some(Touched::BeforeTheStart);
+        if let (Some(touched), None) = (touched, digest) {
             self.notify(
                 "metadata_changed",
                 tracing::Level::WARN,
                 path,
                 inode,
                 committed_byte,
-                format!(
-                    "not deleting {path}: its {committed_byte} bytes were archived before the \
-                     restart, but its mtime or ctime is not the one the archiving batch recorded \
-                     (a touch, a chmod, a hard link made or removed, a rewrite while the engine \
-                     was down, or an earlier delete attempt of this engine that moved it aside \
-                     and put it back - which cannot be told apart); it is KEPT, and deleted only \
-                     if a later commit covers it unchanged - otherwise remove it by hand once you \
-                     know it holds nothing new"
-                ),
+                touched.message(path, committed_byte, false),
             );
             return;
         }
@@ -2851,10 +3256,15 @@ impl FileSource {
             pages,
             end_byte: committed_byte,
             mtime: md.modified().ok(),
-            ctime: archived_ctime.or_else(|| ctime_of(&md)),
+            ctime: match touched {
+                Some(_) => ctime_of(&md),
+                None => archived_ctime.or_else(|| ctime_of(&md)),
+            },
             nlink: nlink_of(&md),
+            bytes: before_delete::Bytes::new(digest),
             since: Instant::now(),
-            told: false,
+            told: Vec::new(),
+            touched,
         }));
     }
 
@@ -2968,9 +3378,11 @@ impl FileSource {
                         "not deleting {path}: the ledger has all its {} bytes as archived, but \
                          {what}, so the file can be the only copy and is KEPT. If the objects \
                          were removed on purpose (by a lifecycle rule, say), remove the file by \
-                         hand. Otherwise bring them back, or copy the file to a new name that a \
-                         source pattern matches, which archives it again. The store is asked \
-                         again at the next start",
+                         hand once you know that it holds nothing new: it was not compared with \
+                         what was archived, so it can also hold what was never archived. \
+                         Otherwise bring them back, or copy the file to a new name that a source \
+                         pattern matches, which archives it again. The store is asked again at \
+                         the next start",
                         asked.end_byte
                     ),
                 );
@@ -3014,7 +3426,12 @@ impl FileSource {
         }
         let cursor = self.cursors.get(path)?;
         let candidate = cursor.delete_candidate()?.clone();
-        if candidate.since.elapsed() < self.delete_quiet || !cursor.archive_is_there() {
+        if candidate.since.elapsed() < self.delete_quiet {
+            return None;
+        }
+        // Also for one that is not deleted in any case: what is said of it is
+        // that it is archived.
+        if !cursor.archive_is_there() {
             return None;
         }
         if self.is_needed(path, &candidate) {
@@ -3047,12 +3464,15 @@ impl FileSource {
             candidate,
             held,
             without_open_check: self.delete_without_open_check,
+            time: before_delete::Time::OneRead,
             #[cfg(test)]
             no_open_check: self.no_open_check,
             #[cfg(test)]
             hook: self.before_delete.clone(),
             #[cfg(test)]
             first_aside: self.first_aside.clone(),
+            #[cfg(test)]
+            while_hashed: self.while_hashed.clone(),
             #[cfg(test)]
             after_lease: self.after_lease.clone(),
             #[cfg(test)]
@@ -3094,7 +3514,7 @@ impl FileSource {
 
     /// Apply what a delete did to `path`'s cursor, and say so. Returns
     /// whether the file was deleted.
-    fn settle_delete(&mut self, path: &str, attempt: DeleteAttempt) -> bool {
+    fn settle_delete(&mut self, path: &str, attempted: Attempted) -> bool {
         let Some(candidate) = self
             .cursors
             .get(path)
@@ -3104,6 +3524,14 @@ impl FileSource {
         };
         let (inode, archived) = (candidate.inode, candidate.end_byte);
         let quiet = self.delete_quiet.as_secs();
+        self.to_compare.remove(path);
+        let hashed = attempted.hashed.as_ref().map_or(0, |hashed| hashed.pos());
+        let candidate = attempted.touched.unwrap_or(candidate);
+        let cursor = self.cursors.get_mut(path);
+        if let Some(standing) = cursor.and_then(FileCursor::delete_candidate_mut) {
+            *standing = candidate.clone();
+            standing.bytes.hashed = attempted.hashed;
+        }
         // A file archived under several names (#378): its other names'
         // deletes, by this engine and in the same pass, run beside this one.
         // They hold the file open while they check it, and move its ctime
@@ -3118,21 +3546,29 @@ impl FileSource {
                  them, by this engine in the same pass, also causes this (#378)."
                 )
             });
-        // For an outcome that repeats while its cause lasts: the first time
-        // at `level`, then at debug.
-        let once = |fs: &mut Self, level: tracing::Level| {
-            let first = fs
-                .cursors
-                .get_mut(path)
-                .and_then(FileCursor::delete_candidate_mut)
-                .is_some_and(|c| !std::mem::replace(&mut c.told, true));
-            if first {
-                level
-            } else {
-                tracing::Level::DEBUG
+        // For an outcome that repeats while its cause lasts: the first time for
+        // each `reason` at `level`, then at debug.
+        let once = |fs: &mut Self, reason: &'static str, level: tracing::Level| {
+            let cursor = fs.cursors.get_mut(path);
+            match cursor.and_then(FileCursor::delete_candidate_mut) {
+                Some(candidate) if !candidate.told.contains(&reason) => {
+                    candidate.told.push(reason);
+                    level
+                }
+                _ => tracing::Level::DEBUG,
             }
         };
-        match attempt {
+        match attempted.came_to {
+            DeleteAttempt::Comparing => {
+                tracing::debug!(
+                    path,
+                    archived_bytes = archived,
+                    hashed_bytes = hashed,
+                    "not deleting {path} yet: it is being compared with what was archived"
+                );
+                self.to_compare.insert(path.to_owned());
+                false
+            }
             DeleteAttempt::Deleted {
                 unchecked,
                 opened_at_unlink,
@@ -3266,8 +3702,16 @@ impl FileSource {
                 }
                 let (level, mut message) = why.message(path, archived);
                 if why == Kept::MetadataMoved {
+                    if let Some(touched) = candidate.touched {
+                        message = touched.message(path, archived, true);
+                    }
                     message.push_str(&names_hint);
                 }
+                let level = if why == Kept::NoDigest {
+                    no_digest_level()
+                } else {
+                    level
+                };
                 self.notify(why.outcome(), level, path, inode, archived, message);
                 false
             }
@@ -3277,7 +3721,7 @@ impl FileSource {
                 // been silent. The candidate stands - the file is still fully
                 // archived - and the wait starts again, so a held-open file
                 // is not opened and leased on every pass.
-                let level = once(self, tracing::Level::INFO);
+                let level = once(self, "open", tracing::Level::INFO);
                 if let Some(c) = self
                     .cursors
                     .get_mut(path)
@@ -3295,6 +3739,10 @@ impl FileSource {
                     "it is open elsewhere - in another process, or through another descriptor of \
                      this engine - so a writer may still append to it"
                 };
+                let state = match candidate.touched {
+                    None => format!("all {archived} bytes are archived"),
+                    Some(_) => "its mtime or ctime changed since it was read".to_owned(),
+                };
                 self.notify(
                     "open",
                     level,
@@ -3302,10 +3750,9 @@ impl FileSource {
                     inode,
                     archived,
                     format!(
-                        "not deleting {path}: {what}; all {archived} bytes are archived and it \
-                         is KEPT, and tried again after the quiet period ({quiet} s). Nothing to \
-                         do if a writer still uses it; otherwise find what holds it \
-                         open.{names_hint}"
+                        "not deleting {path}: {what}; {state} and it is KEPT, and tried again \
+                         after the quiet period ({quiet} s). Nothing to do if a writer still \
+                         uses it; otherwise find what holds it open.{names_hint}"
                     ),
                 );
                 false
@@ -3340,7 +3787,7 @@ impl FileSource {
                 // The rename aside cannot work as things stand; it will once
                 // the operator fixes the cause. Kept, the wait restarted, and
                 // said once.
-                let level = once(self, tracing::Level::WARN);
+                let level = once(self, "stuck", tracing::Level::WARN);
                 if let Some(c) = self
                     .cursors
                     .get_mut(path)
@@ -3365,12 +3812,52 @@ impl FileSource {
                 );
                 false
             }
+            DeleteAttempt::Unreadable { at, error } => {
+                let level = once(self, "unreadable", tracing::Level::WARN);
+                self.wait_again(path);
+                self.notify(
+                    "failed",
+                    level,
+                    path,
+                    inode,
+                    archived,
+                    format!(
+                        "not deleting {path} yet: it cannot be read again at byte {at}, to \
+                         compare it with what was archived: {error}. It is KEPT, and tried again \
+                         after the quiet period ({quiet} s). If this goes on, look at the disk"
+                    ),
+                );
+                false
+            }
+            DeleteAttempt::Touched => {
+                let level = once(self, "touched", tracing::Level::WARN);
+                self.wait_again(path);
+                // What was hashed is of a file that changed meanwhile. The next
+                // attempt would drop it, and wait once more for that.
+                let cursor = self.cursors.get_mut(path);
+                if let Some(moved) = cursor.and_then(FileCursor::delete_candidate_mut) {
+                    moved.bytes.hashed = None;
+                }
+                self.notify(
+                    "metadata_changed",
+                    level,
+                    path,
+                    inode,
+                    archived,
+                    format!(
+                        "not deleting {path}: its mtime or ctime changed while it was compared \
+                         with what was archived, so it is written to, or touched. It is KEPT, and \
+                         compared again after the quiet period ({quiet} s).{names_hint}"
+                    ),
+                );
+                false
+            }
             DeleteAttempt::Failed { what, ctime } => {
                 // Nothing says the file changed, so the candidate stands and
                 // the next pass tries again; dropping it would keep an
                 // archived file forever over one transient failure (review of
                 // #631). Said once; repeats are debug.
-                let level = once(self, tracing::Level::WARN);
+                let level = once(self, "failed", tracing::Level::WARN);
                 if let (Some(c), Some(_)) = (
                     self.cursors
                         .get_mut(path)
@@ -3395,16 +3882,130 @@ impl FileSource {
         }
     }
 
+    /// The wait for the delete of `path` starts again.
+    fn wait_again(&mut self, path: &str) {
+        let cursor = self.cursors.get_mut(path);
+        if let Some(candidate) = cursor.and_then(FileCursor::delete_candidate_mut) {
+            candidate.since = Instant::now();
+        }
+    }
+
     /// Delete `path` if its cursor holds a [`DeleteCandidate`] that has waited
     /// out the quiet period and the file is still exactly what it recorded
     /// (#619), on the blocking pool. Returns whether the file was deleted;
     /// its cursor goes with it.
+    ///
+    /// One [`before_delete::READ`] of it is compared: a commit does not hold up
+    /// the ones after it. The passes go on with a longer file
+    /// ([`Self::delete_due`]).
     async fn delete_if_quiet(&mut self, path: &str) -> bool {
         let Some(job) = self.due_delete(path) else {
             return false;
         };
-        let attempt = job.run_blocking().await;
-        self.settle_delete(path, attempt)
+        let attempted = job.run_blocking().await;
+        self.settle_delete(path, attempted)
+    }
+
+    /// Run the deletes of `sources` that are due, and return which of the files
+    /// are not at their paths any more.
+    ///
+    /// Each file is read once more before it goes, and a pass must not wait for
+    /// long for that. So no file is read for longer than `hash_for` in a pass,
+    /// and none is started any more once all of them together have been read for
+    /// that long for each place of the pool. Those that are not started, and
+    /// those that are not at their ends, go on in the next pass, in the order of
+    /// [`in_turns`]. The first of them is read at least a bit in every pass.
+    async fn delete_due(
+        &mut self,
+        sources: &[DiscoveredSource],
+    ) -> std::collections::HashSet<usize> {
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let mut gone = std::collections::HashSet::new();
+        if !self.delete_after_commit {
+            return gone;
+        }
+        for source in sources {
+            self.to_compare.remove(&source.source_name);
+        }
+        // What is left this pass was not given. One that somebody else removed
+        // or renamed is in no list any more.
+        self.to_compare.retain(|path| {
+            !std::fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        });
+        let due: Vec<(usize, DeleteJob)> = sources
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| self.due_delete(&s.source_name).map(|job| (i, job)))
+            .collect();
+        let mut due = in_turns(due);
+        Self::lend_once(&mut due);
+        let each = self.hash_for;
+        let hashing = Arc::new(AtomicU64::new(0));
+        let deletes = due.into_iter().enumerate().map(|(turn, (i, mut job))| {
+            let hashing = hashing.clone();
+            async move {
+                let spent = Duration::from_nanos(hashing.load(Ordering::Relaxed));
+                if !may_start(turn, spent, each) {
+                    return (i, None);
+                }
+                job.time = before_delete::Time::Until(Instant::now() + each);
+                let attempted = job.run_blocking().await;
+                hashing.fetch_add(nanos(attempted.hashing), Ordering::Relaxed);
+                (i, Some(attempted))
+            }
+        });
+        let attempts: Vec<(usize, Option<Attempted>)> = futures::stream::iter(deletes)
+            .buffer_unordered(FILE_READ_CONCURRENCY)
+            .collect()
+            .await;
+        for (i, attempted) in attempts {
+            let path = &sources[i].source_name;
+            let Some(attempted) = attempted else {
+                self.to_compare.insert(path.clone());
+                continue;
+            };
+            // Removed or renamed by somebody else: there is nothing to read, and
+            // no read has to fail for it, unless another file was found at the
+            // path before and waits for its turn.
+            let left = matches!(attempted.came_to, DeleteAttempt::Kept(Kept::Gone))
+                && self.cursors.get(path).is_some_and(|c| c.waiting.is_none());
+            if self.settle_delete(path, attempted) || left {
+                gone.insert(i);
+            }
+        }
+        if let Some(metrics) = vtop_core::telemetry::metrics() {
+            let waiting: u64 = self.still_to_compare().iter().map(|file| file.bytes).sum();
+            let waiting = i64::try_from(waiting).unwrap_or(i64::MAX);
+            metrics.file_delete_waiting_bytes.set(waiting);
+        }
+        gone
+    }
+
+    /// The files whose delete is due and that are not compared to their ends
+    /// with what was archived: the next pass over them goes on with it.
+    pub fn still_to_compare(&self) -> Vec<ToCompare> {
+        let of = |path: &String| {
+            let candidate = self.cursors.get(path)?.delete_candidate()?;
+            Some(ToCompare {
+                source: DiscoveredSource {
+                    source_type: SourceType::File,
+                    source_name: path.clone(),
+                    format: self.format.clone(),
+                },
+                since: candidate.since,
+                bytes: candidate.end_byte.saturating_sub(candidate.bytes.done()),
+            })
+        };
+        self.to_compare.iter().filter_map(of).collect()
+    }
+
+    /// The engine stops: from now on a pass compares one
+    /// [`before_delete::READ`] of one file with what was archived. The others
+    /// are deleted after the next start.
+    pub fn compare_no_more(&mut self) {
+        self.hash_for = Duration::ZERO;
     }
 
     /// Whether this cycle can skip opening `path` entirely (#100).
@@ -3636,6 +4237,16 @@ impl FileSource {
         // knows them all (#748); the read carried it on, or restarted it at
         // byte 0 on a discontinuity.
         let prefix_digest = PrefixState::digest_at(prefix.as_ref(), end);
+        if self.delete_after_commit {
+            // The seed's is of what is committed: see [`Rare::digests`].
+            if let Some(PrefixState::Seeded { at, digest }) = cursor.prefix {
+                if at == cursor.committed_byte {
+                    cursor.note_committed_digest(at, Some(digest));
+                }
+            }
+            let digest = prefix_digest.as_ref().and_then(SeededDigest::of);
+            cursor.note_digest(start, end, digest);
+        }
         cursor.prefix = prefix;
         // What the read ACTUALLY observed, not what a stat saw before it: the
         // file can grow between the two, and recording the earlier identity
@@ -3888,9 +4499,12 @@ impl FileSource {
         cursor.confirmed_for = None;
         cursor.set_delete_candidate(None);
         cursor.leave_file();
-        // The old cursor's digest is of its own read position, not of `at`:
-        // this one records none until it reads the file from byte 0 (#748).
-        cursor.prefix = None;
+        // The old cursor's digest, if it had read no further than `at`; the
+        // next read proves it, as it does a restart's. Else this one records
+        // none until it reads the file from byte 0 (#748).
+        cursor.prefix = chosen
+            .digest
+            .map(|digest| PrefixState::Seeded { at, digest });
         // The evidence it was proven by is what the next read checks: an
         // unknown mtime, so it is read rather than skipped.
         cursor.seen = Some(FileIdentity {
@@ -7157,26 +7771,7 @@ impl SourceAdapter for FileSource {
         // file would make its delete's lease fail.
         self.expire_rotated();
         self.follow_departures().await;
-        let mut due: Vec<(usize, DeleteJob)> = sources
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| self.due_delete(&s.source_name).map(|job| (i, job)))
-            .collect();
-        Self::lend_once(&mut due);
-        let attempts: Vec<(usize, DeleteAttempt)> = futures::stream::iter(
-            due.into_iter()
-                .map(|(i, job)| async move { (i, job.run_blocking().await) }),
-        )
-        .buffer_unordered(FILE_READ_CONCURRENCY)
-        .collect()
-        .await;
-        // A set, so the filter below stays linear however many go at once.
-        let mut deleted = std::collections::HashSet::new();
-        for (i, attempt) in attempts {
-            if self.settle_delete(&sources[i].source_name, attempt) {
-                deleted.insert(i);
-            }
-        }
+        let deleted = self.delete_due(sources).await;
         self.reached_cut.clear();
         self.holders = None;
         // A bounded pass (#736) starts where the last one stopped, so every
@@ -7552,6 +8147,10 @@ impl SourceAdapter for FileSource {
                 return Ok(());
             }
             c.committed_byte = *end_byte;
+            if self.delete_after_commit {
+                let digest = marker.prefix_digest().and_then(SeededDigest::of);
+                c.note_committed_digest(*end_byte, digest);
+            }
             c.confirmed_for = crate::continuity::ConfirmedFile::of(
                 *marker_inode,
                 marker_content.as_ref(),
@@ -7575,6 +8174,7 @@ impl SourceAdapter for FileSource {
                 // because it is stale.
                 c.read_byte = *end_byte;
             }
+            c.take_up_digest();
             if recovered {
                 // Whatever its end, a recovered commit judged current
                 // describes the file now at the path, and the seed may
@@ -7655,6 +8255,7 @@ impl SourceAdapter for FileSource {
             // them, `continuity::proves` (#647, see `DeleteCandidate::proves`),
             // through one descriptor, whose metadata is what the deferred
             // delete (#619) records as the file's state at this commit.
+            let digest = marker.prefix_digest().and_then(SeededDigest::of);
             let mut candidate = DeleteCandidate {
                 inode: *marker_inode,
                 pages: continuity::Pages::new(
@@ -7665,8 +8266,10 @@ impl SourceAdapter for FileSource {
                 mtime: None,
                 ctime: None,
                 nlink: None,
+                bytes: before_delete::Bytes::new(digest),
                 since: Instant::now(),
-                told: false,
+                told: Vec::new(),
+                touched: None,
             };
             let archived = *end_byte;
             let is_symlink = std::fs::symlink_metadata(Path::new(path))
@@ -7724,6 +8327,24 @@ impl SourceAdapter for FileSource {
                     Err(_) => Compared::Kept(Kept::Gone),
                 })
             };
+            // A file whose times moved is kept, and said to be once it was
+            // compared, if it can be.
+            let verdict = match verdict {
+                Some(Compared::Kept(Kept::MetadataMoved)) => {
+                    let touched = if moved_since_read {
+                        Touched::SinceRead
+                    } else {
+                        Touched::SinceCommit
+                    };
+                    candidate.touched = Some(touched);
+                    if digest.is_some() {
+                        Some(Compared::Unchanged)
+                    } else {
+                        Some(Compared::Kept(Kept::MetadataMoved))
+                    }
+                }
+                verdict => verdict,
+            };
             match verdict {
                 // A stale batch that never reached the end of its file: no
                 // delete was ever due for it.
@@ -7755,23 +8376,11 @@ impl SourceAdapter for FileSource {
                     "not deleting {path} yet: {} bytes beyond this commit are still to be archived",
                     len - archived
                 ),
-                Some(Compared::Kept(Kept::MetadataMoved)) if moved_since_read => self.notify(
-                    "metadata_changed",
-                    tracing::Level::WARN,
-                    path,
-                    *marker_inode,
-                    archived,
-                    format!(
-                        "not deleting {path}: its {archived} bytes were archived, but its mtime \
-                         or ctime is not the one the archiving batch recorded when it read the \
-                         file (a touch, a chmod, a hard link made or removed, or a rewrite since \
-                         the read - which cannot be told apart); it is KEPT, and deleted only if \
-                         a later commit covers it unchanged - otherwise remove it by hand once \
-                         you know it holds nothing new"
-                    ),
-                ),
                 Some(Compared::Kept(why)) => {
-                    let (level, message) = why.message(path, archived);
+                    let (level, mut message) = why.message(path, archived);
+                    if let Some(touched) = candidate.touched {
+                        message = touched.message(path, archived, false);
+                    }
                     self.notify(why.outcome(), level, path, *marker_inode, archived, message);
                 }
                 Some(Compared::Unchanged) => {
@@ -7782,11 +8391,12 @@ impl SourceAdapter for FileSource {
                     // like this for the quiet period, and only if no process
                     // has it open then; until then it is kept, and read as
                     // usual.
+                    let untouched = candidate.touched.is_none();
                     self.cursors
                         .entry(path.clone())
                         .or_default()
                         .set_delete_candidate(Some(candidate));
-                    if !self.delete_quiet.is_zero() {
+                    if !self.delete_quiet.is_zero() && untouched {
                         tracing::debug!(
                             path,
                             archived_bytes = archived,
@@ -7937,6 +8547,7 @@ impl SourceAdapter for FileSource {
         let c = self.cursors.entry(path.clone()).or_default();
         c.read_byte = (*start_byte).max(c.committed_byte);
         c.set_rewound_for(current_inode.map(|inode| (inode, c.read_byte)));
+        c.take_up_digest();
         // These bytes will be handed out again, with fresh records.
         c.generations.reissue_from(c.read_byte);
         tracing::warn!(
@@ -8206,11 +8817,14 @@ fn inode_of(md: &std::fs::Metadata) -> Option<u64> {
 }
 
 mod archived;
+mod before_delete;
 mod follow;
 mod replaced;
 use archived::{Archived, ByHead, RangeProof};
 pub use archived::{LedgerRow, LedgerRows};
 pub use replaced::{ReplacedContent, WantedContents};
+#[cfg(all(test, unix))]
+mod before_delete_tests;
 #[cfg(all(test, unix))]
 mod follow_tests;
 #[cfg(all(test, unix))]
@@ -8279,6 +8893,8 @@ mod tests {
             Kept::LinksChanged { then: 2, now: 1 },
             Kept::Gone,
             Kept::Symlink,
+            Kept::OtherBytes,
+            Kept::NoDigest,
         ];
         let named = [
             "deleted",
@@ -9030,16 +9646,18 @@ mod tests {
             mtime: None,
             ctime: None,
             nlink: None,
+            bytes: before_delete::Bytes::new(None),
             since: Instant::now(),
-            told: false,
+            told: Vec::new(),
+            touched: None,
         };
         cursor.set_handed_on(true);
         cursor.set_rewound_for(Some((7, 3)));
         cursor.set_delete_candidate(Some(candidate));
-        cursor.delete_candidate_mut().unwrap().told = true;
+        cursor.delete_candidate_mut().unwrap().told.push("open");
         assert!(cursor.handed_on());
         assert_eq!(cursor.rewound_for(), Some((7, 3)));
-        assert!(cursor.delete_candidate().unwrap().told);
+        assert_eq!(cursor.delete_candidate().unwrap().told, ["open"]);
 
         // Each is let go without the others.
         cursor.set_handed_on(false);
@@ -12853,6 +13471,7 @@ mod tests {
             row.content.clone(),
             row.tail.clone(),
         );
+        fs.seed_prefix_digest(path, row.end, row.digest.clone());
         fs.arm_delete_from_seed(path, Some(&row.mtime), row.ctime.as_deref());
         fs
     }
@@ -13098,6 +13717,7 @@ mod tests {
             let row = archived_row(&path).await;
             let (content, tail) = (row.content.clone(), row.tail.clone());
             fs.seed_committed_from(&path, row.end, row.inode, Some(row.size), content, tail);
+            fs.seed_prefix_digest(&path, row.end, row.digest.clone());
             fs.arm_delete_from_seed(&path, Some(&row.mtime), row.ctime.as_deref());
         }
         let mut asked = fs.archives_to_ask(usize::MAX);
@@ -13231,6 +13851,8 @@ mod tests {
             content_fingerprint,
             tail_fingerprint,
         );
+        let digest = read[0].progress_end.prefix_digest();
+        after.seed_prefix_digest(&path, end_byte, digest.cloned());
         after.arm_delete_from_seed(&path, Some(&mtime), read[0].progress_end.ctime());
         std::thread::sleep(quiet * 2);
         the_store_has_all(&mut legacy);
@@ -13765,7 +14387,7 @@ mod tests {
             notice(
                 &after,
                 &format!(
-                    "not deleting {path}: its {end_byte} bytes were archived before the \
+                    "not deleting {path}: its {end_byte} bytes were read and committed before the \
                      restart, but its mtime or ctime is not the one the archiving batch recorded"
                 )
             ) && notice(&after, "it is KEPT")
@@ -13801,7 +14423,7 @@ mod tests {
             .unwrap();
         let read_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         rewrite_between_the_pages_setting_the_mtime_back(&path, read_mtime);
-        let metadata_changed = decisions("metadata_changed");
+        let not_archived = decisions("not_archived");
         fs.commit_progress(&read[0].progress_end).await.unwrap();
         for _ in 0..3 {
             pass_after(&mut fs, &path, quiet).await;
@@ -13815,15 +14437,14 @@ mod tests {
             notice(
                 &fs,
                 &format!(
-                    "not deleting {path}: its 12000 bytes were archived, but its mtime or \
-                     ctime is not the one the archiving batch recorded when it read the file"
+                    "not deleting {path}: its 12000 bytes are not the ones that were archived"
                 )
-            ) && notice(&fs, "it is KEPT")
-                && notice(&fs, "remove it by hand once you know it holds nothing new"),
+            ) && notice(&fs, "is KEPT")
+                && notice(&fs, "Copy it to a new name that a source pattern matches"),
             "kept without saying what happened, what the engine did and what to do: {:?}",
             fs.notices
         );
-        assert!(decisions("metadata_changed") > metadata_changed);
+        assert!(decisions("not_archived") > not_archived);
     }
 
     /// Review of #713: a marker whose mtime is empty recorded none, so the
@@ -13879,6 +14500,7 @@ mod tests {
             mtime,
             content_fingerprint,
             tail_fingerprint,
+            prefix_digest,
             ..
         } = archived_long_file(&path).await
         else {
@@ -13896,6 +14518,9 @@ mod tests {
             content_fingerprint,
             tail_fingerprint,
         );
+        // A real row without a ctime has no digest either, and that keeps the
+        // file (`before_delete_tests`). Here it is the ctime that is asked for.
+        after.seed_prefix_digest(&path, end_byte, prefix_digest);
         after.arm_delete_from_seed(&path, Some(&mtime), None);
         assert!(
             after.cursors[&path].delete_candidate().is_some(),
@@ -14893,7 +15518,12 @@ mod tests {
                  with the rewrite unread"
             );
             assert!(
-                notice(&fs, &format!("not deleting {path}: its 12000 bytes look archived, but its mtime or ctime changed")),
+                notice(
+                    &fs,
+                    &format!(
+                        "not deleting {path}: its 12000 bytes are not the ones that were archived"
+                    )
+                ),
                 "{:?}",
                 fs.notices
             );
@@ -14937,7 +15567,12 @@ mod tests {
             "rewritten between the read and the commit, and deleted with the rewrite unread"
         );
         assert!(
-            notice(&fs, &format!("not deleting {path}: its 12000 bytes were archived, but its mtime or ctime is not the one the archiving batch recorded when it read the file")),
+            notice(
+                &fs,
+                &format!(
+                    "not deleting {path}: its 12000 bytes are not the ones that were archived"
+                )
+            ),
             "{:?}",
             fs.notices
         );
@@ -16136,8 +16771,10 @@ mod tests {
                 mtime: None,
                 ctime: None,
                 nlink: None,
+                bytes: before_delete::Bytes::new(None),
                 since: Instant::now(),
-                told: false,
+                told: Vec::new(),
+                touched: None,
             }
         };
         let content = ContentFingerprint::of(old.as_bytes());
@@ -16382,8 +17019,10 @@ mod tests {
             mtime: None,
             ctime: None,
             nlink: None,
+            bytes: before_delete::Bytes::new(None),
             since: Instant::now(),
-            told: false,
+            told: Vec::new(),
+            touched: None,
         };
         let kept = |candidate: DeleteCandidate| match candidate.compare(&file, true) {
             Compared::Kept(why) => why,
@@ -16580,6 +17219,7 @@ mod tests {
         size: u64,
         content: Option<ContentFingerprint>,
         tail: Option<ContentFingerprint>,
+        digest: Option<PrefixDigest>,
         mtime: String,
         ctime: Option<String>,
     }
@@ -16596,6 +17236,7 @@ mod tests {
             ctime,
             content_fingerprint,
             tail_fingerprint,
+            prefix_digest,
             ..
         } = read[0].progress_end.clone()
         else {
@@ -16607,6 +17248,7 @@ mod tests {
             size: file_size,
             content: content_fingerprint,
             tail: tail_fingerprint,
+            digest: prefix_digest,
             mtime,
             ctime,
         }
@@ -16873,6 +17515,7 @@ mod tests {
             tail: continuity::Tail::at(8, Some(content.clone())).unwrap(),
             min_len: 8,
             ctime: None,
+            digest: None,
         });
         let line = ContentFingerprint::of(b"one\n");
         fs.note_committed("/a", Some(inode), 4, Some(&content), line.as_ref(), None);
@@ -18230,7 +18873,10 @@ mod tests {
             std::os::unix::fs::symlink(&moved, &path).unwrap();
         })
         .await;
-        assert!(matches!(job.run(), DeleteAttempt::Kept(Kept::Symlink)));
+        assert!(matches!(
+            job.run().came_to,
+            DeleteAttempt::Kept(Kept::Symlink)
+        ));
         assert!(std::fs::symlink_metadata(&path)
             .unwrap()
             .file_type()
@@ -18252,7 +18898,7 @@ mod tests {
         .await;
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = done.send(job.run());
+            let _ = done.send(job.run().came_to);
         });
         match result.recv_timeout(Duration::from_secs(10)) {
             Ok(attempt) => assert!(
@@ -18283,7 +18929,7 @@ mod tests {
             std::fs::write(&sub, "not a directory").unwrap();
         })
         .await;
-        match job.run() {
+        match job.run().came_to {
             DeleteAttempt::Failed { what, .. } => {
                 assert!(what.contains("could not be examined"), "{what}")
             }
@@ -18294,7 +18940,7 @@ mod tests {
         let path = dir.path().join("app.log").to_string_lossy().into_owned();
         std::fs::write(&path, "one\ntwo\n").unwrap();
         let job = due_after(&path, || std::fs::remove_file(&path).unwrap()).await;
-        assert!(matches!(job.run(), DeleteAttempt::Kept(Kept::Gone)));
+        assert!(matches!(job.run().came_to, DeleteAttempt::Kept(Kept::Gone)));
     }
 
     #[cfg(unix)]
@@ -18306,6 +18952,9 @@ mod tests {
             DeleteAttempt::Refused(_) => "refused",
             DeleteAttempt::Stuck(_) => "stuck",
             DeleteAttempt::Failed { .. } => "failed",
+            DeleteAttempt::Unreadable { .. } => "unreadable",
+            DeleteAttempt::Touched => "touched",
+            DeleteAttempt::Comparing => "comparing",
         }
     }
 
@@ -18653,7 +19302,7 @@ mod tests {
             // The superuser opens anything: there is no such failure to see.
             return;
         }
-        match job.run() {
+        match job.run().came_to {
             DeleteAttempt::Failed { what, .. } => {
                 assert!(what.contains("could not be opened"), "{what}")
             }

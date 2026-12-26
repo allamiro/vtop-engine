@@ -162,7 +162,8 @@ pub const SERVER_SIDE_ENCRYPTION_MODES: [&str; 3] = ["none", "sse-s3", "sse-kms"
 /// `deleted`, `deleted_unchecked` (deleted under `delete_without_open_check`
 /// with no lease to prove no process had it open), or why
 /// `delete_after_commit` kept a fully archived file. `not_archived`: a range of
-/// it was given up, so the file is the only copy of that range.
+/// it was given up, or it holds other bytes than were archived, so the file is
+/// the only copy of them.
 pub const FILE_DELETE_OUTCOMES: [&str; 21] = [
     "deleted",
     "deleted_unchecked",
@@ -417,6 +418,11 @@ pub struct Metrics {
     /// be deleted until the operator acts; any `deleted_unchecked` means the
     /// operator is living with the opt-in's two windows.
     pub file_delete_decisions_total: IntCounterVec,
+
+    /// Bytes of archived files whose delete is due and that are still to be
+    /// compared with what was archived. It stays above zero, and rises, when
+    /// files arrive faster than they are compared.
+    pub file_delete_waiting_bytes: IntGauge,
 
     /// Files the patterns of a source type match at the last listing, by
     /// `source_type` (`file`, `syslog_spool`). A file that two patterns match
@@ -675,6 +681,11 @@ impl Metrics {
             "delete_after_commit decisions about fully archived files, by outcome (deleted, or why kept); the path is in the log line",
             vec!["outcome"],
         )?;
+        let file_delete_waiting_bytes = IntGauge::with_opts(Opts::new(
+            "file_delete_waiting_bytes",
+            "Bytes of archived files that delete_after_commit is due to delete and has still to compare with what was archived",
+        ))?;
+        registry.register(Box::new(file_delete_waiting_bytes.clone()))?;
         let source_files_matched = IntGaugeVec::new(
             Opts::new(
                 "source_files_matched",
@@ -855,6 +866,7 @@ impl Metrics {
             upload_throttled_total,
             upload_egress_bytes_total,
             file_delete_decisions_total,
+            file_delete_waiting_bytes,
             source_files_matched,
             source_patterns_empty,
             source_open_lines,

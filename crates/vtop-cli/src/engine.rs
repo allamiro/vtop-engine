@@ -22,7 +22,7 @@ use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
 use vtop_adapters::file_source::{
     recorded_ctime, ArchivedEnd, CommittedFile, LedgerRow, LedgerRows, LostWhileLeft, PassLimit,
-    ReplacedContent,
+    ReplacedContent, ToCompare,
 };
 use vtop_adapters::warn_limit::{Said, WarnLimiter};
 #[cfg(feature = "kafka")]
@@ -4599,6 +4599,9 @@ impl Engine {
         let mut read_on = std::collections::HashSet::new();
         // How often each was read on for a re-read that took its turn.
         let mut starved: HashMap<String, usize> = HashMap::new();
+        // The deletes gone on with, by path, and when that was last said.
+        let mut compared: HashMap<String, Instant> = HashMap::new();
+        let mut comparing_said: Option<Instant> = None;
         self.files_left = 0;
         self.sources_not_read = 0;
         self.archives_until = Some(Instant::now() + ARCHIVES_OF_A_RUN);
@@ -4651,6 +4654,31 @@ impl Engine {
                     next.push(buf.source.clone());
                 }
             }
+            // Each pass compares one file at least a bit further with what was
+            // archived, and each delete is of a certain length, so this ends. A
+            // file whose times move meanwhile waits anew and is not in the list.
+            // If more of the file is archived meanwhile, that is another delete.
+            // Either is for the next run: a file that is written to, or touched,
+            // all the time would keep this one going.
+            let mut to_compare = self.still_to_compare(&source_type);
+            to_compare.retain(|file| {
+                let name = file.source.source_name.clone();
+                *compared.entry(name).or_insert(file.since) == file.since
+            });
+            let (deletes, bytes) = (
+                to_compare.len(),
+                to_compare.iter().map(|file| file.bytes).sum::<u64>(),
+            );
+            let with_data = next.len();
+            for file in to_compare {
+                further = true;
+                if !next
+                    .iter()
+                    .any(|s| s.source_name == file.source.source_name)
+                {
+                    next.push(file.source);
+                }
+            }
             let go_on = fewer || further;
             match result {
                 Ok(mut settled) => outcomes.append(&mut settled),
@@ -4673,11 +4701,23 @@ impl Engine {
                 break;
             }
             given = next.len();
-            tracing::info!(
-                sources_left = given,
-                "process-once: {given} source(s) with new data are still to be read; going on \
-                 with the next pass"
-            );
+            if with_data > 0 {
+                tracing::info!(
+                    sources_left = with_data,
+                    "process-once: {with_data} source(s) with new data are still to be read; \
+                     going on with the next pass"
+                );
+            }
+            let said = |at: Instant| at.elapsed() < Duration::from_secs(60);
+            if deletes > 0 && !comparing_said.is_some_and(said) {
+                comparing_said = Some(Instant::now());
+                tracing::info!(
+                    files = deletes,
+                    bytes,
+                    "process-once: {deletes} archived file(s) are still to be compared with what \
+                     was archived before they are deleted, {bytes} bytes; going on with that"
+                );
+            }
             self.only = Some(next);
         }
         self.archives_until = None;
@@ -5198,6 +5238,15 @@ impl Engine {
         }
     }
 
+    /// The files of `source_type` that `delete_after_commit` has begun to
+    /// compare with what was archived ([`FileSource::still_to_compare`]).
+    fn still_to_compare(&mut self, source_type: &SourceType) -> Vec<ToCompare> {
+        let adapter = self.adapters.get_mut(source_type);
+        adapter
+            .and_then(|adapter| adapter.as_any_mut().downcast_mut::<FileSource>())
+            .map_or_else(Vec::new, |files| files.still_to_compare())
+    }
+
     /// Ask the store for the archive of the files that are due to be deleted
     /// and that an earlier process archived a part of, and give the answers to
     /// the file source, which deletes or keeps them
@@ -5214,6 +5263,7 @@ impl Engine {
             return;
         };
         if self.shutting_down {
+            files.compare_no_more();
             self.archive_check = None;
             self.tell_of_kept_files(true);
             return;

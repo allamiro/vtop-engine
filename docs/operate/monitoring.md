@@ -49,6 +49,7 @@ These carry the commit rule:
 | `vtop_source_replay_refused_total` | A failed range its source could not hand back, so it is missing from the archive. For a file that cannot be opened it is counted after five minutes, and the engine still tries. |
 | `vtop_recovery_held_total{reason}` | A range recovery held instead of rewinding (#782). `reason="ledger_write_failed"`: the state store refused the replay decision; check its disk, permissions and connectivity. The range is read again with the ranges above it, so nothing is lost. |
 | `vtop_source_read_errors_total` | A source that cannot be read. |
+| `vtop_file_delete_waiting_bytes` | With `delete_after_commit`: how much of the files that are due to be deleted is still to be compared with what was archived. If it keeps rising, files arrive faster than they are deleted. |
 | `vtop_last_cycle_timestamp_seconds` | When the engine last finished a pass over its sources. It stands still while one source blocks it. |
 | `vtop_replay_required_total`, `vtop_failed_total` | Work repeated, batches failed. |
 | `vtop_stage_duration_seconds{stage}`, `vtop_batch_duration_seconds` | Where time goes, per stage and end to end. |
@@ -100,6 +101,7 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 | [VtopKafkaTopicRecreated](runbooks.md#vtopkafkatopicrecreated) | page | Any `vtop_kafka_partition_events_total{event="recreated_or_truncated"}`: a topic was deleted and recreated, or its log cut short. A recreated topic is read from its beginning if the broker gives topic ids; otherwise records of the new log can be skipped. Kafka only |
 | [VtopRecordedObjectRejected](runbooks.md#vtoprecordedobjectrejected) | ticket | Any `vtop_object_key_decisions_total{decision="adopt_rejected"}` over an hour: an object an earlier attempt uploaded is damaged, gone or unconfirmed. Backends `awscli`, `minio` and `s3cmd`, all source types |
 | [VtopFileOpenedAtDelete](runbooks.md#vtopfileopenedatdelete) | page | Any `vtop_file_delete_decisions_total{outcome="opened_at_unlink"}`: a process opened a file as `delete_after_commit` removed it, and what it writes is not archived. The file source only |
+| [VtopFileNotArchived](runbooks.md#vtopfilenotarchived) | ticket | Any `vtop_file_delete_decisions_total{outcome="not_archived"}` over an hour: `delete_after_commit` kept a file because a part of it is not in the archive, or not as the file holds it. The file source only |
 | [VtopRecoverySizeOnly](runbooks.md#vtoprecoverysizeonly) | ticket | `vtop_recovery_rechecks_total{verification_class="strong", result="size_only"}` above zero: at this start the store could confirm only the size of batches verified strongly. Fires on the value, until a restart that finds none. All source types |
 | [VtopManifestAuthenticationFailed](runbooks.md#vtopmanifestauthenticationfailed) | page | Any `vtop_manifest_authentications_total` with `result` `failed` or `unknown_key`. `retired_key` is left out: it is expected after a key is withdrawn. All source types |
 | [VtopAuditWriteFailed](runbooks.md#vtopauditwritefailed) | ticket | Any `vtop_audit_write_failures_total` over an hour, on an engine or a node |
