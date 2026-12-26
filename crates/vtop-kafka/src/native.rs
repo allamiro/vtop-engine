@@ -7,7 +7,9 @@
 //! duplicate detection) protects the bridge's own retries and NOT a Kafka
 //! client's — a Kafka retry after a lost acknowledgement appends again. That
 //! is the single-writer limitation the surface map records; lifting it needs
-//! a producer-id allocation service the engine does not have.
+//! a producer-id allocation service the engine does not have. An append that
+//! was refused after it was written is the bridge's own to finish: see
+//! [`OpenAppend`].
 //!
 //! Behind the `native` feature: the crate's codecs and listener need no
 //! broker, and a lab that only wants the in-memory backend should not build
@@ -20,6 +22,7 @@ use crate::turnstile::Turnstile;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use uuid::Uuid;
 use vtop_broker::LocalBroker;
 use vtop_protocol::{
@@ -66,10 +69,34 @@ fn record_wire_bytes(record: &ProduceRecord) -> usize {
 /// reserving adjacent sequences and reaching the broker in the other order
 /// would trip its contiguity check, and a reservation the broker refused
 /// would leave a hole every later append trips over — so a reservation is
-/// taken and spent under one lock, and stands only once the broker accepted
-/// it.
+/// taken and spent under one lock, and after a refusal the log says where the
+/// sequence stands.
+#[derive(Default)]
 struct SequenceSpace {
-    next: u64,
+    /// `None` until an append has ended with an answer. The log is asked then,
+    /// so a panic in the middle of one leaves no wrong number behind.
+    next: Option<u64>,
+    open: Option<OpenAppend>,
+}
+
+/// Records of the bridge's own producer that are in the log although their
+/// client was told to try again: the quorum did not answer, or the lease ended
+/// while it was asked.
+///
+/// They come before everything that is appended later, so no quorum can hold a
+/// later set without them. The bridge therefore sends these again before the
+/// next set, and appends that one only once they are on a quorum. So a quorum
+/// that stays away for long leaves one such append in the log for each fencing
+/// epoch, and not one for each try of each client.
+struct OpenAppend {
+    first_sequence: u64,
+    /// The epoch the records were written under.
+    fencing_epoch: u64,
+    records: Vec<ProduceRecord>,
+    /// When it was last refused, and how. A set that waited for its turn
+    /// meanwhile takes this for its answer: with a try of its own for each of
+    /// them, the last in a long line would wait for all the others' time-outs.
+    refused: (Instant, ErrorCode),
 }
 
 /// The producer-epoch space has no room above what the journal or this
@@ -177,6 +204,10 @@ impl ProducerGaps {
 struct ChunkFailure {
     code: ErrorCode,
     first_missing: u64,
+    /// Its place in the set.
+    which: usize,
+    /// The epoch it was sent under.
+    fencing_epoch: u64,
 }
 
 /// The codes a producer retries with the same sequences (review): the
@@ -266,7 +297,7 @@ impl NativeBridge {
             broker,
             config,
             producer_epoch,
-            sequences: std::sync::Mutex::new(SequenceSpace { next: 0 }),
+            sequences: std::sync::Mutex::default(),
             producer_serials: std::sync::Mutex::new(HashMap::new()),
             gaps: std::sync::Mutex::new(ProducerGaps::default()),
             request_id: AtomicU64::new(1),
@@ -280,10 +311,20 @@ impl NativeBridge {
 
     /// The next sequence this bridge would reserve.
     pub fn next_sequence(&self) -> u64 {
+        self.space()
+            .next
+            .unwrap_or_else(|| self.sequence_in_the_log())
+    }
+
+    fn space(&self) -> std::sync::MutexGuard<'_, SequenceSpace> {
         self.sequences
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .next
+    }
+
+    fn sequence_in_the_log(&self) -> u64 {
+        self.broker
+            .next_sequence_of(self.config.producer_id, self.producer_epoch)
     }
 
     fn frame(&self, message: Message) -> WireFrame {
@@ -343,6 +384,19 @@ fn split_for_the_plane(
         appends.push(current);
     }
     Ok(appends)
+}
+
+/// The records of a produce set as the native log takes them, in order.
+fn native_records(batches: &[RecordBatch]) -> Vec<ProduceRecord> {
+    batches
+        .iter()
+        .flat_map(|batch| batch.records.iter())
+        .map(|record| ProduceRecord {
+            timestamp_millis: record.timestamp_millis,
+            key: record.key.clone().unwrap_or_default(),
+            value: record.value.clone().unwrap_or_default(),
+        })
+        .collect()
 }
 
 /// The records that fit `max_bytes` on Kafka's wire, roughly, and at least
@@ -436,15 +490,13 @@ impl NativeBridge {
     /// Under the map lock, so a producer arriving now either finds the entry
     /// and takes a ticket (and it stays) or finds none and makes a fresh one
     /// after ours is gone.
-    fn release_serial(&self, serial: Option<(Uuid, Arc<Turnstile>, u64)>) {
-        if let Some((derived, entry, _)) = serial {
-            let mut serials = self
-                .producer_serials
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if entry.idle() {
-                serials.remove(&derived);
-            }
+    fn release_serial(&self, derived: Uuid, entry: &Turnstile) {
+        let mut serials = self
+            .producer_serials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if entry.idle() {
+            serials.remove(&derived);
         }
     }
 
@@ -463,7 +515,6 @@ impl NativeBridge {
         producer_id: Uuid,
         producer_epoch: u64,
         mut first_sequence: u64,
-        shared: &mut Option<std::sync::MutexGuard<'_, SequenceSpace>>,
         sequenced: Option<Sequenced>,
     ) -> Result<ChunkOutcome, ChunkFailure> {
         let mut outcome = ChunkOutcome {
@@ -473,9 +524,10 @@ impl NativeBridge {
         };
         for (which, records) in appends.into_iter().enumerate() {
             let count = records.len() as u64;
+            let fencing_epoch = self.broker.held_fencing_epoch();
             let request = ProduceRequest {
                 range: self.broker.range().clone(),
-                fencing_epoch: self.broker.held_fencing_epoch(),
+                fencing_epoch,
                 producer_id,
                 producer_epoch,
                 first_sequence,
@@ -494,15 +546,14 @@ impl NativeBridge {
                         .ok_or(ChunkFailure {
                             code: ErrorCode::InvalidRecord,
                             first_missing: first_sequence,
+                            which,
+                            fencing_epoch,
                         })?;
                     if response.outcomes.iter().all(|outcome| outcome.duplicate) {
                         outcome.duplicates += 1;
                     }
                     outcome.base_offset.get_or_insert(offset);
                     first_sequence += count;
-                    if let Some(guard) = shared.as_mut() {
-                        guard.next = first_sequence;
-                    }
                 }
                 Message::Error(error) => {
                     let code = match (sequenced, error.code) {
@@ -529,6 +580,8 @@ impl NativeBridge {
                     return Err(ChunkFailure {
                         code,
                         first_missing: first_sequence,
+                        which,
+                        fencing_epoch,
                     });
                 }
                 other => {
@@ -536,9 +589,203 @@ impl NativeBridge {
                     return Err(ChunkFailure {
                         code: ErrorCode::InvalidRecord,
                         first_missing: first_sequence,
+                        which,
+                        fencing_epoch,
                     });
                 }
             }
+        }
+        Ok(outcome)
+    }
+
+    /// Append a set as the bridge's own producer: reserved and spent under ONE
+    /// lock (review), because the broker requires contiguous sequences in
+    /// arrival order, so no other produce may reach it between this reservation
+    /// and this append. `cut` gives the set's appends, and is asked again only
+    /// for one that stays open.
+    fn append_shared(
+        &self,
+        cut: impl Fn() -> Result<Vec<Vec<ProduceRecord>>, ErrorCode>,
+    ) -> Result<ChunkOutcome, ErrorCode> {
+        let appends = cut()?;
+        let arrived = Instant::now();
+        let mut space = self.space();
+        if let Some(outcome) = self.finish_open(&mut space, &appends, arrived)? {
+            return Ok(outcome);
+        }
+        let (producer_id, producer_epoch) = (self.config.producer_id, self.producer_epoch);
+        let total: u64 = appends.iter().map(|chunk| chunk.len() as u64).sum();
+        let first = space.next.take();
+        let first = first.unwrap_or_else(|| self.sequence_in_the_log());
+        let failure = match self.append_chunks(appends, producer_id, producer_epoch, first, None) {
+            Ok(outcome) => {
+                space.next = Some(first + total);
+                return Ok(outcome);
+            }
+            Err(failure) => failure,
+        };
+        // A refusal can come after the append (a lost quorum, an ended lease),
+        // and then the sequence is spent. Handed out again, it would refuse the
+        // records of every other client as a conflict, for as long as this
+        // bridge lives.
+        let next = self.sequence_in_the_log();
+        space.next = Some(next);
+        if next > failure.first_missing {
+            tracing::warn!(
+                records = next - failure.first_missing,
+                "native produce left open: records without idempotence are in the log and not on \
+                 a quorum. They are sent again before any later set; until a quorum has them, \
+                 nothing of a later one is appended, and its client is told to retry"
+            );
+            space.open = cut()?
+                .into_iter()
+                .nth(failure.which)
+                .map(|records| OpenAppend {
+                    first_sequence: failure.first_missing,
+                    fencing_epoch: failure.fencing_epoch,
+                    records,
+                    refused: (Instant::now(), failure.code),
+                });
+        }
+        Err(failure.code)
+    }
+
+    /// Bring an append that was left open to a quorum, before anything is
+    /// appended behind it. If `set` has the same records, this was the retry it
+    /// waited for, and the answer is theirs.
+    fn finish_open(
+        &self,
+        space: &mut SequenceSpace,
+        set: &[Vec<ProduceRecord>],
+        arrived: Instant,
+    ) -> Result<Option<ChunkOutcome>, ErrorCode> {
+        let Some(open) = &mut space.open else {
+            return Ok(None);
+        };
+        let (refused_at, code) = open.refused;
+        if refused_at > arrived {
+            return Err(code);
+        }
+        let sent = self.append_chunks(
+            vec![open.records.clone()],
+            self.config.producer_id,
+            self.producer_epoch,
+            open.first_sequence,
+            None,
+        );
+        let outcome = match sent {
+            Ok(outcome) => {
+                let is_the_set = matches!(set, [only] if *only == open.records);
+                tracing::info!(
+                    records = open.records.len(),
+                    base_offset = outcome.base_offset.unwrap_or(-1),
+                    "native produce finished: records whose client was told to retry are on a \
+                     quorum now, and later sets without idempotence are appended again"
+                );
+                is_the_set.then_some(outcome)
+            }
+            Err(failure)
+                if a_client_retries(failure.code)
+                    && open.fencing_epoch == failure.fencing_epoch =>
+            {
+                open.refused = (Instant::now(), failure.code);
+                return Err(failure.code);
+            }
+            // No later try can do better, or not this one: under a newer
+            // epoch the broker may refuse a record of an older one, although a
+            // quorum holds it, until a new record is there too
+            // (`vtop_broker::inherited`). That is the next set, and a quorum
+            // for it holds both. The log says where to go on.
+            Err(_) => {
+                space.next = None;
+                None
+            }
+        };
+        space.open = None;
+        Ok(outcome)
+    }
+
+    /// Append a set of an idempotent Kafka producer, as the identity derived
+    /// from it and with the client's own sequences.
+    fn append_sequenced(
+        &self,
+        appends: Vec<Vec<ProduceRecord>>,
+        sequenced: Sequenced,
+    ) -> Result<ChunkOutcome, ErrorCode> {
+        let producer_id = derived_producer(self.broker.range().range_id, sequenced);
+        let first_sequence = sequenced.first_sequence as u64;
+        // The ticket is taken under the map lock, so arrival at the
+        // map is arrival at the turnstile.
+        let (entry, ticket) = {
+            let mut serials = self
+                .producer_serials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let entry = Arc::clone(serials.entry(producer_id).or_default());
+            let ticket = entry.enter();
+            (entry, ticket)
+        };
+        let turn = entry.wait_turn(ticket);
+        let total: u64 = appends.iter().map(|chunk| chunk.len() as u64).sum();
+        // A producer whose last set failed part-way (review): a set past the
+        // missing sequence is told to try again rather than handed to the
+        // broker to be called out of order; the retry of the broken set is
+        // not past it, and lands.
+        let blocked = self
+            .gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .blocks(producer_id, first_sequence);
+        if let Some(missing) = blocked {
+            tracing::warn!(
+                producer_id = sequenced.producer_id,
+                producer_epoch = sequenced.producer_epoch,
+                first_sequence = sequenced.first_sequence,
+                missing,
+                "native produce held: an earlier set of this producer failed part-way at \
+                 sequence {missing}; sets past it are told to retry until its retry lands"
+            );
+            drop(turn);
+            self.release_serial(producer_id, &entry);
+            return Err(ErrorCode::RequestTimedOut);
+        }
+        let outcome = self.append_chunks(appends, producer_id, 0, first_sequence, Some(sequenced));
+        {
+            let mut gaps = self
+                .gaps
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &outcome {
+                Ok(_) => gaps.settle(producer_id, first_sequence, first_sequence + total),
+                // A retryable failure, with or without a landed prefix
+                // (review): the retry is coming, and the sets queued behind
+                // it wait. A permanent one remembers nothing.
+                Err(failure) if a_client_retries(failure.code) => {
+                    gaps.note(producer_id, failure.first_missing)
+                }
+                Err(_) => {}
+            }
+        }
+        drop(turn);
+        self.release_serial(producer_id, &entry);
+        let outcome = outcome.map_err(|failure| failure.code)?;
+        if outcome.duplicates > 0 || outcome.below_window {
+            tracing::info!(
+                producer_id = sequenced.producer_id,
+                producer_epoch = sequenced.producer_epoch,
+                first_sequence = sequenced.first_sequence,
+                appends = outcome.duplicates,
+                below_window = outcome.below_window,
+                base_offset = outcome.base_offset.unwrap_or(-1),
+                "idempotent retry acknowledged with its original offset (#457)"
+            );
+        }
+        if outcome.below_window {
+            // Every chunk is persisted now — the ones below the window
+            // were, the rest just landed or were held — and the set is
+            // delivered, which is what this code says to a client. It
+            // carries no offset, and the window left us none to give.
+            return Err(ErrorCode::DuplicateSequenceNumber);
         }
         Ok(outcome)
     }
@@ -596,15 +843,6 @@ impl Bridge for NativeBridge {
                 }
             }
         }
-        let records: Vec<ProduceRecord> = batches
-            .iter()
-            .flat_map(|batch| batch.records.iter())
-            .map(|record| ProduceRecord {
-                timestamp_millis: record.timestamp_millis,
-                key: record.key.clone().unwrap_or_default(),
-                value: record.value.clone().unwrap_or_default(),
-            })
-            .collect();
         // The set becomes native appends the replica plane can frame
         // (review): at most `max_append_records` records and
         // `max_append_bytes` bytes each, in the set's order. Within one
@@ -614,131 +852,28 @@ impl Bridge for NativeBridge {
         // retry then duplicates them — the same retry-duplicates limitation
         // a bridge without idempotence has on a timeout, and the reason the
         // split is as coarse as the plane allows.
-        let appends = split_for_the_plane(
-            records,
-            self.config.max_append_records.max(1),
-            self.config.max_append_bytes.max(1),
-        )?;
-        // Two sequence spaces (#457). WITHOUT an identity, the set is the
-        // bridge's own producer's: reserved and spent under ONE lock
-        // (review) — the broker requires contiguous sequences in arrival
-        // order, so no other produce may reach it between this reservation
-        // and this append, and the reservation stands only once the broker
-        // took it, so a refused append leaves no hole for the next one to
-        // trip over. WITH one, the set is an idempotent Kafka producer's: it
-        // appends as an identity derived from that producer, with the
-        // client's own sequences, and the log's per-record duplicate check
-        // is the idempotence — a retry, whole or after a partial failure,
-        // is answered with the offsets the records already have. The client
-        // orders its own sequences; what this side must order is its own
-        // chunked appends against the client's NEXT set (review): the
-        // producer's stripe lock is held for every chunk of this set, so a
-        // set that arrives while a timed-out one is still appending queues
-        // behind it rather than meeting a gap.
-        let mut shared = None;
-        let mut serial = None;
-        let (producer_id, producer_epoch, first_sequence) = match sequenced {
-            None => {
-                let guard = self
-                    .sequences
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let next = guard.next;
-                shared = Some(guard);
-                (self.config.producer_id, self.producer_epoch, next)
-            }
-            Some(sequenced) => {
-                let derived = derived_producer(self.broker.range().range_id, sequenced);
-                // The ticket is taken under the map lock, so arrival at the
-                // map is arrival at the turnstile.
-                let (entry, ticket) = {
-                    let mut serials = self
-                        .producer_serials
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let entry = Arc::clone(serials.entry(derived).or_default());
-                    let ticket = entry.enter();
-                    (entry, ticket)
-                };
-                serial = Some((derived, entry, ticket));
-                (derived, 0, sequenced.first_sequence as u64)
-            }
+        let cut = || {
+            split_for_the_plane(
+                native_records(batches),
+                self.config.max_append_records.max(1),
+                self.config.max_append_bytes.max(1),
+            )
         };
-        let turn = serial
-            .as_ref()
-            .map(|(_, entry, ticket)| entry.wait_turn(*ticket));
-        let total: u64 = appends.iter().map(|chunk| chunk.len() as u64).sum();
-        // A producer whose last set failed part-way (review): a set past the
-        // missing sequence is told to try again rather than handed to the
-        // broker to be called out of order; the retry of the broken set is
-        // not past it, and lands.
-        if let Some(sequenced) = sequenced {
-            let blocked = self
-                .gaps
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .blocks(producer_id, first_sequence);
-            if let Some(missing) = blocked {
-                tracing::warn!(
-                    producer_id = sequenced.producer_id,
-                    producer_epoch = sequenced.producer_epoch,
-                    first_sequence = sequenced.first_sequence,
-                    missing,
-                    "native produce held: an earlier set of this producer failed part-way at \
-                     sequence {missing}; sets past it are told to retry until its retry lands"
-                );
-                drop(turn);
-                self.release_serial(serial);
-                return Err(ErrorCode::RequestTimedOut);
-            }
-        }
-        let outcome = self.append_chunks(
-            appends,
-            producer_id,
-            producer_epoch,
-            first_sequence,
-            &mut shared,
-            sequenced,
-        );
-        if sequenced.is_some() {
-            let mut gaps = self
-                .gaps
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &outcome {
-                Ok(_) => gaps.settle(producer_id, first_sequence, first_sequence + total),
-                // A retryable failure, with or without a landed prefix
-                // (review): the retry is coming, and the sets queued behind
-                // it wait. A permanent one remembers nothing.
-                Err(failure) if a_client_retries(failure.code) => {
-                    gaps.note(producer_id, failure.first_missing)
-                }
-                Err(_) => {}
-            }
-        }
-        drop(turn);
-        self.release_serial(serial);
-        let outcome = outcome.map_err(|failure| failure.code)?;
-        if let Some(sequenced) = sequenced {
-            if outcome.duplicates > 0 || outcome.below_window {
-                tracing::info!(
-                    producer_id = sequenced.producer_id,
-                    producer_epoch = sequenced.producer_epoch,
-                    first_sequence = sequenced.first_sequence,
-                    appends = outcome.duplicates,
-                    below_window = outcome.below_window,
-                    base_offset = outcome.base_offset.unwrap_or(-1),
-                    "idempotent retry acknowledged with its original offset (#457)"
-                );
-            }
-            if outcome.below_window {
-                // Every chunk is persisted now — the ones below the window
-                // were, the rest just landed or were held — and the set is
-                // delivered, which is what this code says to a client. It
-                // carries no offset, and the window left us none to give.
-                return Err(ErrorCode::DuplicateSequenceNumber);
-            }
-        }
+        // Two sequence spaces (#457). WITHOUT an identity, the set is the
+        // bridge's own producer's: see `append_shared`. WITH one, the set is
+        // an idempotent Kafka producer's: it appends as an identity derived
+        // from that producer, with the client's own sequences, and the log's
+        // per-record duplicate check is the idempotence — a retry, whole or
+        // after a partial failure, is answered with the offsets the records
+        // already have. The client orders its own sequences; what this side
+        // must order is its own chunked appends against the client's NEXT set
+        // (review): the producer's stripe lock is held for every chunk of this
+        // set, so a set that arrives while a timed-out one is still appending
+        // queues behind it rather than meeting a gap.
+        let outcome = match sequenced {
+            None => self.append_shared(cut)?,
+            Some(sequenced) => self.append_sequenced(cut()?, sequenced)?,
+        };
         Ok(Appended {
             base_offset: outcome.base_offset.ok_or(ErrorCode::InvalidRecord)?,
             log_append_time_ms: -1,
