@@ -255,13 +255,18 @@ impl EpochHistoryHealth {
         // Read again, for a mark set since the journal was opened. If that
         // fails, the open's answer stands: it could read the mark.
         let persisted = marker.read().unwrap_or_else(|_| marker.at_open.clone());
+        // The run that wrote it may have failed at the last step, the fsync of
+        // the directory. The mark then reads back, and a power loss takes it.
+        // What is written again below is the mark's own text, never an error of
+        // this read: a history that is whole must not get a mark.
+        let on_disk = persisted.is_some() && marker.sync_name().is_ok();
         *self
             .marker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(marker);
         if let Some(earlier) = persisted {
             self.durable
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+                .store(on_disk, std::sync::atomic::Ordering::SeqCst);
             if !self.broken.swap(true, std::sync::atomic::Ordering::SeqCst) {
                 let message = format!(
                     "replica {} of range {}/{}: its epoch history was marked broken in an \
@@ -274,6 +279,9 @@ impl EpochHistoryHealth {
                     .reason
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(earlier);
+            }
+            if !on_disk {
+                self.persist_now();
             }
             return;
         }
@@ -627,6 +635,12 @@ impl BreakMarker {
             })
             .and_then(|()| self.env.storage.rename(&scratch, &self.path))
             .map_err(|source| FencingEpochJournal::io(&self.path, source))?;
+        self.sync_name()
+    }
+
+    /// Make the mark's directory entry durable. Its bytes are: they are
+    /// fsynced before the rename.
+    fn sync_name(&self) -> BrokerResult<()> {
         FencingEpochJournal::sync_parent(&self.env, &self.path)
     }
 
@@ -2885,6 +2899,107 @@ mod tests {
                 }
             }
             assert_eq!(refused, 1 + usize::from(mark.is_some()), "{mark:?}");
+        }
+    }
+
+    /// The write of the mark fails at each of its steps, and the process starts
+    /// again without a power loss. The mark may read back. The replica takes a
+    /// record only once a power loss cannot remove it.
+    #[test]
+    fn a_mark_that_was_read_back_is_on_disk_before_a_record_is_taken() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        let name = ReplicaName {
+            node_id: uuid::Uuid::from_u128(0xA1),
+            topic: "events.v1",
+            range_id: uuid::Uuid::from_u128(0xC1),
+        };
+        let kind = std::io::ErrorKind::StorageFull;
+        let mut read_back = 0;
+        for op in 0_u64.. {
+            let mut reached = false;
+            for (fault, next) in [
+                (FaultPlan::FailOp { op, kind }, None),
+                (FaultPlan::FailOpsFrom { op, kind }, None),
+                // The disk is still bad when the replica starts again: past
+                // the two reads of the mark, and from the first one on.
+                (FaultPlan::FailOp { op, kind }, Some(2)),
+                (FaultPlan::FailOp { op, kind }, Some(0)),
+            ] {
+                let sim = SimStorage::new();
+                sim.create_dir_all(Path::new("/r"));
+                sim.set_failed_sync_loses_writes(true);
+                let env = sim.env(1);
+                let mut marker = BreakMarker::beside(&env, "/r/fencing-epochs");
+                let health = EpochHistoryHealth::new();
+                health.attach(marker.clone(), &name);
+                let first_op = sim.op_count();
+                sim.set_fault(match fault {
+                    FaultPlan::FailOp { .. } => FaultPlan::FailOp {
+                        op: first_op + op,
+                        kind,
+                    },
+                    _ => FaultPlan::FailOpsFrom {
+                        op: first_op + op,
+                        kind,
+                    },
+                });
+                health.mark(&name, "a test", None);
+                reached |= !health.may_append();
+                sim.set_fault(FaultPlan::None);
+                let restarted = EpochHistoryHealth::new();
+                // As the open of the journal does.
+                marker.at_open = marker.read().unwrap();
+                if marker.at_open.is_none() {
+                    continue;
+                }
+                read_back += u32::from(!health.may_append());
+                if let Some(later) = next {
+                    let op = sim.op_count() + later;
+                    sim.set_fault(FaultPlan::FailOpsFrom { op, kind });
+                }
+                restarted.attach(marker.clone(), &name);
+                assert!(restarted.is_broken());
+                let takes_records = restarted.may_append();
+                assert_eq!(takes_records, next.is_none(), "{fault:?}");
+                sim.crash();
+                sim.reboot();
+                assert!(
+                    !takes_records || marker.read().unwrap().is_some(),
+                    "LOST: records were taken, and the mark is gone ({fault:?})"
+                );
+            }
+            if !reached {
+                break;
+            }
+        }
+        assert!(read_back > 0, "no fault left a mark that reads back");
+    }
+
+    /// A replica whose history is whole starts, and its disk fails from any
+    /// operation of the attach on. It gets no mark, now or once the disk works
+    /// again: that mark would keep it out until a repair.
+    #[test]
+    fn a_whole_history_gets_no_mark_from_a_disk_that_cannot_be_read() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        let name = ReplicaName {
+            node_id: uuid::Uuid::from_u128(0xA1),
+            topic: "events.v1",
+            range_id: uuid::Uuid::from_u128(0xC1),
+        };
+        for later in 0..4 {
+            let sim = SimStorage::new();
+            sim.create_dir_all(Path::new("/r"));
+            let env = sim.env(1);
+            let marker = BreakMarker::beside(&env, "/r/fencing-epochs");
+            let op = sim.op_count() + later;
+            let kind = std::io::ErrorKind::StorageFull;
+            sim.set_fault(FaultPlan::FailOpsFrom { op, kind });
+            let health = EpochHistoryHealth::new();
+            health.attach(marker.clone(), &name);
+            sim.set_fault(FaultPlan::None);
+            std::thread::sleep(Duration::from_millis(1_100));
+            assert!(!health.is_broken(), "{later}");
+            assert_eq!(marker.read().unwrap(), None, "A MARK: {later}");
         }
     }
 
