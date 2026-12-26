@@ -669,6 +669,16 @@ impl Bridge for DualBridge {
         }
     }
 
+    fn serves(&self, topic: &str) -> Option<Result<(), ErrorCode>> {
+        if topic != self.kafka_topic {
+            return Some(Err(ErrorCode::UnknownTopicOrPartition));
+        }
+        match self.read {
+            DualRead::Shadow => self.shadow.serves(&self.shadow_topic),
+            DualRead::Primary | DualRead::Compare => self.primary.serves(&self.primary_topic),
+        }
+    }
+
     fn mark_waits(&self, _topic: &str) -> bool {
         match self.read {
             DualRead::Shadow => self.shadow.mark_waits(&self.shadow_topic),
@@ -1346,6 +1356,9 @@ mod tests {
             Err(ErrorCode::UnknownTopicOrPartition)
         );
         assert_eq!(dual.bounds("nope"), Err(ErrorCode::UnknownTopicOrPartition));
+        let unknown = Err(ErrorCode::UnknownTopicOrPartition);
+        assert_eq!(dual.serves("nope"), Some(unknown));
+        assert_eq!(dual.serves("events"), None, "what the side it reads says");
     }
 
     #[test]
