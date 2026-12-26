@@ -1,0 +1,69 @@
+# Scratch only: the proof of a stack of local commits.
+name: audit and limits try
+on:
+  push:
+    branches: [try/audit-and-limits]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      # Every compile error in one go; the tests run only when there is none.
+      - id: compile
+        if: ${{ !cancelled() }}
+        run: cargo check --workspace --all-targets --locked --keep-going
+      - if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - run: cargo test --locked --no-fail-fast -p vtop-surface -p vtop-observe -p vtop-upload -p vtop-meta -p vtop-kafka
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+      - run: cargo test --locked --no-fail-fast -p vtop-state --features postgres --lib postgres_urls
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+      - run: cargo test --locked --no-fail-fast -p vtop-node -p vtop-cli
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+  without:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: python3 scripts/try/without-the-fix.py
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: nightly-2026-07-22
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        with:
+          tool: cargo-fuzz
+      - run: cp Cargo.lock fuzz/Cargo.lock
+      - run: cargo +nightly-2026-07-22 fuzz build redact --target x86_64-unknown-linux-gnu
+      - run: cargo +nightly-2026-07-22 fuzz run redact --target x86_64-unknown-linux-gnu -- -runs=0
+      - run: cargo +nightly-2026-07-22 fuzz run redact --target x86_64-unknown-linux-gnu -- -max_total_time=600
