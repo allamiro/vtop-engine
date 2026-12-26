@@ -96,8 +96,11 @@ throttles, failed batches) and logged.
 
 **What to do.** Fix the stage that is failing: the object store, its
 credentials, the state store, or the network between them. Restarting the
-engine does not lose data (recovery re-checks what was in flight) but does
-not fix a broken dependency either.
+engine does not fix a broken dependency. From v0.13.0 it does not lose data
+either: recovery re-checks what was in flight, and waits when the object store
+cannot be read. In earlier releases, do not restart the engine while the object
+store is away or cannot be read, if files may be rotated away or Kafka retention
+is short: see [Limitations](../reference/limitations.md).
 
 **When it is safe to ignore.** When the engine is deliberately paused against
 a store you have taken down for maintenance, and the alert is silenced for
@@ -526,6 +529,11 @@ can cover the range then: treat it as lost, unless you find its lines in the arc
 v0.13.0 on the audit lists such a range as a `hole` or as `undecided`
 ([next section](#a-range-the-coverage-audit-lists-as-undecided)).
 
+From v0.13.0, a batch that was `VERIFIED` when the engine stopped is named here only
+once the object store has shown that its object is missing or damaged. Before v0.13.0
+it was also named when the store could not be read at the start. Then the object can be
+there: `vtopctl list-batches --json` has its `object_uri`.
+
 What the audit reports for a range that is lost:
 
 - For a Kafka topic that was deleted and created again it reports a `hole`, once
@@ -615,7 +623,9 @@ when you run it. The gauge is `vtop_coverage_audit_undecided_ranges` in its metr
 
 A WARN, `is taken as archived, without proof`, names the same range once: at a start, or in a running
 engine when the re-read of another range of that file stopped for good and the file is not found, or
-cannot be read at that moment, for example because a mount is away. No later start looks for the file
+cannot be read at that moment, for example because a mount is away. A running engine also writes it when
+it closes the row of a failed re-read for a batch that waits for the object store, or the row of such a
+batch whose object turns out to be missing or wrong. No later start looks for the file
 again. Only if the line goes on with `but its file cannot be opened now`, the row stays open and the
 next start looks again.
 

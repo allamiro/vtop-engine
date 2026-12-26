@@ -124,6 +124,8 @@ struct Recovered {
     pages: continuity::Pages,
     /// Its ctime when the batch that ends at `end` was read.
     ctime: Option<DateTime<Utc>>,
+    /// Some of it is not committed ([`FileSource::range_waits`]).
+    waits: bool,
 }
 
 impl RecoveredFiles {
@@ -140,6 +142,7 @@ impl RecoveredFiles {
             return;
         };
         let size = file.size.max(range.size);
+        let waits = file.waits || range.waits;
         let joins = range.start <= file.end && file.start <= range.end;
         if joins {
             let start = file.start.min(range.start);
@@ -151,6 +154,7 @@ impl RecoveredFiles {
             *file = range;
         }
         file.size = size;
+        file.waits = waits;
     }
 
     /// The named ranges above what is archived of `file`, in the order of their
@@ -184,7 +188,7 @@ struct Missing {
     replaced: bool,
     /// It is the one the path's cursor names.
     own: bool,
-    /// Everything below `archived` is archived.
+    /// Everything below `archived` is archived and committed.
     whole: bool,
 }
 
@@ -1041,6 +1045,7 @@ impl FileSource {
                     size: *file_size,
                     pages: continuity::Pages::new(content_fingerprint.as_ref(), tail.as_ref()),
                     ctime,
+                    waits: false,
                 });
             }
             return;
@@ -1084,6 +1089,7 @@ impl FileSource {
                 size: seen.file_size,
                 pages: seen.pages,
                 ctime: seen.ctime,
+                waits: false,
             });
         }
     }
@@ -1100,6 +1106,44 @@ impl FileSource {
     /// it may not be ([`Self::report_left_behind`]).
     pub fn range_held_back(&mut self, start: &ProgressMarker, end: &ProgressMarker) {
         self.range_named(start, end, true);
+    }
+
+    /// The VERIFIED range from `start` to `end` is not committed at this start,
+    /// because the object store did not answer. If its file is not at the path
+    /// any more, it can be that no committed row names that file, so
+    /// [`Self::report_left_behind`] is told of it here, as
+    /// [`Self::recovered_of_departed`] does of a committed one: the late commit
+    /// says nothing of what the file held above the range.
+    pub fn range_waits(&mut self, start: &ProgressMarker, end: &ProgressMarker) {
+        let (
+            ProgressMarker::File { start_byte, .. },
+            ProgressMarker::File {
+                path,
+                end_byte,
+                inode: Some(inode),
+                file_size,
+                content_fingerprint,
+                tail_fingerprint,
+                ctime,
+                ..
+            },
+        ) = (start, end)
+        else {
+            return;
+        };
+        let tail = continuity::Tail::at(*end_byte, tail_fingerprint.clone());
+        if let Some(recovered) = self.recovered.as_mut() {
+            recovered.add(Recovered {
+                path: path.clone(),
+                inode: *inode,
+                start: *start_byte,
+                end: *end_byte,
+                size: *file_size,
+                pages: continuity::Pages::new(content_fingerprint.as_ref(), tail.as_ref()),
+                ctime: ctime.as_deref().and_then(recorded_ctime),
+                waits: true,
+            });
+        }
     }
 
     fn range_named(&mut self, start: &ProgressMarker, end: &ProgressMarker, verified: bool) {
@@ -1277,7 +1321,8 @@ impl FileSource {
     /// hold, bytes that are not archived. They are not read.
     ///
     /// Of each path that is the file its cursor was seeded with, and the files
-    /// recovery committed batches of beside it. Not of a path no pattern
+    /// recovery committed batches of beside it, or left batches of to wait for
+    /// the object store. Not of a path no pattern
     /// covers any more: it is not a source.
     ///
     /// A file is looked for in its path's directory, by the inode, the first
@@ -1300,8 +1345,8 @@ impl FileSource {
             tracing::warn!(
                 files = recovered.unkept,
                 max = MAX_DEPARTED,
-                "recovery committed batches of more files that are not at their paths any more \
-                 than are looked at here; anything written to those after their last batch is \
+                "recovery found VERIFIED batches of more files that are not at their paths any \
+                 more than are looked at here; anything written to those after their last batch is \
                  not archived, and they are not named"
             );
             self.left_behind += recovered.unkept;
@@ -1430,7 +1475,7 @@ impl FileSource {
                     stopped_short: true,
                     replaced,
                     own: false,
-                    whole: file.start == 0,
+                    whole: file.start == 0 && !file.waits,
                 });
             }
         }
