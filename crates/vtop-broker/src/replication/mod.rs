@@ -1172,7 +1172,7 @@ impl InProcessFollower {
             // (#727), and lowers a gate a crash left raised between clearing
             // the record and lowering it; a no-op otherwise.
             if let Err(problem) = journal.clear_kept_dispute() {
-                eprintln!(
+                vtop_log::stderr_line!(
                     "replica {}: could not write to disk that no dispute is pending, or lower \
                      the fencing-epoch journal's dispute gate, which keeps older binaries out. \
                      The next fence or settlement tries again (#635): {problem}",
@@ -1209,14 +1209,16 @@ impl InProcessFollower {
             caller_tail: record.caller_tail,
         };
         if let Some(reason) = stale {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "replica {}: discarding the recorded epoch-{} dispute from offset {}: {reason} \
                  (#635)",
-                self.node_id, record.fence_epoch, record.from
+                self.node_id,
+                record.fence_epoch,
+                record.from
             );
             if let Err(problem) = journal.clear_kept_dispute() {
                 let from = record.from.max(next_offset);
-                eprintln!(
+                vtop_log::stderr_line!(
                     "replica {}: could not clear the stale dispute record, so it stays held from \
                      offset {from}: no ack passes it until a settlement or a newer fence clears \
                      it (#635): {problem}",
@@ -1231,17 +1233,19 @@ impl InProcessFollower {
         // The dispute is held whether or not that succeeds, and the same
         // fence sent again is not answered before it has.
         if let Err(problem) = journal.record_kept_dispute(record) {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "replica {}: could not write the restored dispute to disk again, or raise the \
                  fencing-epoch journal's dispute gate. The dispute is held, and the next fence \
                  tries again (#635): {problem}",
                 self.node_id
             );
         }
-        eprintln!(
+        vtop_log::stderr_line!(
             "replica {}: restored the epoch-{} fence's dispute over offsets from {}; it caps \
              this replica's acks and status there until that epoch's leader settles it (#635)",
-            self.node_id, record.fence_epoch, record.from
+            self.node_id,
+            record.fence_epoch,
+            record.from
         );
         Some(held)
     }
@@ -1420,7 +1424,7 @@ impl InProcessFollower {
             return;
         };
         if let Err(problem) = file.save(floor) {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "committed-floor persist failed; the in-memory guard keeps serving and the \
                  durable floor stops advancing until the next open: {problem}"
             );
@@ -1482,7 +1486,7 @@ impl InProcessFollower {
                 if let Err(problem) = self.retire_kept_dispute_locked(&mut kept) {
                     // Still held: the settlement that called this, or the
                     // next one, retries before anything is acked past it.
-                    eprintln!(
+                    vtop_log::stderr_line!(
                         "replica {}: truncated to {offset} but could not clear the recorded \
                          dispute (#635): {problem}",
                         self.node_id
@@ -1654,12 +1658,14 @@ impl InProcessFollower {
         }
         match self.truncate_to(dispute.from) {
             Ok(outcome) => {
-                eprintln!(
+                vtop_log::stderr_line!(
                     "replica {}: discarded {} record(s) from offset {} that the epoch {epoch} \
                      fence kept in dispute; that epoch's leader is appending over them, so \
                      the majority that established it outvoted this replica and they were \
                      never acknowledged (#611)",
-                    self.node_id, outcome.records_removed, dispute.from
+                    self.node_id,
+                    outcome.records_removed,
+                    dispute.from
                 );
                 // `truncate_to` retires it; a dispute still held here is one
                 // whose durable clear failed. Acking over it now would leave
@@ -1871,11 +1877,12 @@ impl InProcessFollower {
         };
         match self.truncate_to(from) {
             Ok(outcome) => {
-                eprintln!(
+                vtop_log::stderr_line!(
                     "replica {}: discarded {} record(s) from offset {from} that this epoch's \
                      leader is appending other records over; a leader holds every record its \
                      epoch acknowledged, so they were never acknowledged (#599)",
-                    self.node_id, outcome.records_removed
+                    self.node_id,
+                    outcome.records_removed
                 );
                 Ok(())
             }
@@ -2546,11 +2553,12 @@ impl InProcessFollower {
                 // fence can still be refused, and the caller never hears the
                 // count then (#727 review).
                 if outcome.records_removed > 0 {
-                    eprintln!(
+                    vtop_log::stderr_line!(
                         "replica {}: discarded {} record(s) from offset {divergence} at the \
                          epoch {fencing_epoch} fence. A newer leader wrote other records there, \
                          and these were never acknowledged. Nothing to do (#611)",
-                        self.node_id, outcome.records_removed
+                        self.node_id,
+                        outcome.records_removed
                     );
                 }
                 Ok(outcome.records_removed)

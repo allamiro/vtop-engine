@@ -267,22 +267,21 @@ impl EpochHistoryHealth {
         if let Some(earlier) = persisted {
             self.durable
                 .store(on_disk, std::sync::atomic::Ordering::SeqCst);
+            let mut message = None;
             if !self.broken.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let message = format!(
+                message = Some(format!(
                     "replica {} of range {}/{}: its epoch history was marked broken in an \
                      earlier run and is still refused; nothing has repaired it. The mark said: \
                      {earlier}",
                     replica.node_id, replica.topic, replica.range_id
-                );
-                eprintln!("error: {message}");
+                ));
                 *self
                     .reason
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(earlier);
             }
-            if !on_disk {
-                self.persist_now();
-            }
+            let saved = if on_disk { None } else { self.persist() };
+            Self::say(message.as_deref(), saved);
             return;
         }
         if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
@@ -293,7 +292,8 @@ impl EpochHistoryHealth {
     /// Mark the history broken because `what` failed, with `error` if the
     /// failure carried one, and persist the mark. Idempotent; only the first
     /// break is reported, so a replica that keeps failing does not repeat
-    /// itself.
+    /// itself. The line comes after the mark: a write to stderr can wait for
+    /// whoever reads it, and a kill in that time must not lose the mark.
     pub(crate) fn mark(
         &self,
         replica: &ReplicaName<'_>,
@@ -317,12 +317,12 @@ impl EpochHistoryHealth {
              replica that serves a repair, with `vtopctl node repair --seal-tail` (#881)",
             replica.node_id, replica.topic, replica.range_id
         );
-        eprintln!("error: {message}");
         *self
             .reason
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message);
-        self.persist_now();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(message.clone());
+        let saved = self.persist();
+        Self::say(Some(&message), saved);
     }
 
     /// Whether a journal write is owed (#727). Never while the history is
@@ -457,7 +457,7 @@ impl EpochHistoryHealth {
                     .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 if let Some(waited) = waited {
-                    eprintln!(
+                    vtop_log::stderr_line!(
                         "replica {} of range {}/{}: its epoch history is written, {} s after the \
                          disk first refused it. No record was taken meanwhile, so it has no hole; \
                          the replica takes part in the range again, with nothing to do (#727)",
@@ -498,7 +498,7 @@ impl EpochHistoryHealth {
                     cause,
                 });
                 drop(waiting);
-                eprintln!("warning: {message}");
+                vtop_log::stderr_line!("warning: {message}");
             }
             Some(waiting) => {
                 let since = waiting.since.elapsed().as_secs();
@@ -536,40 +536,64 @@ impl EpochHistoryHealth {
     }
 
     fn persist_now(&self) {
-        let Some(reason) = self.reason() else {
-            return;
-        };
+        Self::say(None, self.persist());
+    }
+
+    /// Say that the history is broken, if that is news, and what became of the
+    /// mark ([`Self::persist`]).
+    fn say(broken: Option<&str>, saved: Option<Result<String, String>>) {
+        if let Some(message) = broken {
+            vtop_log::stderr_line!("error: {}", Self::broken_line(message, saved.as_ref()));
+        }
+        match saved {
+            Some(Ok(line)) => vtop_log::stderr_line!("warning: {line}"),
+            // The line above has it.
+            Some(Err(_)) if broken.is_some() => {}
+            Some(Err(line)) => {
+                let _ =
+                    vtop_meta::transport::warn_rate_limited("epoch-history-mark-pending", &line);
+            }
+            None => {}
+        }
+    }
+
+    /// `message` says that a restart keeps refusing the replica. That is not so
+    /// while the mark is not on disk.
+    fn broken_line(message: &str, saved: Option<&Result<String, String>>) -> String {
+        match saved {
+            Some(Err(problem)) => format!("{message}. The mark is not safe on disk yet: {problem}"),
+            _ => message.to_owned(),
+        }
+    }
+
+    /// Write the mark. Returns what there is to say: that it is on disk now,
+    /// or why it is not. Nothing if it was on disk before, or if there is no
+    /// break or no journal to write it beside.
+    fn persist(&self) -> Option<Result<String, String>> {
+        let reason = self.reason()?;
         let marker = self
             .marker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let Some(marker) = marker else {
-            // No journal attached yet: attaching one persists it.
-            return;
-        };
-        match marker.write(&reason) {
-            Ok(()) => {
-                if !self.durable.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    eprintln!(
-                        "warning: the broken-history mark is on disk at {}; a restart keeps \
-                         refusing this replica until it is repaired (#881)",
-                        marker.path.display()
-                    );
-                }
-            }
-            Err(error) => {
-                let _ = vtop_meta::transport::warn_rate_limited(
-                    "epoch-history-mark-pending",
-                    &format!(
-                    "the broken-history mark could not be written to {} ({error}); it is retried \
-                     on every fence and append. Until it is on disk a restart would forget the \
-                     break: free space and leave the replica running until this clears (#881)",
-                    marker.path.display()
-                ),
-                );
-            }
+        // No journal attached yet: attaching one persists it.
+        let marker = marker?;
+        if let Err(error) = marker.write(&reason) {
+            return Some(Err(format!(
+                "the broken-history mark could not be written to {} ({error}); it is retried \
+                 on every fence and append. Until it is on disk a restart would forget the \
+                 break: free space and leave the replica running until this clears (#881)",
+                marker.path.display()
+            )));
         }
+        let before = self.durable.swap(true, std::sync::atomic::Ordering::SeqCst);
+        (!before).then(|| {
+            Ok(format!(
+                "the broken-history mark is on disk at {}; a restart keeps refusing this \
+                 replica until it is repaired (#881)",
+                marker.path.display()
+            ))
+        })
     }
 }
 
@@ -988,7 +1012,7 @@ impl FencingEpochJournal {
                      they are not the start of one"
                 )));
             }
-            eprintln!(
+            vtop_log::stderr_line!(
                 "warning: fencing-epoch journal {} held only {len} of its {HEADER_BYTES} header \
                  bytes, left by a creation that a crash or a full disk cut short. It never held \
                  an epoch, so the node writes the header again and is starting with an empty \
@@ -1013,7 +1037,7 @@ impl FencingEpochJournal {
                 .map_err(|source| Self::io(&path, source))
                 .and_then(|()| Self::sync_parent(env, &path));
             if let Err(problem) = &created {
-                eprintln!(
+                vtop_log::stderr_line!(
                     "warning: the header of fencing-epoch journal {} could not be written \
                      ({problem}); the node starts, and takes no record for this range until it \
                      is. If the disk is full, free space, then wait (#727)",
@@ -1123,7 +1147,7 @@ impl FencingEpochJournal {
                 .is_err();
             // Said, not done silently (#727): the same cut on the producer
             // epoch journal prints the same kind of line.
-            eprintln!(
+            vtop_log::stderr_line!(
                 "warning: fencing-epoch journal {} ended in a partial entry ({} bytes at byte \
                  {valid_bytes}), left by an append that a crash or a full disk cut short. That \
                  append never completed, so the node removes the bytes, keeps the {whole} whole \
@@ -1162,7 +1186,7 @@ impl FencingEpochJournal {
         // binaries out a little longer, and the next open retries.
         if journal.dispute_gate && journal.kept_dispute.current().is_none() {
             if let Err(problem) = journal.clear_kept_dispute() {
-                eprintln!(
+                vtop_log::stderr_line!(
                     "fencing-epoch journal {}: could not lower the dispute gate left up with no \
                      dispute recorded; older binaries stay refused until an open lowers it \
                      (#635): {problem}",
@@ -2332,7 +2356,7 @@ fn read_lineage(env: &Env, path: &Path) -> BrokerResult<Option<LeaderLineage>> {
     let bytes = match read.map_err(failed)? {
         Ok(bytes) => bytes,
         Err(len) => {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "leader-lineage sidecar {} is {len} bytes, past the {MAX_LINEAGE_BYTES} of the \
                  largest lineage; following without it, as before #640",
                 path.display()
@@ -2345,7 +2369,7 @@ fn read_lineage(env: &Env, path: &Path) -> BrokerResult<Option<LeaderLineage>> {
     }
     let decoded = decode_lineage(&bytes);
     if let Err(reason) = &decoded {
-        eprintln!(
+        vtop_log::stderr_line!(
             "leader-lineage sidecar {} {reason}; following without it, as before #640",
             path.display()
         );
@@ -2852,6 +2876,67 @@ mod tests {
         let repaired = EpochHistoryHealth::new();
         repaired.attach(journal.break_marker(), &name);
         assert!(!repaired.is_broken());
+    }
+
+    /// The mark is written whatever becomes of the line about it. The process
+    /// used to panic at that line, before the mark, and a restart then took the
+    /// history for whole.
+    #[test]
+    fn a_break_mark_is_on_disk_when_its_line_cannot_be_written() {
+        let name = ReplicaName {
+            node_id: uuid::Uuid::from_u128(0xA1),
+            topic: "events.v1",
+            range_id: uuid::Uuid::from_u128(0xC1),
+        };
+        let dir = TempDir::new().unwrap();
+        let test = "fencing_epochs::tests::a_break_mark_is_on_disk_when_its_line_cannot_be_written";
+        if let Some(path) = crate::without_stderr::child(test, dir.path().as_os_str()) {
+            let journal = FencingEpochJournal::open(Path::new(&path).join("fencing-epochs"));
+            let health = EpochHistoryHealth::new();
+            health.attach(journal.unwrap().break_marker(), &name);
+            health.mark(&name, "a test", None);
+            assert!(health.mark_is_durable());
+            return;
+        }
+        let restarted = EpochHistoryHealth::new();
+        restarted.attach(journal(&dir).break_marker(), &name);
+        assert!(restarted.is_broken());
+        assert!(restarted.reason().unwrap().contains("a test"));
+    }
+
+    /// The line about a break says so when its mark could not be written, and
+    /// not that a restart keeps refusing the replica.
+    #[test]
+    fn the_line_about_a_break_says_that_its_mark_is_not_on_disk() {
+        use vtop_log::sim::{FaultPlan, SimStorage};
+        let name = ReplicaName {
+            node_id: uuid::Uuid::from_u128(0xA1),
+            topic: "events.v1",
+            range_id: uuid::Uuid::from_u128(0xC1),
+        };
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new("/r"));
+        let health = EpochHistoryHealth::new();
+        health.attach(BreakMarker::beside(&sim.env(1), "/r/fencing-epochs"), &name);
+        sim.set_fault(FaultPlan::FailOpsFrom {
+            op: sim.op_count(),
+            kind: std::io::ErrorKind::StorageFull,
+        });
+        health.mark(&name, "a test", None);
+        assert!(!health.mark_is_durable());
+        let refused = health.persist();
+        let line = EpochHistoryHealth::broken_line("It is broken", refused.as_ref());
+        assert!(
+            line.starts_with("It is broken. The mark is not safe on disk yet: ")
+                && line.contains("/r/fencing-epochs.broken"),
+            "{line}"
+        );
+        sim.set_fault(FaultPlan::None);
+        let saved = health.persist();
+        assert!(matches!(saved, Some(Ok(_))), "{saved:?}");
+        let line = EpochHistoryHealth::broken_line("It is broken", saved.as_ref());
+        assert_eq!(line, "It is broken");
+        assert_eq!(health.persist(), None, "said once");
     }
 
     /// Any operation of an open and an attach fails once: the journal does

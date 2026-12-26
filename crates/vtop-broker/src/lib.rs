@@ -27,6 +27,9 @@
 //! requests validate lineage against that store; membership join/leave/assign
 //! remain metadata commands (Raft-proposed in later wiring).
 
+// A line that cannot be written must not panic: see `vtop_log::print`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod accept;
 pub mod committed_floor;
 pub mod fencing_epochs;
@@ -38,6 +41,8 @@ pub mod produce_phases;
 pub mod replication;
 pub mod retention_stats;
 pub mod server_metrics;
+#[cfg(test)]
+mod without_stderr;
 
 use crate::group_commit::{GroupCommitConfig, GroupCommitCoordinator, GroupStage, QueuedProduce};
 use crate::memory_budget::{reject_message, BudgetReservation, ConnectionBudget};
@@ -382,7 +387,7 @@ impl ProducerEpochJournal {
                 )));
             }
             cut_unfinished_write(env, file.as_mut(), &path, 0)?;
-            eprintln!("warning: {}", torn_header_warning(&path, len));
+            vtop_log::stderr_line!("warning: {}", torn_header_warning(&path, len));
             dropped_torn_bytes = len;
             len = 0;
         }
@@ -456,7 +461,7 @@ impl ProducerEpochJournal {
             // the same rule to its own torn tail.
             let whole_end = EPOCH_HEADER_BYTES + entries * EPOCH_ENTRY_BYTES;
             cut_unfinished_write(env, file.as_mut(), &path, whole_end)?;
-            eprintln!(
+            vtop_log::stderr_line!(
                 "warning: {}",
                 torn_entry_warning(&path, whole_end, torn, entries)
             );
@@ -480,7 +485,7 @@ impl ProducerEpochJournal {
             match journal.replace_file(&found) {
                 Ok(()) => {}
                 Err(BrokerError::Io { source, .. }) => {
-                    eprintln!(
+                    vtop_log::stderr_line!(
                         "warning: producer epoch journal {} could not be written anew at the \
                          start ({source}). The node starts. Until the write succeeds it refuses \
                          new producers and new epochs, and the producer whose epoch the journal \
@@ -572,7 +577,7 @@ impl ProducerEpochJournal {
             self.hold(producer_id, epoch);
         }
         if let Some(refused) = self.refused.take() {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "producer epoch journal {} is written again, {} s after the disk first refused \
                  it; new producer epochs are taken again, with nothing to do (#727)",
                 self.path.display(),
@@ -694,7 +699,7 @@ impl ProducerEpochJournal {
                 Some(now.saturating_duration_since(refused.since).as_secs())
             }
         };
-        eprintln!(
+        vtop_log::stderr_line!(
             "warning: producer epoch journal {} could not be written ({source}). Producers \
              whose epoch it holds go on; a new producer or a new epoch is refused, and the write \
              is tried again with the next one, about once a second. If the disk is full, free \
@@ -3862,7 +3867,7 @@ impl NativeServer {
                      genuinely intended."
                 )));
             }
-            eprintln!(
+            vtop_log::stderr_line!(
                 "warning: native endpoint {bound} is PLAINTEXT: sessions carry no certificate, \
                  so a principal is whatever the client declares. Sessions are admitted only if \
                  the authorizer accepts unverified principals; the fencing epoch, producer \
@@ -3903,7 +3908,7 @@ impl NativeServer {
                         // A mismatched install: refuse loudly rather than
                         // serve a format the deployment did not declare.
                         self.metrics.session_refused_no_broker();
-                        vtop_meta::stderr_line!(
+                        vtop_log::stderr_line!(
                             "refusing session: installed broker serves {:?} but this listener \
                              declared {:?}",
                             broker.segment_format(),

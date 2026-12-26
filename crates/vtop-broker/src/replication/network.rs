@@ -127,11 +127,11 @@ pub async fn address_now(host: &str, within: Duration) -> Option<SocketAddr> {
             // Said rather than swallowed: a misspelt peer and a transient DNS
             // race look identical from the outside, and only one of them is
             // worth an operator's attention (review).
-            eprintln!("could not resolve replica peer {host:?}: {error}");
+            vtop_log::stderr_line!("could not resolve replica peer {host:?}: {error}");
             None
         }
         Err(_) => {
-            eprintln!("resolving replica peer {host:?} exceeded {within:?}");
+            vtop_log::stderr_line!("resolving replica peer {host:?} exceeded {within:?}");
             None
         }
     }
@@ -919,7 +919,7 @@ impl ReplicaPeerServer {
                      with `plaintext_on_any_interface` if that is genuinely intended."
                 )));
             }
-            eprintln!(
+            vtop_log::stderr_line!(
                 "warning: replica endpoint {bound} is PLAINTEXT: peers carry no certificate, so \
                  no peer UUID exists. Sealed-segment transfers are REFUSED on this endpoint \
                  because the transfer allowlist has nothing to match; fencing is refused for \
@@ -2300,7 +2300,7 @@ impl FollowerDriver {
                 if response.fencing_epoch == lineage.fencing_epoch =>
             {
                 if response.truncated_records > 0 {
-                    eprintln!(
+                    vtop_log::stderr_line!(
                         "replica {}: discarded {} record(s) from offset {} that this leader \
                          (epoch {}) supersedes, before the session carried anything (#641)",
                         self.config.node_id,
