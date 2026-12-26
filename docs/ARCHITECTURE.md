@@ -609,8 +609,16 @@ What follows from that, in the engine:
   original are asked for then. They are found by what they recorded of the
   file's bytes: with the inode the first page and the page at the row's end for a
   renamed file, the digest of every byte below the row's end for a copy. That
-  reads the ledger from end to end, once or a few times for all files of a
-  round, and hashes the copies. Batches that were pruned from the ledger
+  reads the ledger from end to end, once for all files of a round, once more
+  for each time that a copy was made of a copy, and once more for each further 16
+  rows that a copy can have been read on from, eight times at most. It hashes the
+  copies. A scan notes only the names (at most 64 for a file) and those rows (at
+  most 16 at a time). The batches are then read by those names from an
+  index, at most 500 or so at a time, and asked for as they come, so the memory it
+  takes does not grow with the history of a file. A file with more names is kept
+  until somebody removes it (`archive_unknown`), and so is one that is not found
+  in eight reads. If a row is pruned while it is looked for, the file has no answer
+  and is asked for again later. Batches that were pruned from the ledger
   (`engine.ledger_retention_days`) are not known any more: the rows that are left
   decide, there is always the newest one, and before the file is deleted a line in
   the log (`archive_partly_asked`) names it and the part that was not asked for.
