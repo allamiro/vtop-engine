@@ -184,7 +184,8 @@ every append, and `producer_state` only once until another reason or a new bound
 near that point can cross its bound at every roll. The rule **Range
 retention blocked** fires after 15 minutes, and **Range retention failing**
 when the latest pass failed and none has succeeded for 10 minutes (a pass runs
-after each append, so on an idle range one failure is enough). The shipped
+after each append, and every 10 seconds while the producer epoch journal is 70% full
+or more, so on most idle ranges one failure is enough). The shipped
 Prometheus rules have both, as `VtopRetentionBlocked` and `VtopRetentionFailing`.
 
 ### Replication health

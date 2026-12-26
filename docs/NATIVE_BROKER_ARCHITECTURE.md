@@ -388,7 +388,8 @@ records fit the bound, and whose sidecars do not fit beside them, stays over it,
 and `vtop_broker_retention_blocked{reason="producer_state"}` says so. The way
 out is a larger bound or larger segments. A pass runs after every append, so in
 between the range can be over by one appended group and, at a roll, by the new
-segment's sidecar.
+segment's sidecar. While the producer epoch journal is 70% full or more, a pass
+also runs every ten seconds without an append.
 
 Not bounded: the number of producers. Every one ever seen by the range has its
 own window and stays in the state. Two common cases count as new producers, so
@@ -400,6 +401,14 @@ a range still grows with them:
   Kafka gateway gives each start a new producer ID.
 
 In a v2 range an old epoch of a native producer keeps only its 52-byte entry.
+
+This is the log's memory for duplicates. The producer epoch journal, the file
+`epochs`, is another one: it refuses the sessions a producer has replaced, and on
+a v1 range it says whose the records are. It does shorten itself (#727). An entry
+goes when it protects nothing any more: epoch 0 on a v2 range, epoch 0 on a v1
+range once the log has no record of the producer, and an epoch that was replaced
+once the newer one has a committed record. The newest epoch of a producer stays if
+it is above 0.
 
 A sidecar written before v2 epochs shared a window can hold up to 3 MiB per
 epoch. It is read as it is and never rewritten, so it goes when its segment

@@ -5081,7 +5081,7 @@ tests:
         journal: epoch_history
       exp_annotations:
         summary: "The epoch_history journal of range 00000000-0000-0000-0000-000000000007 (telemetry) is 77% full"
-        description: "Nothing shortens this journal, and all replicas of the range reach its limit at about the same time. epoch_history grows with every change of leader: once it is full, the next change leaves the range without a leader, and it does not recover by itself. producer_epochs grows with every producer that starts: once it is full, new producers are refused, and the next change of leader can stop the reads too. Look at how fast it grows, stop what makes it grow, and plan the steps in the runbook now, while the range works."
+        description: "All replicas of the range reach the limit of this journal at about the same time. epoch_history grows with every change of leader and nothing shortens it: once it is full, the next change leaves the range without a leader, and it does not recover by itself. producer_epochs shortens itself, so most of what it holds is still needed, on a v1 range because its log has no retention or keeps the records of very many producers, unless the node's log says `could not be shortened`: once it is full, new producers are refused, and the next change of leader can stop the reads too. Look at how fast it grows, stop what makes it grow, and plan the steps in the runbook now, while the range works."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopjournalnearlyfull"
     - exp_labels:
         severity: ticket
@@ -5091,7 +5091,7 @@ tests:
         journal: producer_epochs
       exp_annotations:
         summary: "The producer_epochs journal of range 00000000-0000-0000-0000-000000000007 (telemetry) is 100% full"
-        description: "Nothing shortens this journal, and all replicas of the range reach its limit at about the same time. epoch_history grows with every change of leader: once it is full, the next change leaves the range without a leader, and it does not recover by itself. producer_epochs grows with every producer that starts: once it is full, new producers are refused, and the next change of leader can stop the reads too. Look at how fast it grows, stop what makes it grow, and plan the steps in the runbook now, while the range works."
+        description: "All replicas of the range reach the limit of this journal at about the same time. epoch_history grows with every change of leader and nothing shortens it: once it is full, the next change leaves the range without a leader, and it does not recover by itself. producer_epochs shortens itself, so most of what it holds is still needed, on a v1 range because its log has no retention or keeps the records of very many producers, unless the node's log says `could not be shortened`: once it is full, new producers are refused, and the next change of leader can stop the reads too. Look at how fast it grows, stop what makes it grow, and plan the steps in the runbook now, while the range works."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopjournalnearlyfull"
 - name: "VtopJournalNearlyFull: quiet at three quarters and below"
   interval: 1m
@@ -5585,7 +5585,7 @@ tests:
         reason: committed_floor
       exp_annotations:
         summary: 'Range r1 (telemetry) stays above its retention bound on data-1:9611 (committed_floor)'
-        description: 'For 15 minutes retention could not bring the range under its bound on this node. committed_floor: the oldest segment holds records that a follower or the quorum mark has not passed, so the disk fills until replication catches up; see which follower lags. It is the result of the last pass, and a pass needs a write, so on a range without writes it stays after the follower has caught up. active_segment: the bound is smaller than one segment. producer_state: the records fit the bound and the producer sidecars beside them do not. For the last two, raise the bound or use segments that suit it.'
+        description: 'For 15 minutes retention could not bring the range under its bound on this node. committed_floor: the oldest segment holds records that a follower or the quorum mark has not passed, so the disk fills until replication catches up; see which follower lags. It is the result of the last pass, and without writes no pass runs unless the producer epoch journal is 70% full or more, so on a quiet range it can stay after the follower has caught up. active_segment: the bound is smaller than one segment. producer_state: the records fit the bound and the producer sidecars beside them do not. For the last two, raise the bound or use segments that suit it.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopretentionblocked'
 - name: 'VtopRetentionBlocked: quiet when a pass brings the range under its bound in between'
   interval: 1m
@@ -5624,7 +5624,7 @@ tests:
         range: r1
       exp_annotations:
         summary: 'Retention of range r1 (telemetry) fails on data-1:9611'
-        description: 'The last retention pass on this node failed and none has succeeded for 10 minutes, so old segments are not removed and the disk fills. The node''s log names the error: usually the disk or the permissions of the range''s directory. A pass runs after each append, so on a range nobody writes to the alert stays until the next record.'
+        description: 'The last retention pass on this node failed and none has succeeded for 10 minutes, so old segments are not removed and the disk fills. The node''s log names the error: usually the disk or the permissions of the range''s directory. A pass runs after each append, and every 10 seconds while the producer epoch journal is 70% full or more. On any other range that nobody writes to, the alert stays until the next record.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopretentionfailing'
 - name: 'VtopRetentionFailing: quiet when a later pass succeeds'
   interval: 1m

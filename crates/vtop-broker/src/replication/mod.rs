@@ -39,7 +39,7 @@ use crate::{
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use uuid::Uuid;
 use vtop_log::{Durability, FetchBatch, LogError, LogRecord, SegmentSet};
 use vtop_protocol::{
@@ -616,11 +616,48 @@ impl KeptDispute {
 /// No cut is owed ([`InProcessFollower::finish_owed_cut`]).
 const NO_CUT_OWED: u64 = u64::MAX;
 
+impl crate::shorten::KeepsJournal for InProcessFollower {
+    fn held<T>(&self, work: impl FnOnce(crate::shorten::Held<'_>) -> T) -> T {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *state;
+        let local = state.segment.committed_offset();
+        work(crate::shorten::Held {
+            journal: &mut state.producer_epochs,
+            log: &state.segment,
+            format: self.segment_format,
+            committed: self.cluster_committed.get().min(local),
+            followed: Some(&mut state.followed),
+        })
+    }
+
+    /// As after a mark is observed, for a leader that has nothing to send while
+    /// the journals of its followers are full.
+    fn reclaim(&self) -> bool {
+        let meta = self.meta_fencing_epoch.lock();
+        let held = self.held_fencing_epoch();
+        if check_follower_fencing(&meta, held, held).is_err() || self.hold_fsync() {
+            return false;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.segment.is_settled() {
+            return false;
+        }
+        self.run_retention(&mut state.segment);
+        true
+    }
+}
+
 impl InProcessFollower {
     pub fn new(
         node_id: Uuid,
         segment: impl Into<SegmentSet>,
-        producer_epochs: ProducerEpochJournal,
+        mut producer_epochs: ProducerEpochJournal,
         range: RangeIdentity,
         held_fencing_epoch: u64,
         meta_fencing_epoch: MetaFencingEpoch,
@@ -668,6 +705,7 @@ impl InProcessFollower {
         } else {
             SegmentFormat::V1
         };
+        producer_epochs.beside_a_log_in(segment_format);
         Ok(Self {
             node_id,
             range,
@@ -2160,6 +2198,12 @@ impl InProcessFollower {
         self.log_health.failing()
     }
 
+    /// Remove what protects nothing any more from the producer epoch journal:
+    /// see [`crate::LocalBroker::shorten_producer_journal`].
+    pub fn shorten_producer_journal(follower: &Weak<Self>) -> u64 {
+        crate::shorten::shorten(follower)
+    }
+
     /// How full this replica's epoch history and producer epoch journal are.
     /// Exported as `vtop_broker_journal_fill_ratio`. Never blocks.
     pub fn journal_fill(&self) -> JournalFill {
@@ -2948,7 +2992,7 @@ impl InProcessFollower {
     pub fn swap_storage(
         &self,
         segment: impl Into<SegmentSet>,
-        producer_epochs: ProducerEpochJournal,
+        mut producer_epochs: ProducerEpochJournal,
     ) -> BrokerResult<(SegmentSet, ProducerEpochJournal)> {
         let segment: SegmentSet = segment.into();
         let (seg_topic, seg_topic_epoch, seg_range_id, seg_generation) =
@@ -2982,6 +3026,7 @@ impl InProcessFollower {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        producer_epochs.beside_a_log_in(self.segment_format);
         let old_segment = std::mem::replace(&mut state.segment, segment);
         let old_epochs = std::mem::replace(&mut state.producer_epochs, producer_epochs);
         state.followed.clear();

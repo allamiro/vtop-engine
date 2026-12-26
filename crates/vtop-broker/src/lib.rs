@@ -40,6 +40,7 @@ pub mod produce_phases;
 pub mod replication;
 pub mod retention_stats;
 pub mod server_metrics;
+mod shorten;
 
 use crate::group_commit::{GroupCommitConfig, GroupCommitCoordinator, GroupStage, QueuedProduce};
 use crate::journal_fill::JournalFill;
@@ -62,7 +63,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
@@ -214,6 +215,9 @@ pub type BrokerResult<T> = Result<T, BrokerError>;
 /// the page cache are ever built on. For the same reason the first open of a
 /// process writes the journal anew: the process before may have died after
 /// such a failure.
+///
+/// What protects nothing any more is removed while the replica runs: see
+/// [`shorten`].
 pub struct ProducerEpochJournal {
     env: Env,
     path: PathBuf,
@@ -239,6 +243,13 @@ pub struct ProducerEpochJournal {
     entries: Arc<AtomicU64>,
     /// Only for files on the real filesystem, where a path names one file.
     handle: Option<Arc<EpochJournalHandle>>,
+    /// The log stores each record's producer and epoch (v2), so an epoch 0,
+    /// which fences nothing, needs no entry.
+    log_names_producers: bool,
+    /// The most bytes the file may have; less in a test.
+    limit: u64,
+    /// See [`shorten`].
+    plan: shorten::Plan,
     /// Bytes of an unfinished last write this open cut off: a partial entry,
     /// or a partial header. Zero when the journal was whole.
     dropped_torn_bytes: u64,
@@ -499,6 +510,9 @@ impl ProducerEpochJournal {
             refusing: Arc::new(AtomicBool::new(false)),
             entries: Arc::new(AtomicU64::new(entries)),
             handle: None,
+            log_names_producers: false,
+            limit: MAX_EPOCH_JOURNAL_BYTES,
+            plan: shorten::Plan::default(),
             dropped_torn_bytes,
         };
         if !whole {
@@ -519,11 +533,19 @@ impl ProducerEpochJournal {
                 Err(problem) => return Err(problem),
             }
         }
+        // What a pass of [`shorten`] left that a crash or a role change ended.
+        // Usually there is none.
+        let _ = env
+            .storage
+            .remove_file(&shorten::scratch_beside(&journal.path));
         Ok(journal)
     }
 
     fn set_whole(&mut self, whole: bool) {
         self.whole = whole;
+        if !whole {
+            self.spoil_the_shorter();
+        }
         if let Some(handle) = &self.handle {
             handle.whole.store(whole, Ordering::SeqCst);
         }
@@ -539,7 +561,8 @@ impl ProducerEpochJournal {
         self.current.get(&producer_id).copied()
     }
 
-    /// Every producer this journal has admitted, with its current epoch.
+    /// Every producer this journal has an entry of, with its current epoch: on a
+    /// v1 range at least those whose records the log has.
     pub(crate) fn producers(&self) -> Vec<(Uuid, u64)> {
         self.current
             .iter()
@@ -567,7 +590,13 @@ impl ProducerEpochJournal {
                 }
                 return self.write(None);
             }
-            _ => {}
+            Some(_) => {}
+            None if epoch == 0 && self.log_names_producers => return Ok(()),
+            None => {
+                if self.take_back(producer_id) && epoch == 0 {
+                    return Ok(());
+                }
+            }
         }
         self.write(Some((producer_id, epoch)))
     }
@@ -635,7 +664,7 @@ impl ProducerEpochJournal {
             .file
             .len()
             .map_err(|source| io_error(&self.path, source))?;
-        if len.saturating_add(EPOCH_ENTRY_BYTES) > MAX_EPOCH_JOURNAL_BYTES {
+        if len.saturating_add(EPOCH_ENTRY_BYTES) > self.limit {
             return Err(Self::at_its_ceiling());
         }
         let written = self.file.write_all(&epoch_entry(producer_id, epoch));
@@ -662,6 +691,7 @@ impl ProducerEpochJournal {
     /// Take an epoch whose entry is on disk as the producer's current one.
     fn hold(&mut self, producer_id: Uuid, epoch: u64) {
         self.entries.fetch_add(1, Ordering::SeqCst);
+        self.also_for_the_shorter(producer_id, epoch);
         if let Some(previous) = self.current.insert(producer_id, epoch) {
             self.superseded
                 .entry(producer_id)
@@ -767,20 +797,24 @@ impl ProducerEpochJournal {
         // Every epoch, not only each producer's newest: a follower asks its
         // log about the older ones too (`newer_than`). The order between
         // producers says nothing; each producer's own epochs stay in order.
-        let producers: BTreeMap<_, _> = self.current.iter().collect();
+        let current = self.current.iter().map(|(id, epoch)| (*id, *epoch));
+        let leaving = self.leaving().map(|producer| (producer, 0));
+        let producers: BTreeMap<_, _> = current.chain(leaving).collect();
         let mut entries = Vec::new();
         for (producer, newest) in producers {
-            let older = self.superseded.get(producer).into_iter().flatten();
-            entries.extend(older.chain([newest]).map(|epoch| (*producer, *epoch)));
+            let older = self.superseded.get(&producer).into_iter().flatten();
+            entries.extend(older.chain([&newest]).map(|epoch| (producer, *epoch)));
         }
         if let Some(doubted) = self.unconfirmed {
             // Its producer's newest epoch, so that one's order stays.
             entries.retain(|entry| *entry != doubted);
             entries.push(doubted);
         }
+        // `new` is counted when it is held.
+        let held = entries.len() as u64;
         entries.extend(new);
         let len = EPOCH_HEADER_BYTES + entries.len() as u64 * EPOCH_ENTRY_BYTES;
-        if len > MAX_EPOCH_JOURNAL_BYTES {
+        if len > self.limit {
             return Err(Self::at_its_ceiling());
         }
         let mut bytes = Vec::with_capacity(len as usize);
@@ -788,7 +822,9 @@ impl ProducerEpochJournal {
         for (producer, epoch) in entries {
             bytes.extend_from_slice(&epoch_entry(producer, epoch));
         }
-        self.replace_file(&bytes)
+        self.replace_file(&bytes)?;
+        self.entries.store(held, Ordering::SeqCst);
+        Ok(())
     }
 
     /// `bytes` to `<journal>.rewrite`, fsynced, renamed over the journal, and
@@ -1487,6 +1523,39 @@ pub struct LocalBroker {
     state: Mutex<BrokerState>,
 }
 
+impl shorten::KeepsJournal for LocalBroker {
+    fn held<T>(&self, work: impl FnOnce(shorten::Held<'_>) -> T) -> T {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *state;
+        let local = state.segment.committed_offset();
+        work(shorten::Held {
+            committed: self
+                .cluster_committed
+                .as_ref()
+                .map_or(local, |cluster| cluster.get().min(local)),
+            journal: &mut state.producer_epochs,
+            log: &state.segment,
+            format: self.segment_format,
+            followed: None,
+        })
+    }
+
+    /// As after a mark is published: a fenced broker deletes no files.
+    fn reclaim(&self) -> bool {
+        let meta = self.meta_fencing_epoch.lock();
+        let held = self.held_fencing_epoch();
+        if self.check_range(&meta, &self.range, held).is_err() {
+            return false;
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.segment.is_settled() {
+            return false;
+        }
+        self.run_retention(&mut state.segment);
+        true
+    }
+}
+
 impl LocalBroker {
     /// Construct a broker whose held lease epoch and metadata view start equal.
     ///
@@ -1545,7 +1614,7 @@ impl LocalBroker {
     #[allow(clippy::too_many_arguments)]
     pub fn with_replication(
         segment: impl Into<SegmentSet>,
-        producer_epochs: ProducerEpochJournal,
+        mut producer_epochs: ProducerEpochJournal,
         range: RangeIdentity,
         held_fencing_epoch: u64,
         meta_fencing_epoch: MetaFencingEpoch,
@@ -1600,6 +1669,7 @@ impl LocalBroker {
         if let Some(cluster) = &cluster_committed {
             cluster.advance_to(segment.base_offset());
         }
+        producer_epochs.beside_a_log_in(segment_format);
         Ok(Self {
             range,
             held_fencing_epoch: AtomicU64::new(held_fencing_epoch),
@@ -1902,7 +1972,8 @@ impl LocalBroker {
 
     /// Bound this range's disk in bytes; `None` disables retention (#290).
     ///
-    /// Takes effect on the next produce that appends. The bound covers
+    /// Takes effect on the next produce that appends, or within ten seconds
+    /// while the producer epoch journal is nearly full. The bound covers
     /// encoded record frames (sealed content plus the active tail), and only
     /// segments wholly below the acknowledged floor are ever reclaimed. A
     /// `Some` policy with a zero bound is treated as disabled at this layer;
@@ -2153,6 +2224,14 @@ impl LocalBroker {
             self.log_health
                 .note_read(&self.replica_name(), read, &fetched);
         }
+    }
+
+    /// Remove what protects nothing any more from the producer epoch journal, if
+    /// it is time to, and return how many entries went. The node calls this on
+    /// a timer. It can take seconds, reads and writes the disk, and holds the
+    /// broker and its lock only for a few hundred entries at a time.
+    pub fn shorten_producer_journal(broker: &Weak<Self>) -> u64 {
+        shorten::shorten(broker)
     }
 
     /// How full this replica's epoch history and producer epoch journal are.

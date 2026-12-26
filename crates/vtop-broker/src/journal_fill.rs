@@ -1,10 +1,10 @@
 //! How full the two journals of a replica are (#727).
 //!
-//! Both have a limit, and nothing shortens them: the epoch history takes an
-//! entry for every change of leader, the producer epoch journal one for every
-//! producer that starts. All replicas of a range record the same, so they
-//! reach a limit at about the same time. Nothing said so before it was
-//! reached.
+//! Both have a limit. The epoch history takes an entry for every change of
+//! leader, and nothing shortens it. The producer epoch journal shortens itself,
+//! but keeps what is still needed, which can be too much. All replicas of a range
+//! record the same, so they reach a limit at about the same time. Nothing said
+//! so before it was reached.
 
 use crate::fencing_epochs::MAX_ENTRIES;
 use crate::{EPOCH_ENTRY_BYTES, EPOCH_HEADER_BYTES, MAX_EPOCH_JOURNAL_BYTES};

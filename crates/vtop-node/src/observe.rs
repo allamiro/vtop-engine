@@ -382,10 +382,11 @@ fn set_log_failing(gauge: &IntGaugeVec, range: &[&str; 2], failing: LogFailing) 
 /// One name, one help text and one label set for all three roles' collectors.
 fn journal_fill_gauge() -> Result<GaugeVec, String> {
     let name = "broker_journal_fill_ratio";
-    let help = "How full a journal of this replica is, from 0 to 1. Nothing shortens either. \
-                \"epoch_history\" takes an entry for every change of leader (4,096 at most); at 1 \
-                the next one marks it broken. \"producer_epochs\" takes one for every producer \
-                that starts (about 1.2 million); at 1 new producers are refused (#727)";
+    let help = "How full a journal of this replica is, from 0 to 1. \"epoch_history\" \
+                takes an entry for every change of leader (4,096 at most) and is never shortened; \
+                at 1 the next one marks it broken. \"producer_epochs\" has the producers whose \
+                entry is still needed (about 1.2 million at most) and shortens itself; at 1 new \
+                producers are refused (#727)";
     GaugeVec::new(Opts::new(name, help), &["topic", "range", "journal"])
         .map_err(|error| format!("build {name}: {error}"))
 }
@@ -652,7 +653,8 @@ impl RetentionGauges {
             failing: gauge_vec(
                 "broker_retention_last_pass_failed",
                 "1 while the latest retention pass failed outright (it is retried after the \
-                 next append)",
+                 next append, and every 10 seconds while the producer epoch journal is nearly \
+                 full)",
                 &["topic", "range"],
             )?,
             log_start: gauge_vec(
