@@ -89,6 +89,7 @@ pub async fn run_all(store: &dyn StateStore) {
     committed_cursors_carry_the_newest_rows_prefix_digest(store).await;
     a_row_below_the_position_carries_where_its_file_resumes(store).await;
     committed_over_answers_the_newest_and_the_overlapping_rows_of_one_file(store).await;
+    a_file_is_committed_from_where_its_first_row_begins(store).await;
     committed_kafka_offsets_of_rows_with_no_topic_id_are_the_newest_row_of_each_partition_and_group(
         store,
     )
@@ -2587,6 +2588,102 @@ pub async fn committed_over_answers_the_newest_and_the_overlapping_rows_of_one_f
     assert!(answer.over.is_empty());
     let answer = ask(5, 0..50).await.unwrap();
     assert!(answer.newest.is_empty() && answer.over.is_empty());
+}
+
+/// `is_committed_from`: whether a committed row of the file asked about begins
+/// at the byte or below it. No row of another file, inode, source or state
+/// counts.
+pub async fn a_file_is_committed_from_where_its_first_row_begins(store: &dyn StateStore) {
+    let path = "/from.log";
+    for rec in [
+        range_row("fr-first", false, path, 3, 40, 60),
+        range_row("fr-next", false, path, 3, 60, 80),
+        range_row("fr-inode", false, path, 4, 30, 90),
+        range_row("fr-path", false, "/from.log.1", 3, 0, 40),
+        range_row("fr-spool", true, path, 3, 10, 40),
+        range_row("fr-long", false, path, 5, 0, 100),
+        range_row("fr-empty", false, path, 6, 0, 0),
+    ] {
+        walk_to_committed(store, &rec).await;
+    }
+    let open = range_row("fr-open", false, path, 3, 0, 40);
+    store.save_batch_state(&open).await.unwrap();
+    store.mark_failed("fr-open", "refused").await.unwrap();
+    for (inode, at, want) in [
+        (3, 0, false),
+        (3, 39, false),
+        (3, 40, true),
+        (3, 60, true),
+        (3, 1_000, true),
+        (3, u64::MAX, true),
+        (4, 29, false),
+        (4, 30, true),
+        (5, 0, true),
+        (6, 0, false),
+        (7, 1_000, false),
+    ] {
+        let answer = store.is_committed_from(SourceType::File, path, inode, at);
+        assert_eq!(answer.await.unwrap(), want, "inode {inode}, byte {at}");
+    }
+}
+
+/// The path of a file with a long history.
+pub const LONG_PATH: &str = "/long.log";
+
+/// 20,000 committed rows of ten bytes each for the file 1 at [`LONG_PATH`],
+/// from its first byte on, and one of the file 2, which was there too:
+/// 100,005..100,015.
+pub const A_LONG_HISTORY_SQLITE: &str = "\
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20001), \
+         r AS (SELECT i, CASE WHEN i > 20000 THEN 2 ELSE 1 END AS inode, \
+                      CASE WHEN i > 20000 THEN 100005 ELSE (i - 1) * 10 END AS began FROM n) \
+    INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+                         progress_start_json, progress_end_json, created_at, updated_at) \
+    SELECT 'long-' || i, 'default', 'file', '/long.log', 'raw', 'batching', \
+           json_object('path', '/long.log', 'inode', inode, 'start_byte', began, \
+                       'end_byte', began + 10), \
+           json_object('path', '/long.log', 'inode', inode, 'start_byte', began, \
+                       'end_byte', began + 10), \
+           '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM r; \
+    UPDATE batches SET state = 'verified' WHERE source_name = '/long.log'; \
+    UPDATE batches SET state = 'source_committed' WHERE source_name = '/long.log';";
+
+/// The same for PostgreSQL. `ANALYZE`, as autovacuum does it.
+pub const A_LONG_HISTORY_POSTGRES: &str = "\
+    WITH r AS (SELECT i, CASE WHEN i > 20000 THEN 2 ELSE 1 END AS inode, \
+                      CASE WHEN i > 20000 THEN 100005 ELSE (i - 1) * 10 END AS began \
+                 FROM generate_series(1, 20001) AS i) \
+    INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+                         progress_start_json, progress_end_json, created_at, updated_at) \
+    SELECT 'long-' || i, 'default', 'file', '/long.log', 'raw', 'batching', \
+           json_build_object('path', '/long.log', 'inode', inode, 'start_byte', began, \
+                             'end_byte', began + 10)::text, \
+           json_build_object('path', '/long.log', 'inode', inode, 'start_byte', began, \
+                             'end_byte', began + 10)::text, \
+           '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM r; \
+    UPDATE batches SET state = 'verified' WHERE source_name = '/long.log'; \
+    UPDATE batches SET state = 'source_committed' WHERE source_name = '/long.log'; \
+    ANALYZE batches;";
+
+/// What is asked of the long history: the file, the byte, and the answer. The
+/// row of the last but one lies further away than the store looks.
+pub const OF_A_LONG_HISTORY: [(u64, u64, bool); 7] = [
+    (1, 200_000, true),
+    (1, 0, true),
+    (1, 100_000, true),
+    (2, 100_005, true),
+    (2, 100_004, false),
+    (2, 199_000, false),
+    (3, 100_000, false),
+];
+
+/// `is_committed_from` on a file with a long history, and on others that were
+/// at its path.
+pub async fn a_long_history_is_not_read_to_its_end(store: &dyn StateStore) {
+    for (inode, at, want) in OF_A_LONG_HISTORY {
+        let answer = store.is_committed_from(SourceType::File, LONG_PATH, inode, at);
+        assert_eq!(answer.await.unwrap(), want, "inode {inode}, byte {at}");
+    }
 }
 
 /// Prune keeps the committed rows that show a failed range archived since: a

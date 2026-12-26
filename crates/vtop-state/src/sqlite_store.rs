@@ -18,7 +18,7 @@ use crate::models::{
 };
 use crate::store::{
     BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
-    ABOVE_EVERY_TIME,
+    ABOVE_EVERY_TIME, NEAREST_ROWS,
 };
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -185,8 +185,8 @@ CREATE INDEX IF NOT EXISTS idx_batches_source ON batches(source_type, source_nam
 -- finds a newer committed row for its path by a range seek on created_at.
 -- Supersedes idx_batches_commit_cursor, which ordered by end_byte (#564).
 -- The old index is KEPT for a runtime rolled back past #564, whose prune
--- query seeks through it (review). Drop it once that rollback is
--- unsupported.
+-- query seeks through it (review), and for is_committed_from, which needs the
+-- ends of a path in their order.
 CREATE INDEX IF NOT EXISTS idx_batches_commit_cursor ON batches(
     state,
     source_type,
@@ -1046,6 +1046,30 @@ fn committed_over_where() -> [String; 3] {
     ]
 }
 
+/// [`StateStore::is_committed_from`]. One row of one column, from a part of
+/// idx_batches_commit_cursor, whose expressions these are: it has the ends of a
+/// path in their order. The inode is in no index, so the rows of other files
+/// that were at the path are read too, and [`NEAREST_ROWS`] is the most of them.
+const IS_COMMITTED_FROM_SQL: &str = "SELECT EXISTS ( \
+        SELECT 1 FROM ( \
+            SELECT CAST(progress_end_json -> '$.inode' AS TEXT) AS inode FROM batches \
+             WHERE state = ?1 AND source_type = ?2 \
+               AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3 \
+               AND COALESCE(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER), -1) > 0 AND COALESCE(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER), -1) <= ?5 \
+             ORDER BY COALESCE(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER), -1) DESC LIMIT ?6 \
+        ) WHERE inode = ?4 \
+     ) OR EXISTS ( \
+        SELECT 1 FROM ( \
+            SELECT CAST(progress_end_json -> '$.inode' AS TEXT) AS inode, \
+                   CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) AS began \
+              FROM batches \
+             WHERE state = ?1 AND source_type = ?2 \
+               AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3 \
+               AND COALESCE(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER), -1) > ?5 \
+             ORDER BY COALESCE(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER), -1) LIMIT ?6 \
+        ) WHERE inode = ?4 AND began <= ?5 \
+     )";
+
 #[async_trait]
 impl StateStore for SqliteStateStore {
     /// Insert a new batch. Plain INSERT (not INSERT OR REPLACE): a `batch_id` is
@@ -1770,6 +1794,25 @@ impl StateStore for SqliteStateStore {
         let mut newest = answers.concat();
         newest.dedup_by(|a, b| a.batch_id == b.batch_id);
         Ok(CommittedOver { newest, over })
+    }
+
+    async fn is_committed_from(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        at: u64,
+    ) -> Result<bool, VtopError> {
+        sqlx::query_scalar(IS_COMMITTED_FROM_SQL)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .bind(path)
+            .bind(inode.to_string())
+            .bind(i64::try_from(at).unwrap_or(i64::MAX))
+            .bind(NEAREST_ROWS)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx)
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -3727,6 +3770,32 @@ mod tests {
                 "{only}:\n{plan}"
             );
         }
+    }
+
+    /// A file with a long history. The question whether anything of it is
+    /// committed from a byte on seeks to that byte in the ends of the path. It
+    /// sorts nothing, passes through no more than the nearest rows, and gives
+    /// one word.
+    #[tokio::test]
+    async fn sqlite_reads_where_a_long_file_is_committed_from_by_its_ends() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {IS_COMMITTED_FROM_SQL}");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        let plan: Vec<String> = rows.iter().map(|row| row.get("detail")).collect();
+        let seeks = plan.iter().filter(|l| {
+            l.starts_with("SEARCH batches USING INDEX idx_batches_commit_cursor")
+                && l.contains("(state=? AND source_type=? AND <expr>=? AND <expr>>?")
+        });
+        assert_eq!(seeks.count(), 2, "{plan:?}");
+        let other = |l: &&String| l.contains("TEMP B-TREE") || l.starts_with("SCAN batches");
+        assert_eq!(plan.iter().find(other), None, "{plan:?}");
+
+        let long = test_battery::A_LONG_HISTORY_SQLITE;
+        store.execute_raw(long).await.unwrap();
+        test_battery::a_long_history_is_not_read_to_its_end(&store).await;
     }
 
     #[tokio::test]

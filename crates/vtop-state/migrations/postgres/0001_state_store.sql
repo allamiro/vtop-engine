@@ -145,8 +145,8 @@ CREATE INDEX IF NOT EXISTS idx_batches_source ON batches(source_type, source_nam
 --
 -- The old index is KEPT (review): a runtime rolled back to a release before
 -- #564 runs on this schema, and its prune query seeks by end_byte through
--- that index - without it, every candidate rescans its whole path. Drop it
--- in the first release that no longer supports rolling back past #564.
+-- that index - without it, every candidate rescans its whole path. And
+-- is_committed_from needs the ends of a path in their order.
 CREATE INDEX IF NOT EXISTS idx_batches_commit_cursor ON batches(
     state,
     source_type,

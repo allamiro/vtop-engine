@@ -382,6 +382,15 @@ pub(crate) mod wrap {
         ) -> Result<vtop_state::CommittedOver, VtopError> {
             self.0.committed_over(source_type, path, inode, range).await
         }
+        async fn is_committed_from(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            inode: u64,
+            at: u64,
+        ) -> Result<bool, VtopError> {
+            self.0.is_committed_from(source_type, path, inode, at).await
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_batches().await
         }

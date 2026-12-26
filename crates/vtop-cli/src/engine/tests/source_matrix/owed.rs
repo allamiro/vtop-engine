@@ -2009,8 +2009,9 @@ async fn a_failed_row_that_begins_below_the_byte_its_file_is_resumed_at_is_close
 
 /// The same, when that engine stops before it closes the row. Before it has
 /// read the rest, the next one does it all. Between the commit and the row, the
-/// next one knows only the copy's own rows: the first lines are archived a
-/// second time, and the start after that closes the row.
+/// copy has a position of its own by then. The next start looks at it once more
+/// for its open row, finds the first lines under the first name, and closes the
+/// row.
 #[tokio::test]
 async fn a_stop_before_the_row_of_a_recognised_copy_is_closed_loses_nothing() {
     for source in [Source::File, Source::WholeFile] {
@@ -2034,15 +2035,258 @@ async fn a_stop_before_the_row_of_a_recognised_copy_is_closed_loses_nothing() {
                 rig.stop();
                 rig.start().await;
                 rig.settle().await;
-                assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
-                let twice = rig.groups(|copies| copies > 1).await;
-                let expected: &[&str] = if committed { &["archived"] } else { &[] };
-                assert_eq!(twice, expected, "{at}");
-                let open = usize::from(committed && start == 1);
-                assert_eq!(rig.failed_rows().await, open, "{at}");
+                rig.assert_once(&at).await;
+                assert_eq!(rig.failed_rows().await, 0, "{at}");
+                let hashed = rig.files().unwrap().files_hashed();
+                assert_eq!(hashed, usize::from(start == 1), "{at}: once, and only then");
             }
             assert_eq!(rig.refused(), 0, "{at}");
         }
+    }
+}
+
+/// ... and when rows that lie wholly below that byte are open too: the copy could
+/// not be opened at the first start, and the ledger refused to close them after.
+#[tokio::test]
+async fn a_stop_before_the_rows_below_a_recognised_copy_are_closed_archives_all_once() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = a_copy_with_whole_batches_below(source, "owed-recognised-below-stop").await;
+        let path = rig.path("app.log.1");
+        let closed = path.clone();
+        rig.start_and(move || lock_out(&closed)).await;
+        let_in(&path);
+        let write = [LedgerWrite::To(BatchState::Superseded); 100];
+        FaultyLedger::install(rig.engine(), &write).await;
+        rig.settle().await;
+        rig.assert_once(&at).await;
+        assert_eq!(rig.failed_rows().await, 3, "{at}: the control");
+        rig.stop();
+        rig.start().await;
+        let hashed = rig.files().unwrap().files_hashed();
+        assert_eq!(hashed, 1, "{at}: three rows, one look at the file");
+        rig.settle().await;
+        assert_closed_for_good(&mut rig, &at).await;
+    }
+}
+
+/// ... and when it stops with a part of the rest committed: the row still has
+/// lines above the position of the copy, and another row begins there.
+#[tokio::test]
+async fn a_stop_when_a_part_of_the_rest_of_a_copy_is_archived_archives_all_once() {
+    let mut rig = Rig::new(Source::File, "owed-recognised-part", &["app.log*"], |_| ()).await;
+    rig.write(APP, "archived", 2).await;
+    rig.settle().await;
+    std::fs::copy(rig.path(APP), rig.path("app.log.1")).unwrap();
+    rig.write("app.log.1", "more", 2).await;
+    let file = std::fs::File::options().write(true).open(rig.path(APP));
+    file.unwrap().set_len(0).unwrap();
+    rig.fail_batches(1, None).await;
+    rig.stop();
+    rig.cfg.batching.max_records = 1;
+    rig.start().await;
+    rig.store.refuse_once("-b60-80");
+    // One line each.
+    for _ in 0..2 {
+        let _ = rig.pass(true).await;
+    }
+    assert!(rig.committed_ranges().await.contains(&(40, 60)));
+    assert_eq!(rig.lines_lost().await, ["more (1 of 2)"], "precondition");
+    assert_eq!(rig.failed_rows().await, 2, "precondition");
+    for start in 1..=2 {
+        rig.stop();
+        rig.start().await;
+        rig.settle().await;
+        rig.assert_once(&format!("start {start}")).await;
+        assert_eq!(rig.failed_rows().await, 0, "start {start}");
+        let hashed = rig.files().unwrap().files_hashed();
+        let one = usize::from(start == 1);
+        assert_eq!(hashed, one, "start {start}: two rows, one look at the file");
+    }
+    assert_eq!(rig.refused(), 0);
+}
+
+/// ... and when the original goes on after its lines were copied, as after
+/// `copytruncate`. Its newest row is of other lines by then, and the first ones
+/// of the copy are found among what the original held before.
+#[tokio::test]
+async fn a_stop_before_the_row_of_a_copy_is_closed_whose_original_goes_on_loses_nothing() {
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = a_copy_whose_batch_failed(source, "owed-recognised-goes-on", 100).await;
+        rig.stop();
+        rig.start().await;
+        let write = [LedgerWrite::To(BatchState::Superseded); 100];
+        FaultyLedger::install(rig.engine(), &write).await;
+        rig.settle().await;
+        rig.write(APP, "fresh", 2).await;
+        rig.settle().await;
+        rig.assert_once(&at).await;
+        assert_eq!(rig.failed_rows().await, 1, "{at}: the control");
+        for start in 1..=2 {
+            let at = format!("{at}, start {start}");
+            rig.stop();
+            rig.start().await;
+            rig.settle().await;
+            rig.assert_once(&at).await;
+            assert_eq!(rig.failed_rows().await, 0, "{at}");
+            let hashed = rig.files().unwrap().files_hashed();
+            assert_eq!(hashed, usize::from(start == 1), "{at}: once, and only then");
+        }
+        assert_eq!(rig.refused(), 0, "{at}");
+    }
+}
+
+/// The ledger does not say which files have such a row. All it can save is a
+/// duplicate, so the start goes on, and says so.
+#[tokio::test]
+async fn a_start_goes_on_when_the_ledger_does_not_say_which_files_to_compare() {
+    let mut rig = a_copy_whose_batch_failed(Source::File, "owed-recognised-no-word", 100).await;
+    rig.stop();
+    rig.start().await;
+    let write = [LedgerWrite::To(BatchState::Superseded); 100];
+    FaultyLedger::install(rig.engine(), &write).await;
+    rig.settle().await;
+    assert_eq!(rig.failed_rows().await, 1, "the control");
+    rig.stop();
+    let mut engine = rig.new_engine().await;
+    let ledger = FaultyLedger::install(&mut engine, &[]).await;
+    ledger
+        .no_word
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    rig.recover(engine).await;
+    let said = "could not be asked of the state store";
+    assert_eq!(times(&rig, said), 1);
+    assert_eq!(rig.files().unwrap().files_hashed(), 0);
+    rig.settle().await;
+    assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+    let twice = rig.groups(|copies| copies > 1).await;
+    assert_eq!(twice, ["archived"], "the first lines, as before v0.13.0");
+}
+
+/// Thousands of files with open rows cost a start one question to the ledger
+/// each, however many rows a file has, and each answer is one word: a file that
+/// was archived for a year has hundreds of thousands of committed rows below its
+/// open one. A file without a position of its own is not asked about.
+#[tokio::test]
+async fn a_start_asks_the_ledger_once_for_each_file_with_an_open_row() {
+    const MANY: u64 = 2_000;
+    let mut rig = a_copy_whose_batch_failed(Source::File, "owed-many", 100).await;
+    let rows = rig.rows().await;
+    let failed = rows
+        .iter()
+        .find(|row| row.state == BatchState::Failed || row.state == BatchState::ReplayRequired);
+    let template = failed.expect("a failed row").clone();
+    let engine = rig.engine();
+    let memory = vtop_state::connect_state_store("sqlite::memory:")
+        .await
+        .unwrap();
+    engine.store = Arc::from(memory);
+    let ledger = FaultyLedger::install(engine, &[]).await;
+    let insert = |file: u64, name: &str, range: (u64, u64)| {
+        let mut row = template.clone();
+        row.batch_id = format!("b-{file}-{name}");
+        row.state = BatchState::Batching;
+        row.object_uri = None;
+        let marker = |marker: &mut ProgressMarker| {
+            let ProgressMarker::File {
+                path,
+                inode,
+                start_byte,
+                end_byte,
+                ..
+            } = marker
+            else {
+                panic!("a file marker");
+            };
+            (*path, *inode) = (format!("/logs/{file}"), Some(file));
+            (*start_byte, *end_byte) = range;
+        };
+        marker(&mut row.progress_start);
+        marker(&mut row.progress_end);
+        row
+    };
+    for file in 0..MANY {
+        for (name, range) in [("first", (0, 60)), ("second", (60, 80))] {
+            let row = insert(file, name, range);
+            ledger.save_batch_state(&row).await.unwrap();
+            ledger.mark_failed(&row.batch_id, "refused").await.unwrap();
+        }
+        // Every other file has an archived range above, and one of those has
+        // one from its first byte on.
+        if file % 2 == 0 {
+            let from = if file == 0 { 0 } else { 40 };
+            let row = insert(file, "above", (from, 60));
+            commit(ledger.as_ref(), &row).await;
+        }
+    }
+    let long = MANY;
+    for n in 0..300 {
+        let row = insert(long, &n.to_string(), (n * 10, n * 10 + 10));
+        commit(ledger.as_ref(), &row).await;
+    }
+    let open = insert(long, "open", (3_000, 3_010));
+    ledger.save_batch_state(&open).await.unwrap();
+    let begun = begun_below(ledger.as_ref(), |_, inode| inode % 2 == 0).await;
+    let begun = begun.unwrap();
+    assert_eq!(begun.len() as u64, MANY / 2 - 1, "resumed above their rows");
+    assert!(begun.iter().all(|(_, inode)| (1..MANY).contains(inode)));
+    let count = |of: &std::sync::atomic::AtomicUsize| of.load(std::sync::atomic::Ordering::Relaxed);
+    let asked = count(&ledger.words) as u64;
+    assert_eq!(asked, MANY / 2 + 1, "one question a file with a position");
+    assert_eq!(count(&ledger.rows_over), 0, "no row is handed over");
+}
+
+/// Take `row` through every state to SOURCE_COMMITTED.
+async fn commit(ledger: &dyn StateStore, row: &BatchRecord) {
+    use BatchState::*;
+    ledger.save_batch_state(row).await.unwrap();
+    for state in [
+        Sealed,
+        Compressed,
+        Checksummed,
+        ObjectUploaded,
+        ManifestUploaded,
+    ] {
+        let patch = BatchPatch::default();
+        let id = &row.batch_id;
+        ledger.update_batch_state(id, state, &patch).await.unwrap();
+    }
+    let class = vtop_state::VerificationClass::Strong;
+    ledger.mark_verified(&row.batch_id, class).await.unwrap();
+    ledger.mark_source_committed(&row.batch_id).await.unwrap();
+}
+
+/// The rows that proved the first lines are pruned. Then the lines are archived
+/// a second time, and nothing is lost.
+#[tokio::test]
+async fn a_copy_whose_first_lines_nothing_proves_any_more_is_archived_again() {
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = a_copy_whose_batch_failed(source, "owed-recognised-pruned", 100).await;
+        rig.stop();
+        rig.start().await;
+        let write = [LedgerWrite::To(BatchState::Superseded); 100];
+        FaultyLedger::install(rig.engine(), &write).await;
+        // The newest row of a path is never pruned.
+        rig.write(APP, "new", 1).await;
+        rig.settle().await;
+        assert_eq!(rig.failed_rows().await, 1, "{at}: precondition");
+        let ledger = rig.engine().store.clone();
+        let pruned = ledger.prune_committed_history("9999", 100).await.unwrap();
+        assert_eq!(pruned, 1, "{at}: the row of the first lines");
+        assert_eq!(rig.lines_lost().await, ["archived"], "{at}: by the ledger");
+        rig.stop();
+        rig.start().await;
+        rig.settle().await;
+        rig.assert_once(&at).await;
+        let hashed = rig.files().unwrap().files_hashed();
+        assert_eq!(hashed, 0, "{at}: nothing to compare it with");
+        let ranges = rig.committed_ranges().await;
+        assert!(ranges.contains(&(0, 40)), "{at}: {ranges:?}");
     }
 }
 
