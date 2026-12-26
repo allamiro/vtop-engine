@@ -32,6 +32,9 @@ pub(crate) struct MetaRaftInner {
     /// below this point (MetaLog only drops whole chunks); readers must not
     /// return them.
     pub(crate) last_purged: Option<LogId<NodeId>>,
+    /// Kept here because whatever can write to the directory holds this.
+    /// `None` for a store that no live node opened, or that cannot be locked.
+    pub(crate) _directory_lock: Option<std::fs::File>,
 }
 
 /// Cloneable owner of a [`MetaStorage`], shared by the log-store and
@@ -108,6 +111,7 @@ impl MetaRaftStore {
                 storage,
                 last_membership,
                 last_purged,
+                _directory_lock: None,
             })),
         })
     }
