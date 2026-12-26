@@ -4851,13 +4851,10 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        // Nobody listens there once the listener is gone.
-        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = nobody.local_addr().unwrap();
-        drop(nobody);
+        // Nothing listens on port 1, and the system never gives it out.
         let follower = NetworkFollowerConfig {
             node_id: Uuid::from_u128(2),
-            addr,
+            addr: "127.0.0.1:1".parse().unwrap(),
             host: None,
             server_name: "localhost".to_owned(),
         };
