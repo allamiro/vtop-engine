@@ -548,6 +548,29 @@ impl PgStateStore {
         .await
     }
 
+    /// What PostgreSQL did to read a page of
+    /// [`StateStore::committed_batches_of_path`]: its plan, with the rows that
+    /// each step read. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn work_of_a_page_of_a_path(
+        &self,
+        path: &str,
+        below: (&str, &str),
+        limit: u32,
+    ) -> Result<Vec<String>, VtopError> {
+        let sql = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {BATCHES_OF_PATH}");
+        let lines = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(SourceType::File.as_str())
+            .bind(path)
+            .bind(below.0)
+            .bind(below.1)
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await;
+        lines.map_err(map_sqlx)
+    }
+
     /// Execute a raw SQL string against the pool. TEST-ONLY: the battery uses it
     /// to reset the table and to exercise the invariant trigger by writing an
     /// illegal transition straight to the DB (bypassing `update_batch_state`).
