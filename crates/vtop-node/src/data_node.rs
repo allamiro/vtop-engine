@@ -58,7 +58,7 @@ pub fn seal_active(path: &Path) -> Result<(), String> {
     let segment = ActiveSegment::recover(path).map_err(|error| error.to_string())?;
     let committed = segment.committed_offset();
     segment.seal().map_err(|error| error.to_string())?;
-    println!(
+    vtop_meta::stdout_line!(
         "segment_sealed path={} committed_offset={committed}",
         path.with_extension("segment").display()
     );
@@ -623,13 +623,13 @@ impl FirstSegment {
                      a max_* segment limit), restore them and start again to let it finish"
                 )));
             }
-            vtop_log::UnfinishedCreation::Discarded { header_bytes } => println!(
+            vtop_log::UnfinishedCreation::Discarded { header_bytes } => vtop_meta::stdout_line!(
                 "first_segment_unfinished action=recreate range={range} segment={segment} \
                  header_bytes={header_bytes} \
                  note=\"an earlier start stopped while writing the header of the range's first \
                  segment; no record was ever stored in it, so it is created again\""
             ),
-            vtop_log::UnfinishedCreation::Completed => println!(
+            vtop_log::UnfinishedCreation::Completed => vtop_meta::stdout_line!(
                 "first_segment_unfinished action=complete range={range} segment={segment} \
                  note=\"an earlier start stopped before publishing the commit boundary of the \
                  range's first segment; no record was ever stored in it, so it opens empty\""
@@ -724,7 +724,7 @@ fn finish_interrupted_roll(
                  leaves the same.) {REBUILD_FROM_THE_LEADER}"
             )
         })?;
-    println!(
+    vtop_meta::stdout_line!(
         "interrupted_roll_finished range={} next_offset={} note=\"an earlier run stopped after it \
          sealed a segment and before it created the next; the next one is created now, and no \
          record is missing\"",
@@ -798,7 +798,7 @@ fn open_range(
         // The tail is the only segment recovery had judgement calls to make
         // about; sealed segments either validate or quarantine.
         let report = set.active().recovery_report().clone();
-        println!("segment_recovered report={report:?}");
+        vtop_meta::stdout_line!("segment_recovered report={report:?}");
         // An existing range runs the limits in its tail's HEADER; the YAML
         // only ever applies at creation. Said out loud when they disagree,
         // with the remedy — otherwise an operator who edited the config
@@ -828,7 +828,7 @@ fn open_range(
                 roll.max_records,
             )
         {
-            println!(
+            vtop_meta::stdout_line!(
                 "roll_thresholds_differ configured=({},{},{},{}) header=({record},{group},{bytes},{records}) \
                  note=\"an existing range runs its header's limits; change them with vtopctl node \
                  reconfigure-range\"",
@@ -837,7 +837,7 @@ fn open_range(
         }
         return Ok((set, Some(report)));
     }
-    println!("range_created format=v{}", set.active().format_version());
+    vtop_meta::stdout_line!("range_created format=v{}", set.active().format_version());
     Ok((set, None))
 }
 
@@ -1629,7 +1629,7 @@ async fn run_follower(
         "replica_transport",
     )?;
     observability.gate.mark_ready();
-    println!(
+    vtop_meta::stdout_line!(
         "data_node_ready role=follower node={} replica={listen}{}",
         config.node_uuid,
         metrics_addr
@@ -1645,16 +1645,18 @@ async fn run_follower(
     // Orderly stop (#280): the listener is closed and in-flight connections
     // drained; stop the watcher, then write the final commit boundary so the
     // next open finds no torn tail to truncate.
-    println!("data_node_stopping role=follower node={}", config.node_uuid);
+    vtop_meta::stdout_line!("data_node_stopping role=follower node={}", config.node_uuid);
     if let Some(task) = watcher_task {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
     }
     match follower.quiesce() {
-        Ok(committed) => println!(
+        Ok(committed) => vtop_meta::stdout_line!(
             "data_node_stopped role=follower node={} committed={committed}",
             config.node_uuid
         ),
-        Err(error) => eprintln!("final commit failed; recovery will handle it: {error}"),
+        Err(error) => {
+            vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
+        }
     }
     Ok(())
 }
@@ -2268,7 +2270,7 @@ async fn run_leader(
             // in-flight request, so the drain below covers Kafka appends
             // the way it covers native ones.
             kafka_task = Some(tokio::spawn(gateway.serve(kafka_listener, kafka_shutdown)));
-            eprintln!(
+            vtop_meta::stderr_line!(
                 "warning: kafka gateway on {bound} speaks Kafka's protocol, which carries no vtop \
                  identity: every peer that reaches it produces and fetches as producer \
                  {kafka_producer} (derived from principal {principal}), and an idempotent producer as an \
@@ -2281,7 +2283,7 @@ async fn run_leader(
 
     let shutdown_rx = oneshot_on_shutdown(shutdown.clone());
     observability.gate.mark_ready();
-    println!(
+    vtop_meta::stdout_line!(
         "data_node_ready role={} node={} native={listen}{}{}{}",
         if replicated { "leader" } else { "standalone" },
         config.node_uuid,
@@ -2331,7 +2333,7 @@ async fn run_leader(
     // drained; the lease agent — racing on the same signal — releases the
     // range so failover need not wait out the lease deadline, and the final
     // commit boundary spares the next open a torn-tail truncation.
-    println!(
+    vtop_meta::stdout_line!(
         "data_node_stopping role={} node={}",
         if replicated { "leader" } else { "standalone" },
         config.node_uuid
@@ -2343,7 +2345,9 @@ async fn run_leader(
     // final boundary below is committed.
     if let Some(task) = kafka_task {
         if tokio::time::timeout(kafka_drain, task).await.is_err() {
-            eprintln!("kafka gateway did not drain within {kafka_drain:?}; releasing anyway");
+            vtop_meta::stderr_line!(
+                "kafka gateway did not drain within {kafka_drain:?}; releasing anyway"
+            );
         }
     }
     // Stop admitting and drain FIRST (the serve above has returned), only
@@ -2357,12 +2361,14 @@ async fn run_leader(
     // pending marker, so the driver has nothing left to publish.
     drop(boundary_driver);
     match broker.quiesce() {
-        Ok(committed) => println!(
+        Ok(committed) => vtop_meta::stdout_line!(
             "data_node_stopped role={} node={} committed={committed}",
             if replicated { "leader" } else { "standalone" },
             config.node_uuid
         ),
-        Err(error) => eprintln!("final commit failed; recovery will handle it: {error}"),
+        Err(error) => {
+            vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
+        }
     }
     Ok(())
 }
@@ -2722,7 +2728,7 @@ async fn run_candidate(
             observability.register(Box::new(crate::observe::KafkaGatewayServingCollector::new(
                 Arc::new(move || serving.is_serving()),
             )?))?;
-            eprintln!(
+            vtop_meta::stderr_line!(
                 "warning: kafka gateway on {bound} speaks Kafka's protocol, which carries no vtop \
                  identity: every peer that reaches it produces and fetches as producer \
                  {kafka_producer} (derived from principal {principal}) while this node holds the \
@@ -2821,7 +2827,7 @@ async fn run_candidate(
         }
     }));
     observability.gate.mark_ready();
-    println!(
+    vtop_meta::stdout_line!(
         "data_node_ready role=candidate node={} native={native_listen} replica={replica_listen}{}{}",
         config.node_uuid,
         metrics_addr
@@ -2926,7 +2932,7 @@ async fn run_candidate(
             result = &mut native_task => {
                 if *shutdown.borrow() {
                     if let Ok(Err(error)) = &result {
-                        eprintln!("native server error during shutdown: {error}");
+                        vtop_meta::stderr_line!("native server error during shutdown: {error}");
                     }
                     native_task_done = true;
                     break;
@@ -2949,7 +2955,7 @@ async fn run_candidate(
                 kafka_task_done = true;
                 if *shutdown.borrow() {
                     if let Ok(Err(error)) = &result {
-                        eprintln!("kafka gateway error during shutdown: {error}");
+                        vtop_meta::stderr_line!("kafka gateway error during shutdown: {error}");
                     }
                     break;
                 }
@@ -2963,7 +2969,7 @@ async fn run_candidate(
             result = &mut replica_task => {
                 if *shutdown.borrow() {
                     if let Ok(Err(error)) = &result {
-                        eprintln!("replica server error during shutdown: {error}");
+                        vtop_meta::stderr_line!("replica server error during shutdown: {error}");
                     }
                     break;
                 }
@@ -3011,7 +3017,7 @@ async fn run_candidate(
                             .meta_fencing_epoch()
                             .suspend(follower.meta_fencing_epoch().get());
                         if let Err(error) = follower.quiesce() {
-                            eprintln!("pre-promotion commit failed; recovery will handle it: {error}");
+                            vtop_meta::stderr_line!("pre-promotion commit failed; recovery will handle it: {error}");
                         }
                         // EVERY Arc dropped before the directory reopens: the
                         // handler and view already point elsewhere, and this
@@ -3066,7 +3072,7 @@ async fn run_candidate(
                                             // Hand the epoch back and sit out
                                             // (#367), then rebuild as a
                                             // follower below.
-                                            eprintln!(
+                                            vtop_meta::stderr_line!(
                                                 "leader build failed at epoch \
                                                  {fencing_epoch}; standing down and \
                                                  letting another candidate take the \
@@ -3088,7 +3094,7 @@ async fn run_candidate(
                                             let follower = build_follower(set, epochs)?;
                                             install_follower(&follower);
                                             phase = Phase::Following(follower);
-                                            println!(
+                                            vtop_meta::stdout_line!(
                                                 "data_node_role_changed role=follower \
                                                  node={} note=leader-build-failed",
                                                 config.node_uuid
@@ -3116,7 +3122,7 @@ async fn run_candidate(
                                 result = &mut native_task => {
                                     if *shutdown.borrow() {
                                         if let Ok(Err(error)) = &result {
-                                            eprintln!(
+                                            vtop_meta::stderr_line!(
                                                 "native server error during shutdown: {error}"
                                             );
                                         }
@@ -3138,7 +3144,7 @@ async fn run_candidate(
                                 result = &mut replica_task => {
                                     if *shutdown.borrow() {
                                         if let Ok(Err(error)) = &result {
-                                            eprintln!(
+                                            vtop_meta::stderr_line!(
                                                 "replica server error during shutdown: {error}"
                                             );
                                         }
@@ -3183,7 +3189,7 @@ async fn run_candidate(
                             &rivals,
                         ) {
                             if let Err(error) = built.broker.quiesce() {
-                                eprintln!(
+                                vtop_meta::stderr_line!(
                                     "post-abandoned-build commit failed; recovery will handle \
                                      it: {error}"
                                 );
@@ -3203,7 +3209,7 @@ async fn run_candidate(
                             let follower = build_follower(set, epochs)?;
                             install_follower(&follower);
                             phase = Phase::Following(follower);
-                            println!(
+                            vtop_meta::stdout_line!(
                                 "data_node_role_changed role=follower node={} \
                                  note=lease-moved-during-promotion",
                                 config.node_uuid
@@ -3227,7 +3233,7 @@ async fn run_candidate(
                             kafka.promote(&built.broker, fencing_epoch);
                         }
                         role_flag.store(1, std::sync::atomic::Ordering::Relaxed);
-                        println!(
+                        vtop_meta::stdout_line!(
                             "data_node_role_changed role=leader node={} epoch={fencing_epoch}",
                             config.node_uuid
                         );
@@ -3303,7 +3309,7 @@ async fn run_candidate(
                             unreachable!("matched Leading above");
                         };
                         if let Err(error) = broker.quiesce() {
-                            eprintln!("post-demotion commit failed; recovery will handle it: {error}");
+                            vtop_meta::stderr_line!("post-demotion commit failed; recovery will handle it: {error}");
                         }
                         drop(broker);
                         let (set, _) =
@@ -3318,7 +3324,7 @@ async fn run_candidate(
                             .map_err(|error| error.to_string())?;
                         let follower = build_follower(set, epochs)?;
                         install_follower(&follower);
-                        println!(
+                        vtop_meta::stdout_line!(
                             "data_node_role_changed role=follower node={}",
                             config.node_uuid
                         );
@@ -3368,7 +3374,7 @@ async fn run_candidate(
     // sessions, and only THEN release — a release racing an admitted
     // produce would let metadata authorize a successor under a broker
     // still acking at the old epoch (review; run_leader's own invariant).
-    println!(
+    vtop_meta::stdout_line!(
         "data_node_stopping role=candidate node={}",
         config.node_uuid
     );
@@ -3386,7 +3392,7 @@ async fn run_candidate(
             .await
             .is_err()
     {
-        eprintln!(
+        vtop_meta::stderr_line!(
             "native drain ran out its budget; an admitted request may still \
              be in flight — quiescing before release to serialize with it"
         );
@@ -3410,7 +3416,7 @@ async fn run_candidate(
             .await
             .is_err()
     {
-        eprintln!(
+        vtop_meta::stderr_line!(
             "kafka gateway did not drain within {kafka_drain:?}; waiting for its calls in \
              flight before release"
         );
@@ -3430,12 +3436,12 @@ async fn run_candidate(
     let _ = release_lease.send(true);
     let _ = tokio::time::timeout(agent_drain, &mut agent_task).await;
     match committed {
-        Some(Ok(committed)) => println!(
+        Some(Ok(committed)) => vtop_meta::stdout_line!(
             "data_node_stopped role=candidate node={} committed={committed}",
             config.node_uuid
         ),
         Some(Err(error)) => {
-            eprintln!("final commit failed; recovery will handle it: {error}")
+            vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
         }
         None => {}
     }
@@ -3600,7 +3606,7 @@ fn first_address_of(host: &str) -> Result<std::net::SocketAddr, String> {
     match vtop_meta::resolve_endpoint(host) {
         Ok(addr) => Ok(addr),
         Err(error) => {
-            eprintln!(
+            vtop_meta::stderr_line!(
                 "peer {host} does not resolve yet ({error}); it will be looked up again \
                  before each use, and stays unreachable until it answers"
             );

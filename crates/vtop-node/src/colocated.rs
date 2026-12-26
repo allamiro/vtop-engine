@@ -127,9 +127,10 @@ pub async fn run(
     observability.gate.require_marks(2);
     let metrics_addr = observability.serve(&endpoint).await?;
 
-    println!(
+    vtop_meta::stdout_line!(
         "colocated_node_starting meta={} data={}",
-        meta.node_id, data.node_uuid
+        meta.node_id,
+        data.node_uuid
     );
     use std::io::Write;
     std::io::stdout().flush().ok();
@@ -236,9 +237,9 @@ async fn share_fate(
             match tokio::time::timeout(drain, data_role).await {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    eprintln!("the data role did not stop cleanly with the metadata role: {error}");
+                    vtop_meta::stderr_line!("the data role did not stop cleanly with the metadata role: {error}");
                 }
-                Err(_) => eprintln!(
+                Err(_) => vtop_meta::stderr_line!(
                     "the data role did not stop within {drain:?} of the metadata role; its leases \
                      lapse on their deadline"
                 ),

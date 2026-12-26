@@ -33,6 +33,12 @@ impl Auditor for NodeAuditor {
             .map(|_| ())
             .map_err(|error| error.to_string())
     }
+
+    fn count_unbuilt(&self) {
+        // It reached no sink, and the log stream is the one that every node
+        // has.
+        vtop_observe::audit::count_failure(vtop_observe::audit::Sink::Log);
+    }
 }
 
 /// Install this node's auditor for the metadata plane.

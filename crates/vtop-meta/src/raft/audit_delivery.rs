@@ -194,9 +194,111 @@ impl DeliveryState {
 
     fn send(&self, record: &AuditRecord) -> Result<(), String> {
         match &self.sink {
-            Some(sink) => sink.record(record),
+            Some(sink) => crate::audit::record_with(sink.as_ref(), record),
             None => crate::audit::deliver(record),
         }
+    }
+
+    /// [`applied_command_record`] for this replica. A panic in there ends
+    /// here, and a short record that needs nothing from the command but its
+    /// name, request id and time takes its place.
+    pub(crate) fn command_record(
+        &self,
+        index: u64,
+        term: u64,
+        command: &MetadataCommand,
+        response: Option<&MetadataResponse>,
+    ) -> Option<AuditRecord> {
+        crate::audit::without_panic(|| {
+            applied_command_record(self.node_id, index, term, command, response)
+        })
+        .unwrap_or_else(|| {
+            let name = crate::audit::command_name(command.subject());
+            let mut short = self.short_record(index, term, crate::audit::action_of(name));
+            short.params = vec![("command", name.to_owned())];
+            short.request_id = Some(command.envelope().request_id);
+            short.issued_at_ms = Some(command.envelope().issued_at_ms);
+            if matches!(response, None | Some(MetadataResponse::Rejected(_))) {
+                short.outcome = crate::audit::AuditOutcome::Failure;
+            }
+            if response.is_none() {
+                short.reason = Some(format!(
+                    "{}. Its outcome is not known here: the other replicas' records say",
+                    crate::audit::UNBUILT
+                ));
+            }
+            Some(short)
+        })
+    }
+
+    /// [`applied_membership_record`] for this replica, or a short record as
+    /// for a command.
+    pub(crate) fn membership_record(
+        &self,
+        index: u64,
+        term: u64,
+        membership: &MetaMembership,
+    ) -> AuditRecord {
+        crate::audit::without_panic(|| {
+            applied_membership_record(self.node_id, index, term, membership)
+        })
+        .unwrap_or_else(|| {
+            self.short_record(index, term, crate::audit::AuditAction::ClusterMembership)
+        })
+    }
+
+    /// Say and count that the record of the entry at `index` could not be
+    /// built, and give the one that stands in its place.
+    fn short_record(
+        &self,
+        index: u64,
+        term: u64,
+        action: crate::audit::AuditAction,
+    ) -> AuditRecord {
+        let _ = crate::audit::without_panic(|| match &self.sink {
+            Some(sink) => sink.count_unbuilt(),
+            None => crate::audit::count_unbuilt(),
+        });
+        crate::stderr_line!(
+            "error: the applied audit record of log index {index}, term {term} ({}) could not be \
+             built; a short one takes its place, and the entry itself is not affected. Please \
+             report this",
+            action.as_str()
+        );
+        AuditRecord {
+            stage: crate::audit::AuditStage::Applied,
+            action,
+            actor: crate::audit::AuditActor::Replica(self.node_id),
+            target_kind: "cluster",
+            target_id: None,
+            params: Vec::new(),
+            outcome: crate::audit::AuditOutcome::Success,
+            reason: Some(crate::audit::UNBUILT.to_owned()),
+            request_id: None,
+            log_index: Some(index),
+            log_term: Some(term),
+            issued_at_ms: None,
+            replayed: false,
+        }
+    }
+}
+
+/// For tests: a thread that makes the building of one entry's record panic.
+#[cfg(test)]
+mod choke {
+    use std::cell::Cell;
+
+    thread_local! {
+        static ON: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn on(index: Option<u64>) {
+        ON.with(|on| on.set(index));
+    }
+
+    pub(super) fn check(index: u64) {
+        let on = ON.with(Cell::get);
+        assert_ne!(on, Some(index), "this record cannot be built");
     }
 }
 
@@ -204,13 +306,15 @@ impl DeliveryState {
 /// when the command is not audited. `response` is what the state machine
 /// answered; `None` when it is no longer held (a replay whose request the
 /// dedup table has evicted).
-pub(crate) fn applied_command_record(
+fn applied_command_record(
     replica: Option<u64>,
     index: u64,
     term: u64,
     command: &MetadataCommand,
     response: Option<&MetadataResponse>,
 ) -> Option<AuditRecord> {
+    #[cfg(test)]
+    choke::check(index);
     let audit = crate::audit::command_audit(command)?;
     let mut record = AuditRecord::for_command(
         crate::audit::AuditStage::Applied,
@@ -250,12 +354,14 @@ pub(crate) fn applied_command_record(
 }
 
 /// The applied record of a membership entry at `index`/`term`.
-pub(crate) fn applied_membership_record(
+fn applied_membership_record(
     replica: Option<u64>,
     index: u64,
     term: u64,
     membership: &MetaMembership,
 ) -> AuditRecord {
+    #[cfg(test)]
+    choke::check(index);
     let voters = membership
         .voters
         .iter()
@@ -394,7 +500,7 @@ impl MetaRaftStore {
         // lives in memory only, and a later local snapshot can make a stale
         // branch below it look like the committed log.
         if let Err(error) = self.lock().storage.save_audited_floor(snapshot_index) {
-            eprintln!(
+            crate::stderr_line!(
                 "error: meta node {} could not save the audit install floor at log index \
                  {snapshot_index} ({error}). The snapshot install fails and Raft stops on this \
                  node, so no later snapshot can hide the range it replaced. Fix the data \
@@ -411,7 +517,7 @@ impl MetaRaftStore {
             snapshot_index,
             GapReason::SnapshotInstall,
         );
-        eprintln!(
+        crate::stderr_line!(
             "warning: meta node {} installed a snapshot covering log indexes {from}..={snapshot_index}: \
              their applied audit records cannot be re-derived on this node (record audit.gap). \
              Other nodes' audit files hold them: copy them and dedupe on log index",
@@ -479,21 +585,15 @@ impl MetaRaftStore {
                     Ok(entries) => {
                         for entry in entries {
                             let record = match &entry.payload {
-                                MetaLogPayload::Normal(command) => applied_command_record(
-                                    delivery.node_id,
+                                MetaLogPayload::Normal(command) => delivery.command_record(
                                     entry.index,
                                     entry.term,
                                     command,
                                     storage.state().replayed_response(entry.index, command),
                                 ),
-                                MetaLogPayload::Membership(membership) => {
-                                    Some(applied_membership_record(
-                                        delivery.node_id,
-                                        entry.index,
-                                        entry.term,
-                                        membership,
-                                    ))
-                                }
+                                MetaLogPayload::Membership(membership) => Some(
+                                    delivery.membership_record(entry.index, entry.term, membership),
+                                ),
                                 MetaLogPayload::Blank => None,
                             };
                             if let Some(mut record) = record {
@@ -530,7 +630,7 @@ impl MetaRaftStore {
                 self.sink_failed(delivery, from, &error);
                 return CatchUp::Stopped;
             }
-            eprintln!(
+            crate::stderr_line!(
                 "warning: meta node {} could not re-derive the applied audit records for log \
                  indexes {from}..={through} (record audit.gap, {}). Other nodes' audit files \
                  hold them: copy them and dedupe on log index",
@@ -588,7 +688,7 @@ impl MetaRaftStore {
             ReplayReason::Retry => "that its audit sink had refused",
             ReplayReason::Snapshot => "from the attributed tail of an installed snapshot",
         };
-        eprintln!(
+        crate::stderr_line!(
             "meta node {} delivered {count} applied audit records for log indexes \
              {first}..={last} {why} (marked replayed). Readers dedupe on engine and log index",
             describe_node(delivery.node_id)
@@ -745,4 +845,175 @@ pub(crate) fn new_delivery(delivered: u64) -> (Arc<Mutex<DeliveryState>>, Arc<Au
         Arc::new(Mutex::new(DeliveryState::new(delivered))),
         Arc::new(progress),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audit::{AuditAction, AuditActor, AuditOutcome};
+    use crate::command::{CommandActor, CommandEnvelope};
+    use crate::raft::state_machine::MetaRaftStateMachine;
+    use crate::raft::type_config::MetaRaftTypeConfig;
+    use crate::storage::log::MetaLogEntry;
+    use crate::{Attribution, MetaNodeId, MetaStorage};
+    use openraft::storage::RaftStateMachine;
+    use openraft::{CommittedLeaderId, Entry, EntryPayload, LogId, Membership};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use uuid::Uuid;
+    use vtop_log::env::Env;
+    use vtop_log::sim::SimStorage;
+
+    /// Accepts everything, unless told to refuse, and counts what could not
+    /// be built.
+    #[derive(Default)]
+    struct Sink {
+        refusing: bool,
+        unbuilt: AtomicU64,
+        accepted: Mutex<Vec<AuditRecord>>,
+    }
+
+    impl Auditor for Sink {
+        fn record(&self, record: &AuditRecord) -> Result<(), String> {
+            if self.refusing {
+                return Err("the audit file is full".to_owned());
+            }
+            self.accepted.lock().unwrap().push(record.clone());
+            Ok(())
+        }
+
+        fn count_unbuilt(&self) {
+            self.unbuilt.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn open(env: &Env, refusing: bool) -> (Arc<Sink>, MetaRaftStore, MetaRaftStateMachine) {
+        let sink = Arc::new(Sink {
+            refusing,
+            ..Sink::default()
+        });
+        let store = MetaRaftStore::open_in(env, "/n", Uuid::from_u128(0x5e)).unwrap();
+        store.set_audit_sink(sink.clone());
+        let machine = MetaRaftStateMachine::new(store.clone()).with_node_id(2);
+        (sink, store, machine)
+    }
+
+    /// A bare command, one whose actor is in the log, and a membership.
+    fn payloads() -> Vec<MetaLogPayload> {
+        let env = |id: u128| CommandEnvelope {
+            request_id: Uuid::from_u128(id),
+            issued_at_ms: 1_750_000_000_000 + id as i64,
+        };
+        let register = |id: u128| MetadataCommand::RegisterNode {
+            env: env(id),
+            node_uuid: Uuid::from_u128(id),
+            addr: format!("10.0.0.{id}:9200"),
+            expected_generation: None,
+        };
+        vec![
+            MetaLogPayload::Normal(register(1)),
+            MetaLogPayload::Normal(MetadataCommand::Attributed {
+                attribution: Attribution {
+                    actor: CommandActor::Named("ops-alice".to_owned()),
+                    peer: None,
+                    vouched_by: 2,
+                    recorded_at_ms: 1_750_000_000_000,
+                },
+                subject: Box::new(register(2)),
+            }),
+            MetaLogPayload::Membership(MetaMembership {
+                voters: vec![MetaNodeId(1), MetaNodeId(2)],
+                learners: vec![],
+                joint_outgoing: None,
+            }),
+            MetaLogPayload::Normal(register(4)),
+        ]
+    }
+
+    fn raft_entry(index: u64, payload: &MetaLogPayload) -> Entry<MetaRaftTypeConfig> {
+        Entry {
+            log_id: LogId::new(CommittedLeaderId::new(1, 0), index - 1),
+            payload: match payload {
+                MetaLogPayload::Normal(command) => EntryPayload::Normal(command.clone()),
+                MetaLogPayload::Membership(membership) => {
+                    let voters: BTreeSet<u64> = membership.voters.iter().map(|id| id.0).collect();
+                    EntryPayload::Membership(Membership::new(vec![voters], None::<BTreeSet<u64>>))
+                }
+                MetaLogPayload::Blank => EntryPayload::Blank,
+            },
+        }
+    }
+
+    /// The record of any entry may turn out to be one that cannot be built:
+    /// the apply and a later delivery both put a short one in its place, and
+    /// the entries after it get their full ones.
+    #[tokio::test]
+    async fn a_record_whose_building_panics_is_replaced_at_once_and_from_the_log() {
+        let payloads = payloads();
+        for choked in 1..=payloads.len() as u64 {
+            for from_the_log in [false, true] {
+                let sim = SimStorage::new();
+                sim.create_dir_all(Path::new("/n"));
+                let env = sim.env(0x706);
+                let entries: Vec<_> = (1..).zip(&payloads).collect();
+                {
+                    let mut storage =
+                        MetaStorage::open_in(&env, "/n", Uuid::from_u128(0x5e)).unwrap();
+                    storage.ensure_raft_applied_frontier().unwrap();
+                    let entries: Vec<_> = entries
+                        .iter()
+                        .map(|(index, payload)| MetaLogEntry {
+                            term: 1,
+                            index: *index,
+                            payload: (*payload).clone(),
+                        })
+                        .collect();
+                    storage.append(&entries).unwrap();
+                }
+                choke::on(Some(choked));
+                let (mut sink, mut store, mut machine) = open(&env, from_the_log);
+                let committed: Vec<_> = entries.iter().map(|(i, p)| raft_entry(*i, p)).collect();
+                let answers = machine.apply(committed).await.expect("the apply goes on");
+                assert_eq!(answers.len(), payloads.len());
+                if from_the_log {
+                    assert_eq!(sink.unbuilt.load(Ordering::SeqCst), 1, "at the apply");
+                    drop((store, machine));
+                    (sink, store, machine) = open(&env, false);
+                    assert!(store.deliver_pending(ReplayReason::Restart));
+                }
+                choke::on(None);
+                drop(machine);
+
+                let case = format!("entry {choked}, from the log: {from_the_log}");
+                assert_eq!(sink.unbuilt.load(Ordering::SeqCst), 1, "{case}");
+                assert_eq!(store.audit_progress().lag(), 0, "{case}");
+                let accepted = sink.accepted.lock().unwrap();
+                let indexes: Vec<_> = accepted.iter().filter_map(|r| r.log_index).collect();
+                assert_eq!(indexes, [1, 2, 3, 4], "{case}");
+                for record in accepted.iter() {
+                    let index = record.log_index.unwrap();
+                    let short = index == choked;
+                    assert_eq!(record.reason.is_some(), short, "{case}: {record:?}");
+                    assert_eq!(record.log_term, Some(1), "{case}");
+                    assert_eq!(record.outcome, AuditOutcome::Success, "{case}");
+                    assert_eq!(record.actor, AuditActor::Replica(Some(2)), "{case}");
+                    assert_eq!(record.replayed, from_the_log, "{case}");
+                    if index == 3 {
+                        assert_eq!(record.action, AuditAction::ClusterMembership);
+                        assert_eq!(record.request_id, None);
+                    } else {
+                        assert_eq!(record.action, AuditAction::ClusterPropose);
+                        assert_eq!(record.request_id, Some(Uuid::from_u128(index.into())));
+                        assert_eq!(
+                            record.issued_at_ms,
+                            Some(1_750_000_000_000 + index as i64),
+                            "{case}"
+                        );
+                        assert_eq!(record.params[0], ("command", "RegisterNode".to_owned()));
+                        assert_eq!(record.params.len() == 1, short, "{case}: {record:?}");
+                    }
+                }
+            }
+        }
+    }
 }

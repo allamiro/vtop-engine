@@ -36,16 +36,16 @@ audited, as `cluster.propose` `CommitTierEvidence`).
 
 On the cluster plane, every **refusal** is recorded, whatever the command: a
 node certificate asking for another node's lease, a non-operator asking for a
-membership change. Successful commands are recorded for the operator command
-kinds only. The commands the nodes propose themselves all the time (lease
-acquire and renew, promotion and version reports, a leaseholder's split) and
-the consumer-group commands the Kafka gateway proposes for its clients are not:
-they run all the time or at client rate. A lease grant and the outcome of its
-promotion are kept as a range transition instead, which `vtopctl meta
-transitions` lists: from feature level 11 one for each of a range's newest
-1,024 epochs and for every recorded promotion. Which node held an older epoch
-with no recorded promotion, and why it was refused, is then in neither place;
-to keep it, [export the transitions
+membership change or for the audit tail. Successful commands are recorded for
+the operator command kinds only. The commands the nodes propose themselves all
+the time (lease acquire and renew, promotion and version reports, a
+leaseholder's split) and the consumer-group commands the Kafka gateway proposes
+for its clients are not: they run all the time or at client rate. A lease grant
+and the outcome of its promotion are kept as a range transition instead, which
+`vtopctl meta transitions` lists: from feature level 11 one for each of a
+range's newest 1,024 epochs and for every recorded promotion. Which node held
+an older epoch with no recorded promotion, and why it was refused, is then in
+neither place; to keep it, [export the transitions
 regularly](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures). The
 list is an exhaustive match in `crates/vtop-meta/src/audit.rs`; a new command
 does not compile until it is put on one side.
@@ -243,7 +243,9 @@ sinks (#706). The frontier is saved only after delivery, so:
   delivered again, in order and marked `replayed`, at the next apply, by a
   retry every 10 seconds, and at restart.
   `vtop_audit_delivery_lag_entries` stays above 0 while that lasts, and a
-  rate-limited warning names the index, the error and what to fix.
+  rate-limited warning names the index, the error and what to fix. A warning
+  that cannot be written either, for example to a stderr on the same full
+  disk, is dropped.
 * **What the log no longer holds** cannot be re-derived on that replica. A
   replica that catches up by installing a snapshot, or whose log was purged
   past a frontier that fell behind while its sink was failing, writes one
@@ -298,7 +300,11 @@ above unless `--log-level` says otherwise, and audit records always.
   log stream, the file failure is logged at ERROR and counted, and the
   command or node goes on.
 
-Every failure is counted on `vtop_audit_write_failures_total{sink}`.
+Every failure is counted on `vtop_audit_write_failures_total{sink}`. On a
+metadata node `sink="log"` counts a record that could not be built at all. The
+node writes a short record in its place: the action, the command, the actor (for
+an applied record, the node that applied it), the outcome, the request id, and
+the log index and term, with a `reason` that says what was left out.
 
 ## Reading it
 
@@ -381,7 +387,8 @@ What the read stands on goes to stderr: the number of entries read, the node
 that served them, how many the tail holds, the oldest log index, and the
 `--after-index` to pass next time. The read is linearizable: a follower
 redirects it to the leader, and it pages through the tail 256 entries at a
-time. It writes no audit record of its own.
+time. A read that is served writes no audit record of its own; a refused one
+does, with `params.command` `ReadAuditTail` and the certificate's name.
 
 * It is authorized like bootstrap and membership changes: the tail names
   operators and the addresses they came from, so under an enforcing

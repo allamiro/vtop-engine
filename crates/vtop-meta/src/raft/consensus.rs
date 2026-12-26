@@ -320,7 +320,7 @@ impl OpenraftConsensus {
                 .swap(term, std::sync::atomic::Ordering::Relaxed)
                 != term
             {
-                eprintln!(
+                crate::stderr_line!(
                     "audit: the cluster runs at feature level {enabled}, so the actor of an \
                      operator command is recorded at the admin endpoint but not in the \
                      replicated log. To record it durably, upgrade every metadata voter and \
