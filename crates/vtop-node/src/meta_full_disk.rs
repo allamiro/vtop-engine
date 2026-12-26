@@ -41,6 +41,8 @@ use vtop_meta::{
     MetadataResponse,
 };
 
+mod audit_records;
+
 const CLUSTER: Uuid = Uuid::from_u128(0xC0);
 const TOPIC: Uuid = Uuid::from_u128(0x70);
 const RANGE: Uuid = Uuid::from_u128(0x71);
