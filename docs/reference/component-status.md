@@ -105,14 +105,15 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register for v0.12.15. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 12 rows found and
+against the register for v0.12.16. "Data-safety bugs" counts the rows of the
+[data-safety register](data-safety-register.md): 24 labelled issues and 14 rows found and
 fixed in pull requests, the most recent found on 2026-12-25 (#1208, in the file source, #1212, in the
-local directory backend, and #1220, in broker replication);
+local directory backend, and #1220, #1239 and #1245, in broker replication);
 before it, #1189 on 2026-12-24 and #1174 on 2026-12-23 (both in the Kafka source) and two found on
 2026-12-22 (#1134, in the engine's restart position, and #1142, in broker replication
 and promotion); before them, #1030 on 2026-12-08 (in the file source) and #937 and #957
-on 2026-11-23. Every one is fixed, #1212, #1208, #1189 and #1134 in part. With #1212 a disk
+on 2026-11-23. Every one is fixed, #1245, #1212, #1208, #1189 and #1134 in part. With #1245 what an
+earlier release filed under the wrong epoch stays until the followers are rebuilt. With #1212 a disk
 that is missing at an engine's first start is not noticed. With #1208 a
 copy of a file that began again with the same bytes can still be resumed too high. With #1189 a broker that
 gives no topic ids still hides a recreated topic, and [known
@@ -132,7 +133,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders.
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-25 in the file source, the local directory backend and broker replication, in the register's last three rows; the engine's own most recent is the clock set back, found on 2026-12-22); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); A3 engine soak, whose 72-hour run passed on AWS (21 of 21 checks) but whose record is not yet committed to the repository; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-25 in the file source, the local directory backend and broker replication, in the register's last five rows; the engine's own most recent is the clock set back, found on 2026-12-22); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); A3 engine soak, whose 72-hour run passed on AWS (21 of 21 checks) but whose record is not yet committed to the repository; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** seven in the engine: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests, all fixed; #1134, a clock set back, found in a pull request, fixed in part. It reaches all three sources.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -260,7 +261,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had four data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
 - **Open criteria:** A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
-- **Data-safety bugs:** five: #449, #611 and #641 labelled and fixed, and two found and fixed in pull requests: #1142, unless a replica's disk was replaced or restored from an older copy, and #1220.
+- **Data-safety bugs:** four: #449, #611 and #641 labelled and fixed, and #1142 found and fixed in a pull request, unless a replica's disk was replaced or restored from an older copy.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
 ### Replicated broker (`vtop-broker`)
@@ -268,7 +269,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview` at both stages: quorum replication with fenced epochs and the segment log (`vtop-log`), with the most crash-sweep coverage in the repository, and the most bugs.
 - **Tests and CI:** `crates/vtop-broker/tests` (`quorum_replication`, `replica_fencing`, `divergence_truncation`, `sealed_segment_transfer`, the committed-floor, kept-dispute, epoch-journal and group-commit crash sweeps); `crates/vtop-log/tests` (`sim_crash_sweep`, `startup_crash_matrix`); the `loom model (group commit)` job; live-chaos scenarios 04, 05, 05b; `live-chaos-group-commit.yml`, the live-chaos scenarios that produce through a data node run with group commit on (nightly, on dispatch, and on a pull request that changes the lane, the harness or the group commit and data node code, #752).
 - **Open criteria:** A3, A4, D1; segment format v2 is evolving.
-- **Data-safety bugs:** eight, all fixed: #261, #264, #315, #553, #635 and #640 labelled, #937 and #957 found in pull requests.
+- **Data-safety bugs:** eleven: #261, #264, #315, #553, #635 and #640 labelled, #937, #957, #1220 and #1239 found in pull requests, all fixed; #1245 found in a pull request, fixed in part.
 - **Docs:** `LIVE_CHAOS_VALIDATION.md`.
 
 ### Kafka gateway

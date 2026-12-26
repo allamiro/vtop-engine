@@ -20,6 +20,105 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.15 to v0.12.16
+
+> **On a cluster:** upgrade every node (`vtop-node`), metadata nodes and data nodes. The release has a
+> security fix, and a node that runs an older release still has the fault. The details are published
+> with the release, in the [security advisories](https://github.com/allamiro/vtop-engine/security/advisories).
+> Upgrade `vtopctl` last. If the `fencing_epoch` of a replicated range was ever raised in the
+> configuration, its followers have to be rebuilt as well
+> ([below](#a-range-whose-epoch-was-raised-in-the-configuration)).
+>
+> **An archive engine without a cluster** gains little from this release.
+
+A patch release with a security fix (PR #1249) and three fixes for data nodes (PRs #1240, #1244
+and #1262). There is no config, format, schema, frame, default or feature-level step, and no one-way
+change. The image's `latest` tag moves to 0.12.16. The Helm chart is 0.7.23: nothing in it changed but the versions.
+
+> **Coming from v0.12.14 or earlier,** follow the steps for every release in between. With
+> `backend: localfs`, [v0.12.15](#upgrading-from-v01214-to-v01215) asks for the archive's disk to be
+> mounted before the first start.
+
+1. **Replace the binaries or the image, and restart,** one node at a time and in any order. Stop
+   a node with SIGTERM. A rolling upgrade is safe. After a metadata node, wait until it has caught up
+   before the next one ([how to see it](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
+   While a range's leader runs an older release, its followers go on filing records as that leader does,
+   so the fix for a raised epoch does nothing before the leader has it.
+2. **If a data node does not start,** go on [below](#a-data-node-that-does-not-start).
+3. **If a range's epoch was ever raised in the configuration,** rebuild its followers as
+   [below](#a-range-whose-epoch-was-raised-in-the-configuration).
+4. **If you alert on metrics,** watch the new `vtop_broker_sessions_failed_total` of the data nodes. It
+   is expected to stay 0; if it rises, the node's log names the peer.
+
+### A data node that does not start
+
+A data node now refuses to start if its disk fails to read one of these files in `data_dir`:
+`range.truncate-intent`, `range.retention-intent`, `committed-floor`, `fencing-epochs.leader` and
+`fencing-epochs.broken`. Before, it started all the same, and with an unfinished cut it could later
+delete acknowledged records on that replica. The error names the file and what the disk answered:
+
+```text
+I/O error at <data_dir>/range.truncate-intent: Input/output error (os error 5)
+```
+
+1. **Start the node again.** The error does not say that the file is damaged.
+2. **If the same file fails again, look at the disk.** If the disk is bad, rebuild the replica on
+   another one from the range's leader, as the
+   [operator runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) says.
+3. **Do not delete the file,** and do not go back to v0.12.15 to get past the error: it starts without
+   what the file says.
+
+A running candidate reads these files at each change of role too, and can stop with the same error.
+
+### A range whose epoch was raised in the configuration
+
+Up to v0.12.15 a node that started at a raised `fencing_epoch` did not write that epoch into its
+history, so the records that followed were filed under the older one. The upgrade does not put that
+right, and nothing on the disk shows it. If you cannot rule it out for a range, rebuild its followers.
+
+**Which ranges**
+
+- A replicated range without a `lease` block whose `fencing_epoch` was ever raised with a release up
+  to v0.12.15, also if it was given a lease since.
+- A range with a lease, if a node's configured `fencing_epoch` was above 1 and was just the epoch that
+  metadata granted.
+- Any replicated range on a plaintext replica plane (`replica_transport: plaintext`), before it gets a
+  lease.
+
+A range that had a lease from its first record on is not affected otherwise. That is every
+`replicated` range that the Helm chart created since v0.4.0: the chart requires the lease and
+`data.fencingEpoch: 0` for it.
+
+**When to rebuild**
+
+- **The range has no lease yet:** after the leader has started with v0.12.16, and before the range
+  gets the lease. A copy made before the leader's first start with v0.12.16 does not help.
+- **The range already has a lease:** from the node that leads, once that node runs v0.12.16.
+- **The replica plane is plaintext:** change it to TLS first, since a plaintext plane refuses a
+  repair. Then rebuild from the leader on v0.12.16, before the range gets a lease.
+
+**How.** One follower at a time: stop it, rebuild it into a new, empty directory, point its `data_dir`
+there and start it. Wait until it has caught up before the next one.
+
+```bash
+vtopctl node repair --config node-client.yaml \
+  --from <node uuid of the range's leader> --into <a new, empty directory> \
+  --fencing-epoch <the range's current epoch> --seal-tail
+```
+
+Without a lease, the current epoch is the `fencing_epoch` in the leader's configuration. The other
+arguments are explained [in the runbooks](runbooks.md#vtopepochhistorybroken).
+
+**Still not covered.** A leader whose own history is empty, because it is broken or was never known
+for the records it holds, names no epoch, and its followers go on filing new records under the older
+one. The [known limitations](../reference/limitations.md#known-limitations) have the details.
+
+**Going back.** v0.12.15 reads everything this release leaves behind. The faults are then back.
+
+**Known open in v0.12.16.** What [v0.12.15](#upgrading-from-v01214-to-v01215) lists as open is still
+open. Two more faults of data nodes and metadata nodes after a failed sync are known and not fixed here: the
+[roadmap](../ROADMAP.md) describes them under v0.12.16.
+
 ## Upgrading from v0.12.14 to v0.12.15
 
 > **With `backend: localfs`:** mount the archive's disk before the first start of this release
