@@ -54,6 +54,7 @@ on:
       - 'scripts/upgrade-compat.sh'
       - 'scripts/live-chaos/gen-certs.sh'
       - '.github/workflows/compat.yml'
+      - '.github/actions/cosign/**'
   push:
     branches: [main]
     paths:
@@ -68,6 +69,7 @@ on:
       - 'scripts/upgrade-compat.sh'
       - 'scripts/live-chaos/gen-certs.sh'
       - '.github/workflows/compat.yml'
+      - '.github/actions/cosign/**'
   schedule:
     - cron: '23 4 * * *'
   workflow_dispatch:
@@ -203,12 +205,7 @@ jobs:
           name: compat-head-bin
           path: head
       - run: chmod +x head/vtopctl head/vtop-node
-      # cosign v3: releases are signed in the new Sigstore bundle format,
-      # which cosign v2 cannot read (fetch-release.sh refuses a v2). Pinned
-      # here rather than left to the installer's default.
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.0.2'
+      - uses: ./.github/actions/cosign
       # A published release's assets never change, so the download is cached
       # by tag; fetch-release.sh checks a cached copy again on every run.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -360,9 +357,7 @@ jobs:
           name: compat-head-bin
           path: head
       - run: chmod +x head/vtopctl head/vtop-node
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.0.2'
+      - uses: ./.github/actions/cosign
       # The newest patch of each of the last `minors` released minors, oldest
       # first (select_cells.py's own rule for which releases the cells run).
       - name: Fetch and check the releases to roll through
@@ -536,10 +531,8 @@ jobs:
           [[ -n "$tag" ]] || { echo "::error::no release $MINORS minor(s) back"; exit 1; }
           echo "swapping from: $tag"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: ./.github/actions/cosign
         if: matrix.backend == 'sqlite'
-        with:
-          cosign-release: 'v3.0.2'
       - name: Fetch and check the release
         id: fetch
         if: matrix.backend == 'sqlite'

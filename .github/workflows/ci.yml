@@ -479,6 +479,7 @@ jobs:
               # The metadata rolling upgrade (#554) runs the chaos harness.
               - 'scripts/live-chaos/lib.sh'
               - 'scripts/live-chaos/scenarios/22-meta-rolling-upgrade.sh'
+              - '.github/actions/cosign/**'
               - '.github/workflows/ci.yml'
             # `cargo clippy -p vtop-adapters` and `cargo test -p vtop-adapters
             # --lib` on macOS (#619). The closure is vtop-adapters + vtop-core
@@ -1753,6 +1754,10 @@ jobs:
       # un-frozen by editing the registry alone.
       - name: format registry (every magic and version constant has an entry; golden files locked; frozen formats unchanged)
         run: python scripts/check-format-registry.py --base HEAD^1
+      # cosign comes from GitHub's downloads, and a short outage there failed
+      # whole runs. The action tries again; no job goes around it.
+      - name: every job installs cosign through the action that tries again
+        run: python -m unittest discover -s scripts/tests -p 'test_cosign_action.py' -v
       # The upgrade-compat job's checkout is shallow, and scenario 22 reads the
       # newest release's source from its tag, so that job must fetch the tag.
       # Checked here, because the upgrade job runs only when its paths change.
@@ -2133,11 +2138,7 @@ jobs:
       - name: Build HEAD vtopctl
         run: cargo build -p vtop-cli --no-default-features --bin vtopctl
 
-      # cosign v3: releases are signed in the new Sigstore bundle format
-      # (see compat.yml).
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.0.2'
+      - uses: ./.github/actions/cosign
 
       # The newest PUBLISHED final release, whatever tag is newest: a tag
       # whose release is still being built has no archive to run yet.
