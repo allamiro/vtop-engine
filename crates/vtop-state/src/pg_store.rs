@@ -581,6 +581,80 @@ impl PgStateStore {
         Ok(())
     }
 
+    /// What PostgreSQL did to answer [`StateStore::committed_over`] for a file:
+    /// its plan, with the rows that each step read. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn work_of_committed_over(
+        &self,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+        after: &str,
+    ) -> Result<Vec<String>, VtopError> {
+        let sql = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {COMMITTED_OVER_SQL}");
+        let lines = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(SourceType::File.as_str())
+            .bind(path)
+            .bind(inode.to_string())
+            .bind(crate::store::to_the_second(after))
+            .bind(i64::try_from(range.start).unwrap_or(i64::MAX))
+            .bind(i64::try_from(range.end).unwrap_or(i64::MAX))
+            .fetch_all(&self.pool)
+            .await;
+        lines.map_err(map_sqlx)
+    }
+
+    /// The answer of the query that read every row of the path, before it was
+    /// cut down to a part of it. TEST-ONLY: the new one is compared with it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn committed_over_from_the_whole_path(
+        &self,
+        source_type: &SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<CommittedOver, VtopError> {
+        let rows = sqlx::query(concat!(
+            "WITH of_file AS ( \
+                 SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC, batch_id DESC) AS rn \
+                 FROM batches WHERE state = $1 AND source_type = $2 \
+                   AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
+                   AND progress_end_json::jsonb ->> 'inode' = $4 \
+             ) SELECT rn, \
+                 ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
+                   AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) AS is_over, ",
+            batch_columns!(),
+            " FROM of_file \
+             WHERE rn = 1 \
+                OR ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
+                    AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) \
+             ORDER BY rn DESC"
+        ))
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(source_type.as_str())
+        .bind(path)
+        .bind(inode.to_string())
+        .bind(i64::try_from(range.start).unwrap_or(i64::MAX))
+        .bind(i64::try_from(range.end).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let mut answer = CommittedOver::default();
+        for row in rows {
+            let newest = row.get::<i64, _>("rn") == 1;
+            let over = row.get::<Option<bool>, _>("is_over") == Some(true);
+            let row = row_to_record(row)?;
+            if newest {
+                answer.newest.push(row.clone());
+            }
+            if over {
+                answer.over.push(row);
+            }
+        }
+        Ok(answer)
+    }
+
     async fn check_schema(&self) -> Result<(), VtopError> {
         // First, the schema marker. The trigger must be enabled and call a
         // function whose body carries a current schema marker, not merely
@@ -712,6 +786,41 @@ const FILE_RANGES_SQL: &str = "SELECT batch_id, source_name, state, \
      FROM batches WHERE source_type = $1 AND source_name = ANY($2) \
        AND progress_end_json::jsonb ->> 'resume' IS NULL \
      ORDER BY created_at DESC, batch_id DESC";
+
+/// The committed rows of one file, by the expressions of
+/// idx_batches_commit_newest. The index does not have the inode.
+macro_rules! committed_of_file {
+    () => {
+        "state = $1 AND source_type = $2 \
+         AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
+         AND progress_end_json::jsonb ->> 'inode' = $4"
+    };
+}
+
+/// [`StateStore::committed_over`]: the newest row of the file, for which the
+/// index is read back to that row, and the rows over the range `$6`..`$7`, for
+/// which it is read from the time `$5` on. One statement, so one snapshot.
+const COMMITTED_OVER_SQL: &str = concat!(
+    "WITH newest AS ( \
+         SELECT ",
+    batch_columns!(),
+    " FROM batches WHERE ",
+    committed_of_file!(),
+    " ORDER BY created_at DESC, batch_id DESC LIMIT 1 \
+     ), later AS ( \
+         SELECT ",
+    batch_columns!(),
+    " FROM batches WHERE ",
+    committed_of_file!(),
+    " AND created_at >= $5 \
+          AND (progress_end_json::jsonb ->> 'end_byte')::bigint > $6 \
+          AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $7 \
+     ) SELECT TRUE AS is_newest, ",
+    batch_columns!(),
+    " FROM newest UNION ALL SELECT FALSE AS is_newest, ",
+    batch_columns!(),
+    " FROM later ORDER BY is_newest DESC, created_at, batch_id"
+);
 
 #[async_trait]
 impl StateStore for PgStateStore {
@@ -1308,43 +1417,26 @@ impl StateStore for PgStateStore {
         path: &str,
         inode: u64,
         range: std::ops::Range<u64>,
+        after: (&str, &str),
     ) -> Result<CommittedOver, VtopError> {
-        // The path's rows by idx_batches_commit_newest. One statement, so one
-        // snapshot: the first row of the file is its newest.
-        let rows = sqlx::query(concat!(
-            "WITH of_file AS ( \
-                 SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC, batch_id DESC) AS rn \
-                 FROM batches WHERE state = $1 AND source_type = $2 \
-                   AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
-                   AND progress_end_json::jsonb ->> 'inode' = $4 \
-             ) SELECT rn, \
-                 ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
-                   AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) AS is_over, ",
-            batch_columns!(),
-            " FROM of_file \
-             WHERE rn = 1 \
-                OR ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
-                    AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) \
-             ORDER BY rn DESC"
-        ))
-        .bind(BatchState::SourceCommitted.as_str())
-        .bind(source_type.as_str())
-        .bind(path)
-        .bind(inode.to_string())
-        .bind(i64::try_from(range.start).unwrap_or(i64::MAX))
-        .bind(i64::try_from(range.end).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
+        let rows = sqlx::query(COMMITTED_OVER_SQL)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .bind(path)
+            .bind(inode.to_string())
+            .bind(crate::store::to_the_second(after.0))
+            .bind(i64::try_from(range.start).unwrap_or(i64::MAX))
+            .bind(i64::try_from(range.end).unwrap_or(i64::MAX))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
         let mut answer = CommittedOver::default();
         for row in rows {
-            let newest = row.get::<i64, _>("rn") == 1;
-            let over = row.get::<Option<bool>, _>("is_over") == Some(true);
+            let is_newest: bool = row.get("is_newest");
             let row = row_to_record(row)?;
-            if newest {
-                answer.newest.push(row.clone());
-            }
-            if over {
+            if is_newest {
+                answer.newest.push(row);
+            } else if crate::store::is_after(&row, after) {
                 answer.over.push(row);
             }
         }

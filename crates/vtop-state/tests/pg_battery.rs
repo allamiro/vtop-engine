@@ -760,4 +760,48 @@ $fn$ LANGUAGE plpgsql;",
         err.to_string().contains("must be inserted as batching"),
         "expected the trigger to reject a born-verified insert, got: {err}"
     );
+
+    // ---- 6. What is committed over a range ----
+    // Many histories: the answer is that of the query that read every row of
+    // the path.
+    test_battery::write_the_histories(&store).await;
+    let commit = test_battery::COMMIT_THE_HISTORIES;
+    admin.execute_raw(commit).await.unwrap();
+    let mut seen = test_battery::AnswersSeen::default();
+    for ask in test_battery::questions_of_the_histories() {
+        let whole = store.committed_over_from_the_whole_path(
+            &ask.source_type,
+            &ask.path,
+            ask.inode,
+            ask.range.clone(),
+        );
+        let whole = whole.await.unwrap();
+        seen.compare(&store, &ask, whole).await;
+    }
+    seen.check(false);
+
+    // A long history: only the rows since the range failed and since the newest
+    // of the file are read, by the index that has a path's rows in that order.
+    let long = test_battery::A_LONG_HISTORY_POSTGRES;
+    admin.execute_raw(long).await.unwrap();
+    test_battery::what_is_committed_over_a_range_of_a_long_history(&store).await;
+    for (inode, range, ..) in test_battery::OVER_A_LONG_HISTORY {
+        let path = test_battery::LONG_PATH;
+        let late = test_battery::LATE_IN_A_LONG_HISTORY;
+        let plan = admin.work_of_committed_over(path, inode, range, late);
+        let plan = plan.await.unwrap();
+        let by_index = |line: &&String| line.contains("idx_batches_commit_newest");
+        assert_eq!(plan.iter().filter(by_index).count(), 2, "{plan:#?}");
+        let of_path = |line: &&String| line.contains("Seq Scan") || line.contains("commit_cursor");
+        assert_eq!(plan.iter().find(of_path), None, "{plan:#?}");
+        // The rows that a step passed on, and those it read and left out.
+        let read = plan.iter().filter_map(|line| {
+            let actual = line.split_once("actual rows=").map(|(_, rows)| rows);
+            let left_out = line.split_once("Rows Removed by Filter: ");
+            let rows = actual.or(left_out.map(|(_, rows)| rows))?;
+            let rows = rows.split(' ').next()?;
+            Some(rows.parse::<f64>().expect("a number of rows"))
+        });
+        assert!(read.sum::<f64>() <= 400.0, "{plan:#?}");
+    }
 }

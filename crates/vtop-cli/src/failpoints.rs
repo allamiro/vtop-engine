@@ -379,8 +379,11 @@ pub(crate) mod wrap {
             path: &str,
             inode: u64,
             range: std::ops::Range<u64>,
+            after: (&str, &str),
         ) -> Result<vtop_state::CommittedOver, VtopError> {
-            self.0.committed_over(source_type, path, inode, range).await
+            self.0
+                .committed_over(source_type, path, inode, range, after)
+                .await
         }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_batches().await
