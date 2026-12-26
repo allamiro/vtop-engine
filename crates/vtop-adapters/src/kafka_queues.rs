@@ -15,12 +15,14 @@ use std::time::{Duration, Instant};
 use rdkafka::consumer::base_consumer::PartitionQueue;
 use rdkafka::consumer::{BaseConsumer, DefaultConsumerContext};
 use rdkafka::error::KafkaResult;
-use rdkafka::message::{BorrowedMessage, Message};
+use rdkafka::message::BorrowedMessage;
 
 type Key = (String, i32);
 
-/// How much is read of one partition before the next has its turn.
-const STEP: usize = 64 << 10;
+/// How much is read of one partition before the next has its turn. As much as
+/// one answer brings of it: a pass of `process-once` makes a batch of each
+/// partition it reads, and smaller steps make more and smaller objects.
+const STEP: usize = 1 << 20;
 
 /// The client's own events (errors of a broker, say) are looked for after this
 /// many records, and whenever nothing is at hand.
@@ -290,6 +292,7 @@ mod tests {
     #[test]
     fn what_was_fetched_before_a_seek_is_not_given_after_it() {
         use rdkafka::consumer::Consumer;
+        use rdkafka::message::Message;
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
         use rdkafka::{ClientConfig, Offset, TopicPartitionList};
         let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();

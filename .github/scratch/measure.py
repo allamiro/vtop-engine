@@ -47,6 +47,9 @@ def write(p, n):
         while True:
             try: producer.produce(p[0], value, partition=p[1], on_delivery=lambda e, m: lost.append(str(e)) if e else None); break
             except BufferError: producer.poll(0.05)
+            except Exception as e:  # a partition that has just been added
+                if '_UNKNOWN_PARTITION' not in str(e): raise
+                producer.list_topics(p[0], timeout=30); producer.poll(0.2)
         written[p] += 1
     producer.poll(0)
 for p in parts:

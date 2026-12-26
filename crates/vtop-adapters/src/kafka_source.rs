@@ -6117,6 +6117,9 @@ impl SourceAdapter for KafkaSource {
             }
             self.assignments += 1;
             // Before the assignment, so that no record comes to the queue of all.
+            // The old ones first: a queue that is dropped takes the callback of its
+            // partition away, also from the new one.
+            self.queues = None;
             self.queues = Queues::split(consumer, &assignment_set);
             if self.queues.is_none() {
                 return Err(VtopError::Source(
