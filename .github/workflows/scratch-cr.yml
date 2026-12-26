@@ -1,0 +1,105 @@
+name: scratch segment compare
+on:
+  push:
+    branches: [segment-compare-proof]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-cr
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  proof:
+    name: compile, then test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - name: clippy, log and broker
+        run: cargo clippy -p vtop-log -p vtop-broker --all-targets --locked --keep-going -- -D warnings
+      - name: clippy, cli
+        if: always()
+        run: cargo clippy -p vtop-cli --all-targets --locked --keep-going -- -D warnings
+      - if: always()
+        run: scripts/check-naming.sh
+      - name: tests, log and broker
+        if: always()
+        run: |
+          cargo test --locked --no-fail-fast -p vtop-log --lib read_only
+          cargo test --locked --no-fail-fast -p vtop-broker --test compare_replicas --test started_twice
+          cargo test --locked --no-fail-fast -p vtop-broker --lib
+      - name: tests, cli
+        if: always()
+        run: cargo test --locked --no-fail-fast -p vtop-cli --lib --test segment_compare --test segment_compare_memory --test surface_snapshot -- --nocapture
+  first:
+    name: the first commit alone
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 3
+      - run: git checkout -q HEAD~2 && git log -1 --format='%H %s' && git diff --stat HEAD~1 || true
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-broker --all-targets --locked -- -D warnings
+      - if: always()
+        run: cargo test --locked --no-fail-fast -p vtop-broker
+  planted:
+    name: planted faults
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: tools
+        run: |
+          cat > /tmp/plant.sh <<'EOS'
+          set -u
+          git checkout -q crates
+          python3 -c 'import os; f,a,b=(os.environ[k] for k in "FAB"); s=open(f).read(); assert s.count(a)==1; open(f,"w").write(s.replace(a,b))' || exit 1
+          git diff
+          cargo test --locked --no-fail-fast -p vtop-broker --test compare_replicas -p vtop-cli --test segment_compare --test segment_compare_memory > /tmp/out.txt 2>&1
+          grep -E '^(error|test .* FAILED)' /tmp/out.txt
+          grep -E 'bytes at|bytes, then' /tmp/out.txt
+          grep -q 'test result' /tmp/out.txt || { tail -50 /tmp/out.txt; exit 1; }
+          for t in $T; do grep -qE "^test $t.* FAILED" /tmp/out.txt || { echo "NOT CAUGHT by $t"; exit 1; }; done
+          EOS
+      - name: "planted: not all read counts as read"
+        if: always()
+        env:
+          F: crates/vtop-broker/src/compare_replicas.rs
+          A: "if !self.sides.iter().all(Side::is_whole) {"
+          B: "if false {"
+          T: what_could_not_be_read_is_not_the_same
+        run: bash /tmp/plant.sh
+      - name: "planted: the command opens the range"
+        if: always()
+        env:
+          F: crates/vtop-cli/src/segment_compare.rs
+          A: "    let before = [Seen::now(one), Seen::now(two)];\n"
+          B: "    let _ = vtop_log::SegmentSet::open_in(&Env::real(), one);\n    let before = [Seen::now(one), Seen::now(two)];\n"
+          T: what_a_start_would_mend_is_shown_and_left
+        run: bash /tmp/plant.sh
+      - name: "planted: a moved record is not looked for"
+        if: always()
+        env:
+          F: crates/vtop-broker/src/compare_replicas.rs
+          A: "    if pending.is_empty() {\n"
+          B: "    if true || pending.is_empty() {\n"
+          T: a_record_that_was_sent_again
+        run: bash /tmp/plant.sh
+      - name: "planted: all that differs is held"
+        if: always()
+        env:
+          F: crates/vtop-broker/src/compare_replicas.rs
+          A: ">= self.options.held_records.max(1)"
+          B: ">= usize::MAX"
+          T: the_memory_does_not_grow_with_the_range
+        run: bash /tmp/plant.sh
