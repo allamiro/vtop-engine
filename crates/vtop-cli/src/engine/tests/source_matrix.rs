@@ -193,6 +193,12 @@ scenarios! {
     /// The same, and the upper one fails and is read again before the lower
     /// one fails.
     UpperWindowFailsFirst => two_failed_windows_of_one_source_the_upper_one_first,
+    /// Two batches are archived. The ledger refuses the write that the lower one
+    /// is committed, takes that of the upper one, and the engine is stopped
+    /// before it writes the first again.
+    LowerCommitNotRecorded => a_batch_not_recorded_as_committed_below_one_that_is,
+    /// The same, and the file cannot be opened while the engine starts.
+    LowerCommitNotRecordedAndUnreadable => the_same_of_a_file_that_cannot_be_opened_at_the_start,
     /// A batch fails and its source grows before the range is read again.
     GrownBeforeReRead => a_failed_range_whose_source_grows_before_it_is_read_again,
     /// More is waiting than the engine may hold, and the store is stalled.
@@ -334,6 +340,7 @@ impl Told {
 /// file is by then.
 const ROUTINE: &[&str] = &[
     "batch failed",
+    "commit failed after verify",
     "its range was handed back to the source and will be re-read",
     "recovered: REPLAY_REQUIRED",
     "rewound for replay",
@@ -735,6 +742,20 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                  of a whole file is not cut where that window started: it holds both",
                 Outcome::once().twice(&["second"]),
             ),
+        },
+        LowerCommitNotRecorded => match source {
+            File | WholeFile | SyslogSpool => gap(
+                "a start goes back to the end of the lower batch and reads the upper one again",
+                Outcome::once().twice(&["second"]),
+            ),
+            Kafka => Runs(Outcome::once()),
+        },
+        LowerCommitNotRecordedAndUnreadable => match source {
+            File | WholeFile | SyslogSpool => Repeats(
+                "nothing shows that the file is the one the upper batch is of",
+                Outcome::once().twice(&["second"]),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
         },
         // A whole file is one record and cannot stop at a recorded end (#626).
         GrownBeforeReRead => match source {
@@ -1289,6 +1310,7 @@ impl Scenario {
                 | DirectoryClosedAtHandBack
                 | CrowdUnreadableAtHandBack
                 | RotatedAndUnreadableAtStart
+                | LowerCommitNotRecordedAndUnreadable
         )
     }
 }
@@ -1688,6 +1710,64 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             }
             rig.passes_until("both windows failed", |rows| failed(rows) == 2)
                 .await;
+            rig.outcome().await
+        }
+        Scenario::LowerCommitNotRecorded | Scenario::LowerCommitNotRecordedAndUnreadable => {
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| {
+                // A whole file's read is one record.
+                cfg.batching.max_records = if source == Source::WholeFile { 1 } else { 2 };
+            })
+            .await;
+            let starts = match source {
+                Source::File | Source::WholeFile | Source::SyslogSpool => ["-b0-", "-b40-"],
+                Source::Kafka => ["-p0-0-", "-p0-2-"],
+            };
+            let [lower, upper] = starts.map(|start| rig.store.gate(start));
+            for (window, group) in ["first", "second"].into_iter().enumerate() {
+                rig.write(APP, group, 2).await;
+                rig.passes_until("a window is sealed", |rows| rows.len() == window + 1)
+                    .await;
+            }
+            if fault {
+                let refused = [LedgerWrite::To(BatchState::SourceCommitted)];
+                FaultyLedger::install(rig.engine(), &refused).await;
+            }
+            let are =
+                |rows: &[BatchRecord], state| rows.iter().filter(|r| r.state == state).count();
+            // The upper one is ready when the lower one is, so one pass has both.
+            upper.add_permits(1_000_000);
+            rig.passes_until("the upper window is verified", |rows| {
+                are(rows, BatchState::Verified) == 1
+            })
+            .await;
+            lower.add_permits(1_000_000);
+            rig.passes_until("a window is committed", |rows| {
+                are(rows, BatchState::SourceCommitted) > 0
+            })
+            .await;
+            if fault {
+                let mut rows = rig.rows().await;
+                rows.sort_by_key(|row| start_position(&row.progress_start));
+                let states: Vec<BatchState> = rows.iter().map(|row| row.state).collect();
+                let want = [BatchState::Verified, BatchState::SourceCommitted];
+                assert_eq!(
+                    states, want,
+                    "the lower one is not recorded, the upper one is"
+                );
+            }
+            rig.stop();
+            // Cut anew, a range that is read again is in another object.
+            rig.cfg.batching.max_records = 100;
+            rig.write(APP, "later", 1).await;
+            let path = rig.path(APP);
+            let closed = fault && scenario == Scenario::LowerCommitNotRecordedAndUnreadable;
+            if closed {
+                lock_out(&path);
+            }
+            rig.start().await;
+            if closed {
+                let_in(&path);
+            }
             rig.outcome().await
         }
         Scenario::GrownBeforeReRead => {
