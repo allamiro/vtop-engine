@@ -1,14 +1,15 @@
 //! [`openraft::storage::RaftStateMachine`] over [`crate::MetaStorage`].
 
 use crate::raft::convert::{
-    membership_to_meta, meta_to_membership, raft_log_id, sto_err_apply, sto_err_snapshot,
-    to_meta_index, to_raft_index,
+    membership_to_meta, meta_to_membership, not_after, raft_log_id, sto_err_apply,
+    sto_err_snapshot, to_meta_index, to_raft_index,
 };
 use crate::raft::store::{
     applied_raft_log_id, install_snapshot_bytes, read_snapshot_file_bytes,
     report_newer_level_refusal, MetaRaftStore,
 };
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId, Response};
+use crate::storage::snapshot::SnapshotMeta as StoredSnapshotMeta;
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine, Snapshot};
 use openraft::{
     Entry, EntryPayload, LogId, OptionalSend, RaftLogId, SnapshotMeta, StorageError,
@@ -78,6 +79,26 @@ impl RaftSnapshotBuilder<MetaRaftTypeConfig> for MetaRaftStateMachine {
             snapshot: Box::new(Cursor::new(bytes)),
         })
     }
+}
+
+fn covered_by(meta: &StoredSnapshotMeta) -> Option<LogId<NodeId>> {
+    to_raft_index(meta.last_index).map(|index| raft_log_id(meta.last_term, index))
+}
+
+/// The membership that belongs to a snapshot: the members in its header, and an
+/// id that is not after the last entry it covers. That of the state now can be
+/// of a later entry. `applied` is its id, for a header that has none.
+fn membership_of(
+    meta: &StoredSnapshotMeta,
+    applied: Option<LogId<NodeId>>,
+) -> Result<StoredMembership<NodeId, openraft::EmptyNode>, StorageError<NodeId>> {
+    let recorded = meta
+        .membership_log_id
+        .and_then(|id| to_raft_index(id.index).map(|index| raft_log_id(id.term, index)));
+    Ok(StoredMembership::new(
+        not_after(recorded.or(applied), covered_by(meta)),
+        meta_to_membership(&meta.membership)?,
+    ))
 }
 
 impl RaftStateMachine<MetaRaftTypeConfig> for MetaRaftStateMachine {
@@ -250,12 +271,10 @@ impl RaftStateMachine<MetaRaftTypeConfig> for MetaRaftStateMachine {
             return Ok(None);
         };
         let bytes = read_snapshot_file_bytes(&guard, &meta.path)?;
-        let last_log_id =
-            to_raft_index(meta.last_index).map(|index| raft_log_id(meta.last_term, index));
         Ok(Some(Snapshot {
             meta: SnapshotMeta {
-                last_log_id,
-                last_membership: guard.last_membership.clone(),
+                last_log_id: covered_by(&meta),
+                last_membership: membership_of(&meta, *guard.last_membership.log_id())?,
                 snapshot_id: meta.snapshot_id,
             },
             snapshot: Box::new(Cursor::new(bytes)),
@@ -433,5 +452,224 @@ mod feature_level_refusal_tests {
             assert_eq!(storage.last_applied(), 0, "the frontier moved");
             assert_eq!(storage.state().feature_level(), BASELINE_FEATURE_LEVEL);
         });
+    }
+}
+
+#[cfg(test)]
+mod snapshot_membership_tests {
+    use super::*;
+    use crate::keys::MetaNodeId;
+    use crate::raft::network::PeerDirectory;
+    use crate::raft::node::{start_meta_node, MetaNode, MetaNodeTimers};
+    use crate::state::MetaStateMachine;
+    use crate::storage::hardstate::HardState;
+    use crate::storage::log::{MetaLogEntry, MetaLogPayload};
+    use crate::storage::snapshot::encode_snapshot_file;
+    use crate::transport::peer::PeerRpcHandler;
+    use crate::transport::wire::{PeerInstallRequest, WireLogId};
+    use openraft::{CommittedLeaderId, EmptyNode, Membership};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
+    use std::time::Duration;
+    use uuid::Uuid;
+    use vtop_log::env::Env;
+    use vtop_log::sim::SimStorage;
+
+    const CLUSTER: Uuid = Uuid::from_u128(7);
+
+    fn open(env: &Env) -> MetaRaftStateMachine {
+        MetaRaftStateMachine::new(MetaRaftStore::open_in(env, "/member", CLUSTER).unwrap())
+    }
+
+    fn member() -> (MetaRaftStateMachine, Env) {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new("/member"));
+        let env = sim.env(7);
+        (open(&env), env)
+    }
+
+    fn log_id(index: u64) -> LogId<NodeId> {
+        LogId::new(CommittedLeaderId::new(1, 0), index)
+    }
+
+    fn members(voters: &[u64]) -> Membership<NodeId, EmptyNode> {
+        let nodes: BTreeMap<_, _> = voters.iter().map(|id| (*id, EmptyNode {})).collect();
+        Membership::new(vec![voters.iter().copied().collect::<BTreeSet<_>>()], nodes)
+    }
+
+    /// Append and apply a membership, as openraft does with a committed one.
+    async fn change(machine: &mut MetaRaftStateMachine, index: u64, voters: &[u64]) {
+        let membership = members(voters);
+        let entry = MetaLogEntry {
+            term: 1,
+            index: to_meta_index(index),
+            payload: MetaLogPayload::Membership(membership_to_meta(&membership).unwrap()),
+        };
+        machine.store.lock().storage.append(&[entry]).unwrap();
+        let payload = EntryPayload::Membership(membership);
+        let log_id = log_id(index);
+        machine.apply([Entry { log_id, payload }]).await.unwrap();
+    }
+
+    fn is_of_the_first_entry(membership: &StoredMembership<NodeId, EmptyNode>) {
+        assert_eq!(membership.voter_ids().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(*membership.log_id(), Some(log_id(0)));
+    }
+
+    /// The leader sent its membership of the moment. The member then stored
+    /// the members of the snapshot under the id of an entry it did not have.
+    #[tokio::test]
+    async fn a_snapshot_is_sent_with_its_own_membership() {
+        let (mut leader, _) = member();
+        change(&mut leader, 0, &[1, 2]).await;
+        leader.build_snapshot().await.unwrap();
+        change(&mut leader, 1, &[1, 2, 3]).await;
+
+        let sent = leader.get_current_snapshot().await.unwrap().unwrap();
+        assert_eq!(sent.meta.last_log_id, Some(log_id(0)));
+        is_of_the_first_entry(&sent.meta.last_membership);
+        let bytes = sent.snapshot.clone();
+        let (mut follower, _) = member();
+        follower
+            .install_snapshot(&sent.meta, sent.snapshot)
+            .await
+            .unwrap();
+        is_of_the_first_entry(&follower.applied_state().await.unwrap().1);
+
+        // One that a leader of an earlier release sent, and that is sent on.
+        let mut meta = sent.meta;
+        meta.last_membership = leader.applied_state().await.unwrap().1;
+        assert_eq!(*meta.last_membership.log_id(), Some(log_id(1)));
+        let (mut follower, _) = member();
+        follower.install_snapshot(&meta, bytes).await.unwrap();
+        let sent = follower.get_current_snapshot().await.unwrap().unwrap();
+        is_of_the_first_entry(&sent.meta.last_membership);
+
+        // A header without an id, of an earlier release.
+        let mut old = leader
+            .store
+            .with_storage(|storage| storage.snapshots().newest())
+            .unwrap();
+        old.membership_log_id = None;
+        is_of_the_first_entry(&membership_of(&old, Some(log_id(1))).unwrap());
+    }
+
+    /// An apply saves how far it came first and the id of the membership after
+    /// it. A kill in between leaves the new members under the old id.
+    #[tokio::test]
+    async fn a_kill_before_the_id_is_saved_does_not_send_the_newer_members() {
+        let (mut leader, env) = member();
+        change(&mut leader, 0, &[1, 2]).await;
+        leader.build_snapshot().await.unwrap();
+        change(&mut leader, 1, &[1, 2, 3]).await;
+        let first = to_meta_index(0);
+        let saved = leader.store.lock().storage.save_membership_log_id(1, first);
+        saved.unwrap();
+        drop(leader);
+
+        let mut leader = open(&env);
+        let (applied, membership) = leader.applied_state().await.unwrap();
+        assert_eq!(applied, Some(log_id(1)));
+        assert_eq!(membership.voter_ids().count(), 3);
+        assert_eq!(*membership.log_id(), Some(log_id(0)), "precondition");
+        let sent = leader.get_current_snapshot().await.unwrap().unwrap();
+        is_of_the_first_entry(&sent.meta.last_membership);
+    }
+
+    /// A snapshot that ends at entry `last` with the members `held`, sent with
+    /// the membership `current` of entry `id`.
+    fn snapshot(last: u64, held: &[u64], id: u64, current: &[u64]) -> PeerInstallRequest {
+        let state = MetaStateMachine::new().encode_snapshot().unwrap();
+        let snapshot_id = format!("ends-at-{last}");
+        let held = membership_to_meta(&members(held)).unwrap();
+        let last = to_meta_index(last);
+        let data =
+            encode_snapshot_file(CLUSTER, last, 1, &held, &snapshot_id, &state, None).unwrap();
+        let at = |index| Some(WireLogId { term: 1, index });
+        PeerInstallRequest {
+            vote: HardState {
+                term: 1,
+                voted_for: Some(MetaNodeId(1)),
+                vote_committed: true,
+            },
+            last_log_id: at(last),
+            membership_log_id: at(to_meta_index(id)),
+            last_membership: membership_to_meta(&members(current)).unwrap(),
+            snapshot_id,
+            offset: 0,
+            data,
+            done: true,
+        }
+    }
+
+    /// Entry 15 changes the members of the first snapshot and entry 30 changes
+    /// them again. The first snapshot ends at entry 10.
+    const FIRST: [u64; 3] = [1, 2, 3];
+    const AT_15: [u64; 3] = [1, 4, 5];
+    const AT_30: [u64; 3] = [1, 4, 6];
+
+    /// The member is not a voter, so it never campaigns.
+    async fn start(dir: &Path) -> MetaNode {
+        let (peers, timers) = (PeerDirectory::new(), MetaNodeTimers::default());
+        start_meta_node(&Env::real(), dir, CLUSTER, 9, peers, None, timers)
+            .await
+            .unwrap()
+    }
+
+    /// The members the Raft core counts with once it has the snapshot.
+    async fn after(
+        member: &MetaNode,
+        snapshot: PeerInstallRequest,
+    ) -> (Option<LogId<NodeId>>, Vec<u64>) {
+        let last = to_raft_index(snapshot.last_log_id.unwrap().index).unwrap();
+        member.peer_handler.handle_install(snapshot).await.unwrap();
+        let metrics = member
+            .consensus
+            .raft()
+            .wait(Some(Duration::from_secs(10)))
+            .metrics(|m| m.snapshot == Some(log_id(last)), "the snapshot")
+            .await
+            .unwrap();
+        let membership = &metrics.membership_config;
+        (*membership.log_id(), membership.voter_ids().collect())
+    }
+
+    /// A leader of an earlier release sends the first snapshot with the id of
+    /// entry 30, and one with the repair sends the second, which ends at 20.
+    #[tokio::test]
+    async fn an_id_that_is_too_high_does_not_outlast_the_next_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = start(dir.path()).await;
+        let (id, _) = after(&member, snapshot(10, &FIRST, 30, &AT_30)).await;
+        assert_eq!(id, Some(log_id(10)));
+        let (id, voters) = after(&member, snapshot(20, &AT_15, 15, &AT_15)).await;
+        assert_eq!((id, voters), (Some(log_id(15)), AT_15.to_vec()));
+        member.consensus.raft().shutdown().await.unwrap();
+    }
+
+    /// The same with the first snapshot on disk since an earlier release. The
+    /// members that are read back are those of entry 10.
+    #[tokio::test]
+    async fn an_id_that_is_too_high_on_disk_does_not_outlast_the_next_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = snapshot(10, &FIRST, 30, &AT_30);
+        let store = MetaRaftStore::open_in(&Env::real(), dir.path(), CLUSTER).unwrap();
+        let mut earlier = MetaRaftStateMachine::new(store);
+        let meta = SnapshotMeta {
+            last_log_id: Some(log_id(10)),
+            last_membership: StoredMembership::new(Some(log_id(30)), members(&AT_30)),
+            snapshot_id: first.snapshot_id,
+        };
+        let bytes = Box::new(Cursor::new(first.data));
+        earlier.install_snapshot(&meta, bytes).await.unwrap();
+        let stored = |storage: &crate::MetaStorage| storage.last_membership_log_id();
+        let stored = earlier.store.with_storage(stored).unwrap();
+        assert_eq!(stored.index, to_meta_index(30), "precondition");
+        drop(earlier);
+
+        let member = start(dir.path()).await;
+        let (id, voters) = after(&member, snapshot(20, &AT_15, 15, &AT_15)).await;
+        assert_eq!((id, voters), (Some(log_id(15)), AT_15.to_vec()));
+        member.consensus.raft().shutdown().await.unwrap();
     }
 }
