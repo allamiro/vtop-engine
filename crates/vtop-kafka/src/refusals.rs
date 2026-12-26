@@ -32,18 +32,22 @@ pub enum Refusal {
     ListOffsetsNotLeader,
     /// An OffsetFetch refused because the offset store could not be read.
     OffsetFetchNotRead,
+    /// A Fetch answered KAFKA_STORAGE_ERROR: the log could not be read, or the
+    /// read was not done in the time a Fetch has.
+    FetchNotRead,
 }
 
 impl Refusal {
     /// Every refusal, in export order. A new variant goes here too, or it is
     /// never exported (a test pins the count).
-    pub const ALL: [Refusal; 6] = [
+    pub const ALL: [Refusal; 7] = [
         Refusal::OffsetCommitWithoutStore,
         Refusal::UnservedApi,
         Refusal::ProduceNotLeader,
         Refusal::FetchNotLeader,
         Refusal::ListOffsetsNotLeader,
         Refusal::OffsetFetchNotRead,
+        Refusal::FetchNotRead,
     ];
 
     /// The `api` label.
@@ -52,7 +56,7 @@ impl Refusal {
             Refusal::OffsetCommitWithoutStore => "offset_commit",
             Refusal::UnservedApi => "unserved",
             Refusal::ProduceNotLeader => "produce",
-            Refusal::FetchNotLeader => "fetch",
+            Refusal::FetchNotLeader | Refusal::FetchNotRead => "fetch",
             Refusal::ListOffsetsNotLeader => "list_offsets",
             Refusal::OffsetFetchNotRead => "offset_fetch",
         }
@@ -66,7 +70,7 @@ impl Refusal {
             Refusal::ProduceNotLeader | Refusal::FetchNotLeader | Refusal::ListOffsetsNotLeader => {
                 "not_leader"
             }
-            Refusal::OffsetFetchNotRead => "not_read",
+            Refusal::OffsetFetchNotRead | Refusal::FetchNotRead => "not_read",
         }
     }
 
@@ -78,6 +82,7 @@ impl Refusal {
             Refusal::FetchNotLeader => 3,
             Refusal::ListOffsetsNotLeader => 4,
             Refusal::OffsetFetchNotRead => 5,
+            Refusal::FetchNotRead => 6,
         }
     }
 }
@@ -148,6 +153,7 @@ mod tests {
                 (Refusal::FetchNotLeader, 0),
                 (Refusal::ListOffsetsNotLeader, 0),
                 (Refusal::OffsetFetchNotRead, 0),
+                (Refusal::FetchNotRead, 0),
             ]
         );
     }
