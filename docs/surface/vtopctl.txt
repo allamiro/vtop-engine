@@ -16,6 +16,7 @@ vtopctl audit list --until value=<UNTIL>
 vtopctl audit verify
 vtopctl audit verify --config value=<CONFIG> required
 vtopctl audit-coverage
+vtopctl audit-coverage --allow-undecided flag
 vtopctl audit-coverage --check-storage flag
 vtopctl audit-coverage --config value=<CONFIG> required
 vtopctl audit-coverage --digest-dir value=<DIGEST_DIR>
