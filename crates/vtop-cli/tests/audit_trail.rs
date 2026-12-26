@@ -55,6 +55,11 @@ fn state_url(dir: &Path) -> String {
 /// Run vtopctl with `VTOP_AUDIT_LOG` set to `audit_log` (when given), JSON
 /// logs, and `RUST_LOG=error`: every audit record must still reach the log.
 fn vtopctl(args: &[&str], audit_log: Option<&Path>) -> Output {
+    vtopctl_to(Stdio::piped(), Stdio::piped(), args, audit_log)
+}
+
+/// [`vtopctl`] with its stdout and stderr given.
+fn vtopctl_to(stdout: Stdio, stderr: Stdio, args: &[&str], audit_log: Option<&Path>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
     command
         .args(args)
@@ -62,7 +67,9 @@ fn vtopctl(args: &[&str], audit_log: Option<&Path>) -> Output {
         .env("RUST_LOG", "error")
         .env_remove("VTOP_AUDIT_LOG")
         .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .stderr(stderr);
     if let Some(path) = audit_log {
         command.env("VTOP_AUDIT_LOG", path);
     }
@@ -377,6 +384,137 @@ async fn replay_records_what_recovery_did() {
     assert_eq!(ledger_records(&config).len(), 2);
 }
 
+/// Rows have moved when `replay` prints: that nobody can read it is an error
+/// of the command, and the outcome is on the record like any other.
+#[tokio::test]
+async fn replay_records_its_outcome_when_its_output_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let audit_log = dir.path().join("audit.jsonl");
+    let out = vtopctl_to(
+        nobody_reads(),
+        Stdio::piped(),
+        &["replay", "--config", config.to_str().unwrap()],
+        Some(&audit_log),
+    );
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("the output could not be written") && !stderr.contains("panicked"),
+        "{stderr}"
+    );
+    let outcomes: Vec<_> = records(&audit_log)
+        .iter()
+        .map(|record| record["outcome"].clone())
+        .collect();
+    assert_eq!(outcomes, ["attempt", "success"]);
+}
+
+/// The table does not take the rows of a migration that is done: the log and
+/// the file, where the error points, have its outcome.
+#[tokio::test]
+async fn migrate_records_its_outcome_when_the_table_takes_no_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let audit_log = dir.path().join("audit.jsonl");
+    empty_ledger(dir.path()).await;
+    sql(
+        dir.path(),
+        "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events \
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error (test)'); END",
+    )
+    .await;
+    let out = vtopctl(
+        &["migrate", "--config", config.to_str().unwrap()],
+        Some(&audit_log),
+    );
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("disk I/O error (test)") && stderr.contains("the log stream"),
+        "{stderr}"
+    );
+    let outcomes: Vec<_> = records(&audit_log)
+        .iter()
+        .map(|record| record["outcome"].clone())
+        .collect();
+    assert_eq!(outcomes, ["attempt", "success"]);
+    assert_eq!(
+        logged(&out.stderr).len(),
+        2,
+        "each is logged once: {stderr}"
+    );
+}
+
+/// A pipe without a reader: what is written to it fails.
+fn nobody_reads() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+/// The log stream takes nothing. Without an audit file the ledger's table has
+/// the attempt, and `prune-ledger` runs. `migrate` has no table yet for it: no
+/// sink has the attempt, and it is refused.
+#[tokio::test]
+async fn a_dead_log_stream_refuses_a_ledger_command_only_when_no_sink_has_its_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path());
+    let config_arg = config.to_str().unwrap();
+    let migrate = ["migrate", "--config", config_arg];
+    let refused = vtopctl_to(Stdio::piped(), nobody_reads(), &migrate, None);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused.stdout));
+    assert!(
+        !dir.path().join("state.db").exists(),
+        "nothing was migrated"
+    );
+
+    seed_committed(dir.path()).await;
+    let prune = [
+        "prune-ledger",
+        "--config",
+        config_arg,
+        "--older-than-days",
+        "0",
+    ];
+    let out = vtopctl_to(Stdio::piped(), nobody_reads(), &prune, None);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stdout));
+    assert_eq!(batch_count(dir.path()).await, 1);
+    let outcomes: Vec<_> = ledger_records(&config)
+        .iter()
+        .map(|record| record["outcome"].clone())
+        .collect();
+    assert_eq!(outcomes, ["attempt", "success"]);
+}
+
+/// An audit file that takes nothing refuses the command, also when the log
+/// stream takes nothing either and the ledger's table has the attempt.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_audit_file_that_takes_nothing_refuses_a_ledger_command_whatever_the_log_does() {
+    let full = Path::new("/dev/full");
+    for stderr in [Stdio::piped(), nobody_reads()] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = write_config(dir.path());
+        seed_committed(dir.path()).await;
+        let prune = [
+            "prune-ledger",
+            "--config",
+            config.to_str().unwrap(),
+            "--older-than-days",
+            "0",
+        ];
+        let out = vtopctl_to(Stdio::piped(), stderr, &prune, Some(full));
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+        assert_eq!(batch_count(dir.path()).await, 3, "nothing was deleted");
+        let outcomes: Vec<_> = ledger_records(&config)
+            .iter()
+            .map(|record| record["outcome"].clone())
+            .collect();
+        assert_eq!(outcomes, ["attempt", "refused"]);
+    }
+}
+
 /// `migrate` cannot write its attempt row into the table it creates: the
 /// attempt goes to the log and the file first, and both rows follow.
 #[tokio::test]
@@ -675,6 +813,47 @@ async fn node_commands_record_the_local_actor_and_a_failure() {
     assert_eq!(file[1]["action"], "node.reconfigure_range");
     assert_eq!(file[1]["outcome"], "failure");
     assert_eq!(file[1]["params"]["max_segment_bytes"], "1048576");
+}
+
+/// The thresholds are changed when `reconfigure-range` prints.
+#[test]
+fn reconfigure_range_records_its_outcome_when_its_output_cannot_be_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("range");
+    std::fs::create_dir(&data_dir).unwrap();
+    let descriptor = vtop_log::SegmentDescriptor {
+        segment_id: uuid::Uuid::from_u128(81),
+        topic: "telemetry".into(),
+        topic_epoch: 1,
+        lineage: vtop_log::RangeLineage::root(uuid::Uuid::from_u128(82)),
+        base_offset: 0,
+    };
+    let env = vtop_log::env::Env::real();
+    drop(vtop_log::SegmentSet::create_in(&env, &data_dir, descriptor, Default::default()).unwrap());
+    let audit_log = dir.path().join("audit.jsonl");
+    let out = vtopctl_to(
+        nobody_reads(),
+        Stdio::piped(),
+        &[
+            "node",
+            "reconfigure-range",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "--max-segment-records",
+            "200",
+        ],
+        Some(&audit_log),
+    );
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    let range = vtop_log::SegmentSet::open_in(&env, &data_dir)
+        .unwrap()
+        .unwrap();
+    assert_eq!(range.active().config().max_segment_records, 200);
+    let file = records(&audit_log);
+    assert_eq!(file.len(), 1, "{file:#?}");
+    assert_eq!(file[0]["outcome"], "success");
 }
 
 /// Review of #705: a config that names a manifest MAC key keys the chain, so

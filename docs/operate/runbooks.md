@@ -1222,22 +1222,26 @@ does not depend on the source. One-shot `vtopctl` commands serve no metrics: the
 print the failure, and a command that deletes from the ledger refuses to run.
 
 **What the process already did.** It went on working and wrote an ERROR line. For
-`file`, the record is still in the log stream. A metadata node also keeps an applied
-record and tries again about every 10 seconds, so there the count rises until the
-file can be written. For `log`, a node wrote a short record in place of the one it
-could not write in full. Once a sink took the short one, the full one is not tried
-again.
+`file`, the record is still in the log stream, unless `log` counted it too. A
+metadata node also keeps an applied record and tries again about every 10 seconds,
+so there the count rises until the file can be written. For `log`, either stderr
+did not take the line, and a metadata node without an audit file tries again like that too; or a node could not
+build a record in full and wrote a short one in its place. Once a sink took the
+short one, the full one is not tried again.
 
 **What to check.** For `file`, the free space, permissions and mount of the audit
-file's directory. For `log` on a metadata node, the error line that says which
-audit record could not be built. On a data node it is the record of a refused
-native session or of a segment transfer, and the short record says which.
+file's directory. For `log`, first where stderr goes: a file on a full disk, or a
+pipe whose reader is gone. If it can be written, look on a metadata node for the
+error line that says which audit record could not be built. On a data node it is the
+record of a refused native session or of a segment transfer, and the short record
+says which.
 
-**What to do.** For `log` on a node, please report it: it is a fault in
-VTOP, and a short record stands in the place of the full one. For `file`, fix the
-disk. A metadata node then delivers what it kept by itself,
-marked `replayed`. For an engine or a data node, copy the missing records from the
-log stream. Do not leave a metadata node like this for long:
+**What to do.** For `log`, make stderr writable again. If a node says that it could
+not write a record in full, please report it: it is a fault in VTOP, and a short
+record stands in the place of the full one. For `file`, fix the disk. A metadata
+node then delivers what it kept by itself, marked `replayed`. For an engine or a
+data node, copy the missing records from the log stream. Do not leave a metadata
+node like this for long:
 [VtopAuditRecordsMissing](#vtopauditrecordsmissing) is what follows.
 
 **When it is safe to ignore.** Never where the audit trail is required. The alert

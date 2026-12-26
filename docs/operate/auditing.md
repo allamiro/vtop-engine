@@ -9,15 +9,16 @@ trends. The audit trail is a separate record (#694), built the same way by
 
 Every operator command in the table below writes one record per outcome.
 The destructive ledger commands write an `attempt` record **before** they
-act, and are refused when it cannot be written.
+act, and are refused when it cannot be written. An outcome is recorded also when
+the command's output cannot be written, for example to a full disk.
 
 | Action | Written by | When |
 |---|---|---|
 | `ledger.prune` | `vtopctl prune-ledger` | `attempt` before a row is deleted; then `success` (rows deleted, digest file) or `failure`. |
 | `ledger.replay` | `vtopctl replay` | `attempt` before recovery moves a row; then `success` (how many rows were committed, sent back to be re-read, superseded or left pending) or `failure`. The target is the ledger: recovery covers every incomplete batch, and `params.batch_id` is only the batch `--batch-id` asked about. The work-directory and abandoned-multipart cleanup the engine runs when it opens happens before the attempt and is not covered. |
-| `ledger.migrate` | `vtopctl migrate` | `attempt` to the log and the audit file (the table does not exist yet); after the migration, the attempt and the outcome rows in the new table. |
+| `ledger.migrate` | `vtopctl migrate` | `attempt` to the log and the audit file (the table does not exist yet), and there after the migration `success` or `failure`; then, when it succeeded, the rows of both in the new table. |
 | `scrub.cursor` | `vtopctl scrub --cursor-file` | After the run: whether the cursor moved, and whether the scrub passed. `success` when the command succeeded or the cursor moved; a command that failed gives the `reason`. A cursor file that cannot be read after the run is recorded as not moved, with a warning in the log. A scrub without a cursor changes nothing and writes no record. |
-| `cluster.init`, `cluster.membership` | `vtopctl meta init`, `add-learner`, `change-membership`; the admin endpoint; every metadata replica | The client's record, the endpoint's record with the caller's certificate identity, and each replica's record of the membership entry it applied. |
+| `cluster.init`, `cluster.membership` | `vtopctl meta init`, `add-learner`, `change-membership`; the admin endpoint; every metadata replica | The client's record, the endpoint's record with the caller's certificate identity, and each replica's record of the membership entry it applied. When `vtopctl` could not send the request, for example because its config could not be read, there is only the client's: outcome `failure`, and a reason that begins with `not sent:`. The same goes for the `cluster.*` rows below. |
 | `cluster.enable_features` | `vtopctl meta enable-features`; the admin endpoint; every replica | As above, with the level it was raised from (`before.level`, when the cluster answered) and to. |
 | `cluster.create_topic` | `vtopctl meta create-topic`; the admin endpoint; every replica | As above. |
 | `cluster.propose` | any other audited `vtopctl meta` or `vtopctl tier` command; the admin endpoint; every replica | `params.command` names the command (`SetNodeState`, `ProposeRebalance`, `CommitTierEvidence`, ...). |
@@ -300,13 +301,21 @@ above unless `--log-level` says otherwise, and audit records always.
   log stream, the file failure is logged at ERROR and counted, and the
   command or node goes on. If the log stream cannot be written either, for
   example to a stderr on the same full disk, the record is in neither, and the
-  ERROR line is lost with it. A running engine or node still counts the failed
-  file. `vtopctl meta`, `node`, `tier` and `scrub` serve no metrics: nothing
+  ERROR line is lost with it. A running engine or node still counts both
+  failures. `vtopctl meta`, `node`, `tier` and `scrub` serve no metrics: nothing
   tells you then that the record is missing, and the exit status is that of the
   command. Keep the audit file and the log on different disks.
 
-Every failure is counted on `vtop_audit_write_failures_total{sink}`. On a
-metadata node `sink="log"` counts a record that could not be built at all. The
+Every failure is counted on `vtop_audit_write_failures_total{sink}`.
+`sink="log"` counts a line that stderr did not take. Without an audit file that
+record is lost, unless the ledger's table has it: a metadata node keeps an
+applied record and tries it again, as when the file fails, and a ledger command
+is refused when no sink took its attempt. That includes `migrate`, whose attempt
+cannot go to the table yet. An audit file that is named and cannot be written
+refuses a ledger command as before, whatever stderr does. A line that stderr took
+and the log pipeline then dropped cannot be seen here.
+
+On a node `sink="log"` also counts a record that could not be built at all. The
 node writes a short record in its place: the action, the command, the actor (for
 an applied record, the node that applied it), the outcome, the request id, and
 the log index and term, with a `reason` that says what was left out. A data node

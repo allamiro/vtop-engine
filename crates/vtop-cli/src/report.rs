@@ -136,6 +136,14 @@ impl<W: Write> Printer<W> {
     }
 }
 
+/// Print one report that ends in a line break. Unlike `println!`, a write that
+/// fails is an error for the command to return.
+pub fn print(report: &str) -> Result<(), VtopError> {
+    let mut out = Printer::stdout();
+    out.line(report)?;
+    out.flush()
+}
+
 fn not_written(error: std::io::Error) -> VtopError {
     VtopError::Other(format!("the output could not be written: {error}"))
 }
