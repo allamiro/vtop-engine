@@ -1603,6 +1603,8 @@ pub struct KafkaSource {
     /// When retention was last checked (#361). Bounds a broker round trip on
     /// a read path to something retention's own timescale makes free.
     last_retention_check: Option<std::time::Instant>,
+    /// Partitions with records of which nothing is read, by the same look.
+    waiting: crate::waiting::Waiting,
     /// Low watermark per (topic, partition) up to which retention loss has
     /// already been COUNTED (#361). Never cleared on re-assignment — it
     /// tracks a broker-side fact, not assignment state, and clearing it
@@ -1721,6 +1723,20 @@ pub struct KafkaSource {
 /// promptly.
 const PARTITION_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// Where the client stands in each assigned partition: past the last offset it
+/// has handled, a marker of a transaction included. No call to a broker.
+fn positions(consumer: &BaseConsumer) -> HashMap<(String, i32), i64> {
+    let Ok(at) = consumer.position() else {
+        return HashMap::new();
+    };
+    let elements = at.elements();
+    let known = elements.iter().filter_map(|of| match of.offset() {
+        Offset::Offset(at) => Some(((of.topic().to_owned(), of.partition()), at)),
+        _ => None,
+    });
+    known.collect()
+}
+
 impl KafkaSource {
     /// How many times this adapter has (re)assigned its partitions, each a
     /// restart of every partition's fetcher. For tests: a pass that fills its
@@ -1754,6 +1770,7 @@ impl KafkaSource {
             assigned: Vec::new(),
             delivered: HashMap::new(),
             last_retention_check: None,
+            waiting: crate::waiting::Waiting::default(),
             reported_lost_through: HashMap::new(),
             pending_lost: BTreeMap::new(),
             paused: Vec::new(),
@@ -1825,7 +1842,8 @@ impl KafkaSource {
         {
             return;
         }
-        self.last_retention_check = Some(std::time::Instant::now());
+        let began = Instant::now();
+        self.last_retention_check = Some(began);
 
         let Some(consumer) = self.consumer.as_ref() else {
             return;
@@ -1838,6 +1856,19 @@ impl KafkaSource {
 
         let mut newly_reported: Vec<((String, i32), i64)> = Vec::new();
         let mut end_fell: Vec<((String, i32), i64, i64, i64)> = Vec::new();
+        let stands_at = positions(consumer);
+        // Those the group has nothing of and that are read from the start of
+        // their logs.
+        let mut from_start: HashSet<(String, i32)> = HashSet::new();
+        if let (Some(tpl), false) = (&committed, resets_to_latest(&self.cfg.auto_offset_reset)) {
+            for of in tpl.elements() {
+                if of.offset() == Offset::Invalid && of.error().is_ok() {
+                    from_start.insert((of.topic().to_owned(), of.partition()));
+                }
+            }
+        }
+        self.waiting
+            .retain(|key| self.assigned.binary_search(key).is_ok());
         for (topic, partition) in &self.assigned {
             // The in-memory cursor is what this process would read next; the
             // group commit is what a fresh one would. Whichever exists is the
@@ -1855,6 +1886,11 @@ impl KafkaSource {
                             _ => None,
                         })
                 });
+            // The client can be past markers and aborted records, of which it
+            // gives nothing. An assign and a seek set its position back.
+            let key = (topic.clone(), *partition);
+            let position = next_offset.max(stands_at.get(&key).copied());
+            self.waiting.read_on(&key, position);
             let Ok((low_watermark, high_watermark)) = consumer.fetch_watermarks(
                 topic,
                 *partition,
@@ -1870,8 +1906,11 @@ impl KafkaSource {
                     high_watermark,
                 ));
             }
+            if position.is_some() || from_start.contains(&key) {
+                self.waiting
+                    .look(&key, position, low_watermark, high_watermark, began);
+            }
             if let Some(lost) = retention_gap(next_offset, low_watermark) {
-                let key = (topic.clone(), *partition);
                 let newly = newly_lost(
                     next_offset,
                     low_watermark,
@@ -1933,6 +1972,30 @@ impl KafkaSource {
                 .entry(key)
                 .or_insert(low_watermark);
             *entry = (*entry).max(low_watermark);
+        }
+        self.say_what_waits(began);
+    }
+
+    /// Name the partitions that hold records of which nothing is read. The
+    /// client is left alone: that is for the stall check.
+    fn say_what_waits(&mut self, now: Instant) {
+        let Some(found) = self.waiting.too_long(now) else {
+            return;
+        };
+        if let Some(suppressed) = self.warnings.allow("waiting", now) {
+            tracing::warn!(
+                partitions = found.partitions,
+                longest_secs = found.longest.as_secs(),
+                lag = found.lag,
+                named = %found.named,
+                suppressed,
+                "kafka partitions are still waiting: they hold records, and none was read of them \
+                 for ten minutes or longer. The ones that wait longest are named. If others have a \
+                 backlog, or the store takes less than arrives, they can wait until that is over, \
+                 and the topic's retention goes on meanwhile: raise it if it could reach them. If \
+                 only one waits and the others are read to their ends, look at its leader and for \
+                 other lines that name it"
+            );
         }
     }
 
@@ -4763,6 +4826,8 @@ impl SourceAdapter for KafkaSource {
         // and blocking `max_wait` on an empty assignment would turn an idle
         // adapter into a fixed per-cycle stall.
         if assignment_set.is_empty() {
+            // Nothing waits that is not read any more.
+            self.waiting.retain(|_| false);
             let elapsed = started.elapsed().as_millis() as u64;
             return Ok(AdapterReadReport {
                 outcomes: source_errors
@@ -8501,6 +8566,165 @@ mod tests {
             ssl_certificate_location: None,
             ssl_key_location: None,
             ssl_key_password_env: None,
+        }
+    }
+
+    /// What the client has read past does not wait, even if no record of it came:
+    /// aborted ones, or the marker that is left of a transaction. Nor does
+    /// anything once no partition is read any more.
+    #[tokio::test]
+    async fn what_the_client_is_past_does_not_wait() {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        cluster.create_topic("t", 1, 1).unwrap();
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+        let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+        for _ in 0..5 {
+            let record = BaseRecord::<(), str>::to("t").partition(0);
+            producer.send(record.payload("x")).unwrap();
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+        let mut all = TopicPartitionList::new();
+        all.add_partition_offset("t", 0, Offset::Beginning).unwrap();
+        src.consumer().unwrap().assign(&all).unwrap();
+        src.assigned = vec![tp("t", 0)];
+        // Behind the adapter, which hears of no record.
+        for (upto, waits) in [(3, "t[0] lag 2"), (5, "")] {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while positions(src.consumer().unwrap()).get(&tp("t", 0)) != Some(&upto) {
+                assert!(Instant::now() < deadline, "the client is not at {upto}");
+                let wait = Duration::from_millis(100);
+                let _ = src.consumer().unwrap().poll(wait);
+            }
+            for _ in 0..2 {
+                src.last_retention_check = None;
+                src.report_retention_gaps();
+                src.waiting.age(crate::waiting::NAMED_AFTER);
+            }
+            let found = src.waiting.too_long(Instant::now());
+            assert_eq!(found.map_or(String::new(), |found| found.named), waits);
+        }
+
+        let now = Instant::now();
+        src.waiting.look(&tp("t", 0), Some(1), 0, 5, now);
+        let wait = Duration::from_millis(10);
+        let pass = src.read_all_batch_candidates(&[], 10, 1_000, wait);
+        pass.await.unwrap();
+        let later = now + crate::waiting::NAMED_AFTER;
+        assert_eq!(src.waiting.too_long(later), None, "nothing is read");
+    }
+
+    /// The line comes once a minute, from the start of one look to the start of
+    /// the next, and a wait counts from there too. With the time at which the
+    /// brokers had answered, a look that is faster than the one before it would
+    /// say nothing.
+    #[test]
+    fn a_slow_look_does_not_hold_the_next_line_back() {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        cluster.create_topic("t", 1, 1).unwrap();
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+        let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+        let record = BaseRecord::<(), str>::to("t").partition(0);
+        producer.send(record.payload("x")).unwrap();
+        producer.flush(Duration::from_secs(10)).unwrap();
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+        src.consumer().unwrap();
+        src.assigned = vec![tp("t", 0)];
+        src.delivered.insert(tp("t", 0), 0);
+        // The group's coordinator can need a moment to come up.
+        src.report_retention_gaps();
+        src.waiting.retain(|_| false);
+        let slow = Duration::from_millis(400);
+        cluster.broker_round_trip_time(1, slow).unwrap();
+        for waited in [Duration::ZERO, crate::waiting::NAMED_AFTER] {
+            src.waiting.age(waited);
+            src.last_retention_check = None;
+            let began = Instant::now();
+            src.report_retention_gaps();
+            let took = began.elapsed();
+            assert!(took >= slow, "the look has to be slow: {took:?}");
+            let longest = src.waiting.longest(began + took);
+            assert!(longest >= took - slow / 4, "{longest:?} of {took:?}");
+            let said = src.warnings.last.get("waiting");
+            assert_eq!(said.is_some(), !waited.is_zero());
+            if let Some((at, _)) = said {
+                let late = at.duration_since(began);
+                assert!(late < slow / 4, "{late:?} after the look began");
+            }
+        }
+    }
+
+    /// The look for what retention removed also names the partitions that wait:
+    /// one that was read up to 2 and one that nothing was committed of. Not the
+    /// one that was read to its end, nor the empty one. The client is left alone.
+    #[test]
+    fn partitions_that_wait_are_named_after_ten_minutes() {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        for reset in ["earliest", "latest"] {
+            let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+            cluster.create_topic("t", 4, 1).unwrap();
+            let mut cfg = cfg();
+            cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+            cfg.auto_offset_reset = reset.into();
+            let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+            for partition in 0..3 {
+                for _ in 0..5 {
+                    let record = BaseRecord::<(), str>::to("t").partition(partition);
+                    producer.send(record.payload("x")).unwrap();
+                }
+            }
+            producer.flush(Duration::from_secs(10)).unwrap();
+            let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+            let mut all = TopicPartitionList::new();
+            all.add_partition_range("t", 0, 3);
+            src.consumer().unwrap().assign(&all).unwrap();
+            src.assigned = (0..4).map(|partition| tp("t", partition)).collect();
+            src.delivered.insert(tp("t", 0), 2);
+            src.delivered.insert(tp("t", 2), 5);
+            let assignments = src.assignments;
+            let look = |src: &mut KafkaSource| {
+                src.last_retention_check = None;
+                logged(|| src.report_retention_gaps()).1
+            };
+            let waits = "kafka partitions are still waiting";
+            // The group's coordinator can need a moment to come up.
+            let nothing_said = (0..50).all(|_| {
+                let lines = look(&mut src);
+                src.waiting.age(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_millis(20));
+                !lines.iter().any(|line| line.contains(waits))
+            });
+            assert!(nothing_said, "they have waited for less than ten minutes");
+            src.waiting.age(crate::waiting::NAMED_AFTER);
+            let lines = look(&mut src);
+            let said = one_line(&lines, waits);
+            assert!(said.starts_with("WARN"), "{said}");
+            // Under `latest` it is not known where a partition begins that the
+            // group has nothing of: at the end, or where a start was committed.
+            let named = match reset {
+                "earliest" => "named=t[1] lag 5, t[0] lag 3 ",
+                _ => "named=t[0] lag 3 ",
+            };
+            let either = named.replace("t[1] lag 5, t[0] lag 3", "t[0] lag 3, t[1] lag 5");
+            assert!(said.contains(named) || said.contains(&either), "{said}");
+            assert_eq!(src.assignments, assignments);
+
+            // It had its turn.
+            src.delivered.insert(tp("t", 0), 3);
+            src.delivered.insert(tp("t", 1), 1);
+            // So had this one, whose leader does not answer: it has none.
+            let no_answer = tp("t", 9);
+            src.assigned.push(no_answer.clone());
+            src.delivered.insert(no_answer.clone(), 2);
+            src.waiting.look(&no_answer, Some(1), 0, 5, Instant::now());
+            src.waiting.age(crate::waiting::NAMED_AFTER);
+            src.warnings.retain(|_| false);
+            let lines = look(&mut src);
+            assert!(!lines.iter().any(|line| line.contains(waits)), "{lines:?}");
         }
     }
 
