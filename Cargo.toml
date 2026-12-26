@@ -177,5 +177,6 @@ vtop-s3-testkit = { path = "crates/vtop-s3-testkit", version = "0.12.16" }
 [profile.release]
 opt-level = 3
 lto = "thin"
-strip = true        # drop symbols → smaller binary / container image
+# Debug info goes, the names of the functions stay: a backtrace then names them.
+strip = "debuginfo"
 codegen-units = 1   # better optimization (slightly slower build)

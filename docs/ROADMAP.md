@@ -2752,7 +2752,11 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   **Upgrading to v0.13.0 (this change).** What looks for `panicked at` in the
   logs has to look for `a thread panicked`, or for the target `vtop::panic`. The
   panic's message is there only with `VTOP_PANIC_MESSAGE=1`. With
-  `RUST_BACKTRACE=1` the backtrace is one more line, no longer many.
+  `RUST_BACKTRACE=1` the backtrace is one more line, no longer many. The released
+  binaries keep the names of their functions, so it names them, without file and
+  line. For that `vtopctl` is 7.8 MB larger and `vtop-node` 3.7 MB, measured in
+  a native x86_64 build on Ubuntu 24.04. The archives and the container image were
+  not measured.
 - **Two bounds on the connections one client holds.** On the metadata peer and
   admin listeners, and on the observability endpoint (`/metrics`, `/healthz`,
   `/readyz`) of a node and the engine.
