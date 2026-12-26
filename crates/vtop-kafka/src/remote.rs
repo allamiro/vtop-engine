@@ -76,8 +76,10 @@ struct ProducerBook {
 enum SendError {
     /// Connect or local setup failed; a retry may send.
     Unsent(ErrorCode),
-    /// The request may already have been appended; a retry must not send again
-    /// as a new non-idempotent Produce.
+    /// The request may already have been appended. This bridge does not send it
+    /// again by itself. The client may: an idempotent set then goes out with the
+    /// same producer id and sequence, and the broker stores it once. One without
+    /// idempotence can be stored twice.
     Ambiguous(ErrorCode),
 }
 
@@ -110,6 +112,9 @@ pub struct RemoteBridge {
     /// Sequenced produce bookkeeping, one mutex: check-and-mark of in-flight
     /// sets is atomic with replay, and unresolved sets are never evicted.
     book: Mutex<ProducerBook>,
+    /// Refusals with a code that this gateway has no name for, for the pace of the
+    /// line that says it.
+    unnamed: std::sync::atomic::AtomicU64,
 }
 
 impl RemoteBridge {
@@ -138,7 +143,33 @@ impl RemoteBridge {
                 inflight: HashMap::new(),
                 remote_ids: HashMap::new(),
             }),
+            unnamed: Default::default(),
         })
+    }
+
+    /// The code of a refusal by the external cluster. One that this gateway has no
+    /// name for goes to the client as `KAFKA_STORAGE_ERROR`, which it repeats, so
+    /// the number is said here, under a rate limit.
+    pub(crate) fn refused(&self, api: &str, topic: &str, raw: i16) -> ErrorCode {
+        let code = ErrorCode::from_i16(raw);
+        if code.as_i16() != raw {
+            let total = 1 + self
+                .unnamed
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if total.is_power_of_two() {
+                tracing::warn!(
+                    api,
+                    topic,
+                    code = raw,
+                    refused = total,
+                    suppressed = (total / 2).saturating_sub(1),
+                    "kafka remote: the external cluster refused {api} for topic={topic} with error \
+                     code {raw}, which this gateway does not pass on by that number. The client is \
+                     told a code it repeats, so the cause has to be put right on that cluster."
+                );
+            }
+        }
+        code
     }
 
     fn rpc(
@@ -285,7 +316,7 @@ impl RemoteBridge {
         }
         let error = d.i16("error").map_err(|_| ErrorCode::CorruptMessage)?;
         if error != 0 {
-            return Err(ErrorCode::from_i16(error));
+            return Err(self.refused("Metadata", topic, error));
         }
         d.string("name").map_err(|_| ErrorCode::CorruptMessage)?;
         d.bool("internal").ok();
@@ -298,7 +329,7 @@ impl RemoteBridge {
         }
         let p_error = d.i16("p_error").map_err(|_| ErrorCode::CorruptMessage)?;
         if p_error != 0 {
-            return Err(ErrorCode::from_i16(p_error));
+            return Err(self.refused("Metadata", topic, p_error));
         }
         d.i32("index").map_err(|_| ErrorCode::CorruptMessage)?;
         let leader = d.i32("leader").map_err(|_| ErrorCode::CorruptMessage)?;
@@ -384,6 +415,10 @@ impl RemoteBridge {
             .i16("error")
             .map_err(|_| SendError::Ambiguous(ErrorCode::CorruptMessage))?;
         if error != 0 {
+            // After UNKNOWN_PRODUCER_ID (54) this bridge takes a new id by itself.
+            if error != 54 {
+                self.refused("Produce", topic, error);
+            }
             return Err(produce_reply_error(error));
         }
         let base_offset = d
@@ -509,7 +544,7 @@ impl RemoteBridge {
         }
     }
 
-    fn init_remote_producer(&self) -> Result<(i64, i16), ErrorCode> {
+    fn init_remote_producer(&self, topic: &str) -> Result<(i64, i16), ErrorCode> {
         let mut body = Encoder::new();
         body.nullable_string(None);
         body.i32(60_000);
@@ -518,7 +553,7 @@ impl RemoteBridge {
         d.i32("throttle").map_err(|_| ErrorCode::CorruptMessage)?;
         let error = d.i16("error").map_err(|_| ErrorCode::CorruptMessage)?;
         if error != 0 {
-            return Err(ErrorCode::from_i16(error));
+            return Err(self.refused("InitProducerId", topic, error));
         }
         let producer_id = d
             .i64("producer_id")
@@ -544,7 +579,7 @@ impl RemoteBridge {
                 return Ok(*id);
             }
         }
-        let (producer_id, producer_epoch) = self.init_remote_producer()?;
+        let (producer_id, producer_epoch) = self.init_remote_producer(topic)?;
         let minted = RemoteIdentity {
             producer_id,
             producer_epoch,
@@ -659,7 +694,7 @@ impl Bridge for RemoteBridge {
         d.i32("index").map_err(|_| ErrorCode::CorruptMessage)?;
         let error = d.i16("error").map_err(|_| ErrorCode::CorruptMessage)?;
         if error != 0 {
-            return Err(ErrorCode::from_i16(error));
+            return Err(self.refused("Fetch", topic, error));
         }
         let high_watermark = d.i64("hwm").map_err(|_| ErrorCode::CorruptMessage)?;
         d.i64("lso").map_err(|_| ErrorCode::CorruptMessage)?;
@@ -709,7 +744,7 @@ impl Bridge for RemoteBridge {
             d.i32("index").map_err(|_| ErrorCode::CorruptMessage)?;
             let error = d.i16("error").map_err(|_| ErrorCode::CorruptMessage)?;
             if error != 0 {
-                return Err(ErrorCode::from_i16(error));
+                return Err(self.refused("ListOffsets", topic, error));
             }
             d.i64("timestamp").map_err(|_| ErrorCode::CorruptMessage)?;
             d.i64("offset").map_err(|_| ErrorCode::CorruptMessage)

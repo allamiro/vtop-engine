@@ -182,6 +182,34 @@ do not ask again after the first answer, and older ones give up after the third
 request. The node counts these requests in
 `vtop_kafka_requests_refused_total{api="offset_fetch",reason="not_read"}`.
 
+**While the leader's disk does not answer a read**, a consumer gets
+`KAFKA_STORAGE_ERROR`, after 5 s at the latest. It asks again and skips nothing.
+The node says so in its log, and counts it in
+`vtop_kafka_requests_refused_total{api="fetch",reason="not_read"}`. Up to v0.12.16
+the JVM consumer ended there with "Unexpected error code 7". So did one at the end
+of the log whose `fetch.max.wait.ms` was 5 s or more.
+A commit needs a read as well. It is answered `REQUEST_TIMED_OUT` after 5 s at the
+latest, and the client commits again.
+The node still holds the range, so its Metadata names it as the leader all the time.
+A node that no longer holds the range names the one that does.
+
+**A topic on another cluster** (`kafka.topics` with the backend `kafka`): what a
+producer sees when that cluster does not answer.
+
+| | A producer with `enable.idempotence`, the default of newer Java clients | A producer without it |
+|---|---|---|
+| What it is told | `REQUEST_TIMED_OUT`. It sends the batch again | the same |
+| The batch had not been sent, because the gateway could not connect | it is stored once. One exception: with several batches in flight and a producer that is new to the gateway or to the other cluster, the connection can come back between two of them. The later one is stored then, and the producer gives the earlier one back as failed | it is stored once. With several batches in flight, a later one can be stored before it |
+| The batch was stored, and only the answer was lost | it is stored once: the gateway passes the repeat on with the same producer id and sequence | **it can be stored twice**, and after a later one, as when such a producer writes to that cluster itself |
+
+The producer id that the other cluster knows is only in the gateway's memory. When the
+gateway restarts between the two tries, a batch of an idempotent producer can be stored
+twice as well. Up to v0.12.16 the answer was `BROKER_NOT_AVAILABLE`: the Java producer
+gave the records back to the application as failed, and librdkafka sent them again.
+
+**A lookup by timestamp is not served.** `offsetsForTimes` of the Java consumer ends
+in a timeout, not in a refusal.
+
 `kafka.brokers` must name what clients dial: a client that cannot
 reach or resolve the host a member advertises cannot follow a failover to it.
 
