@@ -1,0 +1,190 @@
+name: Kafka partitions that wait (throwaway)
+on:
+  push:
+    branches: ["scratch/kafka-waiting-*"]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  main:
+    name: "main: the change alone"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: exactly the commit of the pull request, 10f615c19183881890f4b6acaf6545b41681bc49
+        run: |
+          cp -r .github/scratch "$RUNNER_TEMP/scratch"
+          git checkout -q --detach 10f615c19183881890f4b6acaf6545b41681bc49
+          test "$(git rev-parse HEAD)" = 10f615c19183881890f4b6acaf6545b41681bc49
+          test -z "$(git status --porcelain)"
+          git log -1 --stat
+          cp -r "$RUNNER_TEMP/scratch" .github/scratch
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: bash scripts/check-naming.sh
+      - run: cargo clippy -p vtop-cli -p vtop-core --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo clippy -p vtop-cli -p vtop-adapters --features vtop-adapters/kafka --all-targets --locked -- -D warnings
+      - name: vtop-adapters, with the Kafka source
+        run: |
+          set -o pipefail
+          cargo test --locked -p vtop-adapters --features kafka 2>&1 | tee ../adapters.log
+          for t in partitions_that_wait_are_named_after_ten_minutes what_the_client_is_past_does_not_wait a_slow_look_does_not_hold_the_next_line_back one_that_was_read_on_does_not_wait_without_an_answer; do
+            grep -Eq "^test .*::$t \.\.\. " ../adapters.log
+          done
+      - name: the alert rules
+        if: ${{ !cancelled() }}
+        run: |
+          image=$(sed -n 's/^  PROMETHEUS_IMAGE: \([^ ]*\) .*/\1/p' .github/workflows/ci.yml | head -1)
+          cmp observability/prometheus/vtop-rules.yaml helm/vtop/files/vtop-rules.yaml
+          promtool() { docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /rules --entrypoint promtool "$image" "$@"; }
+          promtool check rules vtop-rules.yaml
+          promtool test rules tests/vtop-rules.test.yaml
+          python3 -m pip install --disable-pip-version-check --require-hashes --break-system-packages -r observability/prometheus/requirements.txt
+          python3 scripts/check-alert-runbooks.py
+          # Without the hold, the one high look after a pause fires it.
+          python3 - <<'PY'
+          p = "observability/prometheus/vtop-rules.yaml"
+          s = open(p).read()
+          a = "vtop_kafka_longest_wait_seconds > 1800\n        for: 2m\n"
+          assert s.count(a) == 1
+          open(p, "w").write(s.replace(a, a.replace("        for: 2m\n", "")))
+          PY
+          if promtool test rules tests/vtop-rules.test.yaml > ../rules.log 2>&1; then echo "the test does not need the hold"; exit 1; fi
+          cat ../rules.log
+          grep -q VtopKafkaPartitionWaiting ../rules.log
+          git checkout -q -- observability
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed && docker exec "$KAFKA_BROKER_NAME" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic aborted --partitions 1 --replication-factor 1
+      - name: a topic that holds only an aborted transaction
+        id: live
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+          ABORTED_TOPIC: aborted
+        run: |
+          set -o pipefail
+          python3 .github/scratch/live_test.py
+          cargo test -p vtop-adapters --features kafka --lib --locked -- --ignored --nocapture scratch_an_aborted 2>&1 | tee ../live.log
+          git checkout -q -- crates
+          grep -q 'test result: ok. 1 passed' ../live.log
+      - name: without each part
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+          ABORTED_TOPIC: aborted
+        run: |
+          python3 .github/scratch/without.py main --dry
+          git reset -q --hard
+          python3 .github/scratch/without.py main
+      - run: git reset -q --hard && git status --short
+        if: ${{ !cancelled() }}
+      - run: cargo test -p vtop-core --locked
+        if: ${{ !cancelled() }}
+      - name: the whole vtop-cli suite on both ledgers
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+          VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
+  line012:
+    name: "0.12: its twin alone"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - name: exactly the commit of the pull request, f397deea9f40927f7d72e0c279ee043f21b29d69
+        run: |
+          cp -r .github/scratch "$RUNNER_TEMP/scratch"
+          git checkout -q --detach f397deea9f40927f7d72e0c279ee043f21b29d69
+          test "$(git rev-parse HEAD)" = f397deea9f40927f7d72e0c279ee043f21b29d69
+          test -z "$(git status --porcelain)"
+          git log -1 --stat
+          cp -r "$RUNNER_TEMP/scratch" .github/scratch
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: bash scripts/check-naming.sh
+      - run: cargo clippy -p vtop-cli -p vtop-core --no-default-features --all-targets --locked -- -D warnings
+      - run: cargo clippy -p vtop-cli -p vtop-adapters --features vtop-adapters/kafka --all-targets --locked -- -D warnings
+      - name: vtop-adapters, with the Kafka source
+        run: |
+          set -o pipefail
+          cargo test --locked -p vtop-adapters --features kafka 2>&1 | tee ../adapters.log
+          for t in partitions_that_wait_are_named_after_ten_minutes what_the_client_is_past_does_not_wait a_slow_look_does_not_hold_the_next_line_back one_that_was_read_on_does_not_wait_without_an_answer; do
+            grep -Eq "^test .*::$t \.\.\. " ../adapters.log
+          done
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed && docker exec "$KAFKA_BROKER_NAME" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --create --topic aborted --partitions 1 --replication-factor 1
+      - name: a topic that holds only an aborted transaction
+        id: live
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+          ABORTED_TOPIC: aborted
+        run: |
+          set -o pipefail
+          python3 .github/scratch/live_test.py
+          cargo test -p vtop-adapters --features kafka --lib --locked -- --ignored --nocapture scratch_an_aborted 2>&1 | tee ../live.log
+          git checkout -q -- crates
+          grep -q 'test result: ok. 1 passed' ../live.log
+      - name: without each part
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+          ABORTED_TOPIC: aborted
+        run: |
+          python3 .github/scratch/without.py 0.12 --dry
+          git reset -q --hard
+          python3 .github/scratch/without.py 0.12
+      - run: git reset -q --hard && git status --short
+        if: ${{ !cancelled() }}
+      - run: cargo test -p vtop-core --locked
+        if: ${{ !cancelled() }}
+      - name: the whole vtop-cli suite on both ledgers
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+          VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
