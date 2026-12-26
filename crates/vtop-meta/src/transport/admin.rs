@@ -6,7 +6,9 @@
 
 use super::authz::{AdminAuthorizer, AdminIdentity, Refusal};
 use super::limit::{ConnectionLimit, DEFAULT_MAX_ADMIN_CONNECTIONS};
-use super::maybe_tls::{judge_dialect, tls_handshake_hint, DialectVerdict, MaybeTls};
+use super::maybe_tls::{
+    judge_dialect, tls_handshake_hint, warn_rate_limited, DialectVerdict, MaybeTls,
+};
 use super::tls::{server_name, TlsMaterial};
 use super::voters::{
     self, voter_cannot_serve, PassedOver, Repeat, VoterChange, VoterChangeHook, VoterPace, Voters,
@@ -36,9 +38,10 @@ use super::wire::{
 use crate::command::{MetadataCommand, MetadataResponse};
 use crate::keys::MetaNodeId;
 use async_trait::async_trait;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// Who is asking, as the serving node verified it (#706): the identity the
@@ -264,6 +267,41 @@ pub struct AdminServer {
     exposure: PlaintextExposure,
     /// How many connections are served at once (#732, M6).
     limit: Arc<ConnectionLimit>,
+    requests: AdminRequests,
+}
+
+/// The requests an admin server is working on, for an orderly stop. Only the
+/// endpoint can write who asked for what and how it ended (#694), so a node
+/// that ends in between leaves a change without that record.
+#[derive(Clone)]
+pub struct AdminRequests(Arc<Semaphore>);
+
+impl AdminRequests {
+    /// More than the connections of a server, each of which has one request.
+    const ALL: u32 = 1 << 24;
+
+    fn new() -> Self {
+        Self(Arc::new(Semaphore::new(Self::ALL as usize)))
+    }
+
+    /// Held while a request is worked on and answered; `None` once the server
+    /// is stopping.
+    fn begin(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.0).try_acquire_owned().ok()
+    }
+
+    /// Take no new request, and wait until those that have begun are answered.
+    /// `Err` is how many were not when `within` had passed.
+    pub async fn finish(&self, within: std::time::Duration) -> Result<(), usize> {
+        // Waiting for all permits takes each one that becomes free, so none is
+        // left for a new request.
+        let all = tokio::time::timeout(within, self.0.acquire_many(Self::ALL)).await;
+        self.0.close();
+        match &all {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(Self::ALL as usize - self.0.available_permits()),
+        }
+    }
 }
 
 /// How far a PLAINTEXT admin endpoint may be reachable.
@@ -297,6 +335,7 @@ impl AdminServer {
             // Unused for a TLS endpoint, which carries caller identity.
             exposure: PlaintextExposure::LoopbackOnly,
             limit: Arc::new(ConnectionLimit::meta_admin(DEFAULT_MAX_ADMIN_CONNECTIONS)),
+            requests: AdminRequests::new(),
         })
     }
 
@@ -335,6 +374,7 @@ impl AdminServer {
             authorizer: Arc::new(authorizer),
             exposure: PlaintextExposure::LoopbackOnly,
             limit: Arc::new(ConnectionLimit::meta_admin(DEFAULT_MAX_ADMIN_CONNECTIONS)),
+            requests: AdminRequests::new(),
         })
     }
 
@@ -388,6 +428,11 @@ impl AdminServer {
         Arc::clone(&self.limit)
     }
 
+    /// What the server is working on, for the node's stop.
+    pub fn requests(&self) -> AdminRequests {
+        self.requests.clone()
+    }
+
     pub async fn serve(self, listener: TcpListener) -> TransportResult<()> {
         // CHECKED AT BIND TIME, not per connection: the question is about the
         // address this endpoint is reachable on, and answering it once means a
@@ -428,13 +473,70 @@ impl AdminServer {
             let handler = Arc::clone(&self.handler);
             let authorizer = Arc::clone(&self.authorizer);
             let limit = Arc::clone(&self.limit);
+            let requests = self.requests.clone();
             tokio::spawn(async move {
                 let _slot = slot;
-                let _ =
-                    serve_admin_connection(acceptor, tcp, handler, authorizer, &limit, peer).await;
+                let _ = serve_admin_connection(
+                    acceptor, tcp, handler, authorizer, &limit, &requests, peer,
+                )
+                .await;
             });
         }
     }
+}
+
+/// Say (rate-limited) that a request was not run because it, or the name in
+/// the certificate behind it, could not be read. There is no audit record of
+/// one: who asked, or for what, is not known. Called where they are read, not
+/// for what an answer fails with: that request ran.
+fn warn_unread(peer: IpAddr, error: &TransportError) {
+    // A connection that broke or was closed: an ordinary end.
+    if matches!(error, TransportError::Closed | TransportError::Io(_)) {
+        return;
+    }
+    let newer = super::peer::from_newer_release(error);
+    let message = unread_message(peer, error, newer);
+    #[cfg(test)]
+    UNREAD.with_borrow_mut(|said| said.push(message.clone()));
+    let key = if newer { "admin-newer" } else { "admin-unread" };
+    warn_rate_limited(key, &message);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`warn_unread`] said on this thread, also when it was not printed.
+    static UNREAD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn unread_message(peer: IpAddr, error: &TransportError, newer: bool) -> String {
+    let advice = if newer {
+        "It is of a newer release than this node, which is expected while a rollout goes on and \
+         ends when this node is upgraded too"
+            .to_owned()
+    } else {
+        format!(
+            "If this is a client of yours, check that its certificate has a Common Name; if not, \
+             find what at {peer} connects"
+        )
+    };
+    format!(
+        "the admin endpoint did not run a request from {peer}, because it could not read the \
+         request or the certificate: {error}. There is no audit record of it. {advice}"
+    )
+}
+
+/// The request in `decoded`. One that cannot be decoded is said.
+fn read_request<T, E: Into<TransportError>>(
+    caller: &ProposalCaller,
+    decoded: Result<T, E>,
+) -> TransportResult<T> {
+    decoded.map_err(|error| {
+        let error: TransportError = error.into();
+        if let Some(peer) = caller.peer {
+            warn_unread(peer, &error);
+        }
+        error
+    })
 }
 
 async fn serve_admin_connection(
@@ -443,6 +545,7 @@ async fn serve_admin_connection(
     handler: Arc<dyn AdminHandler>,
     authorizer: Arc<AdminAuthorizer>,
     limit: &ConnectionLimit,
+    requests: &AdminRequests,
     peer: SocketAddr,
 ) -> TransportResult<()> {
     // One deadline from accept to the first request (#732): the connection
@@ -478,8 +581,13 @@ async fn serve_admin_connection(
     // verified, and is fixed for the connection's lifetime. Deriving it
     // per-frame would invite a caller to influence it through frame content;
     // here the only input is the chain the CA signed.
+    let address = peer.ip().to_canonical();
     let identity = match stream.peer_certificates().and_then(|certs| certs.first()) {
-        Some(leaf) => AdminIdentity::from_common_name(&super::tls::common_name_from_cert(leaf)?),
+        Some(leaf) => {
+            let name = super::tls::common_name_from_cert(leaf)
+                .inspect_err(|error| warn_unread(address, error))?;
+            AdminIdentity::from_common_name(&name)
+        }
         // No TLS, therefore no certificate, therefore NO IDENTITY. Reached only
         // on a plaintext endpoint, which `AdminServer::plaintext` has already
         // refused to build with an enforcing authorizer — so the permissive
@@ -504,7 +612,7 @@ async fn serve_admin_connection(
     // beside the certificate's identity (#706).
     let caller = ProposalCaller {
         identity: identity.clone(),
-        peer: Some(peer.ip().to_canonical()),
+        peer: Some(address),
     };
     let mut first = true;
     loop {
@@ -522,7 +630,15 @@ async fn serve_admin_connection(
         let frame = match read {
             Ok(frame) => frame,
             Err(TransportError::Closed) => return Ok(()),
-            Err(error) => return Err(error),
+            Err(error) => {
+                warn_unread(address, &error);
+                return Err(error);
+            }
+        };
+        // The node stops: nothing was done with this request, and the client
+        // asks another node.
+        let Some(_answered) = requests.begin() else {
+            return Ok(());
         };
         if identity == AdminIdentity::Anonymous && !warned_anonymous && is_write(frame.kind) {
             warned_anonymous = true;
@@ -783,7 +899,7 @@ async fn dispatch_admin(
     let identity = &caller.identity;
     match frame.kind {
         KIND_ADMIN_STATUS_REQ => {
-            AdminStatusRequest::decode(&frame.payload)?;
+            read_request(caller, AdminStatusRequest::decode(&frame.payload))?;
             authorize(authorizer.authorize_read(identity))?;
             let response = handler.status().await?;
             Ok(VtpmFrame {
@@ -792,7 +908,7 @@ async fn dispatch_admin(
             })
         }
         KIND_ADMIN_READ_RANGE_LEASE_REQ => {
-            let request = AdminReadRangeLeaseRequest::decode(&frame.payload)?;
+            let request = read_request(caller, AdminReadRangeLeaseRequest::decode(&frame.payload))?;
             authorize(authorizer.authorize_read(identity))?;
             let response = handler.read_range_lease(request).await?;
             Ok(VtpmFrame {
@@ -801,7 +917,10 @@ async fn dispatch_admin(
             })
         }
         KIND_ADMIN_READ_SEGMENT_PLACEMENT_REQ => {
-            let request = AdminReadSegmentPlacementRequest::decode(&frame.payload)?;
+            let request = read_request(
+                caller,
+                AdminReadSegmentPlacementRequest::decode(&frame.payload),
+            )?;
             // A READ, not a command. The placement it returns is the input to
             // commands the caller may well not be allowed to issue, and
             // requiring command authority to look would push operators toward
@@ -814,7 +933,10 @@ async fn dispatch_admin(
             })
         }
         KIND_ADMIN_READ_RANGE_TRANSITIONS_REQ => {
-            let request = AdminReadRangeTransitionsRequest::decode(&frame.payload)?;
+            let request = read_request(
+                caller,
+                AdminReadRangeTransitionsRequest::decode(&frame.payload),
+            )?;
             // A read: the chain is evidence anybody entitled to look at the
             // cluster may check, and requiring command authority to read it
             // would defeat the point of keeping it.
@@ -826,7 +948,8 @@ async fn dispatch_admin(
             })
         }
         KIND_ADMIN_READ_GROUP_CURSOR_REQ => {
-            let request = AdminReadGroupCursorRequest::decode(&frame.payload)?;
+            let request =
+                read_request(caller, AdminReadGroupCursorRequest::decode(&frame.payload))?;
             // A read, like the others: what a group committed is evidence
             // anybody entitled to look at the cluster may check.
             authorize(authorizer.authorize_read(identity))?;
@@ -837,7 +960,10 @@ async fn dispatch_admin(
             })
         }
         KIND_ADMIN_READ_RANGE_REPLICA_SET_REQ => {
-            let request = AdminReadRangeReplicaSetRequest::decode(&frame.payload)?;
+            let request = read_request(
+                caller,
+                AdminReadRangeReplicaSetRequest::decode(&frame.payload),
+            )?;
             // A read, like the others: which nodes a range's quorum is
             // counted over is for anybody entitled to look at the cluster.
             authorize(authorizer.authorize_read(identity))?;
@@ -848,7 +974,10 @@ async fn dispatch_admin(
             })
         }
         KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ => {
-            let request = AdminReadPromotionAttestationRequest::decode(&frame.payload)?;
+            let request = read_request(
+                caller,
+                AdminReadPromotionAttestationRequest::decode(&frame.payload),
+            )?;
             // A read, like the others: an operator's override on a range is
             // for anybody entitled to look at the cluster - the audit needs
             // it most.
@@ -860,8 +989,10 @@ async fn dispatch_admin(
             })
         }
         crate::transport::wire::KIND_ADMIN_READ_CLUSTER_VERSIONS_REQ => {
-            let request =
-                crate::transport::wire::AdminReadClusterVersionsRequest::decode(&frame.payload)?;
+            let request = read_request(
+                caller,
+                crate::transport::wire::AdminReadClusterVersionsRequest::decode(&frame.payload),
+            )?;
             // A read, like the others: what each node runs is for anybody
             // entitled to look at the cluster, and a data node polls the
             // level with its own identity.
@@ -873,8 +1004,10 @@ async fn dispatch_admin(
             })
         }
         crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ => {
-            let request =
-                crate::transport::wire::AdminReadAuditTailRequest::decode(&frame.payload)?;
+            let request = read_request(
+                caller,
+                crate::transport::wire::AdminReadAuditTailRequest::decode(&frame.payload),
+            )?;
             // Operator-only, unlike the other reads (#706): the tail names
             // operators and the addresses they came from, and no node needs
             // it. A refused read changes nothing and is not replicated; the
@@ -895,7 +1028,7 @@ async fn dispatch_admin(
             })
         }
         KIND_ADMIN_PROPOSE_REQ => {
-            let request = AdminProposeRequest::decode(&frame.payload)?;
+            let request = read_request(caller, AdminProposeRequest::decode(&frame.payload))?;
             // The actor of a command is assigned by the serving leader from
             // the connection's certificate (#706), never by the client. A
             // command that arrives already attributed would let a caller
@@ -975,7 +1108,7 @@ async fn dispatch_admin(
             })
         }
         KIND_ADMIN_INIT_REQ => {
-            let request = AdminInitRequest::decode(&frame.payload)?;
+            let request = read_request(caller, AdminInitRequest::decode(&frame.payload))?;
             audited_cluster_change(
                 handler,
                 authorizer,
@@ -987,7 +1120,7 @@ async fn dispatch_admin(
             .await
         }
         KIND_ADMIN_ADD_LEARNER_REQ => {
-            let request = AdminAddLearnerRequest::decode(&frame.payload)?;
+            let request = read_request(caller, AdminAddLearnerRequest::decode(&frame.payload))?;
             audited_cluster_change(
                 handler,
                 authorizer,
@@ -999,7 +1132,8 @@ async fn dispatch_admin(
             .await
         }
         KIND_ADMIN_CHANGE_MEMBERSHIP_REQ => {
-            let request = AdminChangeMembershipRequest::decode(&frame.payload)?;
+            let request =
+                read_request(caller, AdminChangeMembershipRequest::decode(&frame.payload))?;
             audited_cluster_change(
                 handler,
                 authorizer,
@@ -1013,7 +1147,7 @@ async fn dispatch_admin(
         // The same three operations with the client's request id (#706): the
         // endpoint's record carries it, so it joins the client's record.
         KIND_ADMIN_CLUSTER_CHANGE_REQ => {
-            let request = AdminClusterChangeRequest::decode(&frame.payload)?;
+            let request = read_request(caller, AdminClusterChangeRequest::decode(&frame.payload))?;
             audited_cluster_change(
                 handler,
                 authorizer,
@@ -3242,6 +3376,132 @@ mod tests {
         assert!(predates_audit_tail_read(&error), "{error}");
     }
 
+    /// Every request that cannot be decoded, and a frame that cannot be read, is
+    /// said, because no audit record says it. What a healthy cluster has is not:
+    /// a client that goes away, a request that ran, a kind of a newer release.
+    #[tokio::test]
+    async fn what_the_admin_endpoint_cannot_read_is_said() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = AdminServer::plaintext(
+            Arc::new(CountingHandler::default()) as Arc<dyn AdminHandler>,
+            AdminAuthorizer::permissive(),
+        )
+        .expect("a permissive plaintext endpoint is allowed");
+        let limit = server.connection_limit();
+        let task = tokio::spawn(server.serve(listener));
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        for kind in [
+            KIND_ADMIN_STATUS_REQ,
+            KIND_ADMIN_PROPOSE_REQ,
+            KIND_ADMIN_INIT_REQ,
+            KIND_ADMIN_ADD_LEARNER_REQ,
+            KIND_ADMIN_CHANGE_MEMBERSHIP_REQ,
+            KIND_ADMIN_READ_RANGE_LEASE_REQ,
+            KIND_ADMIN_READ_SEGMENT_PLACEMENT_REQ,
+            KIND_ADMIN_READ_RANGE_TRANSITIONS_REQ,
+            KIND_ADMIN_READ_GROUP_CURSOR_REQ,
+            KIND_ADMIN_READ_RANGE_REPLICA_SET_REQ,
+            crate::transport::wire::KIND_ADMIN_READ_CLUSTER_VERSIONS_REQ,
+            KIND_ADMIN_READ_PROMOTION_ATTESTATION_REQ,
+            KIND_ADMIN_CLUSTER_CHANGE_REQ,
+            crate::transport::wire::KIND_ADMIN_READ_AUDIT_TAIL_REQ,
+        ] {
+            let payload = vec![0xff; 65];
+            write_frame(&mut stream, &VtpmFrame { kind, payload })
+                .await
+                .unwrap();
+            let answer = read_frame(&mut stream).await.unwrap();
+            assert_eq!(answer.kind, KIND_ADMIN_ERROR, "kind {kind}");
+            let said = UNREAD.take();
+            assert_eq!(said.len(), 1, "kind {kind}: {said:?}");
+            assert!(said[0].contains("a request from 127.0.0.1,"), "{said:?}");
+        }
+
+        for (kind, payload) in [
+            (KIND_ADMIN_STATUS_REQ, AdminStatusRequest.encode()),
+            (
+                KIND_ADMIN_PROPOSE_REQ,
+                AdminProposeRequest {
+                    command: acquire(NODE_A),
+                }
+                .encode()
+                .unwrap(),
+            ),
+            (9999, Vec::new()),
+        ] {
+            write_frame(&mut stream, &VtpmFrame { kind, payload })
+                .await
+                .unwrap();
+            read_frame(&mut stream).await.unwrap();
+        }
+        let mut frame = Vec::new();
+        let status = VtpmFrame {
+            kind: KIND_ADMIN_STATUS_REQ,
+            payload: AdminStatusRequest.encode(),
+        };
+        write_frame(&mut frame, &status).await.unwrap();
+        // The client goes away in the middle of a frame.
+        stream.write_all(&frame[..frame.len() - 1]).await.unwrap();
+        drop(stream);
+        crate::transport::limit::probe::eventually("it is closed", || limit.open() == 0).await;
+        assert!(UNREAD.take().is_empty());
+
+        *frame.last_mut().unwrap() ^= 1;
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(&frame).await.unwrap();
+        assert!(read_frame(&mut stream).await.is_err());
+        let said = UNREAD.take();
+        assert_eq!(said.len(), 1, "{said:?}");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_certificate_without_a_common_name_is_said() {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        params.distinguished_name = DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, "vtop");
+        let mut pki = SharedPki::new();
+        pki.client_leaf = params.self_signed(&key).unwrap().der().clone();
+        pki.client_key = key.serialize_der();
+        let (addr, task) = live_handler(&pki, Arc::new(CountingHandler::default())).await;
+        let connector =
+            crate::transport::tls::build_client_connector(pki.client_material()).unwrap();
+        assert!(raw_status(&connector, addr).await.is_err());
+        let said = UNREAD.take();
+        assert!(
+            said.len() == 1 && said[0].contains("no Common Name"),
+            "{said:?}"
+        );
+        task.abort();
+    }
+
+    /// A node that is not upgraded yet gets commands it does not know: that is
+    /// said as what it is, not as a foreign client.
+    #[test]
+    fn a_request_of_a_newer_release_is_said_to_be_expected() {
+        let peer = "192.0.2.7".parse().unwrap();
+        for (error, newer) in [
+            (
+                TransportError::BadVersion(crate::transport::wire::VTPM_VERSION + 1),
+                true,
+            ),
+            (TransportError::BadVersion(0), false),
+            (TransportError::ChecksumMismatch, false),
+        ] {
+            warn_unread(peer, &error);
+            let said = UNREAD.take().remove(0);
+            assert!(said.contains(&error.to_string()), "{said}");
+            assert_eq!(said.contains("of a newer release"), newer, "{said}");
+            assert_eq!(said.contains("find what at 192.0.2.7"), !newer, "{said}");
+        }
+    }
+
     /// #732 (M6): the admin plane serves at most `max_admin_connections`;
     /// the connection over the cap is closed at accept and counted.
     #[tokio::test]
@@ -3259,6 +3519,80 @@ mod tests {
         let task = tokio::spawn(server.serve(listener));
         crate::transport::limit::probe::the_second_of_a_cap_of_one_is_closed(addr, &limit).await;
         task.abort();
+    }
+
+    /// A node that stops answers the requests it has begun, because only it can
+    /// record who asked, and takes no new one, on an open connection either.
+    #[tokio::test]
+    async fn a_stop_waits_for_the_requests_that_have_begun_and_takes_no_new_one() {
+        let hold = Arc::new(Semaphore::new(0));
+        let handler = Arc::new(CountingHandler {
+            hold: Some(Arc::clone(&hold)),
+            ..CountingHandler::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = AdminServer::plaintext(
+            Arc::clone(&handler) as Arc<dyn AdminHandler>,
+            AdminAuthorizer::permissive(),
+        )
+        .expect("a permissive plaintext endpoint is allowed");
+        let requests = server.requests();
+        let task = tokio::spawn(server.serve(listener));
+
+        let status = VtpmFrame {
+            kind: KIND_ADMIN_STATUS_REQ,
+            payload: AdminStatusRequest.encode(),
+        };
+        let mut open = TcpStream::connect(addr).await.unwrap();
+        write_frame(&mut open, &status).await.unwrap();
+        read_frame(&mut open).await.expect("it serves");
+
+        let asked = tokio::spawn(async move {
+            let command = acquire(NODE_A);
+            let request = VtpmFrame {
+                kind: KIND_ADMIN_PROPOSE_REQ,
+                payload: AdminProposeRequest { command }.encode().unwrap(),
+            };
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            write_frame(&mut stream, &request).await.unwrap();
+            read_frame(&mut stream).await
+        });
+        crate::transport::limit::probe::eventually("the proposal has begun", || {
+            handler.proposals.load(Ordering::SeqCst) == 1
+        })
+        .await;
+
+        let stopping = {
+            let requests = requests.clone();
+            tokio::spawn(async move { requests.finish(Duration::from_secs(60)).await })
+        };
+        crate::transport::limit::probe::eventually("no new request begins", || {
+            requests.begin().is_none()
+        })
+        .await;
+        write_frame(&mut open, &status).await.unwrap();
+        assert!(
+            read_frame(&mut open).await.is_err(),
+            "a new request is not answered"
+        );
+        assert!(!stopping.is_finished(), "one request is still worked on");
+
+        hold.add_permits(1);
+        let answer = asked.await.unwrap().expect("the request is answered");
+        assert_eq!(answer.kind, KIND_ADMIN_ERROR, "with the handler's answer");
+        assert_eq!(stopping.await.unwrap(), Ok(()));
+        task.abort();
+    }
+
+    /// And a request that takes too long does not keep the node from ending.
+    #[tokio::test]
+    async fn a_stop_does_not_wait_for_a_request_without_an_end() {
+        let requests = AdminRequests::new();
+        assert!(requests.begin().is_some(), "done at once");
+        let _worked_on = requests.begin().unwrap();
+        assert_eq!(requests.finish(Duration::from_millis(20)).await, Err(1));
+        assert!(requests.begin().is_none());
     }
 
     /// Review of #732: a connection that sends nothing loses its slot at
@@ -3288,6 +3622,8 @@ mod tests {
         proposals: AtomicUsize,
         membership_changes: AtomicUsize,
         tail_reads: AtomicUsize,
+        /// A proposal is answered once this has a permit.
+        hold: Option<Arc<Semaphore>>,
     }
 
     #[async_trait]
@@ -3328,6 +3664,9 @@ mod tests {
             _command: MetadataCommand,
         ) -> TransportResult<AdminProposeResponse> {
             self.proposals.fetch_add(1, Ordering::SeqCst);
+            if let Some(hold) = &self.hold {
+                let _ = hold.acquire().await;
+            }
             // The backend is irrelevant here; refuse so a test can never mistake
             // "the handler ran" for "the request succeeded".
             Err(TransportError::Protocol("handler reached".to_owned()))
@@ -4524,6 +4863,7 @@ mod tests {
             Arc::clone(&handler),
             Arc::new(AdminAuthorizer::permissive()),
             &ConnectionLimit::meta_admin(1),
+            &AdminRequests::new(),
             "127.0.0.1:9".parse().unwrap(),
         )
         .await
@@ -4547,6 +4887,7 @@ mod tests {
             handler,
             Arc::new(AdminAuthorizer::permissive()),
             &ConnectionLimit::meta_admin(1),
+            &AdminRequests::new(),
             "127.0.0.1:9".parse().unwrap(),
         )
         .await
