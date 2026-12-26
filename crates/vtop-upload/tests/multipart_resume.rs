@@ -26,7 +26,9 @@ use std::path::Path;
 use std::time::Duration;
 use vtop_core::config::UploadConfig;
 use vtop_core::errors::VtopError;
-use vtop_upload::multipart::{load_session, session_file_name};
+use vtop_upload::multipart::{
+    abort_session, cleanup_abandoned, load_session, save_session, session_file_name,
+};
 use vtop_upload::{
     upload_resumable, upload_resumable_with_report, MockBackend, MultipartFence, MultipartReport,
     MultipartUploadConfig, ObjectChecksum, PartFault, UploadBackend,
@@ -488,8 +490,9 @@ async fn a_complete_refused_twice_leaves_nothing_to_resume() {
 }
 
 /// A session file that cannot be read (a torn write before the session was
-/// synced, or a hand edit) does not block the object: a new upload takes
-/// its place and completes.
+/// synced, or a hand edit), or that a newer release wrote in a shape this build
+/// cannot decode (#743), does not block the object: a new upload takes its
+/// place and completes.
 #[tokio::test(start_paused = true)]
 async fn an_unreadable_session_file_is_replaced_by_a_new_upload() {
     let dir = tempfile::tempdir().unwrap();
@@ -499,14 +502,68 @@ async fn an_unreadable_session_file_is_replaced_by_a_new_upload() {
     let uri = "s3://b/unreadable.raw";
     let (_, fence) = fence_for(&data);
     let session = dir.path().join(session_file_name(uri, &fence));
-    std::fs::write(&session, b"").unwrap();
+    for left in ["", r#"{"schema_version":2,"phase":"paused"}"#] {
+        std::fs::write(&session, left).unwrap();
 
-    upload(&backend, &config(dir.path(), 3, 3), &path, uri, &data)
-        .await
-        .unwrap();
-    assert!(verifies(&backend, uri, &data).await);
-    assert!(
-        !session.exists(),
-        "the replacement completed and was removed"
-    );
+        upload(&backend, &config(dir.path(), 3, 3), &path, uri, &data)
+            .await
+            .unwrap();
+        assert!(verifies(&backend, uri, &data).await);
+        assert!(
+            !session.exists(),
+            "the replacement of {left:?} completed and was removed"
+        );
+    }
+}
+
+/// #743: a node put back on this build finds a session a newer release wrote.
+/// It is not resumed, and it is not replaced either: its file is the only
+/// record of the upload's id. The upload fails naming the newer schema, and
+/// the engine's abort (or the sweep, when no replay comes) then ends the upload
+/// at the store, so nothing of it is left behind and the next attempt archives.
+#[tokio::test(start_paused = true)]
+async fn a_newer_session_is_refused_and_its_upload_is_aborted_not_orphaned() {
+    for swept in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = three_parts(23);
+        let path = write(dir.path(), "batch.raw", &data);
+        let backend = MockBackend::new().with_part_fault(2, PartFault::Reset, 1);
+        let uri = "s3://b/newer.raw";
+        let mut cfg = config(dir.path(), 1, 1);
+        let (_, fence) = fence_for(&data);
+        let file = dir.path().join(session_file_name(uri, &fence));
+
+        upload(&backend, &cfg, &path, uri, &data)
+            .await
+            .expect_err("part 2 fails and the session is kept");
+        let mut session = load_session(&file).unwrap();
+        session.schema_version = 2;
+        session.updated_at_unix_secs = 1;
+        save_session(&file, &session).unwrap();
+
+        let error = upload(&backend, &cfg, &path, uri, &data)
+            .await
+            .expect_err("a newer session is not resumed")
+            .to_string();
+        assert!(error.contains("newer than this build reads"), "{error}");
+        assert!(
+            backend.has_pending_multipart(uri, &session.upload_id),
+            "the refusal itself touches nothing at the store"
+        );
+        assert_eq!(load_session(&file).unwrap(), session, "nor the file");
+
+        if swept {
+            cfg.abandon_after_secs = 10;
+            assert_eq!(cleanup_abandoned(&backend, &cfg).await.unwrap(), 1);
+        } else {
+            abort_session(&backend, dir.path(), uri, &fence)
+                .await
+                .unwrap();
+        }
+        assert!(!file.exists());
+        assert_eq!(backend.pending_multipart_count(), 0, "nothing is orphaned");
+
+        upload(&backend, &cfg, &path, uri, &data).await.unwrap();
+        assert!(verifies(&backend, uri, &data).await);
+    }
 }

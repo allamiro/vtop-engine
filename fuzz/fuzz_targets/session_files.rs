@@ -1,5 +1,5 @@
 //! Fuzz the state files a run resumes from: the multipart upload session
-//! (`vtop_upload::multipart::MultipartSession`, the JSON a resumed upload
+//! (`vtop_upload::multipart::parse_session`, the JSON a resumed upload
 //! reads to know which parts are already stored) and the scrub cursor
 //! (`vtop_cli::scrub::parse_cursor`, where an interrupted scrub pass picks
 //! up). Both are files in the work directory that a crash can tear and an
@@ -9,13 +9,12 @@
 
 use libfuzzer_sys::fuzz_target;
 use vtop_cli::scrub::parse_cursor;
-use vtop_upload::multipart::MultipartSession;
+use vtop_upload::multipart::parse_session;
 
 fuzz_target!(|data: &[u8]| {
-    if let Ok(session) = serde_json::from_slice::<MultipartSession>(data) {
+    if let Ok(session) = parse_session(data, "fuzz") {
         let written = serde_json::to_vec(&session).expect("a session serializes");
-        let again: MultipartSession =
-            serde_json::from_slice(&written).expect("a written session reads back");
+        let again = parse_session(&written, "fuzz").expect("a written session reads back");
         assert_eq!(again, session, "a session changed on a write and read");
     }
     if let Ok(text) = std::str::from_utf8(data) {

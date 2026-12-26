@@ -1443,18 +1443,32 @@ impl Cursor {
         // An unreadable cursor is an error, not a fresh start: restarting
         // silently would re-read from the beginning on every run, and on a
         // large archive never reach the end (delete the file to restart).
-        let cursor: Self = serde_json::from_str(text).map_err(|e| {
+        let malformed = |e: serde_json::Error| {
             VtopError::Other(format!(
                 "scrub cursor {name} is not a cursor ({e}); delete it to start a new pass"
             ))
-        })?;
-        if cursor.vtop_scrub_cursor != CURSOR_VERSION {
+        };
+        // The version first: a later one may change every other field, and its
+        // cursor is then newer than this build, not a damaged file (#743).
+        #[derive(Deserialize)]
+        struct Version {
+            vtop_scrub_cursor: u64,
+        }
+        let version: Version = serde_json::from_str(text).map_err(malformed)?;
+        let version = version.vtop_scrub_cursor;
+        if version > u64::from(CURSOR_VERSION) {
             return Err(VtopError::Other(format!(
-                "scrub cursor {name} is version {}; this build reads {CURSOR_VERSION}",
-                cursor.vtop_scrub_cursor
+                "scrub cursor {name} is version {version}, newer than this build reads \
+                 ({CURSOR_VERSION}); scrub with the release that wrote it, or delete it to start \
+                 a new pass"
             )));
         }
-        Ok(cursor)
+        if version != u64::from(CURSOR_VERSION) {
+            return Err(VtopError::Other(format!(
+                "scrub cursor {name} is version {version}; this build reads {CURSOR_VERSION}"
+            )));
+        }
+        serde_json::from_str(text).map_err(malformed)
     }
 
     /// Written to a temporary file and renamed into place, so a run killed
@@ -2955,6 +2969,30 @@ mod tests {
         let error = parse_cursor(&newer, "c").unwrap_err().to_string();
         assert!(error.contains("version 2"), "{error}");
         assert!(parse_cursor("{ half", "c").is_err());
+    }
+
+    /// #743: a later version is called newer whatever it did to the other
+    /// fields, and a damaged cursor never is.
+    #[test]
+    fn a_newer_cursor_is_newer_whatever_else_it_changed() {
+        for text in [
+            r#"{"vtop_scrub_cursor":2}"#,
+            r#"{"after":{"batch":"b","part":3},"vtop_scrub_cursor":2}"#,
+            r#"{"vtop_scrub_cursor":4294967296}"#,
+        ] {
+            let error = parse_cursor(text, "c").unwrap_err().to_string();
+            assert!(error.contains("newer than this build reads"), "{error}");
+        }
+        for text in [
+            r#"{"vtop_scrub_cursor":0}"#,
+            r#"{"vtop_scrub_cursor":1,"after":{"batch":"b"}}"#,
+            r#"{"vtop_scrub_cursor":"2"}"#,
+            r#"{"after":null}"#,
+            r#"{"vtop_scrub_cursor":2"#,
+        ] {
+            let error = parse_cursor(text, "c").unwrap_err().to_string();
+            assert!(!error.contains("newer"), "{text}: {error}");
+        }
     }
 
     #[test]

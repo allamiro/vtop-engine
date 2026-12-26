@@ -265,12 +265,36 @@ pub fn load_session(path: &Path) -> Result<MultipartSession, VtopError> {
     let bytes = std::fs::read(path).map_err(|e| {
         VtopError::Upload(format!("reading multipart session {}: {e}", path.display()))
     })?;
-    serde_json::from_slice(&bytes).map_err(|e| {
-        VtopError::Upload(format!(
-            "decoding multipart session {}: {e}",
-            path.display()
-        ))
+    parse_session(&bytes, &path.display().to_string())
+}
+
+/// Parse a session file's bytes; `name` is what the errors call it. A session
+/// that does not decode is called newer when its version says so (#743): a
+/// later version may change every other field, and is not a damaged file.
+///
+/// A session of another version that does decode is returned, not refused:
+/// `validate_resume` never resumes it, but its file is the only record of the
+/// upload's id, which [`abort_session`] and the sweep need to abort the upload
+/// at the store. Public for the `session_files` fuzz target, which drives the
+/// parser a run uses on hostile bytes.
+pub fn parse_session(bytes: &[u8], name: &str) -> Result<MultipartSession, VtopError> {
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: u64,
+    }
+    serde_json::from_slice(bytes).map_err(|e| match serde_json::from_slice(bytes) {
+        Ok(Version { schema_version }) if schema_version > u64::from(SESSION_SCHEMA) => {
+            newer_schema(name, schema_version)
+        }
+        _ => VtopError::Upload(format!("decoding multipart session {name}: {e}")),
     })
+}
+
+fn newer_schema(name: &str, version: u64) -> VtopError {
+    VtopError::Upload(format!(
+        "multipart session {name} is schema version {version}, newer than this build reads \
+         ({SESSION_SCHEMA})"
+    ))
 }
 
 pub fn save_session(path: &Path, session: &MultipartSession) -> Result<(), VtopError> {
@@ -809,6 +833,12 @@ fn validate_resume(
     object_uri: &str,
     fence: &MultipartFence,
 ) -> Result<(), VtopError> {
+    if session.schema_version > SESSION_SCHEMA {
+        return Err(newer_schema(
+            &format!("for {object_uri}"),
+            u64::from(session.schema_version),
+        ));
+    }
     if session.schema_version != SESSION_SCHEMA {
         return Err(VtopError::Upload(format!(
             "unsupported multipart session schema {}",
@@ -2311,6 +2341,37 @@ mod tests {
             .await
             .unwrap();
         assert!(v.passed && !v.backend_limited, "{v:?}");
+    }
+
+    /// #743: a later schema that does not decode is called newer whatever it
+    /// did to the other fields, a phase this build does not know included, and
+    /// a damaged session never is.
+    #[test]
+    fn a_newer_session_is_newer_whatever_else_it_changed() {
+        let v1 = include_str!("../tests/fixtures/multipart-session-v0.8.0.json");
+        parse_session(v1.as_bytes(), "s").unwrap();
+        let v2 = v1.replace("\"schema_version\": 1", "\"schema_version\": 2");
+        assert_ne!(v2, v1, "the version is where the test expects it");
+        let kept = parse_session(v2.as_bytes(), "s").unwrap();
+        assert_eq!(kept.upload_id, "mpu-1", "an abort needs the id");
+        for text in [
+            v2.replace("in_progress", "paused").as_str(),
+            r#"{"schema_version":2}"#,
+            r#"{"schema_version":4294967296}"#,
+        ] {
+            let error = parse_session(text.as_bytes(), "s").unwrap_err().to_string();
+            assert!(error.contains("newer than this build reads"), "{error}");
+        }
+        for text in [
+            v1.replace("in_progress", "paused").as_str(),
+            r#"{"schema_version":0}"#,
+            r#"{"schema_version":"2"}"#,
+            r#"{"phase":"in_progress"}"#,
+            r#"{"schema_version":2"#,
+        ] {
+            let error = parse_session(text.as_bytes(), "s").unwrap_err().to_string();
+            assert!(!error.contains("newer"), "{text}: {error}");
+        }
     }
 
     // ---- #729: what the resumable upload accepts, refuses and keeps ----
