@@ -768,6 +768,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 0
             };
             let uncommitted = outcomes.iter().filter(|o| !o.committed).count();
+            // VERIFIED batches of an earlier run whose objects could not be read.
+            let not_checked = engine.batches_waiting(&source_type);
             let mut notes = Vec::new();
             if left > 0 {
                 notes.push(crate::engine::files_left_note(left));
@@ -801,6 +803,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             if uncommitted > 0 {
                 notes.push(crate::engine::batches_not_committed_note(uncommitted));
             }
+            if not_checked > 0 {
+                notes.push(crate::engine::batches_waiting_note(not_checked));
+            }
             if !notes.is_empty() {
                 tracing::warn!(
                     source_type = %source_type,
@@ -818,6 +823,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     transactions_open = open.len(),
                     transactions_unknown = not_told.len(),
                     batches_not_committed = uncommitted,
+                    batches_waiting_for_the_store = not_checked,
                     "process-once did not archive everything it knows of"
                 );
             }

@@ -18,6 +18,8 @@ use vtop_core::effective_config::VerificationMethod;
 use vtop_core::errors::VtopError;
 use vtop_core::types::ChecksumAlgorithm;
 
+use crate::progress::Noted;
+
 pub use vtop_core::config::{ObjectLockConfig, ObjectLockMode};
 
 /// An engine-computed object checksum: the algorithm name (`sha256`, `blake3`)
@@ -506,7 +508,8 @@ where
         Err(e) => return Ok((VerificationResult::failed(e), false)),
     };
     let read_limit = expected_size.saturating_add(1);
-    let Some((actual, bytes_read)) = digest_reader(algo, reader.take(read_limit)).await? else {
+    let Some((actual, bytes_read)) = digest_reader(algo, Noted(reader).take(read_limit)).await?
+    else {
         return Ok((
             VerificationResult::failed("content digest was not computed"),
             false,
@@ -626,7 +629,7 @@ where
 {
     let limit = max_bytes.saturating_add(1) as u64;
     let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
-    reader.take(limit).read_to_end(&mut bytes).await?;
+    Noted(reader).take(limit).read_to_end(&mut bytes).await?;
     if bytes.len() > max_bytes {
         return Err(VtopError::Upload(format!(
             "stored object {object_uri} exceeds the {max_bytes}-byte read limit"
@@ -1152,6 +1155,14 @@ pub trait UploadBackend: Send + Sync {
     /// separate a missing key from a refused request answers `false`, and the
     /// engine names that backend's objects per attempt, as before.
     fn reports_absent_objects(&self) -> bool {
+        false
+    }
+
+    /// Whether a read of an object shows its bytes as they come, to
+    /// [`crate::unless_idle`]. Else a reader that waits can only go by the time
+    /// that the whole object takes: a tool may fetch a large piece of it before
+    /// it writes the first byte, which looks like a store that hangs.
+    fn shows_progress(&self) -> bool {
         false
     }
 

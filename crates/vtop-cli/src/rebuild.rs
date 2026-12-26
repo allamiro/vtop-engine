@@ -85,12 +85,15 @@ pub(crate) struct RecordedWindow {
 impl RecordedWindow {
     /// The window a ledger row recorded.
     pub(crate) fn from_row(rec: &BatchRecord) -> Self {
+        // A digest without a key is of an object that was not uploaded
+        // (`Pipeline::is_covered`).
+        let object_uri = recorded_object_uri(rec.object_uri.as_deref());
         Self {
             start: rec.progress_start.clone(),
             end: rec.progress_end.clone(),
             sealed_at: rec.sealed_at.as_deref().and_then(parse_sealed_at),
-            digest: recorded_digest(rec.object_sha256.as_deref()),
-            object_uri: recorded_object_uri(rec.object_uri.as_deref()),
+            digest: recorded_digest(rec.object_sha256.as_deref()).filter(|_| object_uri.is_some()),
+            object_uri,
             batch_id: Some(rec.batch_id.clone()),
             record_count: rec.record_count.and_then(|n| u64::try_from(n).ok()),
             bounded: false,
@@ -612,6 +615,23 @@ pub(crate) fn note_refused(
     );
 }
 
+/// The source no longer has the window, or a part of it, and a VERIFIED batch
+/// that waits for the object store holds it (`refused`): not lost by that.
+pub(crate) fn note_gone_and_held(window: &RecordedWindow, why: &str, labels: [&str; 3]) {
+    count("refused", labels);
+    let (range, source) = (window.range(), window.source());
+    let earlier = window.batch_id.as_deref().unwrap_or("unrecorded");
+    tracing::info!(
+        event = "replay_bound_held",
+        earlier_batch_id = earlier,
+        source,
+        range,
+        reason = why,
+        "range {range} of {source} cannot be read again: {why}. A VERIFIED batch holds it and \
+         waits for the object store, which decides: the batch is committed if its object is good"
+    );
+}
+
 /// The window is over [`REBUILD_CAP_FACTOR`] times the current limits and is
 /// not bounded (`too_large`).
 pub(crate) fn note_too_large(window: &RecordedWindow, limits: (usize, usize), labels: [&str; 3]) {
@@ -686,6 +706,20 @@ mod tests {
             record_count: None,
             bounded: false,
             above_replay: false,
+        }
+    }
+
+    /// The row of a batch that failed before its upload can have the digest of
+    /// its object. No object at a recorded key is held against that one.
+    #[test]
+    fn a_row_without_an_object_key_records_no_object() {
+        let mut row = vtop_state::test_battery::sample_record("a");
+        row.object_sha256 = Some("0".repeat(64));
+        for (uri, has_digest) in [(None, false), (Some("s3://b/k"), true)] {
+            row.object_uri = uri.map(str::to_owned);
+            let window = RecordedWindow::from_row(&row);
+            assert_eq!(window.digest.is_some(), has_digest, "{uri:?}");
+            assert_eq!(window.object_uri.is_some(), has_digest, "{uri:?}");
         }
     }
 
