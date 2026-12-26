@@ -21,34 +21,20 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - name: "a small topic and a quiet one beside a backlog"
+          - name: "one busy partition of 1,000, 50 ms away"
             cases: |
-              i1-main main inflow
-              i1-queues queues inflow --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
-              i2-main main inflow
-              i2-queues queues inflow --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
-              i3-main main inflow
-              i3-queues queues inflow --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
-              q1-main main busy-quiet --most 330
-              q1-queues queues busy-quiet --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
-              q2-main main busy-quiet --most 330
-              q2-queues queues busy-quiet --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
-              q3-main main busy-quiet --most 330
-              q3-queues queues busy-quiet --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
-          - name: "a backlog in two topics, in one, with faults, and process-once"
-            cases: |
-              u1-main main two-busy --most 330
-              u1-queues queues two-busy --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
-              u2-main main two-busy --most 330
-              u2-queues queues two-busy --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
-              u3-main main two-busy --most 330
-              u3-queues queues two-busy --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
-              o-main main one-topic --most 330
-              f-main main faults
-              p-main main once
-              o-queues queues one-topic --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
-              f-queues queues faults --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
-              p-queues queues once --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
+              d1-main main many-one --delay-ms 50
+              d1-q1w100 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              d1-q2w100 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              d1-q1w10 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=10 --delay-ms 50
+              d2-main main many-one --delay-ms 50
+              d2-q1w100 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              d2-q2w100 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              d2-q1w10 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=10 --delay-ms 50
+              d3-main main many-one --delay-ms 50
+              d3-q1w100 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              d3-q2w100 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              d3-q1w10 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=10 --delay-ms 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -91,5 +77,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
-          name: queues-${{ strategy.job-index }}
+          name: queues-delay
           path: /tmp/figures
