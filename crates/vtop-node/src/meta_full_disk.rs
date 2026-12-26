@@ -39,6 +39,8 @@ use vtop_meta::{
     MetadataResponse,
 };
 
+mod audit_records;
+
 const CLUSTER: Uuid = Uuid::from_u128(0xC0);
 const TOPIC: Uuid = Uuid::from_u128(0x70);
 const RANGE: Uuid = Uuid::from_u128(0x71);
@@ -287,11 +289,21 @@ async fn within<T>(
 
 /// A loopback address nothing listens on. The voters name each other in their
 /// configuration, so the ports are chosen before any of them starts.
+///
+/// Not a port the system picks: it can give the same one to another listener or
+/// to an outgoing connection before the voter binds it, and then that voter does
+/// not start, or is another cluster's. Those ports begin at 32768 on Linux.
 fn free_address() -> SocketAddr {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Test processes that run at the same time begin at different places.
+    let begin = u64::from(std::process::id()) * 97;
+    loop {
+        let port = 10_000 + (begin + NEXT.fetch_add(1, Ordering::Relaxed)) % 22_000;
+        let address = SocketAddr::from(([127, 0, 0, 1], port as u16));
+        if std::net::TcpListener::bind(address).is_ok() {
+            return address;
+        }
+    }
 }
 
 struct Cluster {
@@ -348,11 +360,12 @@ impl Cluster {
     /// `count` voters with a leader, two data nodes and one range.
     async fn start(count: u64) -> Self {
         let cluster = Self::uninitialised(count).await;
-        cluster.voters[0]
-            .client()
-            .init((1..=count).collect())
-            .await
-            .unwrap();
+        let client = cluster.voters[0].client();
+        let init = client.init((1..=count).collect());
+        let Ok(formed) = tokio::time::timeout(PATIENCE, init).await else {
+            panic!("init is not answered: {}", cluster.states().await);
+        };
+        formed.unwrap();
         for (node_uuid, addr) in [(NODE_A, "10.0.0.1:9400"), (NODE_B, "10.0.0.2:9400")] {
             let answer = cluster
                 .propose(MetadataCommand::RegisterNode {
