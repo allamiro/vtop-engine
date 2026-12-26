@@ -1,0 +1,63 @@
+name: "scratch: proof"
+on:
+  push:
+    branches: ["scratch/admin-peers-0.12"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-admin-peers-0.12
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - id: check
+        run: cargo clippy -p vtop-meta -p vtop-node --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-meta --lib --locked --no-fail-fast
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-node --locked --no-fail-fast
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: python3 .github/scratch/without.py
+  shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: shellcheck (live-chaos harness)
+        run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt \
+            koalaman/shellcheck:v0.11.0 -x -P scripts/live-chaos/scenarios \
+            scripts/live-chaos/lib.sh \
+            scripts/live-chaos/run-all.sh \
+            scripts/live-chaos/gen-certs.sh \
+            scripts/live-chaos/scenarios/*.sh \
+            scripts/live-chaos/engine/*.sh \
+            scripts/live-chaos/soak/*.sh \
+            scripts/live-chaos/history/*.sh \
+            scripts/live-chaos/history/reintroduce/*.sh
+      - name: bats
+        run: |
+          docker run --rm -v "$PWD:/code" -w /code \
+            bats/bats:1.13.0 docker/tests/ scripts/tests/
+  chaos:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq kafkacat
+      - run: cargo build --locked -p vtop-node --bin vtop-node && cargo build --locked -p vtop-cli --no-default-features --bin vtopctl
+      - run: CHAOS_PROFILE=debug bash .github/scratch/one-address.sh
+      - if: ${{ !cancelled() }}
+        env:
+          CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: CHAOS_PROFILE=debug CHAOS_WORKDIR="$RUNNER_TEMP/chaos" scripts/live-chaos/run-all.sh
