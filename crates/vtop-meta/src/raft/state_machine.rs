@@ -218,6 +218,18 @@ impl RaftStateMachine<MetaRaftTypeConfig> for MetaRaftStateMachine {
                 }
             }
         }
+        // A purge that came before this install was not saved (see
+        // `MetaRaftLogStore::purge`). Now what it covers is applied here.
+        if let Some(purged) = guard.last_purged {
+            let index = to_meta_index(purged.index);
+            let saved = guard.storage.last_purged().map_or(0, |saved| saved.index);
+            if saved < index && index <= guard.storage.last_applied() {
+                guard
+                    .storage
+                    .save_purged(purged.leader_id.term, index)
+                    .map_err(sto_err_snapshot)?;
+            }
+        }
         let recovered = meta_to_membership(guard.storage.membership())?;
         guard.last_membership = StoredMembership::new(membership_log_id, recovered);
         let installed_through = guard.storage.last_applied();
@@ -342,6 +354,34 @@ mod feature_level_refusal_tests {
             assert_eq!(storage.last_applied(), 0);
             assert_eq!(storage.state().feature_level(), BASELINE_FEATURE_LEVEL);
         });
+    }
+
+    /// openraft purges the log up to a snapshot while the snapshot is being
+    /// installed. When the snapshot is refused, not one file may have changed,
+    /// whichever of the two came first.
+    #[tokio::test]
+    async fn a_refused_snapshot_leaves_every_file_as_it_was() {
+        use crate::raft::MetaRaftLogStore;
+        use openraft::storage::RaftLogStorage;
+
+        for purge_first in [true, false] {
+            let (sim, _env, mut machine) = follower();
+            let mut log = MetaRaftLogStore::new(machine.store().clone());
+            let before = sim.snapshot();
+            let (meta, bytes) = snapshot_at(ABOVE);
+            let upto = meta.last_log_id.unwrap();
+            if purge_first {
+                log.purge(upto).await.unwrap();
+            }
+            machine
+                .install_snapshot(&meta, Box::new(Cursor::new(bytes)))
+                .await
+                .expect_err("a snapshot above this build's level was installed");
+            if !purge_first {
+                log.purge(upto).await.unwrap();
+            }
+            assert_eq!(sim.snapshot(), before, "purge first: {purge_first}");
+        }
     }
 
     #[tokio::test]
