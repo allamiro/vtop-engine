@@ -353,6 +353,7 @@ pub async fn run_prune_battery(store: &dyn StateStore) {
     superseded_rows_are_pruned_like_committed_history(store).await;
     prune_keeps_what_shows_a_failed_range_archived_until_its_row_is_closed(store).await;
     a_walk_begins_again_when_a_row_that_it_kept_is_pruned(store).await;
+    prune_does_not_take_a_late_row_of_another_file_for_a_newer_one(store).await;
     prune_never_touches_the_audit_table(store).await;
 }
 
@@ -3365,6 +3366,50 @@ async fn prune_keeps_what_shows_a_failed_range_archived_until_its_row_is_closed(
             "{state}: {left:?}"
         );
         assert!(left.contains(&"low".to_owned()), "the newest row: {left:?}");
+    }
+}
+
+/// A part of a file that was renamed away is archived late, and its row is the
+/// newest of the path. The file that is there now has written nothing since: its
+/// own newest row stays, which a start reads it on from. It goes for a newer row
+/// of any file that is not late, and late rows go for one another.
+async fn prune_does_not_take_a_late_row_of_another_file_for_a_newer_one(store: &dyn StateStore) {
+    // One inode more than a floating-point number can tell apart.
+    const NOW: u64 = 1 << 60;
+    for spool in [false, true] {
+        let path = format!("/late-{spool}.log");
+        let id = |name: &str| format!("lt-{spool}-{name}");
+        let row =
+            |name: &str, inode, start, end| range_row(&id(name), spool, &path, inode, start, end);
+        let late = |name: &str, start, end| {
+            let mut late = row(name, NOW + 1, start, end);
+            late.resume = Some(row("resume", NOW + 1, 80, 90).progress_end);
+            late
+        };
+        let left = || async {
+            let old = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+            while store.prune_committed_history(&old, 100).await.unwrap() > 0 {}
+            let rows = store.list_batches().await.unwrap();
+            let names = rows
+                .iter()
+                .filter_map(|row| row.batch_id.strip_prefix(&id("")));
+            let mut left: Vec<String> = names.map(str::to_owned).collect();
+            left.sort();
+            left
+        };
+        for rec in [
+            row("before", NOW + 1, 80, 90),
+            row("first", NOW, 0, 10),
+            row("idle", NOW, 10, 20),
+            late("late-1", 0, 10),
+        ] {
+            walk_to_committed(store, &rec).await;
+        }
+        assert_eq!(left().await, ["idle", "late-1"], "spool: {spool}");
+        walk_to_committed(store, &late("late-2", 10, 20)).await;
+        assert_eq!(left().await, ["idle", "late-2"], "spool: {spool}");
+        walk_to_committed(store, &row("next", NOW + 2, 0, 10)).await;
+        assert_eq!(left().await, ["next"], "spool: {spool}");
     }
 }
 

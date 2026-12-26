@@ -337,6 +337,11 @@ CREATE INDEX IF NOT EXISTS idx_audit_events_time ON audit_events(time);
 /// do for every row of an engine that stamps no row below another, this
 /// deletes what it always did. The `+` keeps the probe on its index.
 ///
+/// For a file or a spool, a row that was archived late (it carries where its
+/// file resumes) replaces the older rows of its own inode only. The path's
+/// newest row can be such a part of a file that was renamed away; the file that
+/// is there now can be idle since, and a start still reads its row.
+///
 /// A committed file or spool row stays while an older row of the same file
 /// that overlaps it is still to be read again: it is what shows the next start
 /// that the range was archived since. The same inode, so that one such row does
@@ -445,6 +450,9 @@ macro_rules! prune_predicate_sql {
                       IS json_extract(b.progress_end_json, '$.partition') \
                   AND json_extract(n.progress_end_json, '$.consumer_group') \
                       IS json_extract(b.progress_end_json, '$.consumer_group') \
+                  AND (n.progress_end_json -> '$.resume' IS NULL \
+                       OR (n.progress_end_json -> '$.inode') \
+                          IS (b.progress_end_json -> '$.inode')) \
                   AND (n.created_at, n.batch_id) > (b.created_at, b.batch_id) \
                   AND +n.rowid > b.rowid \
               ) AND NOT EXISTS ( \
@@ -3968,8 +3976,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            plan.contains("idx_batches_commit_newest"),
-            "successor probe no longer uses idx_batches_commit_newest:\n{plan}"
+            plan.lines().any(|l| l.contains(
+                "idx_batches_commit_newest (state=? AND source_type=? AND <expr>=? AND created_at>?)"
+            )),
+            "the successor probe no longer seeks by path and creation time:\n{plan}"
         );
         // The probes for a row of a known topic id that ends higher - a range
         // on the end offset, and equal with a later creation time - are

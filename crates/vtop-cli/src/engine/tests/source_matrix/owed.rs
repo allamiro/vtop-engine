@@ -708,6 +708,49 @@ async fn a_kept_file_that_cannot_be_read_is_waited_for() {
     }
 }
 
+/// The last part of a file that was renamed is archived after the file that is at
+/// its path now, which is idle since. The rows are pruned: a start still finds
+/// where that one was archived to, and archives nothing again. A spool's range is
+/// archived in one pass, before the new file is read.
+#[tokio::test]
+async fn a_late_part_does_not_let_the_rows_of_the_file_at_the_path_go() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        let mut rig = rig(source, "owed-parts-pruned", 10).await;
+        // Over the page a fingerprint covers, as above.
+        rig.write_lines(APP, "page", 2, 2_100).await;
+        rig.settle().await;
+        rig.leave_behind(APP, "failed", 10, "above", true).await;
+        rig.restart_for_parts().await;
+        // No pattern matches it before it is at the path.
+        rig.write("next", "new", 2).await;
+        let _ = rig.pass(false).await;
+        rotate(&rig.path(APP));
+        std::fs::rename(rig.path("next"), rig.path(APP)).unwrap();
+        let at = format!("{source:?}");
+        rig.pass_until_nothing_is_owed(&at).await;
+        rig.settle().await;
+        rig.assert_once(&at).await;
+        let store = rig.engine().store.clone();
+        let mut rows = rig.rows().await;
+        rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        let newest = rows.last().unwrap();
+        assert!(newest.resume.is_some(), "{at}: not the last part");
+        assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+        let later = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        while store.prune_committed_history(&later, 100).await.unwrap() > 0 {}
+        let left = rig.rows().await.len();
+        assert!(left < rows.len(), "{at}: nothing was pruned");
+        for start in 1..=2 {
+            rig.restart().await;
+            rig.settle().await;
+            assert_eq!(rig.rows().await.len(), left, "{at}: start {start} read");
+        }
+    }
+}
+
 /// So many files are kept open and no more. Without a place for its file a range
 /// is read to its end in one pass.
 #[tokio::test]
