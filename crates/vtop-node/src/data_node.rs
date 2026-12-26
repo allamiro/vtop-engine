@@ -219,6 +219,28 @@ fn kafka_drain_budget(gateway: &vtop_kafka::GatewayConfig) -> Duration {
         + Duration::from_secs(1)
 }
 
+/// The agent for the lease of this node's range, in whatever role.
+fn lease_agent(
+    config: &DataNodeConfig,
+    lease: &crate::config::LeaseConfig,
+    publisher: Arc<dyn crate::lease_agent::LeasePublisher>,
+    probe: Option<Arc<dyn crate::lease_agent::QuorumProbe>>,
+) -> Result<crate::lease_agent::LeaseAgent, String> {
+    crate::lease_agent::LeaseAgent::new(
+        lease_admin_client(lease)?,
+        crate::lease_agent::LeaseAgentConfig {
+            lease_duration: Duration::from_millis(lease.lease_duration_ms),
+            renew_interval: Duration::from_millis(lease.renew_interval_ms),
+            poll_interval: Duration::from_millis(lease.poll_interval_ms),
+        },
+        config.node_uuid,
+        lease.topic_uuid,
+        config.range.range_id,
+        publisher,
+        probe,
+    )
+}
+
 fn lease_admin_client(
     lease: &crate::config::LeaseConfig,
 ) -> Result<vtop_meta::AdminClient, String> {
@@ -1520,6 +1542,8 @@ async fn run_follower(
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     note_group_commit_ignored(&config);
+    let told_to_stop = shutdown;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
     let listen = config
         .replica_listen
         .as_ref()
@@ -1610,7 +1634,7 @@ async fn run_follower(
             )),
             Some(observability.gate.clone()),
         )?;
-        watcher_task = Some(tokio::spawn(watcher.run(shutdown.clone())));
+        watcher_task = Some(Aborting(tokio::spawn(watcher.run(shutdown.clone()))));
     }
 
     let server = replica_server(
@@ -1638,16 +1662,30 @@ async fn run_follower(
     );
     use std::io::Write;
     std::io::stdout().flush().ok();
-    server
-        .serve(listener, oneshot_on_shutdown(shutdown.clone()))
-        .await
-        .map_err(|error| format!("replica server exited: {error}"))?;
+    // Without its watcher this follower learns of no other leader: it would
+    // refuse the next one, and go on taking what the last one sends.
+    let watcher_ends = async {
+        let ended = end_of(watcher_task.as_mut().map(|task| &mut task.0)).await;
+        format!("lease watcher {}", why_it_ended(ended.map(Ok::<_, String>)))
+    };
+    let fatal = serve_until_stopped(
+        &config,
+        observability,
+        told_to_stop,
+        &stop,
+        (
+            "replica server",
+            server.serve(listener, oneshot_on_shutdown(shutdown)),
+        ),
+        watcher_ends,
+    )
+    .await;
     // Orderly stop (#280): the listener is closed and in-flight connections
     // drained; stop the watcher, then write the final commit boundary so the
     // next open finds no torn tail to truncate.
     vtop_meta::stdout_line!("data_node_stopping role=follower node={}", config.node_uuid);
-    if let Some(task) = watcher_task {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+    if let Some(mut task) = watcher_task.filter(|task| !task.0.is_finished()) {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut task.0).await;
     }
     match follower.quiesce() {
         Ok(committed) => vtop_meta::stdout_line!(
@@ -1658,7 +1696,10 @@ async fn run_follower(
             vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
         }
     }
-    Ok(())
+    match fatal {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Argument list mirrors what `serve` has already unpacked; grouping it into a
@@ -1675,6 +1716,8 @@ async fn run_leader(
     metrics_addr: Option<std::net::SocketAddr>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let told_to_stop = shutdown;
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
     let listen = config
         .native_listen
         .as_ref()
@@ -1909,7 +1952,7 @@ async fn run_leader(
     // still acking at the old one. run_leader fires this only after the
     // server has drained (#280).
     let (release_lease, release_lease_rx) = tokio::sync::watch::channel(false);
-    let mut agent_task = None;
+    let mut agent = None;
     let mut boundary_driver = None;
     let mut agent_drain = std::time::Duration::from_secs(5);
     if let Some(lease) = config.lease.as_ref() {
@@ -1940,16 +1983,9 @@ async fn run_leader(
             Arc::clone(&refusals),
             broker.range(),
         )?))?;
-        let agent = crate::lease_agent::LeaseAgent::new(
-            lease_admin_client(lease)?,
-            crate::lease_agent::LeaseAgentConfig {
-                lease_duration: Duration::from_millis(lease.lease_duration_ms),
-                renew_interval: Duration::from_millis(lease.renew_interval_ms),
-                poll_interval: Duration::from_millis(lease.poll_interval_ms),
-            },
-            config.node_uuid,
-            lease.topic_uuid,
-            config.range.range_id,
+        let running = lease_agent(
+            &config,
+            lease,
             Arc::clone(&publisher) as Arc<dyn crate::lease_agent::LeasePublisher>,
             promotion_probe,
         )?
@@ -1957,7 +1993,11 @@ async fn run_leader(
         // its transition record still wants the sealed prefix (#240 item 5).
         .with_local_view(Arc::clone(&broker) as Arc<dyn crate::lease_agent::CandidateLocalView>)
         .with_refusal_counters(refusals);
-        agent_task = Some(tokio::spawn(agent.run(release_lease_rx)));
+        agent = Some((
+            lease,
+            Arc::clone(&publisher),
+            tokio::spawn(running.run(release_lease_rx)),
+        ));
         // The boundary is published through this epoch's marker, not by the
         // promotion itself (#240, §5.4.2): the driver appends and proves it,
         // retrying for as long as a majority cannot hold the tail, and lives
@@ -2299,36 +2339,32 @@ async fn run_leader(
     );
     use std::io::Write;
     std::io::stdout().flush().ok();
-    let native = server.serve(listener, shutdown_rx);
-    tokio::pin!(native);
-    let served = match kafka_task.take() {
-        None => native.await,
-        Some(mut kafka) => tokio::select! {
-            served = &mut native => {
-                kafka_task = Some(kafka);
-                served
+    let a_task_ends = async {
+        tokio::select! {
+            // A leader whose advertised Kafka endpoint is gone must not stay
+            // ready (review). A restart brings it back.
+            ended = end_of(kafka_task.as_mut()) => {
+                format!("kafka gateway {}", why_it_ended(ended))
             }
-            // The gateway ending first is the shutdown both share — the
-            // native server is about to return too — or its listener failing
-            // (review): a leader whose advertised Kafka endpoint is gone must
-            // not stay ready, so the node exits the way it does when the
-            // native server fails, and a restart brings both back.
-            ended = &mut kafka => match ended {
-                Ok(Ok(())) => native.await,
-                Ok(Err(error)) => return Err(format!("kafka gateway exited: {error}")),
-                Err(error) => return Err(format!("kafka gateway task failed: {error}")),
-            },
-        },
-    };
-    if let Err(error) = served {
-        // The native server failing takes the gateway with it (review): its
-        // accept loop is aborted before the error returns, so no Kafka
-        // session is admitted to a node that is on its way out.
-        if let Some(task) = kafka_task.take() {
-            task.abort();
+            ended = end_of(agent.as_mut().map(|(_, _, task)| task)) => {
+                // Nobody renews the lease any more, and nobody ends this
+                // leadership when it runs out. An append that is under way
+                // holds this lock, so nobody waits for it here.
+                let view = broker.meta_fencing_epoch().clone();
+                tokio::task::spawn_blocking(move || view.suspend(view.get()));
+                format!("lease agent {}", why_it_ended(ended.map(Ok::<_, String>)))
+            }
         }
-        return Err(format!("native server exited: {error}"));
-    }
+    };
+    let fatal = serve_until_stopped(
+        &config,
+        observability,
+        told_to_stop,
+        &stop,
+        ("native server", server.serve(listener, shutdown_rx)),
+        a_task_ends,
+    )
+    .await;
     // Orderly stop (#280). The native listener is closed and sessions are
     // drained; the lease agent — racing on the same signal — releases the
     // range so failover need not wait out the lease deadline, and the final
@@ -2343,7 +2379,7 @@ async fn run_leader(
     // the request it was in — joined HERE, before the lease goes back, so
     // no Kafka append can land after the range is released or after the
     // final boundary below is committed.
-    if let Some(task) = kafka_task {
+    if let Some(task) = kafka_task.filter(|task| !task.is_finished()) {
         if tokio::time::timeout(kafka_drain, task).await.is_err() {
             vtop_meta::stderr_line!(
                 "kafka gateway did not drain within {kafka_drain:?}; releasing anyway"
@@ -2353,9 +2389,9 @@ async fn run_leader(
     // Stop admitting and drain FIRST (the serve above has returned), only
     // then hand the range back — see the channel's comment for why the order
     // is load-bearing.
-    let _ = release_lease.send(true);
-    if let Some(task) = agent_task {
-        let _ = tokio::time::timeout(agent_drain, task).await;
+    if let Some((lease, publisher, task)) = agent {
+        let stand_in = || lease_agent(&config, lease, publisher, None);
+        hand_the_lease_back(&release_lease, task, stand_in, agent_drain).await;
     }
     // After the agent: its release demotes the broker, which retires any
     // pending marker, so the driver has nothing left to publish.
@@ -2370,7 +2406,86 @@ async fn run_leader(
             vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
         }
     }
-    Ok(())
+    match fatal {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// How `task` ends, once it does. Without a task, never.
+async fn end_of<T>(
+    task: Option<&mut tokio::task::JoinHandle<T>>,
+) -> Result<T, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Run the `server` of a leader or a follower until it has drained, and answer
+/// why the node stops, if nobody told it to.
+///
+/// It drains once `stop` says so: when the node is told to stop, or when
+/// `a_task_ends` names a task that the node cannot do without. None of these
+/// ends before that, so one that does has failed. The node then goes the way of
+/// an orderly stop, which hands its lease back, and ends with the error.
+async fn serve_until_stopped<E: std::fmt::Display>(
+    config: &DataNodeConfig,
+    observability: &NodeObservability,
+    told_to_stop: tokio::sync::watch::Receiver<bool>,
+    stop: &tokio::sync::watch::Sender<bool>,
+    (name, server): (&str, impl std::future::Future<Output = Result<(), E>>),
+    a_task_ends: impl std::future::Future<Output = String>,
+) -> Option<String> {
+    let why_it_ends = async {
+        let served = server.await;
+        (
+            served.is_ok(),
+            format!("{name} {}", why_it_ended(Ok(served))),
+        )
+    };
+    let mut why_it_ends = std::pin::pin!(why_it_ends);
+    let mut has_drained = false;
+    let mut fatal = tokio::select! {
+        biased;
+        () = crate::meta_node::wait_for_shutdown(told_to_stop) => None,
+        why = a_task_ends => Some(why),
+        (_, why) = &mut why_it_ends => {
+            has_drained = true;
+            Some(why)
+        }
+    };
+    if let Some(error) = &fatal {
+        say_why_the_node_stops(config, error);
+        observability.gate.close(error.clone());
+    }
+    let _ = stop.send(true);
+    if !has_drained {
+        let (in_order, why) = why_it_ends.await;
+        if !in_order {
+            if fatal.is_some() {
+                // The node ends with the first error, so this one is said here.
+                vtop_meta::stderr_line!("node {}: {why}", config.node_uuid);
+            }
+            fatal = fatal.or(Some(why));
+        }
+    }
+    fatal
+}
+
+/// Said when it happens and not only at the end: the drain can take a while,
+/// and a process that is killed in it would leave no reason behind.
+fn say_why_the_node_stops(config: &DataNodeConfig, error: &str) {
+    let first = match (&config.lease, config.role) {
+        (Some(_), role) if role != DataRole::Follower => {
+            ", and hands the lease of its range back first"
+        }
+        _ => "",
+    };
+    vtop_meta::stderr_line!(
+        "node {} stops on this error{first}: {error}",
+        config.node_uuid
+    );
 }
 
 /// The candidate supervisor (#284): both planes bind ONCE, and the role
@@ -2616,16 +2731,9 @@ async fn run_candidate(
         meta.clone(),
         &range,
     )?))?;
-    let agent = crate::lease_agent::LeaseAgent::new(
-        lease_admin_client(lease)?,
-        crate::lease_agent::LeaseAgentConfig {
-            lease_duration: Duration::from_millis(lease.lease_duration_ms),
-            renew_interval: Duration::from_millis(lease.renew_interval_ms),
-            poll_interval: Duration::from_millis(lease.poll_interval_ms),
-        },
-        config.node_uuid,
-        lease.topic_uuid,
-        config.range.range_id,
+    let agent = lease_agent(
+        &config,
+        lease,
         Arc::clone(&publisher) as Arc<dyn crate::lease_agent::LeasePublisher>,
         Some(Arc::new(probe) as Arc<dyn crate::lease_agent::QuorumProbe>),
     )?
@@ -2733,15 +2841,6 @@ async fn run_candidate(
         // No gateway: a task that never ends, so the supervisor's arm for
         // it never fires.
         None => (None, tokio::spawn(std::future::pending())),
-    };
-    let mut planes = Planes {
-        shutdown,
-        shutdown_closed: false,
-        native: native_task,
-        native_done: false,
-        kafka: kafka_task,
-        kafka_done: false,
-        replica: replica_task,
     };
 
     // --- readiness ----------------------------------------------------------
@@ -2855,7 +2954,17 @@ async fn run_candidate(
     // Only now, with everything open that a start opens: a node that ends
     // before this has never asked for the lease. From here on no error may
     // return past the drain below, which is what hands the lease back.
-    let mut agent_task = tokio::spawn(agent.run(release_lease_rx));
+    let agent_task = tokio::spawn(agent.run(release_lease_rx));
+    let mut planes = Planes {
+        shutdown,
+        shutdown_closed: false,
+        native: native_task,
+        native_done: false,
+        kafka: kafka_task,
+        kafka_done: false,
+        replica: replica_task,
+        agent: agent_task,
+    };
 
     // A fatal plane failure, carried out of the loop instead of returned from
     // inside it.
@@ -3228,12 +3337,7 @@ async fn run_candidate(
     // anything an abort interrupts was never acknowledged — while a range
     // nobody can serve is a range nobody else can take.
     if let Some(error) = &fatal {
-        // Said now and not only at the end: the drain can take a while, and a
-        // process that is killed in it would leave no reason behind.
-        vtop_meta::stderr_line!(
-            "node {} stops on this error, and hands the lease of its range back first: {error}",
-            config.node_uuid
-        );
+        say_why_the_node_stops(&config, error);
         // NOT READY BEFORE NOT SERVING (review, #410). A fatal exit while
         // FOLLOWING left the flag at 0, and 0 answers /readyz with Ready
         // unconditionally — so for the whole fatal drain the orchestrator
@@ -3313,7 +3417,15 @@ async fn run_candidate(
         Phase::Leading { broker, .. } => Some(broker.quiesce()),
         Phase::Transitioning => None,
     };
-    hand_the_lease_back(&release_lease, &mut agent_task, agent_drain).await;
+    let stand_in = || {
+        lease_agent(
+            &config,
+            lease,
+            Arc::clone(&publisher) as Arc<dyn crate::lease_agent::LeasePublisher>,
+            None,
+        )
+    };
+    hand_the_lease_back(&release_lease, planes.agent, stand_in, agent_drain).await;
     match committed {
         Some(Ok(committed)) => vtop_meta::stdout_line!(
             "data_node_stopped role=candidate node={} committed={committed}",
@@ -3335,8 +3447,8 @@ async fn run_candidate(
     Ok(())
 }
 
-/// What a candidate cannot go on without besides the lease: the tasks behind
-/// its ports. And the word to stop.
+/// What a candidate cannot go on without: the tasks behind its ports, and the
+/// one that keeps its lease. And the word to stop.
 struct Planes {
     shutdown: tokio::sync::watch::Receiver<bool>,
     /// The oneshot adapters' rule, applied to the supervisor itself (review):
@@ -3352,6 +3464,9 @@ struct Planes {
     kafka: tokio::task::JoinHandle<std::io::Result<()>>,
     kafka_done: bool,
     replica: tokio::task::JoinHandle<vtop_broker::BrokerResult<()>>,
+    /// It lives through every change of role, and ends only once it is told to
+    /// hand the lease back, which is after all of this.
+    agent: tokio::task::JoinHandle<()>,
 }
 
 /// See [`Planes::unless_ended`].
@@ -3394,6 +3509,10 @@ impl Planes {
                     ("kafka gateway", why_it_ended(result))
                 }
                 result = &mut self.replica => ("replica server", why_it_ended(result)),
+                // Nobody renews the lease any more, or follows who holds it.
+                result = &mut self.agent => {
+                    ("lease agent", why_it_ended(result.map(Ok::<_, String>)))
+                }
             };
             if !*self.shutdown.borrow() {
                 return Some(format!("candidate {what} {error}"));
@@ -3460,24 +3579,52 @@ async fn off_the_runtime<T: Send + 'static>(
         .map_err(|error| format!("{what} stopped unexpectedly: {error}"))
 }
 
-/// Tell the lease agent of a candidate to hand the lease back and end, and wait
-/// for that until `limit`.
+/// Tell the lease agent to hand the lease back and end, and wait for that until
+/// `limit`.
 ///
 /// The agent limits each of its calls to metadata, so with metadata that does
 /// not answer it gives up by itself, normally before `limit`. The limit is for
 /// an agent that does not get that far: one that waits for a lock, say, which
 /// an append holds over its fsync on a disk that stopped answering.
+///
+/// An agent that has ended before it was told to handed nothing back.
+/// `stand_in` does it then: a new agent that is told to stop before it begins
+/// asks metadata what this node holds, hands that back, and does nothing else.
 async fn hand_the_lease_back(
     release: &tokio::sync::watch::Sender<bool>,
-    agent: &mut tokio::task::JoinHandle<()>,
+    agent: tokio::task::JoinHandle<()>,
+    stand_in: impl FnOnce() -> Result<crate::lease_agent::LeaseAgent, String>,
     limit: Duration,
 ) {
-    let _ = release.send(true);
-    if tokio::time::timeout(limit, agent).await.is_err() {
-        vtop_meta::stderr_line!(
+    const RUNS_OUT: &str = "If the lease was not handed back, it runs out on its deadline";
+    // Asked once. An agent that ends unexpectedly after this, while it hands the
+    // lease back, gets no stand-in: a warning says so, and the lease runs out.
+    let has_ended = agent.is_finished();
+    // `send` changes nothing when nobody listens any more.
+    release.send_replace(true);
+    let agent = if has_ended {
+        match stand_in() {
+            Ok(agent) => tokio::spawn(agent.run(release.subscribe())),
+            Err(error) => {
+                vtop_meta::stderr_line!(
+                    "warning: the lease agent had ended, and none could take its place: \
+                     {error}. {RUNS_OUT}"
+                );
+                return;
+            }
+        }
+    } else {
+        agent
+    };
+    match tokio::time::timeout(limit, agent).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => vtop_meta::stderr_line!(
+            "warning: the lease agent ended unexpectedly: {error}. {RUNS_OUT}"
+        ),
+        Err(_) => vtop_meta::stderr_line!(
             "warning: the lease agent did not end within {limit:?}, so the node stops without \
-             it. If the lease was not handed back, it runs out on its deadline"
-        );
+             it. {RUNS_OUT}"
+        ),
     }
 }
 

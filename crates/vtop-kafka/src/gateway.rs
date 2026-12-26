@@ -934,21 +934,7 @@ impl Gateway {
         // the listener; a dropped shutdown sender is not a signal here either.
         let sweeper = {
             let groups = Arc::clone(&gateway.groups);
-            let mut shutdown = shutdown.clone();
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_millis(250));
-                let mut watching = true;
-                loop {
-                    tokio::select! {
-                        _ = tick.tick() => groups.sweep(std::time::Instant::now()),
-                        changed = shutdown.changed(), if watching => match changed {
-                            Ok(()) if *shutdown.borrow() => break,
-                            Ok(()) => {}
-                            Err(_) => watching = false,
-                        },
-                    }
-                }
-            })
+            tokio::spawn(sweep_until(shutdown.clone(), move |now| groups.sweep(now)))
         };
         let mut watching = true;
         loop {
@@ -3410,6 +3396,42 @@ fn every_partition(
                 .collect(),
         })
         .collect()
+}
+
+/// Call `sweep` four times a second until `shutdown` reads `true`.
+///
+/// One that panics ends only itself: without the next ones no lapsed member
+/// would leave its group, and no round would complete, until a restart.
+async fn sweep_until(
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    sweep: impl Fn(std::time::Instant),
+) {
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut watching = true;
+    let mut failed: u64 = 0;
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                let sweep = std::panic::AssertUnwindSafe(|| sweep(std::time::Instant::now()));
+                if std::panic::catch_unwind(sweep).is_err() {
+                    failed += 1;
+                    if failed.is_power_of_two() {
+                        tracing::error!(
+                            failed,
+                            "a sweep of the kafka consumer groups stopped unexpectedly, and the \
+                             next one runs as usual. If this repeats, members that are gone may \
+                             stay in their groups; restart the node"
+                        );
+                    }
+                }
+            }
+            changed = shutdown.changed(), if watching => match changed {
+                Ok(()) if *shutdown.borrow() => break,
+                Ok(()) => {}
+                Err(_) => watching = false,
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -8902,5 +8924,29 @@ mod tests {
             served.insert(header.api_key);
         }
         assert_eq!(served.len(), 13, "a served api has no seed: {served:?}");
+    }
+
+    /// The clock of the groups goes on after a sweep that panics, and stops when
+    /// it is told to.
+    #[tokio::test]
+    async fn a_sweep_that_panics_does_not_end_the_next_ones() {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let sweeps = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let swept = Arc::clone(&sweeps);
+        let sweeper = tokio::spawn(sweep_until(stopped, move |_| {
+            let earlier = swept.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(earlier > 1, "the first two fail");
+        }));
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while sweeps.load(std::sync::atomic::Ordering::SeqCst) < 4 {
+            assert!(!sweeper.is_finished(), "nobody sweeps any more");
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), sweeper)
+            .await
+            .expect("it ends")
+            .unwrap();
     }
 }

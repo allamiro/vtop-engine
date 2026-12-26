@@ -17,6 +17,8 @@ use vtop_meta::{
     MetadataResponse,
 };
 
+mod ended_task_tests;
+
 const TOPIC: Uuid = Uuid::from_u128(0x70);
 const RIVAL: Uuid = Uuid::from_u128(0xBAD);
 
@@ -29,6 +31,8 @@ struct Leases {
     then: Option<(usize, Lease)>,
     highest: u64,
     renewals: usize,
+    /// While this is so, its answers about the lease are errors.
+    fails: Arc<std::sync::atomic::AtomicBool>,
     /// It answers nothing more from the first release on, as metadata without
     /// a majority does.
     silent_at_release: bool,
@@ -46,6 +50,7 @@ impl Metadata {
             then: None,
             highest: EPOCH - 1,
             renewals: 0,
+            fails: Arc::default(),
             silent_at_release: false,
             silent_since: None,
         })))
@@ -64,6 +69,13 @@ impl Metadata {
         if self.0.lock().unwrap().silent_since.is_some() {
             std::future::pending::<()>().await;
         }
+    }
+    fn error(&self) -> TransportResult<()> {
+        let fails = &self.0.lock().unwrap().fails;
+        if fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(unused());
+        }
+        Ok(())
     }
     fn is_free(&self) {
         self.0.lock().unwrap().now = None;
@@ -91,6 +103,7 @@ impl vtop_meta::AdminHandler for Metadata {
         })
     }
     async fn propose(&self, command: MetadataCommand) -> TransportResult<AdminProposeResponse> {
+        self.error()?;
         if matches!(command, MetadataCommand::ReleaseRangeLeaseAsHolder { .. }) {
             {
                 let mut leases = self.0.lock().unwrap();
@@ -158,6 +171,7 @@ impl vtop_meta::AdminHandler for Metadata {
         &self,
         _: AdminReadRangeLeaseRequest,
     ) -> TransportResult<AdminReadRangeLeaseResponse> {
+        self.error()?;
         self.answers().await;
         let mut leases = self.0.lock().unwrap();
         let (lease, fencing_epoch) = (leases.now, leases.highest);
@@ -241,7 +255,7 @@ fn tls_files(dir: &Path, certificates: &[(String, String)], own: usize) -> crate
     paths
 }
 
-/// A candidate that runs, a peer that answers it, and their metadata.
+/// A node that runs, a candidate unless a test says otherwise, a peer that answers it, and their metadata.
 struct Running {
     dir: tempfile::TempDir,
     _others: [tempfile::TempDir; 2],
@@ -275,6 +289,14 @@ impl Running {
 
     /// Started in `dir`, while the rival leads.
     async fn launch(dir: tempfile::TempDir, on: On) -> Self {
+        Self::launch_with(dir, on, |_| {}).await
+    }
+
+    async fn launch_with(
+        dir: tempfile::TempDir,
+        on: On,
+        change: impl FnOnce(&mut DataNodeConfig),
+    ) -> Self {
         let [peer_dir, tls_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
         // A candidate fences its peers, and only TLS says who asks for that.
         let certificates = [SELF, LIVE_PEER].map(certificate);
@@ -331,6 +353,7 @@ impl Running {
         );
         config.replica_transport = PlaneTransport::Tls;
         config.replica_tls = Some(tls_files(tls_dir.path(), &certificates, 0));
+        change(&mut config);
         let observability =
             Arc::new(NodeObservability::new("data-candidate", &SELF.to_string()).unwrap());
         let (shutdown, watched) = tokio::sync::watch::channel(false);
@@ -405,7 +428,7 @@ impl Running {
     /// The error it ends with, and the lease at that moment.
     async fn ends(self, within: Duration) -> (String, Lease) {
         let (ended, lease) = self.result(within).await;
-        (ended.expect_err("the node cannot open its files"), lease)
+        (ended.expect_err("the node ends with an error"), lease)
     }
 
     async fn result(self, within: Duration) -> (Result<(), String>, Lease) {
@@ -676,6 +699,7 @@ fn planes(
         kafka: tokio::spawn(std::future::pending()),
         kafka_done: false,
         replica: tokio::spawn(std::future::pending()),
+        agent: tokio::spawn(std::future::pending()),
     }
 }
 
@@ -755,9 +779,9 @@ async fn only_work_that_still_gets_time_goes_on_after_a_stop() {
 async fn a_node_does_not_wait_for_ever_for_the_lease_to_be_handed_back() {
     const LIMIT: Duration = Duration::from_secs(15);
     let (release, released) = tokio::sync::watch::channel(false);
-    let mut agent = tokio::spawn(std::future::pending());
+    let agent = tokio::spawn(std::future::pending());
     let began = tokio::time::Instant::now();
-    let waited = hand_the_lease_back(&release, &mut agent, LIMIT);
+    let waited = hand_the_lease_back(&release, agent, || unreachable!(), LIMIT);
     let waited = tokio::time::timeout(LIMIT * 4, waited).await;
     assert!(waited.is_ok(), "it waits for as long as the agent runs");
     assert!(*released.borrow(), "the agent was never told");
