@@ -35,9 +35,10 @@ the logs), and the object-store work of `vtopctl tier copy`, `rehydrate` and
 `cleanup-abandoned` (the tier evidence they commit to the metadata plane is
 audited, as `cluster.propose` `CommitTierEvidence`).
 
-On the cluster plane, every **refusal** is recorded, whatever the command: a
-node certificate asking for another node's lease, a non-operator asking for a
-membership change or for the audit tail. Successful commands are recorded for
+On the cluster plane, every **refusal** by the admin endpoint's authorization
+policy is recorded, whatever the command: a node certificate asking for another
+node's lease, a non-operator asking for a membership change or for the audit
+tail. Successful commands are recorded for
 the operator command kinds only. The commands the nodes propose themselves all
 the time (lease acquire and renew, promotion and version reports, a
 leaseholder's split) and the consumer-group commands the Kafka gateway proposes
@@ -50,6 +51,26 @@ neither place; to keep it, [export the transitions
 regularly](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures). The
 list is an exhaustive match in `crates/vtop-meta/src/audit.rs`; a new command
 does not compile until it is put on one side.
+
+A metadata node that is told to stop first answers the admin requests it has
+begun, for at most 5 seconds, so that their records are written; it takes no new
+one. If one is left after that, or the node is killed, the endpoint's record of it
+is missing. The client's record and the replicas' applied records say what became
+of the command.
+
+These leave no audit record:
+
+* A connection to the admin endpoint whose certificate has no readable Common
+  Name, and a request that the endpoint cannot decode. Who asked, or for what, is
+  not known. The node says so in a warning, at most one in 10 seconds with the
+  number since the last. During a rolling upgrade such a warning can say that the
+  request is of a newer release; it ends when the node is upgraded too. A kind of
+  request that the node does not know gets an error as its answer, and no warning.
+* The client's side of a `vtopctl meta` command that is interrupted or killed after
+  it was sent. The endpoint's and the replicas' records are written, and say
+  whether it took effect.
+* A scrub that is killed after it has moved its cursor. The cursor file says where
+  the next one starts.
 
 ## The record
 
