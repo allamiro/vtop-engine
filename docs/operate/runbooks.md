@@ -576,6 +576,23 @@ longer than 10 minutes.
 finds up, and a group with no voter left to scrape. Alert on restarts and on
 `up` for those.
 
+**A voter that is up and does not catch up** is not missing either. On the leader,
+`vtop_meta_raft_peer_matched_index{peer}` stays at -1 for it, or stays where it is
+while the leader's `vtop_meta_raft_last_applied_index` rises. A node that was away
+for long, or is new, gets a snapshot first, in pieces of 3 MiB. The leader waits 10
+seconds for each piece and 60 for the installation at the end. If the link or the
+disk needs longer, the transfer starts again, each time. `vtop_meta_snapshot_bytes`
+is the size it has to carry. In releases before v0.12.17 both limits are 200 ms: a
+link below about 15 MiB/s cannot carry a piece in that, and a node there stays
+behind for good. Put the leader on a newer release.
+
+**It gets one snapshot after the other.** The leader takes a new snapshot every
+5,000 entries and then drops the log before it, but for the last 1,000 entries. If
+it does that before the transfer and the installation are done, the log that follows
+the installed snapshot is gone, and the node needs the next one. The index above then
+rises in steps and never reaches the leader's. Lower the load on the metadata until
+the node has caught up, or give it a faster link or disk.
+
 ## VtopEpochHistoryBroken
 
 **What it means.** A data node replica's epoch history may have a hole. The
