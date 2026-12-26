@@ -1313,6 +1313,16 @@ client configuration without `peers`, or compare the `node_id` in the answer.
   `vtopctl meta status`, then name the new set with
   `vtopctl meta change-membership --voters ...`, without the old node.
   Live-chaos scenario 03 does exactly this.
+- **The node stopped while it installed a snapshot from the leader.** A full
+  disk, a kill, a damaged snapshot, or a snapshot that needs a newer release.
+  Remove the cause and start the node. On releases before v0.12.17 it could then stop
+  again and again, with `breaks contiguity` or `the applied frontier is` in the
+  last line: its file `meta.purged` named the end of a snapshot that was never
+  installed. A newer release corrects that when it starts, says so in one line,
+  and the node catches up from the leader. Delete nothing, above all not
+  `meta.purged`: a node that was elected with the wrong mark would then lead at once
+  with its short log and write over entries that clients were told of, and no later
+  release can see that.
 - **The failed disk held a co-located node's data replica too.** Do not start
   the node on a new, empty data directory, under the old id or a new one: the
   empty replica counts in the elections of its range, and acknowledged records
