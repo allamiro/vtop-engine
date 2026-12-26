@@ -124,7 +124,7 @@ pub async fn start_meta_node(
     // after openraft's 500 ms default, which with the failed exchange and the
     // next tick silenced a follower past its election timeout (see
     // `DEFAULT_UNREACHABLE_BACKOFF`).
-    let network = TlsRaftNetworkFactory::new(node_id, directory, material)
+    let network = TlsRaftNetworkFactory::new(node_id, directory, material, &read_store)
         .with_unreachable_backoff(std::time::Duration::from_millis(
             timers.heartbeat_interval_ms,
         ));
@@ -134,10 +134,11 @@ pub async fn start_meta_node(
     let raft = Raft::new(node_id, Arc::new(config), network, log_store, state_machine)
         .await
         .map_err(|error| format!("start raft node {node_id}: {error}"))?;
+    let peer_handler = Arc::new(RaftPeerHandler::new(node_id, raft.clone(), &read_store));
     // The store is attached so this node can serve linearizable lease
     // reads (#223); the Raft handle alone cannot see applied state.
     let consensus = Arc::new(
-        OpenraftConsensus::new(raft.clone())
+        OpenraftConsensus::new(raft)
             .with_store(read_store)
             .with_member_probe(member_probe),
     );
@@ -147,7 +148,7 @@ pub async fn start_meta_node(
     super::election_jitter::spawn_election_jitter(&consensus, timers, jitter_seed(node_id));
     Ok(MetaNode {
         consensus,
-        peer_handler: Arc::new(RaftPeerHandler::new(raft)),
+        peer_handler,
     })
 }
 
@@ -311,7 +312,7 @@ mod tests {
         let leader = Raft::new(
             1,
             Arc::new(config),
-            TlsRaftNetworkFactory::new(1, directory, None)
+            TlsRaftNetworkFactory::new(1, directory, None, &store)
                 .with_unreachable_backoff(Duration::from_millis(timers.heartbeat_interval_ms)),
             MetaRaftLogStore::new(store.clone()),
             MetaRaftStateMachine::new(store).with_node_id(1),

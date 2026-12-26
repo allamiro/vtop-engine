@@ -528,6 +528,18 @@ What common tools give you:
 | certbot | `fullchain.pem`, not `cert.pem`. It has the intermediate CA. If the next certificate comes from another intermediate, it waits for a restart. |
 | cert-manager | `tls.crt` has the intermediate CAs, if there are any, but not the root. If the root signs directly, add `ca.crt` behind it. |
 
+### After you remove a metadata node
+
+Removing a node from the group does not end its certificate. Do this as well:
+
+1. Stop the removed node, and make sure that nothing starts it again.
+2. Delete its private key, with every copy and backup of it.
+3. If somebody else may have the key, block the way from that host to the peer
+   ports, and [change the CA](#renew-the-certificates-in-time) in the order given
+   there. VTOP reads no revocation list: a certificate is good until its end
+   date, or until its CA is gone from the `ca` files.
+4. Do not give its node number to another node.
+
 ### The Kafka gateway
 
 The gateway is a `kafka:` block in a data node's config. A leader, a

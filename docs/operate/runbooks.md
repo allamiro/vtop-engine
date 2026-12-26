@@ -1978,7 +1978,7 @@ client configuration without `peers`, or compare the `node_id` in the answer.
   `vtopctl meta change-membership --voters ...`, without the old node.
   Live-chaos scenario 03 does exactly this.
 - **The node stopped while it installed a snapshot from the leader.** A full
-  disk, a kill, a damaged snapshot, or a snapshot that needs a newer release.
+  disk, a kill, or a snapshot that needs a newer release.
   Remove the cause and start the node. On releases before v0.12.17 it could then stop
   again and again, with `breaks contiguity` or `the applied frontier is` in the
   last line: its file `meta.purged` named the end of a snapshot that was never
@@ -1987,6 +1987,49 @@ client configuration without `peers`, or compare the `node_id` in the answer.
   `meta.purged`: a node that was elected with the wrong mark would then lead at once
   with its short log and write over entries that clients were told of, and no later
   release can see that.
+- **The log says that the saved vote has the highest term there is, or that the
+  snapshot ends at the highest entry there is.** The node
+  does not start with it, and says so again after each restart. It has changed
+  nothing. Do not delete the file, and do not start the node empty under the same
+  node id. If the other voters have a leader, replace this voter as for a failed
+  disk, above. If they have none, there is no command for it: keep every metadata
+  directory as it is, and ask for help before you change anything.
+- **The node warns at its start that its term is close to the highest one.** It
+  goes on. Compare `term` of every voter in `vtopctl meta status`, and ask for
+  help while the group still has a leader. Do not delete or restore a metadata
+  directory.
+- **A voter warns that a request or an answer of another node is refused.** The
+  line contains `metadata node`, names the node it came from, and gives the
+  reason. The reason is only in the log of the node that refuses: the other one
+  sees a closed connection. The voter saved nothing of the message and goes on.
+  - *A term above the limit.* The limit goes by the clock of the voter: the
+    number of milliseconds since 1970. Compare the clocks of the voters first. If
+    the clock of the voter that warns is behind, set it. It counts at once. If
+    a clock was ahead, first stop or block the node that sends such terms, then
+    set the clock and restart that voter. If the others refuse its term
+    already, they take it once their clocks have reached it. A restart does not
+    make that shorter. Replace the voter as for a failed disk, above, if that is
+    too long.
+  - *The clocks agree, and one voter refuses all the others.* It was away while
+    their terms rose, or its directory is an older copy. Replace it as for a
+    failed disk, above.
+  - *The snapshot in it is not used, a part of a snapshot does not follow, or
+    another snapshot is being checked.* Compare the node that is named with the
+    leader in `vtopctl meta status`. If it is another node, and it does not stop
+    or become the leader, see
+    [After you remove a metadata node](../deploy/cluster-plane.md#after-you-remove-a-metadata-node).
+    If it is the leader, do not stop it for one such line: it sends the snapshot
+    again by itself. A restart of the voter that receives it, or a slow
+    connection, is enough for one. If the lines go on, read the reason in them.
+    When it says that the snapshot belongs to cluster A, not B, then A is the id
+    the leader has, and B is the id of the node that warns. Compare both with
+    `cluster_id` in the configuration of the other voters. If B is wrong, stop
+    the node that warns and correct its configuration. Only if A is wrong, stop
+    the node that is named. With any other reason, restart the leader, so that
+    another voter leads and sends its own snapshot.
+  - *Any other reason, or one node that all the others refuse.* Stop the node
+    that is named, and replace it if it belongs to the group. If it does not, see
+    [After you remove a metadata node](../deploy/cluster-plane.md#after-you-remove-a-metadata-node).
 - **The failed disk held a co-located node's data replica too.** Do not start
   the node on a new, empty data directory, under the old id or a new one: the
   empty replica counts in the elections of its range, and acknowledged records

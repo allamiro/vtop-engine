@@ -26,14 +26,19 @@ use crate::raft::convert::{
     entry_to_meta, hard_state_to_vote, membership_to_meta, meta_to_entry, meta_to_membership,
     not_after, to_meta_index, to_raft_index, vote_to_hard_state,
 };
+use crate::raft::snapshot_receiver::{self, check_snapshot, may_send, SnapshotReceiver};
+use crate::raft::store::MetaRaftStore;
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
+use crate::raft::vote_guard::{judge_append_answer, judge_committed, judge_entries, VoteGuard};
 use crate::storage::hardstate::HardState;
+use crate::storage::snapshot::last_snapshot_index;
 use crate::transport::peer::{PeerClient, PeerRpcHandler};
 use crate::transport::tls::TlsMaterial;
 use crate::transport::wire::{
     PeerAppendRequest, PeerAppendResponse, PeerInstallRequest, PeerInstallResponse,
     PeerVoteRequest, PeerVoteResponse, TransportError, TransportResult, WireLogId,
 };
+use crate::transport::PeerRefusal;
 use async_trait::async_trait;
 use openraft::error::{RPCError, RaftError, Timeout, Unreachable};
 use openraft::network::{Backoff, RPCOption, RPCTypes, RaftNetwork, RaftNetworkFactory};
@@ -41,11 +46,15 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::{EmptyNode, Raft, SnapshotMeta, StoredMembership, Vote};
+use openraft::{EmptyNode, LogId, Raft, Snapshot, SnapshotMeta, StoredMembership, Vote};
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Cursor};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 type MemRaft = Raft<MetaRaftTypeConfig>;
 
@@ -317,6 +326,10 @@ pub struct TlsRaftNetworkFactory {
     source: NodeId,
     /// Pause after an `Unreachable` peer before replication tries it again.
     unreachable_backoff: std::time::Duration,
+    /// What the votes in the answers are measured against.
+    votes: Arc<VoteGuard>,
+    /// What this node receives, for [`snapshot_receiver::free_old`].
+    snapshots: Arc<Mutex<SnapshotReceiver>>,
 }
 
 /// Cloneable TLS material (rustls private keys use `clone_key`).
@@ -345,12 +358,20 @@ impl TlsMaterialOwned {
 }
 
 impl TlsRaftNetworkFactory {
-    pub fn new(source: NodeId, directory: PeerDirectory, material: Option<TlsMaterial>) -> Self {
+    /// The votes in the answers are measured against the one `store` has saved.
+    pub fn new(
+        source: NodeId,
+        directory: PeerDirectory,
+        material: Option<TlsMaterial>,
+        store: &MetaRaftStore,
+    ) -> Self {
         Self {
             directory,
             material: material.map(|material| Arc::new(TlsMaterialOwned::from_material(material))),
             source,
             unreachable_backoff: DEFAULT_UNREACHABLE_BACKOFF,
+            votes: Arc::clone(&store.votes),
+            snapshots: Arc::clone(&store.snapshots),
         }
     }
 
@@ -437,6 +458,8 @@ impl RaftNetworkFactory<MetaRaftTypeConfig> for TlsRaftNetworkFactory {
             source: self.source,
             target,
             unreachable_backoff: self.unreachable_backoff,
+            votes: Arc::clone(&self.votes),
+            snapshots: Arc::clone(&self.snapshots),
         }
     }
 }
@@ -447,6 +470,8 @@ pub struct TlsRaftNetwork {
     source: NodeId,
     target: NodeId,
     unreachable_backoff: std::time::Duration,
+    votes: Arc<VoteGuard>,
+    snapshots: Arc<Mutex<SnapshotReceiver>>,
 }
 
 impl TlsRaftNetwork {
@@ -514,6 +539,40 @@ impl TlsRaftNetwork {
         let target = self.target;
         tokio::spawn(async move { directory.re_resolve(target).await });
         self.unreachable(error)
+    }
+
+    /// The vote in every answer is judged here first, against the vote this node
+    /// `asked` with. A refused answer counts as no answer, so openraft asks again
+    /// later, and the other peers are not affected.
+    fn judge_answer(
+        &self,
+        addr: SocketAddr,
+        asked: &HardState,
+        vote: &HardState,
+    ) -> TransportResult<()> {
+        let own = MetaNodeId(self.source);
+        self.judged(addr, self.votes.judge_answer(own, asked, vote))
+    }
+
+    /// Any other part of an answer that was judged, with the same outcome.
+    fn judged(&self, addr: SocketAddr, judged: Result<(), PeerRefusal>) -> TransportResult<()> {
+        snapshot_receiver::free_old(&self.snapshots);
+        judged.map_err(|refusal| {
+            let target = self.target;
+            // Not for an answer that can be only late: nobody has to look at the
+            // node it came from.
+            if !matches!(refusal, PeerRefusal::AnswerAboveRequest { .. }) {
+                crate::transport::warn_rate_limited(
+                    &format!("peer-answer-refused:{target}"),
+                    &format!(
+                        "metadata node {}: an answer of node {target} at {addr} is not used: \
+                         {refusal}",
+                        self.source
+                    ),
+                );
+            }
+            refusal.into()
+        })
     }
 
     /// The error openraft is given for an exchange that did not answer.
@@ -588,6 +647,12 @@ impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
                 Ok(response) => response,
                 Err(failure) => return Err(self.failed(RPCTypes::AppendEntries, failure)),
             };
+        self.judged(addr, judge_append_answer(&request, &response))
+            .map_err(|e| self.unreachable(e))?;
+        if let PeerAppendResponse::HigherVote(vote) = &response {
+            self.judge_answer(addr, &request.vote, vote)
+                .map_err(|e| self.unreachable(e))?;
+        }
         append_from_wire(response).map_err(|e| self.unreachable(e))
     }
 
@@ -603,6 +668,8 @@ impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
             Ok(response) => response,
             Err(failure) => return Err(self.failed(RPCTypes::Vote, failure)),
         };
+        self.judge_answer(addr, &request.vote, &response.vote)
+            .map_err(|e| self.unreachable(e))?;
         vote_resp_from_wire(response).map_err(|e| self.unreachable(e))
     }
 
@@ -645,6 +712,8 @@ impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
                     });
                 }
             };
+        self.judge_answer(addr, &request.vote, &response.vote)
+            .map_err(install_unreachable)?;
         install_from_wire(response).map_err(install_unreachable)
     }
 }
@@ -689,20 +758,143 @@ where
 }
 
 /// PeerRpcHandler that forwards into a live [`Raft`] handle.
+///
+/// Every message is judged here first (see [`crate::raft::vote_guard`] and
+/// [`crate::raft::snapshot_receiver`]).
 pub struct RaftPeerHandler {
+    /// This node.
+    own: MetaNodeId,
     raft: MemRaft,
+    votes: Arc<VoteGuard>,
+    cluster_id: Uuid,
+    snapshots: Arc<Mutex<SnapshotReceiver>>,
+    /// One whole snapshot is checked and installed at a time. The check reads it
+    /// into a state of its own, about as large as the file, and drops that.
+    checks: Arc<Semaphore>,
+    /// The highest term of a committed entry that openraft has named here, 0
+    /// before the first. The committed entry can have a later one by now, and
+    /// never an earlier one.
+    committed_term: AtomicU64,
 }
 
 impl RaftPeerHandler {
-    pub fn new(raft: MemRaft) -> Self {
-        Self { raft }
+    /// `raft` is node `node_id`, and `store` is the one it runs on.
+    pub fn new(node_id: NodeId, raft: MemRaft, store: &MetaRaftStore) -> Self {
+        let cluster_id = store.lock().cluster_id;
+        Self {
+            own: MetaNodeId(node_id),
+            raft,
+            votes: Arc::clone(&store.votes),
+            cluster_id,
+            snapshots: Arc::clone(&store.snapshots),
+            checks: Arc::new(Semaphore::new(1)),
+            committed_term: AtomicU64::new(0),
+        }
+    }
+
+    /// Judge the vote in an answer that this node got from another one. `asked`
+    /// is the vote in the request. [`TlsRaftNetwork`] does it by itself. A
+    /// network that is not that one has to ask here before it gives the answer to
+    /// openraft.
+    pub fn judge_answer(&self, asked: &HardState, vote: &HardState) -> Result<(), PeerRefusal> {
+        self.votes.judge_answer(self.own, asked, vote)
+    }
+
+    /// The vote this node has.
+    async fn held_vote(&self) -> TransportResult<Vote<NodeId>> {
+        self.raft
+            .with_raft_state(|state| *state.vote_ref())
+            .await
+            .map_err(|error| TransportError::Protocol(error.to_string()))
+    }
+
+    /// The vote this node has and the last entry it has committed, both of the
+    /// same moment. openraft has them in memory, so this does not wait for a lock
+    /// of the storage.
+    ///
+    /// Both only go up. So a vote that is too old now stays so, and what
+    /// contradicts the committed entry now does so later, too. An entry that is
+    /// committed between this and the message that is judged by it is not seen:
+    /// openraft has no place for a check of its own.
+    async fn vote_and_committed(&self) -> TransportResult<(Vote<NodeId>, Option<LogId<NodeId>>)> {
+        let (held, committed) = self
+            .raft
+            .with_raft_state(|state| (*state.vote_ref(), state.committed))
+            .await
+            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+        if let Some(committed) = committed {
+            let term = committed.leader_id.term;
+            self.committed_term.fetch_max(term, Ordering::Relaxed);
+        }
+        Ok((held, committed))
+    }
+
+    /// Whether a log id in a message with `vote` can contradict the committed
+    /// entry. If not, openraft gets the message at once, without a question to it
+    /// first. After a slow write the core handles what waits for it before it
+    /// looks at the election timer. A heartbeat that waits there itself keeps the
+    /// node from an election, and one behind a question does not.
+    ///
+    /// None can when the committed entry and all the log ids are of the term of
+    /// the vote, as with every leader that has committed an entry of its own.
+    /// When the committed entry is of a later term by now, this node has a later
+    /// vote as well, and openraft refuses the message for that.
+    fn can_contradict<'a>(
+        &self,
+        vote: &Vote<NodeId>,
+        mut log_ids: impl Iterator<Item = &'a LogId<NodeId>>,
+    ) -> bool {
+        let settled = self.committed_term.load(Ordering::Relaxed) == vote.leader_id().term;
+        log_ids.any(|log_id| !settled || log_id.leader_id.term != vote.leader_id().term)
+    }
+
+    /// Give openraft a snapshot that was checked.
+    ///
+    /// The check takes seconds for a large one, and it runs without a lock. The
+    /// bytes are its own meanwhile, so nothing changes them. But this node can
+    /// have taken a newer vote since, or another snapshot. So the vote is judged
+    /// again here. Then openraft, which does one thing at a time, compares it
+    /// with the one it has, and does not install a snapshot whose last log id is
+    /// not above the committed one. It compares the terms first. No leader has
+    /// an earlier entry of a later term, so a snapshot that ends at one is refused
+    /// here.
+    async fn install_checked(
+        &self,
+        vote: &HardState,
+        log_term: Option<u64>,
+        rpc_vote: Vote<NodeId>,
+        meta: SnapshotMeta<NodeId, EmptyNode>,
+        bytes: Vec<u8>,
+    ) -> TransportResult<PeerInstallResponse> {
+        let (held, committed) = self.vote_and_committed().await?;
+        // openraft tells an older leader of the newer one.
+        if may_send(&rpc_vote, &held) {
+            let log_ids = meta.last_log_id.iter().chain(meta.last_membership.log_id());
+            judge_committed(committed, log_ids)?;
+        }
+        self.votes.take_leader(self.own, vote, log_term)?;
+        let snapshot = Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(bytes)),
+        };
+        let response = self
+            .raft
+            .install_full_snapshot(rpc_vote, snapshot)
+            .await
+            .map_err(|error| TransportError::Protocol(error.to_string()))?;
+        install_to_peer(InstallSnapshotResponse {
+            vote: response.vote,
+        })
     }
 }
 
 #[async_trait]
 impl PeerRpcHandler for RaftPeerHandler {
     async fn handle_vote(&self, request: PeerVoteRequest) -> TransportResult<PeerVoteResponse> {
+        snapshot_receiver::free_old(&self.snapshots);
+        let vote = request.vote;
         let rpc = vote_req_from_wire(request)?;
+        self.votes.judge_candidate(self.own, &vote)?;
         let response = self
             .raft
             .vote(rpc)
@@ -715,7 +907,24 @@ impl PeerRpcHandler for RaftPeerHandler {
         &self,
         request: PeerAppendRequest,
     ) -> TransportResult<PeerAppendResponse> {
+        snapshot_receiver::free_old(&self.snapshots);
+        let vote = request.vote;
+        let log_ids = [request.prev_log_id, request.leader_commit];
+        let log_terms = log_ids.iter().flatten().map(|id| id.term);
+        let entry_terms = request.entries.iter().map(|entry| entry.term);
+        let log_term = log_terms.chain(entry_terms).max();
+        judge_entries(&request)?;
         let rpc = append_from_peer(request)?;
+        // Before the vote is judged: that remembers the leader, and nothing of a
+        // refused message is remembered.
+        if self.can_contradict(&rpc.vote, log_ids_in(&rpc)) {
+            let (held, committed) = self.vote_and_committed().await?;
+            // openraft tells an older leader of the newer one.
+            if may_send(&rpc.vote, &held) {
+                judge_committed(committed, log_ids_in(&rpc))?;
+            }
+        }
+        self.votes.take_leader(self.own, &vote, log_term)?;
         let response = self
             .raft
             .append_entries(rpc)
@@ -728,19 +937,66 @@ impl PeerRpcHandler for RaftPeerHandler {
         &self,
         request: PeerInstallRequest,
     ) -> TransportResult<PeerInstallResponse> {
+        snapshot_receiver::free_old(&self.snapshots);
+        let vote = request.vote;
+        let log_ids = [request.last_log_id, request.membership_log_id];
+        let log_term = log_ids.iter().flatten().map(|id| id.term).max();
         let rpc = install_from_peer(request)?;
-        let response = self
-            .raft
-            .install_snapshot(rpc)
+        self.votes.judge_leader(self.own, &vote, log_term)?;
+        let mut held = self.held_vote().await?;
+        let mut permit = None;
+        if rpc.done && may_send(&rpc.vote, &held) {
+            // Taken before the last part takes the snapshot out of the receiver,
+            // so a request that waits holds only its own part. Only the leader
+            // this node follows waits.
+            let checks = Arc::clone(&self.checks);
+            permit = Some(if rpc.vote == held {
+                let waited = checks.acquire_owned().await;
+                waited.map_err(|error| TransportError::Protocol(error.to_string()))?
+            } else {
+                let free = checks.try_acquire_owned();
+                free.map_err(|_| PeerRefusal::SnapshotLater)?
+            });
+            held = self.held_vote().await?;
+        }
+        // An older leader is told so before it sends the rest.
+        if !may_send(&rpc.vote, &held) {
+            return install_to_peer(InstallSnapshotResponse { vote: held });
+        }
+        let received =
+            snapshot_receiver::lock(&self.snapshots).receive(&held, Instant::now(), &rpc)?;
+        let Some(bytes) = received else {
+            return install_to_peer(InstallSnapshotResponse { vote: held });
+        };
+        let (cluster_id, named) = (self.cluster_id, rpc.meta.last_log_id);
+        let bound = last_snapshot_index(self.votes.clock_millis());
+        let checked = tokio::task::spawn_blocking(move || {
+            // With the permit, because the check goes on when its request is
+            // dropped.
+            check_snapshot(cluster_id, named, bound, &bytes).map(|()| (bytes, permit))
+        });
+        let (bytes, _permit) = checked.await.map_err(|error| {
+            TransportError::Protocol(format!("the check of a snapshot did not end: {error}"))
+        })??;
+        self.install_checked(&vote, log_term, rpc.vote, rpc.meta, bytes)
             .await
-            .map_err(|error| TransportError::Protocol(error.to_string()))?;
-        install_to_peer(response)
     }
 }
 
 // ---------------------------------------------------------------------------
 // Field-by-field converts (openraft ↔ wire)
 // ---------------------------------------------------------------------------
+
+/// Every log id that a request with entries names.
+fn log_ids_in(
+    rpc: &AppendEntriesRequest<MetaRaftTypeConfig>,
+) -> impl Iterator<Item = &LogId<NodeId>> {
+    let entries = rpc.entries.iter().map(|entry| &entry.log_id);
+    rpc.prev_log_id
+        .iter()
+        .chain(&rpc.leader_commit)
+        .chain(entries)
+}
 
 fn wire_log_id(log_id: Option<openraft::LogId<NodeId>>) -> Option<WireLogId> {
     log_id.map(|id| WireLogId {
@@ -771,7 +1027,8 @@ fn vote_from_wire(state: HardState) -> TransportResult<Vote<NodeId>> {
     })
 }
 
-fn vote_req_to_wire(rpc: &VoteRequest<NodeId>) -> TransportResult<PeerVoteRequest> {
+/// The request as it goes to the other node.
+pub fn vote_req_to_wire(rpc: &VoteRequest<NodeId>) -> TransportResult<PeerVoteRequest> {
     Ok(PeerVoteRequest {
         vote: vote_to_wire(&rpc.vote),
         last_log_id: wire_log_id(rpc.last_log_id),
@@ -793,7 +1050,8 @@ fn vote_resp_to_wire(response: VoteResponse<NodeId>) -> TransportResult<PeerVote
     })
 }
 
-fn vote_resp_from_wire(response: PeerVoteResponse) -> TransportResult<VoteResponse<NodeId>> {
+/// The answer as openraft takes it. The vote in it is judged before.
+pub fn vote_resp_from_wire(response: PeerVoteResponse) -> TransportResult<VoteResponse<NodeId>> {
     Ok(VoteResponse {
         vote: vote_from_wire(response.vote)?,
         vote_granted: response.vote_granted,
@@ -801,7 +1059,8 @@ fn vote_resp_from_wire(response: PeerVoteResponse) -> TransportResult<VoteRespon
     })
 }
 
-fn append_to_wire(
+/// The request as it goes to the other node.
+pub fn append_to_wire(
     rpc: &AppendEntriesRequest<MetaRaftTypeConfig>,
 ) -> TransportResult<PeerAppendRequest> {
     let mut entries = Vec::with_capacity(rpc.entries.len());
@@ -844,7 +1103,8 @@ fn append_to_peer(response: AppendEntriesResponse<NodeId>) -> TransportResult<Pe
     })
 }
 
-fn append_from_wire(
+/// The answer as openraft takes it. A vote in it is judged before.
+pub fn append_from_wire(
     response: PeerAppendResponse,
 ) -> TransportResult<AppendEntriesResponse<NodeId>> {
     Ok(match response {
@@ -859,7 +1119,8 @@ fn append_from_wire(
     })
 }
 
-fn install_to_wire(
+/// The request as it goes to the other node.
+pub fn install_to_wire(
     rpc: &InstallSnapshotRequest<MetaRaftTypeConfig>,
 ) -> TransportResult<PeerInstallRequest> {
     let last_membership = membership_to_meta(rpc.meta.last_membership.membership())
@@ -904,7 +1165,8 @@ fn install_to_peer(
     })
 }
 
-fn install_from_wire(
+/// The answer as openraft takes it. The vote in it is judged before.
+pub fn install_from_wire(
     response: PeerInstallResponse,
 ) -> TransportResult<InstallSnapshotResponse<NodeId>> {
     Ok(InstallSnapshotResponse {
@@ -918,6 +1180,615 @@ mod tests {
 
     fn endpoint(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    /// The store of a node that has never voted.
+    fn new_store() -> MetaRaftStore {
+        let sim = vtop_log::sim::SimStorage::new();
+        sim.create_dir_all(std::path::Path::new("/meta"));
+        MetaRaftStore::open_in(&sim.env(0x7e12), "/meta", uuid::Uuid::from_u128(0x7e12)).unwrap()
+    }
+
+    const CLUSTER: Uuid = Uuid::from_u128(0x7e12);
+
+    /// Node 5, which has never voted.
+    async fn new_node() -> crate::raft::MetaNode {
+        let sim = vtop_log::sim::SimStorage::new();
+        sim.create_dir_all(std::path::Path::new("/meta"));
+        crate::raft::start_meta_node(
+            &sim.env(0x7e12),
+            "/meta",
+            CLUSTER,
+            5,
+            PeerDirectory::new(),
+            None,
+            crate::raft::MetaNodeTimers::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn heartbeat(vote: HardState) -> PeerAppendRequest {
+        PeerAppendRequest {
+            vote,
+            prev_log_id: None,
+            entries: Vec::new(),
+            leader_commit: None,
+        }
+    }
+
+    /// The request with a whole snapshot that ends at entry `last` of term 6,
+    /// from node `leader` in `term`.
+    fn whole_snapshot(term: u64, leader: u64, last: u64) -> PeerInstallRequest {
+        snapshot_of_term(6, term, leader, last)
+    }
+
+    /// The same, but its last entry is of `last_term`.
+    fn snapshot_of_term(last_term: u64, term: u64, leader: u64, last: u64) -> PeerInstallRequest {
+        use crate::storage::log::{MetaLogEntry, MetaLogPayload, MetaMembership};
+        let sim = vtop_log::sim::SimStorage::new();
+        sim.create_dir_all(std::path::Path::new("/leader"));
+        let env = sim.env(0x7e13);
+        let mut storage = crate::storage::MetaStorage::open_in(&env, "/leader", CLUSTER).unwrap();
+        let membership = MetaMembership {
+            voters: vec![MetaNodeId(1), MetaNodeId(2)],
+            learners: Vec::new(),
+            joint_outgoing: None,
+        };
+        let entries: Vec<_> = (1..=last)
+            .map(|index| MetaLogEntry {
+                term: if index == last { last_term } else { 6 },
+                index,
+                payload: match index {
+                    1 => MetaLogPayload::Membership(membership.clone()),
+                    _ => MetaLogPayload::Blank,
+                },
+            })
+            .collect();
+        storage.append(&entries).unwrap();
+        storage.apply_through(last).unwrap();
+        let snapshot = storage.write_snapshot().unwrap();
+        PeerInstallRequest {
+            vote: HardState {
+                term,
+                voted_for: Some(MetaNodeId(leader)),
+                vote_committed: true,
+            },
+            last_log_id: Some(WireLogId {
+                term: last_term,
+                index: last,
+            }),
+            membership_log_id: Some(WireLogId { term: 6, index: 1 }),
+            last_membership: membership,
+            snapshot_id: snapshot.snapshot_id,
+            offset: 0,
+            data: env.storage.read(&snapshot.path).unwrap(),
+            done: true,
+        }
+    }
+
+    /// What `handle_install` does once the check of `request` is done.
+    async fn after_the_check(
+        node: &RaftPeerHandler,
+        request: &PeerInstallRequest,
+    ) -> TransportResult<PeerInstallResponse> {
+        let vote = request.vote;
+        let rpc = install_from_peer(request.clone()).unwrap();
+        node.install_checked(&vote, Some(6), rpc.vote, rpc.meta, rpc.data)
+            .await
+    }
+
+    /// The leader of a snapshot is an older one when the check is done, and what
+    /// it has contradicts what is committed here. It is told of the newer leader,
+    /// as openraft does it, and its snapshot is not taken for that of a faulty
+    /// node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_leader_is_told_of_the_newer_one_after_the_check() {
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let twenty = whole_snapshot(7, 2, 20);
+        handler.handle_install(twenty).await.unwrap();
+        applies(&node, 20).await;
+        let newer = heartbeat(HardState {
+            term: 9,
+            voted_for: Some(MetaNodeId(3)),
+            vote_committed: true,
+        });
+        handler.handle_append(newer.clone()).await.unwrap();
+
+        // Entry 10 of term 8 cannot come before the committed entry 20 of term 6.
+        let older = snapshot_of_term(8, 8, 1, 10);
+        let answer = after_the_check(handler, &older).await;
+        assert!(
+            matches!(&answer, Ok(answer) if answer.vote == newer.vote),
+            "{answer:?}"
+        );
+        let applied = node.consensus.observe().last_applied_index;
+        assert_eq!(applied, Some(20), "it is not installed");
+    }
+
+    /// A snapshot is checked without a lock. What this node took over meanwhile
+    /// counts afterwards.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_vote_or_a_snapshot_that_came_during_the_check_counts() {
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let applied = || node.consensus.observe().last_applied_index;
+        let newer = heartbeat(HardState {
+            term: 7,
+            voted_for: Some(MetaNodeId(2)),
+            vote_committed: true,
+        });
+        handler.handle_append(newer.clone()).await.unwrap();
+
+        // The sender is an older leader now: it is told so.
+        let answer = after_the_check(handler, &whole_snapshot(6, 1, 10)).await;
+        assert_eq!(answer.unwrap().vote, newer.vote);
+        // Or a second one of the same term.
+        let answer = after_the_check(handler, &whole_snapshot(7, 1, 10)).await;
+        assert!(
+            matches!(answer, Err(TransportError::PeerRefused(_))),
+            "{answer:?}"
+        );
+        assert_eq!(applied(), None, "neither is installed");
+
+        // A newer snapshot was installed meanwhile. It stays.
+        for last in [20, 10, 20] {
+            let answer = after_the_check(handler, &whole_snapshot(7, 2, last)).await;
+            assert_eq!(answer.unwrap().vote, newer.vote);
+            let mut metrics = node.consensus.raft().metrics();
+            let twenty = metrics.wait_for(|now| now.last_applied.is_some_and(|id| id.index == 19));
+            let twenty = tokio::time::timeout(std::time::Duration::from_secs(30), twenty).await;
+            assert!(
+                matches!(twenty, Ok(Ok(_))),
+                "entry 20 is number 19 in the library"
+            );
+        }
+    }
+
+    /// Wait until `node` has applied entry `index`, which is one lower in the
+    /// library.
+    async fn applies(node: &crate::raft::MetaNode, index: u64) {
+        let mut metrics = node.consensus.raft().metrics();
+        let there =
+            metrics.wait_for(|now| now.last_applied.is_some_and(|id| id.index + 1 == index));
+        let there = tokio::time::timeout(std::time::Duration::from_secs(30), there).await;
+        assert!(matches!(there, Ok(Ok(_))), "entry {index} is not applied");
+    }
+
+    /// Entries that this node has already, or has instead of others, are
+    /// ordinary. Entries and log ids that contradict what it has committed are
+    /// not, and nothing of their message is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn entries_do_not_contradict_what_is_committed() {
+        use crate::storage::log::{MetaLogEntry, MetaLogPayload, MetaMembership};
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let at = |term, index| Some(WireLogId { term, index });
+        let entry = |term, index| MetaLogEntry {
+            term,
+            index,
+            payload: match index {
+                1 => MetaLogPayload::Membership(MetaMembership {
+                    voters: vec![MetaNodeId(1), MetaNodeId(2)],
+                    learners: Vec::new(),
+                    joint_outgoing: None,
+                }),
+                _ => MetaLogPayload::Blank,
+            },
+        };
+        let append = |leader: (u64, u64), prev_log_id, entries, leader_commit| PeerAppendRequest {
+            vote: HardState {
+                term: leader.0,
+                voted_for: Some(MetaNodeId(leader.1)),
+                vote_committed: true,
+            },
+            prev_log_id,
+            entries,
+            leader_commit,
+        };
+        let of_six = |indexes: std::ops::RangeInclusive<u64>| -> Vec<_> {
+            indexes.map(|index| entry(6, index)).collect()
+        };
+        let first = append((6, 1), None, of_six(1..=10), at(6, 10));
+        let answer = handler.handle_append(first.clone()).await;
+        assert_eq!(answer.unwrap(), PeerAppendResponse::Success);
+        applies(&node, 10).await;
+
+        for ordinary in [
+            // The answer was lost, or the leader looks for the last entry that
+            // both have.
+            first,
+            append((6, 1), at(6, 4), of_six(5..=12), at(6, 10)),
+            append((6, 1), at(6, 3), Vec::new(), at(6, 3)),
+            // A new leader does not have the two that are not committed.
+            append((7, 2), at(6, 8), of_six(9..=10), at(6, 9)),
+            append((7, 2), at(6, 10), vec![entry(7, 11)], at(6, 10)),
+        ] {
+            let answer = handler.handle_append(ordinary.clone()).await;
+            assert!(
+                matches!(answer, Ok(PeerAppendResponse::Success)),
+                "{ordinary:?}: {answer:?}"
+            );
+        }
+        // An older leader does not know the new one yet.
+        let older = append((6, 1), at(6, 12), of_six(13..=13), at(6, 10));
+        let answer = handler.handle_append(older).await;
+        assert!(
+            matches!(&answer, Ok(PeerAppendResponse::HigherVote(vote)) if vote.term == 7),
+            "{answer:?}"
+        );
+
+        for contradicts in [
+            append((9, 3), at(8, 3), Vec::new(), at(8, 3)),
+            append((9, 3), at(8, 10), Vec::new(), None),
+            append((9, 3), None, Vec::new(), at(8, 3)),
+            append((9, 3), at(6, 9), vec![entry(8, 10)], None),
+            // Entry 11 would come after entry 10 of a later term.
+            append((9, 3), at(5, 10), vec![entry(5, 11)], None),
+            append(
+                (9, 3),
+                None,
+                (1..=11).map(|index| entry(5, index)).collect(),
+                None,
+            ),
+            append((9, 3), at(6, 9), Vec::new(), at(5, 10)),
+        ] {
+            let answer = handler.handle_append(contradicts.clone()).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(TransportError::PeerRefused(
+                        PeerRefusal::LogAgainstCommitted { .. }
+                    ))
+                ),
+                "{contradicts:?}: {answer:?}"
+            );
+        }
+        for apart in [
+            append((9, 3), None, vec![entry(8, 1_000)], None),
+            append((9, 3), at(6, 10), vec![entry(9, 12)], None),
+        ] {
+            let answer = handler.handle_append(apart.clone()).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(TransportError::PeerRefused(
+                        PeerRefusal::EntriesDoNotFollow { .. }
+                    ))
+                ),
+                "{apart:?}: {answer:?}"
+            );
+        }
+        // The leader of term 7 goes on, so the vote of term 9 was not taken.
+        let next = append((7, 2), at(7, 11), vec![entry(7, 12)], at(7, 12));
+        let answer = handler.handle_append(next).await;
+        assert_eq!(answer.unwrap(), PeerAppendResponse::Success);
+        applies(&node, 12).await;
+
+        // The leader of term 9 is there now, and the one of term 8 does not know
+        // it. What it has instead of entries 11 and 12 was never committed. It is
+        // told of the newer one.
+        let newer = append((9, 3), None, Vec::new(), None);
+        let answer = handler.handle_append(newer).await;
+        assert_eq!(answer.unwrap(), PeerAppendResponse::Success);
+        let older = append((8, 1), at(6, 10), vec![entry(8, 11)], at(6, 10));
+        let answer = handler.handle_append(older).await;
+        assert!(
+            matches!(&answer, Ok(PeerAppendResponse::HigherVote(vote)) if vote.term == 9),
+            "{answer:?}"
+        );
+    }
+
+    /// A heartbeat of a settled leader is in the queue of openraft at once, and
+    /// not a question before it. The question of the test comes to that queue
+    /// right behind, so its answer shows what was in front of it.
+    ///
+    /// On one thread: with more, the core can answer a question while the append
+    /// that asks it is still being polled, and then the order is another one.
+    #[tokio::test]
+    async fn openraft_gets_what_a_settled_leader_sends_without_a_question_first() {
+        use crate::storage::log::{MetaLogEntry, MetaLogPayload};
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let whole = whole_snapshot(6, 1, 10);
+        handler.handle_install(whole.clone()).await.unwrap();
+        let mut before = 6;
+        for (term, index, settled) in [
+            // Nothing is known of the committed entry yet.
+            (6, 11, false),
+            (6, 12, true),
+            (6, 13, true),
+            // The next leader has not committed an entry of its own.
+            (7, 14, false),
+            (7, 15, false),
+            (7, 16, true),
+        ] {
+            let request = PeerAppendRequest {
+                vote: HardState { term, ..whole.vote },
+                prev_log_id: Some(WireLogId {
+                    term: before,
+                    index: index - 1,
+                }),
+                entries: vec![MetaLogEntry {
+                    term,
+                    index,
+                    payload: MetaLogPayload::Blank,
+                }],
+                leader_commit: Some(WireLogId { term, index }),
+            };
+            before = term;
+            let (answer, seen) = tokio::join!(
+                handler.handle_append(request),
+                handler.raft.with_raft_state(|state| state.committed),
+            );
+            assert_eq!(answer.unwrap(), PeerAppendResponse::Success);
+            let seen = to_meta_index(seen.unwrap().unwrap().index);
+            let expected = if settled { index } else { index - 1 };
+            assert_eq!(seen, expected, "entry {index} of term {term}");
+        }
+    }
+
+    /// The library compares log ids by their terms first. So a snapshot of a
+    /// later term that ends at an earlier entry is a newer one for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_snapshot_does_not_go_back_behind_what_is_committed() {
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let twenty = whole_snapshot(7, 2, 20);
+        handler.handle_install(twenty.clone()).await.unwrap();
+        applies(&node, 20).await;
+        for last in [10, 20] {
+            let answer = handler
+                .handle_install(snapshot_of_term(8, 9, 3, last))
+                .await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(TransportError::PeerRefused(
+                        PeerRefusal::LogAgainstCommitted { .. }
+                    ))
+                ),
+                "entry {last}: {answer:?}"
+            );
+        }
+        // The leader sends the same one again, or an older one: both are
+        // answered, and the state stays.
+        for again in [twenty.clone(), whole_snapshot(7, 2, 10)] {
+            let answer = handler.handle_install(again).await;
+            assert_eq!(answer.unwrap().vote, twenty.vote);
+        }
+        applies(&node, 20).await;
+        // A newer one is installed, unless the members in it are of an entry that
+        // cannot be.
+        let newer = snapshot_of_term(8, 9, 3, 30);
+        let members = PeerInstallRequest {
+            membership_log_id: Some(WireLogId { term: 8, index: 1 }),
+            ..newer.clone()
+        };
+        let answer = handler.handle_install(members).await;
+        assert!(
+            matches!(
+                answer,
+                Err(TransportError::PeerRefused(
+                    PeerRefusal::LogAgainstCommitted { .. }
+                ))
+            ),
+            "{answer:?}"
+        );
+        let answer = handler.handle_install(newer.clone()).await;
+        assert_eq!(answer.unwrap().vote, newer.vote);
+        applies(&node, 30).await;
+    }
+
+    /// The last entry a snapshot may end at goes by the clock of the node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_takes_no_snapshot_that_ends_above_its_bound() {
+        use crate::storage::snapshot::{decode_snapshot_file, encode_snapshot_file};
+        const HOUR: u64 = 60 * 60 * 1_000;
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let whole = whole_snapshot(6, 1, 10);
+        let (file, state) =
+            decode_snapshot_file(std::path::Path::new("whole"), CLUSTER, &whole.data).unwrap();
+        let last = last_snapshot_index(handler.votes.clock_millis() + HOUR);
+        let data = encode_snapshot_file(
+            CLUSTER,
+            last,
+            file.last_term,
+            &file.membership,
+            &file.snapshot_id,
+            &state,
+            file.membership_log_id,
+        )
+        .unwrap();
+        let far = PeerInstallRequest {
+            last_log_id: Some(WireLogId {
+                term: file.last_term,
+                index: last,
+            }),
+            data,
+            ..whole.clone()
+        };
+        let answer = handler.handle_install(far).await;
+        assert!(
+            matches!(
+                &answer,
+                Err(TransportError::PeerRefused(PeerRefusal::Snapshot(why)))
+                    if why.contains("a node takes one up to")
+            ),
+            "{answer:?}"
+        );
+        handler.handle_install(whole).await.unwrap();
+        applies(&node, 10).await;
+    }
+
+    /// The next snapshot is not checked before this one is installed: both would
+    /// be in memory. The storage is held here, so the install does not end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_snapshot_keeps_its_place_until_it_is_installed() {
+        use crate::raft::{MetaRaftLogStore, MetaRaftStateMachine};
+        use std::sync::mpsc;
+        let step = std::time::Duration::from_millis(200);
+        let store = new_store();
+        let raft = Raft::new(
+            5,
+            Arc::new(openraft::Config::default().validate().unwrap()),
+            TlsRaftNetworkFactory::new(5, PeerDirectory::new(), None, &store),
+            MetaRaftLogStore::new(store.clone()),
+            MetaRaftStateMachine::new(store.clone()),
+        )
+        .await
+        .unwrap();
+        let handler = Arc::new(RaftPeerHandler::new(5, raft, &store));
+        let whole = whole_snapshot(6, 1, 10);
+        // The vote is saved before the storage is held.
+        handler.handle_append(heartbeat(whole.vote)).await.unwrap();
+
+        let (held, holds) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            store.with_storage(|_| {
+                held.send(()).unwrap();
+                finished
+                    .recv_timeout(std::time::Duration::from_secs(60))
+                    .is_ok()
+            })
+        });
+        holds.recv().unwrap();
+        let install = tokio::spawn({
+            let (handler, whole) = (Arc::clone(&handler), whole.clone());
+            async move { handler.handle_install(whole).await }
+        });
+        while handler.checks.available_permits() > 0 {
+            assert!(!install.is_finished(), "it was not checked");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        // The raft core answers until it has the snapshot. Then it waits for the
+        // storage as well.
+        while tokio::time::timeout(step, handler.held_vote())
+            .await
+            .is_ok()
+        {
+            assert!(!install.is_finished(), "it did not wait for the storage");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let free = handler.checks.available_permits();
+        let _ = finish.send(());
+        assert!(holder.join().unwrap(), "the storage was held to the end");
+        assert_eq!(free, 0, "another snapshot could be checked");
+        assert_eq!(install.await.unwrap().unwrap().vote, whole.vote);
+        assert_eq!(handler.checks.available_permits(), 1);
+    }
+
+    /// `request` with this part of its data.
+    fn part_of(
+        request: &PeerInstallRequest,
+        range: std::ops::Range<usize>,
+        done: bool,
+    ) -> PeerInstallRequest {
+        PeerInstallRequest {
+            offset: range.start as u64,
+            data: request.data[range].to_vec(),
+            done,
+            ..request.clone()
+        }
+    }
+
+    /// A last part that waits for its check has not taken the snapshot out of
+    /// the receiver yet. Only the leader waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_snapshot_is_checked_at_a_time() {
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let whole = whole_snapshot(6, 1, 10);
+        handler.handle_append(heartbeat(whole.vote)).await.unwrap();
+        let running = Arc::clone(&handler.checks).acquire_owned().await.unwrap();
+        // Parts that are not the last one do not wait.
+        let first = part_of(&whole, 0..50, false);
+        handler.handle_install(first).await.unwrap();
+        let end = whole.data.len();
+        let mut last = handler.handle_install(part_of(&whole, 50..end, true));
+        // The raft core answers in order. So `last` has its answers before these,
+        // and has come as far as it can.
+        for _ in 0..4 {
+            tokio::select! {
+                biased;
+                answer = &mut last => panic!("it did not wait: {answer:?}"),
+                held = handler.held_vote() => assert!(held.is_ok()),
+            }
+        }
+        // The first part is still here: this one goes on after it.
+        let next = part_of(&whole, 50..60, false);
+        handler.handle_install(next).await.unwrap();
+        // The leader of a later term does not wait. It comes again.
+        let later = whole_snapshot(7, 2, 10);
+        let answer = handler.handle_install(later.clone()).await;
+        assert!(
+            matches!(
+                answer,
+                Err(TransportError::PeerRefused(PeerRefusal::SnapshotLater))
+            ),
+            "{answer:?}"
+        );
+        drop(running);
+        assert_eq!(last.await.unwrap().vote, whole.vote);
+        assert_eq!(handler.checks.available_permits(), 1);
+        let answer = handler.handle_install(later.clone()).await;
+        assert_eq!(answer.unwrap().vote, later.vote);
+    }
+
+    /// A transfer that nobody finishes is freed by the next message, whatever it
+    /// is. The leader gets answers only.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_message_frees_an_old_transfer() {
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let whole = whole_snapshot(6, 1, 10);
+        let old = install_from_peer(part_of(&whole, 0..50, false)).unwrap();
+        let long_ago = Instant::now() - snapshot_receiver::PATIENCE;
+        let begin = |snapshots: &Mutex<SnapshotReceiver>| {
+            let mut snapshots = snapshot_receiver::lock(snapshots);
+            assert_eq!(snapshots.receive(&old.vote, long_ago, &old), Ok(None));
+            assert_eq!(snapshots.count(), 1);
+        };
+        let count =
+            |snapshots: &Mutex<SnapshotReceiver>| snapshot_receiver::lock(snapshots).count();
+
+        begin(&handler.snapshots);
+        let vote = PeerVoteRequest {
+            vote: HardState {
+                term: 5,
+                voted_for: Some(MetaNodeId(1)),
+                vote_committed: false,
+            },
+            last_log_id: None,
+        };
+        handler.handle_vote(vote).await.unwrap();
+        assert_eq!(count(&handler.snapshots), 0, "a vote");
+
+        begin(&handler.snapshots);
+        handler.handle_append(heartbeat(whole.vote)).await.unwrap();
+        assert_eq!(count(&handler.snapshots), 0, "a heartbeat");
+
+        begin(&handler.snapshots);
+        let second = part_of(&whole, 50..60, false);
+        assert!(handler.handle_install(second).await.is_err(), "too late");
+        assert_eq!(count(&handler.snapshots), 0, "a part");
+
+        let store = new_store();
+        let mut network = TlsRaftNetworkFactory::new(5, PeerDirectory::new(), None, &store);
+        let client = network.new_client(1, &EmptyNode {}).await;
+        begin(&store.snapshots);
+        let asked = HardState {
+            term: 1,
+            voted_for: Some(MetaNodeId(5)),
+            vote_committed: false,
+        };
+        client
+            .judge_answer(endpoint(1), &asked, &whole.vote)
+            .unwrap();
+        assert_eq!(count(&store.snapshots), 0, "an answer");
     }
 
     /// A member configured before it exists is a member that is not there
@@ -1125,7 +1996,7 @@ mod tests {
                 },
             );
         }
-        let probe = TlsRaftNetworkFactory::new(1, directory, None).member_probe();
+        let probe = TlsRaftNetworkFactory::new(1, directory, None, &new_store()).member_probe();
         assert_eq!(
             probe.ask(MetaNodeId(2)).await,
             MemberVersion::Reported {
@@ -1162,6 +2033,210 @@ mod tests {
             _: PeerInstallRequest,
         ) -> TransportResult<PeerInstallResponse> {
             std::future::pending().await
+        }
+    }
+
+    /// A peer that answers with what the test says.
+    struct Answers(Mutex<PeerAppendResponse>);
+
+    impl Answers {
+        fn set(&self, answer: &PeerAppendResponse) {
+            *self.0.lock().unwrap() = answer.clone();
+        }
+
+        fn vote(&self) -> HardState {
+            match &*self.0.lock().unwrap() {
+                PeerAppendResponse::HigherVote(vote) => *vote,
+                other => panic!("no vote in {other:?}"),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PeerRpcHandler for Answers {
+        async fn handle_vote(&self, _: PeerVoteRequest) -> TransportResult<PeerVoteResponse> {
+            Ok(PeerVoteResponse {
+                vote: self.vote(),
+                vote_granted: false,
+                last_log_id: None,
+            })
+        }
+        async fn handle_append(&self, _: PeerAppendRequest) -> TransportResult<PeerAppendResponse> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn handle_install(
+            &self,
+            _: PeerInstallRequest,
+        ) -> TransportResult<PeerInstallResponse> {
+            Ok(PeerInstallResponse { vote: self.vote() })
+        }
+    }
+
+    /// Node 1 leads term 5 and gets answers of node 2. One that cannot be right
+    /// counts as no answer, to each of the three requests. openraft then asks
+    /// again after a short pause.
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_right_is_no_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory = PeerDirectory::new();
+        directory.insert(
+            2,
+            PeerEndpoint {
+                addr: listener.local_addr().unwrap(),
+                server_name: "localhost".to_owned(),
+            },
+        );
+        let node = Arc::new(Answers(Mutex::new(PeerAppendResponse::Success)));
+        let server = crate::transport::peer::PeerServer::plaintext(MetaNodeId(2), node.clone());
+        let task = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+        let store = new_store();
+        store.votes.saved(&HardState {
+            term: 5,
+            voted_for: Some(MetaNodeId(1)),
+            vote_committed: true,
+        });
+        let mut network = TlsRaftNetworkFactory::new(1, directory, None, &store)
+            .new_client(2, &EmptyNode {})
+            .await;
+        let option = || RPCOption::new(std::time::Duration::from_secs(10));
+        let partly =
+            |term, index| PeerAppendResponse::PartialSuccess(Some(WireLogId { term, index }));
+        let has = |term, node, vote_committed| {
+            PeerAppendResponse::HigherVote(HardState {
+                term,
+                voted_for: Some(MetaNodeId(node)),
+                vote_committed,
+            })
+        };
+
+        // The entry before is number 4 in the files.
+        let entries = || -> AppendEntriesRequest<MetaRaftTypeConfig> {
+            AppendEntriesRequest {
+                vote: Vote::new_committed(5, 1),
+                prev_log_id: Some(crate::raft::convert::raft_log_id(4, 3)),
+                entries: Vec::new(),
+                leader_commit: None,
+            }
+        };
+        let candidate = || -> VoteRequest<NodeId> {
+            VoteRequest {
+                vote: Vote::new(5, 1),
+                last_log_id: None,
+            }
+        };
+        let snapshot = || -> InstallSnapshotRequest<MetaRaftTypeConfig> {
+            InstallSnapshotRequest {
+                vote: Vote::new_committed(5, 1),
+                meta: SnapshotMeta::default(),
+                offset: 0,
+                data: Vec::new(),
+                done: true,
+            }
+        };
+
+        for (answer, fits) in [
+            (PeerAppendResponse::Success, true),
+            (PeerAppendResponse::Conflict, true),
+            (partly(4, 4), true),
+            (has(6, 3, false), true),
+            (partly(5, 3), false),
+            (has(5, 3, false), false),
+            (has(6, 1, false), false),
+            (has(6, 1, true), false),
+            (has(u64::MAX, 3, false), false),
+        ] {
+            node.set(&answer);
+            let outcome = network.append_entries(entries(), option()).await;
+            match (&outcome, fits) {
+                (Ok(_), true) | (Err(RPCError::Unreachable(_)), false) => {}
+                _ => panic!("entries, {answer:?}: {outcome:?}"),
+            }
+        }
+
+        // The vote of the request is not refused, and neither is a later one of
+        // another node. As a leader this node has no use for an answer to the
+        // candidate it was.
+        for (answer, fits_candidate, fits) in [
+            (has(5, 1, false), true, true),
+            (has(5, 1, true), false, true),
+            (has(6, 3, false), true, true),
+            (has(6, 1, false), false, false),
+            (has(6, 1, true), false, false),
+            (has(u64::MAX, 3, false), false, false),
+        ] {
+            node.set(&answer);
+            let outcome = network.vote(candidate(), option()).await;
+            match (&outcome, fits_candidate) {
+                (Ok(_), true) | (Err(RPCError::Unreachable(_)), false) => {}
+                _ => panic!("a vote, {answer:?}: {outcome:?}"),
+            }
+            let outcome = network.install_snapshot(snapshot(), option()).await;
+            match (&outcome, fits) {
+                (Ok(_), true) | (Err(RPCError::Unreachable(_)), false) => {}
+                _ => panic!("a snapshot, {answer:?}: {outcome:?}"),
+            }
+        }
+
+        // The election is over, so openraft ignores this one and stays at term 5.
+        // But the vote of term 7 is remembered now, and term 6 is below it.
+        node.set(&has(7, 3, true));
+        network.vote(candidate(), option()).await.unwrap();
+        for vote_committed in [false, true] {
+            node.set(&has(6, 1, vote_committed));
+            let outcome = network.append_entries(entries(), option()).await;
+            assert!(
+                matches!(outcome, Err(RPCError::Unreachable(_))),
+                "entries: {outcome:?}"
+            );
+            let outcome = network.vote(candidate(), option()).await;
+            assert!(
+                matches!(outcome, Err(RPCError::Unreachable(_))),
+                "a vote: {outcome:?}"
+            );
+            let outcome = network.install_snapshot(snapshot(), option()).await;
+            assert!(
+                matches!(outcome, Err(RPCError::Unreachable(_))),
+                "a snapshot: {outcome:?}"
+            );
+        }
+        task.abort();
+    }
+
+    /// A warning has its own key for each node, and is written once in ten seconds
+    /// for one. So a second one right after it shows whether there was a first.
+    /// The numbers of the nodes here are in no other test.
+    #[tokio::test]
+    async fn only_an_answer_that_is_not_late_is_warned_about() {
+        let store = new_store();
+        let vote = |term| HardState {
+            term,
+            voted_for: Some(MetaNodeId(1)),
+            vote_committed: false,
+        };
+        // This node asked in term 5, and has voted for itself again since.
+        store.votes.saved(&vote(6));
+        let mut network = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None, &store);
+        for (target, answer, is_late) in [(7_601, vote(6), true), (7_602, vote(7), false)] {
+            let client = network.new_client(target, &EmptyNode {}).await;
+            let judged = client.judge_answer(endpoint(1), &vote(5), &answer);
+            let unwarned = crate::transport::warn_rate_limited(
+                &format!("peer-answer-refused:{target}"),
+                "a test asks whether there was a warning",
+            );
+            match (&judged, is_late) {
+                (
+                    Err(TransportError::PeerRefused(PeerRefusal::AnswerAboveRequest { .. })),
+                    true,
+                )
+                | (Err(TransportError::PeerRefused(PeerRefusal::NamesThisNode { .. })), false) => {}
+                _ => panic!("node {target}: {judged:?}"),
+            }
+            assert_eq!(
+                unwarned, is_late,
+                "whether nothing warned about node {target}"
+            );
         }
     }
 
@@ -1204,7 +2279,7 @@ mod tests {
                 },
             );
         }
-        let mut factory = TlsRaftNetworkFactory::new(1, directory, None);
+        let mut factory = TlsRaftNetworkFactory::new(1, directory, None, &new_store());
         let deadline = std::time::Duration::from_millis(60);
 
         let mut slow = factory.new_client(2, &EmptyNode {}).await;
@@ -1291,7 +2366,7 @@ mod tests {
         let heartbeat = std::time::Duration::from_millis(timers.heartbeat_interval_ms);
         let election_min = std::time::Duration::from_millis(timers.election_timeout_min_ms);
 
-        let default_pause = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None)
+        let default_pause = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None, &new_store())
             .new_client(2, &EmptyNode {})
             .await
             .backoff()
@@ -1304,7 +2379,7 @@ mod tests {
         // A value distinct from the default, so this proves the setting is
         // what the network hands openraft (review of #991).
         let chosen = std::time::Duration::from_millis(25);
-        let chosen_pause = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None)
+        let chosen_pause = TlsRaftNetworkFactory::new(1, PeerDirectory::new(), None, &new_store())
             .with_unreachable_backoff(chosen)
             .new_client(2, &EmptyNode {})
             .await
