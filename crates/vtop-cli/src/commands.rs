@@ -563,9 +563,11 @@ pub async fn dispatch(cli: Cli) -> i32 {
     let code = match Box::pin(run_command(&cli)).await {
         Ok(()) => 0,
         Err(e) => {
-            // Errors are reported on stderr without leaking secrets.
-            tracing::error!(error = %e, "command failed");
-            eprintln!("error: {e}");
+            // Errors are reported on stderr without leaking secrets: one can
+            // quote what a store or a tool answered.
+            let error = crate::batch_list::redact_error(&e.to_string());
+            tracing::error!(%error, "command failed");
+            eprintln!("error: {error}");
             1
         }
     };

@@ -1454,15 +1454,16 @@ Short procedures now; expand into a full ops runbook before go-live.
   too: the state does not take a batch out of the way.
 - **A batch whose check got no answer:** if the store refuses or does not answer the
   request that verifies the object or manifest, the batch does not become `FAILED`.
-  Its row stays `MANIFEST_UPLOADED`, without an error. The ERROR line is then
-  `process cycle error`, not `batch failed`. It has the first such error of a pass and
-  does not name the batch. The range is handed back and read again all the same, and
-  the next recovery settles the row.
+  Its row stays `MANIFEST_UPLOADED`, without an error. The ERROR line is then `batch
+  ended in an error before it was VERIFIED`, not `batch failed`. It has the batch id,
+  the source, the range and the reason. The range is handed back and read again all the
+  same, and the next recovery settles the row.
 - **A batch that fails again and again:** its ERROR line says why, `batch failed` or
-  `process cycle error`. Remove that cause. There is no way to skip a batch: nothing
-  above its range is committed for the same file, spool or Kafka partition, and the
-  source has to keep the range. If the source cannot give it back, the log says `it
-  will not be re-read` and `vtopctl audit-coverage` reports the range.
+  `batch ended in an error before it was VERIFIED`. Remove that cause. There is no way
+  to skip a batch: nothing above its range is committed for the same file, spool or
+  Kafka partition, and the source has to keep the range. If the source cannot give it
+  back, the log says `it will not be re-read` and `vtopctl audit-coverage` reports the
+  range.
 - **Another ledger backend:** a new ledger is empty, and files and spools are read
   again from byte 0. What it costs and the steps are in §6.4.
 - **Prune the PostgreSQL ledger:** run `vtopctl prune-ledger --older-than-days N`
