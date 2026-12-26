@@ -14,6 +14,11 @@
 //!   that every line written then is unread at the rename;
 //! - the engine is not running at the rename: the lines are not archived, and
 //!   both `run` and `process-once` say so;
+//! - a new file that a pattern matches is given the inode number of an archived
+//!   one that was deleted, and starts with the same lines: it is not that one
+//!   renamed, and is archived from its start;
+//! - a ledger of v0.10.x or v0.11.x, whose rows have no digest of what was read,
+//!   and a file whose times say that it was made after that;
 //! - with `--features failpoints`, the engine is killed while it archives the
 //!   rest of the renamed file, before and after the ledger has a row for it.
 #![cfg(unix)]
@@ -248,10 +253,107 @@ upload:
         found
     }
 
-    /// The committed ranges of the file with `inode`, sorted. Every row of it
-    /// must name the path it was listed under.
+    /// The committed ranges of the file with `inode`, sorted. Every row must
+    /// name the path it was listed under.
     fn committed(&self, inode: u64) -> Vec<(u64, u64)> {
-        let rows = block_on(async {
+        let rows = self.rows();
+        for (path, ..) in &rows {
+            assert_eq!(*path, self.input, "the path of a row: {rows:?}");
+        }
+        let of_it = rows.into_iter().filter(|(_, of, _)| *of == inode);
+        of_it.map(|(_, _, range)| range).collect()
+    }
+
+    /// The committed ranges archived under `path`, sorted.
+    fn committed_as(&self, path: &Path) -> Vec<(u64, u64)> {
+        let of_it = self.rows().into_iter().filter(|(of, ..)| of == path);
+        of_it.map(|(_, _, range)| range).collect()
+    }
+
+    /// Every row is of a file with this inode number.
+    fn archived_with_inode(&self, inode: u64) {
+        self.change_markers(
+            |column| format!("json_set({column}, '$.inode', {inode})"),
+            |column| format!("jsonb_set({column}::jsonb, '{{inode}}', '{inode}')::text"),
+            "",
+        );
+    }
+
+    /// The rows are as v0.11.x wrote them, of a file with this inode number whose
+    /// ctime was `seen`, and the batch of the last one failed.
+    fn left_by_v0_11(&self, inode: u64, seen: &str) {
+        self.change_markers(
+            |column| {
+                format!(
+                    "json_remove(json_set({column}, '$.inode', {inode}, '$.ctime', '{seen}'), \
+                     '$.prefix_digest')"
+                )
+            },
+            |column| {
+                format!(
+                    "(jsonb_set(jsonb_set({column}::jsonb, '{{inode}}', '{inode}'), '{{ctime}}', \
+                     '\"{seen}\"') - 'prefix_digest')::text"
+                )
+            },
+            "UPDATE batches SET state = 'replay_required' \
+             WHERE created_at = (SELECT MAX(created_at) FROM batches);",
+        );
+        for row in self.batches() {
+            for marker in [&row.progress_start, &row.progress_end] {
+                assert_eq!(marker.ctime(), Some(seen), "{row:?}");
+                assert_eq!(marker.prefix_digest(), None, "{row:?}");
+            }
+        }
+    }
+
+    /// Set the two markers of every row to what the ledger's own expression makes
+    /// of them, and run `then`.
+    fn change_markers(
+        &self,
+        sqlite: impl Fn(&str) -> String,
+        postgres: impl Fn(&str) -> String,
+        then: &str,
+    ) {
+        let update = |to: &dyn Fn(&str) -> String| {
+            let (start, end) = ("progress_start_json", "progress_end_json");
+            let (new_start, new_end) = (to(start), to(end));
+            format!("UPDATE batches SET {start} = {new_start}, {end} = {new_end}; {then}")
+        };
+        // `execute_raw` takes literals; a test process is short.
+        let run = |sql: String| -> &'static str { Box::leak(sql.into_boxed_str()) };
+        block_on(async {
+            match &self.ledger {
+                Ledger::Sqlite(path) => {
+                    SqliteStateStore::connect(&format!("sqlite://{}", path.display()))
+                        .await
+                        .unwrap()
+                        .execute_raw(run(update(&sqlite)))
+                        .await
+                        .unwrap();
+                }
+                #[cfg(feature = "postgres")]
+                Ledger::Postgres(url) => {
+                    // A trigger refuses a change of committed rows.
+                    vtop_state::PgStateStore::connect(url)
+                        .await
+                        .unwrap()
+                        .execute_raw(run(format!(
+                            "ALTER TABLE batches DISABLE TRIGGER USER; {} \
+                             ALTER TABLE batches ENABLE TRIGGER USER",
+                            update(&postgres)
+                        )))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+        // Only the ledger that is built in has a use for its own.
+        let _ = &postgres;
+    }
+
+    /// Every row.
+    fn batches(&self) -> Vec<vtop_state::BatchRecord> {
+        block_on(async {
             let store: Arc<dyn StateStore> = match &self.ledger {
                 Ledger::Sqlite(path) => Arc::new(
                     SqliteStateStore::connect(&format!("sqlite://{}", path.display()))
@@ -264,9 +366,20 @@ upload:
                 }
             };
             store.list_batches().await.unwrap()
-        });
-        let mut ranges = Vec::new();
-        for row in rows {
+        })
+    }
+
+    /// How many rows are of batches that failed and are still to be archived.
+    fn open_rows(&self) -> usize {
+        let is_open = |state| matches!(state, BatchState::Failed | BatchState::ReplayRequired);
+        let rows = self.batches();
+        rows.iter().filter(|row| is_open(row.state)).count()
+    }
+
+    /// The path, the inode and the range of every committed row, sorted.
+    fn rows(&self) -> Vec<(PathBuf, u64, (u64, u64))> {
+        let mut committed = Vec::new();
+        for row in self.batches() {
             let ProgressMarker::File {
                 path,
                 inode: Some(of),
@@ -279,13 +392,12 @@ upload:
             let ProgressMarker::File { end_byte, .. } = &row.progress_end else {
                 panic!("a file row without a file marker: {row:?}");
             };
-            assert_eq!(Path::new(path), self.input, "the path of a row: {row:?}");
-            if *of == inode && row.state == BatchState::SourceCommitted {
-                ranges.push((*start_byte, *end_byte));
+            if row.state == BatchState::SourceCommitted {
+                committed.push((PathBuf::from(path), *of, (*start_byte, *end_byte)));
             }
         }
-        ranges.sort_unstable();
-        ranges
+        committed.sort_unstable();
+        committed
     }
 }
 
@@ -541,6 +653,129 @@ fn a_start_says_what_a_file_renamed_while_stopped_still_holds(kind: LedgerKind) 
     }
 }
 
+/// The archived file is deleted while no engine runs, and the next new file
+/// gets its inode number and starts with all that it held. It was taken for the
+/// archived file renamed: no row of the new one covered those bytes, and
+/// nothing said so. With `delete_after_commit` no file is recognised, and it
+/// was archived from its start before too.
+///
+/// The new file is a real one, made after the old one was deleted. Which number
+/// it gets is up to the filesystem and to what else creates files meanwhile, so
+/// the old one's row is given that number.
+fn a_new_file_with_the_inode_of_a_deleted_one_is_archived_from_its_start(kind: LedgerKind) {
+    for whole_file in [false, true] {
+        for (delete, lines) in [(false, 3), (false, READ), (true, 3)] {
+            let name = format!("reused_{lines}_{delete}");
+            let Some(lab) = Lab::new(kind, &name, whole_file) else {
+                return;
+            };
+            if delete {
+                let config = std::fs::read_to_string(&lab.config).unwrap();
+                let key = format!("    whole_file: {whole_file}\n");
+                let with = format!("{key}    delete_after_commit: true\n");
+                let now = config.replace(&key, &with);
+                assert_ne!(now, config);
+                std::fs::write(&lab.config, now).unwrap();
+            }
+            write_lines(&lab.input, 0, lines);
+            lab.process_once();
+            assert_eq!(missing(&lab.archived(), lines), 0, "the control");
+
+            // Still there with the delete on too: its quiet period is not over.
+            std::fs::remove_file(&lab.input).unwrap();
+            write_lines(&lab.listed, 0, lines + 5);
+            let new = std::fs::metadata(&lab.listed).unwrap();
+            lab.archived_with_inode(new.ino());
+            assert!(!lab.committed(new.ino()).is_empty(), "the control");
+            let out = lab.process_once();
+
+            let case = format!("whole_file {whole_file}, {name}:\n{}", said(&out));
+            let ranges = lab.committed_as(&lab.listed);
+            assert!(tiles(&ranges, new.len()), "{ranges:?}, {case}");
+            let archived = lab.archived();
+            assert!((0..lines).all(|line| archived[&line] == 2), "{case}");
+            assert!(
+                (lines..lines + 5).all(|line| archived[&line] == 1),
+                "{case}"
+            );
+            let not_it = "nothing shows that it is that file renamed";
+            assert_eq!(said(&out).contains(not_it), !delete, "{case}");
+        }
+    }
+}
+
+/// The ledger was written by v0.10.x or v0.11.x, whose rows have the ctime of a
+/// read and no digest of what was read. The times of the file say that it was made
+/// after that: its clock was set back, or it is on overlayfs. Of a file that was no
+/// longer than a page that page holds every byte, and the bytes decide: it is read
+/// on, the failed range is archived once, and its row is closed. With other bytes
+/// it is a new file. Of a longer file nothing tells: it is archived again from its
+/// start, once, and the failed range is named at every start.
+fn a_file_of_an_older_ledger_is_told_by_its_page(kind: LedgerKind) {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Now {
+        Same,
+        Grown,
+        Replaced,
+        /// Grown too, and longer than a page.
+        Long,
+    }
+    for whole_file in [false, true] {
+        for now in [Now::Same, Now::Grown, Now::Replaced, Now::Long] {
+            let name = format!("no_digest_{now:?}").to_lowercase();
+            let Some(lab) = Lab::new(kind, &name, whole_file) else {
+                return;
+            };
+            let lines = if now == Now::Long { READ } else { 3 };
+            let len = || std::fs::metadata(&lab.input).unwrap().len();
+            write_lines(&lab.input, 0, lines);
+            lab.process_once();
+            let archived = len();
+            write_lines(&lab.input, lines, lines + 2);
+            lab.process_once();
+            let failed = len();
+            assert_eq!(
+                lab.committed_as(&lab.input),
+                [(0, archived), (archived, failed)],
+                "the control"
+            );
+            match now {
+                Now::Same => {}
+                Now::Grown | Now::Long => write_lines(&lab.input, lines + 2, lines + 5),
+                Now::Replaced => {
+                    let text = std::fs::read_to_string(&lab.input).unwrap();
+                    std::fs::remove_file(&lab.input).unwrap();
+                    std::fs::write(&lab.input, text.replace("line", "LINE")).unwrap();
+                }
+            }
+            let file = std::fs::metadata(&lab.input).unwrap();
+            let born = chrono::DateTime::<chrono::Utc>::from(file.created().unwrap());
+            let seen = (born - chrono::Duration::hours(1)).to_rfc3339();
+            lab.left_by_v0_11(file.ino(), &seen);
+            assert_eq!(lab.open_rows(), 1, "the control");
+
+            let starts = [(); 3].map(|()| said(&lab.process_once()));
+            let case = format!("whole_file {whole_file}, {now:?}:\n{}", starts.concat());
+            let ranges = lab.committed_as(&lab.input);
+            let is_it = matches!(now, Now::Same | Now::Grown);
+            if is_it {
+                assert!(tiles(&ranges, len()), "{ranges:?}, {case}");
+            } else {
+                assert_eq!(ranges, [(0, archived), (0, len())], "{case}");
+            }
+            assert_eq!(lab.open_rows(), usize::from(!is_it), "{case}");
+            for start in &starts {
+                let named = start.contains("will not be re-read");
+                assert_eq!(named, !is_it, "{case}");
+                assert!(!start.contains("was not handed back"), "{case}");
+            }
+            let made_again = |said: &String| said.contains("file replaced at the same inode");
+            let made_again = starts.iter().filter(|said| made_again(said)).count();
+            assert_eq!(made_again, usize::from(now == Now::Long), "{case}");
+        }
+    }
+}
+
 /// `run` says the same as `process-once` does at its start.
 fn a_running_engine_says_what_was_renamed_before_it_started(kind: LedgerKind) {
     let Some(lab) = Lab::new(kind, "restarted", false) else {
@@ -681,6 +916,8 @@ on_each_ledger!(
     a_running_engine_reads_a_renamed_file_to_its_end,
     a_start_says_what_a_file_renamed_while_stopped_still_holds,
     a_running_engine_says_what_was_renamed_before_it_started,
+    a_new_file_with_the_inode_of_a_deleted_one_is_archived_from_its_start,
+    a_file_of_an_older_ledger_is_told_by_its_page,
     #[cfg(feature = "failpoints")]
     killed_before_the_rest_has_a_row_the_next_start_names_the_file,
     #[cfg(feature = "failpoints")]

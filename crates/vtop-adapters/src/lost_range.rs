@@ -13,13 +13,16 @@
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use vtop_core::errors::VtopError;
 use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType, TelemetryFormat};
 
 use crate::base::{DiscoveredSource, ReadResult};
 use crate::continuity::{self, Identity, Tail};
-use crate::file_source::FileSource;
+use crate::file_source::{recorded_ctime, FileSource};
+use crate::new_file::{EveryByte, NewFiles, ReadOf};
 use crate::syslog_spool_source::SyslogSpoolSource;
 
 /// What became of the file a range was read from.
@@ -53,6 +56,7 @@ pub struct RangeFile {
     kind: Kind,
     format: TelemetryFormat,
     resumed: Option<Box<ProgressMarker>>,
+    new_files: Arc<NewFiles>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -70,6 +74,13 @@ pub(crate) struct Evidence {
     contents: Vec<ContentFingerprint>,
     tails: Vec<Tail>,
     min_len: u64,
+    /// The ctime it had when the range was read. A spool marker has none.
+    seen: Option<DateTime<Utc>>,
+    /// The ctime at the read the range begins with, and where that is: how a
+    /// range is known when it is handed back.
+    begins: (Option<DateTime<Utc>>, u64),
+    /// What every byte below the end of the range was, and where that ends.
+    below: Option<(u64, EveryByte)>,
 }
 
 impl Evidence {
@@ -78,45 +89,78 @@ impl Evidence {
     pub(crate) fn of(start: &ProgressMarker, end: &ProgressMarker) -> Option<Self> {
         let mut found: Option<Self> = None;
         for marker in [start, end] {
-            let (path, inode, end_byte, len) = match marker {
+            let (path, inode, from, end_byte, len) = match marker {
                 ProgressMarker::File {
                     path,
                     inode,
+                    start_byte,
                     end_byte,
                     file_size,
                     ..
-                } => (path, (*inode)?, *end_byte, *file_size),
+                } => (path, (*inode)?, *start_byte, *end_byte, *file_size),
                 ProgressMarker::SyslogSpool {
                     path,
                     inode,
+                    start_byte,
                     end_byte,
                     file_size,
                     ..
-                } => (path, (*inode)?, *end_byte, file_size.unwrap_or(0)),
+                } => {
+                    let len = file_size.unwrap_or(0);
+                    (path, (*inode)?, *start_byte, *end_byte, len)
+                }
                 ProgressMarker::Kafka { .. } => return None,
             };
             let content = marker.content_fingerprint()?.clone();
+            let seen = marker.ctime().and_then(recorded_ctime);
             let evidence = found.get_or_insert_with(|| Self {
                 path: path.clone(),
                 inode,
                 contents: Vec::new(),
                 tails: Vec::new(),
                 min_len: 0,
+                seen: None,
+                begins: (seen, from),
+                below: None,
             });
             if evidence.path != *path || evidence.inode != inode {
                 return None;
             }
+            // Of the last marker only: that of the first says nothing of the
+            // range.
+            let digest = marker
+                .prefix_digest()
+                .map(|below| (end_byte, below.clone()));
+            let tail = Tail::at(end_byte, marker.tail_fingerprint().cloned());
+            evidence.below = EveryByte::below(end_byte, digest, tail.as_ref(), Some(&content));
             evidence.contents.push(content);
-            evidence
-                .tails
-                .extend(Tail::at(end_byte, marker.tail_fingerprint().cloned()));
+            evidence.tails.extend(tail);
             evidence.min_len = evidence.min_len.max(len).max(end_byte);
+            evidence.seen = evidence.seen.max(seen);
         }
         found
     }
 
-    fn proves(&self, file: &File) -> io::Result<bool> {
-        self.judge(file, &self.tails.iter().collect::<Vec<_>>(), self.min_len)
+    /// The ctime the file had when the range was read.
+    pub(crate) fn seen(&self) -> Option<DateTime<Utc>> {
+        self.seen
+    }
+
+    /// Not a file that was made after the range was read, wherever it is: that is
+    /// a new one, which was given the inode ([`crate::new_file`]). Its bytes are
+    /// archived as its own. A descriptor that was `held_since` that read is on the
+    /// range's file.
+    fn proves(&self, file: &File, held_since: bool, new_files: &NewFiles) -> io::Result<bool> {
+        if !self.judge(file, &self.tails.iter().collect::<Vec<_>>(), self.min_len)? {
+            return Ok(false);
+        }
+        let read = ReadOf {
+            path: &self.path,
+            seen: self.seen,
+            begins: self.begins,
+            below: self.below.clone(),
+        };
+        Ok(held_since || new_files.born_after(file, &read)?.is_none())
     }
 
     fn judge(&self, file: &File, tails: &[&Tail], min_len: u64) -> io::Result<bool> {
@@ -132,19 +176,20 @@ impl Evidence {
         )
     }
 
-    /// Look for the file: at its path, among the descriptors `held` on it, and
-    /// where a rotation leaves it, if the source looks there: `named` lists the
-    /// names an inode has now.
+    /// Look for the file: among the descriptors `held`, each with whether it was
+    /// when the range was read, at its path, and where a rotation leaves it, if
+    /// the source looks there: `named` lists the names an inode has now.
     pub(crate) fn reach<'a>(
         self,
-        held: impl Iterator<Item = &'a File>,
+        held: impl Iterator<Item = (&'a File, bool)>,
         named: Option<impl FnOnce(&str, u64) -> io::Result<Vec<PathBuf>>>,
         kind: Kind,
         format: &TelemetryFormat,
+        new_files: &Arc<NewFiles>,
     ) -> Reached {
         let mut unknown = None;
         let mut other = None;
-        let mut same = |file: File| match self.proves(&file) {
+        let mut same = |file: File, held_since| match self.proves(&file, held_since, new_files) {
             Ok(true) => Some(file),
             Ok(false) => None,
             Err(error) => {
@@ -159,14 +204,26 @@ impl Evidence {
                 kind,
                 format: format.clone(),
                 resumed: None,
+                new_files: Arc::clone(new_files),
             })
         };
         let mut errors = Vec::new();
+        for (file, held_since) in held {
+            match file.try_clone() {
+                Ok(file) => {
+                    if let Some(file) = same(file, held_since) {
+                        return here(file);
+                    }
+                }
+                Err(error) => errors.push(error),
+            }
+        }
         match continuity::open_regular(Path::new(&self.path)) {
             Ok(file) => {
-                let same_start = self.judge(&file, &[], 0).unwrap_or(false);
+                let same_start = !continuity::made_after(&file, self.seen)
+                    && self.judge(&file, &[], 0).unwrap_or(false);
                 other = Some(same_start);
-                if let Some(file) = same(file) {
+                if let Some(file) = same(file, false) {
                     return here(file);
                 }
             }
@@ -174,23 +231,13 @@ impl Evidence {
             Err(error) if continuity::settles(&error) => other = Some(false),
             Err(error) => errors.push(error),
         }
-        for file in held {
-            match file.try_clone() {
-                Ok(file) => {
-                    if let Some(file) = same(file) {
-                        return here(file);
-                    }
-                }
-                Err(error) => errors.push(error),
-            }
-        }
         if let Some(named) = named {
             match named(&self.path, self.inode) {
                 Ok(names) => {
                     for name in names {
                         match continuity::open_regular(&name) {
                             Ok(file) => {
-                                if let Some(file) = same(file) {
+                                if let Some(file) = same(file, false) {
                                     return here(file);
                                 }
                             }
@@ -245,7 +292,9 @@ impl RangeFile {
     /// truncation or a rewrite. An error is "could not find out".
     pub fn holds(&self, start: &ProgressMarker, end: &ProgressMarker) -> io::Result<bool> {
         match Evidence::of(start, end) {
-            Some(evidence) if evidence.path == self.path => evidence.proves(&self.file),
+            Some(evidence) if evidence.path == self.path => {
+                evidence.proves(&self.file, false, &self.new_files)
+            }
             _ => Ok(false),
         }
     }
