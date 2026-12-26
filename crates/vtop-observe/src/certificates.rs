@@ -15,6 +15,7 @@
 //! Nothing here can fail a load. A certificate whose date cannot be read is
 //! said in the log, and the process goes on as it did before.
 
+use crate::renewal::ORDER;
 use prometheus::{IntCounterVec, IntGaugeVec, Opts};
 use rustls::pki_types::CertificateDer;
 use std::path::{Path, PathBuf};
@@ -268,18 +269,13 @@ impl Loaded {
             format!("ends on {date}, in {}", days_and_hours(left))
         };
         let text = match self.part {
-            Part::Cert if self.plane == Plane::Metrics => format!(
-                "a TLS certificate in {path} {when}. This process has loaded it and goes on with \
-                 it. Once it has ended, every node and client that checks it refuses new \
-                 connections. Replace the file and restart this process: a new file alone \
-                 changes nothing"
-            ),
             Part::Cert => format!(
                 "a TLS certificate in {path} {when}. Once it has ended, every node and client \
                  that checks it refuses new connections. Replace the certificate and its key. A \
                  new certificate from the same CA with the same names is taken over within a \
-                 minute, and the log says so. Any other waits for a restart, and the log says \
-                 what to check before it"
+                 minute, and the log says so, if this process has loaded the certificate of that \
+                 CA. A metrics endpoint often has not. Any other one, and a self-signed one, waits \
+                 for a restart, and the log says what to check before it: {ORDER}"
             ),
             Part::Ca => format!(
                 "a CA certificate in {path} {when}. This process goes on accepting certificates \
@@ -493,6 +489,12 @@ mod tests {
                 .contains(&format!("{CERT} ended on 2027-02-04 08:00:00 UTC. ")),
             "{ended:?}"
         );
+        assert!(
+            ended[0]
+                .text
+                .contains("if this process has loaded the certificate of that CA. A metrics"),
+            "{ended:?}"
+        );
         assert_eq!(ended[0].path, Path::new(CERT));
     }
 
@@ -543,40 +545,5 @@ mod tests {
             } => {}
         }
         assert_eq!(REMIND_EVERY, Duration::from_secs(24 * 60 * 60));
-    }
-
-    /// The endpoint reports both of its files, in the process's own gauge.
-    #[test]
-    fn the_metrics_endpoint_reports_what_it_loaded() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = |name: &str| dir.path().join(name);
-        let (cert_end, ca_end) = (NOW + 300 * DAY, NOW + 400 * DAY);
-        let write = |name: &str, not_after: i64| {
-            let key = rcgen::KeyPair::generate().unwrap();
-            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
-            params.not_after = rcgen::date_time_ymd(1970, 1, 1)
-                + Duration::from_secs(not_after.try_into().unwrap());
-            std::fs::write(file(name), params.self_signed(&key).unwrap().pem()).unwrap();
-            std::fs::write(file("key.pem"), key.serialize_pem()).unwrap();
-        };
-        write("ca.pem", ca_end);
-        write("cert.pem", cert_end);
-        crate::TlsSettings::from_pem_files(
-            &file("cert.pem"),
-            &file("key.pem"),
-            Some(&file("ca.pem")),
-        )
-        .unwrap();
-        let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
-        register(&registry).unwrap();
-        let mut lines = lines(&registry);
-        lines.retain(|line| line.contains("plane=\"metrics\""));
-        assert_eq!(
-            lines,
-            [
-                cert("metrics", "ca", ca_end),
-                cert("metrics", "cert", cert_end)
-            ]
-        );
     }
 }

@@ -42,19 +42,27 @@ fn paths_of(paths: &TlsPaths) -> Paths {
     Paths {
         cert: paths.cert.clone(),
         key: paths.key.clone(),
-        ca: paths.ca.clone(),
+        ca: Some(paths.ca.clone()),
     }
 }
 
 fn read(paths: &Paths) -> Result<Files, String> {
     check_private_key(&paths.key)?;
-    let (material, ca) = TlsMaterial::from_pem_files_with_ca(&paths.cert, &paths.key, &paths.ca)
+    let ca = paths.ca.as_ref().ok_or("no CA file")?;
+    let (material, ca) = TlsMaterial::from_pem_files_with_ca(&paths.cert, &paths.key, ca)
         .map_err(|error| format!("load TLS material: {error}"))?;
     Ok(Files {
         chain: material.certificate_chain,
         key: material.private_key,
         ca,
     })
+}
+
+/// The files of the observability endpoint. Its key is checked like every
+/// other (#732, S1).
+pub fn read_observability(paths: &Paths) -> Result<Files, String> {
+    check_private_key(&paths.key)?;
+    renewal::from_pem_files(paths)
 }
 
 /// Refuse a TLS private key other local users can reach, before it is read
@@ -195,7 +203,8 @@ mod tests {
             "a node has no engine config, so no override is offered: {refused}"
         );
         // The observability endpoint's key is held to the same rule.
-        assert!(check_private_key(&paths.key).is_err());
+        let refused = read_observability(&paths_of(&paths)).err().unwrap();
+        assert!(refused.contains("has mode 0644"), "{refused}");
     }
 
     #[test]

@@ -69,10 +69,13 @@ certificate from the same CA with the same names over by itself. **You need no
 restart for that.** Check it in the log (`is taken over`) or by
 `vtop_tls_certificate_not_after_timestamp_seconds`.
 
-A new CA, other names, and the certificate of the metrics endpoint
-(`observability.tls.secretName`) need a restart of the pods. The log says
-`waits for a restart` for the first two, and what to check first. With `deployment.mode: colocated`, the
-default, there is one StatefulSet, and each restart renews both roles:
+That goes for the metrics endpoint (`observability.tls.secretName`) too, if
+`cert.pem` there has
+[the CA's certificate behind the endpoint's own](cluster-plane.md#the-certificate-of-a-metrics-endpoint).
+
+A new CA or other names need a restart of the pods. The log says
+`waits for a restart`, and what to check first. With `deployment.mode: colocated`,
+the default, there is one StatefulSet, and each restart renews both roles:
 
 ```bash
 kubectl -n vtop rollout restart statefulset/<fullname>

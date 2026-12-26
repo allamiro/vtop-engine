@@ -231,15 +231,14 @@ impl NodeObservability {
         // is fatal like a bind failure, never a plaintext endpoint instead.
         let bound = match config.tls.as_ref() {
             Some(tls) => {
-                // The endpoint's key is checked like every other (#732, S1).
-                crate::tls::check_private_key(&tls.key)
-                    .map_err(|error| format!("observability tls: {error}"))?;
-                let settings = vtop_observe::TlsSettings::from_pem_files(
-                    &tls.cert,
-                    &tls.key,
-                    tls.client_ca.as_deref(),
-                )
-                .map_err(|error| format!("observability tls: {error}"))?;
+                let paths = vtop_observe::renewal::Paths {
+                    cert: tls.cert.clone(),
+                    key: tls.key.clone(),
+                    ca: tls.client_ca.clone(),
+                };
+                let settings =
+                    vtop_observe::TlsSettings::load(&paths, crate::tls::read_observability)
+                        .map_err(|error| format!("observability tls: {error}"))?;
                 vtop_observe::start_tls(addr, source, settings).await
             }
             None => vtop_observe::start(addr, source).await,

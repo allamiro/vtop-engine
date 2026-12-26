@@ -65,11 +65,15 @@ pub async fn maybe_start() -> Option<SocketAddr> {
         tracing::error!(error = %e, "metrics registry failed to initialize; endpoint disabled");
         return None;
     }
-    if tls.is_some() {
-        // The endpoint's certificate, said again every day near its end.
+    let has_certificate = tls.is_some();
+    let bound = vtop_observe::start_lenient(addr, Arc::new(EngineMetrics), tls).await?;
+    if has_certificate {
+        // The endpoint's certificate, said again every day near its end, and
+        // taken over when it is renewed. Without the endpoint nobody shows it.
         tokio::spawn(vtop_observe::certificates::remind_daily());
+        tokio::spawn(vtop_observe::renewal::watch_files());
     }
-    vtop_observe::start_lenient(addr, Arc::new(EngineMetrics), tls).await
+    Some(bound)
 }
 
 /// The engine's registry with everything it serves registered in it. The
@@ -99,10 +103,12 @@ pub fn init_registry() -> Result<&'static telemetry::Metrics, String> {
                  from /metrics, and batches are unaffected"
             );
         }
-        if let Err(e) = vtop_observe::certificates::register(&m.registry) {
+        let certificates = vtop_observe::certificates::register(&m.registry)
+            .and_then(|()| vtop_observe::certificates::register_reloads(&m.registry));
+        if let Err(e) = certificates {
             tracing::warn!(
                 error = %e,
-                "the end date of the metrics endpoint's certificate could not be registered; it \
+                "the metrics of the metrics endpoint's certificate could not be registered; they \
                  will be missing from /metrics, and batches are unaffected"
             );
         }

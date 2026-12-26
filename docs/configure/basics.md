@@ -59,7 +59,7 @@ are in the [security model §3](../SECURITY_MODEL.md#3-credential-handling).
 | `VTOP_S3_VERIFY_TLS` | Overrides `upload.verify_tls` (`false`/`0` turns it off). |
 | `VTOP_S3_TRANSPORT` | Overrides `upload.transport`. |
 | `VTOP_METRICS_ADDR` | Serve `/metrics`, `/healthz` and `/readyz` on this address, for example `127.0.0.1:9090`. Nothing listens unless it is set. |
-| `VTOP_METRICS_TLS_CERT`, `VTOP_METRICS_TLS_KEY` | Serve that endpoint over TLS 1.3. Both or neither: half a pair disables the endpoint. |
+| `VTOP_METRICS_TLS_CERT`, `VTOP_METRICS_TLS_KEY` | Serve that endpoint over TLS 1.3. Both or neither: half a pair disables the endpoint. A renewed certificate is taken over without a restart if the file also has [the CA's certificate](../deploy/cluster-plane.md#the-certificate-of-a-metrics-endpoint). |
 | `VTOP_METRICS_TLS_CLIENT_CA` | With the pair above, require scrapers to present a certificate under this CA. |
 | `RUST_LOG` | Log filter. Wins over `--log-level` and `engine.log_level`. |
 | `VTOP_LOG_FORMAT` | `json` for JSON log lines (as does `--json`). |
