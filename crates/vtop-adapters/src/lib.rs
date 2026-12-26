@@ -13,6 +13,8 @@ pub mod kafka_source;
 mod kafka_topic_id;
 mod listing;
 pub mod open_lines;
+#[cfg(feature = "kafka")]
+mod open_transactions;
 mod patterns;
 mod rotated;
 #[cfg(feature = "kafka")]

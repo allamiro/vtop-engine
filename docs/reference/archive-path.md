@@ -130,7 +130,8 @@ the run; its file is read again by the next run. A range that failed earlier
 is read on until it is rebuilt whole, also when that takes several reads.
 Stopped by a signal, it keeps what it has committed, and the next run goes on
 from there. To drain, run it until it prints `no records available`, or use
-`vtopctl run`.
+`vtopctl run`. A loop needs a limit on its runs: that line does not come while something
+is known to be left, for example while a transaction is open in a Kafka partition.
 
 Rotate to names that the patterns match: such a file is read under its new name,
 by this run or the next. With any other name, what was written to a file between
