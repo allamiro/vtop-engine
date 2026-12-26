@@ -10,7 +10,9 @@
 
 use super::consensus::OpenraftConsensus;
 use super::log_store::MetaRaftLogStore;
-use super::network::{PeerDirectory, RaftPeerHandler, TlsRaftNetworkFactory};
+use super::network::{
+    PeerDirectory, RaftPeerHandler, TlsRaftNetworkFactory, SNAPSHOT_INSTALL_TIMEOUT,
+};
 use super::state_machine::MetaRaftStateMachine;
 use super::store::MetaRaftStore;
 use crate::storage::MetaStorageConfig;
@@ -104,18 +106,8 @@ pub async fn start_meta_node(
         ));
     // Asked before a raise to a level every member must implement (#706).
     let member_probe = network.member_probe();
-    let config = Arc::new(
-        Config {
-            cluster_name: "vtop-meta-raft".into(),
-            election_timeout_min: timers.election_timeout_min_ms,
-            election_timeout_max: timers.election_timeout_max_ms,
-            heartbeat_interval: timers.heartbeat_interval_ms,
-            ..Config::default()
-        }
-        .validate()
-        .map_err(|error| format!("raft config: {error}"))?,
-    );
-    let raft = Raft::new(node_id, config, network, log_store, state_machine)
+    let config = raft_config(&timers)?;
+    let raft = Raft::new(node_id, Arc::new(config), network, log_store, state_machine)
         .await
         .map_err(|error| format!("start raft node {node_id}: {error}"))?;
     // The store is attached so this node can serve linearizable lease
@@ -135,9 +127,286 @@ pub async fn start_meta_node(
     })
 }
 
+/// openraft's settings for a live node.
+fn raft_config(timers: &MetaNodeTimers) -> Result<Config, String> {
+    Config {
+        cluster_name: "vtop-meta-raft".into(),
+        election_timeout_min: timers.election_timeout_min_ms,
+        election_timeout_max: timers.election_timeout_max_ms,
+        heartbeat_interval: timers.heartbeat_interval_ms,
+        install_snapshot_timeout: SNAPSHOT_INSTALL_TIMEOUT.as_millis() as u64,
+        ..Config::default()
+    }
+    .validate()
+    .map_err(|error| format!("raft config: {error}"))
+}
+
 /// A seed for the election jitter, fresh in every process: members that drew
 /// the same delays would stay in step exactly as they do without it.
 fn jitter_seed(node_id: u64) -> u64 {
     let (high, low) = Uuid::new_v4().as_u64_pair();
     high ^ low ^ node_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{CommandEnvelope, MetadataCommand};
+    use crate::keys::{MetaNodeId, MAX_TOPIC_NAME_BYTES};
+    use crate::raft::network::PeerEndpoint;
+    use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
+    use crate::transport::peer::{PeerRpcHandler, PeerServer};
+    use crate::transport::wire::{
+        PeerAppendRequest, PeerAppendResponse, PeerInstallRequest, PeerInstallResponse,
+        PeerVoteRequest, PeerVoteResponse, TransportError, TransportResult, WireLogId,
+    };
+    use openraft::{EmptyNode, LogId};
+    use std::collections::{BTreeSet, HashSet};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    /// A real member behind a slow link, or with a slow disk.
+    struct SlowMember {
+        member: Arc<RaftPeerHandler>,
+        /// What the link adds to each piece of a snapshot.
+        per_piece: Duration,
+        /// What the install of a snapshot takes longer.
+        per_install: Duration,
+        installed: Mutex<HashSet<String>>,
+        /// Pieces after the first one of a snapshot.
+        later_pieces: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerRpcHandler for SlowMember {
+        async fn handle_vote(&self, request: PeerVoteRequest) -> TransportResult<PeerVoteResponse> {
+            self.member.handle_vote(request).await
+        }
+        async fn handle_append(
+            &self,
+            request: PeerAppendRequest,
+        ) -> TransportResult<PeerAppendResponse> {
+            self.member.handle_append(request).await
+        }
+        async fn handle_install(
+            &self,
+            request: PeerInstallRequest,
+        ) -> TransportResult<PeerInstallResponse> {
+            // The leader sends its membership of the moment, and openraft stops a
+            // debug build when that is of an entry after the snapshot. These
+            // tests are about the time limits: they wait for the next snapshot.
+            let index = |id: Option<WireLogId>| id.map(|id| id.index);
+            if index(request.membership_log_id) > index(request.last_log_id) {
+                return Err(TransportError::Refused(
+                    "the snapshot is older than its membership".to_owned(),
+                ));
+            }
+            tokio::time::sleep(self.per_piece).await;
+            if request.offset > 0 {
+                self.later_pieces.fetch_add(1, Ordering::SeqCst);
+            }
+            // A snapshot that is installed already is answered at once.
+            let installs = request.done
+                && self
+                    .installed
+                    .lock()
+                    .unwrap()
+                    .insert(request.snapshot_id.clone());
+            let answer = self.member.handle_install(request).await;
+            if installs {
+                tokio::time::sleep(self.per_install).await;
+            }
+            answer
+        }
+    }
+
+    async fn create_topic(raft: &Raft<MetaRaftTypeConfig>, number: u128) {
+        raft.client_write(MetadataCommand::CreateTopic {
+            env: CommandEnvelope {
+                request_id: Uuid::from_u128(number),
+                issued_at_ms: 1_750_000_000_000,
+            },
+            name: format!("{number:0>width$}", width = MAX_TOPIC_NAME_BYTES),
+            topic_uuid: Uuid::from_u128((1 << 64) | number),
+            root_range_uuid: Uuid::from_u128((2 << 64) | number),
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Takes a snapshot that covers more than `before`.
+    async fn snapshot_after(
+        raft: &Raft<MetaRaftTypeConfig>,
+        before: Option<LogId<NodeId>>,
+    ) -> LogId<NodeId> {
+        raft.trigger().snapshot().await.unwrap();
+        raft.wait(Some(Duration::from_secs(20)))
+            .metrics(move |m| m.snapshot > before, "a snapshot")
+            .await
+            .unwrap()
+            .snapshot
+            .unwrap()
+    }
+
+    /// Whether a member that needs a snapshot catches up with a live leader.
+    ///
+    /// `takes_newer`: until the member has acknowledged a snapshot, the leader
+    /// takes a new one all the time and drops the log before it, as one with
+    /// much to write does every 5,000 entries. The first snapshot is then not
+    /// enough, because the log after it is gone.
+    async fn a_member_catches_up(
+        per_piece: Duration,
+        per_install: Duration,
+        takes_newer: bool,
+    ) -> bool {
+        let env = Env::real();
+        let dirs = tempfile::tempdir().unwrap();
+        for data in ["1", "2"] {
+            std::fs::create_dir(dirs.path().join(data)).unwrap();
+        }
+        let cluster = Uuid::from_u128(7);
+        let timers = MetaNodeTimers::default();
+
+        let member = start_meta_node(
+            &env,
+            dirs.path().join("2"),
+            cluster,
+            2,
+            PeerDirectory::new(),
+            None,
+            timers,
+        )
+        .await
+        .unwrap();
+        let slow = Arc::new(SlowMember {
+            member: member.peer_handler.clone(),
+            per_piece,
+            per_install,
+            installed: Mutex::default(),
+            later_pieces: AtomicUsize::new(0),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let directory = PeerDirectory::new();
+        directory.insert(
+            2,
+            PeerEndpoint {
+                addr: listener.local_addr().unwrap(),
+                server_name: "localhost".to_owned(),
+            },
+        );
+        let server = PeerServer::plaintext(MetaNodeId(2), slow.clone());
+        let serving = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+
+        // The leader, with the settings of a live node. Only the pieces are
+        // smaller, so that a small state makes several.
+        let store = MetaRaftStore::open_in(&env, dirs.path().join("1"), cluster).unwrap();
+        let config = Config {
+            snapshot_max_chunk_size: 16 * 1024,
+            ..raft_config(&timers).unwrap()
+        };
+        let leader = Raft::new(
+            1,
+            Arc::new(config),
+            TlsRaftNetworkFactory::new(1, directory, None)
+                .with_unreachable_backoff(Duration::from_millis(timers.heartbeat_interval_ms)),
+            MetaRaftLogStore::new(store.clone()),
+            MetaRaftStateMachine::new(store).with_node_id(1),
+        )
+        .await
+        .unwrap();
+        leader.initialize(BTreeSet::from([1])).await.unwrap();
+        let long = Some(Duration::from_secs(20));
+        leader
+            .wait(long)
+            .metrics(|m| m.current_leader == Some(1), "the only voter leads")
+            .await
+            .unwrap();
+        let mut topics = 0;
+        while topics < 100 {
+            topics += 1;
+            create_topic(&leader, topics).await;
+        }
+
+        // The log up to the snapshot goes, so the member has to have the snapshot.
+        let first = snapshot_after(&leader, None).await;
+        leader.trigger().purge_log(first.index).await.unwrap();
+        leader
+            .wait(long)
+            .metrics(move |m| m.purged >= Some(first), "the log is purged")
+            .await
+            .unwrap();
+        // The second snapshot covers the entry that adds the member.
+        leader.add_learner(2, EmptyNode {}, false).await.unwrap();
+        let taken = snapshot_after(&leader, Some(first)).await;
+
+        let matched = || {
+            leader
+                .metrics()
+                .borrow()
+                .replication
+                .as_ref()
+                .and_then(|members| members.get(&2).copied().flatten())
+        };
+        let acknowledged = tokio::time::timeout(Duration::from_secs(20), async {
+            while matched() < Some(taken) {
+                if takes_newer {
+                    topics += 1;
+                    create_topic(&leader, topics).await;
+                    leader.trigger().snapshot().await.unwrap();
+                    let newest = leader.metrics().borrow().snapshot.unwrap();
+                    leader.trigger().purge_log(newest.index).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok();
+        if acknowledged {
+            assert!(
+                slow.later_pieces.load(Ordering::SeqCst) > 0,
+                "a snapshot of several pieces"
+            );
+            // The leader writes no more, and the member gets the rest.
+            let last = leader.metrics().borrow().last_log_index;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while matched().map(|log_id| log_id.index) < last {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("the member gets what the leader wrote after the snapshot");
+            let installed = slow.installed.lock().unwrap().len();
+            assert_eq!(installed > 1, takes_newer, "{installed} snapshots");
+        }
+        serving.abort();
+        leader.shutdown().await.unwrap();
+        member.consensus.raft().shutdown().await.unwrap();
+        acknowledged
+    }
+
+    /// Each piece takes 300 ms. With openraft's 200 ms the leader never sent the
+    /// second one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_behind_a_slow_link_gets_its_snapshot() {
+        assert!(
+            a_member_catches_up(Duration::from_millis(300), Duration::ZERO, false).await,
+            "the member never got its snapshot"
+        );
+    }
+
+    /// Each install takes half a second, and by then the leader has a newer
+    /// snapshot. With openraft's 200 ms it sent that one next, and so on.
+    ///
+    /// Not covered: a leader that goes on writing at that pace. The member then
+    /// needs one snapshot after the other and does not catch up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_that_installs_slowly_catches_up() {
+        assert!(
+            a_member_catches_up(Duration::ZERO, Duration::from_millis(500), true).await,
+            "the leader sent one snapshot after the other"
+        );
+    }
 }
