@@ -8,10 +8,12 @@
 # (scripts/tests/test_build_caches.py checks all of this).
 #
 # The repository has 10 GB for all caches, and GitHub throws the least recently
-# used out. What main keeps, packed, each cargo cache with 140 MB of registry
-# (measured on 2026-12-26; file-source before our own output is taken out):
+# used out. What main keeps, each cargo cache with 140 MB of registry (measured
+# on 2026-12-26; file-source before our own output is taken out). Only the first
+# number is of a real save. The other cargo caches were packed harder than
+# actions/cache packs, and can be up to about 1.6 times as large:
 #
-#   cargo                       720 MB   ci.yml, the test job
+#   cargo                     1,172 MB   ci.yml, the test job
 #   pg                          465 MB   postgres-matrix.yml
 #   debug-binaries-postgres     455 MB   compat.yml
 #   fuzz                        440 MB   ci.yml
@@ -26,12 +28,13 @@
 #   the image's first layers    600 MB   ci.yml, the docker job (estimated)
 #   released binaries           695 MB   compat.yml, 16 releases; 56 MB for each new one
 #   fuzz corpora                 10 MB   fuzz-nightly.yml
-#   together                    6.0 GB
+#   together                    at most about 8.7 GB
 #
-# So there is room for a few more caches, but not for a second set of all: when
-# a dependency changes, the old caches go, and some that only a nightly job
-# reads can go with them until the next night. Before adding a cache, see
-# whether a job can restore one of these.
+# So there is no room for another cache, nor for a second set of all: when a
+# dependency changes, the old caches go, and some that only a nightly job reads
+# can go with them until the next night. Before adding a cache, see whether a
+# job can restore one of these. The Actions page of the repository lists the
+# real sizes.
 name: save a build cache
 description: Take this repository's own output out of the target directory and save the rest.
 inputs:

@@ -107,7 +107,7 @@ jobs:
               - '.github/workflows/ci.yml'
               # The build caches of these jobs. Other jobs with a cache do not
               # start on a change to them alone.
-              - '.github/actions/**'
+              - '.github/actions/build-cache-*/**'
               - 'scripts/build-cache.sh'
               # Read by build-and-test's history steps (#728): the checker
               # that judges the sweep's histories, and the patches that must
@@ -504,6 +504,7 @@ jobs:
               # The metadata rolling upgrade (#554) runs the chaos harness.
               - 'scripts/live-chaos/lib.sh'
               - 'scripts/live-chaos/scenarios/22-meta-rolling-upgrade.sh'
+              - '.github/actions/cosign/**'
               - '.github/workflows/ci.yml'
             # `cargo clippy -p vtop-adapters` and `cargo test -p vtop-adapters
             # --lib` on macOS (#619). The closure is vtop-adapters + vtop-core
@@ -1802,6 +1803,10 @@ jobs:
       # them, or the ones every pull request reads are thrown out.
       - name: only main saves caches, and one job each of them
         run: python -m unittest discover -s scripts/tests -p 'test_build_caches.py' -v
+      # cosign comes from GitHub's downloads, and a short outage there failed
+      # whole runs. The action tries again; no job goes around it.
+      - name: every job installs cosign through the action that tries again
+        run: python -m unittest discover -s scripts/tests -p 'test_cosign_action.py' -v
       # The upgrade-compat job's checkout is shallow, and scenario 22 reads the
       # newest release's source from its tag, so that job must fetch the tag.
       # Checked here, because the upgrade job runs only when its paths change.
@@ -2206,11 +2211,7 @@ jobs:
       - name: Build HEAD vtopctl
         run: cargo build -p vtop-cli --no-default-features --bin vtopctl
 
-      # cosign v3: releases are signed in the new Sigstore bundle format
-      # (see compat.yml).
-      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
-        with:
-          cosign-release: 'v3.0.2'
+      - uses: ./.github/actions/cosign
 
       # The newest PUBLISHED final release, whatever tag is newest: a tag
       # whose release is still being built has no archive to run yet.
