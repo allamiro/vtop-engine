@@ -1,0 +1,106 @@
+name: "scratch: proof"
+on:
+  push:
+    branches: ["scratch/kafka-client"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-kafka-client
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CHAOS_PROFILE: debug
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
+      - name: static checks
+        run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 scripts/live-chaos/install-kafka-client.sh
+          docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            .github/workflows/ci.yml .github/workflows/kafka-failover-release.yml .github/workflows/live-chaos-group-commit.yml
+          scripts/check-naming.sh
+      - name: install the client
+        id: install
+        run: |
+          time scripts/live-chaos/install-kafka-client.sh
+          ldconfig -p | grep librdkafka
+          LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu kcat -V
+      - id: build
+        run: cargo build -p vtop-node --bin vtop-node && cargo build -p vtop-cli --no-default-features --bin vtopctl
+      # A clock that takes 50 us to read: the moment between the retry times of
+      # two records of one batch gets long enough to be hit every time.
+      - name: slow clock and the wrappers
+        run: |
+          cat > slow.c <<'C'
+          #define _GNU_SOURCE
+          #include <time.h>
+          #include <unistd.h>
+          #include <sys/syscall.h>
+          int clock_gettime(clockid_t id, struct timespec *ts) {
+            struct timespec a, b;
+            syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &a);
+            do syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &b);
+            while ((b.tv_sec - a.tv_sec) * 1000000000L + b.tv_nsec - a.tv_nsec < 50000);
+            return syscall(SYS_clock_gettime, id, ts);
+          }
+          C
+          cc -shared -fPIC -O2 -o "$RUNNER_TEMP/slow.so" slow.c
+          for w in old new one; do mkdir -p "$RUNNER_TEMP/$w"; done
+          real="$(command -v kcat)"
+          printf '#!/bin/bash\nexport LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu LD_PRELOAD=%s\nexec %s "$@"\n' "$RUNNER_TEMP/slow.so" "$real" > "$RUNNER_TEMP/old/kcat"
+          printf '#!/bin/bash\nexport LD_PRELOAD=%s\nexec %s "$@"\n' "$RUNNER_TEMP/slow.so" "$real" > "$RUNNER_TEMP/new/kcat"
+          printf '#!/bin/bash\nexport LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu LD_PRELOAD=%s\n[[ " $* " == *" -P "* ]] && set -- "$@" -X batch.num.messages=1\nexec %s "$@"\n' "$RUNNER_TEMP/slow.so" "$real" > "$RUNNER_TEMP/one/kcat"
+          chmod +x "$RUNNER_TEMP"/{old,new,one}/kcat
+          for w in old new one; do "$RUNNER_TEMP/$w/kcat" -V; done
+      - name: slow clock, each library in turn
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          failed=0
+          one() { # library, scenario, round
+            local code=0 r t=$SECONDS w="$RUNNER_TEMP/w-$1/$2-$3"
+            PATH="$RUNNER_TEMP/$1:$PATH" CHAOS_WORKDIR="$w" bash scripts/live-chaos/scenarios/$2-*.sh > out 2>&1 || code=$?
+            tail -3 out
+            r="$(cat "$w"/logs/kcat-produce*.log | grep -c 'Unable to reconstruct MessageSet' || true)"
+            echo "RESULT $1 $2 round=$3 exit=$code reconstruct=$r seconds=$((SECONDS-t))"
+            case "$1" in
+              new) [[ $code -eq 0 && $r -eq 0 ]] || failed=1 ;;
+              old) [[ $2 != 18 || ( $code -ne 0 && $r -gt 0 ) ]] || failed=1 ;;
+            esac
+          }
+          for round in 1 2 3; do one old 18 $round; one new 18 $round; done
+          for n in 25 27 32; do one old $n 1; one new $n 1; done
+          exit $failed
+      - name: every scenario of the client, as they are
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          failed=0
+          for n in 17 18 19 20 21 24 25 26 27 30 32 33; do
+            code=0; t=$SECONDS
+            CHAOS_WORKDIR="$RUNNER_TEMP/plain/$n" bash scripts/live-chaos/scenarios/$n-*.sh > out 2>&1 || code=$?
+            tail -4 out
+            echo "RESULT plain $n exit=$code seconds=$((SECONDS-t))"
+            [[ $code -eq 0 ]] || failed=1
+          done
+          exit $failed
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs
+          path: |
+            ${{ runner.temp }}/*/**/*.log
+            ${{ runner.temp }}/*/**/*acks*
+          retention-days: 3
