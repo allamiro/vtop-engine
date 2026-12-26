@@ -1799,6 +1799,9 @@ pub struct FileSource {
     /// descriptor had to refuse, for the engine to count
     /// ([`Self::take_refused_rereads`]).
     refused_rereads: Vec<String>,
+    /// Paths where a read found another file, or other content, than the one
+    /// before ([`Self::take_replaced`]).
+    replaced: std::collections::HashSet<String>,
     /// Paths of renamed files whose handed-back range has just begun to fail,
     /// and is tried again here ([`Self::take_failing_rereads`]).
     failing_rereads: Vec<String>,
@@ -2603,6 +2606,7 @@ impl FileSource {
             rereads_to_fail: 0,
             hold_for: rotated::HOLD_FOR,
             refused_rereads: Vec::new(),
+            replaced: Default::default(),
             failing_rereads: Vec::new(),
             resumed: HashMap::new(),
             looked_at_again: HashMap::new(),
@@ -4594,6 +4598,7 @@ impl FileSource {
         }
         if let Some(why) = discontinuity {
             self.note_unheld(path, why);
+            self.replaced.insert(path.to_string());
         }
         let cursor = self.cursors.entry(path.to_string()).or_default();
         let read_byte_before = cursor.read_byte;
@@ -4709,6 +4714,7 @@ impl FileSource {
                 self.note_departed(path);
             }
             self.note_unheld(path, why);
+            self.replaced.insert(path.to_string());
             let inode = opened.inode;
             let cursor = self.cursors.entry(path.to_string()).or_default();
             let read_byte_before = cursor.read_byte;
@@ -5746,6 +5752,12 @@ impl FileSource {
         std::mem::take(&mut self.refused_rereads)
     }
 
+    /// The paths where a read found another file, or other content, since the
+    /// last call: a range that was handed back before that can be gone.
+    pub fn take_replaced(&mut self) -> std::collections::HashSet<String> {
+        std::mem::take(&mut self.replaced)
+    }
+
     /// The source paths under which the re-read of a range began to fail since
     /// the last call, in a file that was renamed or removed. It is not refused:
     /// every pass tries again, for as long as the descriptor is kept.
@@ -6308,8 +6320,11 @@ impl FileSource {
 
     /// From here on, list the directories a renamed file may be in once and
     /// not for each range [`SourceAdapter::reach_range`] looks for, or no more.
-    pub fn list_names_once(&mut self, once: bool) {
-        self.names = std::sync::Mutex::new(once.then(rotated::Names::default));
+    /// Whether it was so before.
+    pub fn list_names_once(&mut self, once: bool) -> bool {
+        let names = std::sync::Mutex::new(once.then(rotated::Names::default));
+        let before = std::mem::replace(&mut self.names, names).into_inner();
+        before.is_ok_and(|names| names.is_some())
     }
 
     /// The names listed so far may be out of date: list them again when they
@@ -7220,6 +7235,8 @@ impl FileIdentity {
             content: self.pages.content(),
             tail: self.pages.tail(),
             ctime: self.ctime,
+            // Its bytes say more: `crate::new_file`.
+            born: None,
         }
     }
 }

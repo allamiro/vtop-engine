@@ -255,6 +255,57 @@ The other way round, if such a file was cut and written again during an outage, 
 content that failed and was archived later can be listed as undecided, although it is in the archive.
 Rotation by rename does not have this gap.
 
+### A syslog spool that was deleted and made again is read from its start
+
+A new spool can get the inode number of the old one. If it also begins with the same 4,096 bytes
+and is no shorter, earlier releases read on from the old position. The lines before that position
+were never archived, and nothing said so. This release also compares when the two were made. If the
+times differ, the new spool is read from its start, and the log says `file replaced at the same
+inode (this one was made at ..., the one that was read at ...`. You do not have to do anything.
+
+No release of v0.12.x has this fix, because their ledger does not record when a spool was made. If you
+stay on v0.12.x, see "Syslog spool rewritten in place" in the
+[known limitations](../reference/limitations.md#known-limitations) for how to avoid it.
+
+- **It works from the first batch this release commits for a spool.** Older rows do not say when
+  the spool was made. Do not replace a spool between the stop of the old release and that batch.
+- **Lines can be archived twice, once for each spool,** where a filesystem gives the same spool a new
+  time. overlayfs does it at the first write to a file that came with the container's image. Keep
+  spools on a volume.
+- **If the log says `reads in a row found ... made at another time`,** the filesystem does not keep
+  the time: the spool still had the line that was read last. The engine no longer looks at the time
+  for that spool until the next start. Rotate the spool to another name.
+
+### A lost range is named as soon as the engine finds its file replaced
+
+This concerns file, whole-file and syslog spool sources. A batch fails, and its file is cut or
+written over, or its spool is replaced or renamed, before the range is read again. The range is then
+missing from the archive. A file that is renamed, removed or replaced is still read as long as the
+engine holds it open, which it does for up to 128 files with failed batches: nothing is lost then,
+and nothing is named. Do not restart the engine before it has read such a file.
+
+Earlier releases named and counted a lost range only at the next start. Until then the log had only
+WARN lines, such as `file truncated` or `cannot be rebuilt as first cut`. None of them said that lines
+are lost, and the second one, which a whole file does not have, said `nothing is lost`. Now
+the running engine names the range in the pass that finds the other content, with the ERROR line `it will not be re-read`, and counts it in
+`vtop_source_replay_refused_total`. So the alert `VtopSourceReplayRefused` can fire earlier than
+before, for a loss that you would have seen later.
+
+If a batch of the new file failed as well, a start names the range of the old one too. Earlier
+releases handed both back as one. For a spool with the inode number and the first page of the old
+one, they then archived bytes of the new spool for the range of the old one, and closed its batch without
+a word.
+
+**To check an archive that an earlier release wrote**, if a spool was deleted and made again under
+its name while batches failed: the ledger has no mark of it, so the lines have to tell. Take each
+spool batch that `vtopctl list-batches` shows as `superseded`, and the later `source_committed` one of
+the same path that covers its range. If the lines of that range in the later object were written after
+the `created_at` of the superseded batch, they are of the new spool, and the range of the old one is
+not in the archive. The runbook has the steps, for a range that the
+[audit lists as undecided](runbooks.md#a-range-the-coverage-audit-lists-as-undecided). The beginning
+of a new spool that was read on from the old position leaves no trace in the ledger either: look
+whether the first lines of the spool are in the archive.
+
 ### Check the S3 permissions before you stop the old release
 
 This is not a change of v0.13.0. The documentation of earlier releases left

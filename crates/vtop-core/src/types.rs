@@ -307,8 +307,8 @@ pub enum ProgressMarker {
         /// (some milliseconds). Another time alone is no proof of another file: on
         /// overlayfs a file has a new one after its first write.
         ///
-        /// LEDGER ONLY: [`ProgressMarker::for_manifest`] clears it. Only the
-        /// marker of a read's end has it. `None` on a row written before the
+        /// LEDGER ONLY: [`ProgressMarker::for_manifest`] clears it. Of a file only
+        /// the marker of a read's end has it. `None` on a row written before the
         /// field, on a filesystem that does not say (NFS, some FUSE mounts, ext4
         /// with 128-byte inodes), and for a stored value that does not parse:
         /// unknown, never a difference. Omitted when `None`, so such a marker

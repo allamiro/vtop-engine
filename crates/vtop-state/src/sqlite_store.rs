@@ -521,8 +521,8 @@ fn map_sqlx(e: sqlx::Error) -> VtopError {
     VtopError::State(e.to_string())
 }
 
-/// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix)` row of a cursor
-/// query. The inode is read as the JSON token and parsed here: `json_extract`
+/// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime, born, prefix)` row of
+/// a cursor query. The inode is read as the JSON token and parsed here: `json_extract`
 /// turns a u64 above i64::MAX into a lossy REAL, and an unparseable value must
 /// read as "unknown", not as a wrong identity. So must a malformed stored
 /// fingerprint (#620).
@@ -538,6 +538,7 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Result<CommittedCursor, V
     let mtime: Option<String> = r.get("mtime")?;
     let tail: Option<String> = r.get("tail")?;
     let ctime: Option<String> = r.get("ctime")?;
+    let born: Option<String> = r.get("born")?;
     let prefix: Option<String> = r.get("prefix")?;
     let records: Option<i64> = r.get("records")?;
     let read_from: Option<i64> = r.get("read_from")?;
@@ -552,6 +553,7 @@ fn committed_cursor_of(r: &sqlx::sqlite::SqliteRow) -> Result<CommittedCursor, V
         observed_mtime: mtime.filter(|m| !m.is_empty()),
         tail_fingerprint: tail.as_deref().and_then(parse_content_fingerprint),
         observed_ctime: ctime.filter(|c| vtop_core::types::plausible_timestamp(c)),
+        observed_born: born.filter(|at| vtop_core::types::plausible_timestamp(at)),
         prefix_digest: prefix
             .as_deref()
             .and_then(crate::models::parse_prefix_digest),
@@ -2037,6 +2039,7 @@ impl StateStore for SqliteStateStore {
                         CAST(progress_end_json -> '$.tail_fingerprint' AS TEXT) AS tail, \
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
+                        CAST(json_extract(progress_end_json, '$.born') AS TEXT) AS born, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
                         CAST(progress_end_json -> '$.resume' AS TEXT) AS resume, \
                         record_count AS records, \
@@ -2044,7 +2047,7 @@ impl StateStore for SqliteStateStore {
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
+                 SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, born, prefix, resume, records, \
                         read_from, written, MAX(written) OVER (PARTITION BY path) AS last_written, \
                         ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
@@ -2055,7 +2058,7 @@ impl StateStore for SqliteStateStore {
                         CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS end_byte \
                  FROM batches WHERE state IN (?, ?, ?) AND source_type = ? \
              ) \
-             SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
+             SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, born, prefix, resume, records, \
                     read_from, written, \
                     CASE WHEN (path, inode, end_byte) IN (SELECT path, inode, end_byte FROM again) \
                            OR (path, inode, read_from) IN (SELECT path, inode, end_byte FROM again) \
@@ -2106,6 +2109,7 @@ impl StateStore for SqliteStateStore {
                         CAST(progress_end_json -> '$.tail_fingerprint' AS TEXT) AS tail, \
                         json_extract(progress_end_json, '$.mtime') AS mtime, \
                         CAST(json_extract(progress_end_json, '$.ctime') AS TEXT) AS ctime, \
+                        CAST(json_extract(progress_end_json, '$.born') AS TEXT) AS born, \
                         CAST(progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
                         CAST(progress_end_json -> '$.resume' AS TEXT) AS resume, \
                         record_count AS records, \
@@ -2113,7 +2117,7 @@ impl StateStore for SqliteStateStore {
                         created_at, batch_id, rowid AS written \
                  FROM batches WHERE state = ? AND source_type = ? \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, born, prefix, resume, records, \
                         read_from, written, MAX(written) OVER (PARTITION BY path, inode) AS last_written, \
                         created_at, batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path, inode ORDER BY created_at DESC, batch_id DESC) AS rn \
@@ -2124,7 +2128,7 @@ impl StateStore for SqliteStateStore {
                         CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS end_byte \
                  FROM batches WHERE state IN (?, ?, ?) AND source_type = ? \
              ) \
-             SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, \
+             SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, born, prefix, resume, records, \
                     read_from, written, \
                     CASE WHEN (path, inode, end_byte) IN (SELECT path, inode, end_byte FROM again) \
                            OR (path, inode, read_from) IN (SELECT path, inode, end_byte FROM again) \
@@ -2194,7 +2198,7 @@ impl StateStore for SqliteStateStore {
                     CAST(b.progress_end_json -> '$.content_fingerprint' AS TEXT) AS content, \
                     CAST(b.progress_end_json -> '$.tail_fingerprint' AS TEXT) AS tail, \
                     CAST(b.progress_end_json -> '$.prefix_digest' AS TEXT) AS prefix, \
-                    NULL AS resume, NULL AS mtime, NULL AS ctime, NULL AS records, NULL AS read_from, \
+                    NULL AS resume, NULL AS mtime, NULL AS ctime, NULL AS born, NULL AS records, NULL AS read_from, \
                     NULL AS beside_failed, f.replaced_at AS replaced_at \
              FROM followed f CROSS JOIN batches b ON b.rowid = f.written \
              WHERE f.next_began < f.ended",

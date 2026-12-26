@@ -82,6 +82,9 @@ pub(crate) struct Evidence {
     min_len: u64,
     /// The ctime it had when the range was read. A spool marker has none.
     seen: Option<DateTime<Utc>>,
+    /// When a spool was made. Not of a file: its times say less than its bytes
+    /// ([`crate::new_file`]), and a spool's markers have no hash of those.
+    born: Option<DateTime<Utc>>,
     /// The ctime at the read the range begins with, and where that is: how a
     /// range is known when it is handed back.
     begins: (Option<DateTime<Utc>>, u64),
@@ -126,6 +129,7 @@ impl Evidence {
                 tails: Vec::new(),
                 min_len: 0,
                 seen: None,
+                born: None,
                 begins: (seen, from),
                 below: None,
             });
@@ -143,8 +147,16 @@ impl Evidence {
             evidence.tails.extend(tail);
             evidence.min_len = evidence.min_len.max(len).max(end_byte);
             evidence.seen = evidence.seen.max(seen);
+            if matches!(marker, ProgressMarker::SyslogSpool { .. }) {
+                evidence.born = marker.born().and_then(recorded_ctime).or(evidence.born);
+            }
         }
         found
+    }
+
+    /// The file system makes up when a file was made.
+    pub(crate) fn forget_birth(&mut self) {
+        self.born = None;
     }
 
     /// Not a file that was made after the range was read, wherever it is: that is
@@ -170,6 +182,9 @@ impl Evidence {
     }
 
     fn judge(&self, file: &File, tails: &[&Tail], min_len: u64) -> io::Result<bool> {
+        if self.born.is_some() && continuity::is_other_birth(self.born, continuity::born(file)) {
+            return Ok(false);
+        }
         let contents: Vec<_> = self.contents.iter().collect();
         continuity::judge(
             file,

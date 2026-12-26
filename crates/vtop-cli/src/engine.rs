@@ -3182,6 +3182,19 @@ impl PendingBuffer {
         self.latest_end.as_ref().map(end_position)
     }
 
+    /// Whether all of `window` was read again into this buffer, from a file that
+    /// is not known to be another one.
+    fn has_all_of(&self, window: &RecordedWindow) -> bool {
+        let (Some(first), Some(last)) = (self.batcher.first_marker(), &self.latest_end) else {
+            return false;
+        };
+        let born = (window.end.born(), last.born());
+        same_content(first, &window.start)
+            && start_position(first) <= start_position(&window.start)
+            && end_position(last) >= end_position(&window.end)
+            && !matches!(born, (Some(one), Some(other)) if one != other)
+    }
+
     /// Whether the buffer holds a rebuilt window that has reached its
     /// recorded end (#626).
     fn rebuild_complete(&self) -> bool {
@@ -3769,6 +3782,8 @@ pub struct Engine {
     lost_while_left: LostWhileLeft,
     /// See [`Self::files_left_behind`].
     files_left_behind: usize,
+    /// See [`Self::ranges_given_up`].
+    given_up: std::sync::Mutex<HashMap<SourceType, usize>>,
     /// The batches a [`Engine::process_once`] settled that ended in an error.
     settled_before_error: Vec<BatchOutcome>,
     /// Set for each pass of [`Engine::process_once`], to be filled with the
@@ -4417,6 +4432,7 @@ impl Engine {
             read_warnings: HashMap::new(),
             lost_while_left: LostWhileLeft::default(),
             files_left_behind: 0,
+            given_up: std::sync::Mutex::default(),
             settled_before_error: Vec::new(),
             left: None,
             only: None,
@@ -5013,6 +5029,20 @@ impl Engine {
                 Err(e)
             }
         }
+    }
+
+    /// How many failed ranges of `source_type` this process gave up since its
+    /// recovery, because their source does not have them any more. Each was named
+    /// at ERROR. Those that recovery gave up are in its summary, and those that are
+    /// looked for with nothing at their path are in [`Self::ranges_owed`].
+    pub fn ranges_given_up(&self, source_type: &SourceType) -> usize {
+        let given_up = self.given_up.lock().unwrap_or_else(|e| e.into_inner());
+        given_up.get(source_type).copied().unwrap_or_default()
+    }
+
+    fn count_given_up(&self, source_type: &SourceType) {
+        let mut given_up = self.given_up.lock().unwrap_or_else(|e| e.into_inner());
+        *given_up.entry(source_type.clone()).or_default() += 1;
     }
 
     /// How many failed ranges are still in their files and not archived, that
@@ -5623,6 +5653,7 @@ impl Engine {
         // Buffers sealed early because the next read did not continue them
         // (a rotated or truncated file): flushed this cycle, below.
         let mut discontinued: Vec<PendingBuffer> = Vec::new();
+        let read_again = self.ranges_in_buffers(source_type);
         // Rebuilt windows a read carried past their recorded end (#626).
         let mut overshot: Vec<(ProgressMarker, i128)> = Vec::new();
         // Rebuilt windows whose buffer went over the cap while held (#626,
@@ -5943,13 +5974,25 @@ impl Engine {
         // buffers to seal at once below.
         let mut admitted: Option<std::collections::HashSet<String>> = None;
         let (mut refused_rereads, mut failing_rereads) = (Vec::new(), Vec::new());
+        let mut replaced = std::collections::HashSet::new();
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
             self.files_left_behind += files.take_left_behind();
             refused_rereads.extend(files.take_refused_rereads());
             failing_rereads.extend(files.take_failing_rereads());
+            replaced = files.take_replaced();
+        } else if let Some(spools) = adapter.as_any_mut().downcast_mut::<SyslogSpoolSource>() {
+            replaced = spools.take_replaced();
+        }
+        let mut named = Vec::new();
+        if !replaced.is_empty() && !self.recorded.is_empty() {
+            // Before the cuts of these ranges are settled below, which says of
+            // each that nothing is lost.
+            let naming =
+                self.name_ranges_of_replaced(adapter, replaced, &read_again, &discontinued);
+            named = Box::pin(naming).await;
         }
         for path in &refused_rereads {
-            Box::pin(self.owe_refused_reread(adapter, path)).await;
+            Box::pin(self.owe_refused_reread(adapter, path, &named)).await;
         }
         for path in &failing_rereads {
             Box::pin(self.note_failing_reread(adapter, path)).await;
@@ -7187,6 +7230,7 @@ impl Engine {
         let replaced = |marker: &ProgressMarker| adapter.source_replaced(marker);
         for lost in self.failed_ranges.take_lost(replaced, &in_hand) {
             self.count_refused_replay(source_type, &lost);
+            self.count_given_up(source_type);
             let source = marker_source_name(&lost);
             tracing::error!(
                 source_type = %source_type,
@@ -7990,6 +8034,8 @@ impl Engine {
         // first pass's rewinds are not clamped to them. Rewind again so no
         // range that was just committed is read a second time.
         let mut refused: Vec<(ProgressMarker, ProgressMarker)> = Vec::new();
+        // Handed back, and not in the file its source reads.
+        let mut not_there: Vec<(ProgressMarker, ProgressMarker)> = Vec::new();
         for (source_type, markers) in by_source {
             let Some(mut adapter) = self.adapters.remove(&source_type) else {
                 // The decision to replay is durable, but there is nothing to
@@ -8061,13 +8107,43 @@ impl Engine {
                         summary.still_pending += 1;
                         summary.not_handed_back.push(source_type.clone());
                     }
+                } else if owed::is_judged(&source_type) {
+                    // Only the lowest range was held against the file.
+                    let of_unit =
+                        |w: &&RecordedWindow| !w.above_replay && same_content(marker, &w.start);
+                    let failed = scanned.iter().filter(of_unit).cloned().collect();
+                    let mut named = Vec::new();
+                    let lost = Box::pin(owed::of_another_file(adapter.as_mut(), failed)).await;
+                    for lost in lost {
+                        let (start, end) = (lost.window.start.clone(), lost.window.end.clone());
+                        not_there.push((start.clone(), end));
+                        if !Box::pin(self.let_go_of(adapter.as_mut(), &lost)).await {
+                            continue;
+                        }
+                        // Once, however often it failed.
+                        let of = owed::file_and_range(&lost.window);
+                        if named.contains(&of) {
+                            continue;
+                        }
+                        named.push(of);
+                        self.count_refused_replay(&source_type, &start);
+                        tracing::error!(
+                            range = %lost.window.range(),
+                            start = ?start,
+                            error = owed::REPLACED,
+                            "recovery could not hand an incomplete range back to its source; it will not be re-read"
+                        );
+                        summary.still_pending += 1;
+                        summary.not_handed_back.push(source_type.clone());
+                    }
                 }
             }
             self.adapters.insert(source_type, adapter);
         }
         for (window, first) in &missing_above {
             let is_refused = |r: &(_, _)| r.0 == window.start && r.1 == window.end;
-            if !refused.iter().any(is_refused) {
+            // Nor one that was just named as lost.
+            if !refused.iter().chain(&not_there).any(is_refused) {
                 Box::pin(self.owe_what_is_passed(window, *first, &verified_rows)).await?;
             }
         }
@@ -8077,6 +8153,7 @@ impl Engine {
         for window in &scanned {
             let given_up = refused
                 .iter()
+                .chain(&not_there)
                 .any(|r| r.0 == window.start && r.1 == window.end);
             let is_needed =
                 self.owed.holds(window) || self.owed.closes(window) || self.late.has_place(window);
@@ -8097,6 +8174,7 @@ impl Engine {
             let windows = scanned
                 .iter()
                 .filter(|w| w.start.source_type() == source_type)
+                .filter(|w| !not_there.iter().any(|r| r.0 == w.start && r.1 == w.end))
                 .cloned()
                 .collect();
             self.bound_windows(adapter.as_mut(), windows);
@@ -8127,6 +8205,9 @@ impl Engine {
         recovery_span.record("replay_required", summary.replay_required);
         recovery_span.record("superseded", summary.superseded);
         recovery_span.record("still_pending", summary.still_pending);
+        // They are in the summary.
+        let given_up = self.given_up.get_mut();
+        given_up.unwrap_or_else(|e| e.into_inner()).clear();
         Ok(summary)
     }
 
@@ -8982,6 +9063,8 @@ impl Engine {
                         c.observed_size,
                         c.content_fingerprint,
                     );
+                    let born = c.observed_born.as_deref().and_then(recorded_ctime);
+                    ss.seed_birth(&c.path, born);
                 }
             }
         }
@@ -23767,6 +23850,7 @@ mod tests {
         );
         assert_eq!(ranges_named(&logs, TOPIC_GONE), ["p0-10-29"]);
         assert_eq!(topic.refused(), 1);
+        assert_eq!(topic.engine.ranges_given_up(&SourceType::Kafka), 1);
     }
 
     /// Two attempts of one range fail, so the ledger has two rows of it. The
@@ -23863,6 +23947,8 @@ mod tests {
                 topic.passes(5).await;
                 assert_eq!(ranges_named(&logs, TOPIC_GONE), lost, "{case}");
                 assert_eq!(topic.refused(), lost.len() as u64, "{case}");
+                let given_up = topic.engine.ranges_given_up(&SourceType::Kafka);
+                assert_eq!(given_up, lost.len(), "{case}");
                 let kept = &topic.engine.failed_ranges;
                 assert!(kept.is_empty(), "{case}: nothing is kept: {kept:?}");
             }
