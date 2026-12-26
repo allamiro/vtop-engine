@@ -10,6 +10,7 @@ use crate::command::{MetadataCommand, MetadataResponse};
 use crate::keys::MetaKey;
 use crate::keys::MetaNodeId;
 use crate::raft::convert::{membership_to_meta, to_meta_index, vote_to_hard_state};
+use crate::raft::group_room::{GroupRoom, Refused};
 use crate::raft::observation::{MetaStateSize, RaftObservation, RaftServerState};
 use crate::raft::store::MetaRaftStore;
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
@@ -189,6 +190,10 @@ pub trait Consensus: Send + Sync {
     async fn read_index(&self) -> ConsensusResult<ReadFence>;
 }
 
+/// How long a command for a consumer group waits for the state above a mark
+/// before the caller is told to try again.
+const GROUP_ROOM_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Openraft-backed [`Consensus`].
 pub struct OpenraftConsensus {
     raft: MemRaft,
@@ -213,6 +218,8 @@ pub struct OpenraftConsensus {
     /// because the cluster is below level 9 (#706): the operator is told
     /// once per term, not once per command.
     unattributed_noted_term: std::sync::atomic::AtomicU64,
+    /// How large the state may be for a new consumer group.
+    group_room: GroupRoom,
 }
 
 /// Milliseconds since the Unix epoch, as the metadata leader sees them.
@@ -235,6 +242,7 @@ impl OpenraftConsensus {
             leader_clock: std::sync::RwLock::new(None),
             member_probe: std::sync::RwLock::new(None),
             unattributed_noted_term: std::sync::atomic::AtomicU64::new(0),
+            group_room: GroupRoom::default(),
         }
     }
 
@@ -484,6 +492,119 @@ impl OpenraftConsensus {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(std::sync::Arc::new(clock));
     }
 
+    /// Refuse new consumer groups, and new positions of known ones, above these
+    /// snapshot sizes instead of the ones a release has. For tests, which
+    /// cannot fill hundreds of megabytes.
+    pub fn set_group_marks(&self, new_group_bytes: u64, new_position_bytes: u64) {
+        self.group_room
+            .set_marks(new_group_bytes, new_position_bytes);
+    }
+
+    /// The answer to a command that would add a consumer group, or a position
+    /// of one, to a state that is large already ([`GroupRoom`]). `None`: it may
+    /// be proposed.
+    ///
+    /// The answer has the shape of one from the state machine, because gateways
+    /// of every release know that one: they tell the client that the group
+    /// cannot be used, and the client does not try again. Nothing was written,
+    /// so the receipt names the entry applied last, the one the state was
+    /// judged at.
+    ///
+    /// Judged in every role, like the feature gate, for the same reason: a
+    /// follower that did not look could be the leader when it writes. It does
+    /// not refuse: its snapshot is its own, and the leader may see it
+    /// otherwise.
+    ///
+    /// The size is read without the storage lock, which a snapshot holds for as
+    /// long as it is written. Above a mark the state has to be read as well, and
+    /// then the caller waits for the lock and not a thread of the runtime.
+    ///
+    /// Before it refuses, a leader asks the voters whether it still leads, as
+    /// for a linearizable read. All of that takes [`GROUP_ROOM_WAIT`] at most.
+    async fn judge_group_room(
+        &self,
+        command: &MetadataCommand,
+    ) -> ConsensusResult<Option<CommitReceipt>> {
+        let Some(store) = self.store.as_ref().filter(|_| GroupRoom::concerns(command)) else {
+            return Ok(None);
+        };
+        if !self.group_room.is_tight(store.newest_snapshot_bytes()) {
+            return Ok(None);
+        }
+        let deadline = tokio::time::Instant::now() + GROUP_ROOM_WAIT;
+        let judged = tokio::time::timeout_at(deadline, self.judge_by_state(command, store)).await;
+        if matches!(judged, Ok(None)) {
+            return Ok(None);
+        }
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(ConsensusError::NotLeader {
+                leader: metrics.current_leader.map(MetaNodeId),
+            });
+        }
+        let not_read = || {
+            ConsensusError::Refused(format!(
+                "this metadata leader could not read its state within {GROUP_ROOM_WAIT:?}, \
+                 because it writes a snapshot; nothing was proposed. Try again"
+            ))
+        };
+        let Ok(Some((_, log_id))) = judged else {
+            return Err(not_read());
+        };
+        // The group can be in an entry of an earlier term that this leader has
+        // not applied yet, and the answer below is final for the client.
+        if log_id.term < metrics.current_term {
+            return Err(ConsensusError::Refused(
+                "this metadata leader is new and has not applied the log of the one before it; \
+                 nothing was proposed. Try again"
+                    .to_owned(),
+            ));
+        }
+        // Another node can lead by now without this one knowing, and the group
+        // can be in what that one wrote.
+        let leads = tokio::time::timeout_at(deadline, self.raft.ensure_linearizable()).await;
+        if !matches!(leads, Ok(Ok(_))) {
+            return Err(ConsensusError::Refused(
+                "this metadata leader could not confirm that it still leads; nothing was \
+                 proposed. Try again"
+                    .to_owned(),
+            ));
+        }
+        // Again, now that everything committed before is applied here.
+        let judged = tokio::time::timeout_at(deadline, self.judge_by_state(command, store)).await;
+        let Some((refused, log_id)) = judged.map_err(|_| not_read())? else {
+            return Ok(None);
+        };
+        self.group_room.refused(&refused);
+        Ok(Some(CommitReceipt {
+            log_id,
+            response: MetadataResponse::Rejected(refused.error),
+        }))
+    }
+
+    /// Why the state has no room for `command`, if it has none, and the entry it
+    /// was judged at. Waits until the storage lock is free.
+    async fn judge_by_state(
+        &self,
+        command: &MetadataCommand,
+        store: &MetaRaftStore,
+    ) -> Option<(Refused, WireLogId)> {
+        loop {
+            let judged = store.try_with_storage(|storage| {
+                let refused = self.group_room.refuse(command, storage)?;
+                let judged_at = WireLogId {
+                    term: storage.last_applied_term(),
+                    index: storage.last_applied(),
+                };
+                Some((refused, judged_at))
+            });
+            match judged {
+                Some(judged) => return judged,
+                None => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+            }
+        }
+    }
+
     /// The receipt for a request this node already applied, answered from
     /// its dedup table: the original response, as of the applied index it
     /// was read at. `None` when the table no longer remembers it, or the node
@@ -580,11 +701,14 @@ impl OpenraftConsensus {
     /// while the state machine is busy, or on a node built without applied
     /// state.
     pub fn state_size(&self) -> Option<MetaStateSize> {
+        let (groups_refused, positions_refused) = self.group_room.refusals();
         self.store
             .as_ref()?
             .try_with_storage(|storage| MetaStateSize {
                 records: storage.state().record_count() as u64,
                 newest_snapshot_bytes: storage.snapshots().newest().map(|meta| meta.bytes),
+                groups_refused,
+                positions_refused,
             })
     }
 
@@ -1424,6 +1548,9 @@ impl Consensus for OpenraftConsensus {
                     bound_ms: skew.bound_ms,
                 });
             }
+        }
+        if let Some(refusal) = self.judge_group_room(&command).await? {
+            return Ok(refusal);
         }
         let response = self
             .raft

@@ -45,6 +45,7 @@ impl RaftSnapshotBuilder<MetaRaftTypeConfig> for MetaRaftStateMachine {
     ) -> Result<Snapshot<MetaRaftTypeConfig>, StorageError<NodeId>> {
         let mut guard = self.store.lock();
         let meta = guard.storage.write_snapshot().map_err(sto_err_snapshot)?;
+        self.store.note_newest_snapshot(&guard.storage);
         // The audit frontier is saved at every snapshot build (#706), so it
         // never falls further behind the log the snapshot lets be purged
         // than one interval. Read without the delivery lock: it only rises,
@@ -222,6 +223,7 @@ impl RaftStateMachine<MetaRaftTypeConfig> for MetaRaftStateMachine {
         // to the sidecar) inside install_snapshot_bytes — no post-publish
         // sidecar-only window.
         install_snapshot_bytes(&mut guard, &bytes, membership_meta)?;
+        self.store.note_newest_snapshot(&guard.storage);
         // Align adapter bookkeeping with the installed snapshot. The VTOP
         // file carries its own last_index/term/membership; openraft's meta is
         // the authority for the StoredMembership log_id.
@@ -373,6 +375,27 @@ mod feature_level_refusal_tests {
             assert_eq!(storage.last_applied(), 0);
             assert_eq!(storage.state().feature_level(), BASELINE_FEATURE_LEVEL);
         });
+    }
+
+    /// The marks for consumer groups are compared with this size, also on a node
+    /// that has not written a snapshot itself.
+    #[tokio::test]
+    async fn the_size_of_the_newest_snapshot_is_known_after_an_install_and_a_start() {
+        let (_sim, env, mut machine) = follower();
+        assert_eq!(machine.store().newest_snapshot_bytes(), 0);
+        let (meta, bytes) = snapshot_at(SUPPORTED_FEATURE_LEVEL);
+        machine
+            .install_snapshot(&meta, Box::new(Cursor::new(bytes)))
+            .await
+            .unwrap();
+        let on_disk = machine
+            .store()
+            .with_storage(|storage| storage.snapshots().newest().unwrap().bytes);
+        assert!(on_disk > 0);
+        assert_eq!(machine.store().newest_snapshot_bytes(), on_disk);
+
+        let reopened = MetaRaftStore::open_in(&env, "/follower", cluster()).unwrap();
+        assert_eq!(reopened.newest_snapshot_bytes(), on_disk);
     }
 
     /// openraft purges the log up to a snapshot while the snapshot is being

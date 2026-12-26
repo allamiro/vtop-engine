@@ -1538,6 +1538,70 @@ impl MetaStateMachine {
         machine
     }
 
+    /// A state with `count` consumer groups as a gateway makes them, each under
+    /// a name of the greatest length, with one member and one position.
+    #[cfg(test)]
+    pub(crate) fn with_groups_for_test(count: u128) -> Self {
+        let mut machine = Self::new();
+        let (topic_uuid, range_uuid) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        for nth in 0..count {
+            let group_uuid = Uuid::from_u128(nth);
+            let member_uuid = Uuid::from_u128(!nth);
+            let name = format!("{nth:0>width$}", width = crate::keys::MAX_GROUP_NAME_BYTES);
+            let assigned = vec![RangeAssignment {
+                topic_uuid,
+                range_uuid,
+            }];
+            let records = [
+                (
+                    MetaKey::GroupByName { name: name.clone() },
+                    MetaValue::GroupName(GroupNameRecord { group_uuid }),
+                ),
+                (
+                    MetaKey::Group { group_uuid },
+                    MetaValue::Group(ConsumerGroupRecord {
+                        name,
+                        generation: 1,
+                    }),
+                ),
+                (
+                    MetaKey::GroupMember {
+                        group_uuid,
+                        member_uuid,
+                    },
+                    MetaValue::GroupMember(GroupMemberRecord {
+                        generation: 0,
+                        last_heartbeat_apply_index: 1,
+                        assigned,
+                    }),
+                ),
+                (
+                    MetaKey::GroupCursor {
+                        group_uuid,
+                        topic_uuid,
+                        range_uuid,
+                    },
+                    MetaValue::GroupCursor(CursorCheckpointRecord {
+                        topic_epoch: 1,
+                        range_generation: 0,
+                        segment_uuid: Uuid::nil(),
+                        segment_generation: 0,
+                        segment_root: [0; 32],
+                        record_offset: 1,
+                        record_index: 0,
+                        lineage_transition_id: None,
+                        checkpoint_generation: 1,
+                        committed_by_member: member_uuid,
+                    }),
+                ),
+            ];
+            for (key, value) in records {
+                machine.records.insert(key.encode(), value);
+            }
+        }
+        machine
+    }
+
     /// The range's recorded replica set, if one was ever recorded (#553).
     pub fn range_replica_set(
         &self,
@@ -3908,20 +3972,10 @@ impl MetaStateMachine {
         // Exclusive ownership: a range may be assigned to at most one live
         // member of the group. Overlapping assignment during rebalance is
         // rejected rather than allowing concurrent cursor commits.
-        for (key_bytes, value) in &self.records {
-            let Ok(MetaKey::GroupMember {
-                group_uuid: other_group,
-                member_uuid: other_member,
-            }) = MetaKey::decode(key_bytes)
-            else {
-                continue;
-            };
-            if other_group != group_uuid || other_member == member_uuid {
+        for (other_member, other) in self.group_members(group_uuid) {
+            if other_member == member_uuid {
                 continue;
             }
-            let MetaValue::GroupMember(other) = value else {
-                continue;
-            };
             for assignment in ranges {
                 if other.assigned.iter().any(|held| {
                     held.topic_uuid == assignment.topic_uuid
@@ -4273,6 +4327,26 @@ impl MetaStateMachine {
         })
     }
 
+    /// The members of one group. Keys sort by kind, then group, so this reads
+    /// those of the group alone, however many records the state holds.
+    fn group_members(&self, group_uuid: Uuid) -> impl Iterator<Item = (Uuid, &GroupMemberRecord)> {
+        let key = |member: u128| {
+            MetaKey::GroupMember {
+                group_uuid,
+                member_uuid: Uuid::from_u128(member),
+            }
+            .encode()
+        };
+        self.records
+            .range(key(0)..=key(u128::MAX))
+            .filter_map(|(key, value)| match (MetaKey::decode(key), value) {
+                (Ok(MetaKey::GroupMember { member_uuid, .. }), MetaValue::GroupMember(member)) => {
+                    Some((member_uuid, member))
+                }
+                _ => None,
+            })
+    }
+
     /// The membership a range's gateway needs, made so in one step (#457
     /// slice 2b): the group exists under its name, this member is in it, and
     /// it holds this range. Every part is idempotent — what already stands is
@@ -4331,20 +4405,10 @@ impl MetaStateMachine {
         }
         // Exclusive ownership, as `AssignMemberRanges` has it: a range belongs
         // to at most one live member of the group.
-        for (key_bytes, value) in &self.records {
-            let Ok(MetaKey::GroupMember {
-                group_uuid: other_group,
-                member_uuid: other_member,
-            }) = MetaKey::decode(key_bytes)
-            else {
-                continue;
-            };
-            if other_group != group_uuid || other_member == member_uuid {
+        for (other_member, other) in self.group_members(group_uuid) {
+            if other_member == member_uuid {
                 continue;
             }
-            let MetaValue::GroupMember(other) = value else {
-                continue;
-            };
             if other
                 .assigned
                 .iter()
@@ -9474,6 +9538,67 @@ mod tests {
                 MetadataResponse::Rejected(MetadataError::InvalidTransition(_))
             ),
             "nothing left to release"
+        );
+    }
+
+    /// A group's members are read by their key prefix, and are the ones that a
+    /// look at every record finds, with neighbours on both sides.
+    #[test]
+    fn a_groups_members_are_read_without_the_other_records() {
+        let mut machine = leaseable_range(10).0;
+        let ids = [0, 1, 2, 0xff, 1 << 64, u128::MAX - 1, u128::MAX].map(Uuid::from_u128);
+        for (nth, group_uuid) in ids.into_iter().enumerate() {
+            // The second and the last have none.
+            for member_uuid in ids.into_iter().take(if nth % 5 == 1 { 0 } else { nth + 2 }) {
+                let member = GroupMemberRecord {
+                    generation: 0,
+                    last_heartbeat_apply_index: 0,
+                    assigned: Vec::new(),
+                };
+                machine.records.insert(
+                    MetaKey::GroupMember {
+                        group_uuid,
+                        member_uuid,
+                    }
+                    .encode(),
+                    MetaValue::GroupMember(member),
+                );
+            }
+        }
+        for wanted in ids.into_iter().chain([Uuid::from_u128(3)]) {
+            let of_all: Vec<Uuid> = machine
+                .records
+                .keys()
+                .filter_map(|key| match MetaKey::decode(key) {
+                    Ok(MetaKey::GroupMember {
+                        group_uuid,
+                        member_uuid,
+                    }) if group_uuid == wanted => Some(member_uuid),
+                    _ => None,
+                })
+                .collect();
+            let read: Vec<Uuid> = machine.group_members(wanted).map(|(id, _)| id).collect();
+            assert_eq!(read, of_all, "{wanted}");
+        }
+        let last = machine.group_members(ids[5]).last().map(|(id, _)| id);
+        assert_eq!(last, Some(ids[6]), "the highest id there is");
+    }
+
+    /// What one group adds at most, which the marks of `raft::group_room` stand
+    /// on: a new group a voter may still take below them must leave room for
+    /// the entries of a whole snapshot interval, and more, under the 256 MiB
+    /// that older releases can write.
+    #[test]
+    fn the_most_one_group_adds_leaves_room_below_the_older_ceiling() {
+        let size = |groups| {
+            let state = MetaStateMachine::with_groups_for_test(groups);
+            state.encode_snapshot().unwrap().len() as u64
+        };
+        let one_more = size(11) - size(10);
+        assert_eq!(one_more, 823);
+        let still_coming = 7_000 * one_more;
+        assert!(
+            crate::raft::group_room::NEW_POSITION_SNAPSHOT_BYTES + still_coming < 250 * 1024 * 1024
         );
     }
 

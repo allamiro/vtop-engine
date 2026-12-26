@@ -30,7 +30,7 @@
 use crate::messages::ErrorCode;
 use crate::offsets::{Committed, OffsetStore};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 use vtop_meta::command::derived_group_uuid;
@@ -164,6 +164,8 @@ pub struct MetadataOffsetStore {
     metadata_dropped_said: AtomicBool,
     /// Reads of a cursor that metadata did not answer.
     unread: std::sync::atomic::AtomicU64,
+    /// Commits the plane refused under one of its limits.
+    over_a_limit: AtomicU64,
 }
 
 impl MetadataOffsetStore {
@@ -181,6 +183,7 @@ impl MetadataOffsetStore {
             groups: Mutex::new(HashMap::new()),
             metadata_dropped_said: AtomicBool::new(false),
             unread: Default::default(),
+            over_a_limit: AtomicU64::new(0),
         }
     }
 
@@ -365,12 +368,7 @@ impl MetadataOffsetStore {
                 Err(ErrorCode::InvalidGroupId)
             }
             MetadataResponse::Rejected(MetadataError::Limit(reason)) => {
-                tracing::warn!(
-                    group,
-                    reason,
-                    "kafka offsets: the plane refuses the membership"
-                );
-                Err(ErrorCode::InvalidGroupId)
+                Err(self.over_a_limit(group, target.range_uuid, &reason))
             }
             other => {
                 let step = if target.coordinated {
@@ -381,6 +379,27 @@ impl MetadataOffsetStore {
                 Err(self.unexpected(step, group, target.range_uuid, other))
             }
         }
+    }
+
+    /// The plane has no room for the group, or for its position on this range.
+    /// A code that clients do not retry: waiting makes no room. Logged at each
+    /// power of two, with the total.
+    fn over_a_limit(&self, group: &str, range: Uuid, reason: &str) -> ErrorCode {
+        let refused = self.over_a_limit.fetch_add(1, Ordering::Relaxed) + 1;
+        if refused.is_power_of_two() {
+            tracing::warn!(
+                group,
+                range = %range,
+                refused,
+                reason,
+                code = ErrorCode::InvalidGroupId.as_i16(),
+                "kafka OffsetCommit refused: the metadata plane takes nothing new for this group. \
+                 Nothing was stored, and the client was answered INVALID_GROUP_ID. A consumer \
+                 that goes on without its commits starts at auto.offset.reset next time. Commits \
+                 refused so far, across all groups: {refused}"
+            );
+        }
+        ErrorCode::InvalidGroupId
     }
 
     fn unexpected(
@@ -732,9 +751,8 @@ impl OffsetStore for MetadataOffsetStore {
                     return Err(ErrorCode::OffsetOutOfRange);
                 }
                 MetadataResponse::Rejected(MetadataError::Limit(reason)) => {
-                    tracing::warn!(group, reason, "kafka offsets: the plane refuses the commit");
                     self.remember_range(group, target.range_uuid, state);
-                    return Err(ErrorCode::InvalidRequest);
+                    return Err(self.over_a_limit(group, target.range_uuid, &reason));
                 }
                 other => {
                     self.remember_range(group, target.range_uuid, state);
@@ -829,7 +847,6 @@ impl OffsetStore for MetadataOffsetStore {
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::atomic::AtomicU64;
     use vtop_meta::{MetaKey, MetaStateMachine, MetaValue};
 
     const TOPIC_UUID: Uuid = Uuid::from_u128(0x20);
@@ -1504,5 +1521,35 @@ mod tests {
             store.commit("g", "events", 1, at(1)).await,
             Err(ErrorCode::UnknownTopicOrPartition)
         );
+    }
+
+    /// A plane without room answers a code that clients do not retry, for the
+    /// group and for its position alike, and nothing of the group is kept here:
+    /// each refused name would otherwise stay in the gateway's memory.
+    #[tokio::test]
+    async fn a_group_the_plane_has_no_room_for_is_refused_for_good() {
+        let plane = Arc::new(ScriptedPlane::default());
+        let store = MetadataOffsetStore::new(
+            Arc::clone(&plane) as Arc<dyn CursorPlane>,
+            FixedLease::holding(7),
+            identity(),
+        );
+        for name in ["a", "b", "c"] {
+            plane.rejected(MetadataError::limit("no room"));
+            assert_eq!(
+                store.commit(name, "events", 0, at(1)).await,
+                Err(ErrorCode::InvalidGroupId)
+            );
+        }
+        assert_eq!(plane.sent.lock().unwrap().len(), 3, "one proposal each");
+        assert!(store.groups.lock().unwrap().is_empty());
+
+        plane.answer(Ok(ack()));
+        plane.rejected(MetadataError::limit("no room"));
+        assert_eq!(
+            store.commit("d", "events", 0, at(1)).await,
+            Err(ErrorCode::InvalidGroupId)
+        );
+        assert_eq!(store.over_a_limit.load(Ordering::Relaxed), 4);
     }
 }

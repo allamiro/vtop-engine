@@ -27,7 +27,30 @@ const CHECKSUM_LEN: usize = 32;
 const MAX_SNAPSHOT_ID_BYTES: usize = 64;
 const MAX_MEMBERSHIP_BLOCK_BYTES: usize = 64 * 1024;
 /// Explicit ceiling so a corrupt length field can never allocate the moon.
-const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 256 * 1024 * 1024;
+///
+/// Releases before v0.12.17 write and read 256 MiB at most. A state above that
+/// stopped every one of their voters for good, because the next snapshot could
+/// not be written; the higher ceiling is what lets them start again. A snapshot
+/// above 256 MiB is refused by those releases, so there is no way back to one
+/// while the state is that large.
+const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+#[cfg(not(test))]
+fn max_payload_bytes() -> u64 {
+    MAX_SNAPSHOT_PAYLOAD_BYTES
+}
+
+/// The ceiling, or the lower one a test put in its place on its own thread.
+#[cfg(test)]
+fn max_payload_bytes() -> u64 {
+    CEILING_FOR_TEST.get().unwrap_or(MAX_SNAPSHOT_PAYLOAD_BYTES)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CEILING_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
 /// How many published snapshots survive a successful publication.
 const KEEP_NEWEST: usize = 2;
 
@@ -88,7 +111,7 @@ pub(crate) fn encode_snapshot_file(
     if membership_bytes.len() > MAX_MEMBERSHIP_BLOCK_BYTES {
         return Err(invalid("membership block exceeds its bound".to_owned()));
     }
-    if payload.len() as u64 > MAX_SNAPSHOT_PAYLOAD_BYTES {
+    if payload.len() as u64 > max_payload_bytes() {
         return Err(invalid("snapshot payload exceeds its bound".to_owned()));
     }
     // v1 when no membership LogId (legacy golden + callers); v2 embeds it so
@@ -231,7 +254,7 @@ pub(crate) fn decode_snapshot_file(
     let payload_len = reader
         .u64("snapshot payload length")
         .map_err(|error| codec_corrupt(path, &error))?;
-    if payload_len > MAX_SNAPSHOT_PAYLOAD_BYTES {
+    if payload_len > max_payload_bytes() {
         return Err(corrupt(path, "snapshot payload exceeds its bound"));
     }
     let payload = reader

@@ -15,6 +15,7 @@ use crate::storage::snapshot::MetaSnapshots;
 use crate::{MetaStorage, MetaStorageConfig, MetaStoreResult};
 use openraft::{LogId, StoredMembership};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 use vtop_log::env::Env;
@@ -49,6 +50,9 @@ pub struct MetaRaftStore {
     /// `inner` wherever both are held; see [`super::audit_delivery`].
     pub(crate) delivery: Arc<Mutex<super::audit_delivery::DeliveryState>>,
     pub(crate) progress: Arc<super::audit_delivery::AuditProgress>,
+    /// Size of the newest snapshot, 0 before the first. Beside the lock, for
+    /// readers that must not wait while a snapshot is written.
+    newest_snapshot: Arc<AtomicU64>,
 }
 
 /// A [`MetaRaftStore`] that does not keep it alive.
@@ -56,6 +60,7 @@ pub(crate) struct WeakMetaRaftStore {
     inner: std::sync::Weak<Mutex<MetaRaftInner>>,
     delivery: std::sync::Weak<Mutex<super::audit_delivery::DeliveryState>>,
     progress: std::sync::Weak<super::audit_delivery::AuditProgress>,
+    newest_snapshot: std::sync::Weak<AtomicU64>,
 }
 
 impl WeakMetaRaftStore {
@@ -64,6 +69,7 @@ impl WeakMetaRaftStore {
             inner: self.inner.upgrade()?,
             delivery: self.delivery.upgrade()?,
             progress: self.progress.upgrade()?,
+            newest_snapshot: self.newest_snapshot.upgrade()?,
         })
     }
 }
@@ -118,6 +124,7 @@ impl MetaRaftStore {
         Ok(Self {
             delivery,
             progress,
+            newest_snapshot: Arc::new(AtomicU64::new(newest_snapshot_bytes(&storage))),
             inner: Arc::new(Mutex::new(MetaRaftInner {
                 env: env.clone(),
                 data_dir,
@@ -164,6 +171,7 @@ impl MetaRaftStore {
             inner: Arc::downgrade(&self.inner),
             delivery: Arc::downgrade(&self.delivery),
             progress: Arc::downgrade(&self.progress),
+            newest_snapshot: Arc::downgrade(&self.newest_snapshot),
         }
     }
 
@@ -171,6 +179,17 @@ impl MetaRaftStore {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Size of the newest snapshot, 0 before the first. Takes no lock.
+    pub(crate) fn newest_snapshot_bytes(&self) -> u64 {
+        self.newest_snapshot.load(Ordering::Relaxed)
+    }
+
+    /// A snapshot was written or installed. Called with the lock still held.
+    pub(crate) fn note_newest_snapshot(&self, storage: &MetaStorage) {
+        self.newest_snapshot
+            .store(newest_snapshot_bytes(storage), Ordering::Relaxed);
     }
 
     /// Inspect the underlying state machine (test / admin helper).
@@ -191,6 +210,10 @@ impl MetaRaftStore {
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
+}
+
+fn newest_snapshot_bytes(storage: &MetaStorage) -> u64 {
+    storage.snapshots().newest().map_or(0, |meta| meta.bytes)
 }
 
 fn recover_membership(
