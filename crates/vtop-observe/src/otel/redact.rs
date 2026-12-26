@@ -24,11 +24,16 @@ fn redact_urls(message: &str) -> String {
     let mut rest = message;
     while let Some(at) = rest.find("://") {
         let before = &rest[..at];
-        let scheme_start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |i| i + 1);
-        out.push_str(&before[..scheme_start]);
-        let scheme = &before[scheme_start..];
+        // The scheme is ASCII, so its characters are its bytes. The character
+        // in front of it need not be: it can take up to four bytes, and a cut
+        // one byte after its start is no cut between characters.
+        let scheme_len = before
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .count();
+        let (text, scheme) = before.split_at(before.len() - scheme_len);
+        out.push_str(text);
         let after = &rest[at + 3..];
         let end = after
             .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | '`' | ')'))
@@ -141,6 +146,179 @@ mod tests {
             "dispatch failure: http://minio:9000"
         );
         assert_eq!(redact("no url here"), "no url here");
+    }
+
+    /// Characters of two, three and four bytes, one of them a space.
+    const WIDE: [char; 8] = [
+        '\u{e9}',
+        '\u{df}',
+        '\u{a0}',
+        '\u{201c}',
+        '\u{2192}',
+        '\u{6f22}',
+        '\u{1f600}',
+        '\u{10348}',
+    ];
+
+    /// Every place a character of more than one byte can take next to what is
+    /// cut: in front of it, behind it, and inside a URL.
+    #[test]
+    fn a_character_of_more_than_one_byte_may_stand_anywhere() {
+        let mac = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+        let key = "AKIAIOSFODNN7EXAMPLE";
+        for c in WIDE {
+            for (message, expected) in [
+                // In front of a URL, with and without a scheme.
+                (
+                    format!("{c}https://u:pw@h.example/p?s=1"),
+                    format!("{c}https://h.example"),
+                ),
+                (
+                    format!("at {c}{c}s3://bucket/key"),
+                    format!("at {c}{c}s3://bucket"),
+                ),
+                (format!("{c}://u:pw@h/p"), format!("{c}://h")),
+                (
+                    format!("https{c}ftp://u:pw@h/p"),
+                    format!("https{c}ftp://h"),
+                ),
+                // Between two URLs, and behind the last one.
+                (
+                    format!("https://a/1 {c}https://u:pw@b/2 {c}"),
+                    format!("https://a {c}https://b {c}"),
+                ),
+                // Inside one: the user-info, the host, the path.
+                (
+                    format!("https://u{c}:p{c}w@h.example/p").replace('\u{a0}', "x"),
+                    "https://h.example".to_owned(),
+                ),
+                (
+                    format!("https://h.example/{c}?s={c}").replace('\u{a0}', "x"),
+                    "https://h.example".to_owned(),
+                ),
+                // Next to a hex run and to a key id.
+                (format!("{c}{mac}{c}"), format!("{c}<hex>{c}")),
+                (format!("{c}{key}{c}"), format!("{c}<key-id>{c}")),
+                (
+                    format!("{mac}{c}{key}{c}https://u:pw@h/p"),
+                    format!("<hex>{c}<key-id>{c}https://h"),
+                ),
+                // Alone.
+                (c.to_string(), c.to_string()),
+            ] {
+                assert_eq!(redact(&message), expected, "{message:?}");
+            }
+        }
+    }
+
+    /// A small generator of its own: the same numbers on every run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: usize) -> usize {
+            // xorshift64
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 % n as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+            of[self.below(of.len())]
+        }
+    }
+
+    /// Text put together at random from what is cut and what is kept, with
+    /// the answer put together beside it.
+    #[test]
+    fn random_text_keeps_what_is_kept_and_loses_what_is_cut() {
+        let mut numbers = Numbers(0x5eed_0001);
+        // None of these belongs to a scheme, a hex run or a key id. A URL
+        // ends at the space that follows it.
+        let plain = [' ', '\n', '(', '=', ',', '\'', '"', '_', '#', '@', '/'];
+        for _ in 0..20_000 {
+            let (mut message, mut expected) = (String::new(), String::new());
+            for _ in 0..=numbers.below(6) {
+                for _ in 0..=numbers.below(3) {
+                    let c = if numbers.below(2) == 0 {
+                        numbers.pick(&WIDE)
+                    } else {
+                        numbers.pick(&plain)
+                    };
+                    message.push(c);
+                    expected.push(c);
+                }
+                let inside = numbers.pick(&['a', '\u{e9}', '\u{6f22}', '\u{1f600}']);
+                let (cut, kept) = match numbers.below(4) {
+                    0 => (
+                        format!("https://user:SECRET{inside}@h.example:9000/{inside}?sig=SECRET "),
+                        "https://h.example:9000 ",
+                    ),
+                    1 => (format!("s3://bucket/{inside}/SECRET "), "s3://bucket "),
+                    2 => ("0123456789abcdef".repeat(2 + numbers.below(3)), "<hex>"),
+                    _ => ("ASIAIOSFODNN7EXAMPLE".to_owned(), "<key-id>"),
+                };
+                message.push_str(&cut);
+                expected.push_str(kept);
+            }
+            assert_eq!(redact(&message), expected, "{message:?}");
+        }
+    }
+
+    /// Any text at all: whatever stands next to whatever, there is an answer,
+    /// and it holds no hex run.
+    #[test]
+    fn random_characters_are_always_answered() {
+        let mut numbers = Numbers(0x5eed_0002);
+        let pieces = [
+            "://",
+            "https",
+            "s3",
+            "+",
+            "-",
+            ".",
+            "@",
+            "/",
+            "?",
+            "#",
+            ":",
+            " ",
+            "'",
+            ")",
+            "AKIA",
+            "ASIA",
+            "A",
+            "7",
+            "f",
+            "0123456789abcdef",
+            "\u{0}",
+            "\u{7f}",
+            "\u{80}",
+            "\u{7ff}",
+            "\u{800}",
+            "\u{ffff}",
+            "\u{10000}",
+            "\u{10ffff}",
+            "\u{301}",
+            "\u{2003}",
+        ];
+        for _ in 0..50_000 {
+            let mut message = String::new();
+            for _ in 0..numbers.below(24) {
+                message.push_str(numbers.pick(&pieces));
+                if numbers.below(4) == 0 {
+                    let any = numbers.below(0x11_0000) as u32;
+                    message.push(char::from_u32(any).unwrap_or('\u{fffd}'));
+                }
+            }
+            let redacted = redact(&message);
+            let longest = redacted
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .map(str::len)
+                .max()
+                .unwrap_or(0);
+            assert!(longest < 32, "{message:?} became {redacted:?}");
+        }
     }
 
     #[test]

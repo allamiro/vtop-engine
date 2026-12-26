@@ -1,6 +1,5 @@
 //! [`openraft::storage::RaftStateMachine`] over [`crate::MetaStorage`].
 
-use crate::raft::audit_delivery::{applied_command_record, applied_membership_record};
 use crate::raft::convert::{
     membership_to_meta, meta_to_membership, raft_log_id, sto_err_apply, sto_err_snapshot,
     to_meta_index, to_raft_index,
@@ -21,21 +20,15 @@ use std::io::Cursor;
 #[derive(Clone)]
 pub struct MetaRaftStateMachine {
     store: MetaRaftStore,
-    /// This metadata node, named in its applied audit records (#694).
-    node_id: Option<NodeId>,
 }
 
 impl MetaRaftStateMachine {
     pub fn new(store: MetaRaftStore) -> Self {
-        Self {
-            store,
-            node_id: None,
-        }
+        Self { store }
     }
 
-    /// Name this replica in its applied audit records.
-    pub fn with_node_id(mut self, node_id: NodeId) -> Self {
-        self.node_id = Some(node_id);
+    /// Name this replica in its applied audit records (#694).
+    pub fn with_node_id(self, node_id: NodeId) -> Self {
         self.store.set_audit_node_id(node_id);
         self
     }
@@ -148,7 +141,7 @@ impl RaftStateMachine<MetaRaftTypeConfig> for MetaRaftStateMachine {
                         sto_err_apply(entry.log_id, format!("encode response: {error}"))
                     })?;
                     if let Some(record) =
-                        applied_command_record(self.node_id, index, term, command, Some(&response))
+                        delivery.command_record(index, term, command, Some(&response))
                     {
                         applied.push(record);
                     }
@@ -160,7 +153,7 @@ impl RaftStateMachine<MetaRaftTypeConfig> for MetaRaftStateMachine {
                     let meta = membership_to_meta(membership)?;
                     guard.last_membership =
                         StoredMembership::new(Some(entry.log_id), membership.clone());
-                    applied.push(applied_membership_record(self.node_id, index, term, &meta));
+                    applied.push(delivery.membership_record(index, term, &meta));
                     out.push(Vec::new());
                 }
                 EntryPayload::Blank => out.push(Vec::new()),

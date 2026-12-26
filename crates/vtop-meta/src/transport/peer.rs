@@ -186,7 +186,7 @@ impl PeerServer {
             // Every time, not once per process: silence makes "no policy"
             // indistinguishable from a policy that happens to permit what is
             // being observed.
-            eprintln!(
+            crate::stderr_line!(
                 "warning: metadata peer endpoint {bound} is PLAINTEXT: peer requests carry no \
                  certificate, so the Raft sender in each request is SELF-ASSERTED and cannot be \
                  verified. Group membership rests entirely on network isolation."
@@ -231,7 +231,7 @@ fn tracing_peer_error(peer: SocketAddr, error: TransportError) {
     // is said on stderr, at most once per interval - the leader retries
     // continuously.
     if from_newer_release(&error) && peer_newer_warning_due() {
-        eprintln!(
+        crate::stderr_line!(
             "metadata peer {peer} sent a frame this build cannot decode ({error}): it runs a \
              newer release. This voter can append nothing more until it is upgraded too; \
              finish the rollout of the metadata tier"
