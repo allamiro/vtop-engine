@@ -153,6 +153,11 @@ enough. `/healthz` can still answer.
 - How often the process has started, and its last ERROR line.
 - A start on a large ledger: recovery is still reading if the log has no ERROR
   line and the process uses CPU or disk.
+- A start that compares large files with what is archived under other names
+  (renamed or copied ones). From v0.13.0 the log says `comparing up to ... in
+  all` before that if it is more than 1 GiB. `/healthz` answers meanwhile. An
+  orderly stop waits until it is done; a kill loses nothing, but the next start
+  begins again.
 - The newest log line. If it is as old as the last pass and the mounts answer,
   look at what takes the logs. `ls -l /proc/PID/fd/2` shows where they go:
   `pipe:`, `socket:` or a file. As root, `grep . /proc/PID/task/*/wchan` names
