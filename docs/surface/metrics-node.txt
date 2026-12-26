@@ -66,6 +66,8 @@ vtop_broker_sessions_failed_total counter
 vtop_broker_sessions_refused_total counter reason
 vtop_kafka_gateway_serving gauge
 vtop_kafka_requests_refused_total counter api,reason
+vtop_kafka_sessions_failed_total counter
+vtop_listener_connections_failed_total counter plane
 vtop_listener_connections_refused_total counter plane,reason
 vtop_meta_client_voter_changes_total counter reason
 vtop_meta_group_cursor_offset gauge group,range,topic
@@ -85,6 +87,7 @@ vtop_meta_raft_term gauge
 vtop_meta_raft_voters gauge
 vtop_meta_snapshot_bytes gauge
 vtop_meta_state_records gauge
+vtop_metrics_connections_failed_total counter
 vtop_node_info gauge node_id,role
 vtop_otel_export_failures_total counter signal
 vtop_otel_export_queue_length gauge

@@ -103,12 +103,13 @@ pub fn init_registry() -> Result<&'static telemetry::Metrics, String> {
                  from /metrics, and batches are unaffected"
             );
         }
-        let certificates = vtop_observe::certificates::register(&m.registry)
-            .and_then(|()| vtop_observe::certificates::register_reloads(&m.registry));
-        if let Err(e) = certificates {
+        let endpoint = vtop_observe::certificates::register(&m.registry)
+            .and_then(|()| vtop_observe::certificates::register_reloads(&m.registry))
+            .and_then(|()| vtop_observe::server::register_failures(&m.registry));
+        if let Err(e) = endpoint {
             tracing::warn!(
                 error = %e,
-                "the metrics of the metrics endpoint's certificate could not be registered; they \
+                "the metrics of the metrics endpoint itself could not be registered; they \
                  will be missing from /metrics, and batches are unaffected"
             );
         }

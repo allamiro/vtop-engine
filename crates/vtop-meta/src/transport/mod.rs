@@ -41,7 +41,7 @@ pub use admin::{
 };
 pub use authz::{AdminAuthorizer, AdminIdentity, CommandClass, Refusal};
 pub use limit::{
-    ConnectionLimit, DEFAULT_MAX_ADMIN_CONNECTIONS, DEFAULT_MAX_PEER_CONNECTIONS,
+    ConnectionLimit, ConnectionSlot, DEFAULT_MAX_ADMIN_CONNECTIONS, DEFAULT_MAX_PEER_CONNECTIONS,
     DEFAULT_MAX_REPLICA_CONNECTIONS,
 };
 pub use maybe_tls::{
