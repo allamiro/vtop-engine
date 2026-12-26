@@ -1,0 +1,70 @@
+name: a test of the failed ranges, repeated (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/given-up-repeat-*
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+  T: owed::two_failing_re_reads_leave_process_once_a_pass_for_the_file_at_the_path
+jobs:
+  repeat:
+    name: 100 times on a busy machine, and without the repair of the helper
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - run: rustup toolchain install stable --profile minimal && rustup default stable
+    - name: build, with and without the repair
+      run: |
+        set -euo pipefail
+        build() {
+          cargo test -p vtop-cli --no-default-features --lib --locked --no-run --message-format=json > build.json
+          python3 -c 'import json;print([m["executable"] for m in map(json.loads,open("build.json")) if m.get("executable") and m["target"]["name"] in ("vtop_cli","vtop-cli") and m["profile"]["test"]][-1])' > exe
+          cp "$(cat exe)" "$1"
+        }
+        build "$RUNNER_TEMP/with"
+        F=crates/vtop-cli/src/engine/tests/source_matrix.rs
+        python3 - "$F" <<'P'
+        import sys
+        p=sys.argv[1]; s=open(p).read()
+        a="        self.store.gates.lock().unwrap().clear();\n        for _ in 0..batches {"
+        assert s.count(a)==1
+        open(p,"w").write(s.replace(a,"        for _ in 0..batches {"))
+        P
+        build "$RUNNER_TEMP/without"
+        git checkout -q -- crates
+        cmp -s "$RUNNER_TEMP/with" "$RUNNER_TEMP/without" && exit 1 || true
+    - name: 100 times, 8 at once, each processor busy
+      run: |
+        set -uo pipefail
+        cat > "$RUNNER_TEMP/one.sh" <<'S'
+        #!/bin/bash
+        # one.sh BINARY N: one run of the test; the line says how it ended
+        out=$("$1" --test-threads=1 "$T" 2>&1); code=$?
+        if [ $code -ne 0 ]; then echo "$out" | grep -aE "panicked|left:|right:" | cut -c1-300; echo "RUN $2 FAILED"
+        elif echo "$out" | grep -q "test result: ok. 1 passed"; then echo "RUN $2 ok"
+        else echo "RUN $2 NOT RUN"; fi
+        S
+        chmod +x "$RUNNER_TEMP/one.sh"
+        cd crates/vtop-cli
+        for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+        seq 100 | xargs -P 8 -I{} "$RUNNER_TEMP/one.sh" "$RUNNER_TEMP/with" {} > "$RUNNER_TEMP/with.log" 2>&1
+        kill $(jobs -p)
+        grep -v " ok$" "$RUNNER_TEMP/with.log" | head -40
+        echo "with the repair: $(grep -c ' ok$' "$RUNNER_TEMP/with.log") ok of 100"
+        [ "$(grep -c '^RUN .* ok$' "$RUNNER_TEMP/with.log")" = 100 ]
+    - name: 20 times without the repair, some have to fail
+      if: ${{ !cancelled() }}
+      run: |
+        set -uo pipefail
+        cd crates/vtop-cli
+        for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+        seq 20 | xargs -P 8 -I{} "$RUNNER_TEMP/one.sh" "$RUNNER_TEMP/without" {} > "$RUNNER_TEMP/without.log" 2>&1
+        kill $(jobs -p)
+        grep -a "panicked\|left:\|right:" "$RUNNER_TEMP/without.log" | sort | uniq -c | head -20
+        echo "without the repair: $(grep -c 'FAILED$' "$RUNNER_TEMP/without.log") failed of 20"
+        ! grep -q "NOT RUN" "$RUNNER_TEMP/without.log" && grep -q "FAILED$" "$RUNNER_TEMP/without.log"
