@@ -999,6 +999,12 @@ impl Collector for MetaAuditMetrics {
     }
 }
 
+/// A gauge has half the range of a term or an index. The highest value stands for
+/// all above it, because a negative one means that there is none.
+fn up_to_the_highest(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 /// The gauge set, split from the collector so the observation-to-metric mapping
 /// can be asserted without standing up a consensus node.
 struct MetaRaftGauges {
@@ -1097,7 +1103,7 @@ impl MetaRaftGauges {
     /// from a node whose log genuinely sits at the first VTOP index.
     fn publish(&self, observation: &RaftObservation) {
         self.running.set(i64::from(observation.running));
-        self.term.set(observation.current_term as i64);
+        self.term.set(up_to_the_highest(observation.current_term));
 
         for state in RaftServerState::ALL {
             self.state
@@ -1105,7 +1111,7 @@ impl MetaRaftGauges {
                 .set(i64::from(state == observation.server_state));
         }
 
-        let or_absent = |value: Option<u64>| value.map(|v| v as i64).unwrap_or(-1);
+        let or_absent = |value: Option<u64>| value.map(up_to_the_highest).unwrap_or(-1);
         self.leader_id
             .set(or_absent(observation.current_leader.map(|id| id.0)));
         self.last_log_index
@@ -1136,13 +1142,12 @@ impl MetaRaftGauges {
             // read as the leader's whole log rather than as unknown.
             self.peer_matched_index
                 .with_label_values(&[&peer])
-                .set(matched.map(|index| index as i64).unwrap_or(-1));
+                .set(or_absent(*matched));
             self.peer_lag_entries
                 .with_label_values(&[&peer])
-                .set(match matched {
-                    Some(index) => leader_index.saturating_sub(*index) as i64,
-                    None => -1,
-                });
+                .set(or_absent(
+                    matched.map(|index| leader_index.saturating_sub(index)),
+                ));
         }
     }
 }
@@ -3961,6 +3966,30 @@ mod tests {
         collector.publish(&observation());
         let text = scrape(&meta_registry(collector));
         assert!(text.contains("vtop_meta_raft_purged_index -1"), "{text}");
+    }
+
+    /// A number that a gauge cannot hold is not a negative one: that would mean
+    /// that there is none.
+    #[test]
+    fn a_number_above_the_range_of_a_gauge_is_the_highest_one() {
+        let collector = MetaRaftGauges::new().unwrap();
+        let mut observation = observation();
+        observation.current_term = 1 << 63;
+        observation.last_log_index = Some(u64::MAX);
+        let peers = &mut observation.peer_matched_index;
+        peers.insert(vtop_meta::MetaNodeId(4), Some(u64::MAX));
+        peers.insert(vtop_meta::MetaNodeId(5), Some(0));
+        collector.publish(&observation);
+        let text = scrape(&meta_registry(collector));
+        for name in [
+            "term",
+            "last_log_index",
+            r#"peer_matched_index{peer="4"}"#,
+            r#"peer_lag_entries{peer="5"}"#,
+        ] {
+            let line = format!("vtop_meta_raft_{name} {}", i64::MAX as f64);
+            assert!(text.contains(&line), "{line}: {text}");
+        }
     }
 
     /// A learner that has acknowledged nothing is not a peer sitting at the
