@@ -29,7 +29,7 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::{FormatTime as _, SystemTime};
 
 /// The target of the line.
-pub const TARGET: &str = "vtop::panic";
+pub const TARGET: &str = vtop_surface::PANIC_TARGET;
 
 /// Environment variable that brings a panic's message into its line: `1` or
 /// `true`.
@@ -637,6 +637,26 @@ mod tests {
         for format in FORMATS {
             the_line("task", format);
         }
+    }
+
+    /// What a message says of such a task, with the runtime's own errors.
+    #[tokio::test]
+    async fn a_task_that_panicked_is_named_without_the_panic_and_a_cancelled_one_as_before() {
+        let said =
+            |error: tokio::task::JoinError| vtop_surface::task_ended(error.is_panic(), &error);
+        let task = tokio::spawn(async { panic!("{FROM_OUTSIDE}") });
+        let error = task.await.unwrap_err();
+        assert!(error.to_string().contains("bad name"), "{error}");
+        assert_eq!(
+            said(error),
+            "it panicked; the log line with the target vtop::panic says where"
+        );
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let error = task.await.unwrap_err();
+        let own = error.to_string();
+        assert!(own.ends_with("was cancelled"), "{own}");
+        assert_eq!(said(error), own);
     }
 
     /// The connection's own line names the peer, and the panic's the place.

@@ -20,6 +20,7 @@
 
 mod registry;
 mod snapshot;
+mod task;
 mod urls;
 
 #[cfg(feature = "clap")]
@@ -29,4 +30,5 @@ mod commands;
 pub use commands::command_lines;
 pub use registry::{Family, Registry};
 pub use snapshot::{check, UPDATE_ENV};
+pub use task::{task_ended, PANIC_TARGET};
 pub use urls::TextUrl;

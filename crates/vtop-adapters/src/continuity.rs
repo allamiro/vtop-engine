@@ -380,7 +380,7 @@ pub(crate) async fn open_regular_async(path: &std::path::Path) -> std::io::Resul
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || open_regular(&path))
         .await
-        .map_err(std::io::Error::other)?
+        .map_err(|e| std::io::Error::other(vtop_core::task_ended(e.is_panic(), &e)))?
         .map(tokio::fs::File::from_std)
 }
 

@@ -191,7 +191,10 @@ fn in_its_own_task(
             Some(Ok(ended)) => ended,
             // A panic. The data role still drains: no traffic meanwhile.
             Some(Err(error)) => {
-                let failed = format!("its task failed: {error}");
+                let failed = format!(
+                    "its task failed: {}",
+                    vtop_meta::task_ended(error.is_panic(), &error)
+                );
                 gate.close(format!("metadata role: {failed}"));
                 Err(failed)
             }
@@ -427,7 +430,8 @@ mod tests {
         }
         let gate = ReadinessGate::ready();
         let error = in_its_own_task(gate.clone(), role()).await.unwrap_err();
-        assert!(error.contains("its task failed"), "{error}");
+        assert!(error.contains("its task failed: it panicked"), "{error}");
+        assert!(!error.contains("a bug"), "{error}");
         assert!(!gate.is_ready());
     }
 

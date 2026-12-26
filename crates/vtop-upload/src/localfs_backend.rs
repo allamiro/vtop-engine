@@ -352,6 +352,12 @@ fn store_blocking(
     Ok(())
 }
 
+/// The error of a blocking task that ended without an answer.
+fn task_failed(what: &str, error: &tokio::task::JoinError) -> VtopError {
+    let why = vtop_core::task_ended(error.is_panic(), error);
+    VtopError::Upload(format!("localfs {what} task: {why}"))
+}
+
 /// A read that failed: [`VtopError::NotFound`] only when the file is absent.
 /// Every error used to read as NotFound, so an object that exists but cannot
 /// be read (a permission error, an I/O failure) was reported as gone by
@@ -441,7 +447,7 @@ impl LocalFsBackend {
             marker_of(&dir, &bucket, &marked).map(|_| ())
         })
         .await
-        .map_err(|e| VtopError::Upload(format!("localfs write task: {e}")))??;
+        .map_err(|e| task_failed("write", &e))??;
         tracing::info!(uri, path = %dest.display(), "object written via localfs");
         Ok(())
     }
@@ -530,7 +536,7 @@ impl UploadBackend for LocalFsBackend {
         let marked = Arc::clone(&self.marked);
         tokio::task::spawn_blocking(move || marker_of(&dir, &bucket, &marked))
             .await
-            .map_err(|e| VtopError::Upload(format!("localfs marker task: {e}")))?
+            .map_err(|e| task_failed("marker", &e))?
             .map(|marker| marker != Marker::Absent)
     }
 
@@ -589,7 +595,7 @@ impl UploadBackend for LocalFsBackend {
             Ok(mark(&dir, &bucket, sync.as_ref(), &unsynced, &marked))
         })
         .await
-        .map_err(|e| VtopError::Upload(format!("localfs marker task: {e}")))?
+        .map_err(|e| task_failed("marker", &e))?
     }
 
     async fn ensure_bucket(&self, bucket: &str) -> Result<(), VtopError> {
@@ -598,7 +604,7 @@ impl UploadBackend for LocalFsBackend {
         let unsynced = Arc::clone(&self.unsynced_dirs);
         tokio::task::spawn_blocking(move || create_dirs_durably(&dir, sync.as_ref(), &unsynced))
             .await
-            .map_err(|e| VtopError::Upload(format!("localfs mkdir task: {e}")))??;
+            .map_err(|e| task_failed("mkdir", &e))??;
         Ok(())
     }
 

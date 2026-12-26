@@ -39,3 +39,5 @@ pub use types::{
     BatchId, ChecksumAlgorithm, CompressionType, ContentFingerprint, ManifestUri, ObjectUri,
     ProgressMarker, SourceName, SourceType, TelemetryFormat, TenantId,
 };
+/// For the crates that build on this one.
+pub use vtop_surface::task_ended;

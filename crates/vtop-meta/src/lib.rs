@@ -102,4 +102,6 @@ pub use versions::{
     FIRST_MEMBER_CHECKED_FEATURE_LEVEL,
 };
 pub use vtop_log::{print, stderr_line, stdout_line};
+/// For the crates that build on this one.
+pub use vtop_surface::task_ended;
 pub use wire::CodecError;

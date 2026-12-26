@@ -1438,7 +1438,10 @@ impl<'a> Pipeline<'a> {
             (batch, r)
         })
         .await
-        .map_err(|e| VtopError::Config(format!("compression task panicked: {e}")))?;
+        .map_err(|e| {
+            let why = vtop_core::task_ended(e.is_panic(), &e);
+            VtopError::Config(format!("compression task ended abnormally: {why}"))
+        })?;
         let compressed = match compress_result {
             Ok(c) => c,
             Err(e) => fail!(format!("compression failed: {e}")),
@@ -3572,7 +3575,8 @@ impl AbortOnDrop<(Result<vtop_upload::VerificationResult, VtopError>, Duration)>
         (&mut self.0).await.unwrap_or_else(|e| {
             (
                 Err(VtopError::Upload(format!(
-                    "object check ended abnormally: {e}"
+                    "object check ended abnormally: {}",
+                    vtop_core::task_ended(e.is_panic(), &e)
                 ))),
                 Duration::ZERO,
             )
@@ -3785,7 +3789,8 @@ fn joined(
 ) -> Result<VerifyStep, VtopError> {
     result.unwrap_or_else(|e| {
         Err(VtopError::Other(format!(
-            "batch task ended abnormally: {e}"
+            "batch task ended abnormally: {}",
+            vtop_core::task_ended(e.is_panic(), &e)
         )))
     })
 }
@@ -5324,7 +5329,7 @@ impl Engine {
             }
             if let Some(e) = check.failure().await {
                 tracing::error!(
-                    error = %e,
+                    error = %vtop_core::task_ended(e.is_panic(), &e),
                     "asking the store for the archive of files that are due to be deleted ended \
                      abnormally; they are kept, and asked for again on the next pass"
                 );
