@@ -1011,6 +1011,13 @@ impl MetaFencingEpoch {
             .fencing_epoch
     }
 
+    /// Whether `epoch` is the one in force: from the configuration, or from a
+    /// lease that was read and is live. Epoch 0 is the "no grant yet" sentinel.
+    pub(crate) fn serves(&self, epoch: u64) -> bool {
+        let state = self.lock();
+        epoch > 0 && state.lease_active && state.fencing_epoch == epoch
+    }
+
     /// Whether metadata currently records an active lease for the range.
     pub fn lease_active(&self) -> bool {
         self.state
@@ -1507,8 +1514,12 @@ impl LocalBroker {
         // A write the disk refuses is owed, not lost (#727). The epoch still
         // becomes visible, so the old one stays fenced, and no record is
         // taken under it until its start is on disk.
+        //
+        // A broker that started at `epoch` does not advance to it. Its history
+        // may still end before it: it is filed when the grant arrives.
         let _meta = self.meta_fencing_epoch.lock();
-        let advances = epoch > self.held_fencing_epoch.load(Ordering::SeqCst);
+        let held = self.held_fencing_epoch.load(Ordering::SeqCst);
+        let advances = epoch > held || (epoch == held && self.history_ends_before(epoch));
         if advances || self.fencing_epoch_history_broken.write_pending() {
             let (_, next_offset) = self.local_offsets();
             self.record_epoch_start(advances.then_some(epoch), next_offset);
@@ -1750,6 +1761,14 @@ impl LocalBroker {
     /// Reporting "unknown" there is the honest answer, and the API already
     /// handles it.
     ///
+    /// A history that is NOT empty describes every record in the log, so where
+    /// a later epoch begins is known: at the tail. An epoch that was raised in
+    /// the configuration is recorded there, before this broker takes a record.
+    /// Without it, what was written under the new epoch was filed under the
+    /// older one, and a replica with other records at the same offsets had the
+    /// same history. Only an epoch in force: with a lease, the configured one
+    /// waits for its grant ([`Self::adopt_fencing_epoch`]).
+    ///
     /// Also completes a truncation a crash interrupted: [`Self::truncate_to`]
     /// shortens the log before the vector, so a crash between the two leaves
     /// entries that start beyond the log's tail. No log can own those, so
@@ -1784,11 +1803,24 @@ impl LocalBroker {
             &self.replica_name(),
             Self::log_view(next_offset),
             (next_offset == 0 && epoch > 0).then_some(epoch),
+            self.meta_fencing_epoch.serves(epoch).then_some(epoch),
         );
         *self
             .fencing_epoch_journal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(journal);
+    }
+
+    /// Whether a usable history names no epoch as new as `epoch`.
+    fn history_ends_before(&self, epoch: u64) -> bool {
+        let guard = self
+            .fencing_epoch_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !self.fencing_epoch_history_broken.is_broken()
+            && guard
+                .as_ref()
+                .is_some_and(|journal| journal.ends_before(epoch))
     }
 
     /// This broker's log, for the epoch journal to catch up by. It follows

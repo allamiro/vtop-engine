@@ -32,6 +32,7 @@ const B: usize = 1;
 const C: usize = 2;
 const PRODUCER: Uuid = Uuid::from_u128(0xB1);
 const OTHER_PRODUCER: Uuid = Uuid::from_u128(0xB2);
+const THIRD_PRODUCER: Uuid = Uuid::from_u128(0xB3);
 /// How long a session takes to open, at most, and an announced mark to arrive.
 const SESSION: Duration = Duration::from_millis(500);
 
@@ -241,13 +242,18 @@ impl Process {
     }
 
     fn follow(&self) {
+        self.follow_at(0);
+    }
+
+    /// With `epoch` in the configuration.
+    fn follow_at(&self, epoch: u64) {
         let mark = self.mark();
         let replica = InProcessFollower::new(
             node_id(self.node),
             self.log(),
             self.epochs(),
             range(),
-            0,
+            epoch,
             self.meta.clone(),
             ClusterCommittedOffset::new(mark.floor()),
         )
@@ -734,6 +740,318 @@ async fn an_acknowledged_record_survives(v2: bool, b_led: BLed) {
             "{value:?} was acknowledged and is gone: {last:?} has {held:?}"
         );
     }
+}
+
+/// A range before it has a lease: each node has its epoch from its own
+/// configuration, and the roles are fixed.
+///
+/// A node of an older release that starts at a raised epoch does not write it
+/// down, and its records do not name it either. So one that still runs at the
+/// first epoch leaves the same on its disk, and names the same in its fences,
+/// and stands in for it.
+struct WithoutALease<'a> {
+    nodes: &'a Nodes,
+    /// Whether the leader's mark reaches the followers.
+    marks: bool,
+    /// What the leader's log holds, by offset, as it is sent.
+    held: Mutex<Vec<ReplicaAppendRequest>>,
+}
+
+impl<'a> WithoutALease<'a> {
+    fn new(nodes: &'a Nodes, marks: bool) -> Self {
+        Self {
+            nodes,
+            marks,
+            held: Mutex::default(),
+        }
+    }
+
+    fn process(&self, node: usize, epoch: u64) -> Process {
+        Process {
+            node,
+            v2: self.nodes.v2,
+            env: self.nodes.cluster.disks[node].env(SEED),
+            meta: MetaFencingEpoch::new(epoch),
+            replicas: Arc::clone(&self.nodes.cluster.replicas),
+            records: Arc::clone(&self.nodes.records),
+            leading: Mutex::default(),
+            led: Arc::clone(&self.nodes.cluster.led),
+        }
+    }
+
+    /// (Re)start `node` as a follower.
+    fn follower(&self, node: usize, epoch: u64) {
+        let process = self.process(node, epoch);
+        process.stop_following();
+        process.follow_at(epoch);
+    }
+
+    /// (Re)start `node` as the leader.
+    fn leader(&self, node: usize, epoch: u64) -> LocalBroker {
+        let process = self.process(node, epoch);
+        process.stop_following();
+        let broker = LocalBroker::with_meta_fencing_epoch(
+            process.log(),
+            process.epochs(),
+            range(),
+            epoch,
+            process.meta.clone(),
+        )
+        .expect("the broker opens");
+        broker.set_fencing_epoch_journal(process.history());
+        broker
+    }
+
+    /// `leader` opens a session to each of `followers`, as over TLS, and
+    /// stores `values`. They are sent what they lack, and hear the mark last.
+    fn write(&self, leader: &LocalBroker, followers: &[usize], values: &[&str]) {
+        let followers = followers
+            .iter()
+            .map(|node| self.nodes.cluster.replica(*node));
+        let followers: Vec<_> = followers.collect();
+        for follower in &followers {
+            let fenced = follower.fence(follower.held_fencing_epoch(), &leader.epoch_starts());
+            assert_eq!(fenced.expect("a session").truncated_records, 0);
+        }
+        let mut held = self.held.lock().unwrap();
+        held.truncate(leader.local_offsets().1 as usize);
+        for value in values {
+            held.push(store(leader, value));
+        }
+        for follower in &followers {
+            let epoch = follower.held_fencing_epoch();
+            for request in &held[follower.next_offset() as usize..] {
+                let request = ReplicaAppendRequest {
+                    fencing_epoch: epoch,
+                    ..request.clone()
+                };
+                follower.apply_append(&request).expect("the log takes it");
+            }
+            if self.marks {
+                let mark = CommittedHwmUpdate {
+                    range: range(),
+                    fencing_epoch: epoch,
+                    committed_high_watermark: held.len() as u64,
+                };
+                follower.observe_hwm(&mark).expect("the leader's mark");
+            }
+        }
+    }
+
+    /// Every node stops in order.
+    fn stop(&self, leader: LocalBroker) {
+        leader.quiesce().expect("the leader stops");
+        drop(leader);
+        (0..3).for_each(|node| self.process(node, 0).stop_following());
+    }
+}
+
+/// Store `value` on `leader`, and return it as the followers are sent it.
+fn store(leader: &LocalBroker, value: &str) -> ReplicaAppendRequest {
+    let epoch = leader.held_fencing_epoch();
+    let mut request = append(epoch, A, leader.local_offsets().1);
+    // Each its own producer: a leader that never heard of the others.
+    let writer = value
+        .bytes()
+        .fold(0xF00, |id, byte| id * 256 + u128::from(byte));
+    request.producer_id = Uuid::from_u128(writer);
+    request.first_sequence = 0;
+    request.records[0].value = value.as_bytes().to_vec();
+    let frame = WireFrame {
+        request_id: 1,
+        stream_id: 1,
+        message: Message::ProduceRequest(ProduceRequest {
+            range: request.range.clone(),
+            fencing_epoch: epoch,
+            producer_id: request.producer_id,
+            producer_epoch: request.producer_epoch,
+            first_sequence: request.first_sequence,
+            durability: Durability::LocalFsync,
+            records: request.records.clone(),
+        }),
+    };
+    let answer = leader.handle(Role::Producer, frame).message;
+    assert!(matches!(answer, Message::ProduceResponse(_)), "{answer:?}");
+    request
+}
+
+/// The range gets a lease, whose epochs go on above the configured ones, up to
+/// `epoch` so far.
+async fn it_gets_a_lease(nodes: &Nodes, epoch: u64) {
+    while nodes.cluster.grant_to_the_unreachable(B) < epoch {
+        tokio::time::sleep(2 * CONFIG.lease_duration).await;
+    }
+    tokio::time::sleep(2 * CONFIG.lease_duration).await;
+}
+
+/// The range got its lease late. Before that its epoch came from the
+/// configuration, where it was raised once: A led at the first epoch and stored
+/// two records that reached nobody, then B led at the second one, and it and C
+/// stored two others there, which were acknowledged. With B down, C must not
+/// vote for A as if they held the same records.
+async fn an_epoch_raised_before_the_lease_counts_in_an_election(v2: bool) {
+    let _clock = virtual_clock::follow();
+    let mut nodes = Nodes::new(v2);
+    let before = WithoutALease::new(&nodes, true);
+    let leader = before.leader(A, 1);
+    before.follower(B, 1);
+    before.follower(C, 1);
+    before.write(&leader, &[B, C], &["first", "second"]);
+    before.write(&leader, &[], &["x", "y"]);
+    before.stop(leader);
+    let leader = before.leader(B, 2);
+    before.follower(C, 2);
+    before.write(&leader, &[C], &["s", "t"]);
+    before.stop(leader);
+    it_gets_a_lease(&nodes, 2).await;
+
+    nodes.start(A);
+    nodes.start_voter(C);
+    let within = 8 * CONFIG.lease_duration;
+    if let Some(led) = nodes.cluster.leader_after(2, within).await {
+        tokio::time::sleep(SESSION).await;
+        let shown = nodes.read(led).0;
+        let held = nodes.cluster.replica(C).epoch_starts();
+        panic!(
+            "LOST: {led:?} leads without \"s\" and \"t\", which were acknowledged. It shows \
+             {shown:?}, and C's history is {held:?}"
+        );
+    }
+    nodes.kill(C).await;
+    nodes.start(C);
+    nodes.start_voter(B);
+    let led = nodes.next_leader(None).await;
+    assert_eq!(led.node, C);
+    assert_eq!(
+        read_after_a_write(&nodes, led)[..4],
+        ["first", "second", "s", "t"]
+    );
+}
+
+/// What `led` shows once a record of its own epoch is on a majority.
+fn read_after_a_write(nodes: &Nodes, led: Led) -> Vec<String> {
+    if nodes.v2 {
+        nodes.publish_the_marker(led).expect("a majority is up");
+    } else {
+        let written = nodes.produce(led, THIRD_PRODUCER, 0, "last");
+        written.expect("a majority is up");
+    }
+    nodes.read(led).0
+}
+
+/// In which order the nodes of a range without a lease get the release that
+/// writes the epoch down.
+#[derive(Clone, Copy, Debug)]
+enum Upgrade {
+    /// The leader stops for good once it has started again: no fence of it
+    /// reaches a follower.
+    FollowersFirstThenTheLeaderIsGone,
+    /// As docs/PRODUCTION_HA.md says. The leader opens its sessions after it.
+    FollowersFirst,
+    LeaderFirst,
+    AllStopped,
+}
+
+/// The epoch was raised with an older release, so no history names it, and
+/// records were written at it. Then the nodes are upgraded in `order`, with
+/// writes in between, and the range gets a lease. Whichever node is down, the
+/// other two still elect a leader, and it has every record.
+async fn an_upgrade_leaves_histories_that_agree(
+    order: Upgrade,
+    v2: bool,
+    down: usize,
+    marks: bool,
+) {
+    let context = format!("{order:?}, v2: {v2}, {down} is down, marks: {marks}");
+    let _clock = virtual_clock::follow();
+    let mut nodes = Nodes::new(v2);
+    let before = WithoutALease::new(&nodes, marks);
+    let old = before.leader(A, 1);
+    before.follower(B, 1);
+    before.follower(C, 1);
+    before.write(&old, &[B, C], &["a", "b", "c"]);
+    before.write(&old, &[B], &["d"]);
+
+    let new = match order {
+        Upgrade::FollowersFirst | Upgrade::FollowersFirstThenTheLeaderIsGone => {
+            before.follower(B, 2);
+            before.write(&old, &[B, C], &["e", "f"]);
+            before.follower(C, 2);
+            before.write(&old, &[B, C], &["g", "h"]);
+            old.quiesce().expect("the leader stops");
+            drop(old);
+            let new = before.leader(A, 2);
+            if matches!(order, Upgrade::FollowersFirst) {
+                before.write(&new, &[B, C], &["i", "j"]);
+            }
+            new
+        }
+        Upgrade::LeaderFirst => {
+            old.quiesce().expect("the leader stops");
+            drop(old);
+            let new = before.leader(A, 2);
+            before.follower(B, 2);
+            before.write(&new, &[B], &["e", "f"]);
+            before.follower(C, 2);
+            before.write(&new, &[B, C], &["g", "h"]);
+            new
+        }
+        Upgrade::AllStopped => {
+            before.stop(old);
+            let new = before.leader(A, 2);
+            before.follower(B, 2);
+            before.follower(C, 2);
+            before.write(&new, &[B, C], &["e", "f"]);
+            new
+        }
+    };
+    let written = new.local_offsets().1 as usize;
+    before.stop(new);
+    it_gets_a_lease(&nodes, 2).await;
+
+    for node in (0..3).filter(|node| *node != down) {
+        nodes.start(node);
+    }
+    let within = 8 * CONFIG.lease_duration;
+    let Some(led) = nodes.cluster.leader_after(2, within).await else {
+        let histories: Vec<_> = (0..3)
+            .filter(|node| *node != down)
+            .map(|node| nodes.cluster.replica(node).epoch_starts())
+            .collect();
+        panic!("NOBODY LEADS ({context}): {histories:?}");
+    };
+    tokio::time::sleep(SESSION).await;
+    let shown = read_after_a_write(&nodes, led);
+    let all = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+    assert_eq!(shown[..written], all[..written], "{context}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upgrade_of_a_range_without_a_lease_leaves_it_able_to_elect() {
+    for order in [
+        Upgrade::FollowersFirstThenTheLeaderIsGone,
+        Upgrade::FollowersFirst,
+        Upgrade::LeaderFirst,
+        Upgrade::AllStopped,
+    ] {
+        for v2 in [false, true] {
+            for down in [A, B, C] {
+                for marks in [true, false] {
+                    an_upgrade_leaves_histories_that_agree(order, v2, down, marks).await;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_epoch_raised_before_the_lease_counts_in_an_election_v1() {
+    an_epoch_raised_before_the_lease_counts_in_an_election(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_epoch_raised_before_the_lease_counts_in_an_election_v2() {
+    an_epoch_raised_before_the_lease_counts_in_an_election(true).await;
 }
 
 #[tokio::test(start_paused = true)]
