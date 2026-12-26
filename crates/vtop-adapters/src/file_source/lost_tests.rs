@@ -5,7 +5,7 @@
 use super::follow_tests::{append, inode_at, Run, MODES};
 use super::tests::Events;
 use super::*;
-use crate::continuity::faults::Away;
+use crate::continuity::{faults::Away, NO_BIRTH_TIME};
 use crate::lost_range::{RangeFile, Reached};
 
 /// The markers of the one window that was read.
@@ -187,6 +187,357 @@ async fn a_range_is_reached_only_in_the_file_it_was_read_from() {
         std::fs::remove_file(&at).unwrap();
         let gone = reach().await;
         assert!(matches!(gone, Reached::Gone), "{mode}: {gone:?}");
+    }
+}
+
+/// The file of a failed range was deleted, and a new one has its inode, its
+/// first page and its page below the range. What that has in between is its
+/// own, and is not archived for the range, whichever way the range is asked for
+/// and wherever the new file is: the range is answered as gone, which the
+/// engine reports. The new file is read from its start, also at the old path,
+/// if a pattern matches it. The file itself is still found where it is, and so
+/// it is where no file says when it was made.
+#[tokio::test]
+async fn a_failed_range_is_not_read_from_a_new_file_with_its_inode() {
+    let (old, other) = alike_in_both_pages();
+    for (mode, whole) in MODES {
+        for name in ["app.log", "app.log.1", "b.log"] {
+            for (is_new, birth_times) in [(true, true), (false, true), (false, false)] {
+                let case = format!("{mode}, {name}, new {is_new}, birth times {birth_times}");
+                let mut run = Run::new(whole, &["*.log"]);
+                run.max_records = 10_000;
+                let (at, now) = (run.at("app.log"), run.at(name));
+                std::fs::write(&at, &old).unwrap();
+                run.pass().await;
+                // None is on the file now, and one may be opened for it.
+                run.fs.hold_at_most(1);
+                let (mut start, mut end) = window(&run);
+                // Not in the same tick of the filesystem's clock.
+                std::thread::sleep(Duration::from_millis(30));
+                if is_new {
+                    std::fs::remove_file(&at).unwrap();
+                    std::fs::write(&now, &other).unwrap();
+                } else if name == "app.log" {
+                    append(&at, "more\n");
+                } else {
+                    std::fs::rename(&at, &now).unwrap();
+                }
+                let of = inode_at(&now);
+                for marker in [&mut start, &mut end] {
+                    if let ProgressMarker::File { inode, .. } = marker {
+                        *inode = Some(of);
+                    }
+                }
+                let cursor = run.fs.cursors.get_mut(&at).unwrap();
+                cursor.seen.as_mut().unwrap().inode = Some(of);
+
+                NO_BIRTH_TIME.set(!birth_times);
+                let reached = run.fs.reach_range(&start, &end).await;
+                let back = run.fs.replay_from_marker(&start).await;
+                NO_BIRTH_TIME.set(false);
+                if !is_new {
+                    let found = matches!(reached, Some(Reached::Same(_)));
+                    assert!(found && back.is_ok(), "{case}: {reached:?}, {back:?}");
+                    continue;
+                }
+                let gone = match reached {
+                    Some(Reached::Gone) => name != "app.log",
+                    Some(Reached::Other { same_start }) => name == "app.log" && !same_start,
+                    _ => false,
+                };
+                assert!(gone && back.is_err(), "{case}: {reached:?}");
+                assert!(run.fs.rotated.is_empty(), "{case}");
+                let read = run.pass().await;
+                let all: Vec<_> = other.lines().filter(|_| name != "app.log.1").collect();
+                assert!(read == all, "{case}: {} lines", read.len());
+            }
+        }
+    }
+}
+
+/// More than two pages, and the same with another line between them.
+fn alike_in_both_pages() -> (String, String) {
+    let one: String = (0..1_500).map(|n| format!("line {n}\n")).collect();
+    let other = one.replace("line 700\n", "LINE 700\n");
+    let (page, last) = (
+        ContentFingerprint::MAX_LEN,
+        one.len() - ContentFingerprint::MAX_LEN,
+    );
+    assert!(one != other && one[..page] == other[..page] && one[last..] == other[last..]);
+    (one, other)
+}
+
+/// The two markers of a range as a read would have made them of the file with
+/// this inode, or with this ctime.
+fn with(
+    range: &(ProgressMarker, ProgressMarker),
+    of: Option<u64>,
+    at: Option<DateTime<Utc>>,
+) -> (ProgressMarker, ProgressMarker) {
+    let mut range = range.clone();
+    for marker in [&mut range.0, &mut range.1] {
+        if let ProgressMarker::File { inode, ctime, .. } = marker {
+            *inode = of.or(*inode);
+            *ctime = at.map(|at| at.to_rfc3339()).or(ctime.take());
+        }
+    }
+    range
+}
+
+/// A descriptor stands for the ranges read while it was held. One that was taken
+/// on a new file, which has the inode and the pages of the range's, does not:
+/// the range is refused, wherever the new file is, and a late commit of it does
+/// not count for the new file's, which are read again from their start.
+#[tokio::test]
+async fn a_descriptor_taken_after_a_read_does_not_stand_for_its_file() {
+    let (old, other) = alike_in_both_pages();
+    for (mode, whole) in MODES {
+        for renamed in [false, true] {
+            for committed_late in [false, true] {
+                let case = format!("{mode}, renamed {renamed}, late {committed_late}");
+                let mut run = Run::new(whole, &["app.log"]);
+                run.max_records = 10_000;
+                let at = run.at("app.log");
+                // All descriptors are on other files.
+                run.fs.hold_at_most(0);
+                std::fs::write(&at, &old).unwrap();
+                run.pass().await;
+                let in_flight = window(&run);
+                std::fs::remove_file(&at).unwrap();
+                // Not in the same tick of the filesystem's clock.
+                std::thread::sleep(Duration::from_millis(30));
+                std::fs::write(&at, &other).unwrap();
+                let of = inode_at(&at);
+                let old_range = with(&in_flight, Some(of), None);
+                let cursor = run.fs.cursors.get_mut(&at).unwrap();
+                cursor.seen.as_mut().unwrap().inode = Some(of);
+                run.fs.hold_at_most(4);
+                let lines: Vec<_> = other.lines().collect();
+                assert!(run.pass().await == lines, "{case}: the control");
+                assert_eq!(run.fs.held[&at].inode, of, "{case}: the control");
+                let new = run.reads.pop().unwrap().progress_start;
+                if renamed {
+                    std::fs::rename(&at, run.at("elsewhere")).unwrap();
+                    std::fs::write(&at, "fresh\n").unwrap();
+                    assert_eq!(run.pass().await, ["fresh"], "{case}");
+                    assert_eq!(run.fs.rotated.len(), 1, "{case}: the control");
+                }
+
+                if committed_late {
+                    run.fs.commit_progress(&old_range.1).await.unwrap();
+                    run.fs.replay_from_marker(&new).await.unwrap();
+                    assert!(run.pass().await == lines, "{case}: all of it again");
+                    continue;
+                }
+                let refused = run.fs.replay_from_marker(&old_range.0).await;
+                assert!(refused.is_err(), "{case}");
+                let reached = run.fs.reach_range(&old_range.0, &old_range.1).await;
+                let is_new = matches!(reached, Some(Reached::Other { .. }));
+                assert!(is_new, "{case}: {reached:?}");
+                assert!(run.pass().await.is_empty(), "{case}: nothing is for it");
+                // The new file's own range is still read again.
+                run.fs.replay_from_marker(&new).await.unwrap();
+                assert!(run.pass().await == lines, "{case}: its own range");
+            }
+        }
+    }
+}
+
+/// A file made while the clock was ahead, read after that was set back, and
+/// changed once it had passed that time again: its times say that it is a new
+/// one. A failed range of it is read from it all the same, wherever it is, if it
+/// has the bytes that were read. With other bytes in between it is another
+/// content, and without a digest nothing tells it from a new file.
+#[tokio::test]
+async fn a_failed_range_is_read_from_its_file_after_the_clock_was_set_back() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Known {
+        Same,
+        Other,
+        NoDigest,
+        /// Nor a digest, but the descriptor held at that read.
+        Held,
+    }
+    let (old, other) = alike_in_both_pages();
+    for (mode, whole) in MODES {
+        for name in ["app.log", "app.log.1"] {
+            for known in [Known::Same, Known::Other, Known::NoDigest, Known::Held] {
+                let case = format!("{mode}, {name}, {known:?}");
+                let mut run = Run::new(whole, &["app.log"]);
+                run.max_records = 10_000;
+                let (at, now) = (run.at("app.log"), run.at(name));
+                std::fs::write(&at, &old).unwrap();
+                run.pass().await;
+                let born = continuity::born(&std::fs::File::open(&at).unwrap()).unwrap();
+                let back = Some(born - Duration::from_secs(3_600));
+                let (start, mut end) = with(&window(&run), None, back);
+                if matches!(known, Known::NoDigest | Known::Held) {
+                    end = end.with_prefix_digest(None);
+                }
+                if known == Known::Held {
+                    run.fs.held.get_mut(&at).unwrap().read_at(back);
+                } else {
+                    run.fs.hold_at_most(1);
+                }
+                if known == Known::Other {
+                    // In place: the inode and the time it was made stay.
+                    std::fs::write(&at, &other).unwrap();
+                }
+                if name != "app.log" {
+                    std::fs::rename(&at, &now).unwrap();
+                }
+
+                let is_it = matches!(known, Known::Same | Known::Held);
+                let first = run.fs.replay_from_marker(&start).await;
+                assert_eq!(first.is_ok(), known == Known::Held, "{case}: {first:?}");
+                if known == Known::Held {
+                    // At its path the file is read there, not by the descriptor.
+                    let is_away = name != "app.log";
+                    assert_eq!(run.fs.rotated.len(), usize::from(is_away), "{case}");
+                }
+                for _ in 0..2 {
+                    let reached = run.fs.reach_range(&start, &end).await;
+                    let is_reached = matches!(reached, Some(Reached::Same(_)));
+                    assert_eq!(is_reached, is_it, "{case}: {reached:?}");
+                }
+                let asked = usize::from(matches!(known, Known::Same | Known::Other));
+                assert_eq!(run.fs.new_files.answers(), asked, "{case}: read once");
+                // What is known of the range by now is known at the hand-back.
+                let back = run.fs.replay_from_marker(&start).await;
+                assert_eq!(back.is_ok(), is_it, "{case}: {back:?}");
+                if is_it {
+                    let again = run.pass().await;
+                    assert!(again == old.lines().collect::<Vec<_>>(), "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// The rows of a file are those of its path too: one under another name has the
+/// inode and the pages of the same file, and is archived as its own source.
+#[tokio::test]
+async fn a_row_of_another_path_is_not_one_of_the_file() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        std::fs::write(run.at("app.log"), "one\ntwo\n").unwrap();
+        run.pass().await;
+        let range = window(&run);
+        let file = same(&run.fs, &range).await;
+        assert!(file.holds(&range.0, &range.1).unwrap(), "{mode}");
+        let mut other = range.clone();
+        for marker in [&mut other.0, &mut other.1] {
+            if let ProgressMarker::File { path, .. } = marker {
+                *path = run.at("other.log");
+            }
+        }
+        assert!(!file.holds(&other.0, &other.1).unwrap(), "{mode}");
+    }
+}
+
+/// The same without a digest, of a file that was no longer than a page when the
+/// range was read: that page holds every byte, and the marker the range is handed
+/// back by has it too. What the file has grown by since changes nothing, and with
+/// other bytes it is another file.
+#[tokio::test]
+async fn a_failed_range_of_a_short_file_needs_no_digest() {
+    for (mode, whole) in MODES {
+        for name in ["app.log", "app.log.1"] {
+            for (now_holds, is_it) in [
+                ("one\ntwo\n", true),
+                ("one\ntwo\nthree\n", true),
+                ("one\nTWO\n", false),
+                ("one\nTWO\nthree\n", false),
+            ] {
+                let case = format!("{mode}, {name}, {now_holds:?}");
+                let mut run = Run::new(whole, &["app.log"]);
+                let at = run.at("app.log");
+                std::fs::write(&at, "one\ntwo\n").unwrap();
+                run.pass().await;
+                run.fs.hold_at_most(1);
+                let born = continuity::born(&std::fs::File::open(&at).unwrap()).unwrap();
+                let back = Some(born - Duration::from_secs(3_600));
+                let (start, end) = with(&window(&run), None, back);
+                let end = end.with_prefix_digest(None);
+                // In place: the inode and the time it was made stay.
+                std::fs::write(&at, now_holds).unwrap();
+                std::fs::rename(&at, run.at(name)).unwrap();
+
+                let first = run.fs.replay_from_marker(&start).await;
+                assert_eq!(first.is_ok(), is_it, "{case}: {first:?}");
+                let reached = run.fs.reach_range(&start, &end).await;
+                let is_reached = matches!(reached, Some(Reached::Same(_)));
+                assert_eq!(is_reached, is_it, "{case}: {reached:?}");
+                if is_it {
+                    let again = run.pass().await;
+                    assert_eq!(again[..2], ["one", "two"], "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A range that ends in the first page of a longer file. The marker it is handed
+/// back by does not say where it ends, and has not all of the file: the hand-back
+/// is refused until the search, which knows the end, has compared that page.
+#[tokio::test]
+async fn a_failed_range_in_the_first_page_of_a_long_file_needs_no_digest() {
+    for is_it in [true, false] {
+        let mut run = Run::new(false, &["app.log"]);
+        run.max_records = 1;
+        let at = run.at("app.log");
+        let text = format!("one\ntwo\n{}\n", "x".repeat(5_000));
+        std::fs::write(&at, &text).unwrap();
+        assert_eq!(run.pass().await[..1], ["one"]);
+        run.fs.hold_at_most(0);
+        let born = continuity::born(&std::fs::File::open(&at).unwrap()).unwrap();
+        let back = Some(born - Duration::from_secs(3_600));
+        let read = &run.reads[0];
+        let range = (read.progress_start.clone(), read.progress_end.clone());
+        let (start, end) = with(&range, None, back);
+        let end = end.with_prefix_digest(None);
+        if !is_it {
+            // Behind the range, and in the first page.
+            std::fs::write(&at, text.replace("two\n", "TWO\n")).unwrap();
+        }
+
+        run.fs.replay_from_marker(&start).await.unwrap_err();
+        let reached = run.fs.reach_range(&start, &end).await;
+        let is_reached = matches!(reached, Some(Reached::Same(_)));
+        assert_eq!(is_reached, is_it, "{reached:?}");
+        let back = run.fs.replay_from_marker(&start).await;
+        assert_eq!(back.is_ok(), is_it, "{back:?}");
+    }
+}
+
+/// The same when a pass asked about the file before the range did, from where it
+/// reads. What the search for the range finds out by its digest is known at the
+/// next hand-back, or that would be refused each time.
+#[tokio::test]
+async fn a_failed_range_is_handed_back_though_a_pass_asked_about_its_file_first() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        // Longer than a page, or the first hand-back would know it by that.
+        run.archived("app.log", &format!("{}\n", "x".repeat(5_000)))
+            .await;
+        append(&at, "three\n");
+        assert_eq!(run.pass().await, ["three"], "{mode}");
+        run.fs.hold_at_most(0);
+        let born = continuity::born(&std::fs::File::open(&at).unwrap()).unwrap();
+        let back = Some(born - Duration::from_secs(3_600));
+        let (start, end) = with(&window(&run), None, back);
+        let cursor = run.fs.cursors.get_mut(&at).unwrap();
+        cursor.seen.as_mut().unwrap().ctime = back;
+        append(&at, "four\n");
+        assert_eq!(run.pass().await, ["four"], "{mode}: read on");
+        assert_eq!(run.fs.new_files.answers(), 1, "{mode}: the control");
+
+        let first = run.fs.replay_from_marker(&start).await;
+        assert!(first.is_err(), "{mode}: nothing was asked of the range");
+        same(&run.fs, &(start.clone(), end)).await;
+        run.fs.replay_from_marker(&start).await.unwrap();
+        assert_eq!(run.pass().await, ["three", "four"], "{mode}");
     }
 }
 

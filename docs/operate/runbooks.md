@@ -428,8 +428,10 @@ and is then silent. It cannot tell for a file that was shorter than 4,096 bytes 
 the batch failed and whose range was archived in other parts than it was read in (in
 whole-file mode the usual case when the file has grown since), nor
 for a syslog spool that was that short and has grown before its range was archived, nor
-in releases before v0.13.0, which never look. Every start then repeats the line. Its
-`start` field has the path and the inode. Look for the line of `vtopctl
+in releases before v0.13.0, which never look. Nor can it tell, since v0.13.0, for a file
+that seems to be made after the range was read, because its clock was set back or on
+overlayfs ([known limitations](../reference/limitations.md)). Every start then repeats the
+line. Its `start` field has the path and the inode. Look for the line of `vtopctl
 audit-coverage` with the same path and inode. If it is not marked `skip`, its
 `committed range(s) over [a, b)` covers the whole range, and no `hole` below it
 touches the range, the range is in the archive. If there is no such line, or

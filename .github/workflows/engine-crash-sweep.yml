@@ -298,7 +298,7 @@ jobs:
           set -o pipefail
           cargo test -p vtop-cli --features failpoints --locked \
             --test renamed_unlisted -- sqlite:: 2>&1 | tee renamed.log
-          grep -q 'test result: ok. 5 passed' renamed.log
+          grep -q 'test result: ok. 7 passed' renamed.log
 
       - name: Build vtopctl with failpoints
         env:

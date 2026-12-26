@@ -534,9 +534,10 @@ impl Engine {
     ) -> bool {
         // It was read since it was handed back, or no batch of it had failed.
         self.owed.handed_back.remove(window);
-        let reason = match reach(adapter, window, false).await {
-            Some(Reached::Same(_)) => error.to_string(),
-            Some(Reached::Unopenable(why)) => why.to_string(),
+        // `None` when the file is found, and nothing is left to be done about it.
+        let unreadable = match reach(adapter, window, false).await {
+            Some(Reached::Same(_)) => None,
+            Some(Reached::Unopenable(why)) => Some(why.to_string()),
             Some(Reached::Gone) => {
                 // Reported, and looked for all the same: the mount it is on
                 // may be away.
@@ -555,7 +556,10 @@ impl Engine {
         let rows = self.rows_of(window).await;
         let next_start = after_a_restart(&rows);
         self.owed.push(window.clone(), rows, above, false);
-        if !said {
+        if said {
+            return true;
+        }
+        if let Some(reason) = unreadable {
             tracing::warn!(
                 source_type = %window.start.source_type(),
                 source = window.source(),
@@ -565,6 +569,19 @@ impl Engine {
                  not given up: the engine tries again, at least once a minute{next_start}. Ranges \
                  above it are archived meanwhile. Make the file readable if the reason does not \
                  pass by itself",
+                window.range(),
+                window.source()
+            );
+        } else {
+            tracing::warn!(
+                source_type = %window.start.source_type(),
+                source = window.source(),
+                range = %window.range(),
+                reason = %error,
+                "range {} of {} failed, and was not handed back: {error}. Its file was looked for \
+                 after that. It was found and can be read, so one of the next tries archives the \
+                 range. It is not given up: the engine tries again, at least once a \
+                 minute{next_start}. Ranges above it are archived meanwhile",
                 window.range(),
                 window.source()
             );
@@ -641,6 +658,12 @@ impl Engine {
     /// - together they hold all of the range, each with the same first page,
     ///   and one with the same page below the same end. A spool's rows do not
     ///   record that page.
+    ///
+    /// Where both rows have the digest of every byte below that end, those are
+    /// the same too: a new file with the inode of a deleted one can have its two
+    /// pages, and other bytes in between. A range that is read again without the
+    /// bytes below it has none, and is told by the pages. The ctime does not help
+    /// there: it is as much later in a file that was only appended to.
     async fn archived_since(&self, rec: &BatchRecord) -> Result<bool, VtopError> {
         let (start, end) = (&rec.progress_start, &rec.progress_end);
         let (ProgressMarker::File {
@@ -666,9 +689,11 @@ impl Engine {
             .await?;
         let same_end = |row: &BatchRecord| {
             let tail = end.tail_fingerprint();
+            let below = (end.prefix_digest(), row.progress_end.prefix_digest());
             end_position(&row.progress_end) == range.1
                 && tail.is_some()
                 && row.progress_end.tail_fingerprint() == tail
+                && !matches!(below, (Some(then), Some(now)) if then != now)
         };
         let mut missing = vec![range];
         let mut is_same_end = end.tail_fingerprint().is_none();
@@ -1361,7 +1386,9 @@ impl Engine {
                 return Ok(Tried::Done);
             }
             Some(Reached::Other { .. }) | None => {
-                let why = "another file, or other content, is at its path";
+                let why = "another file, or other content, is at its path, or nothing shows that \
+                           it is the same one. `vtopctl audit-coverage` shows whether the range is \
+                           archived";
                 if owed.reported {
                     say_given_up(&window, &why);
                 }
@@ -1466,7 +1493,8 @@ impl Engine {
                     content: resume.content_fingerprint().cloned(),
                     tail: resume.tail_fingerprint().cloned(),
                 };
-                files.raise_rotated_replay_floor(window.source(), &[archived]);
+                let seen = resume.ctime().and_then(recorded_ctime);
+                files.raise_rotated_replay_floor(window.source(), &[(archived, seen)]);
             }
             if owed.came_back {
                 tracing::debug!(

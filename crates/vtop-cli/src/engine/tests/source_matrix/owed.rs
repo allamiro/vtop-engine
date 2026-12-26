@@ -5,8 +5,9 @@
 //! Kafka has no such range: a hand-back asks the broker nothing.
 
 use super::*;
-use crate::engine::owed::reach;
+use crate::engine::owed::{reach, Settled};
 use vtop_adapters::lost_range::Reached;
+use vtop_core::types::PrefixDigest;
 
 const FILES: [Source; 3] = [Source::File, Source::WholeFile, Source::SyslogSpool];
 const NOT_READ_AGAIN: &str = "could not be read again for";
@@ -61,7 +62,81 @@ async fn without_a_row(source: Source, tag: &str, held: bool) -> Rig {
     rig
 }
 
+/// The rows of the ledger at `url` that are not committed.
+async fn open_rows(url: &str) -> Vec<BatchRecord> {
+    let wait = Duration::from_secs(30);
+    let ledger = connect_state_store_with_deadline(url, wait).await.unwrap();
+    let mut rows = ledger.list_batches().await.unwrap();
+    rows.retain(|row| row.state != BatchState::SourceCommitted);
+    rows
+}
+
+/// The ctime and the digest of the two markers of `row`.
+fn seen_and_digests(row: &BatchRecord) -> [(Option<String>, Option<PrefixDigest>); 2] {
+    [&row.progress_start, &row.progress_end].map(|marker| {
+        (
+            marker.ctime().map(str::to_owned),
+            marker.prefix_digest().cloned(),
+        )
+    })
+}
+
 impl Rig {
+    /// Every row that is not committed becomes one of a read that saw the ctime
+    /// `seen`, and loses the digest of the bytes unless it `has_digest`. No
+    /// engine runs. The rows are those of the ledger that the next one opens,
+    /// and are read back: with nothing changed a test can pass all the same.
+    async fn change_open_rows(&self, seen: &str, has_digest: bool) {
+        let ledger = self.cfg.resolve_state_store().unwrap();
+        let url = ledger.expose_secret();
+        let before = open_rows(url).await;
+        assert!(!before.is_empty(), "no row to change");
+        let changed = |marker: &ProgressMarker| {
+            let mut marker = marker.clone();
+            if !has_digest {
+                marker = marker.with_prefix_digest(None);
+            }
+            let ProgressMarker::File { ctime, .. } = &mut marker else {
+                panic!("a file marker: {marker:?}");
+            };
+            *ctime = Some(seen.to_owned());
+            serde_json::to_string(&marker).unwrap().replace('\'', "''")
+        };
+        let mut sql = String::new();
+        for row in &before {
+            assert!(row.resume.is_none(), "it would be lost: {row:?}");
+            let (start, end) = (changed(&row.progress_start), changed(&row.progress_end));
+            sql += &format!(
+                "UPDATE batches SET progress_start_json = '{start}', progress_end_json = '{end}' \
+                 WHERE batch_id = '{}';",
+                row.batch_id.replace('\'', "''")
+            );
+        }
+        // `execute_raw` takes literals; a test process is short.
+        let sql: &'static str = Box::leak(sql.into_boxed_str());
+        if ledger.is_postgres() {
+            #[cfg(feature = "postgres")]
+            {
+                let on = vtop_state::PgStateStore::connect(url).await.unwrap();
+                on.execute_raw(sql).await.unwrap();
+            }
+        } else {
+            let on = vtop_state::SqliteStateStore::connect(url).await.unwrap();
+            on.execute_raw(sql).await.unwrap();
+        }
+        let after = open_rows(url).await;
+        let arrived: Vec<_> = after.iter().map(seen_and_digests).collect();
+        let wanted: Vec<_> = before
+            .iter()
+            .map(|row| {
+                let digests = seen_and_digests(row).map(|(_, digest)| digest);
+                assert!(digests[1].is_some(), "it has one to lose: {row:?}");
+                digests.map(|digest| (Some(seen.to_owned()), digest.filter(|_| has_digest)))
+            })
+            .collect();
+        assert_eq!(arrived, wanted);
+    }
+
     /// Start again, with the file open.
     async fn restart(&mut self) {
         if self.engine.is_some() {
@@ -1019,6 +1094,84 @@ async fn an_equal_last_page_does_not_stand_for_another_file() {
     }
 }
 
+/// Two versions that agree in the first and in the last page, and not in
+/// between: the committed row of the second one does not close the failed row of
+/// the first. That of the same bytes, read again, does.
+#[tokio::test]
+async fn a_row_of_other_bytes_between_the_same_pages_does_not_stand_for_the_range() {
+    for source in [Source::File, Source::WholeFile] {
+        for has_others in [false, true] {
+            let mut rig = rig(source, "owed-between", 100).await;
+            for group in ["head", "failed", "tail"] {
+                rig.write_lines(APP, group, 1, 5_000).await;
+            }
+            let change = has_others.then(|| {
+                let path = rig.path(APP);
+                let mut second = std::fs::read(&path).unwrap();
+                second[5_000..9_999].fill(b'y');
+                Box::new(move || {
+                    // In another tick of the file system's clock.
+                    std::thread::sleep(Duration::from_millis(20));
+                    std::fs::write(path, second).unwrap();
+                }) as Box<dyn FnOnce()>
+            });
+            rig.fail_batches(1, change).await;
+            rig.settle().await;
+            let case = format!("{source:?}, other bytes: {has_others}");
+            let failed = rig.row_of(0, BatchState::ReplayRequired).await;
+            let then = rig.row_of(0, BatchState::SourceCommitted).await;
+            let ends = [&failed.progress_end, &then.progress_end];
+            let tails = ends.map(|end| end.tail_fingerprint().expect("a tail"));
+            assert_eq!(tails[0], tails[1], "{case}: the control");
+            let heads = ends.map(|end| end.content_fingerprint().expect("a page"));
+            assert_eq!(heads[0], heads[1], "{case}: the control");
+            let settled = rig.engine().settled(&failed).await.unwrap();
+            assert_eq!(matches!(settled, Settled::Yes), !has_others, "{case}");
+        }
+    }
+}
+
+/// The file of a range that was left behind was made while its clock was ahead
+/// and read after that was set back, so that its times say that it is a new one.
+/// The range is archived all the same, by the bytes that were read. Where the
+/// row does not have their digest, a first page that reaches to the end of the
+/// range says as much. Without either the times decide: it is named and counted.
+#[tokio::test]
+async fn a_range_is_archived_from_a_file_whose_clock_was_set_back() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        for (is_long, has_digest) in [(false, true), (false, false), (true, true), (true, false)] {
+            let case = format!("{source:?}, long: {is_long}, digest: {has_digest}");
+            let is_known = has_digest || !is_long;
+            let mut rig = rig(source, "owed-clock", 2).await;
+            if is_long {
+                rig.write_lines(APP, "head", 1, 5_000).await;
+                rig.settle().await;
+            }
+            rig.leave_behind(APP, "failed", 2, "above", true).await;
+            rig.stop();
+            let born = std::fs::metadata(rig.path(APP)).unwrap().created();
+            let born = chrono::DateTime::<Utc>::from(born.expect("a birth time"));
+            let seen = (born - chrono::Duration::hours(1)).to_rfc3339();
+            rig.change_open_rows(&seen, has_digest).await;
+
+            rig.heard();
+            let counted = rig.refused();
+            rig.restart().await;
+            let _ = rig.pass(true).await;
+            assert_eq!(rig.refused() - counted, u64::from(!is_known), "{case}");
+            assert_eq!(rig.heard().names_a_loss(), !is_known, "{case}");
+            if is_known {
+                rig.assert_at_rest(&case).await;
+            } else {
+                assert_eq!(rig.lines_lost().await, ["failed"], "{case}");
+            }
+        }
+    }
+}
+
 /// The failed range is archived, and the engine stopped before it had read the
 /// rest of the file, which was renamed. A start that cannot open the file does
 /// not close the row, which is all that leads the next one to the rest.
@@ -1143,6 +1296,37 @@ async fn a_range_with_no_row_is_not_promised_to_the_next_start() {
         let_in(&rig.path(APP));
         rig.settle().await;
         rig.assert_at_rest("archived by the same process").await;
+    }
+}
+
+/// The hand-back of a range is refused, and its file is found and can be read all
+/// the same. The line does not ask for it to be made readable.
+#[tokio::test]
+async fn a_refused_range_whose_file_is_found_is_not_called_unreadable() {
+    for source in FILES {
+        let mut rig = rig(source, "owed-found", 100).await;
+        rig.write(APP, "failed", 2).await;
+        rig.fail_batches(1, None).await;
+        let row = rig.row_of(0, BatchState::ReplayRequired).await;
+        let window = RecordedWindow::from_row(&row);
+        let of = source.source_type();
+        let mut adapter = rig.engine().adapters.remove(&of).unwrap();
+        for said in [false, true] {
+            let owe = rig
+                .engine()
+                .owe(adapter.as_mut(), &window, Vec::new(), &"refused", said);
+            assert!(owe.await, "{source:?}");
+        }
+        let mut lines = rig.logs.lines();
+        lines.retain(|line| line.contains("not given up"));
+        assert_eq!(lines.len(), 1, "{source:?}: {lines:?}");
+        let has = |text: &str| lines[0].contains(text);
+        assert!(has("was not handed back: refused"), "{source:?}: {lines:?}");
+        assert!(
+            has("one of the next tries archives the range"),
+            "{source:?}"
+        );
+        assert!(!has("Make the file readable"), "{source:?}: {lines:?}");
     }
 }
 
