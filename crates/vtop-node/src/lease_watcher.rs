@@ -196,6 +196,7 @@ impl LeaseWatcher {
         let mut published: Option<u64> = None;
         // Reads in a row that got no answer: see `follower_retry`.
         let mut failed_reads: u32 = 0;
+        let mut unknown_leader = crate::unknown_leader::UnknownLeader::default();
         // Consumed on the first observation of ANY outcome that tells us what
         // metadata thinks — a grant or a definite "no lease". Both are answers;
         // only an unreachable metadata plane leaves this follower ignorant.
@@ -239,6 +240,9 @@ impl LeaseWatcher {
                 Err(NotObserved::NoAnswer(_)) => failed_reads.saturating_add(1),
                 Ok(_) | Err(NotObserved::UnknownRange(_)) => 0,
             };
+            if failed_reads == 0 {
+                unknown_leader = Default::default();
+            }
             match observed {
                 Ok(Some(epoch)) => {
                     if published != Some(epoch) {
@@ -280,11 +284,22 @@ impl LeaseWatcher {
                     // ending, and conflating them is what would make a
                     // transient admin outage need an operator. Suspend keeps
                     // the epoch reactivatable; `demote` would not.
-                    tracing::warn!(
-                        range = %self.range_uuid,
-                        %error,
-                        "lease watch round failed; follower fails closed until it can read again"
-                    );
+                    if let Some(leader) = self.admin.leader_without_address() {
+                        unknown_leader.report(self.range_uuid, leader);
+                        tracing::debug!(
+                            range = %self.range_uuid,
+                            %error,
+                            "lease watch round failed; follower fails closed until it can read \
+                             again"
+                        );
+                    } else {
+                        tracing::warn!(
+                            range = %self.range_uuid,
+                            %error,
+                            "lease watch round failed; follower fails closed until it can read \
+                             again"
+                        );
+                    }
                     if let Some(epoch) = published {
                         self.publisher.suspend(epoch);
                     }
