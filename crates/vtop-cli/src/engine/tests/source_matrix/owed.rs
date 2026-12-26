@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::coverage::HoleReason;
+use crate::engine::late::LateRows;
 use crate::engine::owed::{has_other_bytes, is_read_again, reach, OwedRanges, Proof, Settled};
 use vtop_adapters::lost_range::Reached;
 use vtop_core::types::PrefixDigest;
@@ -20,7 +21,7 @@ async fn rig(source: Source, tag: &str, lines: usize) -> Rig {
     Rig::new(source, tag, &[APP], |cfg| cfg.batching.max_records = lines).await
 }
 
-fn deleting(cfg: &mut VtopConfig) {
+pub(super) fn deleting(cfg: &mut VtopConfig) {
     cfg.batching.max_records = 2;
     if let Some(file) = cfg.sources.file.as_mut() {
         file.delete_after_commit = true;
@@ -30,7 +31,7 @@ fn deleting(cfg: &mut VtopConfig) {
 }
 
 /// How many lines of the log have `phrase`.
-fn times(rig: &Rig, phrase: &str) -> usize {
+pub(super) fn times(rig: &Rig, phrase: &str) -> usize {
     let lines = rig.logs.lines();
     lines.iter().filter(|line| line.contains(phrase)).count()
 }
@@ -84,7 +85,7 @@ fn seen_and_digests(row: &BatchRecord) -> [(Option<String>, Option<PrefixDigest>
 
 /// The change of the ledger that gives `row` the end marker `end`. Where the file
 /// resumes is stored in it too, and stays.
-fn with_end(row: &BatchRecord, end: &ProgressMarker) -> String {
+pub(super) fn with_end(row: &BatchRecord, end: &ProgressMarker) -> String {
     let mut stored = serde_json::to_value(end).unwrap();
     if let Some(resume) = &row.resume {
         stored["resume"] = serde_json::to_value(resume).unwrap();
@@ -97,7 +98,7 @@ fn with_end(row: &BatchRecord, end: &ProgressMarker) -> String {
 }
 
 /// The change that takes what is known of its object from `row`.
-fn without_object(row: &BatchRecord) -> String {
+pub(super) fn without_object(row: &BatchRecord) -> String {
     let id = row.batch_id.replace('\'', "''");
     format!("UPDATE batches SET object_sha256 = NULL WHERE batch_id = '{id}';")
 }
@@ -105,7 +106,7 @@ fn without_object(row: &BatchRecord) -> String {
 impl Rig {
     /// The rows that are not committed record no more of what they read than
     /// those of an old release: two pages, and no object.
-    async fn only_pages_in_open_rows(&self) {
+    pub(super) async fn only_pages_in_open_rows(&self) {
         let ledger = self.cfg.resolve_state_store().unwrap();
         let mut sql = String::new();
         for row in open_rows(ledger.expose_secret()).await {
@@ -175,7 +176,7 @@ impl Rig {
         self.start().await;
     }
 
-    async fn assert_once(&self, at: &str) {
+    pub(super) async fn assert_once(&self, at: &str) {
         let none = Vec::<String>::new();
         assert_eq!(self.lines_lost().await, none, "{at}: lost");
         let twice = self.groups(|copies| copies > 1).await;
@@ -201,7 +202,7 @@ impl Rig {
         assert_eq!(self.rows().await.len(), rows + 1, "{at}: only what is new");
     }
 
-    async fn pass(&mut self, force: bool) -> Result<Vec<BatchOutcome>, VtopError> {
+    pub(super) async fn pass(&mut self, force: bool) -> Result<Vec<BatchOutcome>, VtopError> {
         let source_type = self.source.source_type();
         Box::pin(self.engine().run_source(source_type, force)).await
     }
@@ -278,7 +279,7 @@ impl Rig {
             .collect()
     }
 
-    async fn row_of(&self, start: i128, state: BatchState) -> BatchRecord {
+    pub(super) async fn row_of(&self, start: i128, state: BatchState) -> BatchRecord {
         let rows = self.rows().await;
         let row = rows
             .iter()
@@ -2603,7 +2604,8 @@ fn a_batch_that_fails_late_is_not_the_last_read() {
             owed.await_reread(window, Vec::new());
         }
         owed.committed(&first.clone().with_prefix_digest(None));
-        assert_eq!(owed.count(&SourceType::File), 1, "late: {late}: the first");
+        let count = owed.count(&SourceType::File, &LateRows::default());
+        assert_eq!(count, 1, "late: {late}: the first");
     }
 }
 
@@ -4339,6 +4341,103 @@ async fn the_row_of_a_recognised_copy_whose_object_is_gone_is_closed() {
             rig.start().await;
             rig.settle().await;
             rig.assert_once(&format!("{at}, start {start}")).await;
+        }
+    }
+}
+
+/// ... and when the object store could not be read, at a start or at two: the
+/// re-reads of the rest fail as well.
+#[tokio::test]
+async fn the_rows_of_a_recognised_copy_are_closed_after_the_store_could_not_be_read() {
+    for source in [Source::File, Source::WholeFile] {
+        for (whole_below, starts) in [(false, 1), (false, 2), (true, 1), (true, 2)] {
+            let at = format!("{source:?}, whole batches below: {whole_below}, {starts} starts");
+            let tag = format!("owed-recognised-silent-{whole_below}-{starts}");
+            let mut rig = if whole_below {
+                a_copy_with_whole_batches_below(source, &tag).await
+            } else {
+                let mut rig = a_copy_whose_batch_failed(source, &tag, 100).await;
+                rig.stop();
+                rig
+            };
+            rig.store.silence(Silence::Forbidden, "");
+            for start in 1..=starts {
+                rig.start().await;
+                for _ in 0..3 {
+                    let _ = rig.pass(true).await;
+                }
+                assert_eq!(rig.refused(), 0, "{at}, start {start}");
+                if start < starts {
+                    rig.stop();
+                }
+            }
+            rig.store.speak();
+            rig.settle().await;
+            assert_closed_for_good(&mut rig, &at).await;
+            assert_eq!(rig.refused(), 0, "{at}");
+        }
+    }
+}
+
+/// The last batch of a copy is VERIFIED, and its object cannot be read at the
+/// start. It was made by the engine that had the file before the copy was
+/// recognised, and begins with the lines that are archived, or by one that
+/// recognised it, and begins above them. It is not given up, also when the copy
+/// is gone by then.
+#[tokio::test]
+async fn a_verified_batch_of_a_recognised_copy_waits_for_the_store() {
+    for source in [Source::File, Source::WholeFile] {
+        // Recognised and gone: the failed row begins below what is known to be
+        // archived, and is given up. That is so without the store.
+        for (recognised, is_gone) in [(false, false), (false, true), (true, false)] {
+            let at = format!("{source:?}, recognised: {recognised}, gone: {is_gone}");
+            let tag = format!("owed-recognised-waits-{recognised}-{is_gone}");
+            let mut rig = a_copy_whose_batch_failed(source, &tag, 100).await;
+            if recognised {
+                rig.stop();
+                rig.start().await;
+            }
+            let write = LedgerWrite::To(BatchState::SourceCommitted);
+            FaultyLedger::install(rig.engine(), &[write; 100]).await;
+            rig.settle().await;
+            let from = if recognised { 40 } else { 0 };
+            let row = rig.row_of(from, BatchState::Verified).await;
+            rig.stop();
+            rig.store.silence(Silence::Forbidden, "");
+            if is_gone {
+                std::fs::remove_file(rig.path("app.log.1")).unwrap();
+            }
+            rig.start().await;
+            for _ in 0..3 {
+                let _ = rig.pass(true).await;
+            }
+            let now = rig.row_of(from, BatchState::Verified).await;
+            assert_eq!(now.batch_id, row.batch_id, "{at}");
+            assert_eq!(rig.refused(), 0, "{at}");
+            rig.store.speak();
+            rig.settle().await;
+            Box::pin(rig.ask_until_archived()).await;
+            for _ in 1..=2 {
+                rig.stop();
+                rig.start().await;
+                rig.settle().await;
+                assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+            }
+            // The batch begins with lines that are archived, and nothing proves
+            // that the re-read of the rest has the bytes of the batch.
+            let expected: &[&str] = match (recognised, is_gone) {
+                (false, false) => &["archived", "more"],
+                (false, true) => &["archived"],
+                (true, _) => &[],
+            };
+            let twice = rig.groups(|copies| copies > 1).await;
+            assert_eq!(twice, expected, "{at}: archived twice");
+            assert_eq!(rig.refused(), 0, "{at}");
+            let rows = rig.rows().await;
+            assert!(
+                rows.iter().all(|r| r.state.is_terminal()),
+                "{at}: {rows:#?}"
+            );
         }
     }
 }

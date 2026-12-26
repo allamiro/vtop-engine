@@ -308,6 +308,9 @@ pub(crate) enum Recheck {
     /// The manifest is from a newer release (#671): the row is neither
     /// committed nor replayed, and waits for an upgraded engine.
     UnsupportedVersion,
+    /// The store could not be read, which says nothing about the object: the
+    /// row stays VERIFIED and is checked again (`crate::engine::late`).
+    Unreadable,
     /// Stored content matched a digest.
     Strong,
     /// Only size and existence were confirmed, and the opt-out allows it.
@@ -320,6 +323,7 @@ impl Recheck {
         match self {
             Self::Failed => "failed",
             Self::UnsupportedVersion => "unsupported_version",
+            Self::Unreadable => "unreadable",
             Self::Strong => "strong",
             Self::SizeOnly => "size_only",
         }
@@ -335,7 +339,7 @@ pub(crate) fn class_name(rec: &BatchRecord) -> &'static str {
 
 /// Count one recovery re-check of a VERIFIED row in
 /// `vtop_recovery_rechecks_total`, by the class the row was verified with and
-/// the re-check's result (#664). Bounded labels: three classes, four results.
+/// the re-check's result (#664). Bounded labels: three classes, five results.
 pub(crate) fn count_recheck(rec: &BatchRecord, recheck: Recheck) {
     if let Some(mx) = telemetry::metrics() {
         mx.recovery_rechecks_total
