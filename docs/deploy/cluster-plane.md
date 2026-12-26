@@ -387,6 +387,16 @@ Helm chart renders it for a replicated range when `data.kafka.enabled` is set
 |---|---|---|
 | `kafka.brokers` | - | Candidates only, and required there. Every member of `peers` as a Kafka broker, `{ node_uuid, node_id, host, port }`, this node included at its own `kafka.node_id`; the same list on every member. Metadata lists them all and names whichever member holds the lease as the partition's leader, and FindCoordinator names it as the group coordinator, so a client bootstrapped from any member follows a failover with no restart. Ids are unique in 0..=255 and endpoints are distinct. A candidate does not take `kafka.partitions` or `kafka.topics`. |
 
+#### The lowest client versions for a consumer group
+
+| Client | Lowest version | What an older one does |
+|---|---|---|
+| librdkafka, and what is built on it (kcat and the clients for Python, Go and .NET) | 1.8.0. From 2.0.0 on a consumer also goes on by itself after an outage of the metadata plane | 1.3 to 1.7 read only where the group has a committed offset. A new group reports "Required feature not supported by broker" and reads nothing: these versions ask for the first or the last offset with version 0 of ListOffsets, and the gateway serves 1 to 5. Up to 1.2 a consumer cannot commit either: it sends version 1 of OffsetCommit, and the gateway serves 5 to 7 |
+| Java | 2.1.0 | cannot commit, for the same reason |
+
+Ubuntu 22.04 ships librdkafka 1.8.0. Debian 11 (1.6.0) and Ubuntu 20.04 (1.2.1) ship
+one that is too old. The lowest versions come from the sources of the clients.
+
 #### What a Kafka client sees through a failover
 
 On a replicated range every candidate serves the gateway and lists every
@@ -431,7 +441,19 @@ same process, read on 13.0 s to 14.4 s after the kill from its committed
 offset, and the records it had consumed after its last commit came again (41
 for a JVM consumer committing every 500 ms; 369 to 1,761 for librdkafka, which
 commits every 5 s and reads on through the failover before it rejoins). Size
-`auto.commit.interval.ms` for what a consumer may read twice. `kafka.brokers` must name what clients dial: a client that cannot
+`auto.commit.interval.ms` for what a consumer may read twice.
+
+**While the metadata plane does not answer**, the committed offsets cannot be read
+or written. A consumer that joins its group in that time waits, and goes on from
+its committed offset when metadata answers again. Up to v0.12.16 it did not:
+the gateway said so in a way that clients take as final. The JVM client ended with
+an exception, and a librdkafka consumer stayed in the group without reading. Such
+a consumer has to be restarted. librdkafka before 2.0 still needs that: 1.6 to 1.9
+do not ask again after the first answer, and older ones give up after the third
+request. The node counts these requests in
+`vtop_kafka_requests_refused_total{api="offset_fetch",reason="not_read"}`.
+
+`kafka.brokers` must name what clients dial: a client that cannot
 reach or resolve the host a member advertises cannot follow a failover to it.
 
 How it
