@@ -139,13 +139,13 @@ impl LogHealth {
 
     pub(crate) fn append_failed(&self, replica: &ReplicaName<'_>, problem: &LogError) {
         if !member_can_cause(problem) && self.append.started(Instant::now()) {
-            eprintln!("error: {}", append_message(self.role, replica, problem));
+            vtop_log::stderr_line!("error: {}", append_message(self.role, replica, problem));
         }
     }
 
     pub(crate) fn append_done(&self, replica: &ReplicaName<'_>) {
         if let Some(lasted) = self.append.ended(Instant::now()) {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "{}: its log is written again, {} s after a write first failed; there is \
                  nothing to do (#727)",
                 named(replica),
@@ -179,7 +179,7 @@ impl LogHealth {
             Err(problem) => {
                 self.lock_failed_read().get_or_insert(read);
                 if self.read.started(now) {
-                    eprintln!("error: {}", read_message(replica, read.from, problem));
+                    vtop_log::stderr_line!("error: {}", read_message(replica, read.from, problem));
                 }
                 return;
             }
@@ -189,7 +189,7 @@ impl LogHealth {
         };
         *self.lock_failed_read() = None;
         if let Some(lasted) = self.read.ended(now) {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "{}: the read that failed from offset {} is over, {} s after it first failed: it \
                  works again, or retention has removed those records (#727)",
                 named(replica),
