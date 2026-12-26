@@ -6,8 +6,11 @@
 //! guards (vote safety, truncate-below-applied, purge-above-snapshot) stay in
 //! force.
 
-use crate::raft::convert::{meta_to_membership, raft_log_id, sto_err_logs, to_raft_index};
+use crate::raft::convert::{
+    meta_to_membership, not_after, raft_log_id, sto_err_logs, to_raft_index,
+};
 use crate::storage::log::MetaLogConfig;
+use crate::storage::membership_log_id::MembershipLogId;
 use crate::storage::snapshot::MetaSnapshots;
 use crate::{MetaStorage, MetaStorageConfig, MetaStoreResult};
 use openraft::{LogId, StoredMembership};
@@ -177,7 +180,7 @@ impl MetaRaftStore {
     }
 
     /// [`Self::with_storage`] without waiting: `None` while another holder
-    /// (an apply, a snapshot) has the lock. For readers - a metrics scrape -
+    /// (an apply, a snapshot being encoded) has the lock. For readers - a metrics scrape -
     /// that must never queue behind the state machine.
     pub fn try_with_storage<R>(&self, f: impl FnOnce(&MetaStorage) -> R) -> Option<R> {
         match self.inner.try_lock() {
@@ -202,9 +205,12 @@ fn recover_membership(
     // Prefer the exact LogId the adapter persisted on apply / snapshot install.
     // Falling back to the applied frontier invents a membership version when the
     // membership entry was purged or never present on a blank follower.
+    let recorded = |id: MembershipLogId| {
+        let id = to_raft_index(id.index).map(|index| raft_log_id(id.term, index));
+        not_after(id, applied_raft_log_id(storage))
+    };
     if let Some(id) = storage.last_membership_log_id() {
-        let membership_log_id = to_raft_index(id.index).map(|index| raft_log_id(id.term, index));
-        return Ok(StoredMembership::new(membership_log_id, membership));
+        return Ok(StoredMembership::new(recorded(id), membership));
     }
     // Snapshot header (v2+) carries the LogId when install published it
     // atomically with the snapshot; covers the crash window before sidecar.
@@ -213,8 +219,7 @@ fn recover_membership(
         .newest()
         .and_then(|meta| meta.membership_log_id)
     {
-        let membership_log_id = to_raft_index(id.index).map(|index| raft_log_id(id.term, index));
-        return Ok(StoredMembership::new(membership_log_id, membership));
+        return Ok(StoredMembership::new(recorded(id), membership));
     }
     // Legacy disks: scan the durable log for the last membership entry at or
     // below applied; only then fall back to the applied frontier.
@@ -324,23 +329,11 @@ pub(crate) fn report_newer_level_refusal(
     }
 }
 
-pub(crate) fn read_snapshot_file_bytes(
-    inner: &MetaRaftInner,
-    path: &Path,
-) -> Result<Vec<u8>, openraft::StorageError<NodeId>> {
-    inner
-        .env
-        .storage
-        .read(path)
-        .map_err(|source| sto_err_logs(format!("read snapshot {}: {source}", path.display())))
-}
-
 pub(crate) fn install_snapshot_bytes(
     inner: &mut MetaRaftInner,
     bytes: &[u8],
     membership_log_id: Option<(u64, u64)>,
 ) -> Result<(), openraft::StorageError<NodeId>> {
-    use crate::storage::membership_log_id::MembershipLogId;
     use crate::storage::snapshot::{decode_snapshot_file, encode_snapshot_file};
 
     // Embed the openraft membership LogId in the published snapshot bytes so

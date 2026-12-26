@@ -2238,7 +2238,13 @@ on purpose. It clears within an hour of the last change.
   about the same time.
 
 Every metadata node keeps the whole state in memory and copies it again for each
-snapshot, so a growing state is growing memory on all of them.
+snapshot, so a growing state is growing memory on all of them. While a node makes
+that copy, everything else that needs the state waits: 0.50 to 0.56 s for 255 MiB
+of topics with 24-byte names, 0.13 to 0.14 s for 64 MiB (median of 10 rounds, on
+two types of hosted runner). Writing and checking the file does not add to it.
+Installing a snapshot still stops everything else for as long as it takes. A node
+that is sent one while it builds its own needs disk space for four files of that
+size, not three, and memory for both.
 
 **What the node already did.** Nothing: it applies what the cluster commits.
 It never drops a record to save space. From feature level 11 it keeps at most

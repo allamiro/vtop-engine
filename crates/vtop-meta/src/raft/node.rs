@@ -70,6 +70,23 @@ pub async fn start_meta_node(
 ) -> Result<MetaNode, String> {
     let data_dir = data_dir.as_ref();
     let directory_lock = super::directory_lock::take(data_dir).await?;
+    // Without the lock another process may be writing one of these. So may a
+    // release that takes no lock and was left running by mistake: its build
+    // then fails, and its Raft engine stops.
+    if directory_lock.is_some() {
+        let left = crate::storage::snapshot::remove_unfinished(env, data_dir);
+        if !left.is_empty() {
+            let left: Vec<_> = left.iter().map(ToString::to_string).collect();
+            crate::transport::warn_rate_limited(
+                "unfinished-snapshots",
+                &format!(
+                    "could not delete every unfinished snapshot that a killed process left ({}); \
+                     they are not used, and take room until a later start deletes them",
+                    left.join("; ")
+                ),
+            );
+        }
+    }
     let store = MetaRaftStore::open(env, data_dir, cluster_id, MetaStorageConfig::default())
         .map_err(|error| format!("open meta store: {error}"))?;
     store.lock()._directory_lock = directory_lock;
@@ -160,13 +177,13 @@ mod tests {
     use crate::command::{CommandEnvelope, MetadataCommand};
     use crate::keys::{MetaNodeId, MAX_TOPIC_NAME_BYTES};
     use crate::raft::network::PeerEndpoint;
-    use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
+    use crate::raft::type_config::MetaRaftTypeConfig;
     use crate::transport::peer::{PeerRpcHandler, PeerServer};
     use crate::transport::wire::{
         PeerAppendRequest, PeerAppendResponse, PeerInstallRequest, PeerInstallResponse,
-        PeerVoteRequest, PeerVoteResponse, TransportError, TransportResult, WireLogId,
+        PeerVoteRequest, PeerVoteResponse, TransportResult,
     };
-    use openraft::{EmptyNode, LogId};
+    use openraft::EmptyNode;
     use std::collections::{BTreeSet, HashSet};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -199,15 +216,6 @@ mod tests {
             &self,
             request: PeerInstallRequest,
         ) -> TransportResult<PeerInstallResponse> {
-            // The leader sends its membership of the moment, and openraft stops a
-            // debug build when that is of an entry after the snapshot. These
-            // tests are about the time limits: they wait for the next snapshot.
-            let index = |id: Option<WireLogId>| id.map(|id| id.index);
-            if index(request.membership_log_id) > index(request.last_log_id) {
-                return Err(TransportError::Refused(
-                    "the snapshot is older than its membership".to_owned(),
-                ));
-            }
             tokio::time::sleep(self.per_piece).await;
             if request.offset > 0 {
                 self.later_pieces.fetch_add(1, Ordering::SeqCst);
@@ -239,20 +247,6 @@ mod tests {
         })
         .await
         .unwrap();
-    }
-
-    /// Takes a snapshot that covers more than `before`.
-    async fn snapshot_after(
-        raft: &Raft<MetaRaftTypeConfig>,
-        before: Option<LogId<NodeId>>,
-    ) -> LogId<NodeId> {
-        raft.trigger().snapshot().await.unwrap();
-        raft.wait(Some(Duration::from_secs(20)))
-            .metrics(move |m| m.snapshot > before, "a snapshot")
-            .await
-            .unwrap()
-            .snapshot
-            .unwrap()
     }
 
     /// Whether a member that needs a snapshot catches up with a live leader.
@@ -337,16 +331,23 @@ mod tests {
         }
 
         // The log up to the snapshot goes, so the member has to have the snapshot.
-        let first = snapshot_after(&leader, None).await;
-        leader.trigger().purge_log(first.index).await.unwrap();
+        leader.trigger().snapshot().await.unwrap();
+        let taken = leader
+            .wait(long)
+            .metrics(|m| m.snapshot.is_some(), "a snapshot")
+            .await
+            .unwrap()
+            .snapshot
+            .unwrap();
+        leader.trigger().purge_log(taken.index).await.unwrap();
         leader
             .wait(long)
-            .metrics(move |m| m.purged >= Some(first), "the log is purged")
+            .metrics(move |m| m.purged >= Some(taken), "the log is purged")
             .await
             .unwrap();
-        // The second snapshot covers the entry that adds the member.
+        // This entry comes after the snapshot. With the leader's membership of the
+        // moment in it, openraft's assertion stopped the member in a debug build.
         leader.add_learner(2, EmptyNode {}, false).await.unwrap();
-        let taken = snapshot_after(&leader, Some(first)).await;
 
         let matched = || {
             leader
