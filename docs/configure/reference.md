@@ -362,6 +362,11 @@ With a template in `bucket`, each bucket is looked at before its first upload
 and not at the start. Do not delete the file, and copy it when you move the
 archive.
 
+Reads ask the same question. While neither the file nor a recorded object can
+be found, an object that is not there is not called missing: a verified batch
+waits, `vtopctl scrub` reports it as `unreadable`, and `delete_after_commit`
+keeps the source file.
+
 **Not covered:**
 
 - a disk that is not mounted at the very first start of an engine, while its

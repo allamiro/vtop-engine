@@ -2019,9 +2019,9 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p vtop-cli --lib -- source_matrix --ignored --nocapture | tee /tmp/column.txt
-          # A filter that matches nothing passes too. The column, and three tests
+          # A filter that matches nothing passes too. The column, and four tests
           # of batches that wait for the object store (source_matrix/late.rs).
-          grep -q "^test result: ok. 4 passed" /tmp/column.txt
+          grep -q "^test result: ok. 5 passed" /tmp/column.txt
 
       - name: Save the build cache (main only)
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
