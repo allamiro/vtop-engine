@@ -2779,6 +2779,31 @@ async fn a_range_that_failed_three_times_is_owed_and_counted_once() {
     }
 }
 
+/// A ledger that cannot be read has not said that it has no row of the range.
+#[tokio::test]
+async fn a_stop_does_not_deny_a_row_when_the_ledger_cannot_be_read() {
+    const NOT_KNOWN: &str = "the state store could not be read for a row of it";
+    for source in [Source::File, Source::WholeFile] {
+        let mut rig = without_a_row(source, "owed-unreadable", false).await;
+        rig.files()
+            .unwrap()
+            .fail_rereads(usize::MAX, Duration::ZERO);
+        let _ = rig.pass(true).await;
+        assert_eq!(rig.engine().ranges_owed(&SourceType::File), 1, "{source:?}");
+        rig.sql(format!(
+            "INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+             progress_start_json, progress_end_json, created_at, updated_at) VALUES \
+             ('by-hand-{source:?}', 'default', 'file', 'app', 'raw', 'batching', '[]', '[]', \
+             '2026-07-01T10:00:00.000000+00:00', '2026-07-01T10:00:00.000000+00:00')"
+        ))
+        .await;
+        rig.engine().report_owed_without_a_row().await;
+        assert_eq!(times(&rig, NO_ROW), 0, "{source:?}");
+        assert_eq!(times(&rig, NOT_KNOWN), 1, "{source:?}");
+        assert_eq!(rig.refused(), 1, "{source:?}: counted, as without a row");
+    }
+}
+
 /// A range has a row when only a later write of its batch failed, and when it
 /// was read again and failed again. The next start finds it by that.
 #[tokio::test]

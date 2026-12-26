@@ -27,9 +27,10 @@
 //! Compiled only with `--features postgres`.
 
 use crate::audit::{AuditInsert, AuditRow};
+use crate::columns::{self, Columns, Holds};
 use crate::models::{
-    unreadable_row, BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
-    CommittedOver, FileRange, FileRangeColumns, HeldByAnother, ReplacedContent, VerificationClass,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver,
+    FileRange, FileRangeColumns, HeldByAnother, ReplacedContent, VerificationClass,
 };
 use crate::store::{
     BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
@@ -38,13 +39,13 @@ use crate::store::{
 use async_trait::async_trait;
 use futures::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
-use sqlx::{ConnectOptions, Row};
+use sqlx::ConnectOptions;
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::time::Duration;
 use vtop_core::errors::VtopError;
 use vtop_core::state_machine::{transition, BatchState};
-use vtop_core::types::{ProgressMarker, SourceType, TelemetryFormat};
+use vtop_core::types::SourceType;
 
 /// Idempotent DDL owned by the deployment/migration identity. Keeping it in a
 /// standalone SQL file makes the exact privileged operation auditable and lets
@@ -269,6 +270,11 @@ fn map_sqlx(e: sqlx::Error) -> VtopError {
     let text = redact_postgres_urls(&e.to_string());
     match e.as_database_error().and_then(|db| db.code()) {
         Some(code) if refused(&code) => VtopError::StateRefused(text),
+        // The database's own text quotes the value.
+        Some(code) if is_of_a_value(&code) => VtopError::StateRefused(format!(
+            "PostgreSQL refused a value (SQLSTATE {code}): one in the ledger that is not what \
+             its column is for, one that was to be written there, or an option of the connection"
+        )),
         _ => VtopError::State(text),
     }
 }
@@ -282,27 +288,49 @@ fn refused(sqlstate: &str) -> bool {
         || matches!(sqlstate, "3D000" | "3F000")
 }
 
+/// Whether an SQLSTATE says that a value is not what the statement takes it for
+/// (class 22), such as a number that has letters.
+fn is_of_a_value(sqlstate: &str) -> bool {
+    sqlstate.starts_with("22")
+}
+
+/// The condition for a field of a position that is not what it [`Holds`], in the
+/// columns `started` and `ended` of [`PgStateStore::positions_of`].
+fn is_not(json: &str, field: &str, holds: Holds) -> String {
+    let is = format!("jsonb_typeof({json} -> '{field}')");
+    let text = format!("{json} ->> '{field}'");
+    match holds {
+        Holds::Text => format!("{is} IS DISTINCT FROM 'string'"),
+        Holds::Number => format!("{is} IS DISTINCT FROM 'number' OR {text} !~ '^[0-9]{{1,19}}$'"),
+        Holds::MaybeText => format!("COALESCE({is}, 'null') NOT IN ('null', 'string')"),
+        Holds::MaybeNumber => format!(
+            "COALESCE({is}, 'null') NOT IN ('null', 'number') OR {text} !~ '^[0-9]{{1,20}}$'"
+        ),
+    }
+}
+
 /// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix)` row of a cursor
 /// query. The inode is read as text and parsed here so a u64 above i64::MAX
-/// stays exact; a malformed stored fingerprint reads as unknown (#620).
-fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
-    let path: Option<String> = r.get("path");
-    let inode: Option<String> = r.get("inode");
-    let end: Option<i64> = r.get("end_byte");
-    let size: Option<i64> = r.get("file_size");
-    let content: Option<String> = r.get("content");
-    let mtime: Option<String> = r.get("mtime");
-    let tail: Option<String> = r.get("tail");
-    let ctime: Option<String> = r.get("ctime");
-    let prefix: Option<String> = r.get("prefix");
-    let records: Option<i64> = r.get("records");
-    let read_from: Option<i64> = r.get("read_from");
-    let beside_failed: Option<bool> = r.get("beside_failed");
-    let resume: Option<String> = r.get("resume");
+/// stays exact; a malformed stored fingerprint reads as unknown (#620). A row
+/// without a path or an end is an error, as in the SQLite implementation.
+fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Result<CommittedCursor, VtopError> {
+    let r = Columns::of_batch(r)?;
+    let inode: Option<String> = r.get("inode")?;
+    let end: i64 = r.get("end_byte")?;
+    let size: Option<i64> = r.get("file_size")?;
+    let content: Option<String> = r.get("content")?;
+    let mtime: Option<String> = r.get("mtime")?;
+    let tail: Option<String> = r.get("tail")?;
+    let ctime: Option<String> = r.get("ctime")?;
+    let prefix: Option<String> = r.get("prefix")?;
+    let records: Option<i64> = r.get("records")?;
+    let read_from: Option<i64> = r.get("read_from")?;
+    let beside_failed: Option<bool> = r.get("beside_failed")?;
+    let resume: Option<String> = r.get("resume")?;
     let cursor = CommittedCursor {
-        path: path?,
+        path: r.get("path")?,
         inode: inode.and_then(|i| i.parse().ok()),
-        end_byte: end?.max(0) as u64,
+        end_byte: end.max(0) as u64,
         observed_size: size.map(|s| s.max(0) as u64),
         content_fingerprint: content
             .as_deref()
@@ -321,7 +349,7 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Option<CommittedCursor> {
         // No order but `created_at` is kept here (#714).
         passed_over: None,
     };
-    Some(cursor.resumed(resume.as_deref()))
+    Ok(cursor.resumed(resume.as_deref()))
 }
 
 /// Remove complete PostgreSQL URLs from any error before it can reach logs or
@@ -479,6 +507,80 @@ where
 }
 
 impl PgStateStore {
+    /// See the SQLite implementation. `OFFSET 0` keeps the planner from parsing
+    /// the JSON again for each field.
+    async fn positions_of(
+        &self,
+        source_type: &SourceType,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, VtopError> {
+        let unknown = columns::of_no_known_source();
+        let mut cases = format!(
+            " WHEN {unknown} THEN 'source_type' \
+              WHEN created_at !~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T[0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}' \
+              THEN 'created_at'"
+        );
+        for (column, field, holds) in columns::position_fields(source_type) {
+            let json = match *column {
+                "progress_start_json" => "started",
+                _ => "ended",
+            };
+            let not = is_not(json, field, *holds);
+            cases += &format!(" WHEN {not} THEN '{column}.{field}'");
+        }
+        let sql = format!(
+            "SELECT batch_id, field FROM (SELECT batch_id, CASE{cases} END AS field \
+             FROM (SELECT batch_id, source_type, created_at, \
+                          progress_start_json::jsonb AS started, \
+                          progress_end_json::jsonb AS ended \
+                   FROM batches WHERE source_type = $1 OR {unknown} \
+                   OFFSET 0) AS positions) AS checked \
+             WHERE field IS NOT NULL LIMIT 1"
+        );
+        let begin = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+        let mut read = self.pool.begin_with(begin).await.map_err(map_sqlx)?;
+        let found = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(source_type.as_str())
+            .fetch_optional(&mut *read)
+            .await;
+        match found {
+            Ok(None) => Ok(read),
+            Ok(Some(row)) => {
+                let row = Columns::of_batch(&row)?;
+                let field: String = row.get("field")?;
+                Err(columns::unreadable_position(row.id(), &field))
+            }
+            Err(e) => match self.first_that_is_not_json(source_type).await? {
+                Some(unreadable) => Err(unreadable),
+                None => Err(map_sqlx(e)),
+            },
+        }
+    }
+
+    /// PostgreSQL ends the whole statement on text that is not JSON, and names no
+    /// row. Read row by row, only once it did.
+    async fn first_that_is_not_json(
+        &self,
+        source_type: &SourceType,
+    ) -> Result<Option<VtopError>, VtopError> {
+        let mut rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT batch_id, progress_start_json, progress_end_json FROM batches \
+             WHERE source_type = $1 OR {}",
+            columns::of_no_known_source()
+        )))
+        .bind(source_type.as_str())
+        .fetch(&self.pool);
+        while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            let row = Columns::of_batch(&row)?;
+            for column in ["progress_start_json", "progress_end_json"] {
+                let json: String = row.get(column)?;
+                if serde_json::from_str::<serde::de::IgnoredAny>(&json).is_err() {
+                    return Ok(Some(columns::unreadable_position(row.id(), column)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Open a runtime connection pool without executing any DDL.
     ///
     /// The connected identity needs only `USAGE` on the schema and
@@ -708,8 +810,9 @@ impl PgStateStore {
             .await
             .map_err(map_sqlx)?
             .ok_or_else(|| VtopError::NotFound(format!("batch {batch_id}")))?;
-        let s: String = row.get("state");
-        BatchState::from_str(&s)
+        let of = Columns::new(&row, columns::BATCHES, batch_id);
+        let state: String = of.get("state")?;
+        BatchState::from_str(&state).map_err(|e| of.unreadable("state", &e.to_string()))
     }
 
     async fn query_records(
@@ -901,12 +1004,15 @@ impl StateStore for PgStateStore {
                 self.fence.wrote(batch_id, validated, held);
                 return Ok(());
             }
-            let actual: Option<i64> =
-                sqlx::query_scalar("SELECT claim_gen FROM batches WHERE batch_id = $1")
-                    .bind(batch_id)
-                    .fetch_optional(&self.pool)
-                    .await
-                    .map_err(map_sqlx)?;
+            let row = sqlx::query("SELECT claim_gen FROM batches WHERE batch_id = $1")
+                .bind(batch_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(map_sqlx)?;
+            let actual: Option<i64> = match &row {
+                Some(row) => Some(Columns::new(row, columns::BATCHES, batch_id).get("claim_gen")?),
+                None => None,
+            };
             if let Some(actual) = actual.filter(|actual| *actual != held) {
                 self.fence.lost(batch_id, held);
                 return Err(crate::fence::claim_lost(batch_id, held, actual));
@@ -952,7 +1058,7 @@ impl StateStore for PgStateStore {
             sqlx::query("SELECT batch_id FROM batches ORDER BY created_at DESC").fetch(&self.pool);
         let mut ids = Vec::new();
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            ids.push(row.get("batch_id"));
+            ids.push(Columns::of_batch(&row)?.id().to_owned());
         }
         Ok(ids)
     }
@@ -988,7 +1094,7 @@ impl StateStore for PgStateStore {
         let mut rows = sql.build().fetch(&self.pool);
         let mut ids = Vec::new();
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            ids.push(row.get("batch_id"));
+            ids.push(Columns::of_batch(&row)?.id().to_owned());
         }
         Ok(ids)
     }
@@ -1000,7 +1106,7 @@ impl StateStore for PgStateStore {
     ) -> Result<Vec<HeldByAnother>, VtopError> {
         let now = crate::store::normalize_rfc3339_utc("now", now)?;
         let rows = sqlx::query(
-            "SELECT owner, source_type, COUNT(*) AS batches, \
+            "SELECT MIN(batch_id) AS batch_id, owner, source_type, COUNT(*) AS batches, \
              MAX(lease_expires_at) AS lease_until FROM batches WHERE state NOT IN ($1, $2) \
              AND owner <> $3 AND lease_expires_at > $4 \
              GROUP BY owner, source_type ORDER BY owner, source_type",
@@ -1012,13 +1118,16 @@ impl StateStore for PgStateStore {
         .fetch_all(&self.pool)
         .await
         .map_err(map_sqlx)?;
-        let held = rows.into_iter().map(|row| HeldByAnother {
-            owner: row.get("owner"),
-            source_type: row.get("source_type"),
-            batches: row.get::<i64, _>("batches").unsigned_abs(),
-            lease_until: row.get("lease_until"),
+        let held = rows.iter().map(|row| -> Result<_, VtopError> {
+            let row = Columns::of_batch(row)?;
+            Ok(HeldByAnother {
+                owner: row.get("owner")?,
+                source_type: row.get("source_type")?,
+                batches: row.get::<i64>("batches")?.unsigned_abs(),
+                lease_until: row.get("lease_until")?,
+            })
         });
-        Ok(held.collect())
+        held.collect()
     }
 
     async fn newest_object_uris(
@@ -1026,8 +1135,8 @@ impl StateStore for PgStateStore {
         under: Option<&str>,
         limit: u32,
     ) -> Result<Vec<String>, VtopError> {
-        sqlx::query_scalar(
-            "SELECT object_uri FROM batches \
+        let rows = sqlx::query(
+            "SELECT batch_id, object_uri FROM batches \
              WHERE state = $1 AND object_uri IS NOT NULL \
              AND ($2::text IS NULL OR substr(object_uri, 1, length($2::text)) = $2::text) \
              ORDER BY created_at DESC LIMIT $3",
@@ -1037,7 +1146,10 @@ impl StateStore for PgStateStore {
         .bind(i64::from(limit))
         .fetch_all(&self.pool)
         .await
-        .map_err(map_sqlx)
+        .map_err(map_sqlx)?;
+        rows.iter()
+            .map(|row| Columns::of_batch(row)?.get::<String>("object_uri"))
+            .collect()
     }
 
     async fn batches_by_ids(&self, batch_ids: &[String]) -> Result<Vec<BatchRecord>, VtopError> {
@@ -1107,8 +1219,8 @@ impl StateStore for PgStateStore {
         })
         .await?;
         for row in &claimed {
-            let batch_id: String = row.get("batch_id");
-            self.fence.claimed(&batch_id, row.get("claim_gen"));
+            let row = Columns::of_batch(row)?;
+            self.fence.claimed(row.id(), row.get("claim_gen")?);
         }
         let mut records = claimed
             .into_iter()
@@ -1124,25 +1236,28 @@ impl StateStore for PgStateStore {
     ) -> Result<Vec<(String, u64)>, VtopError> {
         // Aggregated in SQL — see the SQLite impl and #77. The column is TEXT,
         // so cast to jsonb; markers are internally tagged (fields at top level).
+        let mut read = self.positions_of(&source_type).await?;
         let rows = sqlx::query(
-            "SELECT progress_end_json::jsonb ->> 'path' AS path, \
+            "SELECT MIN(batch_id) AS batch_id, progress_end_json::jsonb ->> 'path' AS path, \
                     MAX((progress_end_json::jsonb ->> 'end_byte')::bigint) AS end_byte \
              FROM batches WHERE state = $1 AND source_type = $2 \
              GROUP BY progress_end_json::jsonb ->> 'path'",
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *read)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let path: Option<String> = r.get("path");
-                let end: Option<i64> = r.get("end_byte");
-                Some((path?, end?.max(0) as u64))
-            })
-            .collect())
+        let ends = rows.iter().map(|row| -> Result<_, VtopError> {
+            let row = Columns::of_batch(row)?;
+            // Of Kafka, whose rows have none. A file's was looked at above.
+            let Some(path) = row.get::<Option<String>>("path")? else {
+                return Ok(None);
+            };
+            let end: i64 = row.get("end_byte")?;
+            Ok(Some((path, end.max(0) as u64)))
+        });
+        ends.filter_map(Result::transpose).collect()
     }
 
     async fn committed_cursors(
@@ -1162,6 +1277,7 @@ impl StateStore for PgStateStore {
         // nested loop, whatever the planner expects of a table that was not
         // analyzed, and what it sorts or hashes can go to disk. COALESCE keeps
         // the planner from turning it into a LEFT JOIN, which can be one.
+        let mut read = self.positions_of(&source_type).await?;
         let rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT progress_end_json::jsonb ->> 'path' AS path, \
@@ -1179,7 +1295,7 @@ impl StateStore for PgStateStore {
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, read_from, ROW_NUMBER() OVER ( \
+                 SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, read_from, ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ), newest AS ( \
@@ -1190,7 +1306,7 @@ impl StateStore for PgStateStore {
                         (progress_end_json::jsonb ->> 'end_byte')::bigint AS end_byte \
                  FROM batches WHERE state IN ($3, $4, $5) AND source_type = $2 \
              ) \
-             SELECT n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.prefix, \
+             SELECT n.batch_id, n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.prefix, \
                     n.resume, n.records, n.read_from, \
                     (a.path IS NOT NULL OR b.path IS NOT NULL) AS beside_failed \
              FROM newest n \
@@ -1205,10 +1321,10 @@ impl StateStore for PgStateStore {
         .bind(BatchState::Failed.as_str())
         .bind(BatchState::ReplayRequired.as_str())
         .bind(BatchState::Superseded.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *read)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows.iter().filter_map(committed_cursor_of).collect())
+        rows.iter().map(committed_cursor_of).collect()
     }
 
     async fn committed_cursors_by_file(
@@ -1231,6 +1347,7 @@ impl StateStore for PgStateStore {
     ) -> Result<(), VtopError> {
         // See the SQLite implementation (#621): `committed_cursors`,
         // partitioned by path and inode instead of by path.
+        let mut read = self.positions_of(&source_type).await?;
         let mut rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT progress_end_json::jsonb ->> 'path' AS path, \
@@ -1260,7 +1377,7 @@ impl StateStore for PgStateStore {
                         (progress_end_json::jsonb ->> 'end_byte')::bigint AS end_byte \
                  FROM batches WHERE state IN ($3, $4, $5) AND source_type = $2 \
              ) \
-             SELECT n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.prefix, \
+             SELECT n.batch_id, n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.prefix, \
                     n.resume, n.records, n.read_from, \
                     (a.path IS NOT NULL OR b.path IS NOT NULL) AS beside_failed \
              FROM newest n \
@@ -1276,14 +1393,11 @@ impl StateStore for PgStateStore {
         .bind(BatchState::Failed.as_str())
         .bind(BatchState::ReplayRequired.as_str())
         .bind(BatchState::Superseded.as_str())
-        .fetch(&self.pool);
-        // A path's rows are together (`ORDER BY path`). One that cannot be
-        // read as a cursor is passed over.
+        .fetch(&mut *read);
+        // A path's rows are together (`ORDER BY path`).
         let mut files: Vec<CommittedCursor> = Vec::new();
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            let Some(cursor) = committed_cursor_of(&row) else {
-                continue;
-            };
+            let cursor = committed_cursor_of(&row)?;
             if files.first().is_some_and(|first| first.path != cursor.path) {
                 visit(std::mem::take(&mut files))?;
             }
@@ -1335,8 +1449,9 @@ impl StateStore for PgStateStore {
         .bind(source_type.as_str())
         .fetch(&self.pool);
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
-            let (id, cursor) = (row.get("batch_id"), committed_cursor_of(&row));
-            if let Some(replaced) = ReplacedContent::of(id, cursor, row.get("replaced_at")) {
+            let (cursor, row) = (committed_cursor_of(&row)?, Columns::of_batch(&row)?);
+            let (id, at) = (row.id().to_owned(), row.get("replaced_at")?);
+            if let Some(replaced) = ReplacedContent::of(id, cursor, at) {
                 visit(replaced)?;
             }
         }
@@ -1354,15 +1469,16 @@ impl StateStore for PgStateStore {
             .bind(paths)
             .fetch(&self.pool);
         while let Some(row) = rows.try_next().await.map_err(map_sqlx)? {
+            let row = Columns::of_batch(&row)?;
             visit(FileRange::from(FileRangeColumns {
-                batch_id: row.get("batch_id"),
-                path: row.get("source_name"),
-                inode: row.get("inode"),
-                start: row.get("began"),
-                end: row.get("ended"),
-                state: row.get("state"),
-                content: row.get("content"),
-                prefix: row.get("prefix"),
+                batch_id: row.id().to_owned(),
+                path: row.get("source_name")?,
+                inode: row.get("inode")?,
+                start: row.get("began")?,
+                end: row.get("ended")?,
+                state: row.get("state")?,
+                content: row.get("content")?,
+                prefix: row.get("prefix")?,
             }))?;
         }
         Ok(())
@@ -1376,22 +1492,40 @@ impl StateStore for PgStateStore {
         range: std::ops::Range<u64>,
     ) -> Result<CommittedOver, VtopError> {
         // The path's rows by idx_batches_commit_newest. One statement, so one
-        // snapshot: the first row of the file is its newest.
+        // snapshot: the first row of the file is its newest. A row whose range
+        // cannot be read may be over it, and one without an inode may be of the
+        // file: reading it below is the error. Each `OFFSET 0` keeps the planner
+        // from parsing the JSON again for every condition, and from sorting it.
         let rows = sqlx::query(concat!(
-            "WITH of_file AS ( \
-                 SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC, batch_id DESC) AS rn \
+            "WITH of_path AS ( \
+                 SELECT *, progress_start_json::jsonb AS started, \
+                        progress_end_json::jsonb AS ended \
                  FROM batches WHERE state = $1 AND source_type = $2 \
                    AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
-                   AND progress_end_json::jsonb ->> 'inode' = $4 \
-             ) SELECT rn, \
-                 ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
-                   AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) AS is_over, ",
+                 OFFSET 0 \
+             ), judged AS ( \
+                 SELECT *, COALESCE(ended ->> 'inode' = $4, FALSE) AS is_file, \
+                   CASE jsonb_typeof(ended -> 'end_byte') WHEN 'number' \
+                     THEN (ended ->> 'end_byte')::numeric > $5 \
+                       OR (ended ->> 'end_byte')::numeric < 0 \
+                     ELSE TRUE END \
+                   AND CASE jsonb_typeof(started -> 'start_byte') WHEN 'number' \
+                     THEN (started ->> 'start_byte')::numeric < $6 \
+                     ELSE TRUE END AS is_over \
+                 FROM of_path WHERE ended ->> 'inode' = $4 \
+                   OR ($4 <> '0' \
+                     AND (jsonb_typeof(ended -> 'inode') IS DISTINCT FROM 'number' \
+                       OR ended ->> 'inode' !~ '^[0-9]+$')) \
+                 OFFSET 0 \
+             ), of_file AS ( \
+                 SELECT *, COUNT(*) FILTER (WHERE is_file) \
+                     OVER (ORDER BY created_at DESC, batch_id DESC \
+                       ROWS UNBOUNDED PRECEDING) AS rn \
+                 FROM judged \
+             ) SELECT is_file AND rn = 1 AS is_newest, is_over, ",
             batch_columns!(),
-            " FROM of_file \
-             WHERE rn = 1 \
-                OR ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
-                    AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) \
-             ORDER BY rn DESC"
+            " FROM of_file WHERE (is_file AND rn = 1) OR is_over \
+             ORDER BY created_at, batch_id"
         ))
         .bind(BatchState::SourceCommitted.as_str())
         .bind(source_type.as_str())
@@ -1404,14 +1538,15 @@ impl StateStore for PgStateStore {
         .map_err(map_sqlx)?;
         let mut answer = CommittedOver::default();
         for row in rows {
-            let newest = row.get::<i64, _>("rn") == 1;
-            let over = row.get::<Option<bool>, _>("is_over") == Some(true);
+            let of = Columns::of_batch(&row)?;
+            let newest: bool = of.get("is_newest")?;
+            let over: bool = of.get("is_over")?;
             let row = row_to_record(row)?;
             if newest {
                 answer.newest.push(row.clone());
             }
             if over {
-                answer.over.push(row);
+                answer.over.push(columns::over_of_file(row, inode)?);
             }
         }
         Ok(answer)
@@ -1442,6 +1577,7 @@ impl StateStore for PgStateStore {
         // known id reached, the NEWEST row's end for rows of no id, and the
         // newest row's end for an id whose log was truncated (two committed rows of
         // the id whose ranges overlap).
+        let mut read = self.positions_of(&SourceType::Kafka).await?;
         let rows = sqlx::query(
             "WITH committed AS ( \
                  SELECT progress_end_json::jsonb ->> 'topic' AS topic, \
@@ -1466,7 +1602,7 @@ impl StateStore for PgStateStore {
                  SELECT DISTINCT topic, part, grp, tid FROM ordered \
                  WHERE prior_max >= start_offset \
              ), ranked AS ( \
-                 SELECT topic, part, grp, tid, end_offset, \
+                 SELECT batch_id, topic, part, grp, tid, end_offset, \
                         ROW_NUMBER() OVER ( \
                             PARTITION BY topic, part, grp, tid \
                             ORDER BY CASE WHEN tid IS NULL THEN 0 ELSE end_offset END DESC, \
@@ -1484,7 +1620,7 @@ impl StateStore for PgStateStore {
                             PARTITION BY topic, part, grp, tid) AS first_start \
                  FROM committed \
              ) \
-             SELECT r.topic, r.part, r.grp, r.tid, \
+             SELECT r.batch_id, r.topic, r.part, r.grp, r.tid, \
                     CASE WHEN b.tid IS NOT NULL THEN r.id_newest_end ELSE r.end_offset END \
                         AS end_offset, \
                     CASE WHEN r.tid IS NOT DISTINCT FROM r.newest_tid THEN r.newest_end END \
@@ -1496,30 +1632,23 @@ impl StateStore for PgStateStore {
         )
         .bind(BatchState::SourceCommitted.as_str())
         .bind(SourceType::Kafka.as_str())
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *read)
         .await
         .map_err(map_sqlx)?;
-        Ok(rows
-            .into_iter()
-            .filter_map(|r| {
-                let topic: Option<String> = r.get("topic");
-                let partition: Option<i64> = r.get("part");
-                let group: Option<String> = r.get("grp");
-                let topic_id: Option<String> = r.get("tid");
-                let end: Option<i64> = r.get("end_offset");
-                let newest_end: Option<i64> = r.get("newest_end");
-                Some(CommittedKafkaOffset {
-                    topic: topic?,
-                    partition: i32::try_from(partition?).ok()?,
-                    consumer_group: group?,
-                    topic_id,
-                    end_offset: end?,
-                    newest_end,
-                    first_start: r.get("first_start"),
-                    passed_over: None,
-                })
+        let offsets = rows.iter().map(|row| -> Result<_, VtopError> {
+            let row = Columns::of_batch(row)?;
+            Ok(CommittedKafkaOffset {
+                topic: row.get("topic")?,
+                partition: columns::partition(&row)?,
+                consumer_group: row.get("grp")?,
+                topic_id: row.get("tid")?,
+                end_offset: row.get("end_offset")?,
+                newest_end: row.get("newest_end")?,
+                first_start: row.get("first_start")?,
+                passed_over: None,
             })
-            .collect())
+        });
+        offsets.collect()
     }
 
     async fn newest_created_at(&self) -> Result<Option<chrono::DateTime<chrono::Utc>>, VtopError> {
@@ -1530,7 +1659,16 @@ impl StateStore for PgStateStore {
                 .fetch_one(&self.pool)
                 .await
                 .map_err(map_sqlx)?;
-        crate::store::parse_newest_created_at(newest)
+        if let Ok(newest) = crate::store::parse_newest_created_at(newest) {
+            return Ok(newest);
+        }
+        let row = sqlx::query(
+            "SELECT batch_id FROM batches ORDER BY created_at COLLATE \"C\" DESC LIMIT 1",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        Err(Columns::of_batch(&row)?.unreadable("created_at", crate::store::NOT_A_TIME))
     }
 
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -1743,11 +1881,14 @@ impl StateStore for PgStateStore {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx)?;
-        let previous: Option<String> =
-            sqlx::query_scalar("SELECT hash FROM audit_events ORDER BY seq DESC LIMIT 1")
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx)?;
+        let last = sqlx::query("SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx)?;
+        let previous: Option<String> = match &last {
+            Some(last) => Some(Columns::of_audit_event(last)?.get("hash")?),
+            None => None,
+        };
         let (hash, chain) = crate::audit::link_for(previous.as_deref(), &row.record, keyring);
         let version = i32::try_from(row.audit_version).map_err(|_| {
             VtopError::State(format!(
@@ -1803,69 +1944,31 @@ impl StateStore for PgStateStore {
             .fetch_all(&self.pool)
         })
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| AuditRow {
-                seq: row.get("seq"),
-                audit_id: row.get("audit_id"),
-                time: row.get("time"),
-                action: row.get("action"),
-                outcome: row.get("outcome"),
-                actor: row.get("actor"),
-                target: row.get("target"),
-                audit_version: i64::from(row.get::<i32, _>("audit_version")),
-                record: row.get("record"),
-                prev_hash: row.get("prev_hash"),
-                hash: row.get("hash"),
-                chain: row.get("chain"),
-            })
-            .collect())
+        rows.iter().map(row_to_audit).collect()
     }
 }
 
-/// The row as a record. An error names the row: a start reads every open row
-/// at once, and one that cannot be read ends it.
-fn row_to_record(row: sqlx::postgres::PgRow) -> Result<BatchRecord, VtopError> {
-    let batch_id: String = row.get("batch_id");
-    decode_row(&row, batch_id.clone()).map_err(|e| unreadable_row(&batch_id, &e))
+fn row_to_audit(row: &sqlx::postgres::PgRow) -> Result<AuditRow, VtopError> {
+    let row = Columns::of_audit_event(row)?;
+    Ok(AuditRow {
+        seq: row.get("seq")?,
+        audit_id: row.get("audit_id")?,
+        time: row.get("time")?,
+        action: row.get("action")?,
+        outcome: row.get("outcome")?,
+        actor: row.get("actor")?,
+        target: row.get("target")?,
+        audit_version: i64::from(row.get::<i32>("audit_version")?),
+        record: row.get("record")?,
+        prev_hash: row.get("prev_hash")?,
+        hash: row.get("hash")?,
+        chain: row.get("chain")?,
+    })
 }
 
-fn decode_row(row: &sqlx::postgres::PgRow, batch_id: String) -> Result<BatchRecord, VtopError> {
-    let sealed_at = crate::models::sealed_at_column(row.get("sealed_at"), &batch_id);
-    let source_type_s: String = row.get("source_type");
-    let format_s: String = row.get("format");
-    let state_s: String = row.get("state");
-    let ps: String = row.get("progress_start_json");
-    let pe: String = row.get("progress_end_json");
-
-    Ok(BatchRecord {
-        batch_id,
-        tenant: row.get("tenant"),
-        source_type: SourceType::from_str(&source_type_s).map_err(VtopError::State)?,
-        source_name: row.get("source_name"),
-        format: TelemetryFormat::from_str(&format_s).map_err(VtopError::State)?,
-        state: BatchState::from_str(&state_s)?,
-        progress_start: serde_json::from_str::<ProgressMarker>(&ps)?,
-        progress_end: serde_json::from_str::<ProgressMarker>(&pe)?,
-        resume: crate::models::resume_in(&pe),
-        object_uri: row.get("object_uri"),
-        manifest_uri: row.get("manifest_uri"),
-        object_sha256: row.get("object_sha256"),
-        manifest_sha256: row.get("manifest_sha256"),
-        manifest_version_id: row.get("manifest_version_id"),
-        object_size_bytes: row.get("object_size_bytes"),
-        verification_class: VerificationClass::from_stored(
-            row.get::<Option<String>, _>("verification_class")
-                .as_deref(),
-        ),
-        record_count: row.get("record_count"),
-        error_message: row.get("error_message"),
-        owner: row.get("owner"),
-        lease_expires_at: row.get("lease_expires_at"),
-        sealed_at,
-        created_at: row.get("created_at"),
-        updated_at: row.get("updated_at"),
-    })
+/// The row as a record.
+fn row_to_record(row: sqlx::postgres::PgRow) -> Result<BatchRecord, VtopError> {
+    columns::batch_record(&row)
 }
 
 #[cfg(test)]

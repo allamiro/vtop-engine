@@ -1,7 +1,6 @@
 //! Persisted row models for the state store.
 
 use serde::{Deserialize, Serialize};
-use vtop_core::errors::VtopError;
 use vtop_core::manifest::VtopManifest;
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType, TelemetryFormat};
@@ -572,10 +571,9 @@ impl From<FileRangeColumns> for FileRange {
 impl ReplacedContent {
     pub(crate) fn of(
         batch_id: String,
-        cursor: Option<CommittedCursor>,
+        cursor: CommittedCursor,
         replaced_at: Option<String>,
     ) -> Option<Self> {
-        let cursor = cursor?;
         let replaced_at = chrono::DateTime::parse_from_rfc3339(&replaced_at?).ok()?;
         let proves = cursor.inode.is_some()
             && cursor.content_fingerprint.is_some()
@@ -710,14 +708,6 @@ impl BatchPatch {
             verification_class: None,
         }
     }
-}
-
-/// The error for a ledger row that cannot be read as a batch.
-pub(crate) fn unreadable_row(batch_id: &str, error: &VtopError) -> VtopError {
-    VtopError::State(format!(
-        "ledger row {batch_id} cannot be read: {error}. It was changed by hand, or the ledger \
-         is damaged: restore the ledger from its backup, or put right this row"
-    ))
 }
 
 /// Open batches that a start leaves alone, because another engine name holds

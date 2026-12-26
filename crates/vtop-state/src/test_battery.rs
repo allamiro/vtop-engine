@@ -14,8 +14,8 @@
 //! uniquely-prefixed `batch_id`s so they remain independent on a shared store.
 
 use crate::{
-    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, StateStore,
-    VerificationClass,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver,
+    StateStore, VerificationClass,
 };
 use vtop_core::errors::VtopError;
 use vtop_core::state_machine::BatchState;
@@ -1129,6 +1129,10 @@ async fn the_open_rows_of_one_source_are_all_that_are_not_terminal(store: &dyn S
         for state in &reached {
             let mut rec = sample_record(&format!("{name}-{state}"));
             rec.source_type = source_type.clone();
+            if *source_type == SourceType::File {
+                rec.progress_start = provable_file_marker("/open.log", 7, 0, 0);
+                rec.progress_end = provable_file_marker("/open.log", 7, 0, 100);
+            }
             store.save_batch_state(&rec).await.unwrap();
             let walk: Vec<BatchState> = match LEGAL_WALK.iter().position(|s| s == state) {
                 Some(last) => LEGAL_WALK[..=last].to_vec(),
@@ -2636,6 +2640,69 @@ pub async fn committed_over_answers_the_newest_and_the_overlapping_rows_of_one_f
     assert!(answer.newest.is_empty() && answer.over.is_empty());
 }
 
+/// A range of the long history was archived twice: as it was, and once more after
+/// the file had been written again. Only that row says so. Where its end or its
+/// inode cannot be read, the answer is an error that names it, never the other
+/// row alone, which would pass the range for archived. `damaged` is what is
+/// there instead of the end.
+pub async fn a_row_without_an_end_is_not_passed_over(
+    store: &dyn ByHand,
+    damaged: &[Option<serde_json::Value>],
+) {
+    let range = 99_990..100_000;
+    let ask = || store.committed_over(SourceType::File, LONG_PATH, 1, range.clone());
+    let ids = |answer: CommittedOver| -> Vec<String> {
+        answer.over.into_iter().map(|row| row.batch_id).collect()
+    };
+    assert_eq!(ids(ask().await.unwrap()), ["history-10000"]);
+
+    // The file has a newer row, which is read for every range of it.
+    let again = range_row("again", false, LONG_PATH, 1, range.start, range.end);
+    walk_to_committed(store, &again).await;
+    let newest = range_row("newest", false, LONG_PATH, 1, 200_000, 200_010);
+    walk_to_committed(store, &newest).await;
+    assert_eq!(ids(ask().await.unwrap()), ["history-10000", "again"]);
+
+    let whole = serde_json::to_value(&again.progress_end).unwrap();
+    let set = |end: serde_json::Value| {
+        store.by_hand(format!(
+            "UPDATE batches SET progress_end_json = '{end}' WHERE batch_id = 'again'"
+        ))
+    };
+    // Nor is one that does not say of which file it is.
+    let of_no_file = [
+        None,
+        Some(serde_json::Value::Null),
+        Some("the value".into()),
+        Some((-1).into()),
+        Some(1.5.into()),
+    ];
+    let damaged = damaged.iter().map(|value| ("end_byte", value));
+    for (field, value) in damaged.chain(of_no_file.iter().map(|value| ("inode", value))) {
+        let mut end = whole.clone();
+        let fields = end.as_object_mut().unwrap();
+        match value {
+            Some(value) => fields.insert(field.into(), value.clone()),
+            None => fields.remove(field),
+        };
+        set(end).await;
+        let error = match ask().await {
+            Err(error) => error.to_string(),
+            Ok(answer) => panic!("{field} = {value:?}: {:?}", ids(answer)),
+        };
+        let named = "ledger row again cannot be read: table batches, column progress_end_json";
+        assert!(error.contains(named), "{field} = {value:?}: {error}");
+        assert!(!error.contains("the value"), "{field}: {error}");
+        // It says nothing about a range that ends below it, or above it.
+        for (inode, range) in [(1, 99_970..99_980), (2, 100_000..100_010)] {
+            let other = store.committed_over(SourceType::File, LONG_PATH, inode, range);
+            assert_eq!(other.await.unwrap().over.len(), 1, "inode {inode}");
+        }
+    }
+    set(whole).await;
+    assert_eq!(ids(ask().await.unwrap()), ["history-10000", "again"]);
+}
+
 /// `is_committed_from`: whether a committed row of the file asked about begins
 /// at the byte or below it. No row of another file, inode, source or state
 /// counts.
@@ -2686,10 +2753,12 @@ pub const A_LONG_HISTORY_SQLITE: &str = "\
     INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
                          progress_start_json, progress_end_json, created_at, updated_at) \
     SELECT 'history-' || i, 'default', 'file', '/history.log', 'raw', 'batching', \
-           json_object('path', '/history.log', 'inode', inode, 'start_byte', began, \
-                       'end_byte', began + 10), \
-           json_object('path', '/history.log', 'inode', inode, 'start_byte', began, \
-                       'end_byte', began + 10), \
+           json_object('source_type', 'file', 'path', '/history.log', 'inode', inode, \
+                       'start_byte', began, 'end_byte', began + 10, \
+                       'file_size', began + 10, 'mtime', '2020-01-01T00:00:00Z'), \
+           json_object('source_type', 'file', 'path', '/history.log', 'inode', inode, \
+                       'start_byte', began, 'end_byte', began + 10, \
+                       'file_size', began + 10, 'mtime', '2020-01-01T00:00:00Z'), \
            '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM r; \
     UPDATE batches SET state = 'verified' WHERE source_name = '/history.log'; \
     UPDATE batches SET state = 'source_committed' WHERE source_name = '/history.log';";
@@ -2702,10 +2771,12 @@ pub const A_LONG_HISTORY_POSTGRES: &str = "\
     INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
                          progress_start_json, progress_end_json, created_at, updated_at) \
     SELECT 'history-' || i, 'default', 'file', '/history.log', 'raw', 'batching', \
-           json_build_object('path', '/history.log', 'inode', inode, 'start_byte', began, \
-                             'end_byte', began + 10)::text, \
-           json_build_object('path', '/history.log', 'inode', inode, 'start_byte', began, \
-                             'end_byte', began + 10)::text, \
+           json_build_object('source_type', 'file', 'path', '/history.log', 'inode', inode, \
+                             'start_byte', began, 'end_byte', began + 10, \
+                             'file_size', began + 10, 'mtime', '2020-01-01T00:00:00Z')::text, \
+           json_build_object('source_type', 'file', 'path', '/history.log', 'inode', inode, \
+                             'start_byte', began, 'end_byte', began + 10, \
+                             'file_size', began + 10, 'mtime', '2020-01-01T00:00:00Z')::text, \
            '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM r; \
     UPDATE batches SET state = 'verified' WHERE source_name = '/history.log'; \
     UPDATE batches SET state = 'source_committed' WHERE source_name = '/history.log'; \
@@ -3862,6 +3933,8 @@ pub async fn claims_respect_live_leases_and_take_over_expired_ones(store: &dyn S
     // One entry for each source type: a run reads the sources of one.
     let mut file = sample_record("claim-live-file");
     file.source_type = SourceType::File;
+    file.progress_start = provable_file_marker("/claimed.log", 7, 0, 0);
+    file.progress_end = provable_file_marker("/claimed.log", 7, 0, 100);
     file.owner = Some("engine-a".into());
     file.lease_expires_at = Some(future.clone());
     store.save_batch_state(&file).await.unwrap();
@@ -4542,4 +4615,356 @@ async fn listed_prune_deletes_only_what_was_listed(store: &dyn StateStore) {
             .unwrap(),
         2
     );
+}
+
+/// Someone who can write the ledger, past the rules that the stores keep.
+#[async_trait::async_trait]
+pub trait ByHand: StateStore {
+    async fn by_hand(&self, sql: String);
+}
+
+#[async_trait::async_trait]
+impl ByHand for crate::SqliteStateStore {
+    async fn by_hand(&self, sql: String) {
+        // `execute_raw` takes literals; a test process is short.
+        self.execute_raw(Box::leak(sql.into_boxed_str()))
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[async_trait::async_trait]
+impl ByHand for crate::PgStateStore {
+    async fn by_hand(&self, sql: String) {
+        let sql = format!(
+            "ALTER TABLE batches DISABLE TRIGGER USER; {sql}; \
+             ALTER TABLE batches ENABLE TRIGGER USER"
+        );
+        self.execute_raw(Box::leak(sql.into_boxed_str()))
+            .await
+            .unwrap();
+    }
+}
+
+const POSITIONED: [SourceType; 3] = [SourceType::Kafka, SourceType::File, SourceType::SyslogSpool];
+
+/// Every read that a start takes the positions of a source from, with the end of
+/// each position it gave.
+async fn position_reads(
+    store: &dyn StateStore,
+    of: &SourceType,
+) -> Vec<(&'static str, Result<Vec<u64>, VtopError>)> {
+    if *of == SourceType::Kafka {
+        let ends = |ends: Vec<CommittedKafkaOffset>| {
+            let mut ends: Vec<u64> = ends.iter().map(|at| at.end_offset as u64).collect();
+            ends.sort_unstable();
+            ends
+        };
+        let offsets = store.committed_kafka_offsets().await;
+        return vec![("committed_kafka_offsets", offsets.map(ends))];
+    }
+    let ends = |cursors: Vec<CommittedCursor>| {
+        let mut ends: Vec<u64> = cursors.iter().map(|at| at.end_byte).collect();
+        ends.sort_unstable();
+        ends
+    };
+    let highest = |paths: Vec<(String, u64)>| {
+        let mut ends: Vec<u64> = paths.iter().map(|(_, end)| *end).collect();
+        ends.sort_unstable();
+        ends
+    };
+    let by_path = store.committed_cursors(of.clone()).await;
+    let by_file = store.committed_cursors_by_file(of.clone()).await;
+    let max = store.max_committed_end_bytes(of.clone()).await;
+    vec![
+        ("committed_cursors", by_path.map(ends)),
+        ("committed_cursors_by_file", by_file.map(ends)),
+        ("max_committed_end_bytes", max.map(highest)),
+    ]
+}
+
+/// Add a committed row whose position is `json`, written as it is.
+async fn commit_by_hand(store: &dyn ByHand, id: &str, json: &str) {
+    let of = serde_json::from_str::<serde_json::Value>(json).unwrap()["source_type"].clone();
+    let of = of.as_str().unwrap();
+    store
+        .by_hand(format!(
+            "INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+              progress_start_json, progress_end_json, created_at, updated_at) \
+             VALUES ('{id}', 'default', '{of}', 'by-hand', 'raw', 'batching', '{json}', '{json}', \
+              '2026-07-01T10:00:00.000000+00:00', '2026-07-01T10:00:00.000000+00:00'); \
+             UPDATE batches SET state = 'source_committed' WHERE batch_id = '{id}'"
+        ))
+        .await;
+}
+
+/// A ledger that v0.1.0 made (`tests/fixtures/ledger-v0.1.0`), opened by this
+/// release: no row of it is refused, and each source goes on where it was.
+pub async fn a_ledger_of_v0_1_0_is_read(store: &dyn StateStore) {
+    let mut rows = store.list_batches().await.unwrap();
+    rows.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
+    let ids: Vec<&str> = rows.iter().map(|row| row.batch_id.as_str()).collect();
+    assert_eq!(ids, ["v010-file", "v010-kafka", "v010-spool"]);
+    for row in &rows {
+        assert_eq!(row.state, BatchState::SourceCommitted);
+        // Of a later release, so not known.
+        assert_eq!((row.verification_class, &row.sealed_at), (None, &None));
+        assert_eq!((&row.owner, row.object_size_bytes), (&None, None));
+    }
+    for (of, end) in [
+        (SourceType::Kafka, 9),
+        (SourceType::File, 120),
+        (SourceType::SyslogSpool, 80),
+    ] {
+        for (read, ends) in position_reads(store, &of).await {
+            assert_eq!(ends.unwrap(), [end], "{read} of {of:?}");
+        }
+    }
+    assert!(store.list_incomplete_batches().await.unwrap().is_empty());
+}
+
+/// The fields that are required of a position are in the rows of every release.
+/// One row of each shape there was: a release adds a field, and none was taken
+/// away. For an empty ledger of its own.
+pub async fn every_shape_of_position_since_v0_1_0_is_read(store: &dyn ByHand) {
+    const PAGE: &str =
+        r#"{"len":10,"sha256":"01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b"}"#;
+    let file = |path: &str, inode: &str, later: &str| {
+        format!(
+            r#"{{"source_type":"file","path":"{path}","inode":{inode},"start_byte":0,"end_byte":10,"file_size":10,"mtime":"2026-07-01T09:59:59+00:00"{later}}}"#
+        )
+    };
+    let spool = |path: &str, later: &str| {
+        format!(
+            r#"{{"source_type":"syslog_spool","spool_id":"{path}","path":"{path}","inode":8,"start_byte":0,"end_byte":10,"received_time_start":null,"received_time_end":null{later}}}"#
+        )
+    };
+    let kafka = |topic: &str, later: &str| {
+        format!(
+            r#"{{"source_type":"kafka","topic":"{topic}","partition":0,"start_offset":0,"end_offset":10,"consumer_group":"g"{later}}}"#
+        )
+    };
+    let first_page = format!(r#","content_fingerprint":{PAGE}"#);
+    let both_pages = format!(r#"{first_page},"tail_fingerprint":{PAGE}"#);
+    let with_ctime = format!(r#"{both_pages},"ctime":"2026-07-01T09:59:59.000000001+00:00""#);
+    let now = serde_json::to_string(&provable_file_marker("/now.log", 9, 0, 10)).unwrap();
+    // The inode is above what SQL can hold as a whole number.
+    let large = file("/large.log", "18446744073709551615", "");
+    let shapes = [
+        file("/v0.1.0.log", "7", ""),
+        file("/v0.1.0-no-inode.log", "null", ""),
+        file("/v0.7.0.log", "7", &first_page),
+        file("/v0.8.0.log", "7", &both_pages),
+        file("/v0.10.0.log", "7", &with_ctime),
+        now,
+        large,
+        spool("/v0.1.0.spool", ""),
+        spool("/v0.7.0.spool", &format!(r#","file_size":10{first_page}"#)),
+        kafka("v0.1.0", ""),
+        kafka("v0.10.3", r#","topic_id":"Zk3pXK7bTfyqY0v9mQw1ZA""#),
+    ];
+    for (n, json) in shapes.iter().enumerate() {
+        commit_by_hand(store, &format!("shape-{n}"), json).await;
+    }
+    assert_eq!(store.list_batches().await.unwrap().len(), shapes.len());
+    for of in POSITIONED {
+        let tag = format!(r#""source_type":"{}""#, of.as_str());
+        let of_it = shapes.iter().filter(|json| json.contains(&tag)).count();
+        for (read, ends) in position_reads(store, &of).await {
+            assert_eq!(ends.unwrap(), vec![10; of_it], "{read} of {of:?}");
+        }
+    }
+    store.by_hand("DELETE FROM batches".into()).await;
+}
+
+/// A position with a field that is missing or of another type, in a committed
+/// row and in one that failed, ends each read of the positions of its source.
+/// The error names table, column, field and row, and never the value. What the
+/// row stands for is never left out of an answer, nor taken for 0. For an empty
+/// ledger of its own.
+pub async fn a_damaged_position_ends_every_read_of_its_source(store: &dyn ByHand) {
+    use crate::columns::{position_fields, Holds};
+    const VALUE: &str = "the value";
+    let marker = |of: &SourceType, name: &str| match of {
+        SourceType::Kafka => format!(
+            r#"{{"source_type":"kafka","topic":"{name}","partition":0,"start_offset":0,"end_offset":10,"consumer_group":"g","topic_id":"Zk3pXK7bTfyqY0v9mQw1ZA"}}"#
+        ),
+        SourceType::File => {
+            serde_json::to_string(&provable_file_marker(&format!("/{name}.log"), 9, 0, 10)).unwrap()
+        }
+        SourceType::SyslogSpool => format!(
+            r#"{{"source_type":"syslog_spool","spool_id":"{name}","path":"/{name}.spool","inode":8,"start_byte":0,"end_byte":10,"received_time_start":null,"received_time_end":null,"file_size":10}}"#
+        ),
+    };
+    for of in POSITIONED {
+        for name in ["whole", "damaged"] {
+            let id = format!("{name}-{}", of.as_str());
+            commit_by_hand(store, &id, &marker(&of, name)).await;
+        }
+    }
+    for of in POSITIONED {
+        let id = format!("damaged-{}", of.as_str());
+        let whole = marker(&of, "damaged");
+        let write = |column: &str, json: &str, state: &str| {
+            store.by_hand(format!(
+                "UPDATE batches SET {column} = '{json}', state = '{state}' WHERE batch_id = '{id}'"
+            ))
+        };
+        let mut damage: Vec<(&str, String, Option<&str>)> = vec![
+            // Text that is no JSON at all: an index reads the other column.
+            ("progress_start_json", VALUE.to_owned(), None),
+            ("progress_start_json", "null".to_owned(), Some("")),
+            ("progress_end_json", "null".to_owned(), Some("")),
+            ("progress_end_json", "[]".to_owned(), Some("")),
+        ];
+        for (column, field, holds) in position_fields(&of) {
+            let mut with = |value: Option<serde_json::Value>| {
+                let mut json: serde_json::Value = serde_json::from_str(&whole).unwrap();
+                let fields = json.as_object_mut().unwrap();
+                match value {
+                    Some(value) => fields.insert((*field).to_owned(), value),
+                    None => fields.remove(*field),
+                };
+                damage.push((*column, json.to_string(), Some(*field)));
+            };
+            let number = serde_json::json!(987_654_321);
+            match holds {
+                Holds::Text => {
+                    with(None);
+                    with(Some(number));
+                    with(Some(serde_json::Value::Null));
+                }
+                Holds::Number => {
+                    with(None);
+                    with(Some(VALUE.into()));
+                    with(Some(serde_json::Value::Null));
+                    with(Some(serde_json::json!(98.765)));
+                }
+                Holds::MaybeText => with(Some(number)),
+                Holds::MaybeNumber => with(Some(VALUE.into())),
+            }
+            if matches!(holds, Holds::Number | Holds::MaybeNumber) {
+                with(Some(serde_json::json!(-987_654_321)));
+            }
+        }
+        for (column, json, field) in &damage {
+            for state in ["source_committed", "failed"] {
+                write(column, json, state).await;
+                for (read, ends) in position_reads(store, &of).await {
+                    let case = format!("{read}, {state}, {column} = {json}");
+                    let error = match ends {
+                        Err(VtopError::StateRefused(error)) => error,
+                        other => panic!("{case}: {other:?}"),
+                    };
+                    let named = format!("ledger row {id} cannot be read: table batches, ");
+                    assert!(error.contains(&named), "{case}: {error}");
+                    assert!(
+                        error.contains(&format!("column {column}")),
+                        "{case}: {error}"
+                    );
+                    if let Some(field) = field.filter(|field| !field.is_empty()) {
+                        assert!(error.contains(&format!("`{field}`")), "{case}: {error}");
+                    }
+                    for value in [VALUE, "987654321", "98.765"] {
+                        assert!(!error.contains(value), "{case}: {error}");
+                    }
+                }
+                // The other sources are read as before.
+                for other in POSITIONED.iter().filter(|other| **other != of) {
+                    for (read, ends) in position_reads(store, other).await {
+                        assert_eq!(ends.unwrap(), [10, 10], "{read} of {other:?}");
+                    }
+                }
+            }
+            write(column, &whole, "source_committed").await;
+        }
+        for (read, ends) in position_reads(store, &of).await {
+            assert_eq!(ends.unwrap(), [10, 10], "{read} of {of:?}, put right");
+        }
+    }
+
+    // A row whose source is none, or another spelling of one, is in no answer
+    // about a source: which one it is missing from is not known, so each read is
+    // an error. The time decides which row is the newest, so it is checked too,
+    // for the rows of the source.
+    for (column, value) in [
+        ("source_type", VALUE),
+        ("source_type", "File"),
+        ("created_at", VALUE),
+        ("created_at", ""),
+    ] {
+        for state in ["source_committed", "failed"] {
+            store
+                .by_hand(format!(
+                    "UPDATE batches SET {column} = '{value}', state = '{state}' \
+                     WHERE batch_id = 'damaged-file'"
+                ))
+                .await;
+            for of in POSITIONED {
+                for (read, ends) in position_reads(store, &of).await {
+                    let case = format!("{read} of {of:?}, {state}, {column} = {value:?}");
+                    if column == "created_at" && of != SourceType::File {
+                        assert_eq!(ends.unwrap(), [10, 10], "{case}");
+                        continue;
+                    }
+                    let error = ends.expect_err(&case).to_string();
+                    let named = format!(
+                        "ledger row damaged-file cannot be read: table batches, column {column}"
+                    );
+                    assert!(error.contains(&named), "{case}: {error}");
+                    assert!(!error.contains(VALUE), "{case}: {error}");
+                }
+            }
+            store
+                .by_hand(
+                    "UPDATE batches SET source_type = 'file', state = 'source_committed', \
+                     created_at = '2026-07-01T10:00:00.000000+00:00' \
+                     WHERE batch_id = 'damaged-file'"
+                        .into(),
+                )
+                .await;
+        }
+    }
+
+    // Whether a range was archived is asked of one file, while the engine runs.
+    // A row that does not say what it holds is an error there too.
+    let asked = || store.committed_over(SourceType::File, "/damaged.log", 9, 0..10);
+    assert_eq!(asked().await.unwrap().over.len(), 1);
+    let whole = marker(&SourceType::File, "damaged");
+    for (column, field) in [
+        ("progress_start_json", "start_byte"),
+        ("progress_end_json", "end_byte"),
+    ] {
+        for value in [r#""the value""#, "null"] {
+            let json = whole.replace(
+                &format!(r#""{field}":{}"#, if field == "end_byte" { 10 } else { 0 }),
+                &format!(r#""{field}":{value}"#),
+            );
+            assert_ne!(json, whole);
+            let set = |json: &str| {
+                store.by_hand(format!(
+                    "UPDATE batches SET {column} = '{json}' WHERE batch_id = 'damaged-file'"
+                ))
+            };
+            set(&json).await;
+            let error = asked().await.unwrap_err().to_string();
+            assert!(
+                error.contains("ledger row damaged-file") && error.contains(column),
+                "{column}, {value}: {error}"
+            );
+            assert!(!error.contains(VALUE), "{error}");
+            set(&whole).await;
+        }
+    }
+    // Nor one that does not say when: what was archived since is told by it.
+    for value in [VALUE, ""] {
+        let set = format!("UPDATE batches SET created_at = '{value}'");
+        store.by_hand(set).await;
+        let error = asked().await.unwrap_err().to_string();
+        let named = "ledger row damaged-file cannot be read: table batches, column created_at";
+        assert!(error.contains(named), "{value:?}: {error}");
+        assert!(!error.contains(VALUE), "{error}");
+    }
+    store.by_hand("DELETE FROM batches".into()).await;
 }

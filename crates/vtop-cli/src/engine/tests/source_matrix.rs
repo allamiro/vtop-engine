@@ -48,6 +48,7 @@ use super::*;
 mod deleted;
 mod old_seed;
 mod owed;
+mod unreadable;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

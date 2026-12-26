@@ -339,8 +339,11 @@ d9a688a3d6782bd1af362f394d98236062592d5cc510d6fc529073db0105d4e7  crates/vtop-me
 aa15df0a32b8f9fa095c2971791aa07bdeda1728504be91781d4abb2bdbd3788  crates/vtop-meta/tests/fixtures/v0.9.0-meta/data/meta.applied
 9653b8b877575266817bb1f532821a7aacff7592cafb762c3c4461fe864a5fcc  crates/vtop-meta/tests/fixtures/v0.9.0-meta/data/meta.hardstate
 485d4290af140a9a6c283c1536e2c5778345a466547612c1093d61aeca7d0445  crates/vtop-meta/tests/fixtures/v0.9.0-meta/data/meta.membership_log_id
+dd3648af0a5d8a7fa8500719005a5865c330471aa62b34211ffafc9586b80ca9  crates/vtop-state/tests/fixtures/ledger-v0.1.0/postgres.sql
+473bcb941f05bd2abb501817497016b037ddf7b4a0123d1d70588b82dd9a7852  crates/vtop-state/tests/fixtures/ledger-v0.1.0/rows.sql
+ded676e5e540d637b74d4713b46b338b9ae706f5f30f19a46284eb9324ad83d6  crates/vtop-state/tests/fixtures/ledger-v0.1.0/sqlite.sql
 bb478aa0a60c2994202cef006faff1f68e3d55aeec43ee3c79df07b14cde3e3a  crates/vtop-upload/tests/fixtures/multipart-session-v0.8.0.json
-24c2617b8fa781d90e4ca5467b07ee8bd5c2a7f962bdbb3f57d2fd8ac2ef0388  docs/surface/metrics-engine.txt
+21775894c4542b49dd52375e2f471f1a907f905899ed067ec99ecdb69afde4e3  docs/surface/metrics-engine.txt
 3103238fc4b409b5da3114d76477ec3aeb3cc711dad2bf4e1a74598d0a25fc18  docs/surface/metrics-node.txt
 78be6fdc9a8a8aad5f813cddeef6bd99027328c148a0e154430e79c637ba7af1  docs/surface/vtop-node.txt
 839e6349d79892d7bdd63ab4abc59fb3d7639215ac85d13f2f985b3eac10afa6  docs/surface/vtopctl.txt

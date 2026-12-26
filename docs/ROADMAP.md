@@ -2786,6 +2786,17 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   what was written since it asked.
 
   **Upgrading to v0.13.0 (this change).** Nothing to do.
+- **A damaged value in the ledger is named, with its row.** The engine and `vtopctl`
+  ended with a panic that did not say which row it was. A committed Kafka row without its
+  topic, partition, consumer group or end was passed over without a word, and so was a file
+  or spool row without its path or end.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **Nothing changes for a ledger that only releases wrote**, back to v0.1.0.
+  - **A start is refused** if a row of a configured source type has a position that no
+    release writes. The message names the table, the column and the row, and
+    [the runbook](operate/runbooks.md#vtopledgerrowunreadable) says how to put it right.
+  - **A new alert,** `VtopLedgerRowUnreadable`, for a row that a running engine meets.
 
 ---
 
