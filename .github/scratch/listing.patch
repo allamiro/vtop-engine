@@ -1,0 +1,83 @@
+diff --git a/crates/vtop-cli/src/engine.rs b/crates/vtop-cli/src/engine.rs
+index cb7d259ee..eeb0042a9 100644
+--- a/crates/vtop-cli/src/engine.rs
++++ b/crates/vtop-cli/src/engine.rs
+@@ -77,6 +77,10 @@ const COMMIT_WAITS_IN_RECOVERY: Duration = Duration::from_secs(120);
+ /// gave an error.
+ const MAX_PARTITION_SEARCHES: u32 = 5;
+ 
++/// How long [`Engine::run`] reads the Kafka topics it has listed before it
++/// lists them again.
++const LIST_TOPICS_EVERY: Duration = Duration::from_secs(1);
++
+ /// How many file sources with new data one read pass may hold between read
+ /// and settlement, counting those already buffered or in flight (#736).
+ ///
+@@ -3693,6 +3697,8 @@ pub struct Engine {
+     /// sources the pass did not finish with (#736). `None` in `run`, whose
+     /// next pass lists every source again.
+     left: Option<LeftBehind>,
++    /// The Kafka topics as last listed, and when ([`LIST_TOPICS_EVERY`]).
++    topics_listed: Option<(Instant, Vec<DiscoveredSource>)>,
+     /// The sources the next pass reads, in place of all that are found.
+     only: Option<Vec<DiscoveredSource>>,
+     /// Exclusive work-dir lock held for the engine's lifetime (#66).
+@@ -4328,6 +4334,7 @@ impl Engine {
+             files_left_behind: 0,
+             settled_before_error: Vec::new(),
+             left: None,
++            topics_listed: None,
+             only: None,
+             _instance_locks: Vec::new(),
+         })
+@@ -5256,9 +5263,14 @@ impl Engine {
+         // is reported, as when one pass read every file.
+         let only = self.only.take();
+         // Whether `sources` is every live source, or a part of them.
+-        let listed_all = only.is_none();
+-        let sources = match only {
+-            Some(left) => left,
++        let known = if force_flush {
++            None
++        } else {
++            self.topics_listed_lately(source_type)
++        };
++        let listed_all = only.is_none() && known.is_none();
++        let sources = match only.or(known) {
++            Some(known) => known,
+             None => match adapter.discover_sources().await {
+                 Ok(sources) => sources,
+                 Err(e) => {
+@@ -5277,6 +5289,9 @@ impl Engine {
+             },
+         };
+         let discovery_ms = discovery_started.elapsed().as_millis() as u64;
++        if listed_all && *source_type == SourceType::Kafka {
++            self.topics_listed = Some((Instant::now(), sources.clone()));
++        }
+         // How long ONE PASS may wait for data. Whether that is paid once or
+         // once per source is the adapter's business, not this loop's: the
+         // Kafka adapter multiplexes every topic-partition into a single poll
+@@ -5399,6 +5414,8 @@ impl Engine {
+                 failed_read_ms += read_started.elapsed().as_millis() as u64;
+                 failed_sources += sources.len();
+                 pass_failed = true;
++                // What failed may be a topic that is gone.
++                self.topics_listed = None;
+                 tracing::warn!(source_type = %source_type, error = %e, "adapter read pass failed; skipping this cycle");
+             }
+             Ok(report) => {
+@@ -6129,6 +6146,13 @@ impl Engine {
+             .collect();
+     }
+ 
++    /// The Kafka topics, if they were listed within [`LIST_TOPICS_EVERY`].
++    fn topics_listed_lately(&self, source_type: &SourceType) -> Option<Vec<DiscoveredSource>> {
++        let (at, topics) = self.topics_listed.as_ref()?;
++        let lately = *source_type == SourceType::Kafka && at.elapsed() < LIST_TOPICS_EVERY;
++        lately.then(|| topics.clone())
++    }
++
+     /// The sources of `source_type` with a sealed window that has not
+     /// committed: on the wire, or VERIFIED and held.
+     fn uncommitted_sources(&self, source_type: &SourceType) -> std::collections::HashSet<&str> {

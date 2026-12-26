@@ -1,0 +1,210 @@
+name: a pass ends at the first full topic (throwaway)
+on:
+  push:
+    branches: ["scratch/kafka-turns-*"]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  suite:
+    name: clippy, without each part, and the whole vtop-cli suite on both ledgers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: bash scripts/check-naming.sh
+      - run: cargo clippy -p vtop-cli -p vtop-core --no-default-features --all-targets --locked -- -D warnings
+      - run: python3 .github/scratch/without.py engine
+      - name: the whole suite
+        env:
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+          VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
+      - name: the every-source table and the tests of the change on PostgreSQL
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          python3 .github/scratch/table_on_postgres.py
+          cargo test -p vtop-cli --no-default-features --features postgres --lib --locked -- source_matrix --nocapture 2>&1 | tee table.log
+          grep -c 'matrix ledger: PostgreSQL' table.log
+          git checkout -q -- crates
+      - name: vtop-core
+        if: ${{ !cancelled() }}
+        run: cargo test -p vtop-core --locked
+  kafka:
+    name: with Kafka
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: none
+          restore-keys: |
+            ${{ runner.os }}-kafka-it-
+      - id: check
+        run: cargo clippy -p vtop-cli -p vtop-adapters --features vtop-adapters/kafka --all-targets --locked -- -D warnings
+      - name: vtop-adapters, with the Kafka source
+        run: |
+          set -o pipefail
+          cargo test --locked -p vtop-adapters --features kafka 2>&1 | tee adapters.log
+          test "$(grep -c '^test kafka_source::.* ok$' adapters.log)" -gt 100
+          rm adapters.log
+      - run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-run
+      - id: broker
+        run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed && bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - name: the live tests of the Kafka source
+        run: |
+          set -o pipefail
+          cargo test --locked -p vtop-cli --test integration_kafka_to_minio -- --ignored 2>&1 | tee live.log
+          grep -Eq '^test result: ok. [1-9][0-9]* passed' live.log
+          rm live.log
+      - name: the Kafka column of the every-source table on SQLite
+        if: ${{ !cancelled() && steps.broker.outcome == 'success' }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --lib --locked -- source_matrix --ignored --nocapture 2>&1 | tee column.log
+          grep -q '^test result: ok. 1 passed' column.log
+      - name: without each part of the adapter
+        if: ${{ !cancelled() && steps.broker.outcome == 'success' }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: python3 .github/scratch/without.py kafka
+      - name: the Kafka column on PostgreSQL
+        if: ${{ !cancelled() && steps.broker.outcome == 'success' }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+          VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+        run: |
+          set -o pipefail
+          python3 .github/scratch/table_on_postgres.py
+          cargo test -p vtop-cli --features postgres --lib --locked -- source_matrix --ignored --nocapture 2>&1 | tee column.log
+          grep -q '^test result: ok. 1 passed' column.log
+          grep -c 'matrix ledger: PostgreSQL' column.log
+  measure:
+    needs: [suite, kafka]
+    if: ${{ !cancelled() }}
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - name: one topic of 60 partitions
+            cases: |
+              o-main main one-topic 50 --most 330
+              o-after after one-topic 50
+              o-spared spared one-topic 50
+          - name: 60 topics
+            cases: |
+              t-main main topics 50 --most 330
+              t-after after topics 50
+              t-spared spared topics 50
+          - name: two topics
+            cases: |
+              q-main main busy-quiet 50 --most 330
+              q-after after busy-quiet 50
+              u-main main two-busy 50 --most 330
+              u-after after two-busy 50
+              i-main main inflow 50
+              i-after after inflow 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: both engines, with the same probe
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+          CARGO_TARGET_DIR: /tmp/target
+        run: |
+          for one in "main HEAD~2" "after HEAD~1" "spared HEAD~1"; do
+            set -- $one
+            git worktree add -q /tmp/$1 $2
+            if [ $1 = spared ]; then git -C /tmp/$1 apply "$PWD/.github/scratch/listing.patch"; fi
+            git -C /tmp/$1 log --oneline -1
+            python3 .github/scratch/probe.py /tmp/$1
+            (cd /tmp/$1 && cargo build --release -p vtop-cli --bin vtopctl --locked)
+            cp /tmp/target/release/vtopctl /tmp/$1-bin
+          done
+          ! cmp -s /tmp/main-bin /tmp/after-bin && ! cmp -s /tmp/after-bin /tmp/spared-bin
+          rm -rf /tmp/target
+      - name: room on the disk, the producer, the broker
+        if: ${{ !cancelled() }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q confluent-kafka==2.12.2
+          nproc; free -m; lscpu | grep 'Model name'; df -h / /mnt
+          bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
+      - name: the cases
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail; failed=0
+          while read -r name engine kind answer more; do
+            [ -n "$name" ] || continue
+            /tmp/venv/bin/python -u .github/scratch/starve.py --name $name --engine /tmp/$engine-bin --kind $kind --answer-mib $answer $more </dev/null 2>&1 | tee -a /tmp/figures.txt || failed=1
+          done <<'CASES'
+          ${{ matrix.cases }}
+          CASES
+          mkdir -p /tmp/figures; cp /tmp/figures.txt /tmp/figures/
+          exit $failed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: turns-${{ strategy.job-index }}
+          path: /tmp/figures
