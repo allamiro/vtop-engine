@@ -210,6 +210,58 @@ async fn a_refused_or_failed_cluster_command_is_recorded_as_such() {
     task.abort();
 }
 
+/// A command whose config opens no client is on the record like one that
+/// failed on the way, and the record says that nothing was sent.
+#[tokio::test]
+async fn a_command_that_was_not_sent_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let audit_log = dir.path().join("audit.jsonl");
+    // TLS, the default, without its files.
+    let config = dir.path().join("meta.yaml");
+    std::fs::write(&config, "endpoint: \"127.0.0.1:1\"\n").unwrap();
+    let config = config.to_str().unwrap();
+    let missing = dir.path().join("none.yaml");
+    let missing = missing.to_str().unwrap();
+    let level = vtop_meta::SUPPORTED_FEATURE_LEVEL.to_string();
+    let commands = [
+        ("cluster.init", vec!["init", "--members", "1,2,3"]),
+        ("cluster.membership", vec!["add-learner", "--node-id", "4"]),
+        (
+            "cluster.membership",
+            vec!["change-membership", "--voters", "1,2"],
+        ),
+        (
+            "cluster.enable_features",
+            vec!["enable-features", "--level", &level],
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (action, command) in commands {
+        for config in [config, missing] {
+            let mut args = vec!["meta".to_owned()];
+            args.extend(command.iter().map(|arg| (*arg).to_owned()));
+            args.extend(["--config".to_owned(), config.to_owned()]);
+            let out = vtopctl(args, &audit_log).await;
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(1), "{command:?}: {stderr}");
+            assert!(stderr.contains("not sent: "), "{command:?}: {stderr}");
+            expected.push(action);
+        }
+    }
+    let file = records(&audit_log);
+    let actions: Vec<_> = file.iter().map(|record| record["action"].clone()).collect();
+    assert_eq!(actions, expected);
+    for record in &file {
+        assert_eq!(record["outcome"], "failure", "{record}");
+        assert!(
+            record["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.starts_with("not sent: ")),
+            "{record}"
+        );
+    }
+}
+
 /// #706: a metadata node that predates request-id membership requests
 /// refuses kind 33 before it runs anything; `vtopctl` sends the same request
 /// in the older form, once, says the records cannot be joined by request

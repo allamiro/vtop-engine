@@ -339,6 +339,8 @@ struct Ran {
     stderr: String,
     /// `checked_against_metadata` of its audit record.
     checked: String,
+    /// And how that says it ended.
+    outcome: String,
 }
 
 /// The leader and metadata a repair talks to, and the directory it fills.
@@ -462,6 +464,11 @@ impl Cluster {
     /// Run `vtopctl node repair --from LEADER --fencing-epoch EPOCH --seal-tail`.
     /// The time is short where a check is to run out of it.
     async fn repair(&self, timeout_seconds: u64) -> Ran {
+        self.repair_printing_to(std::process::Stdio::piped(), timeout_seconds)
+            .await
+    }
+
+    async fn repair_printing_to(&self, stdout: std::process::Stdio, timeout_seconds: u64) -> Ran {
         let audit = self.dir.path().join("audit.jsonl");
         let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_vtopctl"))
             .args(["node", "repair", "--seal-tail"])
@@ -478,6 +485,7 @@ impl Cluster {
             .env("VTOP_AUDIT_LOG", &audit)
             .env_remove("OTEL_EXPORTER_OTLP_ENDPOINT")
             .stdin(std::process::Stdio::null())
+            .stdout(stdout)
             .output()
             .await
             .expect("run vtopctl");
@@ -491,6 +499,7 @@ impl Cluster {
                 .as_str()
                 .unwrap()
                 .to_owned(),
+            outcome: record["outcome"].as_str().unwrap().to_owned(),
         }
     }
 
@@ -525,6 +534,23 @@ async fn a_source_that_fits_the_record_is_copied_epochs_of_a_folded_run_included
         .map(|entry| (entry.epoch, entry.start_offset))
         .collect();
     assert_eq!(copied, Case::default().history);
+}
+
+/// The copy is finished and recorded when nobody reads what is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_whose_output_cannot_be_written_is_finished_and_recorded() {
+    let cluster = Cluster::start(Case::default()).await;
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let ran = cluster.repair_printing_to(writer.into(), 30).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(
+        ran.stderr.contains("the output could not be written") && !ran.stderr.contains("panicked"),
+        "{}",
+        ran.stderr
+    );
+    assert!(cluster.adopted());
+    assert_eq!(ran.outcome, "success");
 }
 
 /// A leader that was just deposed answers at its old epoch like any other.

@@ -25,10 +25,9 @@ impl NodeAuditor {
 
 impl Auditor for NodeAuditor {
     fn record(&self, record: &AuditRecord) -> Result<(), String> {
-        // A file sink that cannot be written is logged and counted by the
-        // sink, and the record is in the log stream: the command already
-        // ran (or was refused) and the node goes on serving. The error goes
-        // back so an applied record is delivered again (#706).
+        // A sink that does not take the record counts that: the command
+        // already ran (or was refused) and the node goes on serving. The error
+        // goes back so an applied record is delivered again (#706).
         vtop_observe::audit::record(&to_event(record, &self.engine))
             .map(|_| ())
             .map_err(|error| error.to_string())
