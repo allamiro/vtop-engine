@@ -227,6 +227,9 @@ enum Moved {
     RenamedWhileStopped,
     RenamedWhileRunning,
     CopiedWhileStopped,
+    /// The same, and nothing shows that the second batch was archived: the copy
+    /// is read on from the end of the first one.
+    CopiedOverAGap,
 }
 
 /// A file that was archived in part under another name, and read on from there
@@ -240,16 +243,28 @@ async fn a_renamed_or_copied_file_is_kept_when_what_was_archived_before_that_is_
             Moved::RenamedWhileStopped,
             Moved::RenamedWhileRunning,
             Moved::CopiedWhileStopped,
+            Moved::CopiedOverAGap,
         ] {
+            if whole_file && moved == Moved::CopiedOverAGap {
+                continue; // the file is one batch
+            }
             for gone in [false, true] {
                 let case = format!("whole_file={whole_file}, {moved:?}, first object gone: {gone}");
                 let dir = tempfile::tempdir().unwrap();
                 let log = write_input(dir.path());
-                let archived_first = std::fs::metadata(&log).unwrap().len();
+                let mut archived_first = std::fs::metadata(&log).unwrap().len();
                 let pattern = dir.path().join("app.log*");
                 let mut first = engine(dir.path(), &pattern, whole_file, false).await;
                 passes(&mut first).await;
                 let (object, _) = archived(&first, dir.path()).await.remove(0);
+                if moved == Moved::CopiedOverAGap {
+                    let mut rows = first.store.list_batches().await.unwrap();
+                    rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                    let second = [rows[1].batch_id.clone()];
+                    let pruned = first.store.prune_listed("9999-01-01T00:00:00Z", &second);
+                    assert_eq!(pruned.await.unwrap(), 1, "{case}");
+                    archived_first = 50 * 100;
+                }
 
                 let to = dir.path().join("app.log.1");
                 let running = if moved == Moved::RenamedWhileRunning {
@@ -258,7 +273,7 @@ async fn a_renamed_or_copied_file_is_kept_when_what_was_archived_before_that_is_
                     drop(first);
                     None
                 };
-                if moved == Moved::CopiedWhileStopped {
+                if matches!(moved, Moved::CopiedWhileStopped | Moved::CopiedOverAGap) {
                     std::fs::copy(&log, &to).unwrap();
                     std::fs::write(&log, "new lines\n").unwrap();
                 } else {
@@ -273,15 +288,14 @@ async fn a_renamed_or_copied_file_is_kept_when_what_was_archived_before_that_is_
                 };
                 passes(&mut second).await;
                 let rows = second.store.list_batches().await.unwrap();
-                let own: Vec<_> = rows
+                let own = rows
                     .iter()
-                    .filter(|row| row.source_name == to.to_string_lossy())
-                    .collect();
-                assert_eq!(own.len(), 1, "{case}: read on, not from byte 0");
-                let ProgressMarker::File { start_byte, .. } = own[0].progress_start else {
-                    panic!("{case}: a file marker");
-                };
-                assert_eq!(start_byte, archived_first, "{case}");
+                    .filter(|row| row.source_name == to.to_string_lossy());
+                let starts = own.map(|row| match row.progress_start {
+                    ProgressMarker::File { start_byte, .. } => start_byte,
+                    _ => panic!("{case}: a file marker"),
+                });
+                assert_eq!(starts.min(), Some(archived_first), "{case}: read on");
                 drop(second);
 
                 if gone {

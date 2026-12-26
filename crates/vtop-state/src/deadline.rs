@@ -17,9 +17,12 @@
 //! incomplete. The worst case is a range archived twice, never a lost one.
 
 use crate::models::{
-    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange,
+    HeldByAnother, ReplacedContent,
 };
-use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
+use crate::store::{
+    BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
+};
 use async_trait::async_trait;
 use std::future::Future;
 use std::pin::Pin;
@@ -269,6 +272,41 @@ impl StateStore for DeadlineStore {
             .inner
             .for_each_committed_path(source_type, &mut counted);
         self.while_rows_come("for_each_committed_path", &visited, read)
+            .await
+    }
+
+    async fn for_each_replaced_content(
+        &self,
+        source_type: SourceType,
+        visit: &mut ReplacedContentVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        let visited = AtomicU64::new(0);
+        let mut counted = |row: ReplacedContent| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            visit(row)
+        };
+        let read = self
+            .inner
+            .for_each_replaced_content(source_type, &mut counted);
+        self.while_rows_come("for_each_replaced_content", &visited, read)
+            .await
+    }
+
+    async fn for_each_file_range(
+        &self,
+        source_type: SourceType,
+        paths: &[String],
+        visit: &mut FileRangeVisitor<'_>,
+    ) -> Result<(), VtopError> {
+        let visited = AtomicU64::new(0);
+        let mut counted = |row: FileRange| {
+            visited.fetch_add(1, Ordering::Relaxed);
+            visit(row)
+        };
+        let read = self
+            .inner
+            .for_each_file_range(source_type, paths, &mut counted);
+        self.while_rows_come("for_each_file_range", &visited, read)
             .await
     }
 
@@ -592,6 +630,21 @@ mod tests {
             }
             never!()
         }
+        async fn for_each_replaced_content(
+            &self,
+            _: SourceType,
+            _: &mut ReplacedContentVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            never!()
+        }
+        async fn for_each_file_range(
+            &self,
+            _: SourceType,
+            _: &[String],
+            _: &mut FileRangeVisitor<'_>,
+        ) -> Result<(), VtopError> {
+            never!()
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             never!()
         }
@@ -692,6 +745,18 @@ mod tests {
                 .for_each_committed_path(SourceType::File, &mut |_| Ok(()))
                 .await,
             "for_each_committed_path",
+        );
+        assert_expired(
+            store
+                .for_each_replaced_content(SourceType::File, &mut |_| Ok(()))
+                .await,
+            "for_each_replaced_content",
+        );
+        assert_expired(
+            store
+                .for_each_file_range(SourceType::File, &[], &mut |_| Ok(()))
+                .await,
+            "for_each_file_range",
         );
         assert_expired(store.list_batches().await, "list_batches");
         assert_expired(
