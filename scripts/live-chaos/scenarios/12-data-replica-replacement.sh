@@ -123,7 +123,7 @@ meta_admin 1 init --members 1,2,3 > /dev/null
 LEADER_ID="$(wait_meta_leader 1 2 3)"
 log "meta leader elected: node $LEADER_ID"
 
-meta_admin "$LEADER_ID" create-topic \
+meta_admin_leader "$LEADER_ID" create-topic \
   --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null \
   || fail "could not create the topic in metadata"
 
@@ -141,7 +141,7 @@ register_with_domain() {
   local uuid="$1" n="$2" suffix="$3"
   local domain="$DOMAIN_PREFIX-$suffix"
   local ack="$WORKDIR/ack-register-$suffix.json"
-  meta_admin "$LEADER_ID" register-node \
+  meta_admin_leader "$LEADER_ID" register-node \
     --node-uuid "$uuid" --addr "$(replica_addr "$n")" > "$ack" \
     || fail "could not register data node $uuid"
   local generation
@@ -154,7 +154,7 @@ register_with_domain() {
   # domain empty and `CommitSegmentPlacement` requires distinct domains above
   # RF 1, so a cluster built entirely through this CLI could never commit a
   # multi-replica placement until #305 exposed this command.
-  meta_admin "$LEADER_ID" set-node-placement-attrs \
+  meta_admin_leader "$LEADER_ID" set-node-placement-attrs \
     --node-uuid "$uuid" --failure-domain "$domain" \
     --placement-weight "$PLACEMENT_WEIGHT" --expected-generation "$generation" > /dev/null \
     || fail "could not set the failure domain for $uuid"
@@ -236,7 +236,7 @@ SEG_ROOT="$(json_field "$VERIFY_JSON" 'd[0]["content_root"]')"
 SEG_UUID="$(json_field "$VERIFY_JSON" 'd[0]["segment_id"]')"
 log "sealed segment $SEG_UUID covers [$SEG_BASE, $SEG_NEXT) with root ${SEG_ROOT:0:16}…"
 
-meta_admin "$LEADER_ID" register-sealed-segment \
+meta_admin_leader "$LEADER_ID" register-sealed-segment \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   --segment-generation "$SEGMENT_GENERATION" \
   --base-offset "$SEG_BASE" --next-offset "$SEG_NEXT" \
@@ -259,7 +259,7 @@ SEG_AFTER_REGISTER="$WORKDIR/placement-after-register.json"
 meta_admin_read "$SEG_AFTER_REGISTER" "$LEADER_ID" get-placement \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   || fail "could not read the segment after registering it"
-meta_admin "$LEADER_ID" mark-segment-verified \
+meta_admin_leader "$LEADER_ID" mark-segment-verified \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   --content-root "$SEG_ROOT" \
   --expected-generation "$(json_field "$SEG_AFTER_REGISTER" 'd["segment"]["segment_generation"]')" \
@@ -289,7 +289,7 @@ REPLICA_ARGS=()
 for node in $PROPOSED; do
   REPLICA_ARGS+=(--replica-node "$node")
 done
-meta_admin "$LEADER_ID" commit-segment-placement \
+meta_admin_leader "$LEADER_ID" commit-segment-placement \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   --replication-factor "$RF" "${REPLICA_ARGS[@]}" \
   --expected-segment-generation "$(json_field "$PLACEMENT_JSON" 'd["segment"]["segment_generation"]')" \
@@ -317,7 +317,7 @@ log "follower 1 ($FOLLOWER1_UUID) is gone for good"
 register_with_domain "$SPARE_UUID" 3 d
 
 PLACEMENT_GEN="$(json_field "$COMMITTED" 'd["generation"]')"
-meta_admin "$LEADER_ID" propose-rebalance \
+meta_admin_leader "$LEADER_ID" propose-rebalance \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   --from-node-uuid "$FOLLOWER1_UUID" --to-node-uuid "$SPARE_UUID" \
   --expected-placement-generation "$PLACEMENT_GEN" > /dev/null \
@@ -433,7 +433,7 @@ log "proof will record metadata term $META_TERM (range fencing epoch is $EPOCH)"
 # asserts is that the SPARE now holds the segment F1 was holding, and the
 # content root check above is what makes that assertion true.
 
-meta_admin "$LEADER_ID" commit-replacement-proof \
+meta_admin_leader "$LEADER_ID" commit-replacement-proof \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   --expected-segment-generation "$(json_field "$MOVING" 'd["segment"]["segment_generation"]')" \
   --content-root "$CONTENT_ROOT" --expected-length-bytes "$LENGTH_BYTES" \
@@ -449,7 +449,7 @@ meta_admin_read "$PROVEN" "$LEADER_ID" get-placement \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   || fail "could not read the placement after the proof"
 
-meta_admin "$LEADER_ID" plan-replica-retirement \
+meta_admin_leader "$LEADER_ID" plan-replica-retirement \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   --retiring-node-uuid "$FOLLOWER1_UUID" \
   --expected-segment-generation "$(json_field "$PROVEN" 'd["segment"]["segment_generation"]')" \
@@ -471,7 +471,7 @@ rm -rf "$WORKDIR/data-follower-1"
   || fail "the retired replica's data directory is still present"
 log "the retired replica's bytes are deleted, as the confirmation is about to assert"
 
-meta_admin "$LEADER_ID" confirm-replica-retired \
+meta_admin_leader "$LEADER_ID" confirm-replica-retired \
   --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" --segment-uuid "$SEG_UUID" \
   --retiring-node-uuid "$FOLLOWER1_UUID" \
   --expected-segment-generation "$(json_field "$PLANNED" 'd["segment"]["segment_generation"]')" \
@@ -501,7 +501,7 @@ log "final placement is back at RF $RF, names the replacement, and holds no open
 # a node that does not exist. Retiring it from one segment says nothing about
 # the registry.
 DEAD_GEN="$(json_field "$WORKDIR/ack-register-b.json" 'd["generation"]')"
-meta_admin "$LEADER_ID" set-node-state \
+meta_admin_leader "$LEADER_ID" set-node-state \
   --node-uuid "$FOLLOWER1_UUID" --state dead \
   --expected-generation "$((DEAD_GEN + 1))" \
   > "$WORKDIR/logs/mark-dead.log" 2>&1 \
