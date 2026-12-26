@@ -260,6 +260,13 @@ impl LeaseWatcher {
             }
             match observed {
                 Ok(Some((epoch, holder))) => {
+                    // The holder first (R8): see `observe_holder`.
+                    // An append holds the lock both need over its write.
+                    beside_the_runtime(|| {
+                        self.publisher.observe_holder(epoch, holder);
+                        self.publisher.promote(epoch, None, &[]);
+                    });
+                    // After it: a full stderr makes the line wait.
                     if published != Some(epoch) {
                         tracing::info!(
                             range = %self.range_uuid,
@@ -268,12 +275,6 @@ impl LeaseWatcher {
                             "follower adopting metadata's fencing epoch"
                         );
                     }
-                    // The holder first (R8): see `observe_holder`.
-                    // An append holds the lock both need over its write.
-                    beside_the_runtime(|| {
-                        self.publisher.observe_holder(epoch, holder);
-                        self.publisher.promote(epoch, None, &[]);
-                    });
                     published = Some(epoch);
                     if let Some(gate) = ready.take() {
                         gate.mark_ready();
@@ -285,12 +286,13 @@ impl LeaseWatcher {
                     // holds the range, but keep the held epoch: it is the
                     // floor a future grant must beat.
                     if let Some(epoch) = published.take() {
+                        // First, and then the line: a full stderr makes it wait.
+                        beside_the_runtime(|| self.publisher.demote(epoch));
                         tracing::info!(
                             range = %self.range_uuid,
                             fencing_epoch = epoch,
                             "range lease released; follower is fenced until a new grant"
                         );
-                        beside_the_runtime(|| self.publisher.demote(epoch));
                     }
                     // A leaderless range is a real answer: this follower now
                     // knows it serves nothing, which is a state it can report.
@@ -305,6 +307,9 @@ impl LeaseWatcher {
                     // ending, and conflating them is what would make a
                     // transient admin outage need an operator. Suspend keeps
                     // the epoch reactivatable; `demote` would not.
+                    if let Some(epoch) = published {
+                        beside_the_runtime(|| self.publisher.suspend(epoch));
+                    }
                     if let Some(leader) = self.admin.leader_without_address() {
                         unknown_leader.report(self.range_uuid, leader);
                         tracing::debug!(
@@ -320,9 +325,6 @@ impl LeaseWatcher {
                             "lease watch round failed; follower fails closed until it can read \
                              again"
                         );
-                    }
-                    if let Some(epoch) = published {
-                        beside_the_runtime(|| self.publisher.suspend(epoch));
                     }
                     // Also with no grant to suspend: after a restart it refuses
                     // its leader's writes until the first answer.

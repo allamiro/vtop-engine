@@ -2334,11 +2334,9 @@ async fn run_leader(
     // drained; the lease agent — racing on the same signal — releases the
     // range so failover need not wait out the lease deadline, and the final
     // commit boundary spares the next open a torn-tail truncation.
-    vtop_meta::stdout_line!(
-        "data_node_stopping role={} node={}",
-        if replicated { "leader" } else { "standalone" },
-        config.node_uuid
-    );
+    let node = config.node_uuid;
+    let role = if replicated { "leader" } else { "standalone" };
+    say_beside(move || vtop_meta::stdout_line!("data_node_stopping role={role} node={node}"));
     // The Kafka gateway drains on the same signal (review): its accept loop
     // has stopped, and its `serve` returns once every session has finished
     // the request it was in — joined HERE, before the lease goes back, so
@@ -3096,14 +3094,17 @@ async fn run_candidate(
                                             // Hand the epoch back and sit out
                                             // (#367), then rebuild as a
                                             // follower below.
+                                            // The line comes after: a full
+                                            // stderr makes it wait, and the
+                                            // agent would go on renewing.
+                                            stand_down.raise();
+                                            publisher.set_target(None);
                                             vtop_meta::stderr_line!(
                                                 "leader build failed at epoch \
                                                  {fencing_epoch}; standing down and \
                                                  letting another candidate take the \
                                                  range: {error}"
                                             );
-                                            stand_down.raise();
-                                            publisher.set_target(None);
                                             let follower = match follow_again() {
                                                 Ok(follower) => follower,
                                                 Err(error) => {
@@ -3363,10 +3364,14 @@ async fn run_candidate(
     if let Some(error) = &fatal {
         // Said now and not only at the end: the drain can take a while, and a
         // process that is killed in it would leave no reason behind.
-        vtop_meta::stderr_line!(
-            "node {} stops on this error, and hands the lease of its range back first: {error}",
-            config.node_uuid
-        );
+        let node = config.node_uuid;
+        let error = error.clone();
+        say_beside(move || {
+            vtop_meta::stderr_line!(
+                "node {node} stops on this error, and hands the lease of its range back first: \
+                 {error}"
+            )
+        });
         // NOT READY BEFORE NOT SERVING (review, #410). A fatal exit while
         // FOLLOWING left the flag at 0, and 0 answers /readyz with Ready
         // unconditionally — so for the whole fatal drain the orchestrator
@@ -3387,10 +3392,8 @@ async fn run_candidate(
     // sessions, and only THEN release — a release racing an admitted
     // produce would let metadata authorize a successor under a broker
     // still acking at the old epoch (review; run_leader's own invariant).
-    vtop_meta::stdout_line!(
-        "data_node_stopping role=candidate node={}",
-        config.node_uuid
-    );
+    let node = config.node_uuid;
+    say_beside(move || vtop_meta::stdout_line!("data_node_stopping role=candidate node={node}"));
     if matches!(phase, Phase::Leading { .. }) {
         slot.clear();
     }
@@ -3466,6 +3469,15 @@ async fn run_candidate(
         return Err(error);
     }
     Ok(())
+}
+
+/// Writes a line of a stop on a thread of its own. The range is handed back only
+/// later in the stop, and that must not wait for the line, which takes as long as
+/// a full stdout or stderr does.
+fn say_beside(write: impl FnOnce() + Send + 'static) {
+    // Without a thread the line is lost. The error of a stop is written once
+    // more when the process ends.
+    let _ = std::thread::Builder::new().spawn(write);
 }
 
 /// Tell the lease agent of a candidate to hand the lease back and end, and wait
