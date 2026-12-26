@@ -20,6 +20,10 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use vtop_log::env::Env;
+use vtop_meta::raft::compare_voters::{compare, Usable};
+use vtop_meta::raft::raise_term::{
+    raise_saved_term, read_stopped_node, RaiseTermError, Raised, SavedState, StoppedNode, TermRaise,
+};
 use vtop_meta::storage::hardstate::{HardState, HardStateFile, LAST_TERM};
 use vtop_meta::transport::{
     PeerAppendRequest, PeerAppendResponse, PeerClient, PeerInstallRequest, PeerInstallResponse,
@@ -117,18 +121,25 @@ impl Voter {
 
     /// Raise the saved term of a stopped voter.
     fn raise_saved_term(&self, term: u64) {
+        self.save(HardState::unvoted(term));
+    }
+
+    fn save(&self, vote: HardState) {
         assert!(self.running.is_none(), "stop the voter first");
         let mut file = HardStateFile::open_in(&Env::real(), self.path()).unwrap();
-        file.save(HardState {
-            term,
-            voted_for: None,
-            vote_committed: false,
-        })
-        .unwrap();
+        file.save(vote).unwrap();
     }
 
     fn node(&self) -> &MetaNode {
         &self.running.as_ref().expect("the voter runs").node
+    }
+
+    fn stopped(&self, node_id: u64) -> StoppedNode<'_> {
+        StoppedNode {
+            data_dir: self.dir.path(),
+            cluster_id: CLUSTER,
+            node_id,
+        }
     }
 }
 
@@ -229,6 +240,97 @@ impl Group {
         running.serving.abort();
         let _ = running.serving.await;
         let _ = running.node.consensus.raft().shutdown().await;
+    }
+
+    /// What `vtopctl meta raise-term` shows of a stopped voter.
+    async fn shown(&self, id: u64) -> SavedState {
+        read_stopped_node(&Env::real(), self.members[&id].stopped(id))
+            .await
+            .unwrap()
+    }
+
+    /// `vtopctl meta compare-voters` with the files of all voters. They are
+    /// stopped. A test does not wait after a start, so its files say that it did.
+    async fn compared(&self) -> Result<Usable, String> {
+        let mut saved = Vec::new();
+        for id in self.members.keys() {
+            let mut state = self.shown(*id).await;
+            state.read_at_ms += 60_000;
+            saved.push(state);
+        }
+        compare(&saved).map_err(|why| why.to_string())
+    }
+
+    /// `vtopctl meta raise-term --confirm` on each of the stopped voters that the
+    /// comparison names, and on no other.
+    async fn raise_all(&self) -> Usable {
+        let usable = self.compared().await.unwrap();
+        for id in &usable.voters {
+            let state_id = self.shown(*id).await.id();
+            let raise = TermRaise {
+                term: usable.term,
+                state_id: &state_id,
+                confirmed: true,
+                above_the_clock: true,
+            };
+            let raised = raise_saved_term(&Env::real(), self.members[id].stopped(*id), raise).await;
+            assert_eq!(raised.unwrap().1, Raised::Done, "voter {id}");
+        }
+        usable
+    }
+
+    /// Stop every voter when their logs end alike.
+    async fn stop_with_equal_logs(&mut self) {
+        let ids: Vec<u64> = self.members.keys().copied().collect();
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            for id in &ids {
+                self.stop(*id).await;
+            }
+            let mut ends = Vec::new();
+            for id in &ids {
+                ends.push(self.shown(*id).await.last_entry());
+            }
+            if ends.iter().all(|end| *end == ends[0]) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the logs end at {ends:?}");
+            for id in &ids {
+                self.start(*id).await.unwrap();
+            }
+            self.write_everywhere().await;
+        }
+    }
+
+    /// Five seconds are more than eight of the longest election timeouts. Voters
+    /// that follow each other have a leader long before.
+    async fn elects_nobody(&self) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            for (id, node) in self.running() {
+                let seen = node.consensus.observe();
+                assert_eq!(seen.current_leader, None, "voter {id}: {seen:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Give every running voter a write of its own. None is committed.
+    async fn commits_nothing(&self) {
+        for (id, node) in self.running() {
+            let command = MetadataCommand::RegisterNode {
+                env: CommandEnvelope {
+                    request_id: Uuid::new_v4(),
+                    issued_at_ms: 1_750_000_000_000,
+                },
+                node_uuid: Uuid::from_u128(u128::from(1_000 + id)),
+                addr: format!("192.0.2.{id}:1"),
+                expected_generation: None,
+            };
+            let write = node.consensus.raft().client_write(command);
+            let written = tokio::time::timeout(Duration::from_secs(2), write).await;
+            assert!(!matches!(written, Ok(Ok(_))), "voter {id}: {written:?}");
+        }
     }
 
     async fn restart_all(&mut self) {
@@ -903,4 +1005,203 @@ async fn a_group_at_the_last_term_elects_a_leader() {
         let saved = voter.saved();
         assert!(saved.term > LAST_TERM, "voter {id} has saved {saved:?}");
     }
+}
+
+/// A node that has voted for node 1 in term 8. It is a learner, so it does not
+/// ask for votes itself.
+async fn a_learner_that_voted() -> Group {
+    let mut group = Group::started(&[5]).await;
+    group.stop(5).await;
+    let voter = &group.members[&5];
+    let mut storage = MetaStorage::open_in(&Env::real(), voter.dir.path(), CLUSTER).unwrap();
+    let membership = MetaMembership {
+        learners: vec![(MetaNodeId(5), String::new())],
+        ..voters(&[1, 2])
+    };
+    storage
+        .append(&[MetaLogEntry {
+            term: 6,
+            index: 1,
+            payload: MetaLogPayload::Membership(membership),
+        }])
+        .unwrap();
+    storage.save_hard_state(vote(8, 1, false)).unwrap();
+    group
+}
+
+/// The vote that a raise forgets was cast in a lower term, where the node votes
+/// no more. In the new one it votes once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_raised_voter_votes_once_in_a_term() {
+    let mut group = a_learner_that_voted().await;
+    let state_id = group.shown(5).await.id();
+    let raise = TermRaise {
+        term: 20,
+        state_id: &state_id,
+        confirmed: true,
+        above_the_clock: false,
+    };
+    let voter = &group.members[&5];
+    let (before, raised) = raise_saved_term(&Env::real(), voter.stopped(5), raise)
+        .await
+        .unwrap();
+    assert_eq!((before.vote, raised), (vote(8, 1, false), Raised::Done));
+    group.start(5).await.unwrap();
+
+    let (client, addr) = group.client(5);
+    for (term, candidate, granted) in [
+        (8, 2, false),
+        (19, 2, false),
+        (20, 2, true),
+        (20, 1, false),
+        (19, 1, false),
+        (21, 1, true),
+        (21, 2, false),
+    ] {
+        let request = PeerVoteRequest {
+            vote: vote(term, candidate, false),
+            last_log_id: Some(WireLogId {
+                term: 6,
+                index: 1_000,
+            }),
+        };
+        let answer = client.vote(addr, &request).await.unwrap();
+        assert_eq!(
+            answer.vote_granted, granted,
+            "node {candidate} in term {term}: {answer:?}"
+        );
+    }
+    assert_eq!(group.members[&5].saved(), vote(21, 1, false));
+}
+
+/// Voters with terms so far apart that they do not follow each other. Raised to
+/// one term, above all of them, they do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_whose_terms_are_far_apart_goes_on_after_a_raise() {
+    let mut group = Group::of_three().await;
+    let raise = TermRaise {
+        term: HIGH,
+        state_id: "",
+        confirmed: true,
+        above_the_clock: true,
+    };
+    let running = raise_saved_term(&Env::real(), group.members[&1].stopped(1), raise).await;
+    assert!(
+        matches!(&running, Err(RaiseTermError::Refused(why)) if why.contains("another process")),
+        "{running:?}"
+    );
+
+    group.stop_with_equal_logs().await;
+    // Without a vote, so none of them starts as the leader it was.
+    let term = group.members[&1].saved().term + 1;
+    group.members[&1].raise_saved_term(term);
+    group.members[&2].raise_saved_term(HIGH);
+    group.members[&3].raise_saved_term(HIGH << 10);
+    for id in [1, 2, 3] {
+        group.start(id).await.unwrap();
+    }
+    group.elects_nobody().await;
+    group.commits_nothing().await;
+
+    for id in [1, 2, 3] {
+        group.stop(id).await;
+    }
+    assert_eq!(group.raise_all().await.voters, [1, 2, 3]);
+    for id in [1, 2, 3] {
+        group.start(id).await.unwrap();
+    }
+    group.write_everywhere().await;
+    group.restart_all().await;
+    group.write_everywhere().await;
+}
+
+/// Voter 1 was away while the others committed writes. Then it saved itself as the
+/// leader and took a write of its own, so its log ends in the highest term. With
+/// all three raised it would win, and the committed writes would be gone. The
+/// comparison leaves it out, and the others go on with everything they had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_voter_that_lacks_committed_entries_is_left_out_of_a_raise() {
+    let mut group = Group::of_three().await;
+    group.stop_with_equal_logs().await;
+    let end_of_1 = group.shown(1).await.last_entry().unwrap();
+    for id in [2, 3] {
+        group.start(id).await.unwrap();
+    }
+    for _ in 0..3 {
+        group.write_everywhere().await;
+    }
+    for id in [2, 3] {
+        group.stop(id).await;
+    }
+    let mut committed = group.shown(2).await.entries;
+    committed.retain(|entry| entry.index > end_of_1.index);
+    assert!(committed.len() >= 3, "{committed:?}");
+
+    let term = 1 + [1, 2, 3]
+        .map(|id| group.members[&id].saved().term)
+        .into_iter()
+        .max()
+        .unwrap();
+    group.members[&1].save(vote(term, 1, true));
+    group.start(1).await.unwrap();
+    group.commits_nothing().await;
+    group.stop(1).await;
+    let end = group.shown(1).await.last_entry().unwrap();
+    assert_eq!(end.term, term, "it has to end in the highest term: {end:?}");
+
+    let usable = group.raise_all().await;
+    assert_eq!(usable.voters, [2, 3]);
+    assert_eq!(usable.left_out.len(), 1, "{usable:?}");
+    assert_eq!(usable.left_out[0].0, 1);
+    for id in [2, 3] {
+        group.start(id).await.unwrap();
+    }
+    group.write_everywhere().await;
+    for id in [2, 3] {
+        group.stop(id).await;
+        let entries = group.shown(id).await.entries;
+        for entry in &committed {
+            assert!(entries.contains(entry), "voter {id} lost {entry:?}");
+        }
+    }
+}
+
+/// Each voter has saved itself as the leader of one term, and took a write of
+/// its own that none of the others has. The entries have one term and index, and
+/// Raft would keep all of them. The comparison finds that they differ.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_with_different_entries_under_one_log_id_is_not_raised() {
+    let mut group = Group::of_three().await;
+    // The logs have to end alike, for the next entries to have one index.
+    group.stop_with_equal_logs().await;
+    let term = 1 + [1, 2, 3]
+        .map(|id| group.members[&id].saved().term)
+        .into_iter()
+        .max()
+        .unwrap();
+    for id in [1, 2, 3] {
+        group.members[&id].save(vote(term, id, true));
+    }
+    for id in [1, 2, 3] {
+        group.start(id).await.unwrap();
+    }
+    group.commits_nothing().await;
+    for id in [1, 2, 3] {
+        group.stop(id).await;
+    }
+
+    let mut newest = Vec::new();
+    for id in [1, 2, 3] {
+        let shown = group.shown(id).await;
+        assert_eq!(shown.vote, vote(term, id, true));
+        assert_eq!(shown.highest_term, term);
+        newest.push(shown.entries.last().unwrap().clone());
+    }
+    let index = newest[0].index;
+    assert!(newest.iter().all(|entry| entry.index == index));
+    let digests: BTreeSet<_> = newest.iter().map(|entry| &entry.digest).collect();
+    assert_eq!(digests.len(), 3, "{newest:?}");
+
+    let why = group.compared().await.unwrap_err();
+    assert!(why.contains("have different entries at index"), "{why}");
 }

@@ -672,6 +672,185 @@ async fn node_commands_record_the_local_actor_and_a_failure() {
     assert_eq!(file[1]["params"]["max_segment_bytes"], "1048576");
 }
 
+/// The directory of a stopped metadata voter that saved node 2 as the leader of
+/// term 5.
+fn stopped_voter(dir: &Path) {
+    use vtop_meta::storage::hardstate::HardState;
+    use vtop_meta::{MetaLogEntry, MetaLogPayload, MetaMembership, MetaNodeId, MetaStorage};
+    let env = vtop_log::env::Env::real();
+    let mut storage = MetaStorage::open_in(&env, dir, META_CLUSTER.parse().unwrap()).unwrap();
+    storage.ensure_raft_applied_frontier().unwrap();
+    // A node makes it when it starts. That was a minute ago.
+    let lock = std::fs::File::create(dir.join("meta.lock")).unwrap();
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    lock.set_modified(start).unwrap();
+    let membership = MetaMembership {
+        voters: vec![MetaNodeId(1), MetaNodeId(2), MetaNodeId(3)],
+        learners: Vec::new(),
+        joint_outgoing: None,
+    };
+    storage
+        .append(&[MetaLogEntry {
+            term: 4,
+            index: 1,
+            payload: MetaLogPayload::Membership(membership),
+        }])
+        .unwrap();
+    storage
+        .save_hard_state(HardState {
+            term: 5,
+            voted_for: Some(MetaNodeId(2)),
+            vote_committed: true,
+        })
+        .unwrap();
+}
+
+const META_CLUSTER: &str = "7e120000-0000-0000-0000-000000000001";
+
+/// The way of `docs/operate/metadata-without-a-leader.md`: a file of each voter,
+/// one comparison, and the command it prints for each voter to use. Only runs
+/// with `--term` leave a record.
+#[test]
+fn a_raise_takes_a_comparison_and_confirm_and_is_recorded() {
+    let trail = tempfile::tempdir().unwrap();
+    let audit_log = trail.path().join("audit.jsonl");
+    let run = |args: &[&str]| {
+        let out = vtopctl(args, Some(&audit_log));
+        (out.status.success(), text(&out.stdout), text(&out.stderr))
+    };
+    let dirs = [1, 2, 3].map(|_| tempfile::tempdir().unwrap());
+    let node = |id: usize| {
+        let dir = dirs[id - 1].path().to_str().unwrap();
+        let args = "--json meta raise-term --cluster-id";
+        let mut args: Vec<String> = args.split(' ').map(str::to_owned).collect();
+        args.extend(
+            [
+                META_CLUSTER,
+                "--node-id",
+                &id.to_string(),
+                "--data-dir",
+                dir,
+            ]
+            .map(str::to_owned),
+        );
+        args
+    };
+    let saved = || std::fs::read(dirs[0].path().join("meta.hardstate")).unwrap();
+    let mut files = Vec::new();
+    for id in [1, 2, 3] {
+        stopped_voter(dirs[id - 1].path());
+        let args = node(id);
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        let (ok, stdout, stderr) = run(&args);
+        assert!(ok, "{stderr}");
+        let file = trail.path().join(format!("node-{id}.json"));
+        std::fs::write(&file, stdout).unwrap();
+        files.push(file.to_str().unwrap().to_owned());
+        let (ok, stdout, stderr) = run(&args[1..]);
+        assert!(ok, "{stderr}");
+        assert!(stdout.contains("term 5, node 2 is the leader"), "{stdout}");
+        assert!(stdout.contains("  term 4  index 1  "), "{stdout}");
+    }
+    let before = saved();
+
+    let [one, two, three] = [&*files[0], &*files[1], &*files[2]];
+    let (ok, stdout, stderr) = run(&["meta", "compare-voters", one, two]);
+    assert!(!ok && stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("no file of node 3"), "{stderr}");
+    assert!(stderr.contains("Raise nothing"), "{stderr}");
+    assert!(!stderr.contains("cannot be repaired"), "{stderr}");
+    // What a step that failed leaves behind says nothing about the group.
+    let empty = trail.path().join("empty.json");
+    std::fs::write(&empty, "").unwrap();
+    for no_file in [empty, trail.path().join("not-there.json")] {
+        let no_file = no_file.to_str().unwrap();
+        let (ok, stdout, stderr) = run(&["meta", "compare-voters", one, two, no_file]);
+        assert!(!ok && stdout.is_empty(), "{stdout}");
+        assert!(stderr.contains("nothing was compared"), "{stderr}");
+        assert!(stderr.contains(no_file), "{stderr}");
+        assert!(!stderr.contains("cannot be repaired"), "{stderr}");
+    }
+    let compare = ["--json", "meta", "compare-voters", one, two, three];
+    let (ok, _, stderr) = run(&compare);
+    assert!(ok, "{stderr}");
+    let (ok, stdout, stderr) = run(&compare[1..]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("voters to use: 1, 2, 3"), "{stdout}");
+    let whose = format!("{three}: node 3, {}", dirs[2].path().display());
+    assert!(stdout.contains(&whose), "{stdout}");
+    let command = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("vtopctl ") && line.contains("--node-id 1 "))
+        .unwrap();
+    let confirmed: Vec<_> = command.split(' ').skip(1).collect();
+
+    // The check of a voter, without a raise. It fails once the voter was started.
+    let of_node_3 = stdout.lines().find(|line| line.contains("--node-id 3 "));
+    let words = of_node_3.unwrap().split(' ');
+    let state_id = words.skip_while(|word| *word != "--state-id").nth(1);
+    let mut check = node(3);
+    check.extend(["--state-id", state_id.unwrap()].map(str::to_owned));
+    let check: Vec<_> = check.iter().map(String::as_str).collect();
+    let (ok, answer, stderr) = run(&check[1..]);
+    assert!(ok, "{stderr}");
+    assert!(answer.contains("nothing was raised"), "{answer}");
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(dirs[2].path().join("meta.lock"))
+        .unwrap();
+    lock.set_modified(std::time::SystemTime::now()).unwrap();
+    let (ok, answer, stderr) = run(&check[1..]);
+    assert!(!ok && answer.is_empty(), "{answer}");
+    assert!(stderr.contains("started since"), "{stderr}");
+    assert!(records(&audit_log).is_empty(), "it only read");
+
+    let (ok, _, stderr) = run(&confirmed[..confirmed.len() - 1]);
+    assert!(!ok && stderr.contains("with --confirm"), "{stderr}");
+    let replaced = |name: &str, value: &'static str| {
+        let mut args = confirmed.clone();
+        let at = args.iter().position(|arg| *arg == name).unwrap();
+        args[at + 1] = value;
+        args
+    };
+    let (ok, _, stderr) = run(&replaced("--term", "5"));
+    assert!(!ok && stderr.contains("has voted in term 5"), "{stderr}");
+    let (ok, _, stderr) = run(&replaced("--state-id", "0"));
+    assert!(!ok && stderr.contains("compare them again"), "{stderr}");
+    assert_eq!(saved(), before, "nothing was written");
+
+    let (ok, stdout, stderr) = run(&confirmed);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("term 6, no vote"), "{stdout}");
+    assert_ne!(saved(), before);
+    let (ok, stdout, stderr) = run(&confirmed);
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("nothing to do"), "{stdout}");
+
+    let file = records(&audit_log);
+    let outcomes: Vec<_> = file.iter().map(|record| &record["outcome"]).collect();
+    let expected = ["refused", "refused", "refused", "success", "success"];
+    assert_eq!(outcomes, expected, "{file:#?}");
+    for record in &file {
+        assert_eq!(record["action"], "meta.raise_term");
+        assert_eq!(record["actor"]["kind"], "os");
+        assert_eq!(record["params"]["node_id"], "1");
+    }
+    let (raised, again) = (&file[3], &file[4]);
+    assert_eq!(raised["params"]["term"], "6");
+    let at = confirmed.iter().position(|arg| *arg == "--state-id");
+    let state_id = confirmed[at.unwrap() + 1];
+    assert_eq!(raised["params"]["state_id"], state_id, "not left out");
+    assert_eq!(raised["params"]["above_the_clock"], "false");
+    assert_eq!(raised["before"]["vote"]["term"], 5);
+    assert_eq!(raised["before"]["vote"]["voted_for"], 2);
+    for record in [raised, again] {
+        assert_eq!(record["after"]["vote"]["term"], 6);
+        assert!(record["after"]["vote"]["voted_for"].is_null());
+    }
+    assert_eq!(again["before"], again["after"]);
+}
+
 /// Review of #705: a config that names a manifest MAC key keys the chain, so
 /// `prune-ledger` needs the key and says why when it is missing; reading the
 /// trail does not need it.

@@ -41,6 +41,17 @@ pub struct HardState {
     pub vote_committed: bool,
 }
 
+impl HardState {
+    /// `term`, and no vote in it.
+    pub fn unvoted(term: u64) -> Self {
+        Self {
+            term,
+            voted_for: None,
+            vote_committed: false,
+        }
+    }
+}
+
 /// Owner of the on-disk hard state file. Keeps the durable value cached and
 /// enforces the raft safety guards on every save.
 pub struct HardStateFile {
