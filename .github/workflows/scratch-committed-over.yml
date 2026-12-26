@@ -1,0 +1,133 @@
+name: what is committed over a range (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/committed-over-*
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  quick:
+    name: clippy, and the tests of both ledgers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services: &id001
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env: &id002
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+    - &id003
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - &id004
+      run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+    - run: cargo fmt --all --check
+    - if: ${{ !cancelled() }}
+      run: bash scripts/check-naming.sh
+    - id: check
+      if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-cli --no-default-features --features postgres --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-state --features postgres,test-support --all-targets --locked -- -D warnings
+    - env: &id005
+        VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+      if: ${{ !cancelled() }}
+      run: 'set -o pipefail
+
+        cargo test -p vtop-state --features postgres,test-support --locked --no-fail-fast 2>&1 | tee ledger.log
+
+        grep -q ''test postgres_backend_passes_battery_and_enforces_invariant_at_db ... ok'' ledger.log
+
+        ! grep -q ''not set; skipping the Postgres backend'' ledger.log
+
+        '
+    - name: time, new and old
+      if: ${{ !cancelled() }}
+      env:
+        VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        CARGO_PROFILE_RELEASE_LTO: 'off'
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      run: 'set -euo pipefail
+
+        python3 .github/scratch/measure.py
+
+        lscpu | grep ''Model name''; free -m | head -2
+
+        cargo test --release -p vtop-state --features postgres,test-support --locked --lib --test pg_battery -- --ignored --nocapture measure_ | grep -E ''rows:|test result''
+
+        git checkout -q -- crates
+
+        '
+  whole:
+    name: the whole vtop-cli suite with failpoints and PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal && rustup default stable
+    - if: ${{ !cancelled() }}
+      env:
+        VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+      run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast
+  without:
+    name: without each part of it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services: *id001
+    env: *id002
+    steps:
+    - *id003
+    - *id004
+    - env: *id005
+      run: python3 .github/scratch/without.py
+  workspace:
+    name: the whole workspace, as in CI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+    - run: 'sudo apt-get update
+
+        sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+        '
+    - run: "set -euo pipefail\nfor patch in scripts/live-chaos/history/reintroduce/*.patch; do\n  patch -p1 --batch --forward --dry-run < \"$patch\" > /dev/null || { echo \"$patch no longer applies\"; exit 1; }\ndone\n"
+    - if: ${{ !cancelled() }}
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      run: cargo test --workspace --locked --no-fail-fast
