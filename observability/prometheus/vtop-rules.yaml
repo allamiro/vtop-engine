@@ -58,6 +58,7 @@
 #   topic_not_listed_window      1h       VtopKafkaTopicNotListed
 #   object_rejected_window       1h       VtopRecordedObjectRejected
 #   opened_at_delete_window      15m      VtopFileOpenedAtDelete
+#   not_archived_window          1h       VtopFileNotArchived
 #   manifest_auth_window         15m      VtopManifestAuthenticationFailed
 #   audit_failure_window         1h       VtopAuditWriteFailed
 #   certificate_soon             14d      VtopCertificateEndsSoon (the log warns from the same day)
@@ -580,6 +581,27 @@ groups:
           summary: "{{ $labels.instance }} deleted an archived file that a process had just opened"
           description: "delete_after_commit removed a file at the moment another process opened it. Everything the file held before that is archived. What that process writes to it now is not. The ERROR line names the path. If it says that the file still has another name, the lines stay there: add a pattern for that name. Otherwise they are gone when the process closes the file: find it now (lsof +L1 on Linux lists deleted files that are still open) and copy out what it wrote. Then have the writer keep the file open or stay off it until the quiet period has passed."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfileopenedatdelete"
+
+      # delete_after_commit kept a file because a part of it is not in the
+      # archive as the file holds it. The file source only: no other source
+      # deletes. The file is there, so this is a ticket. It is also the only
+      # sign that the archive can have wrong bytes for that file. A file whose
+      # times moved is compared before it is counted, so one that was filled
+      # without growing is here too, and `metadata_changed` is not. Not if an
+      # earlier run archived a part of it, and the ledger and the store do not
+      # say that all of that is there: it is then not compared, and counted as
+      # `archive_unknown` or `archive_missing`. Not primed.
+      - alert: VtopFileNotArchived
+        expr: |
+          increase(vtop_file_delete_decisions_total{outcome="not_archived"}[1h]) > 0
+          or
+          (vtop_file_delete_decisions_total{outcome="not_archived"} > 0 unless vtop_file_delete_decisions_total{outcome="not_archived"} offset 1h)
+        labels:
+          severity: ticket
+        annotations:
+          summary: "{{ $labels.instance }} kept a file that is not archived as it is"
+          description: "delete_after_commit did not delete a file, because a part of it is not in the archive, or not as the file holds it now. Either a failed range of it was given up, or it was written to after the engine had read that part, and the archive has NUL bytes or older bytes there. Nothing is lost while the file is there. A WARN line with `not deleting` or `was not deleted` names the path and says which it is. The alert ends after an hour, and the file still has to be dealt with. Do not remove the file by hand before all of it is archived."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfilenotarchived"
 
       # Recovery re-checked a batch that had been verified strongly and could
       # confirm only its size (#664). Only at startup, for a row of any

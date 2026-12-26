@@ -58,26 +58,7 @@ impl FileSource {
         // file would make its delete's lease fail.
         self.expire_rotated();
         self.follow_departures().await;
-        let mut due: Vec<(usize, DeleteJob)> = sources
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| self.due_delete(&s.source_name).map(|job| (i, job)))
-            .collect();
-        Self::lend_once(&mut due);
-        let attempts: Vec<(usize, DeleteAttempt)> = futures::stream::iter(
-            due.into_iter()
-                .map(|(i, job)| async move { (i, job.run_blocking().await) }),
-        )
-        .buffer_unordered(FILE_READ_CONCURRENCY)
-        .collect()
-        .await;
-        // A set, so the filter below stays linear however many go at once.
-        let mut deleted = std::collections::HashSet::new();
-        for (i, attempt) in attempts {
-            if self.settle_delete(&sources[i].source_name, attempt) {
-                deleted.insert(i);
-            }
-        }
+        let deleted = self.delete_due(sources).await;
         self.reached_cut.clear();
         self.holders = None;
         let mut jobs: Vec<(usize, ReadJob)> = sources

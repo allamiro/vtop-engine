@@ -1519,6 +1519,82 @@ tests:
   - eval_time: 40m
     alertname: VtopFileOpenedAtDelete
     exp_alerts: []
+- name: 'VtopFileNotArchived: fires on the first one, when the series first appears, and on a later one of another engine'
+  interval: 1m
+  input_series:
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="not_archived"}
+    values: '_x20 1x160'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-2:9090",outcome="not_archived"}
+    values: '1x70 2x110'
+  alert_rule_test:
+  - eval_time: 19m
+    alertname: VtopFileNotArchived
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-2:9090
+        outcome: not_archived
+      exp_annotations:
+        summary: 'engine-2:9090 kept a file that is not archived as it is'
+        description: 'delete_after_commit did not delete a file, because a part of it is not in the archive, or not as the file holds it now. Either a failed range of it was given up, or it was written to after the engine had read that part, and the archive has NUL bytes or older bytes there. Nothing is lost while the file is there. A WARN line with `not deleting` or `was not deleted` names the path and says which it is. The alert ends after an hour, and the file still has to be dealt with. Do not remove the file by hand before all of it is archived.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfilenotarchived'
+  - eval_time: 65m
+    alertname: VtopFileNotArchived
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        outcome: not_archived
+      exp_annotations:
+        summary: 'engine-1:9090 kept a file that is not archived as it is'
+        description: 'delete_after_commit did not delete a file, because a part of it is not in the archive, or not as the file holds it now. Either a failed range of it was given up, or it was written to after the engine had read that part, and the archive has NUL bytes or older bytes there. Nothing is lost while the file is there. A WARN line with `not deleting` or `was not deleted` names the path and says which it is. The alert ends after an hour, and the file still has to be dealt with. Do not remove the file by hand before all of it is archived.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfilenotarchived'
+  - eval_time: 75m
+    alertname: VtopFileNotArchived
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+        outcome: not_archived
+      exp_annotations:
+        summary: 'engine-1:9090 kept a file that is not archived as it is'
+        description: 'delete_after_commit did not delete a file, because a part of it is not in the archive, or not as the file holds it now. Either a failed range of it was given up, or it was written to after the engine had read that part, and the archive has NUL bytes or older bytes there. Nothing is lost while the file is there. A WARN line with `not deleting` or `was not deleted` names the path and says which it is. The alert ends after an hour, and the file still has to be dealt with. Do not remove the file by hand before all of it is archived.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfilenotarchived'
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-2:9090
+        outcome: not_archived
+      exp_annotations:
+        summary: 'engine-2:9090 kept a file that is not archived as it is'
+        description: 'delete_after_commit did not delete a file, because a part of it is not in the archive, or not as the file holds it now. Either a failed range of it was given up, or it was written to after the engine had read that part, and the archive has NUL bytes or older bytes there. Nothing is lost while the file is there. A WARN line with `not deleting` or `was not deleted` names the path and says which it is. The alert ends after an hour, and the file still has to be dealt with. Do not remove the file by hand before all of it is archived.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopfilenotarchived'
+  - eval_time: 170m
+    alertname: VtopFileNotArchived
+    exp_alerts: []
+- name: 'VtopFileNotArchived: quiet for ordinary deletes and for files kept for another reason'
+  interval: 1m
+  input_series:
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="deleted"}
+    values: '_x5 1+1x100'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="open"}
+    values: '_x5 1+1x100'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="unprovable"}
+    values: '_x5 1+1x100'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="archive_missing"}
+    values: '_x5 1+1x100'
+  - series: vtop_file_delete_decisions_total{job="vtop-engine",instance="engine-1:9090",outcome="opened_at_unlink"}
+    values: '_x5 1+1x100'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopFileNotArchived
+    exp_alerts: []
+  - eval_time: 90m
+    alertname: VtopFileNotArchived
+    exp_alerts: []
 - name: 'VtopRecoverySizeOnly: fires on the value, which stands still, until a restart that finds none'
   interval: 1m
   input_series:

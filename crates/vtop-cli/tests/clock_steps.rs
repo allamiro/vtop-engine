@@ -482,6 +482,14 @@ impl Lab {
             .await;
     }
 
+    /// The pages gone from every row, and the digest left: without that no file
+    /// is deleted.
+    async fn without_pages(&self) {
+        self.ledger
+            .forget(&["content_fingerprint", "tail_fingerprint", "ctime"])
+            .await;
+    }
+
     /// The restart of an earlier release, which resumes at the old content's
     /// end: this one does so with the row written last out of the way.
     async fn restart_as_an_earlier_release(&self) {
@@ -585,6 +593,8 @@ on_each_ledger!(
     spool_with_the_same_first_page,
     spool_rows_without_fingerprints,
     a_file_with_unarchived_lines_is_not_deleted,
+    a_file_with_rows_without_a_digest_is_not_deleted,
+    a_file_filled_after_it_was_read_is_not_deleted,
     pruning_keeps_the_row_written_last,
     kafka_log_truncated_by_an_unclean_election,
     kafka_rows_without_a_topic_id,
@@ -755,7 +765,8 @@ async fn a_file_with_unarchived_lines_is_not_deleted(ledger: LedgerKind) {
     // before the restart.
     lab.copytruncate_and_step(NOTHING_SAME, -HOUR, Some(86_400))
         .await;
-    lab.without_fingerprints().await;
+    // Rows without the digest keep the file whatever is archived: the next case.
+    lab.without_pages().await;
     lab.restart_and_read(Some(0)).await;
     let (outcome, deleted) = (lab.outcome(NOTHING_SAME), !lab.input.exists());
     eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}, source file deleted: {deleted}");
@@ -764,6 +775,73 @@ async fn a_file_with_unarchived_lines_is_not_deleted(ledger: LedgerKind) {
         "the file is archived whole and its quiet period is over"
     );
     assert_eq!(outcome, Outcome::Once, "the source file was deleted");
+}
+
+/// The rows are of a release that recorded no digest of a file's bytes: nothing
+/// shows that the file still holds what was archived, and it is kept.
+async fn a_file_with_rows_without_a_digest_is_not_deleted(ledger: LedgerKind) {
+    for (name, kept) in [("with_digest", false), ("without_digest", true)] {
+        let Some(lab) = Lab::new(ledger, SourceType::File, name).await else {
+            return;
+        };
+        std::fs::write(&lab.input, lines(true, 0..GROWN, NOTHING_SAME)).unwrap();
+        let mut engine = lab.start(Some(86_400)).await;
+        lab.pass(&mut engine).await;
+        drop(engine);
+        if kept {
+            lab.ledger.forget(&["prefix_digest"]).await;
+        }
+        lab.restart_and_read(Some(0)).await;
+        assert_eq!(lab.input.exists(), kept, "{ledger:?} {name}");
+    }
+}
+
+/// A file that is not written from its start to its end: it is read over a part
+/// that is still missing, which reads as NUL bytes. The engine stops, the part
+/// is written, and the file grows. The next engine reads what is new and has
+/// all of the file's length archived. It does not delete the file, whose missing
+/// part is in no object, and neither does the one after it. What its message
+/// says to do archives that part.
+async fn a_file_filled_after_it_was_read_is_not_deleted(ledger: LedgerKind) {
+    use std::os::unix::fs::FileExt;
+    let Some(lab) = Lab::new(ledger, SourceType::File, "filled_later").await else {
+        return;
+    };
+    let text = |range| lines(true, range, NOTHING_SAME);
+    let write = |from: usize, to: usize| {
+        let mut options = std::fs::OpenOptions::new();
+        let file = options.create(true).truncate(false).write(true);
+        let file = file.open(&lab.input).unwrap();
+        file.write_all_at(text(from..to).as_bytes(), (from * LINE) as u64)
+            .unwrap();
+    };
+    write(0, OLD);
+    write(3 * OLD, 5 * OLD);
+    let mut engine = lab.start(Some(86_400)).await;
+    lab.pass(&mut engine).await;
+    drop(engine);
+    write(OLD, 3 * OLD);
+    write(5 * OLD, 6 * OLD);
+    let missing = Outcome::Skipped {
+        count: GROWN - OLD,
+        first: OLD,
+        last: GROWN - 1,
+    };
+    for restart in 1..=2 {
+        lab.restart_and_read(Some(0)).await;
+        assert_eq!(lab.outcome(NOTHING_SAME), missing, "the control");
+        let now = std::fs::read_to_string(&lab.input).ok();
+        assert!(
+            now.as_deref() == Some(text(0..6 * OLD).as_str()),
+            "{ledger:?}, restart {restart}: the only copy of {missing:?} is gone"
+        );
+    }
+    let copy = lab.dir.path().join("app.log.again");
+    std::fs::copy(&lab.input, &copy).unwrap();
+    std::fs::remove_file(&lab.input).unwrap();
+    lab.restart_and_read(Some(0)).await;
+    assert_eq!(lab.outcome(NOTHING_SAME), Outcome::Twice(OLD));
+    assert!(!copy.exists(), "the copy holds what was archived");
 }
 
 /// History pruning keeps the row the restart resumes from. Ranked by a clock
@@ -1185,7 +1263,9 @@ async fn rows_an_earlier_release_misordered(ledger: LedgerKind) {
         };
         lab.copytruncate_and_step(same, -HOUR, delete.then_some(86_400))
             .await;
-        if rows == Rows::NoFingerprints {
+        if delete {
+            lab.without_pages().await;
+        } else if rows == Rows::NoFingerprints {
             lab.without_fingerprints().await;
         }
         lab.ledger.as_v0_12_6_stamped_it().await;
@@ -1212,7 +1292,10 @@ async fn rows_an_earlier_release_misordered(ledger: LedgerKind) {
             !matches!(outcome, Outcome::Skipped { .. }),
             "{name}: {outcome:?}"
         );
-        assert_eq!(!lab.input.exists(), delete, "{name}");
+        // On PostgreSQL the lines are archived from the operator's copy only, so
+        // the file does not hold what is archived under its name, and is kept.
+        let deleted = delete && matches!(ledger, LedgerKind::Sqlite);
+        assert_eq!(!lab.input.exists(), deleted, "{name}");
         if let LedgerKind::Sqlite = ledger {
             assert_eq!(said, 1, "{name}");
             // The commit after the restart is the newest in both orders.
