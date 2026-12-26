@@ -53,6 +53,7 @@ use vtop_meta::{
 };
 use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest, MAX_REPLICA_EPOCH_STARTS};
 
+mod full_history;
 mod inherited_records;
 
 const SEED: u64 = 0x5eed_0727;
@@ -442,6 +443,12 @@ impl QuorumProbe for Plane {
     fn candidate_history_is_provable(&self) -> bool {
         up(&self.replicas, self.me)
             .is_some_and(|own| !own.epoch_starts().is_empty() || own.local_committed_offset() == 0)
+    }
+
+    fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
+        let own = up(&self.replicas, self.me).ok_or("the replica is down")?;
+        own.adopt_attested_history(fencing_epoch)
+            .map_err(|error| error.to_string())
     }
 
     fn candidate_mark(&self) -> Option<u64> {

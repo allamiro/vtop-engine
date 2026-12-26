@@ -32,6 +32,7 @@ pub mod committed_floor;
 pub mod fencing_epochs;
 pub mod group_commit;
 pub mod inherited;
+pub mod journal_fill;
 pub mod kept_dispute;
 pub mod log_health;
 pub mod memory_budget;
@@ -41,6 +42,7 @@ pub mod retention_stats;
 pub mod server_metrics;
 
 use crate::group_commit::{GroupCommitConfig, GroupCommitCoordinator, GroupStage, QueuedProduce};
+use crate::journal_fill::JournalFill;
 use crate::log_health::{LogFailing, LogHealth, LogRead, LogRole};
 use crate::memory_budget::{reject_message, BudgetReservation, ConnectionBudget};
 use crate::produce_phases::ProducePhase;
@@ -233,6 +235,8 @@ pub struct ProducerEpochJournal {
     refused: Option<RefusedWrite>,
     /// `refused`, for a reader that must not wait for the journal's lock.
     refusing: Arc<AtomicBool>,
+    /// How many entries the file has, for such a reader.
+    entries: Arc<AtomicU64>,
     /// Only for files on the real filesystem, where a path names one file.
     handle: Option<Arc<EpochJournalHandle>>,
     /// Bytes of an unfinished last write this open cut off: a partial entry,
@@ -493,6 +497,7 @@ impl ProducerEpochJournal {
             unconfirmed: last.filter(|_| !whole),
             refused: None,
             refusing: Arc::new(AtomicBool::new(false)),
+            entries: Arc::new(AtomicU64::new(entries)),
             handle: None,
             dropped_torn_bytes,
         };
@@ -570,6 +575,11 @@ impl ProducerEpochJournal {
     /// Whether the disk refuses new epochs, as a flag the reader keeps.
     pub(crate) fn refusing(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.refusing)
+    }
+
+    /// How many entries the journal has, as a count the reader keeps.
+    pub(crate) fn entries(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.entries)
     }
 
     /// Try the disk again after it refused an epoch, without a new one. Only
@@ -651,6 +661,7 @@ impl ProducerEpochJournal {
 
     /// Take an epoch whose entry is on disk as the producer's current one.
     fn hold(&mut self, producer_id: Uuid, epoch: u64) {
+        self.entries.fetch_add(1, Ordering::SeqCst);
         if let Some(previous) = self.current.insert(producer_id, epoch) {
             self.superseded
                 .entry(producer_id)
@@ -1471,6 +1482,8 @@ pub struct LocalBroker {
     memory: Arc<MemoryBudgetPool>,
     /// Whether the log can be written and read.
     log_health: LogHealth,
+    /// Counted by the producer epoch journal, read without its lock.
+    producer_epoch_entries: Arc<AtomicU64>,
     state: Mutex<BrokerState>,
 }
 
@@ -1609,6 +1622,7 @@ impl LocalBroker {
             memory: MemoryBudgetPool::new(MemoryBudgetConfig::default())
                 .expect("default memory budget config is valid"),
             log_health: LogHealth::new(LogRole::Leader, producer_epochs.refusing()),
+            producer_epoch_entries: producer_epochs.entries(),
             state: Mutex::new(BrokerState {
                 segment,
                 producer_epochs,
@@ -2139,6 +2153,15 @@ impl LocalBroker {
             self.log_health
                 .note_read(&self.replica_name(), read, &fetched);
         }
+    }
+
+    /// How full this replica's epoch history and producer epoch journal are.
+    /// Exported as `vtop_broker_journal_fill_ratio`. Never blocks.
+    pub fn journal_fill(&self) -> JournalFill {
+        JournalFill::of(
+            self.fencing_epoch_history_broken.entries(),
+            self.producer_epoch_entries.load(Ordering::SeqCst),
+        )
     }
 
     /// The operator message the break was reported with, if it is broken.
