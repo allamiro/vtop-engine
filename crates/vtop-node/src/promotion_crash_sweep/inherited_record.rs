@@ -26,6 +26,7 @@ use crate::rivals::{rivals, CountedSet, GrantHistory};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use vtop_broker::inherited::FencedHistory;
+use vtop_broker::lease_term::LeaseTerm;
 use vtop_broker::replication::network::{CatchUpRead, LeaderLineage};
 use vtop_broker::replication::{ReplicaQuorumResult, ReplicaSet};
 use vtop_broker::LocalBroker;
@@ -336,6 +337,7 @@ impl World {
             if node != candidate {
                 follower.adopt_fencing_epoch(epoch);
             }
+            self.metas[node].observe_term(epoch, LeaseTerm::NeverLapses);
             self.metas[node].set(epoch);
             self.step();
         }
@@ -443,6 +445,10 @@ impl World {
             leader
                 .publisher
                 .promote(epoch, Some(committed_offset), &rivals);
+            // The renewal. A node that was restarted since the grant has
+            // forgotten its term, and refuses until it is told again: the lease
+            // agent renews in the round in which it promotes.
+            self.metas[candidate].observe_term(epoch, LeaseTerm::NeverLapses);
         } else if !self.disks[candidate].has_crashed() {
             self.violations.push(Violation::Liveness(format!(
                 "node {candidate} could not open its broker"

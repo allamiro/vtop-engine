@@ -47,6 +47,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::inherited::Rival;
+use vtop_broker::lease_term::LeaseTerm;
 use vtop_broker::replication::{beside_the_runtime, InProcessFollower};
 use vtop_meta::AdminClient;
 use vtop_observe::ReadinessGate;
@@ -94,6 +95,10 @@ impl LeasePublisher for FollowerLeasePublisher {
             .meta_fencing_epoch()
             .observe_holder(fencing_epoch, holder);
     }
+
+    /// Nothing to keep: a follower goes by its leader's epoch. A deadline of its
+    /// own would only cost the leader acknowledgements.
+    fn observe_term(&self, _: u64, _: LeaseTerm) {}
 
     fn suspend(&self, fencing_epoch: u64) {
         // NOT `clear_lease`: that records the epoch in `released_through`,

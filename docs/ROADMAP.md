@@ -2707,6 +2707,25 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
 
 ---
 
+- **A leader stops by itself when its lease was not renewed in time (#727).** Only
+  the lease agent looked at the clock, and only between two requests to metadata.
+  While it stood still, or waited for metadata, the leader went on serving after
+  another node could have the range. The leader now looks at the clock itself, for
+  every request, and refuses from 13 s after the last lease request that was granted,
+  with the default lease of 15 s. If the renewal still comes through, it goes on at
+  the same epoch ([Cluster
+  plane](deploy/cluster-plane.md#when-a-lease-is-not-renewed-in-time)). New metric:
+  `vtop_broker_requests_refused_past_lease_deadline_total{topic,range}`.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **Order.** None, and versions can be mixed. A data node of an earlier release
+    has no such limit, so it holds for a range once all of its data nodes are new.
+  - **A range can pause for a few seconds where it did not before**: when one
+    renewal is lost and the next one takes more than about a second. Kafka clients
+    try again by themselves. A native client has to treat `Fenced` with
+    `retryable` set as an error to repeat.
+  - No config key, stored format or wire frame changes.
+
 ## Versioning
 
 0.x. Minor versions may break compatibility. A release is published as a full

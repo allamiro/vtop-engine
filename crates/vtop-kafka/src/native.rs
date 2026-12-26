@@ -570,13 +570,20 @@ impl NativeBridge {
                         first_sequence += count;
                         continue;
                     }
-                    tracing::warn!(
-                        code = ?error.code,
-                        message = %error.message,
-                        which,
-                        sequenced = sequenced.is_some(),
-                        "native produce refused"
-                    );
+                    if error.code == NativeCode::Fenced {
+                        // The gateway answers NOT_LEADER_OR_FOLLOWER, and
+                        // counts and says that itself. A client tries again at
+                        // once, for as long as the lease is not renewed.
+                        tracing::debug!(message = %error.message, which, "native produce fenced");
+                    } else {
+                        tracing::warn!(
+                            code = ?error.code,
+                            message = %error.message,
+                            which,
+                            sequenced = sequenced.is_some(),
+                            "native produce refused"
+                        );
+                    }
                     return Err(ChunkFailure {
                         code,
                         first_missing: first_sequence,
@@ -737,14 +744,18 @@ impl NativeBridge {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .blocks(producer_id, first_sequence);
         if let Some(missing) = blocked {
-            tracing::warn!(
-                producer_id = sequenced.producer_id,
-                producer_epoch = sequenced.producer_epoch,
-                first_sequence = sequenced.first_sequence,
-                missing,
-                "native produce held: an earlier set of this producer failed part-way at \
-                 sequence {missing}; sets past it are told to retry until its retry lands"
-            );
+            // While the lease is not renewed, no retry can land, and each one
+            // of the client brings its later sets along.
+            if self.broker.published_lease().1 {
+                tracing::warn!(
+                    producer_id = sequenced.producer_id,
+                    producer_epoch = sequenced.producer_epoch,
+                    first_sequence = sequenced.first_sequence,
+                    missing,
+                    "native produce held: an earlier set of this producer failed part-way at \
+                     sequence {missing}; sets past it are told to retry until its retry lands"
+                );
+            }
             drop(turn);
             self.release_serial(producer_id, &entry);
             return Err(ErrorCode::RequestTimedOut);
@@ -1157,6 +1168,51 @@ mod tests {
 
     fn bridge(broker: Arc<LocalBroker>) -> NativeBridge {
         NativeBridge::new(broker, config(Durability::LocalFsync)).unwrap()
+    }
+
+    /// While the lease is not renewed, a client brings the same sets again and
+    /// again. That writes no line for each. Once it is renewed, a set that still
+    /// waits for an earlier one is worth a line.
+    #[test]
+    fn a_pause_does_not_write_a_line_for_each_try_of_a_producer() {
+        use crate::gateway::tests::logged;
+        use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
+        let (_dir, broker) = broker();
+        let asked_for_the_lease = |seconds_ago: i64| {
+            let mut made = Moment::now();
+            made.wall_ms -= seconds_ago * 1_000;
+            let expiry = LeaseExpiry::of_request(made, std::time::Duration::from_secs(15));
+            let view = broker.meta_fencing_epoch();
+            view.observe_term(broker.held_fencing_epoch(), LeaseTerm::Until(expiry));
+        };
+        let bridge = bridge(Arc::clone(&broker));
+        let produce = |first_sequence| {
+            let who = Sequenced {
+                producer_id: 7,
+                producer_epoch: 0,
+                first_sequence,
+            };
+            let set = batch(&[("record", None)]);
+            bridge.produce("events", &[set], Some(who)).map(|_| ())
+        };
+        let warnings = |lines: Vec<String>| {
+            let warnings = lines.into_iter().filter(|line| line.starts_with("WARN"));
+            warnings.collect::<Vec<_>>()
+        };
+        asked_for_the_lease(14);
+        let ((), lines) = logged(|| {
+            for _ in 0..3 {
+                assert_eq!(produce(0), Err(ErrorCode::NotLeaderOrFollower));
+                assert_eq!(produce(1), Err(ErrorCode::RequestTimedOut));
+            }
+        });
+        assert_eq!(warnings(lines), Vec::<String>::new());
+
+        asked_for_the_lease(0);
+        let ((), lines) = logged(|| assert_eq!(produce(1), Err(ErrorCode::RequestTimedOut)));
+        let lines = warnings(lines);
+        assert!(lines.len() == 1 && lines[0].contains("held"), "{lines:?}");
+        assert_eq!((produce(0), produce(1)), (Ok(()), Ok(())));
     }
 
     /// A promoted node whose boundary marker still awaits its quorum serves
