@@ -1,13 +1,13 @@
 """One backlog that never ends: who is served, how long does the one that waits
 longest wait, and is every record in the archive once? The lines are in the design
 page, fixed before the run."""
-import argparse, datetime, json, os, random, re, shutil, sqlite3, statistics, string, subprocess, time, zstandard
+import argparse, datetime, json, os, random, re, shutil, sqlite3, statistics, string, subprocess, sys, time, zstandard
 from confluent_kafka import Producer
 from confluent_kafka.admin import AdminClient, NewPartitions, NewTopic
 a = argparse.ArgumentParser()
 a.add_argument("--name"); a.add_argument("--engine"); a.add_argument("--kind", choices=["topics", "one-topic", "busy-quiet", "two-busy", "inflow", "faults", "many-one", "many-all", "once"])
 a.add_argument("--answer-mib", type=int); a.add_argument("--no-stall-check", action="store_true"); a.add_argument("--most", type=int, default=900)
-a.add_argument("--client", default=""); a.add_argument("--delay-ms", type=int, default=0); a.add_argument("--memory-mib", type=int, default=8000)
+a.add_argument("--client", default=""); a.add_argument("--delay-ms", type=int, default=0); a.add_argument("--memory-mib", type=int, default=8000); a.add_argument("--wire", action="store_true")
 a = a.parse_args()
 N, AGE, KEEP, RECORD, STORE_MS, LEAST, MOST, READ_BY = 60, 30, 32 * 1024, 1024, 500, 330, a.most, 300
 if a.kind == "topics":
@@ -132,6 +132,7 @@ more = ["-E", "VTOP_SCRATCH_NO_STALL=1"] if a.no_stall_check else []
 subprocess.run(["sudo", "systemd-run", f"--unit={unit}", "--slice=system.slice", f"--uid={os.getuid()}", "-p", f"MemoryMax={a.memory_mib}M", "-p", "MemorySwapMax=0", "-p", "CPUAccounting=yes",
   "-p", f"StandardOutput=file:{root}/engine.log", "-p", f"StandardError=file:{root}/engine.log", *[x for k, v in env.items() for x in ("-E", f"{k}={v}")], *more, a.engine, "run", "--config", f"{root}/config.yaml"], check=True)
 began = time.time(); hwm = 0; result = "ran to its end"; archived = {}
+wire = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "wire.py"), a.name, "60", "20"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) if a.wire else None
 show = lambda prop: subprocess.run(["systemctl", "show", "-p", prop, "--value", unit], capture_output=True, text=True).stdout.strip()
 when = lambda s: datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
 def ledger():
@@ -229,6 +230,7 @@ for i, rate_ in enumerate(STEPS if small else []):
     print(f"  INFLOW {rate_} MiB/s: {'FALLS BEHIND' if last - half > 10 else 'keeps up'}; oldest unread record {half:.0f} s old in the middle, {last:.0f} s at the end; {behind:.0f} MiB unread at the end")
 ok = check()
 print("  first 300 turns: " + " ".join(map(str, order[:300])))
+if wire: print(wire.communicate()[0])
 print("  last 200 turns: " + " ".join(map(str, order[-200:])))
 for p in quiet:
     done = {}

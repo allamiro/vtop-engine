@@ -21,26 +21,19 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - name: "one busy partition of 1,000, 50 ms away"
+          - name: "one busy partition of 1,000, 50 ms away, on the wire"
             cases: |
-              d1-main main many-one --delay-ms 50
-              d1-q1w100 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
-              d1-q2w100 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
-              d1-q1w10 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=10 --delay-ms 50
-              d2-main main many-one --delay-ms 50
-              d2-q1w100 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
-              d2-q2w100 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
-              d2-q1w10 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=10 --delay-ms 50
-              d3-main main many-one --delay-ms 50
-              d3-q1w100 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
-              d3-q2w100 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
-              d3-q1w10 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=10 --delay-ms 50
+              w-main main many-one --delay-ms 50 --wire
+              w-q1w100 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire
+              w-q1w10 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=10 --delay-ms 50 --wire
+              w-q2w100 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire
+              w-q8w100 queues many-one --client queued.max.messages.kbytes=8192,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tcpdump cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
       - name: both engines, with the same probe
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
@@ -77,5 +70,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
-          name: queues-delay
+          name: queues-wire
           path: /tmp/figures
