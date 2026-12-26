@@ -1,0 +1,170 @@
+# Temporary, for this branch only. Never part of a pull request.
+name: scratch archive suite
+on:
+  push:
+    branches: [scratch/pj-archive-suite]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-pj-archive-suite
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+defaults:
+  run:
+    shell: bash
+jobs:
+  lint:
+    name: fmt and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: The scripts' own tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest discover -s scripts/tests -p 'test_archive_suite.py' -v
+      - name: Install system dependencies
+        if: ${{ !cancelled() }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config bats
+      - name: The checks of a downloaded release
+        if: ${{ !cancelled() }}
+        run: bats scripts/tests/fetch-release.bats
+      # Restored only: this branch stores no cache.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !cancelled() }}
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Clippy, as the archives are built
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p vtop-cli -p vtop-node --all-targets -- -D warnings
+      - name: Clippy, with the features two of the changed tests need
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p vtop-cli --all-targets --features postgres,failpoints -- -D warnings
+
+  tests:
+    name: the changed tests, source build and override
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config zstd
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - name: Build the test programs
+        id: build
+        run: |
+          python3 scripts/archive-suite.py targets --os linux > "$RUNNER_TEMP/targets"
+          cat "$RUNNER_TEMP/targets"
+          mapfile -t tests < "$RUNNER_TEMP/targets"
+          cargo test --no-run --locked -p vtop-cli -p vtop-node "${tests[@]}"
+      - name: The tests on the source build, no override
+        run: |
+          mapfile -t tests < "$RUNNER_TEMP/targets"
+          cargo test --no-fail-fast --locked -p vtop-cli -p vtop-node "${tests[@]}"
+      - name: No PostgreSQL case is in this build
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cargo test --locked -p vtop-cli -p vtop-node --test renamed_unlisted -- --list | tee "$RUNNER_TEMP/list"
+          grep -q '^sqlite::' "$RUNNER_TEMP/list"
+          [ "$(grep -c '^postgres::' "$RUNNER_TEMP/list")" = 0 ]
+      - name: Build a release-like directory
+        id: release
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          cargo build --release --locked --bin vtopctl --bin vtop-node
+          mkdir "$RUNNER_TEMP/archive"
+          cp target/release/vtopctl target/release/vtop-node "$RUNNER_TEMP/archive/"
+          sha256sum "$RUNNER_TEMP"/archive/* target/debug/vtopctl target/debug/vtop-node
+      - name: Collect the test programs and set the traps
+        id: collect
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        run: |
+          mapfile -t tests < "$RUNNER_TEMP/targets"
+          mkdir "$RUNNER_TEMP/out"
+          cargo test --no-run --locked --message-format=json -p vtop-cli -p vtop-node "${tests[@]}" \
+            > "$RUNNER_TEMP/messages.json"
+          python3 scripts/archive-suite.py collect --os linux --messages "$RUNNER_TEMP/messages.json" \
+            --out target/archive-suite --trap-log "$RUNNER_TEMP/out/source-build-used"
+          cat target/archive-suite/traps
+      - name: The tests on the release-like binaries, trap and log on
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        run: scripts/archive-suite-run.sh "$PWD/target/archive-suite" "$RUNNER_TEMP/archive" "$RUNNER_TEMP/out"
+      - name: The guards fire when a real test starts the source build
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+        run: |
+          suite="$PWD/target/archive-suite"
+          trapped="$RUNNER_TEMP/out/source-build-used"
+          rm -f "$trapped"
+          status=0
+          (cd crates/vtop-cli && "$suite/bin/validate_strict") > "$RUNNER_TEMP/trapped.log" 2>&1 || status=$?
+          echo "without the override the program ended with $status"
+          [ "$status" -ne 0 ] && [ -s "$trapped" ]
+          head -n 3 "$trapped"
+          status=0
+          (cd crates/vtop-cli && VTOP_TEST_BIN_DIR="$PWD/../../target/debug" "$suite/bin/validate_strict") \
+            > "$RUNNER_TEMP/named.log" 2>&1 || status=$?
+          [ "$status" -ne 0 ]
+          grep -m 1 'names the source build, not a release archive' "$RUNNER_TEMP/named.log"
+
+  postgres:
+    name: renamed_unlisted with the postgres feature
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U vtop"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      # As postgres-matrix.yml runs it: both ledgers, five cases each.
+      - name: Both ledgers
+        run: |
+          cargo test --locked -p vtop-cli --no-default-features --features postgres,failpoints \
+            --test renamed_unlisted 2>&1 | tee renamed.log
+          grep -q 'test result: ok. 10 passed' renamed.log
+          ! grep -q 'not set; skipping' renamed.log
