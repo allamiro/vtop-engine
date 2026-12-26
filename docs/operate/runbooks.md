@@ -132,12 +132,16 @@ such as a deployment scaled to zero, has no `up` series. The rule names the job
 
 **What it means.** The engine answers scrapes, at least some of the time, but it
 has finished no pass over its sources for over 30 minutes and has committed
-nothing. There are two usual reasons:
+nothing. There are three usual reasons:
 
 - one source blocks the pass. Sources are visited one after another, and a read
   from a hard-mounted network file system whose server is gone waits without a
   limit. Every other source then waits too, Kafka included;
-- the process ends and starts again before its first pass is finished.
+- the process ends and starts again before its first pass is finished;
+- whatever takes the engine's logs has stopped reading them. They go to stderr.
+  If that is a pipe or a socket whose reader is still there but stuck, it fills
+  up, and the engine waits at its next log line. Under systemd it is as a rule a
+  socket to the journal.
 
 **What the engine already did.** Nothing: it is waiting, or not running long
 enough. `/healthz` can still answer.
@@ -148,11 +152,19 @@ enough. `/healthz` can still answer.
 - How often the process has started, and its last ERROR line.
 - A start on a large ledger: recovery is still reading if the log has no ERROR
   line and the process uses CPU or disk.
+- The newest log line. If it is as old as the last pass and the mounts answer,
+  look at what takes the logs. `ls -l /proc/PID/fd/2` shows where they go:
+  `pipe:`, `socket:` or a file. As root, `grep . /proc/PID/task/*/wchan` names
+  what each thread waits for. With the reader stuck, one of them shows
+  `anon_pipe_write` for a pipe or `sock_alloc_send_pskb` for a socket. These are
+  the names on Linux 7.0; another version can have others.
 
-**What to do.** Bring the mount back; the engine goes on by itself. If it cannot
-come back, take its path out of the configuration and restart. A process that
-waits for a hard mount does not react to a normal stop and has to be killed,
-which loses nothing: what was not committed is read again.
+**What to do.** Bring the mount back, or get the reader of the logs going again;
+the engine goes on by itself. If the mount cannot come back, take its path out of
+the configuration and restart. If the logs need a new pipe or socket, restart too. A process
+that waits for a hard mount does not react to a normal stop, and one that waits for
+its logs may not. It then has to be killed, which loses nothing: what was not
+committed is read again.
 
 **When it is safe to ignore.** While one start works through a large ledger, or
 one pass through a backlog that has not committed its first batch yet.

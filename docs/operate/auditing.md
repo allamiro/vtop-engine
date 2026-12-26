@@ -298,7 +298,12 @@ above unless `--log-level` says otherwise, and audit records always.
   what was asked.
 * **Anywhere else** (a cluster client, a node, a scrub): the record is in the
   log stream, the file failure is logged at ERROR and counted, and the
-  command or node goes on.
+  command or node goes on. If the log stream cannot be written either, for
+  example to a stderr on the same full disk, the record is in neither, and the
+  ERROR line is lost with it. A running engine or node still counts the failed
+  file. `vtopctl meta`, `node`, `tier` and `scrub` serve no metrics: nothing
+  tells you then that the record is missing, and the exit status is that of the
+  command. Keep the audit file and the log on different disks.
 
 Every failure is counted on `vtop_audit_write_failures_total{sink}`. On a
 metadata node `sink="log"` counts a record that could not be built at all. The

@@ -217,8 +217,8 @@ fn config(dir: &Path) -> std::path::PathBuf {
     path
 }
 
-/// Run `vtopctl` with only the given OTel variables set.
-async fn vtopctl(args: &[&str], config: &Path, vars: &[(&str, &str)]) -> (Output, Duration) {
+/// `vtopctl` with only the given OTel variables set.
+fn command(args: &[&str], config: &Path, vars: &[(&str, &str)]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_vtopctl"));
     command.args(args).arg("--config").arg(config);
     for (name, _) in std::env::vars() {
@@ -227,6 +227,12 @@ async fn vtopctl(args: &[&str], config: &Path, vars: &[(&str, &str)]) -> (Output
         }
     }
     command.envs(vars.iter().copied());
+    command
+}
+
+/// Run [`command`].
+async fn vtopctl(args: &[&str], config: &Path, vars: &[(&str, &str)]) -> (Output, Duration) {
+    let mut command = command(args, config, vars);
     let started = Instant::now();
     let output = tokio::time::timeout(Duration::from_secs(60), command.output())
         .await
@@ -246,6 +252,38 @@ async fn received(requests: &mut mpsc::UnboundedReceiver<Received>) -> Vec<Recei
         all.push(r);
     }
     all
+}
+
+/// A run that can write neither to stdout nor to stderr still sends its last
+/// spans, and its exit status is that of an error, not of a panic.
+#[tokio::test]
+async fn spans_are_sent_when_the_output_cannot_be_written() {
+    let (base, mut requests) = collector(Collector::Answers).await;
+    let dir = tempfile::tempdir().unwrap();
+    let vars = [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", base.as_str()),
+        // Nothing before the way out.
+        ("OTEL_BSP_SCHEDULE_DELAY", "60000"),
+    ];
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut run = command(
+        &["process-once", "--source", "file"],
+        &config(dir.path()),
+        &vars,
+    );
+    run.stdout(writer.try_clone().unwrap()).stderr(writer);
+    let status = tokio::time::timeout(Duration::from_secs(60), run.status())
+        .await
+        .expect("vtopctl did not exit within 60 s")
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let all = received(&mut requests).await;
+    let traces: Vec<_> = all
+        .iter()
+        .filter(|r| r.line == "POST /v1/traces HTTP/1.1")
+        .collect();
+    assert_eq!(batch_traces(&traces).len(), 2, "{} requests", all.len());
 }
 
 #[tokio::test]
