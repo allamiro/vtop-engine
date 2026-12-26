@@ -12,33 +12,64 @@ env:
   CARGO_INCREMENTAL: 0
   RUST_BACKTRACE: 0
 jobs:
-  compile:
-    name: it compiles, the tests of the Kafka source, and three short cases
+  measure:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - name: "a small topic and a quiet one beside a backlog"
+            cases: |
+              i1-main main inflow
+              i1-queues queues inflow --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
+              i2-main main inflow
+              i2-queues queues inflow --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
+              i3-main main inflow
+              i3-queues queues inflow --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
+              q1-main main busy-quiet --most 330
+              q1-queues queues busy-quiet --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
+              q2-main main busy-quiet --most 330
+              q2-queues queues busy-quiet --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
+              q3-main main busy-quiet --most 330
+              q3-queues queues busy-quiet --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
+          - name: "a backlog in two topics, in one, with faults, and process-once"
+            cases: |
+              u1-main main two-busy --most 330
+              u1-queues queues two-busy --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
+              u2-main main two-busy --most 330
+              u2-queues queues two-busy --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
+              u3-main main two-busy --most 330
+              u3-queues queues two-busy --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
+              o-main main one-topic --most 330
+              f-main main faults
+              p-main main once
+              o-queues queues one-topic --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --most 330
+              f-queues queues faults --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
+              p-queues queues once --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
+          - name: "1,000 partitions"
+            cases: |
+              mone0-main main many-one --delay-ms 0
+              mone0-queues-1m queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 0
+              mone0-queues-64k queues many-one --client queued.max.messages.kbytes=64,fetch.message.max.bytes=65536,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 0
+              mall0-main main many-all --delay-ms 0
+              mall0-queues-1m queues many-all --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 0
+              mall0-queues-64k queues many-all --client queued.max.messages.kbytes=64,fetch.message.max.bytes=65536,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 0
+              mone50-main main many-one --delay-ms 50
+              mone50-queues-1m queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              mone50-queues-64k queues many-one --client queued.max.messages.kbytes=64,fetch.message.max.bytes=65536,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              mall50-main main many-all --delay-ms 50
+              mall50-queues-1m queues many-all --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
+              mall50-queues-64k queues many-all --client queued.max.messages.kbytes=64,fetch.message.max.bytes=65536,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
-      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
-      - id: check
-        run: cargo clippy -p vtop-cli -p vtop-adapters --features vtop-adapters/kafka --all-targets --locked
-      - name: vtop-adapters, with the Kafka source
-        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
-        run: cargo test --locked -p vtop-adapters --features kafka --no-fail-fast
-      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed && bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
-        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
-      - name: the live tests of the Kafka source
-        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
-        run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-fail-fast -- --ignored
-      - name: the Kafka column of the every-source table on SQLite
-        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
-        env:
-          VTOP_TEST_KAFKA: localhost:9092
-        run: cargo test -p vtop-cli --lib --locked -- source_matrix --ignored --nocapture
       - name: both engines, with the same probe
-        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
@@ -54,15 +85,25 @@ jobs:
           done
           ! cmp -s /tmp/main-bin /tmp/queues-bin
           rm -rf /tmp/target
-      - name: three short cases
-        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+      - name: room on the disk, the producer, the broker, the delay
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q confluent-kafka==2.12.2 zstandard==0.25.0
-          C=queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
-          failed=0
-          run() { /tmp/venv/bin/python -u .github/scratch/measure.py "$@" --answer-mib 50 </dev/null || failed=1; }
-          run --name p-main --engine /tmp/main-bin --kind once
-          run --name p-queues --engine /tmp/queues-bin --kind once --client $C
-          run --name f-queues --engine /tmp/queues-bin --kind faults --client $C
+          nproc; free -m; lscpu | grep 'Model name'; df -h / /mnt
+          bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
+          sudo modprobe sch_netem || { sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe sch_netem; }
+      - name: the cases
+        run: |
+          set -o pipefail; failed=0; mkdir -p /tmp/figures
+          while read -r name engine kind more; do
+            [ -n "$name" ] || continue
+            /tmp/venv/bin/python -u .github/scratch/measure.py --name $name --engine /tmp/$engine-bin --kind $kind --answer-mib 50 $more </dev/null 2>&1 | tee -a /tmp/figures/figures.txt || failed=1
+          done <<'CASES'
+          ${{ matrix.cases }}
+          CASES
           exit $failed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: queues-${{ strategy.job-index }}
+          path: /tmp/figures
