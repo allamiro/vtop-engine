@@ -90,6 +90,13 @@ pub trait Bridge: Send + Sync + 'static {
     /// range a fetch offset must fall in to be served rather than refused.
     fn bounds(&self, topic: &str) -> Result<(i64, i64), ErrorCode>;
 
+    /// Whether this backend serves `topic` now, the verdict [`Self::bounds`] gives
+    /// without its offsets, from what is in memory: this must not wait for a disk
+    /// or for another broker. `None` when only `bounds` can tell.
+    fn serves(&self, _topic: &str) -> Option<Result<(), ErrorCode>> {
+        None
+    }
+
     /// The next offset to be assigned, which is what ListOffsets LATEST is.
     fn high_watermark(&self, topic: &str) -> Result<i64, ErrorCode> {
         self.bounds(topic).map(|(_, high_watermark)| high_watermark)
