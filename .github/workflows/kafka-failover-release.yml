@@ -22,10 +22,10 @@ name: kafka failover (release binaries, chart lease)
 #
 # NEVER on every pull request: a release build and ~10 minutes of scenarios a
 # repetition. It runs when dispatched, and on a pull request that changes this
-# file or one of the scenarios it runs. The limits are widened for the 15 s
-# lease, not loosened: CHAOS_KAFKA_FAILOVER_LIMIT_SECONDS is 90 here (the rest
-# of a 15 s lease, a metadata election in the co-located shape, and the
-# client's own refresh), against 60 for the 6 s lease.
+# file, the client it installs or one of the scenarios it runs. The limits are
+# widened for the 15 s lease, not loosened: CHAOS_KAFKA_FAILOVER_LIMIT_SECONDS
+# is 90 here (the rest of a 15 s lease, a metadata election in the co-located
+# shape, and the client's own refresh), against 60 for the 6 s lease.
 on:
   workflow_dispatch:
     inputs:
@@ -36,6 +36,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/kafka-failover-release.yml'
+      - 'scripts/live-chaos/install-kafka-client.sh'
       - 'scripts/live-chaos/scenarios/27-kafka-client-follows-failover.sh'
       - 'scripts/live-chaos/scenarios/28-kafka-jvm-client-failover.sh'
       - 'scripts/live-chaos/scenarios/30-kafka-failover-colocated.sh'
@@ -79,9 +80,7 @@ jobs:
       # librdkafka, the library under every non-JVM Kafka client; the JVM
       # client comes out of the apache/kafka image below.
       - name: Install a stock Kafka client
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq kafkacat
+        run: scripts/live-chaos/install-kafka-client.sh
 
       - name: Build release binaries
         run: |
