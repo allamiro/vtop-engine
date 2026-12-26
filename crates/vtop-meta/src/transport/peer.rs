@@ -950,9 +950,8 @@ mod tests {
     /// question, so the refusal says which.
     #[tokio::test]
     async fn an_unreachable_member_is_not_mistaken_for_an_old_one() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Nothing listens on port 1, and the system never gives it out.
+        let addr = "127.0.0.1:1".parse().unwrap();
         let client = PeerClient::plaintext("localhost", MetaNodeId(2));
         let answer = client
             .version(

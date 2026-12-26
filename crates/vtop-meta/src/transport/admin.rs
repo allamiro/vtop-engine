@@ -4210,10 +4210,8 @@ mod tests {
             .unwrap(),
         })
         .await;
-        let gone = {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap()
-        };
+        // Nothing listens on port 1, and the system never gives it out.
+        let gone = "127.0.0.1:1".parse().unwrap();
         let error = candidates(&[(1, predating), (2, gone)])
             .read_audit_tail(0, 256)
             .await
@@ -4680,10 +4678,8 @@ mod tests {
         let (names_3, names_3_task) = live_handler(&pki, names(3)).await;
         let (also_names_3, also_names_3_task) = live_handler(&pki, names(3)).await;
         let (names_1, names_1_task) = live_handler(&pki, names(1)).await;
-        let closed = {
-            let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            taken.local_addr().unwrap()
-        };
+        // Nothing listens on port 1, and the system never gives it out.
+        let closed = "127.0.0.1:1".parse().unwrap();
         let entry = |node_id: Option<u64>, endpoint| AdminCandidate {
             node_id: node_id.map(MetaNodeId),
             endpoint,
@@ -6091,8 +6087,9 @@ mod tests {
         }
     }
 
-    /// An address that refuses connections for as long as the socket is held:
-    /// it is bound, so nobody else gets the port, and does not listen.
+    /// An address where nobody answers for as long as the socket is held: it is
+    /// bound, so nobody else gets the port, and does not listen. Linux refuses a
+    /// connection to it. On macOS the connection runs into its timeout.
     fn closed_address() -> (SocketAddr, tokio::net::TcpSocket) {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();

@@ -1112,9 +1112,8 @@ mod tests {
         let task = tokio::spawn(async move {
             let _ = server.serve(listener).await;
         });
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
+        // Nothing listens on port 1, and the system never gives it out.
+        let closed_addr = "127.0.0.1:1".parse().unwrap();
 
         let directory = PeerDirectory::new();
         for (id, addr) in [(2, addr), (4, closed_addr)] {
@@ -1192,9 +1191,8 @@ mod tests {
         let task = tokio::spawn(async move {
             let _ = server.serve(listener).await;
         });
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
+        // Nothing listens on port 1, and the system never gives it out.
+        let closed_addr = "127.0.0.1:1".parse().unwrap();
 
         let directory = PeerDirectory::new();
         for (id, addr) in [(2, addr), (3, closed_addr)] {

@@ -448,10 +448,9 @@ async fn the_postgres_ssl_request_is_answered_and_stepped_over() {
 /// hanging or reporting a group.
 #[tokio::test]
 async fn a_sniffer_in_front_of_nothing_says_so() {
-    let closed = {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        listener.local_addr().unwrap()
-    };
+    // Not a port that was bound and released: the system can give it to the
+    // sniffer, or to the server of another test. It never gives out port 1.
+    let closed = "127.0.0.1:1".parse().unwrap();
     let sniffer = GroupSniffer::start(closed, Preamble::None).await.unwrap();
     let _client = TcpStream::connect(sniffer.local_addr()).await.unwrap();
     let sniffed = sniffer.next(WAIT).await.expect("a report");
