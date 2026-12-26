@@ -606,9 +606,11 @@ groups:
               # follower has dropped; the group fetches from the leader. Serving
               # means the lease AND a published boundary: a leaseholder whose
               # boundary is still pending refuses fetches, so nobody can be told
-              # OffsetOutOfRange yet.
+              # OffsetOutOfRange yet. A lease that is renewed a few seconds late
+              # reads 0 for a scrape and must not start the wait again: the last
+              # holder counts for 3 minutes more while no replica leads.
               expr: >-
-                max by (topic, range) (vtop_broker_log_start_offset * on (instance, topic, range) group_left () ((vtop_broker_lease_active == 1) unless on (instance, topic, range) (vtop_broker_boundary_pending == 1))) - on (topic, range) group_right max by (topic, range, group) (vtop_meta_group_cursor_offset)
+                max by (topic, range) (vtop_broker_log_start_offset * on (instance, topic, range) group_left () (((vtop_broker_lease_active == 1) or ((max_over_time(vtop_broker_lease_active[3m]) == 1) unless on (topic, range) (vtop_broker_lease_active == 1))) unless on (instance, topic, range) (vtop_broker_boundary_pending == 1))) - on (topic, range) group_right max by (topic, range, group) (vtop_meta_group_cursor_offset)
               intervalMs: 1000
               maxDataPoints: 43200
           - refId: C
@@ -672,9 +674,13 @@ groups:
               # fit the reclamation it did as a follower as serving-time
               # movement. After a failover the estimate starts once the new
               # leader has served 30 minutes; the eviction page itself does
-              # not wait.
+              # not wait. A lease that is renewed a few seconds late is no such
+              # gap: as in the rule above, the last holder counts for 3 minutes
+              # more while no replica leads. The `* 1` takes the metric's name
+              # off: only one half of the `or` has it, and count_over_time
+              # refuses two series that differ in nothing else.
               expr: >-
-                ((max by (topic, range, group) (vtop_meta_group_cursor_offset) - on (topic, range) group_left max by (topic, range) (vtop_broker_log_start_offset * on (instance, topic, range) group_left () ((vtop_broker_lease_active == 1) unless on (instance, topic, range) (vtop_broker_boundary_pending == 1)))) / on (topic, range) group_left() (max by (topic, range) (deriv((vtop_broker_log_start_offset * on (instance, topic, range) group_left () ((vtop_broker_lease_active == 1) unless on (instance, topic, range) (vtop_broker_boundary_pending == 1)))[30m:1m]) and on (instance, topic, range) (count_over_time(((vtop_broker_lease_active == 1) unless on (instance, topic, range) (vtop_broker_boundary_pending == 1))[30m:1m]) >= 29)) > 0)) > 0
+                ((max by (topic, range, group) (vtop_meta_group_cursor_offset) - on (topic, range) group_left max by (topic, range) (vtop_broker_log_start_offset * on (instance, topic, range) group_left () (((vtop_broker_lease_active == 1) or ((max_over_time(vtop_broker_lease_active[3m]) == 1) unless on (topic, range) (vtop_broker_lease_active == 1))) unless on (instance, topic, range) (vtop_broker_boundary_pending == 1)))) / on (topic, range) group_left() (max by (topic, range) (deriv((vtop_broker_log_start_offset * on (instance, topic, range) group_left () ((vtop_broker_lease_active == 1) unless on (instance, topic, range) (vtop_broker_boundary_pending == 1)))[30m:1m]) and on (instance, topic, range) (count_over_time(((((vtop_broker_lease_active == 1) or ((max_over_time(vtop_broker_lease_active[3m]) == 1) unless on (topic, range) (vtop_broker_lease_active == 1))) unless on (instance, topic, range) (vtop_broker_boundary_pending == 1)) * 1)[30m:1m]) >= 29)) > 0)) > 0
               intervalMs: 1000
               maxDataPoints: 43200
           - refId: C

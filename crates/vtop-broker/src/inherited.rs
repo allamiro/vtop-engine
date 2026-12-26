@@ -390,7 +390,10 @@ impl LocalBroker {
         );
     }
 
-    /// Where this leader's epoch starts, while its lease is live.
+    /// Where this leader's epoch starts, while its lease is live. Its deadline is
+    /// not asked for here: telling the followers a mark that has moved already
+    /// is right past it too, and under a lease that was only read it is told
+    /// before the first renewal.
     fn live_tenure_start(&self, meta: &MetaLeaseState) -> Option<u64> {
         let held = self.held_fencing_epoch();
         if !meta.lease_active || meta.fencing_epoch != held {
@@ -403,7 +406,8 @@ impl LocalBroker {
     }
 
     /// Try the waiting boundary again. Returns whether it still waits. The
-    /// caller holds the lease view, so the mark moves only under a live lease.
+    /// caller holds the lease view, so the mark moves only under a live lease,
+    /// and not past its deadline.
     pub(crate) fn settle_inherited(&self, meta: &MetaLeaseState) -> bool {
         if !self.inherited_unproven() {
             return false;
@@ -411,7 +415,7 @@ impl LocalBroker {
         let Some(cluster) = self.cluster_committed.as_ref() else {
             return false;
         };
-        if self.live_tenure_start(meta).is_none() {
+        if self.live_tenure_start(meta).is_none() || self.may_acknowledge().is_err() {
             return true;
         }
         let Some(boundary) = self
@@ -458,7 +462,8 @@ impl LocalBroker {
 
     /// Lower [`Self::inherited_unproven`] after a demotion or a suspension.
     /// Does nothing while the lease is live, so a late call about an older
-    /// epoch changes nothing.
+    /// epoch changes nothing. Live also past its deadline: the leader can go on
+    /// at the same epoch, and must still know what it waits for.
     pub fn retire_inherited_wait(&self) {
         let meta = self.meta_fencing_epoch.lock();
         if meta.lease_active && meta.fencing_epoch == self.held_fencing_epoch() {

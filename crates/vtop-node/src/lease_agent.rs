@@ -50,6 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::inherited::{FencedHistory, Rival};
+use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::replication::beside_the_runtime;
 use vtop_broker::LocalBroker;
 use vtop_meta::command::CommandEnvelope;
@@ -198,6 +199,13 @@ pub trait LeasePublisher: Send + Sync {
     /// ([`vtop_broker::MetaFencingEpoch::observe_holder`]). Defaults to
     /// nothing, for a publisher whose node never takes replicated writes.
     fn observe_holder(&self, _fencing_epoch: u64, _holder: Uuid) {}
+    /// How long this node may serve `fencing_epoch`, for a leader that refuses
+    /// by itself once the lease has run out
+    /// ([`vtop_broker::MetaFencingEpoch::observe_term`]). Called at every grant
+    /// and every renewal of this node's own lease, also while it does not serve,
+    /// and never for a lease that was only read. A leader that was not told does
+    /// not serve, so there is no default: a publisher that has no leader says so.
+    fn observe_term(&self, fencing_epoch: u64, term: LeaseTerm);
 }
 
 /// Asks the replica set where its disks actually are.
@@ -1622,6 +1630,13 @@ impl LeasePublisher for BrokerLeasePublisher {
 
     fn suspend(&self, fencing_epoch: u64) {
         beside_the_runtime(|| self.suspend_now(fencing_epoch));
+    }
+
+    /// Not beside the runtime: it does not wait for an append.
+    fn observe_term(&self, fencing_epoch: u64, term: LeaseTerm) {
+        self.broker
+            .meta_fencing_epoch()
+            .observe_term(fencing_epoch, term);
     }
 }
 
@@ -4189,14 +4204,15 @@ pub struct LeaseAgent {
     /// different epoch opens a fresh window rather than inheriting a spent one.
     quorum_miss_hold: Option<QuorumMissHold>,
     /// Local upper bound on how long the current hold may be trusted without
-    /// hearing from metadata, in the same wall-clock the envelope carries.
+    /// hearing from metadata.
     ///
     /// Always at or before the deadline metadata recorded: it is taken from
-    /// the lease view, or computed from a timestamp captured BEFORE the
-    /// renewal/acquisition proposal — the state machine mints its deadline
-    /// later than that. `None` while not held, or held administratively
-    /// (which cannot lapse).
-    held_until_ms: Option<i64>,
+    /// the lease view, or computed from a moment captured BEFORE the
+    /// renewal/acquisition proposal, from whose own time metadata counts.
+    /// `None` while not held, or held administratively (which cannot lapse).
+    held_until: Option<HeldUntil>,
+    /// The lease requests of this process that a read can still answer.
+    unanswered: std::sync::Mutex<UnansweredRequests>,
     /// Where each read's holder is published for the Kafka gateway (#751).
     /// `None` on a node without one.
     holder: Option<tokio::sync::watch::Sender<Option<ObservedHolder>>>,
@@ -4223,9 +4239,86 @@ fn stand_aside_rounds_for(lease: Duration, poll: Duration) -> u32 {
     (lease_ms.saturating_mul(2).div_ceil(poll_ms)).min(u128::from(u32::MAX)) as u32
 }
 
-fn must_demote_locally(state: LeaseState, held_until_ms: Option<i64>, now_ms: i64) -> bool {
+fn must_demote_locally(state: LeaseState, held_until: Option<HeldUntil>, now: Moment) -> bool {
     matches!(state, LeaseState::Held { .. })
-        && held_until_ms.is_some_and(|deadline| now_ms >= deadline)
+        && held_until.is_some_and(|deadline| match deadline {
+            HeldUntil::Read { wall_ms } => now.wall_ms >= wall_ms,
+            HeldUntil::Granted(expiry) => expiry.passed(now),
+        })
+}
+
+/// See [`LeaseAgent::held_until`].
+#[derive(Clone, Copy, Debug)]
+enum HeldUntil {
+    /// As a lease that was only read has it, on the wall clock alone. The
+    /// leader does not serve on the strength of that.
+    Read { wall_ms: i64 },
+    /// As a grant or a renewal of this process has it, on both clocks. The
+    /// wall clock alone would keep a node leader for as long as it was set
+    /// back.
+    Granted(LeaseExpiry),
+}
+
+/// Requests for the lease whose answer this process has not read (#727).
+///
+/// Metadata sets the deadline to the time in the request and the length of the
+/// lease. So a read that shows this node with exactly that deadline is the
+/// answer that was lost, and the lease counts from the moment that request was
+/// made, which is before metadata granted it. When the read was made does not
+/// matter.
+#[derive(Default)]
+struct UnansweredRequests {
+    /// The deadline the last read showed.
+    read: Option<i64>,
+    /// The oldest first.
+    sent: Vec<LeaseRequest>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeaseRequest {
+    /// The epoch it renews, `None` if it asks for a new one.
+    renews: Option<u64>,
+    /// When it was made. Its wall time is the time in the request.
+    made: Moment,
+}
+
+impl UnansweredRequests {
+    /// More than a lease has room for.
+    const KEPT: usize = 16;
+
+    /// `request` is about to be sent. One that would set the deadline metadata
+    /// has already cannot be told from what set it, which takes a wall clock
+    /// that was set back.
+    fn sends(&mut self, request: LeaseRequest, lease_ms: i64) {
+        if self.read == Some(request.made.wall_ms.saturating_add(lease_ms)) {
+            return;
+        }
+        if self.sent.len() == Self::KEPT {
+            self.sent.remove(0);
+        }
+        self.sent.push(request);
+    }
+
+    /// When the request was made that set the deadline `self.read` of this
+    /// node's `epoch`, if it is one of these. Of two with the same time in them
+    /// the first, which is the shorter term. A renewal sets nothing for another
+    /// epoch than its own.
+    fn behind_the_read(&self, epoch: u64, lease_ms: i64) -> Option<Moment> {
+        let read = self.read?;
+        let sets_it = |request: &&LeaseRequest| {
+            request.made.wall_ms.saturating_add(lease_ms) == read
+                && request.renews.is_none_or(|renewed| renewed == epoch)
+        };
+        self.sent.iter().find(sets_it).map(|request| request.made)
+    }
+
+    /// The request made at `made` has its answer. A later read says nothing new
+    /// about it, or about one that was made before it.
+    fn answered(&mut self, made: Moment) {
+        self.sent.retain(|other| {
+            other.made.monotonic > made.monotonic && other.made.wall_ms != made.wall_ms
+        });
+    }
 }
 
 impl LeaseAgent {
@@ -4327,7 +4420,8 @@ impl LeaseAgent {
             observed_rival: None,
             failed_reads: 0,
             unknown_leader: Default::default(),
-            held_until_ms: None,
+            held_until: None,
+            unanswered: Default::default(),
             campaign_hold_off_rounds: 0,
             campaign_backoff: CampaignBackoff::default(),
             campaign_withheld: false,
@@ -4482,7 +4576,7 @@ impl LeaseAgent {
                     self.publish_lost(fencing_epoch);
                 }
                 self.state = LeaseState::NotHeld;
-                self.held_until_ms = None;
+                self.held_until = None;
                 self.campaign_hold_off_rounds = self.stand_aside_rounds();
                 // After the hand-back: a full stderr makes the line wait.
                 tracing::warn!(
@@ -4610,7 +4704,7 @@ impl LeaseAgent {
                     // The lines come last: a write to a full stderr waits for
                     // whoever reads it, for as long as that takes.
                     let mut demoted = None;
-                    if must_demote_locally(self.state, self.held_until_ms, now_ms()) {
+                    if must_demote_locally(self.state, self.held_until, moment()) {
                         if let LeaseState::Held { fencing_epoch } = self.state {
                             // A follower from here on, with short waits of its
                             // own: a holder has none.
@@ -4881,20 +4975,39 @@ impl LeaseAgent {
     /// nothing then: a renewal never moves a deadline back or an epoch
     /// forward, and of two grants for one range generation metadata takes one.
     /// If that is the first, this returns the refusal of the second, and the
-    /// next round reads this node as the holder.
+    /// next round reads this node as the holder, which answers the first
+    /// ([`UnansweredRequests`]).
+    ///
+    /// The answer comes with the moment its request was made. A lease counts
+    /// from there, however late the answer is read.
     async fn propose_lease(
         &self,
         what: &str,
+        renews: Option<u64>,
         request: impl Fn(CommandEnvelope) -> MetadataCommand,
-    ) -> Result<vtop_meta::AdminProposeResponse, String> {
+    ) -> Result<(vtop_meta::AdminProposeResponse, Moment), String> {
+        let lease_ms = lease_ms(self.config.lease_duration);
+        let make = || {
+            let made = moment();
+            let request_sent = LeaseRequest { renews, made };
+            self.unanswered().sends(request_sent, lease_ms);
+            let env = CommandEnvelope {
+                request_id: Uuid::new_v4(),
+                issued_at_ms: made.wall_ms,
+            };
+            (request(env), made)
+        };
         self.bounded(what, async {
             for _ in 0..LEASE_REQUESTS_MADE_AGAIN {
-                match self.admin.propose(request(envelope())).await {
+                let (command, made) = make();
+                match self.admin.propose(command).await {
                     Err(vtop_meta::transport::TransportError::TooLate(_)) => {}
-                    answer => return answer,
+                    answer => return answer.map(|answer| (answer, made)),
                 }
             }
-            self.admin.propose(request(envelope())).await
+            let (command, made) = make();
+            let answer = self.admin.propose(command).await;
+            answer.map(|answer| (answer, made))
         })
         .await
     }
@@ -4972,6 +5085,9 @@ impl LeaseAgent {
             Err(_) => self.failed_reads.saturating_add(1),
         };
         let view = read?;
+        let lease_ms = lease_ms(self.config.lease_duration);
+        let deadline_read = view.lease.as_ref().and_then(|lease| lease.expires_at_ms);
+        self.unanswered().read = deadline_read;
         // Who holds it, whoever that is and before anything below makes the
         // epoch one this node's replica serves (R8). This node's own leases
         // too: it follows again after them, at the same epoch.
@@ -5015,7 +5131,24 @@ impl LeaseAgent {
                 // Trust exactly what metadata reported until the renewal
                 // lands; a renewal that errors out must not slide the local
                 // deadline forward on the strength of a read alone.
-                let confirmed_until = view.lease.as_ref().and_then(|lease| lease.expires_at_ms);
+                let confirmed_until = match (self.state, self.held_until) {
+                    // What this process was granted stands until the next
+                    // grant: a read knows the wall clock only.
+                    (
+                        LeaseState::Held {
+                            fencing_epoch: held,
+                        },
+                        Some(granted @ HeldUntil::Granted(_)),
+                    ) if held == fencing_epoch => Some(granted),
+                    _ => deadline_read.map(|wall_ms| HeldUntil::Read { wall_ms }),
+                };
+                // The answer to a request of this process was lost, and this
+                // read is that answer.
+                let lost = self.unanswered().behind_the_read(fencing_epoch, lease_ms);
+                let confirmed_until = match lost {
+                    Some(made) => Some(HeldUntil::Granted(self.granted(fencing_epoch, made))),
+                    None => confirmed_until,
+                };
                 match self.publish_held(fencing_epoch, confirmed_until).await {
                     Promoted::Yes => self.clear_quorum_miss_hold(),
                     // AN ELIGIBILITY REFUSAL LAPSES ON PURPOSE. It named a
@@ -5028,16 +5161,13 @@ impl LeaseAgent {
                     }
                 }
                 match self.renew(fencing_epoch).await? {
-                    true => {
-                        let renewed_until = round_started_ms
-                            .saturating_add_unsigned(duration_ms(self.config.lease_duration)?);
-                        self.held_until_ms = Some(
-                            self.held_until_ms
-                                .map_or(renewed_until, |current| current.max(renewed_until)),
-                        );
+                    Some(renewed_until) => {
+                        // Not the later of old and new: after the wall clock
+                        // was set back, the old one is later and wrong.
+                        self.held_until = Some(HeldUntil::Granted(renewed_until));
                         Ok(self.config.renew_interval)
                     }
-                    false => {
+                    None => {
                         // Refused: metadata has moved on. Publish the loss
                         // BEFORE trying to win it back, so there is no window
                         // in which the broker serves under an epoch metadata
@@ -5049,7 +5179,11 @@ impl LeaseAgent {
             }
             LeaseDecision::HeldAdministratively { fencing_epoch } => {
                 // No deadline to track: an administrative lease cannot lapse,
-                // so a metadata partition never forces a local demotion.
+                // so a metadata partition never forces a local demotion, and
+                // the leader never refuses for it.
+                self.promoter
+                    .publisher
+                    .observe_term(fencing_epoch, LeaseTerm::NeverLapses);
                 if self.publish_held(fencing_epoch, None).await != Promoted::Yes {
                     return Ok(self.config.poll_interval);
                 }
@@ -5118,15 +5252,12 @@ impl LeaseAgent {
                     }
                 }
                 match self.acquire(expected_range_generation).await? {
-                    Some(fencing_epoch) => {
+                    Some((fencing_epoch, granted_until)) => {
                         // As every lease that is read (R8).
                         self.promoter
                             .publisher
                             .observe_holder(fencing_epoch, self.node_uuid);
-                        let granted_until = Some(
-                            round_started_ms
-                                .saturating_add_unsigned(duration_ms(self.config.lease_duration)?),
-                        );
+                        let granted_until = Some(HeldUntil::Granted(granted_until));
                         match self.publish_held(fencing_epoch, granted_until).await {
                             Promoted::Yes => {
                                 self.clear_quorum_miss_hold();
@@ -5379,10 +5510,14 @@ impl LeaseAgent {
         }
     }
 
-    async fn acquire(&self, expected_range_generation: u64) -> Result<Option<u64>, String> {
+    /// The epoch metadata granted, and until when, if it did.
+    async fn acquire(
+        &self,
+        expected_range_generation: u64,
+    ) -> Result<Option<(u64, LeaseExpiry)>, String> {
         let lease_duration_ms = duration_ms(self.config.lease_duration)?;
-        let response = self
-            .propose_lease("propose acquire", |env| {
+        let (response, made) = self
+            .propose_lease("propose acquire", None, |env| {
                 MetadataCommand::AcquireRangeLease {
                     env,
                     topic_uuid: self.topic_uuid,
@@ -5394,7 +5529,9 @@ impl LeaseAgent {
             })
             .await?;
         Ok(match response.response {
-            MetadataResponse::LeaseGranted { fencing_epoch } => Some(fencing_epoch),
+            MetadataResponse::LeaseGranted { fencing_epoch } => {
+                Some((fencing_epoch, self.granted(fencing_epoch, made)))
+            }
             // A rejection here is ordinary: a rival won, or the generation
             // moved. It is not an error to log loudly - but it is the only
             // trace of why a node that should win the range never does, so
@@ -5417,22 +5554,42 @@ impl LeaseAgent {
         })
     }
 
-    async fn renew(&self, fencing_epoch: u64) -> Result<bool, String> {
+    /// Until when the lease runs now, `None` if metadata did not renew it.
+    async fn renew(&self, fencing_epoch: u64) -> Result<Option<LeaseExpiry>, String> {
         let lease_duration_ms = duration_ms(self.config.lease_duration)?;
-        let response = self
-            .propose_lease("propose renew", |env| MetadataCommand::RenewRangeLease {
-                env,
-                topic_uuid: self.topic_uuid,
-                range_uuid: self.range_uuid,
-                holder_node_uuid: self.node_uuid,
-                expected_fencing_epoch: fencing_epoch,
-                lease_duration_ms,
+        let (response, made) = self
+            .propose_lease("propose renew", Some(fencing_epoch), |env| {
+                MetadataCommand::RenewRangeLease {
+                    env,
+                    topic_uuid: self.topic_uuid,
+                    range_uuid: self.range_uuid,
+                    holder_node_uuid: self.node_uuid,
+                    expected_fencing_epoch: fencing_epoch,
+                    lease_duration_ms,
+                }
             })
             .await?;
-        Ok(matches!(
-            response.response,
-            MetadataResponse::LeaseGranted { .. }
-        ))
+        Ok(match response.response {
+            MetadataResponse::LeaseGranted { .. } => Some(self.granted(fencing_epoch, made)),
+            _ => None,
+        })
+    }
+
+    /// Metadata granted or renewed `fencing_epoch` on the request that was made
+    /// at `made`. The broker is told at once, whatever becomes of the round.
+    fn granted(&self, fencing_epoch: u64, made: Moment) -> LeaseExpiry {
+        self.unanswered().answered(made);
+        let expiry = LeaseExpiry::of_request(made, self.config.lease_duration);
+        self.promoter
+            .publisher
+            .observe_term(fencing_epoch, LeaseTerm::Until(expiry));
+        expiry
+    }
+
+    fn unanswered(&self) -> std::sync::MutexGuard<'_, UnansweredRequests> {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The replica set metadata recorded for this range (#553), `None` when
@@ -5449,7 +5606,11 @@ impl LeaseAgent {
         Ok(read.and_then(|response| response.replica_set))
     }
 
-    async fn publish_held(&mut self, fencing_epoch: u64, held_until_ms: Option<i64>) -> Promoted {
+    async fn publish_held(
+        &mut self,
+        fencing_epoch: u64,
+        held_until: Option<HeldUntil>,
+    ) -> Promoted {
         // The published watermark (#449) is read inside `ensure`, AFTER the
         // probe has fenced the replicas - see `Promoter::floor`.
         if self.promoter.verified_epoch != Some(fencing_epoch) {
@@ -5470,7 +5631,7 @@ impl LeaseAgent {
                     self.promoter.suspended(fencing_epoch);
                     self.promoter.cut_short = Some(fencing_epoch);
                     self.state = LeaseState::NotHeld;
-                    self.held_until_ms = None;
+                    self.held_until = None;
                     return Promoted::QuorumMissed;
                 }
             }
@@ -5486,7 +5647,7 @@ impl LeaseAgent {
                 self.campaign_hold_off_rounds = self.stand_aside_rounds();
             }
             self.state = LeaseState::NotHeld;
-            self.held_until_ms = None;
+            self.held_until = None;
             return if quorum_miss {
                 Promoted::QuorumMissed
             } else {
@@ -5494,7 +5655,7 @@ impl LeaseAgent {
             };
         }
         self.state = LeaseState::Held { fencing_epoch };
-        self.held_until_ms = held_until_ms;
+        self.held_until = held_until;
         Promoted::Yes
     }
 
@@ -5569,7 +5730,7 @@ impl LeaseAgent {
     fn publish_lost(&mut self, fencing_epoch: u64) {
         self.promoter.lost(fencing_epoch);
         self.state = LeaseState::NotHeld;
-        self.held_until_ms = None;
+        self.held_until = None;
         tracing::warn!(
             range = %self.range_uuid,
             fencing_epoch,
@@ -5594,6 +5755,18 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+/// [`now_ms`], with the clock that nobody can set beside it.
+fn moment() -> Moment {
+    Moment {
+        monotonic: tokio::time::Instant::now().into_std(),
+        wall_ms: now_ms(),
+    }
+}
+
+fn lease_ms(lease: Duration) -> i64 {
+    i64::try_from(lease.as_millis()).unwrap_or(i64::MAX)
 }
 
 fn duration_ms(duration: Duration) -> Result<u64, String> {
@@ -5630,9 +5803,22 @@ pub(crate) mod virtual_clock {
     }
 
     pub(crate) fn now_ms() -> Option<i64> {
-        STARTED
-            .get()
-            .map(|started| START_MS + started.elapsed().as_millis() as i64)
+        STARTED.get().map(since)
+    }
+
+    fn since(started: Instant) -> i64 {
+        START_MS + started.elapsed().as_millis() as i64
+    }
+
+    /// The same time for a broker's lease view, on every thread of the
+    /// runtime. Without [`follow`] it is the machine's.
+    pub(crate) fn of_the_lease() -> vtop_broker::lease_term::LeaseClock {
+        STARTED.get().map_or_else(Default::default, |started| {
+            vtop_broker::lease_term::LeaseClock::from_fn(move || vtop_broker::lease_term::Moment {
+                monotonic: Instant::now().into_std(),
+                wall_ms: since(started),
+            })
+        })
     }
 }
 
@@ -5863,19 +6049,97 @@ mod tests {
     #[test]
     fn a_partitioned_holder_demotes_itself_once_its_deadline_passes() {
         let held = LeaseState::Held { fencing_epoch: 4 };
-        assert!(must_demote_locally(held, Some(9_000), 9_000));
+        let start = moment();
+        let at = |ms: u64, wall_ms| Moment {
+            monotonic: start.monotonic + Duration::from_millis(ms),
+            wall_ms,
+        };
+        let read = Some(HeldUntil::Read { wall_ms: 9_000 });
+        assert!(must_demote_locally(held, read, at(0, 9_000)));
         assert!(
-            !must_demote_locally(held, Some(9_000), 8_999),
+            !must_demote_locally(held, read, at(0, 8_999)),
             "before the deadline the lease is still metadata's word"
         );
         assert!(
-            !must_demote_locally(held, None, i64::MAX),
+            !must_demote_locally(held, None, at(0, i64::MAX)),
             "an administrative hold has no deadline to outlive"
         );
         assert!(
-            !must_demote_locally(LeaseState::NotHeld, Some(9_000), i64::MAX),
+            !must_demote_locally(LeaseState::NotHeld, read, at(0, i64::MAX)),
             "a non-holder has nothing to demote"
         );
+
+        // What this process was granted has both clocks: one that is set back
+        // must not keep the node leader.
+        let expiry = LeaseExpiry::of_request(at(0, 0), Duration::from_secs(9));
+        let granted = Some(HeldUntil::Granted(expiry));
+        assert!(!must_demote_locally(held, granted, at(8_999, 8_999)));
+        assert!(must_demote_locally(held, granted, at(9_000, -3_600_000)));
+        assert!(must_demote_locally(held, granted, at(1, 9_000)));
+    }
+
+    /// A read answers a lost request only when nothing else can have set the
+    /// deadline it shows.
+    #[test]
+    fn a_read_answers_one_lost_request() {
+        const LEASE: i64 = 15_000;
+        const EPOCH: u64 = 4;
+        let start = moment();
+        let renewal = |monotonic_ms: u64, wall_ms: i64| LeaseRequest {
+            renews: Some(EPOCH),
+            made: Moment {
+                monotonic: start.monotonic + Duration::from_millis(monotonic_ms),
+                wall_ms,
+            },
+        };
+        let mut requests = UnansweredRequests {
+            read: Some(LEASE),
+            sent: Vec::new(),
+        };
+        let (first, second) = (renewal(5_000, 5_000), renewal(12_000, 12_000));
+        requests.sends(first, LEASE);
+        requests.sends(second, LEASE);
+        assert_eq!(requests.behind_the_read(EPOCH, LEASE), None, "not applied");
+        requests.read = None;
+        assert_eq!(requests.behind_the_read(EPOCH, LEASE), None, "no deadline");
+        requests.read = Some(5_000 + LEASE);
+        assert_eq!(requests.behind_the_read(EPOCH + 1, LEASE), None);
+        assert_eq!(requests.behind_the_read(EPOCH, LEASE), Some(first.made));
+        requests.answered(first.made);
+        assert_eq!(requests.behind_the_read(EPOCH, LEASE), None, "answered");
+        requests.read = Some(12_000 + LEASE);
+        assert_eq!(requests.behind_the_read(EPOCH, LEASE), Some(second.made));
+        requests.answered(second.made);
+        assert!(requests.sent.is_empty());
+
+        // The wall clock is set back, and shows the same time again. The first
+        // of two requests counts, and the second is not taken for it later.
+        requests.read = Some(LEASE);
+        let (first, second) = (renewal(20_000, 20_000), renewal(27_000, 20_000));
+        requests.sends(first, LEASE);
+        requests.sends(second, LEASE);
+        requests.read = Some(20_000 + LEASE);
+        assert_eq!(requests.behind_the_read(EPOCH, LEASE), Some(first.made));
+        requests.answered(first.made);
+        assert_eq!(requests.behind_the_read(EPOCH, LEASE), None);
+        // The deadline a third would set is there already.
+        requests.sends(renewal(34_000, 20_000), LEASE);
+        assert_eq!(requests.behind_the_read(EPOCH, LEASE), None);
+
+        // A request for a new epoch does not know which one it gets.
+        let grant = LeaseRequest {
+            renews: None,
+            ..renewal(41_000, 41_000)
+        };
+        requests.sends(grant, LEASE);
+        requests.read = Some(41_000 + LEASE);
+        let answers = requests.behind_the_read(EPOCH + 1, LEASE);
+        assert_eq!(answers, Some(grant.made));
+
+        for sent in 0..100 {
+            requests.sends(renewal(50_000 + sent, 50_000 + sent as i64), LEASE);
+        }
+        assert_eq!(requests.sent.len(), UnansweredRequests::KEPT);
     }
 
     /// A range nobody created is not a range to campaign for; spinning on
@@ -7601,7 +7865,9 @@ mod tests {
             }
             if who == Reads::LapsedHolder {
                 agent.state = LeaseState::Held { fencing_epoch: 5 };
-                agent.held_until_ms = Some(now_ms() - 1);
+                agent.held_until = Some(HeldUntil::Read {
+                    wall_ms: now_ms() - 1,
+                });
                 // The reads that failed while the lease ran out.
                 agent.failed_reads = 5;
             }
@@ -8719,6 +8985,8 @@ mod tests {
         rivals: std::sync::Mutex<Vec<Vec<Rival>>>,
         demoted: std::sync::Mutex<Vec<u64>>,
         suspended: std::sync::Mutex<Vec<u64>>,
+        /// How long each epoch may be served, as told, in order.
+        terms: std::sync::Mutex<Vec<(u64, LeaseTerm)>>,
         /// Every call that changes what a follower takes writes under, in
         /// order; the holder is named by `observe_holder` only.
         calls: std::sync::Mutex<Vec<(&'static str, u64, Option<Uuid>)>>,
@@ -8786,6 +9054,9 @@ mod tests {
         }
         fn suspend(&self, fencing_epoch: u64) {
             self.suspended.lock().unwrap().push(fencing_epoch);
+        }
+        fn observe_term(&self, fencing_epoch: u64, term: LeaseTerm) {
+            self.terms.lock().unwrap().push((fencing_epoch, term));
         }
     }
 

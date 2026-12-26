@@ -36,6 +36,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
 use vtop_broker::inherited::{FencedHistory, Rival};
+use vtop_broker::lease_term::LeaseTerm;
 use vtop_broker::replication::{held_epoch_in, ClusterCommittedOffset, InProcessFollower};
 use vtop_broker::{MetaFencingEpoch, ProducerEpochJournal};
 use vtop_log::env::{Env, OpenMode};
@@ -55,6 +56,7 @@ use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest, MAX_REPL
 
 mod full_history;
 mod inherited_records;
+mod lease_deadline;
 
 const SEED: u64 = 0x5eed_0727;
 const DATA_DIR: &str = "/node";
@@ -547,6 +549,9 @@ impl LeasePublisher for Publisher {
     fn suspend(&self, fencing_epoch: u64) {
         self.replica.meta_fencing_epoch().suspend(fencing_epoch);
     }
+
+    /// None of these leads with a broker.
+    fn observe_term(&self, _: u64, _: LeaseTerm) {}
 }
 
 struct Cluster {
