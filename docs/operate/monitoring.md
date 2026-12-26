@@ -46,7 +46,7 @@ These carry the commit rule:
 | `vtop_object_lock_checks_total{result}` | With `upload.object_lock`: any result but `ok` is a batch that failed because the store did not keep the retention asked for (or its bucket has no Object Lock, `bucket_not_locked`, or the store does not implement Object Lock, `store_unsupported`). See [S3 Object Lock](../OBJECT_LOCK_DEPLOYMENT.md). |
 | `vtop_object_key_decisions_total{decision}` | With `upload.object_lock`: `fallback_unlocked`, `fallback_lock_mode`, `fallback_hold_missing` and `lock_withheld` mean an object that should be locked is not, or the store is not keeping locks (#709). `fallback_lock_elapsed` is storage cost only. |
 | `vtop_retention_lost_records_total` | Kafka records deleted by broker retention before the engine read them. Never archived; any increase is an incident. |
-| `vtop_source_replay_refused_total` | A failed range its source could not hand back, so it is missing from the archive. |
+| `vtop_source_replay_refused_total` | A failed range its source could not hand back, so it is missing from the archive. For a file that cannot be opened it is counted after five minutes, and the engine still tries. |
 | `vtop_recovery_held_total{reason}` | A range recovery held instead of rewinding (#782). `reason="ledger_write_failed"`: the state store refused the replay decision; check its disk, permissions and connectivity. The range is read again with the ranges above it, so nothing is lost. |
 | `vtop_source_read_errors_total` | A source that cannot be read. |
 | `vtop_last_cycle_timestamp_seconds` | When the engine last finished a pass over its sources. It stands still while one source blocks it. |

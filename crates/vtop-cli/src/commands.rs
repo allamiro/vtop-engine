@@ -758,6 +758,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 .filter(|of| **of == source_type)
                 .count();
             let unfinished = engine.ranges_unfinished(&source_type);
+            let owed = engine.ranges_owed(&source_type);
             let waiting = engine.partitions_waiting(&source_type);
             // Asks the brokers, which a run that failed has just had trouble
             // with.
@@ -792,6 +793,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             if unfinished > 0 {
                 notes.push(crate::engine::ranges_unfinished_note(unfinished));
             }
+            if owed > 0 {
+                notes.push(crate::engine::ranges_owed_note(owed));
+            }
             if !waiting.is_empty() {
                 notes.push(crate::engine::partitions_waiting_note(&waiting));
             }
@@ -813,6 +817,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     files_left_behind = behind,
                     ranges_not_handed_back = refused,
                     ranges_unfinished = unfinished,
+                    ranges_owed = owed,
                     partitions_waiting = waiting.len(),
                     transactions_open = open.len(),
                     transactions_unknown = not_told.len(),

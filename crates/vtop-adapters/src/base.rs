@@ -336,6 +336,22 @@ pub trait SourceAdapter: Send + Sync {
         false
     }
 
+    /// Look for the file a range that failed was read from, between the
+    /// markers of its ledger row, without moving any read position: the range
+    /// may be below what is committed of the source by now, where no rewind
+    /// goes ([`crate::lost_range`]).
+    ///
+    /// `None` when the adapter reads no files (Kafka: a rewind asks the broker
+    /// nothing, so it is never refused because the broker is away), or when
+    /// the markers cannot prove which file they are of.
+    async fn reach_range(
+        &self,
+        _start: &ProgressMarker,
+        _end: &ProgressMarker,
+    ) -> Option<crate::lost_range::Reached> {
+        None
+    }
+
     /// Whether what `marker` was read from has been replaced as a whole since,
     /// so that nothing of it can be read again and its positions mean nothing
     /// in what is there now: a Kafka topic that was deleted and recreated. A
