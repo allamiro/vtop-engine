@@ -31,10 +31,9 @@ name: live chaos (group commit on)
 # "group commit on for range", so a scenario the switch never reached cannot
 # pass as evidence.
 #
-# One job, debug binaries and the live-chaos job's own cache key, so it
-# reuses ci.yml's build cache and adds no cache entry: about 7 minutes of
-# scenarios after a warm build (the same scenarios at the default took 6.5
-# minutes of ci.yml's run 48429853507).
+# One job and debug binaries, from the build cache that ci.yml saves on
+# main: about 7 minutes of scenarios after a warm build (the same scenarios
+# at the default took 6.5 minutes of ci.yml's run 48429853507).
 #
 # When: nightly, when dispatched, and on a pull request that changes this
 # file, the harness, the group commit code, or the data node code that
@@ -94,15 +93,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      # The live-chaos job's cache, read and written under its own key: this
-      # workflow adds no cache entry of its own.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The cache of ci.yml's upgrade-compat job, which builds the same two
+      # binaries.
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
 
       # Scenarios 05 and 05b inject their faults in namespaces; see ci.yml's
       # live-chaos job for why the probe fails rather than skips.

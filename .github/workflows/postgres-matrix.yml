@@ -172,13 +172,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-pg-${{ hashFiles('**/Cargo.lock') }}
+          name: pg
       # vtop-state depends only on vtop-core (no librdkafka), so no system deps.
       - name: Run the Postgres StateStore battery
         run: cargo test -p vtop-state --features postgres,test-support --test pg_battery
@@ -346,6 +343,12 @@ jobs:
           grep -q 'test result: ok. 1 passed' tls-reload.log
           if grep -q 'skipping: VTOP_TEST_POSTGRES_TLS_UPSTREAM' tls-reload.log; then echo "::error::the ssl_groups test skipped"; exit 1; fi
 
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true' && strategy.job-index == 0
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
+
   # The ledger's backup and restore, drilled (#734): scripts/restore-drill.sh
   # starts a server from the leg's pinned image, runs an engine against it,
   # backs the ledger up while it runs (`pg_dump`; then a base backup with WAL
@@ -375,13 +378,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-pg-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries-postgres
       - name: Build vtopctl
         run: cargo build -p vtop-cli --no-default-features --features postgres --bin vtopctl
       - name: Pull the pinned image

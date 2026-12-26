@@ -61,12 +61,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: platform-tests-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          name: registry
+          target: ''
       - name: Install librdkafka build dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -79,3 +78,10 @@ jobs:
           rustc -vV
       - name: cargo test --workspace
         run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
+          target: ''

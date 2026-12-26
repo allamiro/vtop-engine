@@ -63,12 +63,20 @@ def interpolations(text: str):
     ]
 
 
+def caching_action(line: str) -> bool:
+    """Whether the line uses an action of this repository that has a cache step."""
+    local = re.search(r"uses:\s*[\"']?(\./[^\s\"'#]+)", line)
+    return bool(local) and any(
+        "actions/cache" in action.read_text() for action in (REPO / local[1]).glob("action.y*ml")
+    )
+
+
 def cache_uses(text: str):
     return [
         (number, line.strip())
         for number, line in enumerate(text.split("\n"), start=1)
         if not line.lstrip().startswith("#")
-        and re.search(r"actions/cache|cache-from:|cache-to:", line)
+        and (re.search(r"actions/cache|cache-from:|cache-to:", line) or caching_action(line))
     ]
 
 
@@ -100,6 +108,10 @@ class ReleaseWorkflowHardening(unittest.TestCase):
         self.assertEqual(
             len(cache_uses("          cache-from: type=gha,scope=x\n")), 1
         )
+        for name in ("restore", "save"):
+            line = f"      - uses: ./.github/actions/build-cache-{name}\n"
+            self.assertEqual(len(cache_uses(line)), 1, line)
+        self.assertEqual(cache_uses("      - uses: ./.github/workflows/ci.yml\n"), [])
         self.assertEqual(cache_uses("      # actions/cache is not used here\n"), [])
 
     def test_no_build_cache_is_restored_into_the_release(self):

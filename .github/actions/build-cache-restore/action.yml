@@ -1,0 +1,50 @@
+# Reads a cargo cache that main saved. It never writes one: a job that fills a
+# cache ends with build-cache-save, on main only. See that action for the
+# caches there are and their sizes.
+name: restore a build cache
+description: Restore the cargo registry and the built dependencies that main saved under a name.
+inputs:
+  name:
+    description: The cache's name. Jobs that build the same thing share one.
+    required: true
+  target:
+    description: The cargo target directory, or empty for the registry alone.
+    default: target
+outputs:
+  key:
+    description: The key the cache has, for build-cache-save.
+    value: ${{ steps.key.outputs.key }}
+  hit:
+    description: "'true' when the cache under exactly this key was found."
+    value: ${{ steps.restore.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    # The compiler and the packages from outside this repository, not the
+    # whole Cargo.lock: that changes with every version of ours, and the
+    # cache holds nothing of ours. A new compiler gives a new cache, so a
+    # cache does not age. scripts/build-cache.sh has the details.
+    - name: Name the cache
+      id: key
+      shell: bash
+      env:
+        PREFIX: ${{ runner.os }}-${{ runner.arch }}-${{ inputs.name }}
+      run: |
+        key=$(scripts/build-cache.sh key)
+        echo "key=$PREFIX-$key" >> "$GITHUB_OUTPUT"
+        # Without a cache of its own a pull request takes the nearest one: most
+        # dependencies are the same. main starts from nothing then, so what it
+        # saves holds these dependencies and no older ones.
+        if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+          echo "near=$PREFIX-${key%-*}-" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Restore the cache
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ${{ inputs.target }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: ${{ steps.key.outputs.near }}
