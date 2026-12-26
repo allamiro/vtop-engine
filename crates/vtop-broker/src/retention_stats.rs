@@ -1,6 +1,7 @@
 //! What retention has been doing to a range, for the exporter (#561).
 //!
-//! A retention pass runs after every append and used to be silent unless it
+//! A retention pass runs after every append, and every ten seconds while the
+//! producer epoch journal is nearly full. It used to be silent unless it
 //! failed: a range whose committed floor blocked every segment returned the
 //! same empty outcome as one comfortably under its bound, so disk grew past
 //! the bound with nothing on any panel. The pass's outcome is now recorded
@@ -8,7 +9,12 @@
 //! once, not on every append.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 use vtop_log::{LogError, RetentionBlocked, RetentionOutcome};
+
+/// While pass after pass fails, the log says so this often. The next pass can
+/// come with every write, or every ten seconds without one.
+const SAY_AGAIN: Duration = Duration::from_secs(300);
 
 /// Monotonic counters and the latest sizes, readable without a lock.
 #[derive(Debug, Default)]
@@ -22,6 +28,8 @@ pub struct RetentionStats {
     /// 0 = not blocked; otherwise 1 + the index of the reason in `ALL`.
     blocked_now: AtomicU8,
     last_pass_failed: AtomicBool,
+    /// When the log last named a failure, if no pass has succeeded since.
+    failure_said: std::sync::Mutex<Option<Instant>>,
     /// A pass has SUCCEEDED, so `retained_bytes` and `blocked_now` are
     /// measurements. A first pass that failed measured nothing, and its zero
     /// must not be exported as a size (review of #572).
@@ -120,13 +128,19 @@ impl RetentionStats {
             Err(problem) => {
                 self.failures.fetch_add(1, Ordering::Relaxed);
                 self.last_pass_failed.store(true, Ordering::Relaxed);
-                eprintln!(
-                    "retention on {what} failed and will be retried after the next append: {problem}"
-                );
+                if self.failure_worth_a_line(Instant::now()) {
+                    eprintln!(
+                        "retention on {what} failed: {problem}. It is tried again after the next \
+                         write, and every 10 seconds while the producer epoch journal is nearly \
+                         full; if it goes on failing, this is said again in {} minutes",
+                        SAY_AGAIN.as_secs() / 60
+                    );
+                }
                 return;
             }
         };
         self.last_pass_failed.store(false, Ordering::Relaxed);
+        *self.failure_said() = None;
         self.retained_bytes
             .store(outcome.retained_bytes, Ordering::Relaxed);
         self.reclaimed_bytes
@@ -168,6 +182,21 @@ impl RetentionStats {
         }
     }
 
+    fn failure_said(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.failure_said
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn failure_worth_a_line(&self, now: Instant) -> bool {
+        let mut said = self.failure_said();
+        let due = said.is_none_or(|at| now.saturating_duration_since(at) >= SAY_AGAIN);
+        if due {
+            *said = Some(now);
+        }
+        due
+    }
+
     /// A reading for an exporter; `None` before any pass has run (retention
     /// disabled, or nothing appended yet), so a range without retention
     /// exports nothing rather than a misleading bound of zero.
@@ -198,6 +227,7 @@ impl RetentionStats {
         self.measured.store(false, Ordering::Relaxed);
         self.blocked_now.store(0, Ordering::Relaxed);
         self.last_pass_failed.store(false, Ordering::Relaxed);
+        *self.failure_said() = None;
     }
 
     /// Content bytes the range held after the latest pass.
@@ -317,6 +347,26 @@ mod tests {
         assert_eq!(snapshot.retained_bytes, None, "a size nothing measured");
         stats.record("t", 100, &Ok(outcome(0, 70, None)));
         assert_eq!(stats.snapshot().unwrap().retained_bytes, Some(70));
+    }
+
+    /// A range nobody writes to can fail every ten seconds, one that is written
+    /// to with every write. The log says so at once, then every five minutes,
+    /// and at once again after a pass that worked or under a new bound.
+    #[test]
+    fn a_failure_that_goes_on_is_not_logged_every_time() {
+        let stats = RetentionStats::default();
+        let start = Instant::now();
+        let said = |after| stats.failure_worth_a_line(start + Duration::from_secs(after));
+        assert!(said(0));
+        assert!(!said(10));
+        assert!(!said(299));
+        assert!(said(300));
+        assert!(!said(310));
+        stats.record("t", 100, &Ok(outcome(0, 50, None)));
+        assert!(said(320));
+        assert!(!said(330));
+        stats.change_policy(|| ());
+        assert!(said(340));
     }
 
     /// Review of #572: once retention is turned off no pass replaces the last

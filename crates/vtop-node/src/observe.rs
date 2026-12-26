@@ -583,7 +583,8 @@ impl RetentionGauges {
             failing: gauge_vec(
                 "broker_retention_last_pass_failed",
                 "1 while the latest retention pass failed outright (it is retried after the \
-                 next append)",
+                 next append, and every 10 seconds while the producer epoch journal is nearly \
+                 full)",
                 &["topic", "range"],
             )?,
             log_start: gauge_vec(

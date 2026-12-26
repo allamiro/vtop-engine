@@ -1453,6 +1453,7 @@ async fn run_follower(
             max_total_bytes: retention.max_total_bytes,
         }));
     }
+    shorten_the_producer_journal(&follower, InProcessFollower::shorten_producer_journal);
     observability.register(Box::new(FollowerCollector::new(Arc::clone(&follower))?))?;
 
     // With a lease configured, this follower learns its epoch from metadata
@@ -1733,6 +1734,11 @@ async fn run_leader(
     if replicated {
         broker.set_committed_floor(committed_floor(&Env::real(), &config.data_dir)?);
     }
+    if let Some(retention) = &config.retention {
+        broker.set_retention(Some(vtop_log::RetentionPolicy {
+            max_total_bytes: retention.max_total_bytes,
+        }));
+    }
     tend_leader(&broker);
     // Every follower session opens reconciled against this leader's history
     // (#641), so a deposed leader that missed the election discards what it
@@ -1742,11 +1748,6 @@ async fn run_leader(
         replicas
             .reconcile_followers_against(Arc::downgrade(&broker)
                 as std::sync::Weak<dyn vtop_broker::replication::LeaderLineage>);
-    }
-    if let Some(retention) = &config.retention {
-        broker.set_retention(Some(vtop_log::RetentionPolicy {
-            max_total_bytes: retention.max_total_bytes,
-        }));
     }
     // Verified promotion probes each follower's DISK over the replication
     // plane rather than reading this leader's own replication counters, which
@@ -2748,6 +2749,7 @@ async fn run_candidate(
                     max_total_bytes: retention.max_total_bytes,
                 }));
             }
+            shorten_the_producer_journal(&follower, InProcessFollower::shorten_producer_journal);
             Ok(follower)
         };
 
@@ -3658,6 +3660,37 @@ enum Phase {
 /// How often a leader looks after what a range nobody writes to leaves undone.
 const TEND_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often a replica looks whether its producer epoch journal should be
+/// shortened. Nearly always the answer is no, after one look at a few numbers.
+const SHORTEN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Let `shorten` look after the producer epoch journal of `replica` for as long
+/// as that lives (#727). A task of its own: a pass over a full journal takes
+/// seconds, and nothing else may wait for it.
+fn shorten_the_producer_journal<R: Send + Sync + 'static>(
+    replica: &Arc<R>,
+    shorten: fn(&std::sync::Weak<R>) -> u64,
+) {
+    let replica = Arc::downgrade(replica);
+    tokio::spawn(async move {
+        while replica.strong_count() > 0 {
+            let of = replica.clone();
+            let ended = tokio::task::spawn_blocking(move || shorten(&of)).await;
+            if let Err(problem) = ended {
+                if problem.is_panic() {
+                    tracing::error!(
+                        %problem,
+                        "shortening a producer epoch journal ended in a defect. The journal is \
+                         whole and producers go on, but it may not get shorter until this node \
+                         restarts"
+                    );
+                }
+            }
+            tokio::time::sleep(SHORTEN_INTERVAL).await;
+        }
+    });
+}
+
 /// Look after what a write would settle, for as long as `broker` lives (#727):
 /// an epoch-history write the disk refused, and a boundary a v1 promotion may
 /// not show yet. A leader nobody writes to would stay refused, with its alert
@@ -3665,6 +3698,7 @@ const TEND_INTERVAL: Duration = Duration::from_secs(1);
 /// atomic loads and an uncontended lock a second while nothing is owed. It
 /// holds the broker only for the try, so it keeps no demoted leader alive.
 pub(crate) fn tend_leader(broker: &Arc<LocalBroker>) {
+    shorten_the_producer_journal(broker, LocalBroker::shorten_producer_journal);
     let broker = Arc::downgrade(broker);
     tokio::spawn(async move {
         loop {
@@ -3901,6 +3935,11 @@ async fn build_leader_phase(
         .map_err(|error| error.to_string())?,
     );
     broker.set_committed_floor(committed_floor(&Env::real(), &config.data_dir)?);
+    if let Some(retention) = &config.retention {
+        broker.set_retention(Some(vtop_log::RetentionPolicy {
+            max_total_bytes: retention.max_total_bytes,
+        }));
+    }
     tend_leader(&broker);
     // As in `run_leader` (#641): sessions open reconciled against this
     // leader. Until the supervisor adopts the granted epoch the broker holds
@@ -3908,11 +3947,6 @@ async fn build_leader_phase(
     replicas.reconcile_followers_against(
         Arc::downgrade(&broker) as std::sync::Weak<dyn vtop_broker::replication::LeaderLineage>
     );
-    if let Some(retention) = &config.retention {
-        broker.set_retention(Some(vtop_log::RetentionPolicy {
-            max_total_bytes: retention.max_total_bytes,
-        }));
-    }
     // The transfer surface a leader owes the repair plane, gated on the
     // symmetric allowlist: peers minus self, plus any named repair
     // destinations. BUILT here, INSTALLED by the supervisor — nothing this
@@ -4609,6 +4643,8 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
 mod inherited_report_tests;
 #[cfg(test)]
 mod range_open_sweep;
+#[cfg(test)]
+mod shorten_tests;
 
 #[cfg(test)]
 mod tests {
