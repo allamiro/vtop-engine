@@ -215,8 +215,14 @@ fn parse_batch(value: &str) -> Result<u32, String> {
     Ok(batch)
 }
 
+fn main() {
+    // Before the runtime, whose own start can panic.
+    vtop_observe::panics::install();
+    start();
+}
+
 #[tokio::main]
-async fn main() {
+async fn start() {
     // Structured logs use the same `VTOP_LOG_FORMAT` contract as `vtopctl`, so
     // node and engine lines land in Loki with one shape. Stderr only: stdout
     // carries the ready markers the chaos harness parses.

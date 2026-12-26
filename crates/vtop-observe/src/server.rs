@@ -707,7 +707,7 @@ async fn serve_io<IO>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use prometheus::Opts;
 
@@ -803,6 +803,10 @@ mod tests {
     /// answered.
     #[tokio::test]
     async fn a_scrape_that_panics_is_counted_and_the_next_is_served() {
+        a_scrape_panics_once().await;
+    }
+
+    pub(crate) async fn a_scrape_panics_once() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         struct FailsOnce(std::sync::atomic::AtomicBool);
         impl MetricsSource for FailsOnce {

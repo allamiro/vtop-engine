@@ -52,7 +52,9 @@ pub fn init(level: &str, json: bool) {
         std::io::stderr().is_terminal(),
         std::io::stderr,
     );
-    let _ = tracing_subscriber::registry().with(logs).try_init();
+    if tracing_subscriber::registry().with(logs).try_init().is_ok() {
+        crate::panics::log_is_set_up(json);
+    }
 }
 
 /// [`init`] with one more layer beside the log output: the OpenTelemetry
@@ -83,11 +85,15 @@ where
         std::io::stderr().is_terminal(),
         std::io::stderr,
     );
-    tracing_subscriber::registry()
+    let installed = tracing_subscriber::registry()
         .with(extra)
         .with(logs)
         .try_init()
-        .is_ok()
+        .is_ok();
+    if installed {
+        crate::panics::log_is_set_up(json);
+    }
+    installed
 }
 
 /// The log layer [`init`] installs, writing to `writer` instead of stderr and
