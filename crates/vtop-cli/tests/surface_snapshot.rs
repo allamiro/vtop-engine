@@ -24,6 +24,24 @@ fn the_vtopctl_command_tree_matches_its_snapshot() {
     }
 }
 
+/// Every command defines all of them before it parses its own, and a debug build
+/// takes several KiB of stack for each argument of an enum or struct, all at
+/// once. A test thread has 2 MiB, and a test needs some of it for itself, so
+/// this has 1.25 MiB.
+///
+/// When this ends with a stack overflow, an enum of commands has too many
+/// arguments: move some to a group, as `MetaCommand` does it.
+#[test]
+fn the_vtopctl_command_tree_leaves_room_on_a_test_threads_stack() {
+    std::thread::Builder::new()
+        .name("vtopctl command tree".to_owned())
+        .stack_size(1280 * 1024)
+        .spawn(|| vtop_cli::commands::Cli::command().build())
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Everything `vtopctl run` serves on `/metrics` (and exports over OTLP),
 /// registered the way the engine registers it.
 #[test]
