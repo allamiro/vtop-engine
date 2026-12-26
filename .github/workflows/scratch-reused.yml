@@ -1,0 +1,53 @@
+name: scratch no reused epoch
+on:
+  push:
+    branches: [scratch/no-reused-epoch]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-no-reused-epoch
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  lint:
+    name: fmt and clippy of the workspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: bad=0; cargo fmt --all --check || bad=1; cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings || bad=1; exit $bad
+  proof:
+    needs: lint
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: tests of the workspace
+            run: cargo test --workspace --no-fail-fast --locked
+          - name: without one part
+            run: bash .github/reused-without.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
+        shell: bash
+      - name: scenarios with a leader that holds a lease
+        if: ${{ always() && matrix.part.name == 'tests of the workspace' }}
+        env:
+          CHAOS_PROFILE: debug
+          CHAOS_SCENARIOS: "09 11 12 13 14 20 23 27 35 38"
+        run: |
+          sudo apt-get install -y -qq kafkacat
+          cargo build --locked -p vtop-node --bin vtop-node
+          cargo build --locked -p vtop-cli --no-default-features --bin vtopctl
+          scripts/live-chaos/run-all.sh
+          for seed in 1 2 3 4; do CHAOS_611_SEED=$seed CHAOS_SCENARIOS=23 scripts/live-chaos/run-all.sh; done
