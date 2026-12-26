@@ -121,13 +121,9 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: competitor-pair-cargo-${{ hashFiles('**/Cargo.lock') }}
+          name: release-binaries
 
       # --no-default-features, as environment.json records for the Lima runs:
       # the only default feature is the Kafka source adapter, which links
