@@ -70,7 +70,7 @@ pub async fn start_meta_node(
     timers: MetaNodeTimers,
 ) -> Result<MetaNode, String> {
     let data_dir = data_dir.as_ref();
-    let directory_lock = directory_lock::METADATA.take(data_dir).await?;
+    let directory_lock = directory_lock::take_and_mark(data_dir).await?;
     // Without the lock another process may be writing one of these. So may a
     // release that takes no lock and was left running by mistake: its build
     // then fails, and its Raft engine stops.

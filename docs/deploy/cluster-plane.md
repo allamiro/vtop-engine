@@ -118,6 +118,8 @@ acknowledged.
   process is gone.
 - **`vtopctl node repair`, `vtopctl node reconfigure-range` and `vtop-node seal-active`**
   write to a data directory and take the same lock, so they are refused beside a node.
+  `vtopctl meta raise-term` takes `meta.lock` in the same way, and wants it to be there: do not
+  delete that file either. Its time says when the node started last.
   Commands that only read, such as `vtopctl segment compare` and `vtopctl node status`, take
   none.
 - **Where a lock cannot be taken,** on some network file systems or on a full disk that has
