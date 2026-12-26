@@ -139,6 +139,8 @@ formats:
     fixtures:
       - crates/vtop-core/tests/fixtures/object-keys/keys.json
       - crates/vtop-core/tests/fixtures/manifests/v0.11.2
+    # A file source's keys only: the cell archives a file.
+    cells: [manifest]
     enums:
       - {file: crates/vtop-core/src/types.rs, name: SourceType, values: [Kafka, File, SyslogSpool], unknown: &key_part "never read back: a key is found, not parsed"}
       - {file: crates/vtop-core/src/types.rs, name: TelemetryFormat, values: [Cef, Leef, Json, Jsonl, Syslog, Raw], unknown: *key_part}
@@ -276,6 +278,7 @@ formats:
     fixtures:
       - crates/vtop-cli/tests/fixtures/audit/audit-v1.jsonl
       - crates/vtop-cli/tests/fixtures/audit/audit-v1-attributed.jsonl
+    cells: [digests-audit]
     fuzz: [audit_record]
     marker_tests: ['crates/vtop-observe/src/audit.rs::a_newer_or_unknown_record_is_kept_raw_with_a_reason']
     enums:
@@ -385,6 +388,7 @@ formats:
     state: unfrozen
     constants:
       - {file: crates/vtop-cli/src/scrub.rs, name: CURSOR_VERSION, value: '1'}
+    cells: [digests-audit]
     fuzz: [session_files]
     marker_tests: ['crates/vtop-cli/src/scrub.rs::a_newer_cursor_is_newer_whatever_else_it_changed']
     enums: []

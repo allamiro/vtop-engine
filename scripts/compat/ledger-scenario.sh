@@ -22,6 +22,11 @@
 # VTOP_STATE_STORE names it (the configs read it with `state_store: {env:
 # VTOP_STATE_STORE}`), `migrate` runs first, and the digests go to <dir>/
 # ledger-digests. The binary must have been built with the `postgres` feature.
+# With LEDGER_SCENARIO_NODE_FILES=1 two more files a node keeps are written,
+# where the binary has the command for each: audit.jsonl, the audit file
+# VTOP_AUDIT_LOG names (from v0.10.0; the same records as the ledger's audit
+# rows, and the scrub's), and scrub.cursor, a scrub pass stopped after one
+# batch (from v0.8.0).
 # <dir> must not exist. It gets state.db (checkpointed, no WAL), app.log,
 # store/ (the archive), work/, ledger-digests/ (beside state.db, as the
 # engine's default) and good.yaml / bad.yaml (the two configs). Every path in
@@ -102,6 +107,9 @@ if [[ -n "${LEDGER_SCENARIO_POSTGRES:-}" ]]; then
   "$B" migrate --config "$D/good.yaml" > "$D/migrate.log" 2>&1 \
     || { cat "$D/migrate.log" >&2; exit 1; }
 fi
+if [[ -n "${LEDGER_SCENARIO_NODE_FILES:-}" ]] && "$B" audit --help > /dev/null 2>&1; then
+  export VTOP_AUDIT_LOG="$D/audit.jsonl"
+fi
 lines first 3
 run good.yaml ok
 block
@@ -116,6 +124,13 @@ run good.yaml ok
 lines fifth 2
 run bad.yaml fail
 rm -f "$D/last.log"
+if [[ -n "${LEDGER_SCENARIO_NODE_FILES:-}" ]] && "$B" scrub --help > /dev/null 2>&1; then
+  "$B" scrub --config "$D/good.yaml" --cursor-file "$D/scrub.cursor" --limit 1 > "$D/scrub.log" 2>&1 \
+    || { cat "$D/scrub.log" >&2; exit 1; }
+  # Stopped inside a pass, or there is nothing for a reader to resume.
+  grep -q '"after": "' "$D/scrub.cursor" \
+    || { echo "the scrub left no resume point:" >&2; cat "$D/scrub.cursor" >&2; exit 1; }
+fi
 
 # One file, no -wal or -shm beside it: copy-able as a fixture.
 if [[ -z "${LEDGER_SCENARIO_POSTGRES:-}" ]] && command -v sqlite3 > /dev/null 2>&1; then

@@ -19,13 +19,21 @@
 #   why: the reason, in a sentence.
 
 cells:
-  # This build writes a signed 0.4 archive with verification receipts; the
-  # released vtopctl runs verify-manifest on it, and `validate` on its config
-  # where it has that command (scripts/manifest-compat.sh). v0.7.0 is the last
-  # release before the 0.4 reader.
+  # An archive: manifests, verification receipts and object keys
+  # (cells/manifest.sh).
+  #   upgrade  the release writes every manifest version it can, signed and
+  #            unsigned, with receipts where it has them, and this build
+  #            verifies and scrubs each;
+  #   forward  this build writes a signed 0.4 archive with receipts; the
+  #            release runs verify-manifest on it, and `validate` on its
+  #            config where it has that command (scripts/manifest-compat.sh),
+  #            and a scrub that requires the receipts (from v0.10.0).
+  # From v0.9.0, where an object's name comes from its content, each side also
+  # archives a file the other has archived and must land on the same key.
+  # v0.7.0 is the last release before the 0.4 reader.
   manifest:
     since: v0.7.0
-    directions: [forward]
+    directions: [upgrade, forward]
 
   # The SQLite ledger (scripts/compat/cells/ledger-sqlite.sh).
   #   upgrade  the release writes it with scripts/compat/ledger-scenario.sh
@@ -41,9 +49,11 @@ cells:
     since: v0.7.0
     directions: [upgrade, forward]
 
-  # The prune digest and the audit trail (cells/digests-audit.sh): a digest is
-  # a copy of the ledger's schema that outlives the ledger, and the audit
-  # chain is read back by the release that did not write it.
+  # The prune digest, the audit trail and the scrub cursor
+  # (cells/digests-audit.sh): a digest is a copy of the ledger's schema that
+  # outlives the ledger, the audit chain and the audit file are read back by
+  # the release that did not write them, and a scrub pass one side began is
+  # finished by the other.
   digests-audit:
     since: v0.7.0
     directions: [upgrade, forward]

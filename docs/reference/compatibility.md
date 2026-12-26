@@ -263,7 +263,12 @@ What is tested today:
   report the documented self-hash failure
   ([`scripts/manifest-compat.sh`](../../scripts/manifest-compat.sh), run by the
   [Compat workflow](../../.github/workflows/compat.yml) on the published,
-  signature-checked release binaries). The other direction is committed:
+  signature-checked release binaries). The same `manifest` cell runs the
+  other direction live: the release archives a file at each manifest version
+  it writes, signed and unsigned, and the current build verifies and scrubs
+  the archive, with the receipts required where the release writes them. From
+  v0.9.0 the cell also has each side archive a file the other side has
+  archived, which must land on the same object key. It is committed too:
   the manifests the published `vtopctl` of v0.7.0 and v0.8.0 wrote
   (`crates/vtop-core/tests/fixtures/manifests/`), and those of v0.11.2 at
   `0.3` and at `0.4` with verification receipts, unsigned and signed

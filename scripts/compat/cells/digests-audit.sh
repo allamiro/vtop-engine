@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# The digests-audit cell (#743): the prune digest and the audit trail across a
-# release and this build. ledger-scenario.sh makes both: `prune-ledger`
-# writes a digest (a copy of the ledger's schema that outlives the ledger)
-# and, from v0.10.0 on, two `audit_events` rows.
+# The digests-audit cell (#743): the prune digest, the audit trail and the
+# scrub cursor across a release and this build. ledger-scenario.sh makes them:
+# `prune-ledger` writes a digest (a copy of the ledger's schema that outlives
+# the ledger) and, from v0.10.0 on, two `audit_events` rows and the same
+# records in the audit file, and a scrub stopped after one batch leaves its
+# cursor.
 #
 #   upgrade  the released vtopctl writes them; this build's `audit-coverage`
 #            and `scrub` read the digest and `audit verify` and `audit list`
-#            read the audit chain;
+#            read the audit chain, `audit list --file` reads the audit file,
+#            and `scrub --cursor-file` finishes the pass;
 #   forward  this build writes them; the released vtopctl reads the digest
 #            (`audit-coverage`, and `scrub` where the release has it) and
-#            the chain (`audit verify` and `audit list`, where it has them).
+#            the chain and the audit file (`audit`, where it has it), and
+#            finishes the pass from the cursor.
 #
 # A command a release does not have is skipped for it, not failed: the cell
 # runs what that release can. Every command that runs must exit 0, report
@@ -41,7 +45,7 @@ case "$DIRECTION" in
   *) fail "no direction $DIRECTION" ;;
 esac
 
-(umask 022 && "$here/../ledger-scenario.sh" "$writer" "$DIR") > /dev/null 2> "$WORKDIR/scenario.log" \
+(umask 022 && LEDGER_SCENARIO_NODE_FILES=1 "$here/../ledger-scenario.sh" "$writer" "$DIR") > /dev/null 2> "$WORKDIR/scenario.log" \
   || { cat "$WORKDIR/scenario.log" >&2; fail "the writer could not make the ledger and its digest"; }
 if [[ "$DIRECTION" == upgrade ]]; then
   adopt_ledger "$HEAD" "$DIR"
@@ -92,8 +96,28 @@ fi
 if has_command "$writer" audit && has_command "$reader" audit; then
   step reader-audit-verify 'verdict: PASSED' "$reader" audit verify --config "$DIR/good.yaml"
   step reader-audit-list 'ledger\.prune' "$reader" audit list --config "$DIR/good.yaml"
+  [[ -s "$DIR/audit.jsonl" ]] || fail "the writer has \`audit\` and wrote no audit file"
+  step reader-audit-file 'ledger\.prune' "$reader" audit list --file "$DIR/audit.jsonl"
 else
   log "no audit chain on one side (it starts with v0.10.0): not checked"
+fi
+
+# The scrub cursor exists from v0.8.0. The reader resumes after the batch the
+# writer stopped at and finishes the writer's pass.
+if has_command "$writer" scrub && has_command "$reader" scrub; then
+  cursor="$DIR/scrub.cursor"
+  after="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["after"])' "$cursor")"
+  step reader-scrub-cursor "\"resumed_after\": ?\"$after\"" \
+    "$reader" --json scrub --config "$DIR/good.yaml" --cursor-file "$cursor"
+  if [[ -z "$refused" ]]; then
+    python3 -I - "$cursor" << 'PY' || fail "the reader did not finish the writer's pass: $(cat "$cursor")"
+import json, sys
+cursor = json.load(open(sys.argv[1]))
+sys.exit(0 if cursor["after"] is None and cursor["passes_completed"] == 1 else 1)
+PY
+  fi
+else
+  log "no scrub on one side (it starts with v0.8.0): the cursor is not checked"
 fi
 
 case "$EXPECT" in

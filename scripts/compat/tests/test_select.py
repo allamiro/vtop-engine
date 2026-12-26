@@ -329,9 +329,12 @@ class TheCommittedFile(unittest.TestCase):
         expected = select.load(select.DEFAULT_EXPECTED)
         full = select.matrix(expected, TAGS, "full")
         self.assertTrue(full)
-        manifest = {c["tag"]: c["expect"] for c in full if c["cell"] == "manifest"}
-        # Unchanged from the manifest-compat job this replaces.
-        self.assertEqual(manifest, {"v0.7.0": "hash-failure", "v0.8.0": "pass", "v0.9.0": "pass"})
+        manifest = {(c["direction"], c["tag"]): c["expect"] for c in full if c["cell"] == "manifest"}
+        # Forward is unchanged from the manifest-compat job this replaces.
+        self.assertEqual(manifest, {
+            ("forward", "v0.7.0"): "hash-failure", ("forward", "v0.8.0"): "pass", ("forward", "v0.9.0"): "pass",
+            ("upgrade", "v0.7.0"): "pass", ("upgrade", "v0.8.0"): "pass", ("upgrade", "v0.9.0"): "pass",
+        })
 
     def test_a_release_below_the_attributed_level_refuses_the_raised_meta_directory(self):
         """meta.sh's forward direction raises this build's directory to its
