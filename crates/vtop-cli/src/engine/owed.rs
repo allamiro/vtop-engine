@@ -31,6 +31,8 @@ use super::*;
 use crate::failed_ranges::without;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vtop_adapters::lost_range::{RangeFile, Reached};
+use vtop_state::path_walk::PathWalk;
+use vtop_state::{CommittedOver, Newest};
 
 /// The first pause after a try that failed, and the longest.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -334,6 +336,25 @@ pub(super) struct OwedRanges {
     pub(super) closing_patience: Duration,
     /// What this pass has left for `closing`.
     pub(super) closing_left: Duration,
+    /// How far the ledger's rows of a path were gone through for the newest one
+    /// of a file: of one file while the engine runs, and of all files of the path
+    /// at a start.
+    walks: tokio::sync::Mutex<HashMap<WalkOf, PathWalk>>,
+}
+
+/// The source, the path, and the file, where it is the only one asked about.
+type WalkOf = (SourceType, String, Option<u64>);
+
+/// What [`Engine::judge`] does to find the newest committed row of the file.
+#[derive(Clone, Copy)]
+enum Placing {
+    /// Go on until it is found. At a start, before anything is under way: a walk
+    /// through a path then holds for all its files.
+    ToTheEnd,
+    /// Go on until then, and at the next try from there.
+    Until(Instant),
+    /// Nothing: only whether something is missing is asked.
+    No,
 }
 
 impl Default for OwedRanges {
@@ -353,6 +374,7 @@ impl Default for OwedRanges {
             gone_for: GONE_FOR,
             closing_patience: PATIENCE,
             closing_left: PATIENCE,
+            walks: Default::default(),
         }
     }
 }
@@ -370,6 +392,12 @@ impl OwedRanges {
 
     pub(super) fn holds(&self, window: &RecordedWindow) -> bool {
         self.rows.holds(window)
+    }
+
+    /// A start is over: from now on a batch can be committed after a walk passed
+    /// its place.
+    pub(super) fn forget_the_walks(&mut self) {
+        self.walks.get_mut().clear();
     }
 
     /// The number of the read that a window comes from. Given in the order in
@@ -716,6 +744,13 @@ impl OwedRanges {
         let now = Instant::now();
         let mut due = Vec::new();
         let mut left = Vec::new();
+        if !self.walks.get_mut().is_empty() {
+            let owed = self.ranges.iter().chain(self.handed_back.values());
+            let files: std::collections::HashSet<WalkOf> = owed
+                .filter_map(|owed| walk_of(&owed.window.start))
+                .collect();
+            self.walks.get_mut().retain(|of, _| files.contains(of));
+        }
         if !self.last_read.is_empty() {
             let owed = self.ranges.iter().chain(self.handed_back.values());
             let windows = owed.map(|owed| &owed.window);
@@ -771,6 +806,15 @@ impl OwedRanges {
     }
 }
 
+/// Whether the ledger alone shows that a range is archived.
+enum Archived {
+    Yes,
+    No,
+    /// Nor does it show that it is not: not every row that could was read
+    /// ([`CommittedOver::Part`]).
+    NotKnown,
+}
+
 /// What is archived of a range, by the ledger and the file ([`Engine::judge`]).
 #[derive(Debug, Default)]
 struct Judged {
@@ -779,6 +823,12 @@ struct Judged {
     below: Vec<(i128, i128)>,
     /// Missing above it.
     above: Vec<(i128, i128)>,
+    /// Missing, and whether it is below or above is not known: the newest
+    /// committed range of the file was not found yet ([`vtop_state::Newest`]).
+    /// Nor are `through` and `resume` then. The range stays owed: handed back,
+    /// it would be read from where the file is committed, or read on from it
+    /// over all that is archived above.
+    unplaced: Vec<(i128, i128)>,
     /// Where the newest committed range ends, and the marker of that point.
     through: i128,
     resume: Option<ProgressMarker>,
@@ -787,11 +837,14 @@ struct Judged {
     /// The file was read again since, up to the same byte, and what it held below
     /// was not the same. So what it holds now is not read for the range.
     is_rewritten: bool,
+    /// A batch that holds more of it can be in the ledger, among rows that were
+    /// not read.
+    is_part: bool,
 }
 
 impl Judged {
     fn is_archived(&self) -> bool {
-        self.below.is_empty() && self.above.is_empty()
+        self.below.is_empty() && self.above.is_empty() && self.unplaced.is_empty()
     }
 }
 
@@ -806,6 +859,18 @@ enum Tried {
     Waits,
     /// Asked again after a pause.
     Failed,
+}
+
+/// The walk for the file of `marker` alone.
+fn walk_of(marker: &ProgressMarker) -> Option<WalkOf> {
+    match marker {
+        ProgressMarker::File { path, inode, .. }
+        | ProgressMarker::SyslogSpool { path, inode, .. } => {
+            let inode = inode.unwrap_or_default();
+            Some((marker.source_type(), path.clone(), Some(inode)))
+        }
+        ProgressMarker::Kafka { .. } => None,
+    }
 }
 
 /// When the batch of `window` was recorded, and under which id. One with no row
@@ -955,8 +1020,25 @@ impl Engine {
     /// rotated to: what is above the range in that file may be missing too, and
     /// a rewind reads on to its end. A file that is gone has nothing to read.
     pub(super) async fn settled(&mut self, rec: &BatchRecord) -> Result<Settled, VtopError> {
-        if !self.archived_since(rec).await? {
-            return Ok(Settled::No);
+        match self.archived_since(rec).await? {
+            Archived::Yes => {}
+            Archived::No => return Ok(Settled::No),
+            Archived::NotKnown => {
+                let window = RecordedWindow::from_row(rec);
+                tracing::warn!(
+                    batch_id = %rec.batch_id,
+                    source = window.source(),
+                    range = %window.range(),
+                    "whether failed range {} of {} is archived is not known: since it failed, more \
+                     batches of its path were archived than the engine reads to find out, and \
+                     those it read do not hold all of the range. `vtopctl audit-coverage` reads \
+                     every batch. The engine reads the range again where the file still has it, \
+                     so it can be in the archive twice",
+                    window.range(),
+                    window.source()
+                );
+                return Ok(Settled::No);
+            }
         }
         if self.committed_past(rec) {
             return Ok(Settled::Yes);
@@ -1059,7 +1141,7 @@ impl Engine {
     /// later read of the range, archived or failed, had another digest, the pages
     /// are not enough any more. The same object always is: it has the bytes of the
     /// range and no others.
-    async fn archived_since(&self, rec: &BatchRecord) -> Result<bool, VtopError> {
+    async fn archived_since(&self, rec: &BatchRecord) -> Result<Archived, VtopError> {
         let (start, end) = (&rec.progress_start, &rec.progress_end);
         let (ProgressMarker::File {
             path,
@@ -1074,13 +1156,20 @@ impl Engine {
             ..
         }) = start
         else {
-            return Ok(false);
+            return Ok(Archived::No);
         };
         let range = (start_position(start), end_position(end));
         let to = u64::try_from(range.1).unwrap_or_default();
+        let failed = (rec.created_at.as_str(), rec.batch_id.as_str());
         let committed = self
             .store
-            .committed_over(rec.source_type.clone(), path, *inode, *start_byte..to)
+            .committed_over(
+                rec.source_type.clone(),
+                path,
+                *inode,
+                *start_byte..to,
+                failed,
+            )
             .await?;
         let same_end = |row: &BatchRecord| {
             let tail = end.tail_fingerprint();
@@ -1091,17 +1180,14 @@ impl Engine {
         let mut missing = vec![range];
         let mut is_same_end = end.tail_fingerprint().is_none();
         let failed = (rec.created_at.as_str(), rec.batch_id.as_str());
-        let mut rows = committed.over.iter();
+        let mut rows = committed.found().iter();
         let is_rewritten =
             self.owed.is_outdated(end) || rows.any(|row| found_other_bytes(row, end, failed));
-        for row in &committed.over {
+        for row in committed.found() {
             let of = (
                 start_position(&row.progress_start),
                 end_position(&row.progress_end),
             );
-            if (&row.created_at, &row.batch_id) <= (&rec.created_at, &rec.batch_id) {
-                continue;
-            }
             let same_object = crate::rebuild::recorded_digest(rec.object_sha256.as_deref())
                 .is_some_and(|digest| {
                     crate::rebuild::recorded_digest(row.object_sha256.as_deref()) == Some(digest)
@@ -1114,20 +1200,26 @@ impl Engine {
             let same_start = pages.and_then(|(then, now)| now.same_content(then));
             let is_whole = of == range && same_start != Some(false);
             if is_whole && same_object {
-                return Ok(true);
+                return Ok(Archived::Yes);
             }
             if is_rewritten && !(of.1 == range.1 && has_same_bytes(end, &row.progress_end)) {
                 continue;
             }
             if is_whole && same_end(row) {
-                return Ok(true);
+                return Ok(Archived::Yes);
             }
             if same_start == Some(true) {
                 missing = without(&missing, of);
                 is_same_end |= same_end(row);
             }
         }
-        Ok(missing.is_empty() && is_same_end)
+        Ok(if missing.is_empty() && is_same_end {
+            Archived::Yes
+        } else if matches!(committed, CommittedOver::Part(_)) {
+            Archived::NotKnown
+        } else {
+            Archived::No
+        })
     }
 
     /// Recovery: `rec`'s source is committed past it. Retired when committed
@@ -1237,7 +1329,7 @@ impl Engine {
         // One that cannot be judged now is refused by the hand-back too, or
         // handed back whole.
         if let Some(Ok(judged)) = self.judge_window(window, verified).await? {
-            if !judged.below.is_empty() {
+            if !(judged.below.is_empty() && judged.unplaced.is_empty()) {
                 if !judged.is_rewritten && !self.owed.holds(window) {
                     self.say_missing(window, &judged);
                 }
@@ -1273,7 +1365,13 @@ impl Engine {
         };
         let failed = failed_at(window, row.as_ref());
         let range = (&window.start, &window.end);
-        let judged = self.judge(&file, range, (&failed.0, &failed.1), verified);
+        let judged = self.judge(
+            &file,
+            range,
+            (&failed.0, &failed.1),
+            verified,
+            Placing::ToTheEnd,
+        );
         Ok(Some(judged.await?))
     }
 
@@ -1321,7 +1419,8 @@ impl Engine {
             return vec![id.clone()];
         }
         let place = ByRange::<()>::place(window);
-        let rows = self.store.list_incomplete_batches().await;
+        let source_type = window.start.source_type();
+        let rows = self.store.list_incomplete_batches_of(source_type).await;
         let rows = rows.unwrap_or_default().into_iter().filter(|row| {
             row.source_name == window.source()
                 && ByRange::<()>::place(&RecordedWindow::from_row(row)) == place
@@ -1347,20 +1446,20 @@ impl Engine {
         }
         let all = |found: &ByRange<Range>| found.values().cloned().collect::<Vec<Range>>();
         // The hand-back was accepted, so most rows are REPLAY_REQUIRED by now.
-        let rows = match self.store.list_incomplete_batches().await {
+        let of_source = self.store.list_incomplete_batches_of(source_type.clone());
+        let rows = match of_source.await {
             Ok(rows) => rows,
             Err(e) => return (all(&found), Some(e)),
         };
         for row in rows {
-            if row.source_type != *source_type
-                || row.source_name != path
+            if row.source_name != path
                 || !matches!(row.state, BatchState::Failed | BatchState::ReplayRequired)
             {
                 continue;
             }
             // One that was read again is open until the next start. An error of
             // the ledger is no reason to leave the range out.
-            let archived = self.archived_since(&row).await.unwrap_or(false);
+            let archived = matches!(self.archived_since(&row).await, Ok(Archived::Yes));
             let window = RecordedWindow::from_row(&row);
             match found.get_mut(&window) {
                 Some((_, rows)) if archived => {
@@ -1498,12 +1597,14 @@ impl Engine {
         }
         left.extend(handed_back.values_mut().filter(|owed| owed.rows.is_empty()));
         // Read once more since, its rows can be cut in another way.
-        let rows = if left.is_empty() {
-            Vec::new()
-        } else {
-            let rows = self.store.list_incomplete_batches().await;
-            rows.unwrap_or_default()
-        };
+        let mut rows = Vec::new();
+        for source_type in [SourceType::File, SourceType::SyslogSpool] {
+            let mut types = left.iter().map(|owed| owed.window.start.source_type());
+            if types.any(|of| of == source_type) {
+                let open = self.store.list_incomplete_batches_of(source_type).await;
+                rows.extend(open.unwrap_or_default());
+            }
+        }
         for owed in left {
             let window = &owed.window;
             let source_type = window.start.source_type();
@@ -1550,7 +1651,23 @@ impl Engine {
     /// Say that recovery found a range below the position of its file that no
     /// committed batch holds.
     fn say_missing(&self, window: &RecordedWindow, judged: &Judged) {
-        let bytes: i128 = judged.below.iter().map(|(from, to)| to - from).sum();
+        let missing = judged.below.iter().chain(&judged.unplaced);
+        let bytes: i128 = missing.map(|(from, to)| to - from).sum();
+        if judged.is_part {
+            tracing::warn!(
+                source_type = %window.start.source_type(),
+                source = window.source(),
+                range = %window.range(),
+                bytes = i64::try_from(bytes).unwrap_or(i64::MAX),
+                "{bytes} bytes of range {} of {} are in none of the archived batches that were \
+                 looked at, and the path has more of them than that. The engine reads the bytes \
+                 again and archives them, perhaps a second time, and tries again if that fails. \
+                 Keep the file until then",
+                window.range(),
+                window.source()
+            );
+            return;
+        }
         tracing::warn!(
             source_type = %window.start.source_type(),
             source = window.source(),
@@ -1581,6 +1698,7 @@ impl Engine {
         (start, end): (&ProgressMarker, &ProgressMarker),
         failed: (&str, &str),
         verified: &[BatchRecord],
+        placing: Placing,
     ) -> Result<std::io::Result<Judged>, VtopError> {
         let (ProgressMarker::File { path, inode, .. }
         | ProgressMarker::SyslogSpool { path, inode, .. }) = start
@@ -1596,39 +1714,26 @@ impl Engine {
                 path,
                 inode.unwrap_or_default(),
                 bytes(range.0)..bytes(range.1),
+                failed,
             )
             .await?;
-        let mut rows = committed.over.iter().chain(verified);
+        let mut rows = committed.found().iter().chain(verified);
         let mut judged = Judged {
             is_rewritten: self.owed.is_outdated(end)
                 || rows.any(|row| found_other_bytes(row, end, failed)),
+            is_part: matches!(committed, CommittedOver::Part(_)),
             ..Judged::default()
         };
         let resumed = match file.resumed() {
             Ok(resumed) => resumed,
             Err(e) => return Ok(Err(e)),
         };
-        for row in &committed.newest {
-            let at = row.resumes_from();
-            match file.holds(at, at) {
-                Ok(true) if judged.resume.is_none() || end_position(at) < judged.through => {
-                    judged.through = end_position(at);
-                    judged.resume = Some(at.clone());
-                }
-                Ok(_) => {}
-                Err(e) => return Ok(Err(e)),
-            }
-        }
         let mut missing = vec![range];
         // What a start recognised is archived under the path it had before.
         if let Some(at) = resumed {
             missing = without(&missing, (0, end_position(at)));
-            if judged.resume.is_none() {
-                judged.through = end_position(at);
-                judged.resume = Some(at.clone());
-            }
         }
-        for (rows, is_committed) in [(committed.over.as_slice(), true), (verified, false)] {
+        for (rows, is_committed) in [(committed.found(), true), (verified, false)] {
             for row in rows {
                 let written = (row.created_at.as_str(), row.batch_id.as_str());
                 if missing.is_empty() || written <= failed {
@@ -1653,6 +1758,36 @@ impl Engine {
                 }
             }
         }
+        if missing.is_empty() {
+            return Ok(Ok(judged));
+        }
+        let newest = match placing {
+            Placing::No => Newest::NotKnown,
+            _ => self.newest_of_file(start, placing).await?,
+        };
+        let newest = match newest {
+            Newest::Is(rows) => rows,
+            Newest::Absent => Vec::new(),
+            Newest::NotKnown => {
+                judged.unplaced = missing;
+                return Ok(Ok(judged));
+            }
+        };
+        for row in &newest {
+            let at = row.resumes_from();
+            match file.holds(at, at) {
+                Ok(true) if judged.resume.is_none() || end_position(at) < judged.through => {
+                    judged.through = end_position(at);
+                    judged.resume = Some(at.clone());
+                }
+                Ok(_) => {}
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        if let (None, Some(at)) = (&judged.resume, resumed) {
+            judged.through = end_position(at);
+            judged.resume = Some(at.clone());
+        }
         for (from, to) in missing {
             let split = judged.through.clamp(from, to);
             if from < split {
@@ -1663,6 +1798,38 @@ impl Engine {
             }
         }
         Ok(Ok(judged))
+    }
+
+    /// The newest committed row of the file that `marker` is of.
+    async fn newest_of_file(
+        &self,
+        marker: &ProgressMarker,
+        placing: Placing,
+    ) -> Result<Newest, VtopError> {
+        let Some((source_type, path, Some(inode))) = walk_of(marker) else {
+            return Ok(Newest::Absent);
+        };
+        let (of, until, new_walk) = match placing {
+            Placing::Until(until) => (Some(inode), Some(until), PathWalk::of_file(inode)),
+            _ => (None, None, PathWalk::of_all_files()),
+        };
+        let mut walks = self.owed.walks.lock().await;
+        let key = (source_type.clone(), path.clone(), of);
+        let is_first = !walks.contains_key(&key);
+        let walk = walks.entry(key).or_insert(new_walk);
+        let store = self.store.as_ref();
+        let newest = walk.newest_of_file(store, &source_type, &path, inode, until);
+        let newest = newest.await?;
+        if is_first && matches!(newest, Newest::NotKnown) {
+            tracing::info!(
+                source = %path,
+                inode,
+                "the last committed batch of a file with a failed range was not found yet: the \
+                 state store has very many batches of other files at its path. The range is not \
+                 given up; the search goes on"
+            );
+        }
+        Ok(newest)
     }
 
     /// Try the ranges of `source_type` that are owed and due, before the pass
@@ -1852,7 +2019,7 @@ impl Engine {
         let rows = self.attempts(&closing.rows).await?;
         let failed = failed_at(&window, rows.last());
         let range = (&window.start, &window.end);
-        let judged = self.judge(&file, range, (&failed.0, &failed.1), &[]);
+        let judged = self.judge(&file, range, (&failed.0, &failed.1), &[], Placing::No);
         match judged.await? {
             Ok(judged) if judged.is_archived() => {}
             // The rows stay open where the file was written again since: the
@@ -1971,12 +2138,13 @@ impl Engine {
         if !self.settle_unit(adapter, &window, until, outcomes).await {
             return Ok(Tried::Failed);
         }
-        let mut verified = Vec::new();
+        let (mut verified, mut is_unsettled) = (Vec::new(), false);
         for held in self
             .unsettled
             .iter()
             .filter(|row| row.source_type == source_type && row.source_name == window.source())
         {
+            is_unsettled = true;
             if let Some(row) = self.store.get_batch(&held.batch_id).await? {
                 if row.state == BatchState::Verified {
                     verified.push((held.held_back, row));
@@ -1992,7 +2160,13 @@ impl Engine {
         let failed = failed_at(&window, rows.last());
         let failed = (failed.0.as_str(), failed.1.as_str());
         let range = (&window.start, &window.end);
-        let judged = match self.judge(&file, range, failed, &verified).await? {
+        let judged = self.judge(&file, range, failed, &verified, Placing::Until(until));
+        let judged = judged.await?;
+        // One that is committed later has a place that the walk may have passed.
+        if let Some(of) = walk_of(&window.start).filter(|_| is_unsettled) {
+            self.owed.walks.get_mut().remove(&of);
+        }
+        let judged = match judged {
             Ok(judged) => judged,
             Err(e) => {
                 self.still_owed(owed, &e);
@@ -2008,6 +2182,10 @@ impl Engine {
         }
         if judged.is_rewritten {
             return Ok(self.give_up(adapter, owed, WRITTEN_AGAIN));
+        }
+        if !judged.unplaced.is_empty() {
+            self.still_owed(owed, &NOT_PLACED);
+            return Ok(Tried::Waits);
         }
         // A commit that is still to be recorded would leave its row older than
         // the one written here, and a start would resume from this one's.
@@ -2336,6 +2514,12 @@ const WRITTEN_AGAIN: &str =
      Bytes of the range may be missing from the archive, but it can also be that only bytes below \
      it were changed. Compare the range with a copy of the file from before, or with the file \
      itself if its first content was put back, and archive from there what is missing";
+
+/// Why a range is not tried yet. Not a fault of its file.
+const NOT_PLACED: &str =
+    "its file can be read, but the last committed batch of that file was not found yet in the \
+     state store, which has very many batches of other files at the same path. The search goes on \
+     from where it came to";
 
 /// A range that was counted, and tried again since, is given up after all.
 fn say_given_up(window: &RecordedWindow, why: &dyn std::fmt::Display) {

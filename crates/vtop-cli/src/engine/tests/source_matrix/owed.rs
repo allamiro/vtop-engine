@@ -112,6 +112,24 @@ impl Rig {
                 row.batch_id.replace('\'', "''")
             );
         }
+        self.on_the_ledger(sql).await;
+        let after = open_rows(url).await;
+        let arrived: Vec<_> = after.iter().map(seen_and_digests).collect();
+        let wanted: Vec<_> = before
+            .iter()
+            .map(|row| {
+                let digests = seen_and_digests(row).map(|(_, digest)| digest);
+                assert!(digests[1].is_some(), "it has one to lose: {row:?}");
+                digests.map(|digest| (Some(seen.to_owned()), digest.filter(|_| has_digest)))
+            })
+            .collect();
+        assert_eq!(arrived, wanted);
+    }
+
+    /// Run `sql` on the ledger that the next engine opens.
+    async fn on_the_ledger(&self, sql: String) {
+        let ledger = self.cfg.resolve_state_store().unwrap();
+        let url = ledger.expose_secret();
         // `execute_raw` takes literals; a test process is short.
         let sql: &'static str = Box::leak(sql.into_boxed_str());
         if ledger.is_postgres() {
@@ -124,17 +142,38 @@ impl Rig {
             let on = vtop_state::SqliteStateStore::connect(url).await.unwrap();
             on.execute_raw(sql).await.unwrap();
         }
-        let after = open_rows(url).await;
-        let arrived: Vec<_> = after.iter().map(seen_and_digests).collect();
-        let wanted: Vec<_> = before
-            .iter()
-            .map(|row| {
-                let digests = seen_and_digests(row).map(|(_, digest)| digest);
-                assert!(digests[1].is_some(), "it has one to lose: {row:?}");
-                digests.map(|digest| (Some(seen.to_owned()), digest.filter(|_| has_digest)))
-            })
-            .collect();
-        assert_eq!(arrived, wanted);
+    }
+
+    /// So many more committed batches at the path, of the file that has the
+    /// newest one, and as new as that one. They hold what it holds.
+    async fn crowd_the_path(&self, batches: usize) {
+        let newest = "(SELECT batch_id FROM batches WHERE state = 'source_committed' \
+                       ORDER BY created_at DESC, batch_id DESC LIMIT 1)";
+        self.on_the_ledger(format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {batches}) \
+             INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+                                  progress_start_json, progress_end_json, object_uri, \
+                                  object_sha256, created_at, updated_at) \
+             SELECT batch_id || '-crowd-' || i, tenant, source_type, source_name, format, \
+                    'batching', progress_start_json, progress_end_json, object_uri, \
+                    object_sha256, created_at, updated_at \
+               FROM batches, n WHERE batch_id = {newest}; \
+             UPDATE batches SET state = 'verified' WHERE batch_id LIKE '%-crowd-%'; \
+             UPDATE batches SET state = 'source_committed' WHERE batch_id LIKE '%-crowd-%';"
+        ))
+        .await;
+    }
+
+    /// The rows as v0.12 wrote them: its markers had no digest.
+    async fn as_v0_12_wrote_them(&self) {
+        let ledger = self.cfg.resolve_state_store().unwrap();
+        let without = |column: &str| match ledger.is_postgres() {
+            true => format!("{column} = ({column}::jsonb - 'prefix_digest')::text"),
+            false => format!("{column} = json_remove({column}, '$.prefix_digest')"),
+        };
+        let (start, end) = (without("progress_start_json"), without("progress_end_json"));
+        self.on_the_ledger(format!("UPDATE batches SET {start}, {end};"))
+            .await;
     }
 
     /// Start again, with the file open.
@@ -917,6 +956,48 @@ async fn a_range_that_was_read_again_is_retired_without_its_file() {
             if after != "renamed" || source == Source::SyslogSpool {
                 rig.row_of(0, BatchState::Superseded).await;
             }
+        }
+    }
+}
+
+/// More batches of the path were archived since the range failed than the ledger
+/// reads for the answer, and none that it read holds the range. The range was
+/// archived, but that is not known: it is read again where the file is there, and
+/// where it is gone the log does not call it lost without saying so.
+#[tokio::test]
+async fn a_range_among_too_many_batches_is_not_known_to_be_archived() {
+    const NOT_KNOWN: &str = "is archived is not known";
+    for source in FILES {
+        for (part, gone) in [(false, false), (false, true), (true, false), (true, true)] {
+            let at = format!("{source:?}, part: {part}, gone: {gone}");
+            let mut rig = rig(source, "owed-too-many", 2).await;
+            rig.write(APP, "failed", 2).await;
+            rig.fail_batches(1, None).await;
+            rig.settle().await;
+            rig.write(APP, "above", 2).await;
+            rig.settle().await;
+            rig.assert_once(&at).await;
+            rig.stop();
+            if gone {
+                std::fs::remove_file(rig.path(APP)).unwrap();
+            }
+            let mut engine = rig.new_engine().await;
+            let ledger = FaultyLedger::install(&mut engine, &[]).await;
+            ledger
+                .only_part
+                .store(part, std::sync::atomic::Ordering::Relaxed);
+            rig.recover(engine).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+            assert_eq!(times(&rig, NOT_KNOWN), usize::from(part), "{at}");
+            assert_eq!(rig.refused(), u64::from(part && gone), "{at}");
+            assert_eq!(times(&rig, "are not in the archive"), 0, "{at}");
+            // Read again it is the same batch, and replaces its own object.
+            rig.assert_once(&at).await;
+            let mut ranges = rig.committed_ranges().await;
+            ranges.retain(|&(start, _)| start == 0);
+            let times = 1 + usize::from(part && !gone);
+            assert_eq!(ranges.len(), times, "{at}: archived again");
         }
     }
 }
@@ -3901,5 +3982,102 @@ async fn a_short_file_written_anew_that_fails_at_the_same_byte_is_archived() {
         assert_eq!(rig.refused(), 1, "{source:?}: the old one is named");
         let twice = rig.groups(|copies| copies > 1).await;
         assert_eq!(twice, Vec::<String>::new(), "{source:?}");
+    }
+}
+
+/// A range failed, later ones of its file are committed, the file was rotated,
+/// and the new file at the path has more batches than the ledger looks through
+/// for the newest one of a file. The range was archived nowhere. It is archived
+/// once, by an engine that runs on and by the next start, also from the rows that
+/// v0.12 left.
+#[tokio::test]
+async fn a_range_whose_file_was_rotated_long_ago_is_archived_once() {
+    if no_mode_stops_us() {
+        return;
+    }
+    let mut wrong = Vec::new();
+    for source in [Source::File, Source::WholeFile] {
+        for (starts, v0_12) in [(true, false), (true, true), (false, false)] {
+            let mut rig = rig(source, "owed-crowded", 2).await;
+            rig.leave_behind(APP, "failed", 2, "above", true).await;
+            rotate(&rig.path(APP));
+            for _ in 0..2 {
+                rig.write(APP, "new", 1).await;
+                rig.pass_unforced().await;
+            }
+            rig.pass_unforced().await;
+            assert_eq!(rig.lines_lost().await, ["failed"], "{source:?}");
+            if starts {
+                rig.stop();
+            }
+            rig.crowd_the_path(10_001).await;
+            if v0_12 {
+                rig.as_v0_12_wrote_them().await;
+            }
+            let_in(&rig.path("app.log.1"));
+            if starts {
+                rig.start().await;
+            }
+            let until = Instant::now() + Duration::from_secs(20);
+            while !rig.lines_lost().await.is_empty() && Instant::now() < until {
+                let _ = rig.pass(false).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            rig.settle().await;
+            let lost = rig.lines_lost().await;
+            let twice = rig.groups(|copies| copies > 1).await;
+            let refused = rig.refused();
+            if (lost.len(), twice.len(), refused) != (0, 0, 0) {
+                wrong.push(format!(
+                    "{source:?}, starts: {starts}, v0.12: {v0_12}: lost {lost:?}, twice                      {twice:?}, refused {refused}, named {:?}",
+                    alarms(&rig)
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same, and no pass has time to go through all of the path. The search goes
+/// on in the next one. Until it is over the range is neither handed back nor
+/// given up, and the log names it like any other that does not get archived.
+#[tokio::test]
+async fn a_range_waits_for_the_last_batch_of_its_file_to_be_found() {
+    if no_mode_stops_us() {
+        return;
+    }
+    const NOT_FOUND: &str = "was not found yet: the state store has very many batches";
+    const NAMED: &str = "failed and could not be read again for";
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = rig(source, "owed-crowded-slow", 2).await;
+        rig.leave_behind(APP, "failed", 2, "above", true).await;
+        rotate(&rig.path(APP));
+        for _ in 0..2 {
+            rig.write(APP, "new", 1).await;
+            rig.pass_unforced().await;
+        }
+        rig.pass_unforced().await;
+        assert_eq!(rig.lines_lost().await, ["failed"], "{at}");
+        rig.crowd_the_path(45_000).await;
+        rig.engine().owed.patience = Duration::ZERO;
+        rig.engine().owed.report_after = Duration::ZERO;
+        let_in(&rig.path("app.log.1"));
+        let refused = rig.refused();
+        let mut waited = 0;
+        let until = Instant::now() + Duration::from_secs(60);
+        while !rig.lines_lost().await.is_empty() && Instant::now() < until {
+            let _ = rig.pass(false).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let is_owed = rig.engine().ranges_owed(&source.source_type()) == 1;
+            waited += usize::from(is_owed && times(&rig, NOT_FOUND) > 0);
+        }
+        // Five pages, one for each try.
+        assert!(waited >= 4, "{at}: {waited}");
+        assert_eq!(times(&rig, NOT_FOUND), 1, "{at}");
+        assert_eq!(times(&rig, NAMED), 1, "{at}");
+        assert_eq!(rig.refused(), refused + 1, "{at}");
+        rig.settle().await;
+        rig.assert_once(&at).await;
     }
 }
