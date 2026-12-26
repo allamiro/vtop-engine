@@ -483,7 +483,10 @@ impl OwedRanges {
             return false;
         }
         let place = ByRange::<()>::place(&owed.window);
-        let Some(first) = self.found.get(&place) else {
+        // The first one can be outdated since it was found: a batch of the file that
+        // was under way failed, and was of other bytes.
+        let first = self.found.get(&place);
+        let Some(first) = first.filter(|first| !self.is_outdated(&first.end)) else {
             self.found.insert(place, owed.window.clone());
             return false;
         };
@@ -542,8 +545,9 @@ impl OwedRanges {
     /// `window`, a range with a row, begins below the byte that this start
     /// resumed its file at. It recognised the file, and what is below that byte
     /// is archived under another name: the first part of the range, or all of it.
-    /// The next start cannot know that once the file has a committed row under
-    /// this one, and would archive those bytes again. Whether the file can be
+    /// Once the file has a committed row under this one, the next start has to
+    /// hash it to find that out, and archives those bytes again where that does
+    /// not prove it (`FileSource::look_again_at`). Whether the file can be
     /// opened just now does not matter: the row stays open either way.
     pub(super) fn close_when_archived(&mut self, window: &RecordedWindow, rows: Vec<String>) {
         if let Some(closing) = self.closing.get_mut(window) {
@@ -1222,7 +1226,7 @@ impl Engine {
     /// Recovery: whether this engine closes the row `rec` itself once its range
     /// is archived. It is on the list for that from here on
     /// ([`OwedRanges::close_when_archived`]), whatever the ledger answers next: a
-    /// row that is left open costs a duplicate at the next start.
+    /// row that is left open can cost a duplicate at the next start.
     pub(super) fn closes_when_archived(&mut self, rec: &BatchRecord) -> bool {
         let closes = self.resumes_above(rec);
         if closes {
@@ -1713,7 +1717,7 @@ impl Engine {
     /// Close the rows of the ranges of [`OwedRanges::close_when_archived`] that
     /// are archived by now. One that is not, or whose file cannot be read, is
     /// looked at again after the next commit of its file, or a minute later. A
-    /// row that stays open costs a duplicate at the next start.
+    /// row that stays open can cost a duplicate at the next start.
     ///
     /// The pass waits for this, so it ends when the time of the pass for it is
     /// over, or when the ledger does not answer. In a forced pass, after which
@@ -1844,7 +1848,8 @@ impl Engine {
                             error = %e,
                             "the row of failed range {} of {} could not be closed: {e}. All of \
                              the range is archived. The engine tries again while it runs. Stopped \
-                             before that, the next start archives the first bytes of the range a \
+                             before that, the next start compares the file with what is archived \
+                             and closes the row, or can archive the first bytes of the range a \
                              second time; nothing to do",
                             window.range(),
                             window.source()
@@ -2315,4 +2320,71 @@ fn say_archived(adapter: &mut dyn SourceAdapter, window: &RecordedWindow) {
         range = %window.range(),
         "a failed range is archived after all"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vtop_core::types::PrefixDigest;
+
+    /// Bytes 0 to 40 of a file that held `content` below byte 40.
+    fn window(content: &str) -> RecordedWindow {
+        let marker = |end_byte| ProgressMarker::File {
+            path: "/a.log".into(),
+            inode: Some(7),
+            start_byte: 0,
+            end_byte,
+            file_size: 40,
+            mtime: String::new(),
+            content_fingerprint: None,
+            tail_fingerprint: None,
+            ctime: None,
+            prefix_digest: None,
+        };
+        let digest = PrefixDigest {
+            block: 1,
+            chain: content.into(),
+            sha256: content.into(),
+        };
+        RecordedWindow {
+            start: marker(0),
+            end: marker(40).with_prefix_digest(Some(digest)),
+            sealed_at: None,
+            digest: None,
+            object_uri: None,
+            batch_id: None,
+            record_count: None,
+            bounded: false,
+            above_replay: false,
+        }
+    }
+
+    /// A range is found in its file, and a batch of that file that was under way
+    /// then fails: it was of other bytes. The range is put back, and one of the
+    /// later content is tried in the same pass. It is no part of the first one,
+    /// which is given up. A further attempt at the later content is a part of it.
+    #[test]
+    fn a_range_that_is_outdated_during_its_own_try_takes_no_other_one_in() {
+        let mut ranges = OwedRanges::default();
+        let [first, later] = ["first", "later"].map(window);
+        let owed = |window: &RecordedWindow, row: &str| {
+            Owed::new(window.clone(), vec![row.to_owned()], Vec::new(), false)
+        };
+        let number = ranges.number_read();
+        ranges.was_read(&first.end, number);
+        let mut tried = owed(&first, "a");
+        assert!(!ranges.join(&mut tried), "the first one that is found");
+        assert!(!ranges.is_outdated(&first.end), "the control");
+
+        let number = ranges.number_read();
+        ranges.was_read(&later.end, number);
+        ranges.put_back(tried);
+        let mut tried = owed(&later, "b");
+        assert!(!ranges.join(&mut tried), "a part of an outdated one");
+        ranges.put_back(tried);
+        assert!(ranges.join(&mut owed(&later, "c")), "the same bytes");
+
+        assert_eq!(ranges.rows.get(&first).unwrap(), &["a"]);
+        assert_eq!(ranges.rows.get(&later).unwrap(), &["b", "c"]);
+    }
 }

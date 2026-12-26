@@ -249,6 +249,21 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn is_committed_from(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        at: u64,
+    ) -> Result<bool, VtopError> {
+        self.within(
+            "is_committed_from",
+            self.point,
+            self.inner.is_committed_from(source_type, path, inode, at),
+        )
+        .await
+    }
+
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {
         self.while_answering(
             "committed_kafka_offsets",
@@ -796,6 +811,12 @@ mod tests {
                 .committed_over(SourceType::File, "/a.log", 1, 0..1)
                 .await,
             "committed_over",
+        );
+        assert_expired(
+            store
+                .is_committed_from(SourceType::File, "/a.log", 1, 0)
+                .await,
+            "is_committed_from",
         );
         assert_expired(store.list_batches().await, "list_batches");
         assert_expired(

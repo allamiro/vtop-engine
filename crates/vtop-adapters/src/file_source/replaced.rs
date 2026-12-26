@@ -97,7 +97,7 @@ impl FileSource {
         if self.cursors.is_empty() {
             return None;
         }
-        let mut files = self.unnamed_files();
+        let mut files = self.files_to_compare();
         files.retain(|file| file.len > 0);
         let head = |file: &Unnamed| first_page(&file.path).map(|(_, head)| head);
         (!files.is_empty()).then(|| WantedContents::of(files.iter().filter_map(head)))
@@ -131,8 +131,12 @@ impl FileSource {
         let mut used = std::collections::HashSet::new();
         let mut recognised = Vec::new();
         for Unnamed {
-            path, inode, len, ..
-        } in self.unnamed_files()
+            path,
+            inode,
+            len,
+            again,
+            ..
+        } in self.files_to_compare()
         {
             let Some((file, head)) = first_page(&path) else {
                 continue;
@@ -159,12 +163,34 @@ impl FileSource {
                 let Some(of) = CopyOf::of(row, inode).filter(|of| of.has_pages(&file)) else {
                     continue;
                 };
+                if again && !self.is_compared_again(&path, row) {
+                    break;
+                }
                 let known = rows.of_content(row, batch_id);
+                self.hashed += 1;
                 let (file, proving) = (file.clone(), path.clone());
                 let proving = move || prove_copy(&file, &of, known, &proving);
-                if let Ok(Some(copy)) = tokio::task::spawn_blocking(proving).await {
-                    used.insert(n);
-                    recognised.extend(self.resume_copy(path, inode, row, copy));
+                let proven = tokio::task::spawn_blocking(proving).await;
+                let proven = proven.unwrap_or_else(|e| {
+                    Err(std::io::Error::other(vtop_core::task_ended(
+                        e.is_panic(),
+                        &e,
+                    )))
+                });
+                match proven {
+                    Ok(copy) if again => {
+                        used.insert(n);
+                        self.note_archived_elsewhere(&path, inode, row, copy);
+                        break;
+                    }
+                    Ok(copy) => {
+                        used.insert(n);
+                        recognised.extend(self.resume_copy(path, inode, row, copy));
+                        break;
+                    }
+                    Err(error) => Self::say_not_proven(&path, row, again, &error),
+                }
+                if again {
                     break;
                 }
             }
