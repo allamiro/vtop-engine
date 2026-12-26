@@ -10,7 +10,7 @@ env:
   APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
 jobs:
   proof:
-    name: fmt, clippy, tests, and the test without the limit
+    name: fmt, clippy, tests, and each part taken out
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
