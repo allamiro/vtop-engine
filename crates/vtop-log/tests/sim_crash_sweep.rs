@@ -1041,6 +1041,9 @@ fn sim_a_truncation_goes_on_after_an_error_at_every_operation() {
                         assert!(lasts, "one error leaves the range open ({context})");
                         // What it refuses, and what it still answers.
                         assert_eq!(set.next_offset(), cut, "{context}");
+                        let (id, epoch) =
+                            (range_record(0).producer_id, range_record(0).producer_epoch);
+                        assert_eq!(set.next_sequence(id, epoch), 0, "{context}");
                         set.commit().unwrap_err();
                         sim.set_fault(FaultPlan::None);
                         // Up to the cut, or up to the tail that was given up.
