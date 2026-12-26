@@ -988,11 +988,8 @@ impl vtop_log::env::Storage for HoldingStorage {
     }
 }
 
-/// D5 (#752), a guard: no member of a group is answered before the group's
-/// fsync returns. The data barrier is held mid-group; while it is, nothing
-/// may come back, and once it returns every member is acknowledged.
-#[test]
-fn no_member_is_acknowledged_before_the_groups_fsync_returns() {
+/// A leader of a range without replicas, on storage behind the gate.
+fn gated_leader(config: GroupCommitConfig) -> (TempDir, Arc<SyncGate>, Arc<LocalBroker>) {
     let dir = tempfile::tempdir().unwrap();
     let gate = Arc::new(SyncGate::default());
     let env = vtop_log::env::Env {
@@ -1023,11 +1020,21 @@ fn no_member_is_acknowledged_before_the_groups_fsync_returns() {
     .unwrap();
     let epochs = ProducerEpochJournal::open(dir.path().join("epochs")).unwrap();
     let broker = Arc::new(
-        LocalBroker::new(segment, epochs, range.clone(), FENCING_EPOCH)
+        LocalBroker::new(segment, epochs, range, FENCING_EPOCH)
             .unwrap()
-            .with_group_commit(sealing_at(3))
+            .with_group_commit(config)
             .unwrap(),
     );
+    (dir, gate, broker)
+}
+
+/// D5 (#752), a guard: no member of a group is answered before the group's
+/// fsync returns. The data barrier is held mid-group; while it is, nothing
+/// may come back, and once it returns every member is acknowledged.
+#[test]
+fn no_member_is_acknowledged_before_the_groups_fsync_returns() {
+    let (_dir, gate, broker) = gated_leader(sealing_at(3));
+    let range = range_identity();
     gate.armed.store(true, Ordering::SeqCst);
     let (answered_tx, answered) = std::sync::mpsc::channel();
     let handles: Vec<_> = (0..3u128)
@@ -1062,6 +1069,80 @@ fn no_member_is_acknowledged_before_the_groups_fsync_returns() {
         expect_ok(answer);
     }
     assert_eq!(broker.group_commit().unwrap().metrics().commits_total(), 1);
+}
+
+/// A leader that hands its lease back while its disk hangs (#727). The append
+/// in the fsync holds every lock, and is refused once the disk answers. No
+/// replica is asked for it.
+#[test]
+fn an_append_whose_fsync_outlives_the_lease_is_not_acknowledged() {
+    let staged = staged_leader(one_request_groups(), SegmentConfig::default(), usize::MAX);
+    staged.sync.armed.store(true, Ordering::SeqCst);
+    let answer = send(&staged.leader, 0xB0, 0);
+    staged.sync.await_entered();
+    staged.leader.stop_acknowledging();
+    still_unanswered(&answer, "the append whose fsync hangs");
+    staged.sync.release();
+    expect_refused_as_fenced(answer_of(&answer, "the append"));
+    assert!(staged.rounds.calls().is_empty());
+    assert_eq!(staged.cluster_committed.get(), 0);
+}
+
+/// The same at a local fsync, which only a range without replicas accepts.
+/// Alone, and beside a request for which the log refuses the group, so that
+/// each of the two is run again alone.
+#[test]
+fn a_local_append_whose_fsync_outlives_the_lease_is_not_acknowledged() {
+    for first_sequences in [&[0][..], &[0, 5]] {
+        let (_dir, gate, leader) = gated_leader(sealing_at(first_sequences.len()));
+        gate.armed.store(true, Ordering::SeqCst);
+        let answers: Vec<_> = (0xB0..)
+            .zip(first_sequences)
+            .map(|(producer, &sequence)| {
+                let (answered, answer) = std::sync::mpsc::channel();
+                let leader = Arc::clone(&leader);
+                thread::spawn(move || {
+                    let producer = Uuid::from_u128(producer);
+                    let mut frame = produce_frame(range_identity(), producer, sequence, 1);
+                    if let Message::ProduceRequest(request) = &mut frame.message {
+                        request.durability = WireDurability::LocalFsync;
+                    }
+                    let _ = answered.send(leader.handle(Role::Producer, frame));
+                });
+                answer
+            })
+            .collect();
+        gate.await_entered();
+        let splits = leader
+            .group_commit()
+            .unwrap()
+            .metrics()
+            .split_groups_total();
+        assert_eq!(splits, first_sequences.len() as u64 - 1);
+        leader.stop_acknowledging();
+        still_unanswered(&answers[0], "the append whose fsync hangs");
+        gate.release();
+        expect_refused_as_fenced(answer_of(&answers[0], "the append"));
+    }
+}
+
+/// The same for one that waits for its replicas when the lease goes back.
+#[test]
+fn an_append_whose_quorum_outlives_the_lease_is_not_acknowledged() {
+    let staged = held_rounds();
+    let answer = send(&staged.leader, 0xB0, 0);
+    staged.rounds.await_called(1);
+    staged.leader.stop_acknowledging();
+    staged.rounds.release(usize::MAX);
+    expect_refused_as_fenced(answer_of(&answer, "the append"));
+    assert_eq!(staged.cluster_committed.get(), 0);
+}
+
+fn expect_refused_as_fenced(answer: WireFrame) {
+    match answer.message {
+        Message::Error(ErrorResponse { code, .. }) => assert_eq!(code, ErrorCode::Fenced),
+        other => panic!("acknowledged after the lease went back: {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------

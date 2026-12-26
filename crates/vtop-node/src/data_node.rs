@@ -1669,7 +1669,8 @@ async fn run_follower(
         let ended = end_of(watcher_task.as_mut().map(|task| &mut task.0)).await;
         format!("lease watcher {}", why_it_ended(ended.map(Ok::<_, String>)))
     };
-    let fatal = serve_until_stopped(
+    let connections = server.connection_limit();
+    let Stopped { fatal, .. } = serve_until_stopped(
         &config,
         observability,
         told_to_stop,
@@ -1677,6 +1678,7 @@ async fn run_follower(
         (
             "replica server",
             server.serve(listener, oneshot_on_shutdown(shutdown)),
+            || connections.open() as u64,
         ),
         watcher_ends,
     )
@@ -1688,15 +1690,8 @@ async fn run_follower(
     if let Some(mut task) = watcher_task.filter(|task| !task.0.is_finished()) {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut task.0).await;
     }
-    match follower.quiesce() {
-        Ok(committed) => vtop_meta::stdout_line!(
-            "data_node_stopped role=follower node={} committed={committed}",
-            config.node_uuid
-        ),
-        Err(error) => {
-            vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
-        }
-    }
+    let committed = last_commit(LAST_COMMIT_LIMIT, async {}, move || follower.quiesce()).await;
+    say_what_was_committed("follower", config.node_uuid, committed);
     match fatal {
         Some(error) => Err(error),
         None => Ok(()),
@@ -2357,12 +2352,21 @@ async fn run_leader(
             }
         }
     };
-    let fatal = serve_until_stopped(
+    let metrics = Arc::clone(server.metrics());
+    let sessions = || -> u64 {
+        let roles = vtop_broker::server_metrics::ROLES.into_iter();
+        roles.map(|role| metrics.sessions_active(role)).sum()
+    };
+    let Stopped { since, fatal } = serve_until_stopped(
         &config,
         observability,
         told_to_stop,
         &stop,
-        ("native server", server.serve(listener, shutdown_rx)),
+        (
+            "native server",
+            server.serve(listener, shutdown_rx),
+            sessions,
+        ),
         a_task_ends,
     )
     .await;
@@ -2380,33 +2384,28 @@ async fn run_leader(
     // the request it was in — joined HERE, before the lease goes back, so
     // no Kafka append can land after the range is released or after the
     // final boundary below is committed.
-    if let Some(task) = kafka_task.filter(|task| !task.is_finished()) {
-        if tokio::time::timeout(kafka_drain, task).await.is_err() {
+    if let Some(mut task) = kafka_task.filter(|task| !task.is_finished()) {
+        if let Err(limit) = drained(&mut task, kafka_drain, since, agent_drain).await {
             vtop_meta::stderr_line!(
-                "kafka gateway did not drain within {kafka_drain:?}; releasing anyway"
+                "kafka gateway did not drain within {limit:?}; releasing anyway"
             );
         }
     }
     // Stop admitting and drain FIRST (the serve above has returned), only
     // then hand the range back — see the channel's comment for why the order
     // is load-bearing.
-    if let Some((lease, publisher, task)) = agent {
-        let stand_in = || lease_agent(&config, lease, publisher, None);
-        hand_the_lease_back(&release_lease, task, stand_in, agent_drain).await;
-    }
+    let hand_back = async {
+        if let Some((lease, publisher, task)) = agent {
+            let stand_in = || lease_agent(&config, lease, publisher, None);
+            hand_the_lease_back(&release_lease, task, stand_in, agent_drain).await;
+        }
+    };
+    let committed = let_go_of_the_range(&broker, LAST_COMMIT_LIMIT, async {}, hand_back).await;
     // After the agent: its release demotes the broker, which retires any
     // pending marker, so the driver has nothing left to publish.
     drop(boundary_driver);
-    match broker.quiesce() {
-        Ok(committed) => vtop_meta::stdout_line!(
-            "data_node_stopped role={} node={} committed={committed}",
-            if replicated { "leader" } else { "standalone" },
-            config.node_uuid
-        ),
-        Err(error) => {
-            vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
-        }
-    }
+    let role = if replicated { "leader" } else { "standalone" };
+    say_what_was_committed(role, config.node_uuid, committed);
     match fatal {
         Some(error) => Err(error),
         None => Ok(()),
@@ -2430,14 +2429,21 @@ async fn end_of<T>(
 /// `a_task_ends` names a task that the node cannot do without. None of these
 /// ends before that, so one that does has failed. The node then goes the way of
 /// an orderly stop, which hands its lease back, and ends with the error.
+///
+/// The server ends its sessions at once. One that waits for a disk that hangs
+/// cannot end, so the wait for them has a limit. `still_open` counts them.
 async fn serve_until_stopped<E: std::fmt::Display>(
     config: &DataNodeConfig,
     observability: &NodeObservability,
     told_to_stop: tokio::sync::watch::Receiver<bool>,
     stop: &tokio::sync::watch::Sender<bool>,
-    (name, server): (&str, impl std::future::Future<Output = Result<(), E>>),
+    (name, server, still_open): (
+        &str,
+        impl std::future::Future<Output = Result<(), E>>,
+        impl Fn() -> u64,
+    ),
     a_task_ends: impl std::future::Future<Output = String>,
-) -> Option<String> {
+) -> Stopped {
     let why_it_ends = async {
         let served = server.await;
         (
@@ -2460,18 +2466,33 @@ async fn serve_until_stopped<E: std::fmt::Display>(
         say_why_the_node_stops(config, error);
         observability.gate.close(error.clone());
     }
+    let since = tokio::time::Instant::now();
     let _ = stop.send(true);
     if !has_drained {
-        let (in_order, why) = why_it_ends.await;
-        if !in_order {
-            if fatal.is_some() {
-                // The node ends with the first error, so this one is said here.
-                vtop_meta::stderr_line!("node {}: {why}", config.node_uuid);
+        match tokio::time::timeout(SESSIONS_LIMIT, why_it_ends).await {
+            Ok((true, _)) => {}
+            Ok((false, why)) => {
+                if fatal.is_some() {
+                    // The node ends with the first error, so this one is said here.
+                    vtop_meta::stderr_line!("node {}: {why}", config.node_uuid);
+                }
+                fatal = fatal.or(Some(why));
             }
-            fatal = fatal.or(Some(why));
+            Err(_) => vtop_meta::stderr_line!(
+                "warning: the {name} did not end within {SESSIONS_LIMIT:?}, with {} session(s) \
+                 still open, and the node stops without them. If the disk is not just very \
+                 slow, look for I/O errors in the kernel log",
+                still_open()
+            ),
         }
     }
-    fatal
+    Stopped { since, fatal }
+}
+
+/// Since when a node stops, and the error if nobody told it to.
+struct Stopped {
+    since: tokio::time::Instant,
+    fatal: Option<String>,
 }
 
 /// Said when it happens and not only at the end: the drain can take a while,
@@ -2965,6 +2986,7 @@ async fn run_candidate(
         kafka_done: false,
         replica: replica_task,
         agent: agent_task,
+        since: None,
     };
 
     // A fatal plane failure, carried out of the loop instead of returned from
@@ -3304,8 +3326,9 @@ async fn run_candidate(
                 ));
             }
             None => vtop_meta::stderr_line!(
-                "warning: the change back to a follower takes longer than {agent_drain:?}, and \
-                 the node stops without waiting for it"
+                "warning: the change back to a follower takes longer than {:?}, and the node \
+                 stops without waiting for it",
+                agent_drain.min(LONGEST_STEP)
             ),
         }
         if let Some(why) = ended {
@@ -3366,58 +3389,15 @@ async fn run_candidate(
     if matches!(phase, Phase::Leading { .. }) {
         slot.clear();
     }
-    // Both server tasks were signalled by the shutdown watch already; await
-    // the native drain (the accept loop joins its sessions) within the same
-    // budget the agent gets. A drain that runs out the budget is SAID, not
-    // swallowed: aborted session futures cannot cancel a request already
-    // inside `spawn_blocking`, so a timeout here means such a request may
-    // still be running (review) — and the quiesce below is what bounds it.
-    if !planes.native_done
-        && tokio::time::timeout(agent_drain, &mut planes.native)
-            .await
-            .is_err()
-    {
-        vtop_meta::stderr_line!(
-            "native drain ran out its budget; an admitted request may still \
-             be in flight — quiescing before release to serialize with it"
-        );
-    }
-    // QUIESCE BEFORE RELEASE when leading (review, round two): `quiesce`
-    // takes the same state lock every admitted append holds through its
-    // critical section, so it cannot return until in-flight blocking work
-    // has committed — and its commit is then durable before the release
-    // lets metadata authorize a successor. A straggler that reaches the
-    // lock after this has no client left to ack (its session future is
-    // gone) and cannot reach quorum once the successor fences the
-    // followers: the same exposure as a SIGKILL, which the protocol
-    // already tolerates.
-    // The Kafka gateway drains on the same signal (#751, as run_leader's):
-    // its `serve` returns once every session has finished the request it
-    // was in, and a leading node's bridge is then cleared and its calls
-    // waited for, before the broker's final commit and the release.
-    if candidate_kafka.is_some()
-        && !planes.kafka_done
-        && tokio::time::timeout(kafka_drain, &mut planes.kafka)
-            .await
-            .is_err()
-    {
-        vtop_meta::stderr_line!(
-            "kafka gateway did not drain within {kafka_drain:?}; waiting for its calls in \
-             flight before release"
-        );
-    }
-    // Aborted either way: a gateway that drained is done, one that did not is
-    // waited for call by call below, and the stand-in for no gateway never
-    // ends on its own.
-    planes.kafka.abort();
-    if let (Some(kafka), Phase::Leading { .. }) = (candidate_kafka.as_ref(), &phase) {
-        kafka.demote("shutdown").await;
-    }
-    let committed = match &phase {
-        Phase::Following(follower) => Some(follower.quiesce()),
-        Phase::Leading { broker, .. } => Some(broker.quiesce()),
-        Phase::Transitioning => None,
-    };
+    // The native sessions and the Kafka gateway, before the broker's final
+    // commit and the release. A leading node's gateway then loses its bridge,
+    // and its calls are waited for below.
+    planes
+        .drain(
+            candidate_kafka.is_some().then_some(kafka_drain),
+            agent_drain,
+        )
+        .await;
     let stand_in = || {
         lease_agent(
             &config,
@@ -3426,17 +3406,29 @@ async fn run_candidate(
             None,
         )
     };
-    hand_the_lease_back(&release_lease, planes.agent, stand_in, agent_drain).await;
-    match committed {
-        Some(Ok(committed)) => vtop_meta::stdout_line!(
-            "data_node_stopped role=candidate node={} committed={committed}",
-            config.node_uuid
-        ),
-        Some(Err(error)) => {
-            vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
+    let hand_back = hand_the_lease_back(&release_lease, planes.agent, stand_in, agent_drain);
+    let committed = match &phase {
+        Phase::Leading { broker, .. } => {
+            let calls_end = async {
+                if let Some(kafka) = candidate_kafka.as_ref() {
+                    kafka.demote("shutdown").await;
+                }
+            };
+            let_go_of_the_range(broker, LAST_COMMIT_LIMIT, calls_end, hand_back).await
         }
-        None => {}
-    }
+        Phase::Following(follower) => {
+            let follower = Arc::clone(follower);
+            let committed =
+                last_commit(LAST_COMMIT_LIMIT, async {}, move || follower.quiesce()).await;
+            hand_back.await;
+            committed
+        }
+        Phase::Transitioning => {
+            hand_back.await;
+            None
+        }
+    };
+    say_what_was_committed("candidate", config.node_uuid, committed);
     // THE FAILURE IS REPORTED LAST, after the range has been handed back. The
     // node still exits — a dead plane is not something it can serve through —
     // but it exits having released the lease rather than holding it to its
@@ -3468,6 +3460,9 @@ struct Planes {
     /// It lives through every change of role, and ends only once it is told to
     /// hand the lease back, which is after all of this.
     agent: tokio::task::JoinHandle<()>,
+    /// When it was first seen that the node has to stop: what it does from then
+    /// on counts towards [`STOP_LIMIT`].
+    since: Option<tokio::time::Instant>,
 }
 
 /// See [`Planes::unless_ended`].
@@ -3478,7 +3473,7 @@ struct Ended<T> {
 
 impl Planes {
     /// Wait until the node has to stop: `None` when it is told to, and the
-    /// error when a plane has died under it.
+    /// error when a plane has died under it. [`Self::since`] says from when on.
     ///
     /// That is fail-stop (review): a ready leader with a dead endpoint pins
     /// metadata to a leader nobody can reach, and readiness reads the slot, not
@@ -3489,6 +3484,12 @@ impl Planes {
     ///
     /// It can be dropped and called again until it has returned.
     async fn ended(&mut self) -> Option<String> {
+        let why = self.why_ended().await;
+        self.since.get_or_insert_with(tokio::time::Instant::now);
+        why
+    }
+
+    async fn why_ended(&mut self) -> Option<String> {
         loop {
             if *self.shutdown.borrow() {
                 return None;
@@ -3525,9 +3526,46 @@ impl Planes {
         }
     }
 
+    /// Let the native server, and the Kafka gateway if `kafka` gives it a time,
+    /// end on the stop they were told of, and leave the time that the rest of
+    /// the stop needs.
+    async fn drain(&mut self, kafka: Option<Duration>, agent_drain: Duration) {
+        let since = self.since.unwrap_or_else(tokio::time::Instant::now);
+        // Aborted session futures cannot cancel a request already inside
+        // `spawn_blocking`, so one can still be running after this (review).
+        // The last commit is what waits for it.
+        if !self.native_done {
+            let limit = agent_drain.min(LONGEST_STEP);
+            if drained(&mut self.native, limit, since, agent_drain)
+                .await
+                .is_err()
+            {
+                vtop_meta::stderr_line!(
+                    "native drain ran out its budget; an admitted request may still \
+                     be in flight — quiescing before release to serialize with it"
+                );
+            }
+        }
+        // Its `serve` returns once every session has finished the request it
+        // was in (#751).
+        if let Some(limit) = kafka.filter(|_| !self.kafka_done) {
+            if let Err(limit) = drained(&mut self.kafka, limit, since, agent_drain).await {
+                vtop_meta::stderr_line!(
+                    "kafka gateway did not drain within {limit:?}; waiting a moment longer for \
+                     its calls in flight before release"
+                );
+            }
+        }
+        // Aborted either way: a gateway that drained is done, one that did not
+        // is waited for call by call, and the stand-in for no gateway never
+        // ends on its own.
+        self.kafka.abort();
+    }
+
     /// What `work` comes to, or `Err` when the node has to stop before it is
-    /// done. `work` then still gets `grace`, and is dropped after that. Without
-    /// any it is not asked again: that could begin its next step.
+    /// done. `work` then still gets `grace`, but no more than [`LONGEST_STEP`],
+    /// and is dropped after that. Without any it is not asked again: that could
+    /// begin its next step.
     async fn unless_ended<T>(
         &mut self,
         grace: Duration,
@@ -3542,7 +3580,9 @@ impl Planes {
         let done = if grace.is_zero() {
             None
         } else {
-            tokio::time::timeout(grace, work).await.ok()
+            tokio::time::timeout(grace.min(LONGEST_STEP), work)
+                .await
+                .ok()
         };
         Err(Ended { why, done })
     }
@@ -3578,6 +3618,113 @@ async fn off_the_runtime<T: Send + 'static>(
     tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&log, work))
         .await
         .map_err(|error| format!("{what} stopped unexpectedly: {error}"))
+}
+
+/// How long a node that stops waits for its last commit, and before it for the
+/// calls that hold the broker. A disk that answers needs a moment. What the node
+/// acknowledged is on the disk already.
+const LAST_COMMIT_LIMIT: Duration = Duration::from_secs(5);
+
+/// How long a leader or a follower that stops waits for its sessions. They are
+/// ended and not asked to finish, so only one that waits for the disk takes
+/// longer than a moment.
+const SESSIONS_LIMIT: Duration = Duration::from_secs(5);
+
+/// What a stop may take in all, less than the 60 seconds after which the chart
+/// and the example unit kill the node.
+const STOP_LIMIT: Duration = Duration::from_secs(55);
+
+/// The most that one step of a stop gets because the lease agent may take that
+/// long, which grows with the renew interval: its value with the default one.
+const LONGEST_STEP: Duration = Duration::from_secs(15);
+
+/// How long the servers of a node that stops `since` then may still drain, so
+/// that its last commit and the end of its lease agent fit into [`STOP_LIMIT`].
+///
+/// `agent_drain` is what the agent may take. No more than [`LONGEST_STEP`] of it
+/// is kept free: with a long renew interval the drain would get none, and an
+/// agent needs it all only if metadata does not answer or an append holds its
+/// lock.
+fn time_to_drain(since: tokio::time::Instant, agent_drain: Duration) -> Duration {
+    let hand_back = agent_drain.min(LONGEST_STEP);
+    (STOP_LIMIT - LAST_COMMIT_LIMIT - hand_back).saturating_sub(since.elapsed())
+}
+
+/// Wait for the `server` of a node that stops `since` then to end, for `limit`
+/// or what [`time_to_drain`] leaves of it, and answer that time if it did not.
+async fn drained<T>(
+    server: &mut tokio::task::JoinHandle<T>,
+    limit: Duration,
+    since: tokio::time::Instant,
+    agent_drain: Duration,
+) -> Result<(), Duration> {
+    let limit = limit.min(time_to_drain(since, agent_drain));
+    match tokio::time::timeout(limit, server).await {
+        Ok(_) => Ok(()),
+        Err(_) => Err(limit),
+    }
+}
+
+/// The last commit of a role, after `calls_end`, or `None` if both are not done
+/// within `limit`: an append on a disk that hangs is such a call, and holds the
+/// lock that the commit needs.
+async fn last_commit(
+    limit: Duration,
+    calls_end: impl std::future::Future<Output = ()>,
+    commit: impl FnOnce() -> vtop_broker::BrokerResult<u64> + Send + 'static,
+) -> Option<Result<u64, String>> {
+    let commit = async {
+        calls_end.await;
+        off_the_runtime("the last commit", commit).await
+    };
+    match tokio::time::timeout(limit, commit).await {
+        Ok(committed) => {
+            Some(committed.and_then(|committed| committed.map_err(|error| error.to_string())))
+        }
+        Err(_) => {
+            vtop_meta::stderr_line!(
+                "warning: the calls in flight and the last commit did not end within {limit:?}, \
+                 so the node stops without them. No acknowledged record depends on that. If the \
+                 disk is not just very slow, look for I/O errors in the kernel log"
+            );
+            None
+        }
+    }
+}
+
+/// The end of a leadership: wait for the calls in flight, commit, acknowledge
+/// nothing more, and only then `hand_back` the lease.
+///
+/// The commit waits for the appends that are under way, since each holds the
+/// lock of the broker's state over its fsync. If one is stuck there, the lease
+/// goes back all the same, or no replica could lead until this process ends.
+/// That append is refused should its fsync still return, so the next leader need
+/// not have its record.
+async fn let_go_of_the_range(
+    broker: &Arc<LocalBroker>,
+    limit: Duration,
+    calls_end: impl std::future::Future<Output = ()>,
+    hand_back: impl std::future::Future<Output = ()>,
+) -> Option<Result<u64, String>> {
+    let last = Arc::clone(broker);
+    let committed = last_commit(limit, calls_end, move || last.quiesce()).await;
+    broker.stop_acknowledging();
+    hand_back.await;
+    committed
+}
+
+fn say_what_was_committed(role: &str, node: Uuid, committed: Option<Result<u64, String>>) {
+    match committed {
+        Some(Ok(committed)) => {
+            vtop_meta::stdout_line!(
+                "data_node_stopped role={role} node={node} committed={committed}"
+            )
+        }
+        Some(Err(error)) => {
+            vtop_meta::stderr_line!("final commit failed; recovery will handle it: {error}")
+        }
+        None => {}
+    }
 }
 
 /// Tell the lease agent to hand the lease back and end, and wait for that until
