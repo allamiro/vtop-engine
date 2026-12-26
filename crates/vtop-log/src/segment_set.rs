@@ -110,6 +110,12 @@ fn finish_pending_retention(env: &Env, directory: &Path) -> VtopLogResult<()> {
         .read(&marker)
         .map_err(|source| io_error(&marker, source))?;
     if let Ok(intent) = RetentionIntent::decode(&bytes) {
+        // As for a truncation. The deletion starts at the oldest segment, but
+        // the names it takes can reach the disk in any order. With a hole in
+        // them and no marker the range would not open again.
+        env.storage
+            .sync_dir(directory)
+            .map_err(|source| io_error(directory, source))?;
         finish_retention(env, directory, &intent)?;
     }
     Ok(())

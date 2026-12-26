@@ -52,6 +52,9 @@ pub struct MetaNode {
 /// Open (or recover) the durable store at `data_dir` and start a Raft node
 /// that reaches peers through `directory` over mTLS.
 ///
+/// The directory, which must exist, is locked before anything in it is read,
+/// and stays so for as long as the store is held: see `directory_lock`.
+///
 /// The node starts idle: a fresh cluster is formed once via the admin
 /// `init` RPC on exactly one node, after which membership is Raft state.
 pub async fn start_meta_node(
@@ -63,8 +66,11 @@ pub async fn start_meta_node(
     material: Option<TlsMaterial>,
     timers: MetaNodeTimers,
 ) -> Result<MetaNode, String> {
+    let data_dir = data_dir.as_ref();
+    let directory_lock = super::directory_lock::take(data_dir).await?;
     let store = MetaRaftStore::open(env, data_dir, cluster_id, MetaStorageConfig::default())
         .map_err(|error| format!("open meta store: {error}"))?;
+    store.lock()._directory_lock = directory_lock;
     let log_store = MetaRaftLogStore::new(store.clone());
     let read_store = store.clone();
     let state_machine = MetaRaftStateMachine::new(store).with_node_id(node_id);
