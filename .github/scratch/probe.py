@@ -1,0 +1,58 @@
+"""Patches a checked-out engine for the starvation run: client settings and a
+slower store from the environment, the stall check off if asked, and a line for
+each pass with the partitions in the order they were served. Never merged."""
+import sys
+root = sys.argv[1]
+path = root + "/crates/vtop-adapters/src/kafka_source.rs"
+text = open(path).read()
+def put(old, new):
+    global text
+    assert text.count(old) == 1, (text.count(old), old)
+    text = text.replace(old, new)
+head, tail = text.split("pub fn build_client_config(", 1)
+assert "\n    Ok(cc)\n" in tail
+text = head + "pub fn build_client_config(" + tail.replace("\n    Ok(cc)\n", """
+    for pair in std::env::var("VTOP_SCRATCH_KAFKA").unwrap_or_default().split(',') {
+        if let Some((key, value)) = pair.split_once('=') {
+            cc.set(key, value);
+        }
+    }
+    Ok(cc)
+""", 1)
+put("    fn check_stalled_partitions(&mut self) {\n", """    fn check_stalled_partitions(&mut self) {
+        if std::env::var_os("VTOP_SCRATCH_NO_STALL").is_some() {
+            return;
+        }
+""")
+put("        let mut first_delivered: HashMap<(usize, i32), i64> = HashMap::new();\n", """        let mut first_delivered: HashMap<(usize, i32), i64> = HashMap::new();
+        let mut scratch_order: Vec<(usize, i32)> = Vec::new();
+""")
+put("                        first_delivered\n                            .entry((idx, msg.partition()))\n", """                        if !first_delivered.contains_key(&at) {
+                            scratch_order.push(at);
+                        }
+                        first_delivered
+                            .entry((idx, msg.partition()))
+""")
+put("        for ((idx, what), at) in not_kept {\n", """        if !scratch_order.is_empty() {
+            let served: Vec<String> = scratch_order
+                .iter()
+                .map(|(idx, p)| format!("{}/{p}", sources[*idx].source_name))
+                .collect();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis());
+            eprintln!("SCRATCH served at_ms={now} kept={} {}", acc.total_records, served.join(" "));
+        }
+        for ((idx, what), at) in not_kept {
+""")
+open(path, "w").write(text)
+path = root + "/crates/vtop-upload/src/localfs_backend.rs"
+text = open(path).read()
+put("""        self.store(local_path, object_uri, checksum.map(|c| c.hex))
+""", """        let slower = std::env::var("VTOP_SCRATCH_STORE_MS").ok();
+        if let Some(ms) = slower.and_then(|ms| ms.parse().ok()) {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        self.store(local_path, object_uri, checksum.map(|c| c.hex))
+""")
+open(path, "w").write(text)
