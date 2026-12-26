@@ -1945,6 +1945,8 @@ pub fn write_textfile(path: &Path, text: &str) -> Result<(), VtopError> {
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
+mod same_file_tests;
+#[cfg(test)]
 mod scan_tests;
 
 #[cfg(test)]
