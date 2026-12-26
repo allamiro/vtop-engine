@@ -115,13 +115,10 @@ jobs:
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-fuzz
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ hashFiles('**/Cargo.lock', 'fuzz/Cargo.toml') }}
+          name: fuzz
+          target: fuzz/target
       # Same versions the engine ships (see ci.yml's fuzz job).
       - name: Seed the fuzz lockfile from the workspace
         run: cp Cargo.lock fuzz/Cargo.lock
@@ -220,8 +217,8 @@ jobs:
           rm -rf work/corpus && mv work/minimized work/corpus
           size=$(du -sh work/corpus | cut -f1)
           echo "corpus: $before input(s) before minimizing, $after after, $size" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Save the corpus
-        if: always() && steps.run.outcome == 'success'
+      - name: Save the corpus (main only)
+        if: always() && steps.run.outcome == 'success' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: work/corpus

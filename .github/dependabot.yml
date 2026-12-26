@@ -31,7 +31,10 @@ updates:
 
   # ---- GitHub Actions (pinned action versions) ----------------------------
   - package-ecosystem: github-actions
-    directory: "/"
+    # "/" covers the workflows, not the actions of this repository.
+    directories:
+      - "/"
+      - "/.github/actions/*"
     schedule:
       interval: weekly
       day: monday

@@ -1,0 +1,72 @@
+# Saves a cargo cache, for main only. The step that uses this is the last of
+# its job and carries
+#
+#   if: github.ref == 'refs/heads/main' && steps.<restore>.outputs.hit != 'true'
+#
+# so a pull request spends no time on it, and a job that failed saves nothing.
+# One job saves each cache; the others only restore it
+# (scripts/tests/test_build_caches.py checks all of this).
+#
+# The repository has 10 GB for all caches, and GitHub throws the least recently
+# used out. What main keeps, packed, each cargo cache with 140 MB of registry
+# (measured on 2026-12-26; file-source before our own output is taken out):
+#
+#   cargo                       720 MB   ci.yml, the test job
+#   pg                          465 MB   postgres-matrix.yml
+#   debug-binaries-postgres     455 MB   compat.yml
+#   fuzz                        440 MB   ci.yml
+#   debug-binaries              430 MB   ci.yml, upgrade-compat
+#   s3-compat                   425 MB   s3-compat-matrix.yml
+#   kafka-it                    420 MB   ci.yml
+#   release-binaries            355 MB   cluster-smoke.yml
+#   msrv                        310 MB   ci.yml
+#   loom                        215 MB   ci.yml
+#   file-source                 155 MB   ci.yml, macOS
+#   registry, three platforms   335 MB   platform-tests.yml
+#   the image's first layers    600 MB   ci.yml, the docker job (estimated)
+#   released binaries           695 MB   compat.yml, 16 releases; 56 MB for each new one
+#   fuzz corpora                 10 MB   fuzz-nightly.yml
+#   together                    6.0 GB
+#
+# So there is room for a few more caches, but not for a second set of all: when
+# a dependency changes, the old caches go, and some that only a nightly job
+# reads can go with them until the next night. Before adding a cache, see
+# whether a job can restore one of these.
+name: save a build cache
+description: Take this repository's own output out of the target directory and save the rest.
+inputs:
+  key:
+    description: The `key` output of build-cache-restore.
+    required: true
+  target:
+    description: The cargo target directory, or empty for the registry alone.
+    default: target
+  dir:
+    description: Where the Cargo.toml of the build is.
+    default: .
+  triple:
+    description: The `--target` of the build, if it named one.
+    default: ''
+runs:
+  using: composite
+  steps:
+    # A cache is a help, not a check: if the trim fails, nothing is saved and
+    # the job keeps its result.
+    - name: Take this repository's own output out
+      id: trim
+      if: inputs.target != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        DIR: ${{ inputs.dir }}
+        TRIPLE: ${{ inputs.triple }}
+      run: scripts/build-cache.sh trim "$DIR" "$TRIPLE"
+    - name: Save the cache
+      if: inputs.target == '' || steps.trim.outcome == 'success'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          ${{ inputs.target }}
+        key: ${{ inputs.key }}

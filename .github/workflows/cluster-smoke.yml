@@ -74,14 +74,11 @@ jobs:
         with:
           toolchain: stable
       # The same release build as kafka-failover-release.yml (the same two
-      # binaries, the same flags), so the two share one cache entry.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # binaries, the same flags), so the two share one cache, saved here.
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-kafka-failover-release-${{ hashFiles('**/Cargo.lock') }}
+          name: release-binaries
 
       # The soak runs every node in an unprivileged user, mount and network
       # namespace. Ubuntu 24.04 restricts unprivileged user namespaces with
@@ -254,6 +251,12 @@ jobs:
             ${{ runner.temp }}/cluster-smoke/repair/logs/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
 
   # A nightly failure mails only whoever last edited the schedule, so it
   # comments on #727, the issue this smoke is evidence for, instead. It never

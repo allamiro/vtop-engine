@@ -68,13 +68,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-kafka-failover-release-${{ hashFiles('**/Cargo.lock') }}
+          name: release-binaries
 
       # librdkafka, the library under every non-JVM Kafka client; the JVM
       # client comes out of the apache/kafka image below.

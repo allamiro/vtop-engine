@@ -71,17 +71,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      # Restore only, the key the kafka-integration job saves on main. A miss
-      # builds from scratch, which is slower and still correct.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The cache of ci.yml's kafka-integration job. A miss builds from
+      # scratch, which is slower and still correct.
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-kafka-it-
+          name: kafka-it
       - name: Install librdkafka build dependencies
         run: |
           sudo apt-get update

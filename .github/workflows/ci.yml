@@ -105,6 +105,10 @@ jobs:
               - '.cargo/**'
               - 'rust-toolchain*'
               - '.github/workflows/ci.yml'
+              # The build caches of these jobs. Other jobs with a cache do not
+              # start on a change to them alone.
+              - '.github/actions/**'
+              - 'scripts/build-cache.sh'
               # Read by build-and-test's history steps (#728): the checker
               # that judges the sweep's histories, and the patches that must
               # still apply to the tree.
@@ -449,7 +453,9 @@ jobs:
               # The AWS benchmark host's queue: a slip in it costs money or a
               # round's results, and nobody is signed in to see it.
               - 'benchmarks/aws/*.sh'
+              - 'scripts/build-cache.sh'
               - '.github/workflows/**'
+              - '.github/actions/**'
 
             # `scripts/live-chaos/run-all.sh`. The harness drives real
             # processes over real TLS: metadata Raft, replication, fencing,
@@ -558,9 +564,10 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    # Without a cached target directory the job takes 21 to 28 minutes, and the
-    # repository's 10 GB of caches often have no room for this one.
-    timeout-minutes: 45
+    # A limit against a hang, with room above the longest good run. Measured on
+    # 2026-12-26: 27 to 33 minutes with a cache and 25 to 44 without one; at
+    # the former limit of 45 a run was stopped after its last check had passed.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -579,15 +586,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Restore the build cache
+        id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          name: cargo
 
       # The patches that put back #611, #641, #261, #640 and the loss after two
       # failovers (#727) for reintroduce/run.sh (#728) are applied by context to files that keep
@@ -611,8 +614,10 @@ jobs:
         # never tested - which had already happened before this guard existed.
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      # --no-fail-fast: one failing test binary does not hide the others. The
+      # step fails all the same.
       - name: Test workspace
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
       # #728: the promotion crash sweep's runs with no fault, its
       # reproductions, and the loopback tests of a returning deposed leader,
@@ -653,6 +658,12 @@ jobs:
       - name: Release build carries no failpoint
         run: bash scripts/check-failpoints-absent.sh --binary target/release/vtopctl
 
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
+
   docker:
     name: docker image build
     needs: changes
@@ -663,12 +674,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # THE ONLY JOB THAT WRITES THE CACHE. Three jobs build this image and they
-      # run in parallel, so having each export would mean three concurrent
-      # writers to one scope for identical layers. This one exports; the Helm
-      # and compose jobs import. They therefore warm from the PREVIOUS run
-      # rather than from this one, which is what makes the saving repeatable
-      # instead of dependent on job ordering.
+      # Three jobs build this image. All of them read the layers that main
+      # saved; only this one saves, on main, at the end of the job.
       - name: Build engine image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -677,7 +684,6 @@ jobs:
           tags: vtop-engine:ci
           load: true
           cache-from: type=gha,scope=ci-image
-          cache-to: type=gha,scope=ci-image,mode=max
 
       # The build succeeding says nothing about what is INSIDE. The image
       # shipped for two releases containing only vtopctl, so the Helm chart —
@@ -760,6 +766,22 @@ jobs:
             exit 1
           fi
           echo "the image runs as $user (uid $uid)"
+
+      # Only the first stage: the system packages and cargo-chef. The layer of
+      # built dependencies is 559 MB and new whenever a test file is added
+      # (cargo-chef's recipe names every target), so it would push the other
+      # caches out within days.
+      - name: Save the image's first layers (main only)
+        if: github.ref == 'refs/heads/main'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          target: chef
+          outputs: type=cacheonly
+          cache-from: type=gha,scope=ci-image
+          # A cache that cannot be saved does not fail the job.
+          cache-to: type=gha,scope=ci-image,mode=min,ignore-error=true
 
   audit:
     name: supply-chain (cargo audit)
@@ -1689,7 +1711,7 @@ jobs:
             scripts/restore-drill.sh \
             scripts/traffic-snapshot.sh scripts/test-progress.sh \
             scripts/check-naming.sh scripts/check-egress-claims.sh \
-            scripts/check-failpoints-absent.sh scripts/kafka-broker.sh \
+            scripts/check-failpoints-absent.sh scripts/kafka-broker.sh scripts/build-cache.sh \
             scripts/gen-kafka-fixtures.sh scripts/kafka-cluster.sh \
             scripts/kafka-recreated-topic.sh \
             scripts/kafka-damaged-batch.sh \
@@ -1776,6 +1798,10 @@ jobs:
       # un-frozen by editing the registry alone.
       - name: format registry (every magic and version constant has an entry; golden files locked; frozen formats unchanged)
         run: python scripts/check-format-registry.py --base HEAD^1
+      # GitHub keeps 10 GB of caches for the repository. Only main may write
+      # them, or the ones every pull request reads are thrown out.
+      - name: only main saves caches, and one job each of them
+        run: python -m unittest discover -s scripts/tests -p 'test_build_caches.py' -v
       # The upgrade-compat job's checkout is shallow, and scenario 22 reads the
       # newest release's source from its tag, so that job must fetch the tag.
       # Checked here, because the upgrade job runs only when its paths change.
@@ -1887,13 +1913,10 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
+          name: kafka-it
 
       - name: Install librdkafka build dependencies
         run: |
@@ -1947,6 +1970,12 @@ jobs:
           cargo test -p vtop-cli --lib -- source_matrix --ignored --nocapture | tee /tmp/column.txt
           # A filter that matches nothing passes too.
           grep -q "^test result: ok. 1 passed" /tmp/column.txt
+
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
 
   # The same live-broker tests on the oldest Kafka release the docs declare
   # supported (#721, docs/install/kafka.md). The job above stays the newest
@@ -2035,13 +2064,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
 
       # Fault injection needs unprivileged user and mount namespaces (05, 05b,
       # 06). Ubuntu 24.04 — the image these jobs are pinned to — ships an AppArmor
@@ -2169,13 +2194,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-upgrade-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
 
       - name: Build HEAD vtop-node
         run: cargo build -p vtop-node --bin vtop-node
@@ -2236,6 +2258,12 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
+
   # The file source's delete path on macOS (#619). Everything else in CI runs
   # on Linux, where delete_after_commit proves no process holds a file open
   # with a write lease. macOS has no lease, so its half of that code - the
@@ -2260,21 +2288,23 @@ jobs:
           toolchain: stable
           components: clippy
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-file-source-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-file-source-
+          name: file-source
 
       - name: Clippy (deny warnings)
         run: cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
 
       - name: File source lib tests
         run: cargo test -p vtop-adapters --lib --locked
+
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
 
   # The MSRV is a tested promise, not a number in a file: this builds on exactly
   # the declared toolchain. The floor is set by aws-smithy-types 1.6.3
@@ -2298,19 +2328,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-msrv-${{ steps.msrv.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          name: msrv
       - name: Install librdkafka build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
       - run: cargo check --workspace --all-targets
+
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
 
   # Coverage is reported, NOT gated: a threshold invites tests written to move a
   # number. The summary makes gaps visible on each PR so they can be judged.
@@ -2319,7 +2352,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    # As for build-and-test: 30 minutes is not enough without a cache.
+    # No build cache: the instrumented build came to 7.4 to 8.3 GB, which
+    # threw every other cache out of the repository's 10 GB, and this job then
+    # never found its own. Without one it takes 17 to 32 minutes.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -2330,13 +2365,6 @@ jobs:
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-llvm-cov
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-coverage-${{ hashFiles('**/Cargo.lock') }}
       - name: Install librdkafka build dependencies
         run: |
           sudo apt-get update
@@ -2447,7 +2475,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.scripts == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # A limit against a hang. On 2026-12-26 good runs took up to 16 minutes
+    # with the image's dependencies from the cache; building them adds 3.5 to 6.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -2517,13 +2547,11 @@ jobs:
       - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-fuzz
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ hashFiles('**/Cargo.lock', 'fuzz/Cargo.toml') }}
+          name: fuzz
+          target: fuzz/target
       # The fuzz crate is its own workspace with no committed lockfile.
       # Starting it from the workspace's lockfile builds the same, audited
       # versions the engine ships, rather than whatever resolves today.
@@ -2574,6 +2602,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
+          target: fuzz/target
+          dir: fuzz
+          triple: x86_64-unknown-linux-gnu
+
   # The group-commit coordinator's model test (#752). The coordinator hands
   # the lead from one waiting producer thread to the next over a Mutex and
   # Condvars; a lost wake-up there hangs every producer on the range, and a
@@ -2591,17 +2628,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-loom-${{ hashFiles('**/Cargo.lock') }}
+          name: loom
       - name: Explore the coordinator's interleavings
         env:
           RUSTFLAGS: --cfg vtop_loom
         run: cargo test -p vtop-broker --lib --release --locked loom_model
+
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
 
   # Mutation testing on the commit path (#729): GATED. A mutant of the
   # state machine (`transition`, `can_transition`, `is_committable`) or of
@@ -2939,15 +2979,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      # The upgrade-compat job's key: the same `vtopctl` build, so a hit costs a
-      # relink and this job adds no cache entry of its own.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The upgrade-compat job's cache: it builds the same `vtopctl`.
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-upgrade-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
       - name: Build vtopctl
         run: cargo build -p vtop-cli --no-default-features --bin vtopctl
       - name: Back up, destroy, restore and resume
@@ -2986,15 +3021,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      # The upgrade-compat job's key, as the restore drill uses: the same
-      # `vtopctl` build, so a hit costs a relink and adds no cache entry.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The upgrade-compat job's cache: it builds the same `vtopctl`.
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-upgrade-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
       - name: Build vtopctl
         run: cargo build -p vtop-cli --no-default-features --bin vtopctl
       - name: Run the smoke profile
@@ -3086,13 +3116,9 @@ jobs:
         with:
           toolchain: stable
       - if: steps.gate.outputs.enabled == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-pg-${{ hashFiles('**/Cargo.lock') }}
+          name: pg
       # A private CA (RDS, Cloud SQL) for `sslmode=verify-full`: the URLs
       # name this path in `sslrootcert`, and the client container sees the
       # file at the same path.

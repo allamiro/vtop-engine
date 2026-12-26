@@ -114,7 +114,7 @@ targets are built once, then one job per target fuzzes for an hour
 - The corpus persists between nights in the Actions cache, keyed
   `fuzz-corpus-<target>-<run id>` and restored by the prefix
   `fuzz-corpus-<target>-`: each night restores the newest and saves a new
-  one, minimized first (`-merge=1`, what `cargo fuzz cmin` runs) so it holds
+  one (on main only), minimized first (`-merge=1`, what `cargo fuzz cmin` runs) so it holds
   only inputs that add coverage. The committed seeds are copied in every
   night, so an evicted cache (seven days unused, or the repository's 10 GB
   cache limit) restarts from the seeds, not from nothing.

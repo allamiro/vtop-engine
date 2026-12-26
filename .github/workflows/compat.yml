@@ -161,13 +161,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - id: cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-compat-head-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries-postgres
       # With the `postgres` feature (the published archives do not have it):
       # the ledger-postgres cell needs it of both binaries, and the other
       # cells run the same code on SQLite.
@@ -184,6 +181,12 @@ jobs:
             target/debug/vtop-node
           if-no-files-found: error
           retention-days: 3
+
+      - name: Save the build cache (main only)
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
+        uses: ./.github/actions/build-cache-save
+        with:
+          key: ${{ steps.cache.outputs.key }}
 
   cell:
     name: ${{ matrix.cell }} ${{ matrix.direction }} ${{ matrix.tag }} (${{ matrix.age }}, expect ${{ matrix.expect }})
@@ -210,8 +213,12 @@ jobs:
         with:
           cosign-release: 'v3.0.2'
       # A published release's assets never change, so the download is cached
-      # by tag; fetch-release.sh checks a cached copy again on every run.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # by tag; fetch-release.sh checks a cached copy again on every run. Saved
+      # below, on main only: a pull request that wrote its own would add 30 to
+      # 56 MB for each of some 15 releases, and without a copy it only
+      # downloads the archive.
+      - id: released
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: released/${{ matrix.tag }}
           key: compat-release-${{ matrix.tag }}-${{ env.COMPAT_TARGET }}
@@ -225,6 +232,12 @@ jobs:
           set -euo pipefail
           dir="$(scripts/compat/fetch-release.sh "$TAG" released "$COMPAT_TARGET")"
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
+      - name: Save the checked download (main only)
+        if: github.ref == 'refs/heads/main' && matrix.source == 'release' && steps.released.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: released/${{ matrix.tag }}
+          key: compat-release-${{ matrix.tag }}-${{ env.COMPAT_TARGET }}
       # A cell whose old binary needs the `postgres` feature builds the
       # release's tag from source with it: the published archives lack it.
       # The tag is this repository's own, built with its own lockfile.
@@ -469,16 +482,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      # Restore only, from the kafka-integration job's entry, as the engine
-      # crash sweep does: no new entry in an Actions cache already over its
-      # limit.
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The cache of ci.yml's kafka-integration job, as in the engine crash
+      # sweep.
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
+          name: kafka-it
       - name: Install librdkafka build dependencies
         run: |
           sudo apt-get update

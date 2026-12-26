@@ -110,15 +110,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
-      # The live-chaos job's cache, read and written under its own key: this
-      # workflow adds no cache entry of its own.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The cache of ci.yml's upgrade-compat job, which builds the same two
+      # binaries.
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
 
       - name: Enable and verify unprivileged namespaces
         run: |
