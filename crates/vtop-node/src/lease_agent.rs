@@ -92,6 +92,11 @@ pub trait LeaseMetadata: Send + Sync {
         from_epoch: u64,
         limit: u16,
     ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse>;
+    /// The metadata leader, when the last request failed because this node has
+    /// no address for it ([`AdminClient::leader_without_address`]).
+    fn leader_without_address(&self) -> Option<vtop_meta::MetaNodeId> {
+        None
+    }
 }
 
 #[async_trait::async_trait]
@@ -135,6 +140,10 @@ impl LeaseMetadata for AdminClient {
         limit: u16,
     ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse> {
         AdminClient::read_range_transitions(self, topic_uuid, range_uuid, from_epoch, limit).await
+    }
+
+    fn leader_without_address(&self) -> Option<vtop_meta::MetaNodeId> {
+        AdminClient::leader_without_address(self)
     }
 }
 
@@ -4044,6 +4053,7 @@ pub struct LeaseAgent {
     /// Reads of the lease that got no answer since a round last had one:
     /// paces [`follower_retry`].
     failed_reads: u32,
+    unknown_leader: crate::unknown_leader::UnknownLeader,
     /// Rounds of the run loop during which this node will NOT campaign for
     /// the lease, set when a promotion was refused on eligibility grounds
     /// (LeaderBehind or the §5.4.1 vote check). A refused candidate that
@@ -4204,6 +4214,7 @@ impl LeaseAgent {
             range_missing: false,
             observed_rival: None,
             failed_reads: 0,
+            unknown_leader: Default::default(),
             held_until_ms: None,
             campaign_hold_off_rounds: 0,
             campaign_backoff: CampaignBackoff::default(),
@@ -4442,6 +4453,7 @@ impl LeaseAgent {
             };
             let delay = match stepped {
                 Ok(delay) => {
+                    self.unknown_leader = Default::default();
                     if self.range_missing {
                         // Definitive, not transient: metadata answered and
                         // said the range does not exist. Readiness is
@@ -4481,11 +4493,20 @@ impl LeaseAgent {
                     // rival may already have been granted the range, so the
                     // broker is demoted locally rather than trusting a future
                     // read to deliver the news.
-                    tracing::warn!(
-                        %error,
-                        range = %self.range_uuid,
-                        "lease agent round failed; retrying"
-                    );
+                    if let Some(leader) = self.admin.leader_without_address() {
+                        self.unknown_leader.report(self.range_uuid, leader);
+                        tracing::debug!(
+                            %error,
+                            range = %self.range_uuid,
+                            "lease agent round failed; retrying"
+                        );
+                    } else {
+                        tracing::warn!(
+                            %error,
+                            range = %self.range_uuid,
+                            "lease agent round failed; retrying"
+                        );
+                    }
                     if must_demote_locally(self.state, self.held_until_ms, now_ms()) {
                         if let LeaseState::Held { fencing_epoch } = self.state {
                             tracing::warn!(
@@ -7139,10 +7160,14 @@ mod tests {
         hangs: fn(Duration) -> bool,
         reads: std::sync::Mutex<Vec<Duration>>,
         proposals: std::sync::Mutex<Vec<Duration>>,
+        leader_without_address: std::sync::Mutex<Option<vtop_meta::MetaNodeId>>,
     }
 
     #[async_trait::async_trait]
     impl LeaseMetadata for FlakyMetadata {
+        fn leader_without_address(&self) -> Option<vtop_meta::MetaNodeId> {
+            *self.leader_without_address.lock().unwrap()
+        }
         async fn propose(
             &self,
             _: MetadataCommand,
@@ -7252,6 +7277,7 @@ mod tests {
             hangs,
             reads: Default::default(),
             proposals: Default::default(),
+            leader_without_address: Default::default(),
         });
         let publisher = Arc::new(Recorder::default());
         let admin = Arc::clone(&metadata) as Arc<dyn LeaseMetadata>;
@@ -7291,6 +7317,94 @@ mod tests {
             publisher,
             stop,
             running,
+        }
+    }
+
+    /// Runs `who` for `time` without a metadata leader it could ask. `leads`
+    /// says who that is at each time, and `answer` when there is one after all.
+    /// Returns the log.
+    fn logged_without_a_leader(
+        time: Duration,
+        who: Reads,
+        leads: fn(u64) -> Option<u64>,
+        answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
+    ) -> String {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let run = async {
+            let started = start(who, answer, |_| false);
+            for second in 0..time.as_secs() {
+                *started.metadata.leader_without_address.lock().unwrap() =
+                    leads(second).map(vtop_meta::MetaNodeId);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            started.running.abort();
+            let reads = started.metadata.reads.lock().unwrap().len() as u64;
+            assert!(reads >= time.as_secs() / 2, "{who:?}: {reads} reads");
+        };
+        crate::data_node::stream_wait_tests::capture_logs(|| runtime.block_on(run)).1
+    }
+
+    /// The nodes that the lines about a leader without an address name.
+    fn leaders_said(logs: &str) -> Vec<u64> {
+        logs.lines()
+            .filter(|line| line.contains("lease.admin_peers has no entry for it"))
+            .map(|line| {
+                assert!(line.contains("\"level\":\"WARN\""), "{line}");
+                let named = line.split("the metadata leader is node ").nth(1);
+                let id = named.and_then(|rest| rest.split(',').next());
+                id.expect("it names the leader").parse().unwrap()
+            })
+            .collect()
+    }
+
+    /// A metadata leader without an address here is said at once and then once
+    /// a minute, by a candidate and by a follower, and the line that every
+    /// failed round writes otherwise is not.
+    #[test]
+    fn a_metadata_leader_without_an_address_is_said_once_a_minute() {
+        let time = Duration::from_secs(119);
+        for who in [Reads::Candidate, Reads::Watcher] {
+            let logs = logged_without_a_leader(time, who, |_| Some(3), |_| None);
+            assert_eq!(leaders_said(&logs), [3, 3], "{who:?}: {logs}");
+            assert!(!logs.contains("round failed"), "{who:?}: {logs}");
+
+            // Any other failure is still said in every round.
+            let logs = logged_without_a_leader(time, who, |_| None, |_| None);
+            assert!(
+                logs.matches("round failed").count() >= 59,
+                "{who:?}: {logs}"
+            );
+            assert!(!logs.contains("lease.admin_peers"), "{who:?}: {logs}");
+        }
+    }
+
+    /// When another voter without an address leads, the line names that one at
+    /// once.
+    #[test]
+    fn another_metadata_leader_without_an_address_is_said_at_once() {
+        for who in [Reads::Candidate, Reads::Watcher] {
+            let leads = |second: u64| Some(if (15..30).contains(&second) { 4 } else { 3 });
+            let logs = logged_without_a_leader(Duration::from_secs(45), who, leads, |_| None);
+            assert_eq!(leaders_said(&logs), [3, 4, 3], "{who:?}: {logs}");
+        }
+    }
+
+    /// After a round that metadata served, the next one without a leader's
+    /// address is said at once.
+    #[test]
+    fn a_metadata_leader_without_an_address_is_said_again_after_an_answer() {
+        for who in [Reads::Candidate, Reads::Watcher] {
+            let answer = |now: Duration| {
+                let served = (15..30).contains(&now.as_secs());
+                served.then(led_by_a_rival)
+            };
+            let time = Duration::from_secs(45);
+            let logs = logged_without_a_leader(time, who, |_| Some(3), answer);
+            assert_eq!(leaders_said(&logs), [3, 3], "{who:?}: {logs}");
         }
     }
 
