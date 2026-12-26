@@ -3202,3 +3202,88 @@ async fn a_membership_change_names_the_entry_the_replicas_record() {
         "no applied record of the bootstrap entry at index 1, term 0 (seed={seed:#x})"
     );
 }
+
+/// A membership entry holds 1,024 learners. The group here has that many, as one
+/// that an earlier release filled can have. A new one is refused, and a write
+/// after it is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_learner_is_refused_when_the_entry_is_full() {
+    use vtop_meta::raft::{start_meta_node, MetaNodeTimers, PeerDirectory};
+    use vtop_meta::transport::TransportError;
+    use vtop_meta::AdminHandler;
+
+    let sim = SimStorage::new();
+    sim.create_dir_all(std::path::Path::new("/meta"));
+    let node = start_meta_node(
+        &sim.env(SEED),
+        "/meta",
+        CLUSTER,
+        1,
+        PeerDirectory::new(),
+        None,
+        MetaNodeTimers::default(),
+    )
+    .await
+    .unwrap();
+    let raft = node.consensus.raft();
+    raft.initialize(BTreeSet::from([1])).await.unwrap();
+    raft.wait(Some(Duration::from_secs(20)))
+        .metrics(|m| m.current_leader == Some(1), "the only voter leads")
+        .await
+        .unwrap();
+    let learners: BTreeMap<NodeId, EmptyNode> = (2..=1_025).map(|id| (id, EmptyNode {})).collect();
+    raft.change_membership(openraft::ChangeMembers::AddNodes(learners), true)
+        .await
+        .expect("a membership entry holds 1,024 learners");
+
+    let answer = tokio::time::timeout(
+        Duration::from_secs(20),
+        AdminHandler::add_learner(&*node.consensus, 1_026),
+    )
+    .await
+    .expect("an answer");
+    assert!(
+        matches!(&answer, Err(TransportError::Refused(why)) if why.contains("1025 members")),
+        "{answer:?}"
+    );
+    let env = CommandEnvelope {
+        request_id: Uuid::from_u128(1),
+        issued_at_ms: 1_750_000_000_000,
+    };
+    raft.client_write(register_cmd(env, Uuid::from_u128(0x42)))
+        .await
+        .expect("the leader still writes");
+    raft.shutdown().await.unwrap();
+}
+
+/// The same group with three voters. A change that leaves one of them out and
+/// keeps it as a learner is refused. Without keeping it the change is made, and
+/// a write after it is applied.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_removed_voter_is_not_kept_when_the_entry_is_full() {
+    use vtop_meta::transport::TransportError;
+    use vtop_meta::{AdminHandler, OpenraftConsensus};
+
+    let mut cluster = Cluster::boot(SEED ^ 0x7034).await;
+    let leader = cluster.leader_id();
+    let raft = cluster.leader().raft.clone();
+    let learners: BTreeMap<NodeId, EmptyNode> = (4..=1_027).map(|id| (id, EmptyNode {})).collect();
+    raft.change_membership(openraft::ChangeMembers::AddNodes(learners), true)
+        .await
+        .expect("a membership entry holds 1,024 learners");
+    let consensus = OpenraftConsensus::new(raft.clone()).with_store(cluster.leader().store.clone());
+    let voters = vec![leader, leader % 3 + 1];
+
+    let answer = AdminHandler::change_membership(&consensus, voters.clone(), true).await;
+    assert!(
+        matches!(&answer, Err(TransportError::Refused(why)) if why.contains("1025 learners")),
+        "{answer:?}"
+    );
+    AdminHandler::change_membership(&consensus, voters, false)
+        .await
+        .expect("the removed voter leaves the group");
+    let env = cluster.envelope();
+    raft.client_write(register_cmd(env, Uuid::from_u128(0x42)))
+        .await
+        .expect("the leader still writes");
+}
