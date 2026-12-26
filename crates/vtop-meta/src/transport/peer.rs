@@ -467,6 +467,13 @@ pub enum VersionAskError {
     Unreachable(TransportError),
 }
 
+/// How long a snapshot request may take to connect, handshake included.
+///
+/// The request itself may take much longer (see `SNAPSHOT_INSTALL_TIMEOUT` in
+/// [`crate::raft::network`]). A member that is cut off must not hold the leader
+/// for that long, or it would wait for its snapshot after it is back.
+const SNAPSHOT_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Client-side peer RPC helper: connect, exchange one request/response, close.
 pub struct PeerClient {
     /// `None` means plaintext, constructed deliberately — never a TLS setup
@@ -552,16 +559,19 @@ impl PeerClient {
         addr: SocketAddr,
         request: &PeerInstallRequest,
     ) -> TransportResult<PeerInstallResponse> {
-        let frame = self
-            .round_trip(
-                addr,
-                VtpmFrame {
-                    kind: KIND_INSTALL_REQ,
-                    payload: request.encode()?,
-                },
-                KIND_INSTALL_RESP,
-            )
-            .await?;
+        let request = VtpmFrame {
+            kind: KIND_INSTALL_REQ,
+            payload: request.encode()?,
+        };
+        let mut stream = tokio::time::timeout(SNAPSHOT_CONNECT_TIMEOUT, self.connect(addr))
+            .await
+            .map_err(|_| {
+                TransportError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("no connection within {SNAPSHOT_CONNECT_TIMEOUT:?}"),
+                ))
+            })??;
+        let frame = exchange(&mut stream, &request, KIND_INSTALL_RESP).await?;
         Ok(PeerInstallResponse::decode(&frame.payload)?)
     }
 
@@ -647,13 +657,22 @@ impl PeerClient {
         expected_kind: u16,
     ) -> TransportResult<VtpmFrame> {
         let mut stream = self.connect(addr).await?;
-        write_frame(&mut stream, &request).await?;
-        let response = read_frame(&mut stream).await?;
-        if response.kind != expected_kind {
-            return Err(TransportError::UnexpectedKind(response.kind));
-        }
-        Ok(response)
+        exchange(&mut stream, &request, expected_kind).await
     }
+}
+
+/// Send one request on a connection and read its answer.
+async fn exchange(
+    stream: &mut MaybeTls<TcpStream>,
+    request: &VtpmFrame,
+    expected_kind: u16,
+) -> TransportResult<VtpmFrame> {
+    write_frame(stream, request).await?;
+    let response = read_frame(stream).await?;
+    if response.kind != expected_kind {
+        return Err(TransportError::UnexpectedKind(response.kind));
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
@@ -822,6 +841,46 @@ mod tests {
         assert_eq!(response.last_log_id, Some(WireLogId { term: 2, index: 5 }));
 
         server_task.abort();
+    }
+
+    /// A member that takes the connection and never answers the handshake
+    /// is given up long before the time an install may take.
+    #[tokio::test]
+    async fn a_snapshot_request_does_not_wait_long_for_a_connection() {
+        let (leaf, key) = mint_leaf("2");
+        let mut trust_roots = RootCertStore::empty();
+        trust_roots.add(leaf.clone()).unwrap();
+        let material = TlsMaterial {
+            certificate_chain: vec![leaf],
+            private_key: key.into(),
+            trust_roots,
+        };
+        // Bound and never accepted from: the kernel takes the connection.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = PeerClient::new(material, "localhost", MetaNodeId(1)).unwrap();
+        let request = PeerInstallRequest {
+            vote: HardState {
+                term: 3,
+                voted_for: Some(MetaNodeId(2)),
+                vote_committed: true,
+            },
+            last_log_id: None,
+            membership_log_id: None,
+            last_membership: Default::default(),
+            snapshot_id: "snapshot".to_owned(),
+            offset: 0,
+            data: Vec::new(),
+            done: true,
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(20), client.install(addr, &request))
+            .await
+            .expect("the connection has a limit of its own");
+        assert!(
+            matches!(&answer, Err(TransportError::Io(error))
+                if error.kind() == std::io::ErrorKind::TimedOut),
+            "{answer:?}"
+        );
     }
 
     /// #706: a member answers what it runs - who it is, its release and the
