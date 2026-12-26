@@ -288,13 +288,13 @@ upload:
             |column| {
                 format!(
                     "json_remove(json_set({column}, '$.inode', {inode}, '$.ctime', '{seen}'), \
-                     '$.prefix_digest')"
+                     '$.prefix_digest', '$.born')"
                 )
             },
             |column| {
                 format!(
                     "(jsonb_set(jsonb_set({column}::jsonb, '{{inode}}', '{inode}'), '{{ctime}}', \
-                     '\"{seen}\"') - 'prefix_digest')::text"
+                     '\"{seen}\"') - 'prefix_digest' - 'born')::text"
                 )
             },
             if has_failed { failed } else { "" },
@@ -303,6 +303,7 @@ upload:
             for marker in [&row.progress_start, &row.progress_end] {
                 assert_eq!(marker.ctime(), Some(seen), "{row:?}");
                 assert_eq!(marker.prefix_digest(), None, "{row:?}");
+                assert_eq!(marker.born(), None, "{row:?}");
             }
         }
     }

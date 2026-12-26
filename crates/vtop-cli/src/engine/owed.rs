@@ -721,9 +721,9 @@ impl Engine {
                 source = window.source(),
                 range = %window.range(),
                 "failed range {} of {} is taken as archived, without proof: batch {by} of the \
-                 same path and inode number has it, alone or with other later ones. What the rows record of the first bytes of the file and of \
-                 those before the end of the range does not differ, but that is not all of the \
-                 range. If the file was replaced by another one with the same inode number, the \
+                 same path and inode number has it, alone or with other later ones. What the rows \
+                 record of the first bytes of the file and of those before the end of the range \
+                 does not differ, but that is not all of the range. If the file was replaced by another one with the same inode number, the \
                  range is not archived: look for its lines in the objects of those later batches. \
                  `vtopctl audit-coverage` lists the range as undecided",
                 window.range(),

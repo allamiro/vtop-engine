@@ -5,7 +5,7 @@
 //! Kafka has no such range: a hand-back asks the broker nothing.
 
 use super::*;
-use crate::engine::owed::{reach, Settled};
+use crate::engine::owed::{reach, Proof, Settled};
 use vtop_adapters::lost_range::Reached;
 use vtop_core::types::PrefixDigest;
 
@@ -1135,7 +1135,12 @@ async fn a_row_of_other_bytes_between_the_same_pages_does_not_stand_for_the_rang
             let heads = ends.map(|end| end.content_fingerprint().expect("a page"));
             assert_eq!(heads[0], heads[1], "{case}: the control");
             let settled = rig.engine().settled(&failed).await.unwrap();
-            assert_eq!(matches!(settled, Settled::Yes), !has_others, "{case}");
+            let is_shown = matches!(settled, Settled::Yes(Proof::Shown));
+            assert_eq!(is_shown, !has_others, "{case}: {settled:?}");
+            assert!(
+                is_shown || matches!(settled, Settled::No),
+                "{case}: {settled:?}"
+            );
         }
     }
 }

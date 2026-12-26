@@ -3,7 +3,10 @@
 //!
 //! The rows are taken as *readings*: a file is read from byte 0 upwards, so a
 //! row that begins at byte 0 begins a reading, and the rows that go on from
-//! there belong to it. One reading is of one file. Two readings are
+//! there belong to it. So does a row whose file was made at another time than
+//! that of the rows it goes on from: every byte of a new file below there can be
+//! the same, and the engine reads it on. One reading is of one file. Two readings
+//! are
 //!
 //! - of two files, if any two of their rows differ in the bytes below one
 //!   position. The second is then a content generation of its own.
@@ -16,7 +19,8 @@
 //!   other is archived. The range is *undecided*.
 //!
 //! A release before v0.13.0 went on in a new file at the old one's position if
-//! the pages were the same. That is one reading, and nothing shows it.
+//! the pages were the same, and its rows do not say when the file was made. That
+//! is one reading, and only two digests of the same end can show it.
 
 use std::cmp::Reverse;
 
@@ -81,25 +85,36 @@ impl Content {
 /// The reading of each row, by number, for the rows of a unit in the order they
 /// were created. A range that is read again after what lies above it begins at
 /// byte 0 at most by chance, and what comes next goes on elsewhere: a row
-/// belongs to the last reading that had come as far as the row begins.
-fn readings(rows: &[RowRange]) -> Vec<usize> {
-    let mut read_to: Vec<u64> = Vec::new();
-    let of_row = |row: &RowRange| {
-        let begins = row.start == 0 && !row.below_position;
-        let reading = match read_to.len().checked_sub(1) {
-            Some(last) if !begins => {
-                let reached = read_to.iter().rposition(|to| *to >= row.start);
-                reached.unwrap_or(last)
-            }
-            _ => {
-                read_to.push(0);
-                read_to.len() - 1
-            }
-        };
-        read_to[reading] = read_to[reading].max(row.end);
+/// belongs to the last reading that had come as far as the row begins, of those
+/// that can be of a file made when the row's was.
+fn readings<'a>(
+    rows: &[RowRange],
+    evidence_of: impl Fn(usize) -> Option<&'a Evidence>,
+) -> Vec<usize> {
+    struct Reading {
+        read_to: u64,
+        born: Option<u128>,
+    }
+    let mut readings: Vec<Reading> = Vec::new();
+    let of_row = |(at, row): (usize, &RowRange)| {
+        let born = evidence_of(at).and_then(Evidence::born);
+        let mut last = None;
+        if row.start > 0 || row.below_position {
+            let fits = |one: &Reading| one.born.zip(born).is_none_or(|(one, row)| one == row);
+            let reached = |one: &Reading| fits(one) && one.read_to >= row.start;
+            last = readings.iter().rposition(reached);
+            last = last.or_else(|| readings.iter().rposition(fits));
+        }
+        let reading = last.unwrap_or_else(|| {
+            readings.push(Reading { read_to: 0, born });
+            readings.len() - 1
+        });
+        let known = &mut readings[reading];
+        known.read_to = known.read_to.max(row.end);
+        known.born = known.born.or(born);
         reading
     };
-    rows.iter().map(of_row).collect()
+    rows.iter().enumerate().map(of_row).collect()
 }
 
 /// Sets that are joined and never split.
@@ -187,10 +202,11 @@ fn join_by_birth(
 }
 
 /// Tell the files of one unit apart. `rows` are in the order they were created,
-/// `evidence` is by [`RowRange::read_order`].
-pub(super) fn tell_apart(rows: &[RowRange], evidence: &HashMap<u64, Evidence>) -> Apart {
-    let evidence_of = |row: usize| evidence.get(&rows[row].read_order);
-    let reading_of = readings(rows);
+/// `evidence` is by [`RowRange::read_order`]. Without it every failed range that
+/// is covered is undecided.
+pub(super) fn tell_apart(rows: &[RowRange], evidence: Option<&HashMap<u64, Evidence>>) -> Apart {
+    let evidence_of = |row: usize| evidence?.get(&rows[row].read_order);
+    let reading_of = readings(rows, evidence_of);
     let mut rows_of: Vec<Vec<usize>> = Vec::new();
     for (row, reading) in reading_of.iter().enumerate() {
         if *reading == rows_of.len() {
@@ -307,7 +323,8 @@ pub(super) fn tell_apart(rows: &[RowRange], evidence: &HashMap<u64, Evidence>) -
             // range from whatever has the two pages, and says that it did. The
             // rows look like one reading then, and that is no proof.
             let other = placed[*over].1;
-            let is_joined = joined.of(other) == part && !(row.not_proven && other == own);
+            let is_told = evidence.is_some() && !(row.not_proven && other == own);
+            let is_joined = is_told && joined.of(other) == part;
             let is_same = is_joined || {
                 let both = evidence_of(at).zip(evidence_of(*over));
                 both.and_then(|(failed, over)| failed.same_bytes(over)) == Some(true)

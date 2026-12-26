@@ -478,6 +478,7 @@ impl Lab {
                 "tail_fingerprint",
                 "prefix_digest",
                 "ctime",
+                "born",
             ])
             .await;
     }
@@ -1458,7 +1459,7 @@ async fn an_inode_number_used_again(ledger: LedgerKind) {
             // As v0.7.0 wrote them. The page below a row's end, which later
             // releases record, catches this file.
             lab.ledger
-                .forget(&["tail_fingerprint", "prefix_digest", "ctime"])
+                .forget(&["tail_fingerprint", "prefix_digest", "ctime", "born"])
                 .await;
         }
         lab.ledger.as_v0_12_6_stamped_it().await;

@@ -13,10 +13,12 @@
 //! group read last ([`topics_read_last`]). The rows are sorted by unit first
 //! and by creation second, and [`audit_unit`] judges one unit after the other.
 //!
-//! A file from which a range failed and which was read from byte 0 more than
-//! once can be two files with one inode number. To tell them apart takes the
-//! hashes its rows record, about 150 bytes a row, so they are kept for the rows
-//! of such files only ([`LedgerScan::files_to_tell_apart`]).
+//! A path and inode from which a range failed can be two files that had one
+//! inode number: it was read from byte 0 more than once, its rows name two times
+//! at which the file was made, or a failed and a committed row that end at one
+//! byte have different digests. To tell them apart takes the hashes the rows
+//! record, about 150 bytes a row, so they are kept for the rows of such files
+//! only ([`LedgerScan::files_to_tell_apart`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -55,7 +57,10 @@ struct RowRange {
     /// that fingerprint covers; 0 and 0 when it has none (`has_content`).
     /// For Kafka the hash of the topic id, and 0.
     content: u128,
-    content_len: u64,
+    /// 32 bits of the hash of the digest of every byte below the end; 0 when it
+    /// has none. Two that differ are of two contents.
+    digest: u32,
+    content_len: u32,
     seconds: i64,
     read_order: u64,
     start: u64,
@@ -107,7 +112,7 @@ struct Generation {
     /// SAME length can be compared, so each length is kept. At most one per
     /// length up to `ContentFingerprint::MAX_LEN`, whatever the number of
     /// rows.
-    content: BTreeMap<u64, u128>,
+    content: BTreeMap<u32, u128>,
 }
 
 impl Generation {
@@ -307,21 +312,88 @@ const FROM_THE_START: u8 = 2;
 const FROM_THE_START_AGAIN: u8 = 4;
 /// A range of it was closed without proof that it is archived.
 const NOT_PROVEN: u8 = 8;
+/// Its files were made at more than one time.
+const MADE_AGAIN: u8 = 16;
 
-/// The flags of a unit with the rows of both.
-fn joined(one: u8, other: u8) -> u8 {
-    let again = match one & other & FROM_THE_START {
-        0 => 0,
-        _ => FROM_THE_START_AGAIN,
-    };
-    one | other | again
+/// What the rows of a unit say of it together.
+#[derive(Clone, Copy, Default)]
+struct About {
+    flags: u8,
+    /// When its file was made, as a hash; 0 when no row says so.
+    born: u64,
 }
 
-/// Whether rows of another file may lie over a failed range of `unit`.
-fn to_tell_apart(unit: &Unit, flags: u8) -> bool {
-    const BOTH: u8 = HANDED_BACK | FROM_THE_START_AGAIN;
-    let may_be_others = flags & BOTH == BOTH || flags & NOT_PROVEN != 0;
-    unit.contiguous() && unit.judgeable() && may_be_others
+impl About {
+    fn of(record: &BatchRecord, start: u64) -> Self {
+        let marker = &record.progress_end;
+        let mut flags = if start == 0 { FROM_THE_START } else { 0 };
+        if handed_back(record.state) {
+            flags |= HANDED_BACK;
+            if is_closed_without_proof(record) {
+                flags |= NOT_PROVEN;
+            }
+        }
+        // Half of the hash is enough: with a wrong one the rows are compared as
+        // if they did not say when their files were made.
+        let half = |at: &str| (hash128(at) as u64).max(1);
+        let born = marker.born().map_or(0, half);
+        Self { flags, born }
+    }
+
+    /// Of a unit with the rows of both.
+    fn and(self, other: Self) -> Self {
+        let mut flags = self.flags | other.flags;
+        if self.flags & other.flags & FROM_THE_START != 0 {
+            flags |= FROM_THE_START_AGAIN;
+        }
+        if self.born != 0 && other.born != 0 && self.born != other.born {
+            flags |= MADE_AGAIN;
+        }
+        let born = if self.born == 0 {
+            other.born
+        } else {
+            self.born
+        };
+        Self { flags, born }
+    }
+
+    /// Whether rows of another file may lie over a failed range of `unit`.
+    fn is_to_tell_apart(self, unit: &Unit) -> bool {
+        const OF_OTHERS: u8 = FROM_THE_START_AGAIN | MADE_AGAIN | NOT_PROVEN;
+        let may_be_others = self.flags & HANDED_BACK != 0 && self.flags & OF_OTHERS != 0;
+        unit.contiguous() && unit.judgeable() && may_be_others
+    }
+}
+
+/// The files of `scans` from which a range failed that ends where a row with
+/// another digest does: every byte below the end is in it, so one of the two read
+/// other bytes.
+fn read_otherwise<'u>(scans: &[&'u RowRanges]) -> HashSet<&'u Unit> {
+    let mut failed: HashMap<(&Unit, u64), u32> = HashMap::new();
+    let mut found = HashSet::new();
+    for is_failed in [true, false] {
+        for scan in scans {
+            let mut units: Vec<_> = scan.units.iter().collect();
+            units.sort_unstable_by_key(|(_, number)| **number);
+            let rows = scan.ranges.iter().filter(|row| row.digest != 0);
+            for row in rows.filter(|row| handed_back(row.state) == is_failed) {
+                let (unit, _) = units[row.unit as usize];
+                if !unit.judgeable() {
+                    continue;
+                }
+                let end = (unit, row.end);
+                let known = if is_failed {
+                    Some(*failed.entry(end).or_insert(row.digest))
+                } else {
+                    failed.get(&end).copied()
+                };
+                if known.is_some_and(|digest| digest != row.digest) {
+                    found.insert(unit);
+                }
+            }
+        }
+    }
+    found
 }
 
 /// The rows as the verdict needs them.
@@ -329,8 +401,8 @@ fn to_tell_apart(unit: &Unit, flags: u8) -> bool {
 struct RowRanges {
     /// Every unit a row names, at generation 0, with its number.
     units: HashMap<Unit, u32>,
-    /// The flags of each unit, by its number.
-    flags: Vec<u8>,
+    /// What is known of each unit, by its number.
+    about: Vec<About>,
     /// The files whose rows keep their evidence; `None` for all of them.
     keep: Option<HashSet<Unit>>,
     /// What the rows record of the bytes they read, by [`RowRange::read_order`].
@@ -353,7 +425,7 @@ impl RowRanges {
         let next = index(self.units.len());
         let number = *self.units.entry(unit).or_insert(next);
         if number == next {
-            self.flags.push(0);
+            self.about.push(About::default());
         }
         number
     }
@@ -385,23 +457,18 @@ impl RowRanges {
                 index(self.names.len() - 1)
             };
             let unit = self.unit(unit);
-            let flags = &mut self.flags[unit as usize];
-            let not_proven = handed_back(record.state) && is_closed_without_proof(record);
-            if handed_back(record.state) {
-                *flags |= HANDED_BACK;
-            }
-            if not_proven {
-                *flags |= NOT_PROVEN;
-            }
-            if start == 0 {
-                *flags = joined(*flags, FROM_THE_START);
-            }
+            let digest = record.progress_end.prefix_digest();
+            let about = About::of(record, start);
+            let unit_so_far = &mut self.about[unit as usize];
+            *unit_so_far = unit_so_far.and(about);
             let row = RowRange {
                 content: content
                     .map(|content| hash128(&content.sha256))
                     .or(topic_id)
                     .unwrap_or(0),
-                content_len: content.map_or(0, |content| content.len),
+                digest: digest.map_or(0, |of| (hash128(&of.sha256) as u32).max(1)),
+                content_len: content
+                    .map_or(0, |content| u32::try_from(content.len).unwrap_or(u32::MAX)),
                 seconds: created.0,
                 read_order,
                 start,
@@ -413,7 +480,7 @@ impl RowRanges {
                 state: record.state,
                 has_content: content.is_some() || topic_id.is_some(),
                 below_position: record.resume.is_some(),
-                not_proven,
+                not_proven: about.flags & NOT_PROVEN != 0,
             };
             self.ranges.push(row);
         }
@@ -434,9 +501,11 @@ impl RowRanges {
 
     /// The verdict on every unit, in [`Unit`]'s order.
     fn judge(self) -> Vec<UnitReport> {
+        let otherwise: HashSet<Unit> = read_otherwise(&[&self]).into_iter().cloned().collect();
         let Self {
             units,
-            flags,
+            about,
+            keep,
             evidence,
             mut ranges,
             mut stretches,
@@ -472,8 +541,12 @@ impl RowRanges {
             let at = index(at);
             let (rows, others) = rest.split_at(rest.partition_point(|row| row.unit == at));
             rest = others;
-            let apart = to_tell_apart(unit, flags[*number as usize])
-                .then(|| readings::tell_apart(rows, &evidence));
+            let maybe_others = about[*number as usize].is_to_tell_apart(unit);
+            let apart = (maybe_others || otherwise.contains(unit)).then(|| {
+                // Not kept of a file that became one of these between two scans.
+                let is_kept = keep.as_ref().is_none_or(|files| files.contains(unit));
+                readings::tell_apart(rows, is_kept.then_some(&evidence))
+            });
             // By generation: what is undecided of it.
             let mut undecided: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
             for range in apart.iter().flat_map(|apart| &apart.undecided) {
@@ -758,18 +831,17 @@ impl LedgerScan {
         for row in digested {
             pruned.push(row);
         }
-        let flags_in = |rows: &RowRanges, unit: &Unit| {
+        let about = |rows: &RowRanges, unit: &Unit| {
             let number = rows.units.get(unit);
-            number.map_or(0, |number| rows.flags[*number as usize])
+            number.map_or_else(About::default, |number| rows.about[*number as usize])
         };
         let units = self.rows.units.keys().chain(pruned.units.keys());
-        units
-            .filter(|unit| {
-                let flags = joined(flags_in(&self.rows, unit), flags_in(&pruned, unit));
-                to_tell_apart(unit, flags)
-            })
-            .cloned()
-            .collect()
+        let of_others = units.filter(|unit| {
+            let both = about(&self.rows, unit).and(about(&pruned, unit));
+            both.is_to_tell_apart(unit)
+        });
+        let otherwise = read_otherwise(&[&self.rows, &pruned]);
+        of_others.chain(otherwise).cloned().collect()
     }
 
     pub(super) fn ledger_row(&mut self, record: &BatchRecord) {

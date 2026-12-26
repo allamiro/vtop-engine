@@ -1568,8 +1568,8 @@ pub async fn audit_ledger(
     options: &OrphanOptions,
 ) -> Result<(AuditReport, StorageCheck), VtopError> {
     let mut scan = scan_ledger(store, HashSet::new()).await?;
-    // Nearly always none: a file from which a range failed, and which was read
-    // from byte 0 more than once.
+    // Nearly always none: a file from which a range failed, and whose rows can
+    // be of two files.
     let files = scan.files_to_tell_apart(&Digests::read(digest_dir)?.rows);
     if !files.is_empty() {
         // Only one scan is held at a time, and only the second is judged.
