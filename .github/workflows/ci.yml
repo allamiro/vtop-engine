@@ -104,6 +104,8 @@ jobs:
               - '.dockerignore'
               - '.cargo/**'
               - 'rust-toolchain*'
+              # The test job's log goes through it.
+              - 'scripts/ci-test-log.py'
               - '.github/workflows/ci.yml'
               # The build caches of these jobs. Other jobs with a cache do not
               # start on a change to them alone.
@@ -621,8 +623,24 @@ jobs:
 
       # --no-fail-fast: one failing test binary does not hide the others. The
       # step fails all the same.
+      # Tests that break a disk on purpose print tens of thousands of lines,
+      # and the page then shows no more than their beginning. The script leaves
+      # out repeats and names each failure on the run's page. The exit code is
+      # the one of cargo (pipefail), and every line is in the artifact below.
       - name: Test workspace
-        run: cargo test --workspace --locked --no-fail-fast
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test-workspace.log"
+      # cancelled() too: a job that reaches its time limit counts as that.
+      - name: Keep the whole log of a failed test run
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-workspace-log
+          path: ${{ runner.temp }}/test-workspace.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       # #728: the promotion crash sweep's runs with no fault, its
       # reproductions, and the loopback tests of a returning deposed leader,
@@ -1809,6 +1827,9 @@ jobs:
       # them, or the ones every pull request reads are thrown out.
       - name: only main saves caches, and one job each of them
         run: python -m unittest discover -s scripts/tests -p 'test_build_caches.py' -v
+      # What leaves lines out of a test log must never leave out a failure.
+      - name: the shortened test log keeps every failure
+        run: python -m unittest discover -s scripts/tests -p 'test_ci_test_log.py' -v
       # cosign comes from GitHub's downloads, and a short outage there failed
       # whole runs. The action tries again; no job goes around it.
       - name: every job installs cosign through the action that tries again

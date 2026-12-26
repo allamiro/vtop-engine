@@ -206,6 +206,9 @@ struct Fencing {
     appends: AtomicU64,
     /// The answer waits for as long as this is set.
     no_answer: AtomicBool,
+    /// Requests refused because the follower is `down`, but for marks: a
+    /// refused mark is not answered, so it ends no session.
+    turned_away: AtomicU64,
 }
 
 /// Follower 1 behind a gate: while `down`, it refuses appends and
@@ -238,8 +241,17 @@ impl GatedFollower {
         Ok(())
     }
 
+    /// [`Self::refuse`] for a request whose refusal ends the session.
+    fn turn_away(&self) -> Result<(), (ErrorCode, String)> {
+        let refused = self.refuse();
+        if refused.is_err() {
+            self.fencing.turned_away.fetch_add(1, Ordering::SeqCst);
+        }
+        refused
+    }
+
     fn refuse_append(&self) -> Result<(), (ErrorCode, String)> {
-        self.refuse()?;
+        self.turn_away()?;
         if self.fencing.on.load(Ordering::SeqCst) {
             self.fencing.appends.fetch_add(1, Ordering::SeqCst);
             while self.fencing.no_answer.load(Ordering::SeqCst) {
@@ -307,7 +319,7 @@ impl ReplicaPeerHandler for GatedFollower {
         fencing_epoch: u64,
         leader_epoch_starts: &[EpochStart],
     ) -> Result<vtop_protocol::ReplicaFenceResponse, (ErrorCode, String)> {
-        self.refuse()?;
+        self.turn_away()?;
         ReplicaPeerHandler::fence(
             self.inner.as_ref(),
             peer,
@@ -1458,6 +1470,12 @@ fn a_follower_reconnecting_with_a_kept_suffix_still_receives_the_new_leaders_rec
         await_within(Duration::from_secs(5), || h.cluster_committed.get() == 6),
         "the leader committed its record at 5 on the majority"
     );
+    assert!(
+        await_within(Duration::from_secs(5), || {
+            h.follower1_fencing.turned_away.load(Ordering::SeqCst) > 0
+        }),
+        "precondition: follower 1 refused a request while it was down"
+    );
     std::thread::sleep(Duration::from_millis(200));
     down.store(false, Ordering::SeqCst);
     produce_at(&h.leader, h.range.clone(), epoch, 6);
@@ -1763,6 +1781,12 @@ fn deposed_leader_returns(quiet: bool) {
     assert!(
         await_within(Duration::from_secs(5), || h.cluster_committed.get() == 7),
         "the leader committed 5 and 6 on the majority without follower 1"
+    );
+    assert!(
+        await_within(Duration::from_secs(5), || {
+            h.follower1_fencing.turned_away.load(Ordering::SeqCst) > 0
+        }),
+        "precondition: follower 1 refused a request while it was down"
     );
     assert!(
         await_within(Duration::from_secs(5), || {
