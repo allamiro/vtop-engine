@@ -426,8 +426,9 @@ pub struct InProcessFollower {
     /// What retention has been doing, for the exporter (#561).
     retention_stats: crate::retention_stats::RetentionStats,
     state: Mutex<FollowerState>,
-    /// The offset of a cut that failed and left the range closed, or
-    /// [`NO_CUT_OWED`]: see [`Self::finish_owed_cut`].
+    /// The offset of a cut that is not finished, or [`NO_CUT_OWED`]: one that
+    /// failed and left the range closed, or that of a group whose commit
+    /// failed. See [`Self::finish_owed_cut`].
     owed_cut: AtomicU64,
     online: AtomicBool,
     /// When set, appends land with [`Durability::Buffered`] and are not
@@ -1570,6 +1571,25 @@ impl InProcessFollower {
                 ),
             )),
         }
+    }
+
+    /// Give up what a group left in the log when its commit failed. The group
+    /// was answered with an error and no fetch goes past the committed offset,
+    /// so nobody counts on these records, and the leader sends them again.
+    ///
+    /// Left there, they stranded this replica until its process restarted: the
+    /// log cannot commit them after a failed write, and every later append was
+    /// refused as "ahead but not durable". A disk that still fails leaves the
+    /// cut owed, and the next request tries it again before anything else.
+    fn give_up_uncommitted(
+        &self,
+        meta: &MutexGuard<'_, MetaLeaseState>,
+        state: MutexGuard<'_, FollowerState>,
+    ) {
+        self.owed_cut
+            .store(state.segment.committed_offset(), Ordering::SeqCst);
+        drop(state);
+        let _ = self.finish_owed_cut(meta);
     }
 
     /// [`Self::finish_owed_cut`] for a caller without the meta lock.
@@ -3150,10 +3170,13 @@ impl InProcessFollower {
             // consistent again and reports where it really is; the leader
             // resumes from there.
             if !self.hold_fsync() && state.segment.next_offset() > tip_before {
-                if let Ok(_committed) = state.segment.commit() {
-                    let tail = state.segment.next_offset();
-                    drop(state);
-                    self.follow_leader_lineage_after_append(requests[0].fencing_epoch, tail);
+                match state.segment.commit() {
+                    Ok(_committed) => {
+                        let tail = state.segment.next_offset();
+                        drop(state);
+                        self.follow_leader_lineage_after_append(requests[0].fencing_epoch, tail);
+                    }
+                    Err(_) => self.give_up_uncommitted(&meta, state),
                 }
             }
             return Err(refusal);
@@ -3189,7 +3212,10 @@ impl InProcessFollower {
                     local_committed_offset,
                 })
             }
-            Err(problem) => Err((ErrorCode::Storage, problem.to_string())),
+            Err(problem) => {
+                self.give_up_uncommitted(&meta, state);
+                Err((ErrorCode::Storage, problem.to_string()))
+            }
         }
     }
 
