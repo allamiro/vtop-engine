@@ -785,7 +785,8 @@ Exclude those topics with `topic_exclude_regex`, or silence the alert.
 
 **After a restart** the engine compares the first list with its ledger, and names the
 topics that the ledger has and the brokers do not list. That line comes at every
-start and does not raise this alert. It ends when the topic is excluded.
+start and does not raise this alert. It ends when the topic is excluded. `process-once`
+prints the topics too.
 
 ## VtopKafkaPartitionUnreadable
 
@@ -972,7 +973,9 @@ While they ran, releases up to v0.12.12 never moved the position, whatever the b
 said, and a start did so only if it learned the new id at once. A
 ledger can still hold such a gap. This release names it at every start, in a WARN
 line: `records of the kafka topic ... are probably missing from the archive`, with
-each partition and range.
+each partition and range. `process-once` prints the topics too, also beside `no records
+available`, because another run does not read these records. Do not delete the topic
+before they are read.
 
 **What to check.** Only when the engine did not say that the id changed, when it says
 that the log of a partition ends below where the ledger has it committed, or when it

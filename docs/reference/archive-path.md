@@ -190,6 +190,17 @@ exits 0:
 - How many batches were not committed, each also printed with
   `committed=false`. The next run reads their ranges again if the source still
   has them.
+- How many ranges that failed earlier could not be marked in the ledger to be read
+  again. What a file or partition still holds from there on is read all the same,
+  but not a file that was renamed. The log names each at ERROR (`could not record
+  the replay decision`). Run it again when the ledger takes writes.
+- How many open batches belong to another `engine.name`, whose lease has not run
+  out, with the name and the time. The run leaves them alone. That is so for up
+  to ten minutes after the engine was killed and its name changed. Run it again
+  after that time.
+- How many batches a newer release verified and did not commit, whose manifests
+  this release cannot read. The run cannot check them again. The next run drops
+  such a batch if its range was read again and archived by then. Otherwise upgrade.
 
 These lines come last, after the batches. With `--json` they go to stderr, and
 stdout stays an array of batches. If the run ends in an error, such as a state
@@ -201,7 +212,8 @@ An empty array does not mean that nothing is left. When something is, the log
 has one WARN event with the counts in `sources_not_read`, `files_left_behind`,
 `ranges_not_handed_back`, `ranges_unfinished`, `partitions_waiting`,
 `transactions_open`, `transactions_unknown`, `files_left`,
-`sources_read_in_part` and `batches_not_committed`.
+`sources_read_in_part`, `batches_not_committed`, `ranges_undecided`,
+`batches_of_another_engine` and `batches_of_a_newer_release`.
 
 If stdout cannot be written, for example to a full disk, the run ends with `the
 output could not be written` and exits 1. So does a run with `--json` that has
@@ -222,6 +234,16 @@ available` all the same: a directory that the engine may not list or enter, a
 link whose target is gone, a path whose metadata cannot be read (an I/O error,
 a stale network mount), a share that is not mounted. A last line with no newline
 yet is not archived either; it is named beside that line.
+
+So are two things about Kafka that no further run changes: topics the ledger has
+and the brokers do not list, and topics that were recreated and that an earlier
+release did not read from their beginning. The first are often topics deleted on
+purpose, but it looks the same when the engine may no longer describe them. The
+second can still hold records that are not archived, and a
+[second engine](../operate/runbooks.md#vtopkafkatopicrecreated) can read them.
+**A script that deletes a topic after `no records available` must read the lines
+beside it first.** These lines are not counted in the WARN event; the log has a
+WARN of its own for each.
 
 For Kafka the line says less: one poll got no record within
 `batching.source_poll_wait_ms`. A slow broker looks the same. A partition left
