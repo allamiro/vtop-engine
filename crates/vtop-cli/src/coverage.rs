@@ -71,8 +71,9 @@ use vtop_state::{BatchRecord, StateStore};
 use crate::report::JsonRows;
 
 mod ledger_scan;
+pub(crate) use ledger_scan::hash128;
+use ledger_scan::LedgerScan;
 pub use ledger_scan::{audit, orphans};
-use ledger_scan::{hash128, LedgerScan};
 
 /// One source unit: the scope within which committed ranges must tile.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -523,6 +524,11 @@ pub struct UnitReport {
     /// beginning went on there. A finding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recreated_hole: Option<Hole>,
+    /// Ranges of a file or spool that failed, under committed ranges that may be
+    /// of another file: one with the same path, inode number and first bytes.
+    /// The ledger does not say which, so they are not counted as covered.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undecided: Vec<Hole>,
     /// Bytes/offsets archived more than once.
     pub duplicated: u64,
     /// Why the unit was not judged (its holes are then not looked for), or
@@ -542,6 +548,7 @@ impl UnitReport {
             pending: Vec::new(),
             unproven: Vec::new(),
             recreated_hole: None,
+            undecided: Vec::new(),
             duplicated: 0,
             not_judged: None,
             unit,
@@ -550,7 +557,7 @@ impl UnitReport {
 
     /// Whether this unit shows lost data: a failed range never re-archived,
     /// (for contiguous sources) a stretch nothing archived, or the start of a
-    /// recreated Kafka topic.
+    /// recreated Kafka topic. An undecided range is none: it may be archived.
     pub fn has_findings(&self) -> bool {
         self.not_judged.is_none()
             && (!self.failed_holes.is_empty()
@@ -573,6 +580,23 @@ struct Span<'a> {
     start: u64,
     end: u64,
     rows: Vec<&'a Row>,
+}
+
+impl Span<'_> {
+    /// The part of the span within `start..end`, with the rows it came from.
+    fn hole(&self, start: u64, end: u64) -> Hole {
+        let mut failed_batches: Vec<String> = Vec::new();
+        for row in &self.rows {
+            if !failed_batches.contains(&row.batch_id) {
+                failed_batches.push(row.batch_id.clone());
+            }
+        }
+        Hole {
+            start: self.start.max(start),
+            end: self.end.min(end),
+            failed_batches,
+        }
+    }
 }
 
 fn spans<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<Span<'a>> {
@@ -692,6 +716,7 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
         pending: Vec::new(),
         unproven: Vec::new(),
         recreated_hole: None,
+        undecided: Vec::new(),
         duplicated,
         not_judged: None,
         unit,
@@ -783,6 +808,40 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
         .first()
         .map_or(audited_from, |hole| hole.start.min(audited_from));
     report_tail(&mut report, &rows);
+    Some(report)
+}
+
+/// [`audit_unit`] of one of several contents that a path and inode had, one
+/// after the other. A range that nothing will read again is a hole also where
+/// nothing of the content was archived. If the content was `replaced` by the
+/// next one, that is every failed range.
+fn audit_content(
+    unit: Unit,
+    mut rows: Vec<Row>,
+    unproven: &[(u64, u64)],
+    replaced: bool,
+) -> Option<UnitReport> {
+    if !unit.judgeable() {
+        return audit_unit(unit, rows, unproven);
+    }
+    for row in rows
+        .iter_mut()
+        .filter(|row| replaced && handed_back(row.state))
+    {
+        row.state = BatchState::Superseded;
+    }
+    let committed = |row: &Row| row.state == BatchState::SourceCommitted;
+    if rows.iter().any(committed) {
+        return audit_unit(unit, rows, unproven);
+    }
+    let mut report = UnitReport::nothing_committed(unit.clone());
+    report_tail(&mut report, &rows);
+    if report.failed_holes.is_empty() {
+        return audit_unit(unit, rows, unproven);
+    }
+    if let Some(stretches) = audit_unit(unit, rows, unproven) {
+        report.unproven = stretches.unproven;
+    }
     Some(report)
 }
 
@@ -1497,7 +1556,10 @@ impl StorageCheck {
 /// [`StorageCheck`] finds what goes there.
 ///
 /// The ledger is one statement, so one instant, whatever an engine beside the
-/// audit writes meanwhile. The digests are read after it: a prune writes its
+/// audit writes meanwhile. It is read a second time if files have to be told
+/// apart by the hashes in their rows ([`LedgerScan::files_to_tell_apart`]). A
+/// file that has to be only since then has none, and its range is undecided in
+/// this audit. The digests are read after it: a prune writes its
 /// digest before it deletes, so a row that left the ledger after that instant
 /// is in the ledger's rows, and one that left before it is in a digest.
 pub async fn audit_ledger(
@@ -1505,14 +1567,31 @@ pub async fn audit_ledger(
     digest_dir: &Path,
     options: &OrphanOptions,
 ) -> Result<(AuditReport, StorageCheck), VtopError> {
-    let mut scan = LedgerScan::default();
+    let mut scan = scan_ledger(store, HashSet::new()).await?;
+    // Nearly always none: a file from which a range failed, and which was read
+    // from byte 0 more than once.
+    let files = scan.files_to_tell_apart(&Digests::read(digest_dir)?.rows);
+    if !files.is_empty() {
+        // Only one scan is held at a time, and only the second is judged.
+        drop(scan);
+        scan = scan_ledger(store, files).await?;
+    }
+    judge(scan, digest_dir, options)
+}
+
+/// The whole ledger, with the hashes that the rows of `files` record.
+async fn scan_ledger(
+    store: &dyn StateStore,
+    files: HashSet<Unit>,
+) -> Result<LedgerScan, VtopError> {
+    let mut scan = LedgerScan::of_files(files);
     store
         .for_each_batch(&mut |row| {
             scan.ledger_row(&row);
             Ok(())
         })
         .await?;
-    judge(scan, digest_dir, options)
+    Ok(scan)
 }
 
 /// The second half of [`audit_ledger`]: `scan` holds the whole ledger, and
@@ -1533,6 +1612,7 @@ fn judge(
         storage: None,
         storage_incomplete: None,
         orphans,
+        allow_undecided: false,
     };
     Ok((report, StorageCheck { digests, committed }))
 }
@@ -1555,11 +1635,22 @@ pub struct AuditReport {
     /// Objects failed attempts left that no committed row names (#774).
     /// Informational: never part of [`AuditReport::passed`].
     pub orphans: OrphanReport,
+    /// Whether the audit passes with undecided ranges. They are listed and
+    /// counted all the same.
+    #[serde(skip)]
+    pub allow_undecided: bool,
 }
 
 impl AuditReport {
     pub fn passed(&self) -> bool {
-        self.complete() && !self.has_findings()
+        self.complete()
+            && !self.has_findings()
+            && (self.allow_undecided || self.undecided_ranges() == 0)
+    }
+
+    /// Failed ranges of which the ledger cannot say whether they are archived.
+    pub fn undecided_ranges(&self) -> usize {
+        self.units.iter().map(|unit| unit.undecided.len()).sum()
     }
 
     /// Whether everything the audit was asked to check was checked.
@@ -1583,12 +1674,18 @@ impl AuditReport {
 
     /// The report's last line. What was found stays found when the check
     /// stopped after it.
-    pub fn verdict(&self) -> &'static str {
-        match (self.has_findings(), self.complete()) {
-            (true, _) => "coverage audit FAILED",
-            (false, false) => "coverage audit INCOMPLETE",
-            (false, true) => "coverage audit PASSED",
-        }
+    pub fn verdict(&self) -> String {
+        let verdict = match (self.has_findings(), self.complete()) {
+            (true, _) => "FAILED".to_owned(),
+            (false, false) => "INCOMPLETE".to_owned(),
+            (false, true) => match self.undecided_ranges() {
+                0 => "PASSED".to_owned(),
+                _ if !self.allow_undecided => "UNDECIDED".to_owned(),
+                1 => "PASSED, 1 range undecided".to_owned(),
+                ranges => format!("PASSED, {ranges} ranges undecided"),
+            },
+        };
+        format!("coverage audit {verdict}")
     }
 
     /// The report as text, a line at a time: one line or more per source
@@ -1617,7 +1714,7 @@ impl AuditReport {
                 (Some(_), _) => "skip",
                 (None, true) => "FAIL",
                 // The start of a recreated topic is not judged.
-                (None, false) if recreated => "part",
+                (None, false) if recreated || !unit.undecided.is_empty() => "part",
                 (None, false) => "ok",
             };
             out(format!(
@@ -1637,6 +1734,15 @@ impl AuditReport {
                     hole.start,
                     hole.end,
                     hole.failed_batches.join(", ")
+                ))?;
+            }
+            for range in &unit.undecided {
+                out(format!(
+                    "     undecided [{}, {}): failed ({}); later rows cover it, but the ledger \
+                     cannot show that they are of the same file",
+                    range.start,
+                    range.end,
+                    range.failed_batches.join(", ")
                 ))?;
             }
             for hole in &unit.unexplained_holes {
@@ -1721,7 +1827,7 @@ impl AuditReport {
                 stop.checked, stop.of, stop.error
             ))?;
         }
-        out(self.verdict().into())
+        out(self.verdict())
     }
 
     /// [`Self::write_lines`], collected.
@@ -1815,7 +1921,7 @@ impl AuditReport {
     /// textfile collector: counts by source type, never by path (paths are
     /// unbounded and would make the series count grow with the archive).
     pub fn prometheus_text(&self, now_unix: i64) -> String {
-        let mut by_type: BTreeMap<&str, [u64; 6]> = BTreeMap::new();
+        let mut by_type: BTreeMap<&str, [u64; 7]> = BTreeMap::new();
         for unit in &self.units {
             let counts = by_type.entry(unit.unit.source_type().as_str()).or_default();
             counts[0] += unit.failed_holes.len() as u64;
@@ -1824,10 +1930,11 @@ impl AuditReport {
             counts[3] += unit.duplicated;
             counts[4] += 1;
             counts[5] += unit.unproven.len() as u64;
+            counts[6] += unit.undecided.len() as u64;
         }
         let types: Vec<_> = by_type.into_iter().collect();
         let mut out = String::new();
-        let families: [(&str, &str, usize); 6] = [
+        let families: [(&str, &str, usize); 7] = [
             (
                 "vtop_coverage_audit_failed_holes",
                 "Ranges that failed and no later committed range covers (lost data)",
@@ -1853,6 +1960,11 @@ impl AuditReport {
                 "vtop_coverage_audit_unproven_ranges",
                 "Stretches of files around a mid-window rotation that the ledger cannot place (not findings)",
                 5,
+            ),
+            (
+                "vtop_coverage_audit_undecided_ranges",
+                "Ranges of files and spools that failed, under later rows that may be of another file: look for them in the archive",
+                6,
             ),
         ];
         for (name, help, index) in families {
@@ -1907,7 +2019,8 @@ impl AuditReport {
         );
         out.push_str(&format!("vtop_coverage_audit_storage_findings {storage}\n"));
         out.push_str(
-            "# HELP vtop_coverage_audit_passed 1 if the audit found no lost data\n\
+            "# HELP vtop_coverage_audit_passed 1 if the audit found no lost data and left no range \
+             undecided that was not allowed\n\
              # TYPE vtop_coverage_audit_passed gauge\n",
         );
         out.push_str(&format!(
@@ -2205,6 +2318,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: OrphanReport::default(),
+            allow_undecided: false,
         }
         .lines();
         assert!(
@@ -2562,6 +2676,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: OrphanReport::default(),
+            allow_undecided: false,
         }
         .lines()
         .join("\n")
@@ -3316,6 +3431,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: OrphanReport::default(),
+            allow_undecided: false,
         };
         let text = report.prometheus_text(1_700_000_000);
         for line in [
@@ -3533,6 +3649,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: orphaned,
+            allow_undecided: false,
         };
         assert!(report.passed(), "an orphan is not lost data");
         let lines = report.lines().join("\n");
@@ -3570,6 +3687,7 @@ mod tests {
                     after: None,
                 },
             ),
+            allow_undecided: false,
         };
         let text = report.prometheus_text(1);
         for line in [
@@ -3599,6 +3717,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: kafka_only,
+            allow_undecided: false,
         }
         .prometheus_text(1);
         assert!(

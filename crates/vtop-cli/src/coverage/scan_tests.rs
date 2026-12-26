@@ -1,6 +1,7 @@
 //! The audit that reads a row at a time (#736), against the one that held
 //! every row (`reference.rs`), and against a ledger that changes under it.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -14,10 +15,10 @@ use super::reference::Printed;
 use super::*;
 
 /// A fixed sequence of numbers: the same ledgers in every run.
-struct Numbers(u64);
+pub(super) struct Numbers(pub(super) u64);
 
 impl Numbers {
-    fn below(&mut self, limit: u64) -> u64 {
+    pub(super) fn below(&mut self, limit: u64) -> u64 {
         // The generator of Knuth's MMIX; the high bits are the good ones.
         self.0 = self
             .0
@@ -26,11 +27,11 @@ impl Numbers {
         (self.0 >> 33) % limit
     }
 
-    fn one_in(&mut self, n: u64) -> bool {
+    pub(super) fn one_in(&mut self, n: u64) -> bool {
         self.below(n) == 0
     }
 
-    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+    pub(super) fn pick<T: Clone>(&mut self, from: &[T]) -> T {
         from[self.below(from.len() as u64) as usize].clone()
     }
 }
@@ -254,8 +255,43 @@ fn json<T: Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).unwrap()
 }
 
+/// The files of a ledger that the audit judges otherwise than v0.12.5 did, by
+/// their unit at generation 0. A range of them was handed back, and
+///
+/// - more than one row begins at byte 0, so the rows can be of two files
+///   (`same_file_tests` has these), or
+/// - there is more than one generation: a failed range of an earlier one is a
+///   hole now where it was pending.
+fn judged_otherwise(rows: &[BatchRecord], expected: &[UnitReport]) -> HashSet<Unit> {
+    let mut seen = HashSet::new();
+    let mut files: HashMap<Unit, (bool, usize)> = HashMap::new();
+    for row in rows.iter().filter(|row| seen.insert(&row.batch_id)) {
+        for (unit, start, end) in unit_ranges(row) {
+            if unit.contiguous() && start < end {
+                let (handed, from_the_start) = files.entry(unit).or_default();
+                *handed |= handed_back(row.state);
+                *from_the_start += usize::from(start == 0);
+            }
+        }
+    }
+    files.retain(|unit, (handed, from_the_start)| {
+        let later = |report: &UnitReport| {
+            report.unit.generation() > 0 && report.unit.clone().at_generation(0) == *unit
+        };
+        *handed && (*from_the_start > 1 || expected.iter().any(later))
+    });
+    files.into_keys().collect()
+}
+
+/// `units` without those of `files`.
+fn but(files: &HashSet<Unit>, mut units: Vec<UnitReport>) -> Vec<UnitReport> {
+    units.retain(|report| !files.contains(&report.unit.clone().at_generation(0)));
+    units
+}
+
 /// The verdict and the unreferenced objects of 4,000 generated ledgers, from
-/// the rows one at a time and from the functions that held them all.
+/// the rows one at a time and from the functions that held them all. The files
+/// of [`judged_otherwise`] are left out on both sides.
 #[test]
 fn the_audit_is_the_same_function_as_before() {
     // How often each shape was in a ledger: a generator that stopped making
@@ -265,6 +301,8 @@ fn the_audit_is_the_same_function_as_before() {
         let Generated { ledger, digested } = generate(seed);
         let all: Vec<BatchRecord> = ledger.iter().chain(&digested).cloned().collect();
         let expected = reference::audit(all.clone());
+        let otherwise = judged_otherwise(&all, &expected);
+        let expected = but(&otherwise, expected);
 
         let mut numbers = Numbers(seed);
         let options = OrphanOptions {
@@ -277,6 +315,7 @@ fn the_audit_is_the_same_function_as_before() {
         }
         assert_eq!(scan.ledger_rows(), ledger.len());
         let (units, unreferenced, committed) = scan.finish(&digested, &options);
+        let units = but(&otherwise, units);
         assert_eq!(json(&units), json(&expected), "ledger {seed}, by row");
         assert_eq!(
             committed.len(),
@@ -286,7 +325,7 @@ fn the_audit_is_the_same_function_as_before() {
                 .count()
         );
         assert_eq!(
-            json(&audit(all.clone())),
+            json(&but(&otherwise, audit(all.clone()))),
             json(&expected),
             "ledger {seed}, from a list"
         );
@@ -355,10 +394,14 @@ fn the_report_is_printed_as_before() {
             ledger_rows: ledger.len(),
             digest_rows: digested.len(),
             digest_files: 1,
-            units: audit(all.clone()),
+            units: but(
+                &judged_otherwise(&all, &reference::audit(all.clone())),
+                audit(all.clone()),
+            ),
             storage: numbers.pick(&[None, Some(Vec::new()), Some(vec![finding.clone(), finding])]),
             storage_incomplete: None,
             orphans: orphans(&all, &OrphanOptions::default()),
+            allow_undecided: false,
         };
         longest = longest.max(report.units.len());
         assert_eq!(report.lines(), Printed(&report).lines(), "ledger {seed}");

@@ -26,6 +26,7 @@ mod receipts;
 mod repair_check;
 pub mod report;
 pub mod row_stamps;
+mod same_bytes;
 pub mod scrub;
 pub mod segment_tools;
 mod spans;

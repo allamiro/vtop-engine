@@ -119,7 +119,8 @@ pub enum Command {
     /// committed ranges must tile each Kafka partition, file and spool file,
     /// and a range that failed must have been archived again since. Reads
     /// the ledger and the digests `prune-ledger` wrote for the rows it
-    /// deleted. Exits non-zero when it finds lost data.
+    /// deleted. Exits non-zero when it finds lost data, and when it finds a
+    /// range of which the ledger cannot say whether it is archived.
     AuditCoverage {
         #[arg(long)]
         config: PathBuf,
@@ -132,6 +133,12 @@ pub enum Command {
         /// manifest is present at its recorded size (one HEAD each).
         #[arg(long)]
         check_storage: bool,
+        /// Pass although ranges are undecided: a range of a file or spool that
+        /// failed, under later rows that may be of another file with the same
+        /// inode number and first bytes. They are listed and counted as
+        /// without the flag. Look for them in the archive first.
+        #[arg(long)]
+        allow_undecided: bool,
         /// Also write the results as a Prometheus text file (for a node
         /// exporter's textfile collector).
         #[arg(long)]
@@ -1140,6 +1147,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             config,
             digest_dir,
             check_storage,
+            allow_undecided,
             metrics_file,
             orphans_limit,
             orphans_after,
@@ -1167,6 +1175,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 },
             )
             .await?;
+            report.allow_undecided = *allow_undecided;
             if *check_storage {
                 let checked = storage
                     .run(

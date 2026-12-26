@@ -12,17 +12,25 @@
 //! One fact is shared across Kafka partitions: which topic id their topic and
 //! group read last ([`topics_read_last`]). The rows are sorted by unit first
 //! and by creation second, and [`audit_unit`] judges one unit after the other.
+//!
+//! A file from which a range failed and which was read from byte 0 more than
+//! once can be two files with one inode number. To tell them apart takes the
+//! hashes its rows record, about 150 bytes a row, so they are kept for the rows
+//! of such files only ([`LedgerScan::files_to_tell_apart`]).
 
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use crate::same_bytes::Evidence;
+
+mod readings;
 
 /// 128 bits of the BLAKE3 hash of `text`: stands for a batch id, an object
 /// key or a fingerprint where only equality is asked. Two different texts
 /// with one hash would hide a row from the audit; at 128 bits that takes in
 /// the order of 2^64 texts, and 64 bits would not be enough for a rule that
 /// drops evidence.
-pub(super) fn hash128(text: &str) -> u128 {
+pub(crate) fn hash128(text: &str) -> u128 {
     let hash = blake3::hash(text.as_bytes());
     let mut half = [0; 16];
     half.copy_from_slice(&hash.as_bytes()[..16]);
@@ -53,7 +61,7 @@ struct RowRange {
     start: u64,
     end: u64,
     /// The size the read saw the file at. 0 when it recorded none: neither
-    /// says anything about a generation ([`Generation::place`]).
+    /// says anything about a generation ([`Generation::is_not_of`]).
     observed: u64,
     nanos: u32,
     unit: u32,
@@ -62,6 +70,9 @@ struct RowRange {
     name: u32,
     state: BatchState,
     has_content: bool,
+    /// The range lay below the file's committed position when it was read
+    /// ([`BatchRecord::resume`]). Not known of a row from a prune digest.
+    below_position: bool,
 }
 
 impl RowRange {
@@ -98,29 +109,39 @@ struct Generation {
 }
 
 impl Generation {
-    /// The generation (see [`Unit::File`]) of a read ending at `row.end`,
-    /// given the reads of the same path and inode before it: a file seen
-    /// smaller than this generation has already been read, or starting with
-    /// other bytes than an earlier read of the same length saw, is new
+    /// Whether `row` read other content than this generation (see
+    /// [`Unit::File`]), given the reads of the same path and inode before it: a
+    /// file seen smaller than this generation has already been read, or starting
+    /// with other bytes than an earlier read of the same length saw, is new
     /// content. A row without a fingerprint (written before #578) cannot
     /// show the second, nor a spool row of then the first: it stays in the
     /// generation it is in.
-    fn place(&mut self, row: &RowRange) -> u32 {
+    fn is_not_of(&self, row: &RowRange) -> bool {
         let shrank = row.observed > 0 && row.observed < self.read_to;
         let replaced = row.has_content
             && self
                 .content
                 .get(&row.content_len)
                 .is_some_and(|content| *content != row.content);
-        if shrank || replaced {
-            self.number += 1;
-            self.read_to = 0;
-            self.content.clear();
-        }
+        shrank || replaced
+    }
+
+    fn take(&mut self, row: &RowRange) {
         self.read_to = self.read_to.max(row.end);
         if row.has_content {
             self.content.insert(row.content_len, row.content);
         }
+    }
+
+    /// The generation of a read: this one, or the next.
+    fn place(&mut self, row: &RowRange) -> u32 {
+        if self.is_not_of(row) {
+            *self = Self {
+                number: self.number + 1,
+                ..Self::default()
+            };
+        }
+        self.take(row);
         self.number
     }
 }
@@ -276,11 +297,39 @@ fn audit_incarnations(
     reports
 }
 
+/// What a unit's rows are, as flags: a range of it was handed back.
+const HANDED_BACK: u8 = 1;
+/// One of its rows begins at byte 0.
+const FROM_THE_START: u8 = 2;
+/// More than one does.
+const FROM_THE_START_AGAIN: u8 = 4;
+
+/// The flags of a unit with the rows of both.
+fn joined(one: u8, other: u8) -> u8 {
+    let again = match one & other & FROM_THE_START {
+        0 => 0,
+        _ => FROM_THE_START_AGAIN,
+    };
+    one | other | again
+}
+
+/// Whether rows of another file may lie over a failed range of `unit`.
+fn to_tell_apart(unit: &Unit, flags: u8) -> bool {
+    const BOTH: u8 = HANDED_BACK | FROM_THE_START_AGAIN;
+    unit.contiguous() && unit.judgeable() && flags & BOTH == BOTH
+}
+
 /// The rows as the verdict needs them.
 #[derive(Default)]
 struct RowRanges {
     /// Every unit a row names, at generation 0, with its number.
     units: HashMap<Unit, u32>,
+    /// The flags of each unit, by its number.
+    flags: Vec<u8>,
+    /// The files whose rows keep their evidence; `None` for all of them.
+    keep: Option<HashSet<Unit>>,
+    /// What the rows record of the bytes they read, by [`RowRange::read_order`].
+    evidence: HashMap<u64, Evidence>,
     ranges: Vec<RowRange>,
     stretches: Vec<Stretch>,
     /// The batch ids of the rows a report may name: all but the committed.
@@ -297,7 +346,11 @@ fn index(len: usize) -> u32 {
 impl RowRanges {
     fn unit(&mut self, unit: Unit) -> u32 {
         let next = index(self.units.len());
-        *self.units.entry(unit).or_insert(next)
+        let number = *self.units.entry(unit).or_insert(next);
+        if number == next {
+            self.flags.push(0);
+        }
+        number
     }
 
     fn push(&mut self, record: &BatchRecord) {
@@ -310,6 +363,11 @@ impl RowRanges {
                 continue; // an empty read covers nothing
             }
             let (observed, content) = observed(record, &unit);
+            let keep = self.keep.as_ref();
+            if keep.is_none_or(|files| files.contains(&unit)) {
+                let evidence = Evidence::of(record, start, end);
+                self.evidence.extend(evidence.map(|of| (read_order, of)));
+            }
             let topic_id = topic_id(record).map(|id| {
                 let hash = hash128(id);
                 self.topic_ids.entry(hash).or_insert_with(|| id.to_owned());
@@ -321,6 +379,14 @@ impl RowRanges {
                 self.names.push(record.batch_id.clone());
                 index(self.names.len() - 1)
             };
+            let unit = self.unit(unit);
+            let flags = &mut self.flags[unit as usize];
+            if handed_back(record.state) {
+                *flags |= HANDED_BACK;
+            }
+            if start == 0 {
+                *flags = joined(*flags, FROM_THE_START);
+            }
             let row = RowRange {
                 content: content
                     .map(|content| hash128(&content.sha256))
@@ -333,10 +399,11 @@ impl RowRanges {
                 end,
                 observed: observed.unwrap_or(0),
                 nanos: created.1,
-                unit: self.unit(unit),
+                unit,
                 name,
                 state: record.state,
                 has_content: content.is_some() || topic_id.is_some(),
+                below_position: record.resume.is_some(),
             };
             self.ranges.push(row);
         }
@@ -359,6 +426,8 @@ impl RowRanges {
     fn judge(self) -> Vec<UnitReport> {
         let Self {
             units,
+            flags,
+            evidence,
             mut ranges,
             mut stretches,
             mut names,
@@ -386,11 +455,27 @@ impl RowRanges {
         stretches.sort_unstable_by_key(|stretch| (stretch.unit, stretch.order));
 
         let read_last = topics_read_last(&units, &ranges);
-        let mut ranges = ranges.into_iter().peekable();
+        let mut rest = &ranges[..];
         let mut stretches = stretches.into_iter().peekable();
         let mut reports = Vec::new();
-        for (at, (unit, _)) in units.iter().enumerate() {
+        for (at, (unit, number)) in units.iter().enumerate() {
             let at = index(at);
+            let (rows, others) = rest.split_at(rest.partition_point(|row| row.unit == at));
+            rest = others;
+            let apart = to_tell_apart(unit, flags[*number as usize])
+                .then(|| readings::tell_apart(rows, &evidence));
+            // By generation: what is undecided of it.
+            let mut undecided: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
+            for range in apart.iter().flat_map(|apart| &apart.undecided) {
+                let row = &rows[range.row];
+                undecided.entry(range.generation).or_default().push(Row {
+                    batch_id: names[row.name as usize].clone(),
+                    state: row.state,
+                    start: range.start,
+                    end: range.end,
+                });
+            }
+            let mut rows = rows.iter().enumerate().peekable();
             let mut generation = Generation::default();
             let mut incarnations = Incarnations::default();
             let mut found: BTreeMap<u32, GenerationRows> = BTreeMap::new();
@@ -398,16 +483,18 @@ impl RowRanges {
                 // A stretch belongs to the generation its file is in once the
                 // window's own range has been placed.
                 let stretch = stretches.next_if(|stretch| stretch.unit == at);
-                while let Some(row) = ranges.next_if(|row| {
-                    row.unit == at
-                        && stretch
-                            .as_ref()
-                            .is_none_or(|stretch| row.order() <= stretch.order)
+                while let Some((nth, row)) = rows.next_if(|(_, row)| {
+                    stretch
+                        .as_ref()
+                        .is_none_or(|stretch| row.order() <= stretch.order)
                 }) {
-                    let number = if unit.contiguous() {
-                        generation.place(&row)
+                    let number = if let Some(apart) = &apart {
+                        generation.number = apart.generations[nth];
+                        generation.number
+                    } else if unit.contiguous() {
+                        generation.place(row)
                     } else {
-                        incarnations.place(&row)
+                        incarnations.place(row)
                     };
                     let (rows, unproven) = found.entry(number).or_default();
                     // A later generation is new content from byte 0, so its
@@ -452,9 +539,19 @@ impl RowRanges {
                     }
                 }
             }
+            let newest = found.keys().next_back().copied();
+            let several = unit.contiguous() && found.len() > 1;
             for (number, (rows, unproven)) in found {
                 let unit = unit.clone().at_generation(number);
-                let mut report = audit_unit(unit, rows, &unproven);
+                let mut report = if several {
+                    audit_content(unit, rows, &unproven, Some(number) != newest)
+                } else {
+                    audit_unit(unit, rows, &unproven)
+                };
+                if let Some((report, rows)) = report.as_mut().zip(undecided.get(&number)) {
+                    let ranges = spans(rows.iter());
+                    report.undecided = ranges.iter().map(|span| span.hole(0, u64::MAX)).collect();
+                }
                 // Of a topic with one id, named where a range of it failed.
                 if let Some(report) = report.as_mut().filter(|r| !r.failed_holes.is_empty()) {
                     if let Some(id) = incarnations.ids.first() {
@@ -632,6 +729,39 @@ pub(super) struct LedgerScan {
 }
 
 impl LedgerScan {
+    /// A scan that keeps the hashes of the rows of `files` only.
+    pub(super) fn of_files(files: HashSet<Unit>) -> Self {
+        Self {
+            rows: RowRanges {
+                keep: Some(files),
+                ..RowRanges::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The files whose rows the verdict has to compare by their hashes, over the
+    /// ledger rows given so far and `digested`. A row that is in both counts
+    /// twice here, which can name a file too many and none too few.
+    pub(super) fn files_to_tell_apart(&self, digested: &[BatchRecord]) -> HashSet<Unit> {
+        let mut pruned = Self::of_files(HashSet::new()).rows;
+        for row in digested {
+            pruned.push(row);
+        }
+        let flags_in = |rows: &RowRanges, unit: &Unit| {
+            let number = rows.units.get(unit);
+            number.map_or(0, |number| rows.flags[*number as usize])
+        };
+        let units = self.rows.units.keys().chain(pruned.units.keys());
+        units
+            .filter(|unit| {
+                let flags = joined(flags_in(&self.rows, unit), flags_in(&pruned, unit));
+                to_tell_apart(unit, flags)
+            })
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn ledger_row(&mut self, record: &BatchRecord) {
         let ids = if record.state == BatchState::SourceCommitted {
             &mut self.committed
