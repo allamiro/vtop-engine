@@ -455,10 +455,31 @@ async fn nothing_is_committed_past_a_failed_range_below() {
                     assert_eq!(state, BatchState::Verified, "{at}, start {start}: {from}");
                 }
                 assert_eq!(rig.refused(), start, "{at}: the failed range is given up");
+                if start == 1 {
+                    say_what_they_wait_for(&mut rig, &at).await;
+                }
                 rig.stop();
                 rig.start().await;
             }
         }
+    }
+}
+
+/// Once it has gone on for long, the log says what they wait for.
+async fn say_what_they_wait_for(rig: &mut Rig, at: &str) {
+    let what = "is still not committed: ";
+    let why = "below it in the same source failed and is not archived";
+    for is_long in [false, true] {
+        if is_long {
+            rig.engine().late.say_now();
+        }
+        for _ in 0..3 {
+            Box::pin(rig.ask_once()).await;
+        }
+        let lines = rig.logs.lines();
+        let said: Vec<_> = lines.iter().filter(|l| l.contains(what)).collect();
+        assert_eq!(said.len(), usize::from(is_long), "{at}: {said:#?}");
+        assert!(said.iter().all(|l| l.contains(why)), "{at}: {said:#?}");
     }
 }
 
@@ -827,8 +848,9 @@ async fn a_start_commits_batches_whose_re_reads_failed() {
     }
 }
 
-/// The file is there and cannot be opened: its batches wait. Nothing is counted
-/// as owed or given up, then or when the file is deleted.
+/// The file is there and cannot be opened: its batches wait, and the log says
+/// for what. Nothing is counted as owed or given up, then or when the file is
+/// deleted.
 #[tokio::test]
 async fn a_file_that_cannot_be_opened_while_its_batches_wait() {
     if no_mode_stops_us() {
@@ -842,6 +864,7 @@ async fn a_file_that_cannot_be_opened_while_its_batches_wait() {
         lock_out(&rig.path(APP));
         rig.start().await;
         rig.engine().owed.report_after = Duration::ZERO;
+        rig.engine().late.say_now();
         for _ in 0..5 {
             Box::pin(rig.ask_once()).await;
             let _ = rig.pass(true).await;
@@ -849,6 +872,13 @@ async fn a_file_that_cannot_be_opened_while_its_batches_wait() {
         assert_eq!(rig.waiting(), 2, "{at}");
         let owed = rig.engine().ranges_owed(&source.source_type());
         assert_eq!(owed, 0, "{at}: the batches have the ranges");
+        let lines = rig.logs.lines();
+        let says = "is still not committed: its file is there and cannot be opened or read";
+        assert!(
+            lines.iter().any(|l| l.contains(says)),
+            "{at}: {}",
+            lines.join("\n")
+        );
         rig.assert_nothing_lost(&at);
 
         rig.take_away(APP).await;
@@ -911,6 +941,65 @@ async fn other_bytes_between_the_same_pages_are_not_held() {
     }
 }
 
+/// A `localfs` archive whose disk is not mounted has none of its objects. That
+/// is no answer either, at a start and while a batch waits.
+#[tokio::test]
+async fn a_disk_that_is_not_mounted_is_no_answer() {
+    for source in FILES {
+        let cases = [
+            (Silence::NotMounted, None),
+            (Silence::Forbidden, Some(Silence::NotMounted)),
+            (Silence::Forbidden, Some(Silence::Unmounted)),
+        ];
+        for (n, (first, then)) in cases.into_iter().enumerate() {
+            let at = format!("{source:?}, {first:?}, then {then:?}");
+            let tag = format!("late-disk-{n}");
+            let mut rig = Rig::new(source, &tag, &[APP], in_pairs(source)).await;
+            Box::pin(rig.end_before_the_commit(&["first", "second"], None)).await;
+            rig.store.shut(first);
+            rig.take_away(APP).await;
+            rig.start().await;
+            if let Some(then) = then {
+                rig.store.shut(then);
+            }
+            for _ in 0..20 {
+                Box::pin(rig.ask_once()).await;
+            }
+            assert_eq!(rig.waiting(), 2, "{at}");
+            let rows = rig.rows().await;
+            assert!(
+                rows.iter().all(|r| r.state == BatchState::Verified),
+                "{at}: {rows:#?}"
+            );
+            rig.store.speak();
+            Box::pin(rig.ask_until_archived()).await;
+            rig.stop();
+            rig.start().await;
+            rig.settle().await;
+            rig.assert_closed(&at).await;
+            rig.assert_nothing_lost(&at);
+        }
+    }
+}
+
+/// A disk that has not answered the last questions is not asked another one: each
+/// would keep a thread. The batches wait until it has.
+#[tokio::test]
+async fn a_disk_that_hangs_is_not_asked_again() {
+    let mut rig = Box::pin(gone(Source::File, "late-hung", Silence::Forbidden, "")).await;
+    let hung = rig.engine().late.hang();
+    rig.store.speak();
+    let before = rig.store.reads.load(std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..20 {
+        Box::pin(rig.ask_once()).await;
+    }
+    let after = rig.store.reads.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!((rig.waiting(), after), (2, before));
+    drop(hung);
+    Box::pin(rig.ask_until_archived()).await;
+    rig.assert_nothing_lost("a disk that hung");
+}
+
 /// A start does not wait for a store that never answers, however many batches
 /// there are: one is asked about, and the others wait with it.
 #[tokio::test]
@@ -965,6 +1054,60 @@ async fn two_engines_while_batches_wait() {
         rig.assert_closed(&at).await;
         assert_eq!(rig.refused(), 0, "{at}");
         assert!(!rig.heard().names_a_loss(), "{at}");
+    }
+}
+
+/// A re-read finds the object of the VERIFIED batch in the store, good, and
+/// commits it as its own. Then the object is lost. The range is committed, so
+/// nothing reads it again: that is an ERROR, and the file is not deleted.
+#[tokio::test]
+async fn a_committed_batch_that_shares_the_bad_object() {
+    for source in [Source::File, Source::WholeFile] {
+        for is_missing in [true, false] {
+            let at = format!("{source:?}, missing: {is_missing}");
+            let tag = format!("late-twin-{is_missing}");
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| {
+                in_pairs(source)(cfg);
+                let file = cfg.sources.file.as_mut().unwrap();
+                file.delete_after_commit = true;
+                file.delete_quiet_seconds = 0;
+                file.delete_without_open_check = true;
+            })
+            .await;
+            Box::pin(rig.end_before_the_commit(&["first"], None)).await;
+            rig.store.silence(Silence::Forbidden, "");
+            rig.start().await;
+            let row = rig.verified(0).await;
+            let (uri, manifest) = (row.object_uri.unwrap(), row.manifest_uri.unwrap());
+            // Its manifest stays unreadable, and its object does not.
+            rig.store.silence(Silence::Forbidden, &manifest);
+            Box::pin(rig.ask_until_archived()).await;
+            let rows = rig.rows().await;
+            let of = |state| rows.iter().find(|r| r.state == state);
+            let twin = of(BatchState::SourceCommitted).unwrap();
+            assert_eq!(twin.object_uri.as_deref(), Some(uri.as_str()), "{at}");
+            assert!(of(BatchState::Verified).is_some(), "{at}: {rows:#?}");
+
+            if is_missing {
+                rig.store.inner.delete_object(&uri).await.unwrap();
+            } else {
+                rig.store.inner.corrupt(&uri);
+            }
+            rig.store.speak();
+            rig.ask_until("no batch waits", |rows| {
+                rows.iter().all(|r| r.state != BatchState::Verified)
+            })
+            .await;
+            for _ in 0..5 {
+                let _ = rig.pass(true).await;
+            }
+            assert!(rig.path(APP).exists(), "{at}: the only copy is deleted");
+            let says = format!("the object of committed batch {} does not", twin.batch_id);
+            let lines = rig.logs.lines();
+            let error = lines.iter().find(|l| l.contains(&says));
+            let error = error.unwrap_or_else(|| panic!("{at}: {}", lines.join("\n")));
+            assert!(error.contains("ERROR"), "{at}: {error}");
+        }
     }
 }
 
@@ -1451,9 +1594,14 @@ async fn a_renamed_file_that_could_not_be_opened_is_read_to_its_end() {
     files.hold_at_most(0);
     rig.recover(engine).await;
     rig.store.speak();
+    rig.engine().late.say_now();
     for _ in 0..5 {
         Box::pin(rig.ask_once()).await;
     }
+    let lines = rig.logs.lines();
+    let says = "is still not committed: its file was renamed and could not be opened yet";
+    let is_said = lines.iter().any(|l| l.contains(says));
+    assert!(is_said, "{}", lines.join("\n"));
     assert_eq!(rig.waiting(), 1, "{:#?}", rig.rows().await);
     rig.make_room();
     let _ = rig.pass(true).await;
@@ -1641,6 +1789,53 @@ async fn a_copy_of_a_topic_in_a_store_that_confirms_the_size_alone() {
     for was_strong in [false, true] {
         Box::pin(a_copy_is_checked_as_a_commit_is(Source::Kafka, was_strong)).await;
     }
+}
+
+/// The same, and the object of the batch that waits is bad too. Then the archive
+/// has the range in name only, and nothing reads it again: that is an ERROR.
+async fn both_objects_are_bad(source: Source) {
+    let at = format!("{source:?}");
+    let mut rig = Rig::new(source, "late-both-bad", &[APP], in_pairs(source)).await;
+    let first = Box::pin(rig.end_before_the_commit(&["first"], None)).await;
+    let object = first[0].object_uri.clone().unwrap();
+    rig.store.silence(Silence::Forbidden, &object);
+    rig.start().await;
+    rig.ask_until("the range is committed again", |rows| {
+        rows.iter().any(|r| r.state == BatchState::SourceCommitted)
+    })
+    .await;
+    let mut rows = rig.rows().await;
+    rows.retain(|r| r.state == BatchState::SourceCommitted);
+    let copy = rows.remove(0);
+    let uri = copy.object_uri.unwrap();
+    assert_ne!(uri, object, "{at}");
+    rig.store.inner.corrupt(&uri);
+    rig.store.inner.delete_object(&object).await.unwrap();
+    rig.store.speak();
+    Box::pin(rig.ask_until_none_waits()).await;
+    let says = format!("the object of committed batch {} does not", copy.batch_id);
+    let lines = rig.logs.lines();
+    let error = lines.iter().find(|l| l.contains(&says));
+    let error = error.unwrap_or_else(|| panic!("{at}: {}", lines.join("\n")));
+    assert!(
+        error.contains("ERROR") && error.contains(&uri),
+        "{at}: {error}"
+    );
+}
+
+#[tokio::test]
+async fn a_range_whose_two_objects_are_bad_is_named() {
+    for source in FILES {
+        Box::pin(both_objects_are_bad(source)).await;
+    }
+}
+
+#[cfg(feature = "kafka")]
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_range_of_a_topic_whose_two_objects_are_bad_is_named() {
+    live::require_broker();
+    Box::pin(both_objects_are_bad(Source::Kafka)).await;
 }
 
 /// The row of a batch has no topic id, and the topic is made again while it waits.

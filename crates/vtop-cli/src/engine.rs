@@ -7272,9 +7272,8 @@ impl Engine {
         // passed the object with `backend_limited`, having confirmed size and
         // existence but no digest. Whether that may commit, and how it is
         // logged, stays #651's decision.
-        let (backend, keyring) = (self.backend.as_ref(), &self.manifest_keyring);
-        let limits = &self.late.limits;
-        let check = limits.check(backend, keyring, rec, Some(patience)).await;
+        let engine = self.owned_pipeline();
+        let check = self.late.limits.check(&engine, rec, Some(patience)).await;
         let recheck = self.judge_recheck(rec, &check);
         (recheck, check)
     }
@@ -8443,10 +8442,11 @@ impl OwnedPipeline {
             .collect();
         let mut is_one_bad = false;
         for copy in copies {
-            let (backend, keyring) = (self.backend.as_ref(), &self.manifest_keyring);
+            let (store, backend) = (self.store.as_ref(), self.backend.as_ref());
+            let keyring = &self.manifest_keyring;
             let check = match limits {
-                Some(limits) => limits.check(backend, keyring, &copy, None).await,
-                None => crate::scrub::check_stored_batch(backend, keyring, &copy).await,
+                Some(limits) => limits.check(self, &copy, None).await,
+                None => crate::archive_place::check_batch(store, backend, keyring, &copy).await,
             };
             if self.may_replace(rec, check.result) {
                 let good = Some(copy);
@@ -12605,6 +12605,10 @@ mod tests {
         Busy,
         TimesOut,
         NeverAnswers,
+        /// The disk of a `localfs` archive is not mounted, and this process has
+        /// not seen it, or has: every object is missing.
+        NotMounted,
+        Unmounted,
     }
 
     impl Silence {
@@ -12620,6 +12624,12 @@ mod tests {
                     VtopError::Upload(format!("{what} {uri}: operation timed out"))
                 }
                 Silence::NeverAnswers => std::future::pending().await,
+                Silence::NotMounted | Silence::Unmounted if what == "GET" => {
+                    VtopError::NotFound(uri.to_owned())
+                }
+                Silence::NotMounted | Silence::Unmounted => {
+                    VtopError::Upload(format!("{what} {uri}: the disk is not mounted"))
+                }
             }
         }
     }
@@ -12749,6 +12759,17 @@ mod tests {
         }
         async fn delete_object(&self, uri: &str) -> Result<(), VtopError> {
             self.inner.delete_object(uri).await
+        }
+        async fn is_marked(&self, bucket: &str) -> Result<bool, VtopError> {
+            let silent = self.silent.lock().unwrap().as_ref().map(|(how, _)| *how);
+            match silent {
+                Some(Silence::NotMounted) => Ok(false),
+                Some(how @ Silence::Unmounted) => Err(how.refusal("MARK", bucket).await),
+                _ => Ok(true),
+            }
+        }
+        async fn mark_bucket(&self, bucket: &str, _: &[String]) -> Result<bool, VtopError> {
+            Err(Silence::Unmounted.refusal("MARK", bucket).await)
         }
         fn backend_name(&self) -> &'static str {
             "gated"
