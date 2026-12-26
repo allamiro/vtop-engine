@@ -24,6 +24,7 @@ fn row(path: &str, text: &[u8], end: usize) -> CommittedFile {
         },
         observed_size: Some(text.len() as u64),
         prefix: Some(chain.digest()),
+        ctime: None,
     }
 }
 

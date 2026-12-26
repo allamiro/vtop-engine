@@ -66,6 +66,7 @@ impl SpoolSeen {
             // The spool records no tail fingerprint (#620 covers the file
             // source); its cursor is judged by inode, length and first page.
             tail: None,
+            ctime: None,
         }
     }
 }
@@ -1647,6 +1648,8 @@ impl SourceAdapter for SyslogSpoolSource {
             None::<fn(&str, u64) -> std::io::Result<Vec<std::path::PathBuf>>>,
             Kind::Spool,
             &TelemetryFormat::Syslog,
+            // A spool's markers have no ctime, so none is taken for a new one.
+            &Default::default(),
         ))
     }
 

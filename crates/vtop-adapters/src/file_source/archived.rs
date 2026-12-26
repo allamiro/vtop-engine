@@ -579,6 +579,7 @@ mod tests {
             },
             observed_size: None,
             prefix: Some(hashed(text).digest()),
+            ctime: None,
         }
     }
 

@@ -14,6 +14,9 @@
 //!   that every line written then is unread at the rename;
 //! - the engine is not running at the rename: the lines are not archived, and
 //!   both `run` and `process-once` say so;
+//! - a new file that a pattern matches is given the inode number of an archived
+//!   one that was deleted, and starts with the same lines: it is not that one
+//!   renamed, and is archived from its start;
 //! - with `--features failpoints`, the engine is killed while it archives the
 //!   rest of the renamed file, before and after the ledger has a row for it.
 #![cfg(unix)]
@@ -248,9 +251,65 @@ upload:
         found
     }
 
-    /// The committed ranges of the file with `inode`, sorted. Every row of it
-    /// must name the path it was listed under.
+    /// The committed ranges of the file with `inode`, sorted. Every row must
+    /// name the path it was listed under.
     fn committed(&self, inode: u64) -> Vec<(u64, u64)> {
+        let rows = self.rows();
+        for (path, ..) in &rows {
+            assert_eq!(*path, self.input, "the path of a row: {rows:?}");
+        }
+        let of_it = rows.into_iter().filter(|(_, of, _)| *of == inode);
+        of_it.map(|(_, _, range)| range).collect()
+    }
+
+    /// The committed ranges archived under `path`, sorted.
+    fn committed_as(&self, path: &Path) -> Vec<(u64, u64)> {
+        let of_it = self.rows().into_iter().filter(|(of, ..)| of == path);
+        of_it.map(|(_, _, range)| range).collect()
+    }
+
+    /// Every row is of a file with this inode number.
+    fn archived_with_inode(&self, inode: u64) {
+        // `execute_raw` takes literals; a test process is short.
+        let run = |sql: String| -> &'static str { Box::leak(sql.into_boxed_str()) };
+        block_on(async {
+            match &self.ledger {
+                Ledger::Sqlite(path) => {
+                    let set = |column| format!("{column} = json_set({column}, '$.inode', {inode})");
+                    let (start, end) = (set("progress_start_json"), set("progress_end_json"));
+                    SqliteStateStore::connect(&format!("sqlite://{}", path.display()))
+                        .await
+                        .unwrap()
+                        .execute_raw(run(format!("UPDATE batches SET {start}, {end}")))
+                        .await
+                        .unwrap();
+                }
+                #[cfg(feature = "postgres")]
+                Ledger::Postgres(url) => {
+                    let set = |column| {
+                        format!(
+                            "{column} = jsonb_set({column}::jsonb, '{{inode}}', '{inode}')::text"
+                        )
+                    };
+                    let (start, end) = (set("progress_start_json"), set("progress_end_json"));
+                    // A trigger refuses a change of committed rows.
+                    vtop_state::PgStateStore::connect(url)
+                        .await
+                        .unwrap()
+                        .execute_raw(run(format!(
+                            "ALTER TABLE batches DISABLE TRIGGER USER; \
+                             UPDATE batches SET {start}, {end}; \
+                             ALTER TABLE batches ENABLE TRIGGER USER"
+                        )))
+                        .await
+                        .unwrap();
+                }
+            }
+        });
+    }
+
+    /// The path, the inode and the range of every committed row, sorted.
+    fn rows(&self) -> Vec<(PathBuf, u64, (u64, u64))> {
         let rows = block_on(async {
             let store: Arc<dyn StateStore> = match &self.ledger {
                 Ledger::Sqlite(path) => Arc::new(
@@ -265,7 +324,7 @@ upload:
             };
             store.list_batches().await.unwrap()
         });
-        let mut ranges = Vec::new();
+        let mut committed = Vec::new();
         for row in rows {
             let ProgressMarker::File {
                 path,
@@ -279,13 +338,12 @@ upload:
             let ProgressMarker::File { end_byte, .. } = &row.progress_end else {
                 panic!("a file row without a file marker: {row:?}");
             };
-            assert_eq!(Path::new(path), self.input, "the path of a row: {row:?}");
-            if *of == inode && row.state == BatchState::SourceCommitted {
-                ranges.push((*start_byte, *end_byte));
+            if row.state == BatchState::SourceCommitted {
+                committed.push((PathBuf::from(path), *of, (*start_byte, *end_byte)));
             }
         }
-        ranges.sort_unstable();
-        ranges
+        committed.sort_unstable();
+        committed
     }
 }
 
@@ -541,6 +599,57 @@ fn a_start_says_what_a_file_renamed_while_stopped_still_holds(kind: LedgerKind) 
     }
 }
 
+/// The archived file is deleted while no engine runs, and the next new file
+/// gets its inode number and starts with all that it held. It was taken for the
+/// archived file renamed: no row of the new one covered those bytes, and
+/// nothing said so. With `delete_after_commit` no file is recognised, and it
+/// was archived from its start before too.
+///
+/// The new file is a real one, made after the old one was deleted. Which number
+/// it gets is up to the filesystem and to what else creates files meanwhile, so
+/// the old one's row is given that number.
+fn a_new_file_with_the_inode_of_a_deleted_one_is_archived_from_its_start(kind: LedgerKind) {
+    for whole_file in [false, true] {
+        for (delete, lines) in [(false, 3), (false, READ), (true, 3)] {
+            let name = format!("reused_{lines}_{delete}");
+            let Some(lab) = Lab::new(kind, &name, whole_file) else {
+                return;
+            };
+            if delete {
+                let config = std::fs::read_to_string(&lab.config).unwrap();
+                let key = format!("    whole_file: {whole_file}\n");
+                let with = format!("{key}    delete_after_commit: true\n");
+                let now = config.replace(&key, &with);
+                assert_ne!(now, config);
+                std::fs::write(&lab.config, now).unwrap();
+            }
+            write_lines(&lab.input, 0, lines);
+            lab.process_once();
+            assert_eq!(missing(&lab.archived(), lines), 0, "the control");
+
+            // Still there with the delete on too: its quiet period is not over.
+            std::fs::remove_file(&lab.input).unwrap();
+            write_lines(&lab.listed, 0, lines + 5);
+            let new = std::fs::metadata(&lab.listed).unwrap();
+            lab.archived_with_inode(new.ino());
+            assert!(!lab.committed(new.ino()).is_empty(), "the control");
+            let out = lab.process_once();
+
+            let case = format!("whole_file {whole_file}, {name}:\n{}", said(&out));
+            let ranges = lab.committed_as(&lab.listed);
+            assert!(tiles(&ranges, new.len()), "{ranges:?}, {case}");
+            let archived = lab.archived();
+            assert!((0..lines).all(|line| archived[&line] == 2), "{case}");
+            assert!(
+                (lines..lines + 5).all(|line| archived[&line] == 1),
+                "{case}"
+            );
+            let not_it = "nothing shows that it is that file renamed";
+            assert_eq!(said(&out).contains(not_it), !delete, "{case}");
+        }
+    }
+}
+
 /// `run` says the same as `process-once` does at its start.
 fn a_running_engine_says_what_was_renamed_before_it_started(kind: LedgerKind) {
     let Some(lab) = Lab::new(kind, "restarted", false) else {
@@ -681,6 +790,7 @@ on_each_ledger!(
     a_running_engine_reads_a_renamed_file_to_its_end,
     a_start_says_what_a_file_renamed_while_stopped_still_holds,
     a_running_engine_says_what_was_renamed_before_it_started,
+    a_new_file_with_the_inode_of_a_deleted_one_is_archived_from_its_start,
     #[cfg(feature = "failpoints")]
     killed_before_the_rest_has_a_row_the_next_start_names_the_file,
     #[cfg(feature = "failpoints")]

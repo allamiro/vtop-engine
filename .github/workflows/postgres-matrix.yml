@@ -232,7 +232,7 @@ jobs:
           set -o pipefail
           cargo test -p vtop-cli --no-default-features --features postgres,failpoints \
             --test renamed_unlisted 2>&1 | tee renamed.log
-          grep -q 'test result: ok. 10 passed' renamed.log
+          grep -q 'test result: ok. 12 passed' renamed.log
           ! grep -q 'not set; skipping' renamed.log
       # What the client's TLS offers and what a server makes of it. sqlx
       # exposes no TLS state, so these read the handshake off the wire. First
