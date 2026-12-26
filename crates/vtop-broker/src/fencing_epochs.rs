@@ -933,6 +933,56 @@ impl JournalHandle {
 static OPEN_JOURNALS: Mutex<std::collections::BTreeMap<PathBuf, Arc<JournalHandle>>> =
     Mutex::new(std::collections::BTreeMap::new());
 
+/// What a replica can say about the fencing epochs it has seen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KnownEpochs {
+    /// Its epoch history. Empty means unknown, never "no leadership changes".
+    pub epoch_starts: Vec<EpochStart>,
+    /// The highest epoch it knows: the one it holds, or one on disk, in its
+    /// history or in the lineage of a leader that is still catching it up
+    /// (#640). `Some(0)` when it knows none, and `None` when it cannot tell.
+    ///
+    /// Metadata restored from an older copy grants epochs a second time, and
+    /// only the replicas still know that an epoch was used. The number means "at
+    /// least this one". It can be too low after a restart that was followed by a
+    /// fence at a lower epoch, after a repair from a replica that names it above
+    /// what was copied, and after a crash between a cut and the entry filed
+    /// again at the cut.
+    pub highest_epoch: Option<u64>,
+}
+
+/// What a replica that holds `held` answers from its journal. One body for
+/// [`crate::LocalBroker`] and [`crate::replication::InProcessFollower`], so the
+/// guards cannot drift. `holds_records` looks at the log, whose lock a leader
+/// keeps over an fsync: it is asked only where no epoch is filed, and never
+/// under the lock of the journal.
+pub(crate) fn known_epochs_in(
+    journal: &Mutex<Option<FencingEpochJournal>>,
+    health: &EpochHistoryHealth,
+    held: &AtomicU64,
+    holds_records: impl FnOnce() -> bool,
+) -> KnownEpochs {
+    let known = {
+        // Flags read UNDER the lock; see `LocalBroker::epoch_starts`.
+        let guard = journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if health.is_broken() || health.write_pending() {
+            return KnownEpochs::default();
+        }
+        guard.as_ref().map(FencingEpochJournal::known_epochs)
+    };
+    let mut known = known.unwrap_or_default();
+    // Records that no epoch is filed for came from one, and no lineage beside
+    // them says that it was the last.
+    if known.epoch_starts.is_empty() && holds_records() {
+        known.highest_epoch = None;
+    }
+    let held = held.load(Ordering::SeqCst);
+    known.highest_epoch = known.highest_epoch.map(|epoch| epoch.max(held));
+    known
+}
+
 /// Durable `(epoch → start offset)` vector for one range replica.
 pub struct FencingEpochJournal {
     env: Env,
@@ -942,6 +992,9 @@ pub struct FencingEpochJournal {
     /// See [`LeaderLineage`]; `None` when there is none, or its sidecar did
     /// not read back.
     lineage: Option<LeaderLineage>,
+    /// The sidecar was there at the open and did not read back, and none was
+    /// written since: it may name a higher epoch than anything else here.
+    lineage_refused: bool,
     /// The file may not say what `entries` and `dispute_gate` say, or may say
     /// it only in the page cache: a write or fsync failed, or another process
     /// wrote it and may have died after one that did. The next write is then
@@ -1073,7 +1126,7 @@ impl FencingEpochJournal {
             }
             // Two sidecars, each with its own name and magic: the leader
             // lineage (#640) and the kept dispute (#635).
-            let lineage = read_lineage(env, &lineage_path(&path))?;
+            let (lineage, lineage_refused) = read_lineage(env, &lineage_path(&path))?;
             let kept_dispute = KeptDisputeFile::open_in(
                 env,
                 crate::kept_dispute::sidecar_path(&path),
@@ -1085,6 +1138,7 @@ impl FencingEpochJournal {
                 file,
                 entries: Vec::new(),
                 lineage,
+                lineage_refused,
                 unsettled: created.is_err(),
                 lineage_unsettled: false,
                 owed: None,
@@ -1188,7 +1242,7 @@ impl FencingEpochJournal {
         }
         file.seek(SeekFrom::End(0))
             .map_err(|source| Self::io(&path, source))?;
-        let lineage = read_lineage(env, &lineage_path(&path))?;
+        let (lineage, lineage_refused) = read_lineage(env, &lineage_path(&path))?;
         let kept_dispute =
             KeptDisputeFile::open_in(env, crate::kept_dispute::sidecar_path(&path), left.dispute)?;
         let mut journal = Self {
@@ -1197,6 +1251,7 @@ impl FencingEpochJournal {
             file,
             entries,
             lineage,
+            lineage_refused,
             unsettled,
             lineage_unsettled: false,
             owed: None,
@@ -2115,6 +2170,7 @@ impl FencingEpochJournal {
         let written = self.stage_lineage(lineage.as_ref());
         self.lineage = lineage;
         self.lineage_unsettled = written.is_err();
+        self.lineage_refused &= written.is_err();
         self.refresh();
         written
     }
@@ -2148,6 +2204,19 @@ impl FencingEpochJournal {
 
     pub fn entries(&self) -> &[EpochStart] {
         &self.entries
+    }
+
+    /// What the files say about the epochs the replica has seen. The log and
+    /// the held epoch are looked at in [`known_epochs_in`].
+    fn known_epochs(&self) -> KnownEpochs {
+        // The lineage of a leader whose records are still to come: a fence
+        // takes that epoch out of the entries until the log reaches its start.
+        let named = self.entries.last().map(|last| last.epoch);
+        let named = named.max(self.leader_lineage_epoch());
+        KnownEpochs {
+            epoch_starts: self.entries.clone(),
+            highest_epoch: (!self.lineage_refused).then_some(named.unwrap_or(0)),
+        }
     }
 
     /// The broken-history mark beside this journal (#881).
@@ -2368,10 +2437,12 @@ fn encode_lineage(lineage: &LeaderLineage) -> Vec<u8> {
 /// A read that FAILS is an error (#727), as it is for the journal this belongs
 /// to. The lineage is still on the disk then, and what is filed without it
 /// stays mislabelled until the replica is repaired.
-fn read_lineage(env: &Env, path: &Path) -> BrokerResult<Option<LeaderLineage>> {
+///
+/// The second value: a file is there and says something this build cannot read.
+fn read_lineage(env: &Env, path: &Path) -> BrokerResult<(Option<LeaderLineage>, bool)> {
     let failed = |source| FencingEpochJournal::io(path, source);
     if !env.storage.exists(path).map_err(failed)? {
-        return Ok(None);
+        return Ok((None, false));
     }
     // Bounded BEFORE it is read (#648 review), as the journal is: the length
     // comes off a file a crash or a damaged disk may have left any size, and
@@ -2394,11 +2465,11 @@ fn read_lineage(env: &Env, path: &Path) -> BrokerResult<Option<LeaderLineage>> {
                  largest lineage; following without it, as before #640",
                 path.display()
             );
-            return Ok(None);
+            return Ok((None, true));
         }
     };
     if bytes.is_empty() {
-        return Ok(None);
+        return Ok((None, false));
     }
     let decoded = decode_lineage(&bytes);
     if let Err(reason) = &decoded {
@@ -2407,7 +2478,8 @@ fn read_lineage(env: &Env, path: &Path) -> BrokerResult<Option<LeaderLineage>> {
             path.display()
         );
     }
-    Ok(decoded.ok())
+    let refused = decoded.is_err();
+    Ok((decoded.ok(), refused))
 }
 
 fn decode_lineage(bytes: &[u8]) -> Result<LeaderLineage, String> {
@@ -4188,6 +4260,106 @@ mod tests {
             assert!(j.latest().is_none());
         }
         assert!(journal(&dir).latest().is_none());
+    }
+
+    /// The entries leave out an epoch whose records are still to come, also
+    /// after a restart, and one whose history waits for a dispute.
+    #[test]
+    fn the_highest_epoch_is_known_where_the_entries_do_not_name_it() {
+        let dir = TempDir::new().unwrap();
+        let leader = starts(&[(18, 0), (20, 10)]);
+        let mut j = journal(&dir);
+        assert_eq!(j.known_epochs().highest_epoch, Some(0), "none");
+        j.record(18, 0).unwrap();
+        assert_eq!(j.known_epochs().highest_epoch, Some(18));
+        j.record_adoption(20, 5).unwrap();
+        assert!(j.take_leader_lineage(20, &leader, 5, 0).unwrap());
+        j.follow_leader_lineage(20, 5).unwrap();
+        let known = KnownEpochs {
+            epoch_starts: starts(&[(18, 0)]),
+            highest_epoch: Some(20),
+        };
+        assert_eq!(j.known_epochs(), known);
+        drop(j);
+        let mut j = journal(&dir);
+        assert_eq!(j.known_epochs(), known, "after a restart");
+
+        let next = starts(&[(18, 0), (21, 3)]);
+        assert!(j.hold_leader_lineage_until_settled(21, &next).unwrap());
+        assert_eq!(j.known_epochs().highest_epoch, Some(21));
+        // An entry above the lineage is the higher one.
+        j.record(22, 6).unwrap();
+        assert_eq!(j.known_epochs().highest_epoch, Some(22));
+    }
+
+    /// A lineage that is there and cannot be read may name a higher epoch than
+    /// the entries do. That is so until another one is on disk in its place.
+    #[test]
+    fn a_refused_lineage_leaves_the_highest_epoch_unknown() {
+        let dir = TempDir::new().unwrap();
+        let sidecar = lineage_path(&dir.path().join("fencing-epochs"));
+        let mut j = journal(&dir);
+        j.record(18, 0).unwrap();
+        let leader = starts(&[(18, 0), (20, 10)]);
+        assert!(j.take_leader_lineage(20, &leader, 5, 0).unwrap());
+        drop(j);
+        let good = std::fs::read(&sidecar).unwrap();
+        let mut damaged = good.clone();
+        damaged[LINEAGE_HEADER_BYTES + 3] ^= 0x40;
+        let mut newer = good.clone();
+        newer[8..10].copy_from_slice(&(LINEAGE_VERSION + 1).to_be_bytes());
+        let body = newer.len() - LINEAGE_CHECKSUM_BYTES;
+        let checksum = *blake3::hash(&newer[..body]).as_bytes();
+        newer[body..].copy_from_slice(&checksum);
+        let too_long = vec![0xA5; MAX_LINEAGE_BYTES as usize + 1];
+        let cases = [("damaged", damaged), ("newer", newer), ("long", too_long)];
+        for (what, bytes) in cases {
+            std::fs::write(&sidecar, bytes).unwrap();
+            let mut j = journal(&dir);
+            let known = KnownEpochs {
+                epoch_starts: starts(&[(18, 0)]),
+                highest_epoch: None,
+            };
+            assert_eq!(j.known_epochs(), known, "{what}");
+            // A history that is not taken leaves the file as it is.
+            assert!(!j.take_leader_lineage(21, &[], 5, 0).unwrap());
+            assert_eq!(j.known_epochs(), known, "{what}: none in its place");
+            let next = starts(&[(18, 0), (21, 10)]);
+            assert!(j.take_leader_lineage(21, &next, 5, 0).unwrap());
+            assert_eq!(j.known_epochs().highest_epoch, Some(21), "{what}");
+        }
+        // One that was dropped is empty, and says that there is none.
+        std::fs::write(&sidecar, []).unwrap();
+        assert_eq!(journal(&dir).known_epochs().highest_epoch, Some(18));
+    }
+
+    /// What a replica adds to its files: the epoch it holds, and whether its
+    /// log holds records that no epoch is filed for.
+    #[test]
+    fn the_log_is_looked_at_only_where_no_epoch_is_filed() {
+        let dir = TempDir::new().unwrap();
+        let health = EpochHistoryHealth::default();
+        let told = |journal: FencingEpochJournal, held, records: Option<bool>| {
+            let journal = Mutex::new(Some(journal));
+            let log = || records.expect("the log is not looked at");
+            known_epochs_in(&journal, &health, &AtomicU64::new(held), log).highest_epoch
+        };
+        assert_eq!(told(journal(&dir), 0, Some(false)), Some(0));
+        assert_eq!(told(journal(&dir), 3, Some(false)), Some(3));
+        assert_eq!(told(journal(&dir), 3, Some(true)), None, "records of whom?");
+        // Nor does a lineage beside them say who wrote the last one.
+        let mut j = journal(&dir);
+        assert!(j
+            .take_leader_lineage(20, &starts(&[(20, 0)]), 0, 0)
+            .unwrap());
+        drop(j);
+        assert_eq!(told(journal(&dir), 3, Some(true)), None);
+        assert_eq!(told(journal(&dir), 3, Some(false)), Some(20));
+        let mut j = journal(&dir);
+        j.record(18, 0).unwrap();
+        drop(j);
+        assert_eq!(told(journal(&dir), 3, None), Some(20));
+        assert_eq!(told(journal(&dir), 25, None), Some(25), "it holds 25");
     }
 
     /// The #640 shape at the journal level: C adopted 19 and 20 at its tail
