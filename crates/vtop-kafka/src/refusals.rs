@@ -30,17 +30,20 @@ pub enum Refusal {
     FetchNotLeader,
     /// The same for a ListOffsets.
     ListOffsetsNotLeader,
+    /// An OffsetFetch refused because the offset store could not be read.
+    OffsetFetchNotRead,
 }
 
 impl Refusal {
     /// Every refusal, in export order. A new variant goes here too, or it is
     /// never exported (a test pins the count).
-    pub const ALL: [Refusal; 5] = [
+    pub const ALL: [Refusal; 6] = [
         Refusal::OffsetCommitWithoutStore,
         Refusal::UnservedApi,
         Refusal::ProduceNotLeader,
         Refusal::FetchNotLeader,
         Refusal::ListOffsetsNotLeader,
+        Refusal::OffsetFetchNotRead,
     ];
 
     /// The `api` label.
@@ -51,6 +54,7 @@ impl Refusal {
             Refusal::ProduceNotLeader => "produce",
             Refusal::FetchNotLeader => "fetch",
             Refusal::ListOffsetsNotLeader => "list_offsets",
+            Refusal::OffsetFetchNotRead => "offset_fetch",
         }
     }
 
@@ -62,6 +66,7 @@ impl Refusal {
             Refusal::ProduceNotLeader | Refusal::FetchNotLeader | Refusal::ListOffsetsNotLeader => {
                 "not_leader"
             }
+            Refusal::OffsetFetchNotRead => "not_read",
         }
     }
 
@@ -72,6 +77,7 @@ impl Refusal {
             Refusal::ProduceNotLeader => 2,
             Refusal::FetchNotLeader => 3,
             Refusal::ListOffsetsNotLeader => 4,
+            Refusal::OffsetFetchNotRead => 5,
         }
     }
 }
@@ -141,6 +147,7 @@ mod tests {
                 (Refusal::ProduceNotLeader, 0),
                 (Refusal::FetchNotLeader, 0),
                 (Refusal::ListOffsetsNotLeader, 0),
+                (Refusal::OffsetFetchNotRead, 0),
             ]
         );
     }
