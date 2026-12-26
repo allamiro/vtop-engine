@@ -55,8 +55,9 @@ batching:
   #
   # Raise it if a broker is slow enough that a pass comes back empty while data
   # is in fact available. Lowering it shortens the idle pass, which matters
-  # only when the engine is otherwise idle — a backlogged assignment returns
-  # immediately because Kafka prefetches.
+  # only when the engine is otherwise idle — with a backlog on any topic a pass
+  # of `vtopctl run` ends as soon as that topic has given its budget
+  # (max_records or max_bytes), however quiet the other topics are.
   source_poll_wait_ms: 250
   # Pause between cycles ONLY when the previous cycle read nothing. A cycle
   # that read data loops straight into the next one, so a backlog drains at
