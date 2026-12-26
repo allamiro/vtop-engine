@@ -18,6 +18,12 @@
 //! Leases are per inode in the kernel, so this sees a writer in another
 //! container sharing the volume, which a scan of `/proc/*/fd` cannot.
 //!
+//! NOT A MAPPING ON AN OVERLAY. There a mapping holds the file of the layer
+//! below, not the overlay's. A process that maps a file and closes its
+//! descriptor does not keep the lease from being granted, and what it writes
+//! does not break it (measured on Linux 7.0). While its descriptor is open the
+//! file counts as open there too.
+//!
 //! ONLY ON A LOCAL FILESYSTEM. A lease counts the openers THIS kernel sees.
 //! On a network or FUSE filesystem (NFS, CIFS, CephFS, GlusterFS, virtiofs,
 //! 9p, sshfs) a writer on another machine, or on the host behind a VM's

@@ -985,6 +985,7 @@ impl FileSource {
                 known.committed = end;
                 known.tail = tail.clone();
                 known.min_len = known.min_len.max(end);
+                known.digest = None;
             }
         }
     }
@@ -1449,6 +1450,7 @@ impl FileSource {
                 tail,
                 min_len: file.archived,
                 ctime: file.ctime,
+                digest: None,
             });
         }
     }
