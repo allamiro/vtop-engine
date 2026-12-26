@@ -2389,7 +2389,7 @@ async fn run_candidate(
     meta: MetaFencingEpoch,
     observability: &NodeObservability,
     metrics_addr: Option<std::net::SocketAddr>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
     let lease = config.lease.as_ref().ok_or(
         "candidate requires a lease block: the role follows the lease, and a node that \
@@ -2510,12 +2510,7 @@ async fn run_candidate(
     // holds the lease leaves a ready leader with a dead endpoint. The
     // supervisor selects on these handles and treats an early exit as
     // fatal — fail-stop, so the lease lapses and a healthy candidate wins.
-    let mut replica_task = tokio::spawn(async move {
-        replica_server
-            .serve(replica_listener, replica_shutdown)
-            .await
-            .map_err(|error| format!("candidate replica server exited: {error}"))
-    });
+    let replica_task = tokio::spawn(replica_server.serve(replica_listener, replica_shutdown));
 
     let slot = Arc::new(vtop_broker::BrokerSlot::empty());
     let native_server = native_server_over_slot(
@@ -2562,12 +2557,7 @@ async fn run_candidate(
         None => None,
     };
     let native_shutdown = oneshot_on_shutdown(shutdown.clone());
-    let mut native_task = tokio::spawn(async move {
-        native_server
-            .serve(native_listener, native_shutdown)
-            .await
-            .map_err(|error| format!("candidate native server exited: {error}"))
-    });
+    let native_task = tokio::spawn(native_server.serve(native_listener, native_shutdown));
 
     // --- the agent, for the life of the process -----------------------------
     let endpoints = peers
@@ -2667,7 +2657,7 @@ async fn run_candidate(
     // demotion clears them and waits for the calls in flight.
     let mut kafka_drain = Duration::ZERO;
     let mut kafka_addr = None;
-    let (candidate_kafka, mut kafka_task) = match config.kafka.as_ref().zip(kafka_listener) {
+    let (candidate_kafka, kafka_task) = match config.kafka.as_ref().zip(kafka_listener) {
         Some((kafka, ((kafka_listener, bound), kafka_producer))) => {
             let served_topic = kafka
                 .topic
@@ -2740,7 +2730,15 @@ async fn run_candidate(
         // it never fires.
         None => (None, tokio::spawn(std::future::pending())),
     };
-    let mut kafka_task_done = false;
+    let mut planes = Planes {
+        shutdown,
+        shutdown_closed: false,
+        native: native_task,
+        native_done: false,
+        kafka: kafka_task,
+        kafka_done: false,
+        replica: replica_task,
+    };
 
     // --- readiness ----------------------------------------------------------
     // 0 = following, 1 = leading, 2 = transitioning. A follower is ready the
@@ -2836,41 +2834,6 @@ async fn run_candidate(
     std::io::stdout().flush().ok();
 
     // --- phases -------------------------------------------------------------
-    let build_follower =
-        |set: SegmentSet, epochs: ProducerEpochJournal| -> Result<Arc<InProcessFollower>, String> {
-            // Reopened on every role flip, deliberately: the leading phase's
-            // broker holds its own committed cell, and stored it here when it
-            // was quiesced (#727), so this file is the only continuity the
-            // truncation guard has across a demotion. Reopening is one read
-            // of a 104-byte file.
-            let committed_floor = committed_floor(&Env::real(), &config.data_dir)?;
-            let follower = Arc::new(
-                InProcessFollower::new(
-                    config.node_uuid,
-                    set,
-                    epochs,
-                    range.clone(),
-                    config.fencing_epoch,
-                    meta.clone(),
-                    ClusterCommittedOffset::new(committed_floor.floor()),
-                )
-                .map_err(|error| error.to_string())?,
-            );
-            follower.set_fencing_epoch_journal(
-                vtop_broker::fencing_epochs::FencingEpochJournal::open(
-                    config.data_dir.join("fencing-epochs"),
-                )
-                .map_err(|error| error.to_string())?,
-            );
-            follower.set_committed_floor(committed_floor);
-            if let Some(retention) = &config.retention {
-                follower.set_retention(Some(vtop_log::RetentionPolicy {
-                    max_total_bytes: retention.max_total_bytes,
-                }));
-            }
-            Ok(follower)
-        };
-
     let install_follower = |follower: &Arc<InProcessFollower>| {
         switching.install(Arc::clone(follower) as Arc<dyn ReplicaPeerHandler>);
         view.install(Arc::clone(follower) as Arc<dyn CandidateSurface>);
@@ -2881,25 +2844,7 @@ async fn run_candidate(
         role_flag.store(0, std::sync::atomic::Ordering::Relaxed);
     };
 
-    // For a role that ends. The directory has no owner then, so an error here
-    // is fatal, and leaves through the drain like the others: the node may
-    // still hold the lease, or hold it again.
-    let follow_again = || -> Result<Arc<InProcessFollower>, String> {
-        let reopen = || {
-            let creation = RangeCreation::from_config(&config);
-            let (set, _) = open_range(&config.data_dir, config.segment_id, &range, roll, creation)?;
-            let epochs = ProducerEpochJournal::open(config.data_dir.join("epochs"))
-                .map_err(|error| error.to_string())?;
-            build_follower(set, epochs)
-        };
-        let follower = reopen().map_err(|error| {
-            format!("the range could not be opened again to follow, so the node stops: {error}")
-        })?;
-        install_follower(&follower);
-        Ok(follower)
-    };
-
-    let initial = build_follower(set, epochs)?;
+    let initial = build_follower(&config, &range, &meta, set, epochs)?;
     install_follower(&initial);
     let mut phase = Phase::Following(initial);
 
@@ -2908,7 +2853,6 @@ async fn run_candidate(
     // return past the drain below, which is what hands the lease back.
     let mut agent_task = tokio::spawn(agent.run(release_lease_rx));
 
-    let mut native_task_done = false;
     // A fatal plane failure, carried out of the loop instead of returned from
     // inside it.
     //
@@ -2920,104 +2864,50 @@ async fn run_candidate(
     // leaves through the same drain, so handing the range back is not
     // something a new failure path can forget to do.
     let mut fatal: Option<String> = None;
-    // The oneshot adapters' rule, applied to the supervisor itself (review):
-    // a watch that CLOSED without ever publishing `true` is "no shutdown
-    // will ever be requested", never "shutdown now". Treating closure as a
-    // shutdown here while the adapters park would send this loop into a
-    // drain that waits on servers nobody signalled — and then return with
-    // both listeners still bound. Once closed, the arm stops being polled;
-    // the supervisor keeps supervising.
-    let mut shutdown_watch_closed = false;
+    // A change of role reads and writes files and waits for locks that others
+    // hold while they do. All of that runs `off_the_runtime`, and `planes` is
+    // watched meanwhile: on a disk that stopped answering the node still stops
+    // when it is told to, and hands the lease back.
     'supervisor: loop {
         tokio::select! {
-            changed = shutdown.changed(), if !shutdown_watch_closed => {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if changed.is_err() {
-                    shutdown_watch_closed = true;
-                }
-            }
-            // A plane dying under a live candidate is fail-stop (review): a
-            // ready leader with a dead endpoint pins metadata to a leader
-            // nobody can reach, and readiness reads the slot, not the task.
-            // But the SAME watch that breaks this loop also stops both
-            // servers, and select does not order its arms — a listener
-            // finishing its orderly shutdown first must read as the
-            // shutdown it is, not as a dead plane, or the node would exit
-            // without draining and let its lease expire instead of
-            // releasing it (review, round three).
-            result = &mut native_task => {
-                if *shutdown.borrow() {
-                    if let Ok(Err(error)) = &result {
-                        vtop_meta::stderr_line!("native server error during shutdown: {error}");
-                    }
-                    native_task_done = true;
-                    break;
-                }
-                // Marked done: the drain must not poll a JoinHandle this arm
-                // has already driven to completion.
-                native_task_done = true;
-                fatal = Some(match result {
-                    Ok(Ok(())) => "candidate native server exited early".to_owned(),
-                    Ok(Err(error)) => error,
-                    Err(join) => format!("candidate native server task failed: {join}"),
-                });
-                break 'supervisor;
-            }
-            // The Kafka listener is a plane like the others (#751): a
-            // leader whose advertised Kafka endpoint is gone must not stay
-            // ready, so its early exit is fail-stop too, and its orderly
-            // shutdown is the shutdown.
-            result = &mut kafka_task, if !kafka_task_done => {
-                kafka_task_done = true;
-                if *shutdown.borrow() {
-                    if let Ok(Err(error)) = &result {
-                        vtop_meta::stderr_line!("kafka gateway error during shutdown: {error}");
-                    }
-                    break;
-                }
-                fatal = Some(match result {
-                    Ok(Ok(())) => "candidate kafka gateway exited early".to_owned(),
-                    Ok(Err(error)) => format!("candidate kafka gateway exited: {error}"),
-                    Err(join) => format!("candidate kafka gateway task failed: {join}"),
-                });
-                break 'supervisor;
-            }
-            result = &mut replica_task => {
-                if *shutdown.borrow() {
-                    if let Ok(Err(error)) = &result {
-                        vtop_meta::stderr_line!("replica server error during shutdown: {error}");
-                    }
-                    break;
-                }
-                fatal = Some(match result {
-                    Ok(Ok(())) => "candidate replica server exited early".to_owned(),
-                    Ok(Err(error)) => error,
-                    Err(join) => format!("candidate replica server task failed: {join}"),
-                });
-                break 'supervisor;
+            why = planes.ended() => {
+                fatal = why;
+                break;
             }
             changed = verdict_rx.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                let verdict = verdict_rx.borrow().clone();
-                match (&phase, verdict) {
-                    (Phase::Following(_), RoleVerdict::Lead { fencing_epoch, committed_offset, rivals }) => {
-                        role_flag.store(2, std::sync::atomic::Ordering::Relaxed);
-                        switching.transitioning();
-                        // The cached probe verdict belongs to the role that
-                        // decided it (review): a fresh promotion must start
-                        // fail-closed, not inherit the prior leader's green.
-                        probe_last.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let verdict = verdict_rx.borrow().clone();
+        // For a role that has ended: the broker it leaves behind, if it led,
+        // and what the line about the change adds.
+        let (led, note) = match (&phase, verdict) {
+            (
+                Phase::Following(_),
+                RoleVerdict::Lead {
+                    fencing_epoch,
+                    committed_offset,
+                    rivals,
+                },
+            ) => {
+                role_flag.store(2, std::sync::atomic::Ordering::Relaxed);
+                switching.transitioning();
+                // The cached probe verdict belongs to the role that
+                // decided it (review): a fresh promotion must start
+                // fail-closed, not inherit the prior leader's green.
+                probe_last.store(false, std::sync::atomic::Ordering::Relaxed);
+                let Phase::Following(follower) =
+                    std::mem::replace(&mut phase, Phase::Transitioning)
+                else {
+                    unreachable!("matched Following above");
+                };
+                let give_up = {
+                    let (view, publisher) = (Arc::clone(&view), Arc::clone(&publisher));
+                    move || {
                         view.clear();
                         publisher.set_target(None);
-                        let Phase::Following(follower) =
-                            std::mem::replace(&mut phase, Phase::Transitioning)
-                        else {
-                            unreachable!("matched Following above");
-                        };
                         // THE DRAIN, disguised as a suspension (review): a
                         // replication call that took the old delegate before
                         // the handler switched still holds its own Arc, and
@@ -3035,12 +2925,130 @@ async fn run_candidate(
                             .meta_fencing_epoch()
                             .suspend(follower.meta_fencing_epoch().get());
                         if let Err(error) = follower.quiesce() {
-                            vtop_meta::stderr_line!("pre-promotion commit failed; recovery will handle it: {error}");
+                            vtop_meta::stderr_line!(
+                                "pre-promotion commit failed; recovery will handle it: {error}"
+                            );
                         }
                         // EVERY Arc dropped before the directory reopens: the
                         // handler and view already point elsewhere, and this
                         // binding was the last.
                         drop(follower);
+                    }
+                };
+                let take_over = async {
+                    off_the_runtime("the end of the follower", give_up).await?;
+                    // The build can wait up to ten seconds on follower
+                    // streams.
+                    let built =
+                        build_leader_phase(&config, &range, &peers, roll, &meta, fencing_epoch)
+                            .await?;
+                    // ATOMIC COMPLETION (review P0, round two): a lease lost
+                    // during the build must win over the build, and a recheck
+                    // separate from publication only narrowed that race.
+                    // `complete_promotion` closes it: the publish and the
+                    // target install happen under the same lock the demote
+                    // path holds, so a demotion either landed first (the
+                    // ceiling refuses this completion — nothing was
+                    // published) or lands after (it reaches the broker
+                    // publisher installed here and fences the live broker).
+                    let publisher = Arc::clone(&publisher);
+                    off_the_runtime("the promotion", move || {
+                        let leader = Arc::new(crate::lease_agent::BrokerLeasePublisher::new(
+                            Arc::clone(&built.broker),
+                        ));
+                        let target = Arc::new(LeadingDemoteAdapter {
+                            broker: Arc::clone(&built.broker),
+                            inner: Arc::clone(&leader),
+                        })
+                            as Arc<dyn crate::lease_agent::LeasePublisher>;
+                        if publisher.complete_promotion(
+                            target,
+                            fencing_epoch,
+                            committed_offset,
+                            &rivals,
+                        ) {
+                            return Some((built, leader));
+                        }
+                        if let Err(error) = built.broker.quiesce() {
+                            vtop_meta::stderr_line!(
+                                "post-abandoned-build commit failed; recovery will handle it: \
+                                 {error}"
+                            );
+                        }
+                        None
+                    })
+                    .await
+                };
+                // No time to finish for a take-over that is overtaken by the
+                // end of the node: it leads nobody yet, nothing has published
+                // it, and an orderly stop must not exit as a failed build
+                // (review, round five).
+                match planes.unless_ended(Duration::ZERO, take_over).await {
+                    Err(ended) => {
+                        fatal = ended.why;
+                        break 'supervisor;
+                    }
+                    Ok(Ok(Some((built, broker_publisher)))) => {
+                        // The promotion is live and every later demotion
+                        // reaches the broker publisher; only now does the
+                        // broker become observable and reachable. A demote
+                        // between the completion and these installs fences
+                        // the broker before any session could reach it.
+                        switching.install(Arc::clone(&built.status));
+                        view.install(Arc::clone(&built.broker) as Arc<dyn CandidateSurface>);
+                        slot.install(Arc::clone(&built.broker));
+                        let broker = Arc::clone(&built.broker);
+                        // The promotion pended this epoch's marker (#240);
+                        // the driver publishes it — and every later
+                        // re-grant's — for as long as this role stands. A
+                        // v1 range pends none, and gets no driver to park.
+                        let boundary_driver = Aborting(if broker_publisher.gates_on_marker() {
+                            tokio::spawn(
+                                Arc::clone(&broker_publisher)
+                                    .drive_boundary_marker(planes.shutdown.clone()),
+                            )
+                        } else {
+                            tokio::spawn(async {})
+                        });
+                        phase = Phase::Leading {
+                            broker: built.broker,
+                            publisher: broker_publisher,
+                            _replicas: built.replicas,
+                            _boundary_driver: boundary_driver,
+                        };
+                        // The gateway serves from here (#751): after the
+                        // promotion completed and the broker is installed,
+                        // never before, so it never appends through a
+                        // broker whose promotion was abandoned. It mints a
+                        // producer epoch, which waits for the appends that
+                        // the native sessions have begun meanwhile.
+                        if let Some(kafka) = candidate_kafka.clone() {
+                            let serve =
+                                off_the_runtime("the start of the kafka gateway", move || {
+                                    kafka.promote(&broker, fencing_epoch)
+                                });
+                            match planes.unless_ended(agent_drain, serve).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(error)) => {
+                                    fatal = Some(error);
+                                    break 'supervisor;
+                                }
+                                Err(ended) => {
+                                    fatal = ended.why;
+                                    break 'supervisor;
+                                }
+                            }
+                        }
+                        role_flag.store(1, std::sync::atomic::Ordering::Relaxed);
+                        vtop_meta::stdout_line!(
+                            "data_node_role_changed role=leader node={} epoch={fencing_epoch}",
+                            config.node_uuid
+                        );
+                        std::io::stdout().flush().ok();
+                        continue;
+                    }
+                    Ok(Ok(None)) => (None, " note=lease-moved-during-promotion"),
+                    Ok(Err(error)) => {
                         // STAND DOWN on a failed build (#367), where this
                         // used to fail-stop. The property worth keeping is
                         // that a node never renews a lease over a slot it
@@ -3059,282 +3067,139 @@ async fn run_candidate(
                         // next rounds instead, and stays up as a follower —
                         // which also leaves something diagnosable behind
                         // rather than a restart count.
-                        // The build can wait up to ten seconds on follower
-                        // streams, and the supervisor's select arms are
-                        // unreachable while it does — so the build is RACED
-                        // against the very things those arms watch (review,
-                        // round four). A listener dying mid-build is the
-                        // same fail-stop as ever; shutdown mid-build
-                        // abandons a leader nothing has published yet and
-                        // runs the ordinary drain.
-                        let build =
-                            build_leader_phase(&config, &range, &peers, roll, &meta, fencing_epoch);
-                        tokio::pin!(build);
-                        let built = loop {
-                            tokio::select! {
-                                built = &mut build => {
-                                    // Both can be ready; select does not
-                                    // order its arms. A build completing
-                                    // during shutdown is still a shutdown
-                                    // (review, round five): abandon the
-                                    // unpublished leader — and abandon a
-                                    // failed build the same way, because an
-                                    // orderly stop must not exit as a
-                                    // build failure.
-                                    if *shutdown.borrow() {
-                                        break 'supervisor;
-                                    }
-                                    match built {
-                                        Ok(built) => break built,
-                                        Err(error) => {
-                                            // Hand the epoch back and sit out
-                                            // (#367), then rebuild as a
-                                            // follower below.
-                                            vtop_meta::stderr_line!(
-                                                "leader build failed at epoch \
-                                                 {fencing_epoch}; standing down and \
-                                                 letting another candidate take the \
-                                                 range: {error}"
-                                            );
-                                            stand_down.raise();
-                                            publisher.set_target(None);
-                                            let follower = match follow_again() {
-                                                Ok(follower) => follower,
-                                                Err(error) => {
-                                                    fatal = Some(error);
-                                                    break 'supervisor;
-                                                }
-                                            };
-                                            phase = Phase::Following(follower);
-                                            vtop_meta::stdout_line!(
-                                                "data_node_role_changed role=follower \
-                                                 node={} note=leader-build-failed",
-                                                config.node_uuid
-                                            );
-                                            std::io::stdout().flush().ok();
-                                            continue 'supervisor;
-                                        }
-                                    }
-                                }
-                                changed = shutdown.changed(), if !shutdown_watch_closed => {
-                                    // The same closed-watch rule as the
-                                    // outer select (review): a closure
-                                    // during the BUILD wait was still read
-                                    // as a shutdown here, sending the
-                                    // supervisor into an unsignalled drain
-                                    // with both listeners left bound. The
-                                    // value decides; closure parks the arm.
-                                    if *shutdown.borrow() {
-                                        break 'supervisor;
-                                    }
-                                    if changed.is_err() {
-                                        shutdown_watch_closed = true;
-                                    }
-                                }
-                                result = &mut native_task => {
-                                    if *shutdown.borrow() {
-                                        if let Ok(Err(error)) = &result {
-                                            vtop_meta::stderr_line!(
-                                                "native server error during shutdown: {error}"
-                                            );
-                                        }
-                                        native_task_done = true;
-                                        break 'supervisor;
-                                    }
-                                    native_task_done = true;
-                                    fatal = Some(match result {
-                                        Ok(Ok(())) => {
-                                            "candidate native server exited early".to_owned()
-                                        }
-                                        Ok(Err(error)) => error,
-                                        Err(join) => format!(
-                                            "candidate native server task failed: {join}"
-                                        ),
-                                    });
-                                    break 'supervisor;
-                                }
-                                result = &mut replica_task => {
-                                    if *shutdown.borrow() {
-                                        if let Ok(Err(error)) = &result {
-                                            vtop_meta::stderr_line!(
-                                                "replica server error during shutdown: {error}"
-                                            );
-                                        }
-                                        break 'supervisor;
-                                    }
-                                    fatal = Some(match result {
-                                        Ok(Ok(())) => {
-                                            "candidate replica server exited early".to_owned()
-                                        }
-                                        Ok(Err(error)) => error,
-                                        Err(join) => format!(
-                                            "candidate replica server task failed: {join}"
-                                        ),
-                                    });
-                                    break 'supervisor;
-                                }
-                            }
-                        };
-                        // ATOMIC COMPLETION (review P0, round two): a lease
-                        // lost during the build — the follower-stream wait
-                        // can take seconds — must win over the build, and a
-                        // recheck separate from publication only narrowed
-                        // that race. `complete_promotion` closes it: the
-                        // publish and the target install happen under the
-                        // same lock the demote path holds, so a demotion
-                        // either landed first (the ceiling refuses this
-                        // completion — nothing was published) or lands
-                        // after (it reaches the broker publisher installed
-                        // here and fences the live broker).
-                        let broker_publisher =
-                            Arc::new(crate::lease_agent::BrokerLeasePublisher::new(
-                                Arc::clone(&built.broker),
-                            ));
-                        if !publisher.complete_promotion(
-                            Arc::new(LeadingDemoteAdapter {
-                                broker: Arc::clone(&built.broker),
-                                inner: Arc::clone(&broker_publisher),
-                            })
-                                as Arc<dyn crate::lease_agent::LeasePublisher>,
-                            fencing_epoch,
-                            committed_offset,
-                            &rivals,
-                        ) {
-                            if let Err(error) = built.broker.quiesce() {
-                                vtop_meta::stderr_line!(
-                                    "post-abandoned-build commit failed; recovery will handle \
-                                     it: {error}"
-                                );
-                            }
-                            drop(built);
-                            let follower = match follow_again() {
-                                Ok(follower) => follower,
-                                Err(error) => {
-                                    fatal = Some(error);
-                                    break 'supervisor;
-                                }
-                            };
-                            phase = Phase::Following(follower);
-                            vtop_meta::stdout_line!(
-                                "data_node_role_changed role=follower node={} \
-                                 note=lease-moved-during-promotion",
-                                config.node_uuid
-                            );
-                            std::io::stdout().flush().ok();
-                            continue;
-                        }
-                        // The promotion is live and every later demotion
-                        // reaches the broker publisher; only now does the
-                        // broker become observable and reachable. A demote
-                        // between the completion and these installs fences
-                        // the broker before any session could reach it.
-                        switching.install(Arc::clone(&built.status));
-                        view.install(Arc::clone(&built.broker) as Arc<dyn CandidateSurface>);
-                        slot.install(Arc::clone(&built.broker));
-                        // The gateway serves from here (#751): after the
-                        // promotion completed and the broker is installed,
-                        // never before, so it never appends through a
-                        // broker whose promotion was abandoned.
-                        if let Some(kafka) = candidate_kafka.as_ref() {
-                            kafka.promote(&built.broker, fencing_epoch);
-                        }
-                        role_flag.store(1, std::sync::atomic::Ordering::Relaxed);
-                        vtop_meta::stdout_line!(
-                            "data_node_role_changed role=leader node={} epoch={fencing_epoch}",
-                            config.node_uuid
+                        vtop_meta::stderr_line!(
+                            "leader build failed at epoch {fencing_epoch}; standing down and \
+                             letting another candidate take the range: {error}"
                         );
-                        std::io::stdout().flush().ok();
-                        // The promotion pended this epoch's marker (#240);
-                        // the driver publishes it — and every later
-                        // re-grant's — for as long as this role stands. A
-                        // v1 range pends none, and gets no driver to park.
-                        let boundary_driver = Aborting(if broker_publisher.gates_on_marker() {
-                            tokio::spawn(
-                                Arc::clone(&broker_publisher)
-                                    .drive_boundary_marker(shutdown.clone()),
-                            )
-                        } else {
-                            tokio::spawn(async {})
-                        });
-                        phase = Phase::Leading {
-                            broker: built.broker,
-                            publisher: broker_publisher,
-                            _replicas: built.replicas,
-                            _boundary_driver: boundary_driver,
-                        };
+                        stand_down.raise();
+                        (None, " note=leader-build-failed")
                     }
-                    (Phase::Leading { broker, publisher: leader_publisher, .. },
-                     RoleVerdict::Lead { fencing_epoch, committed_offset, rivals }) => {
-                        // Re-promotion at a new epoch (a re-grant after a
-                        // suspension) completes against the standing leader —
-                        // through the SAME atomic handoff as a fresh build
-                        // (review): a direct promote here bypassed the
-                        // demotion lock and ceilings, so a lease lost after
-                        // this verdict was read could be fenced by its
-                        // demotion and then reactivated by this stale
-                        // promotion until the queued Follow was processed.
-                        // A refusal publishes nothing; the queued verdict
-                        // decides what happens next.
-                        publisher.complete_promotion(
-                            Arc::new(LeadingDemoteAdapter {
-                                broker: Arc::clone(broker),
-                                inner: Arc::clone(leader_publisher),
-                            })
-                                as Arc<dyn crate::lease_agent::LeasePublisher>,
-                            fencing_epoch,
-                            committed_offset,
-                            &rivals,
-                        );
-                    }
-                    (Phase::Leading { .. }, RoleVerdict::Follow) => {
-                        role_flag.store(2, std::sync::atomic::Ordering::Relaxed);
-                        // #280 order: no new sessions, no new appends, then
-                        // the durable boundary, then the rebuild. The demote
-                        // that produced this verdict already forwarded to the
-                        // broker, so in-flight requests are refusing.
-                        slot.clear();
-                        switching.transitioning();
-                        // The cached probe verdict belongs to the role that
-                        // decided it (review): a fresh promotion must start
-                        // fail-closed, not inherit the prior leader's green.
-                        probe_last.store(false, std::sync::atomic::Ordering::Relaxed);
-                        view.clear();
-                        publisher.set_target(None);
-                        // The gateway in the same order (#751): its bridge
-                        // and store are cleared, so it refuses and names the
-                        // holder, and its calls in flight end before the
-                        // broker is quiesced and dropped below. Nothing it
-                        // holds outlives this, so the directory has one
-                        // owner when it is reopened.
-                        if let Some(kafka) = candidate_kafka.as_ref() {
-                            kafka.demote("follower").await;
-                        }
-                        let Phase::Leading { broker, .. } =
-                            std::mem::replace(&mut phase, Phase::Transitioning)
-                        else {
-                            unreachable!("matched Leading above");
-                        };
-                        if let Err(error) = broker.quiesce() {
-                            vtop_meta::stderr_line!("post-demotion commit failed; recovery will handle it: {error}");
-                        }
-                        drop(broker);
-                        let follower = match follow_again() {
-                            Ok(follower) => follower,
-                            Err(error) => {
-                                fatal = Some(error);
-                                break 'supervisor;
-                            }
-                        };
-                        vtop_meta::stdout_line!(
-                            "data_node_role_changed role=follower node={}",
-                            config.node_uuid
-                        );
-                        std::io::stdout().flush().ok();
-                        phase = Phase::Following(follower);
-                    }
-                    _ => {}
                 }
             }
+            (
+                Phase::Leading {
+                    broker,
+                    publisher: leader_publisher,
+                    ..
+                },
+                RoleVerdict::Lead {
+                    fencing_epoch,
+                    committed_offset,
+                    rivals,
+                },
+            ) => {
+                // Re-promotion at a new epoch (a re-grant after a
+                // suspension) completes against the standing leader —
+                // through the SAME atomic handoff as a fresh build
+                // (review): a direct promote here bypassed the
+                // demotion lock and ceilings, so a lease lost after
+                // this verdict was read could be fenced by its
+                // demotion and then reactivated by this stale
+                // promotion until the queued Follow was processed.
+                // A refusal publishes nothing; the queued verdict
+                // decides what happens next.
+                let target = Arc::new(LeadingDemoteAdapter {
+                    broker: Arc::clone(broker),
+                    inner: Arc::clone(leader_publisher),
+                }) as Arc<dyn crate::lease_agent::LeasePublisher>;
+                let publisher = Arc::clone(&publisher);
+                let complete = off_the_runtime("the promotion", move || {
+                    publisher.complete_promotion(target, fencing_epoch, committed_offset, &rivals)
+                });
+                match planes.unless_ended(agent_drain, complete).await {
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(error)) => fatal = Some(error),
+                    Err(ended) => fatal = ended.why,
+                }
+                break 'supervisor;
+            }
+            (Phase::Leading { .. }, RoleVerdict::Follow) => {
+                role_flag.store(2, std::sync::atomic::Ordering::Relaxed);
+                // #280 order: no new sessions, no new appends, then
+                // the durable boundary, then the rebuild. The demote
+                // that produced this verdict already forwarded to the
+                // broker, so in-flight requests are refusing.
+                slot.clear();
+                switching.transitioning();
+                // As before a promotion.
+                probe_last.store(false, std::sync::atomic::Ordering::Relaxed);
+                let Phase::Leading { broker, .. } =
+                    std::mem::replace(&mut phase, Phase::Transitioning)
+                else {
+                    unreachable!("matched Leading above");
+                };
+                (Some(broker), "")
+            }
+            _ => continue,
+        };
+
+        // Back to following, from whatever role has ended.
+        let follow_again = async {
+            if led.is_some() {
+                let (view, publisher) = (Arc::clone(&view), Arc::clone(&publisher));
+                off_the_runtime("the end of the leader", move || {
+                    view.clear();
+                    publisher.set_target(None);
+                })
+                .await?;
+                // The gateway in the same order (#751): its bridge
+                // and store are cleared, so it refuses and names the
+                // holder, and its calls in flight end before the
+                // broker is quiesced and dropped below. Nothing it
+                // holds outlives this, so the directory has one
+                // owner when it is reopened.
+                if let Some(kafka) = candidate_kafka.as_ref() {
+                    kafka.demote("follower").await;
+                }
+            }
+            let (config, range, meta) = (config.clone(), range.clone(), meta.clone());
+            off_the_runtime("the opening of the range", move || {
+                if let Some(broker) = led {
+                    if let Err(error) = broker.quiesce() {
+                        vtop_meta::stderr_line!(
+                            "post-demotion commit failed; recovery will handle it: {error}"
+                        );
+                    }
+                }
+                open_to_follow(&config, &range, roll, &meta)
+            })
+            .await?
+        };
+        // The node may have to end meanwhile. The rest normally takes a moment
+        // then, and leaves a clean end of the log behind.
+        let (followed, ended) = match planes.unless_ended(agent_drain, follow_again).await {
+            Ok(followed) => (Some(followed), None),
+            Err(ended) => (ended.done, Some(ended.why)),
+        };
+        match followed {
+            Some(Ok(follower)) => {
+                install_follower(&follower);
+                phase = Phase::Following(follower);
+                vtop_meta::stdout_line!(
+                    "data_node_role_changed role=follower node={}{note}",
+                    config.node_uuid
+                );
+                std::io::stdout().flush().ok();
+            }
+            // The directory has no owner now, so this is fatal. It leaves
+            // through the drain like the others: the node may still hold the
+            // lease, or hold it again.
+            Some(Err(error)) => {
+                fatal = Some(format!(
+                    "the range could not be opened again to follow, so the node stops: {error}"
+                ));
+            }
+            None => vtop_meta::stderr_line!(
+                "warning: the change back to a follower takes longer than {agent_drain:?}, and \
+                 the node stops without waiting for it"
+            ),
+        }
+        if let Some(why) = ended {
+            fatal = why.or(fatal);
+            break;
+        }
+        if fatal.is_some() {
+            break;
         }
     }
 
@@ -3368,12 +3233,12 @@ async fn run_candidate(
         // transition verdict is the honest one: this process is leaving
         // the range, whatever role it held.
         role_flag.store(2, std::sync::atomic::Ordering::Relaxed);
-        native_task.abort();
-        replica_task.abort();
-        kafka_task.abort();
-        kafka_task_done = true;
+        planes.native.abort();
+        planes.replica.abort();
+        planes.kafka.abort();
+        planes.kafka_done = true;
         // Aborted handles must not be awaited again below.
-        native_task_done = true;
+        planes.native_done = true;
     }
 
     // --- drain (#280) -------------------------------------------------------
@@ -3394,8 +3259,8 @@ async fn run_candidate(
     // swallowed: aborted session futures cannot cancel a request already
     // inside `spawn_blocking`, so a timeout here means such a request may
     // still be running (review) — and the quiesce below is what bounds it.
-    if !native_task_done
-        && tokio::time::timeout(agent_drain, &mut native_task)
+    if !planes.native_done
+        && tokio::time::timeout(agent_drain, &mut planes.native)
             .await
             .is_err()
     {
@@ -3418,8 +3283,8 @@ async fn run_candidate(
     // was in, and a leading node's bridge is then cleared and its calls
     // waited for, before the broker's final commit and the release.
     if candidate_kafka.is_some()
-        && !kafka_task_done
-        && tokio::time::timeout(kafka_drain, &mut kafka_task)
+        && !planes.kafka_done
+        && tokio::time::timeout(kafka_drain, &mut planes.kafka)
             .await
             .is_err()
     {
@@ -3431,7 +3296,7 @@ async fn run_candidate(
     // Aborted either way: a gateway that drained is done, one that did not is
     // waited for call by call below, and the stand-in for no gateway never
     // ends on its own.
-    kafka_task.abort();
+    planes.kafka.abort();
     if let (Some(kafka), Phase::Leading { .. }) = (candidate_kafka.as_ref(), &phase) {
         kafka.demote("shutdown").await;
     }
@@ -3460,6 +3325,126 @@ async fn run_candidate(
         return Err(error);
     }
     Ok(())
+}
+
+/// What a candidate cannot go on without besides the lease: the tasks behind
+/// its ports. And the word to stop.
+struct Planes {
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    /// The oneshot adapters' rule, applied to the supervisor itself (review):
+    /// a watch that CLOSED without ever publishing `true` is "no shutdown will
+    /// ever be requested", never "shutdown now". Treating closure as a
+    /// shutdown here while the adapters park would send the supervisor into a
+    /// drain that waits on servers nobody signalled — and then return with
+    /// both listeners still bound. Once closed, it is not polled any more.
+    shutdown_closed: bool,
+    native: tokio::task::JoinHandle<vtop_broker::BrokerResult<()>>,
+    /// Said for the drain, which must not poll a task again that has ended.
+    native_done: bool,
+    kafka: tokio::task::JoinHandle<std::io::Result<()>>,
+    kafka_done: bool,
+    replica: tokio::task::JoinHandle<vtop_broker::BrokerResult<()>>,
+}
+
+/// See [`Planes::unless_ended`].
+struct Ended<T> {
+    why: Option<String>,
+    done: Option<T>,
+}
+
+impl Planes {
+    /// Wait until the node has to stop: `None` when it is told to, and the
+    /// error when a plane has died under it.
+    ///
+    /// That is fail-stop (review): a ready leader with a dead endpoint pins
+    /// metadata to a leader nobody can reach, and readiness reads the slot, not
+    /// the task. But the same watch that ends this also stops the servers, and
+    /// `select!` does not order its arms — a listener finishing its orderly
+    /// shutdown first must read as the shutdown it is, or the node would exit
+    /// without releasing its lease (review, round three).
+    ///
+    /// It can be dropped and called again until it has returned.
+    async fn ended(&mut self) -> Option<String> {
+        loop {
+            if *self.shutdown.borrow() {
+                return None;
+            }
+            let (what, error) = tokio::select! {
+                changed = self.shutdown.changed(), if !self.shutdown_closed => {
+                    self.shutdown_closed = changed.is_err();
+                    continue;
+                }
+                result = &mut self.native, if !self.native_done => {
+                    self.native_done = true;
+                    ("native server", why_it_ended(result))
+                }
+                // The Kafka listener is a plane like the others (#751): a
+                // leader whose advertised Kafka endpoint is gone must not stay
+                // ready.
+                result = &mut self.kafka, if !self.kafka_done => {
+                    self.kafka_done = true;
+                    ("kafka gateway", why_it_ended(result))
+                }
+                result = &mut self.replica => ("replica server", why_it_ended(result)),
+            };
+            if !*self.shutdown.borrow() {
+                return Some(format!("candidate {what} {error}"));
+            }
+            if error != ENDED_EARLY {
+                vtop_meta::stderr_line!("error during shutdown: {what} {error}");
+            }
+            return None;
+        }
+    }
+
+    /// What `work` comes to, or `Err` when the node has to stop before it is
+    /// done. `work` then still gets `grace`, and is dropped after that.
+    async fn unless_ended<T>(
+        &mut self,
+        grace: Duration,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T, Ended<T>> {
+        let mut work = std::pin::pin!(work);
+        let why = tokio::select! {
+            biased;
+            why = self.ended() => why,
+            done = &mut work => return Ok(done),
+        };
+        let done = tokio::time::timeout(grace, work).await.ok();
+        Err(Ended { why, done })
+    }
+}
+
+const ENDED_EARLY: &str = "exited early";
+
+fn why_it_ended<E: std::fmt::Display>(
+    result: Result<Result<(), E>, tokio::task::JoinError>,
+) -> String {
+    match result {
+        Ok(Ok(())) => ENDED_EARLY.to_owned(),
+        Ok(Err(error)) => format!("exited: {error}"),
+        Err(join) => format!("task failed: {join}"),
+    }
+}
+
+/// Run `work` on a thread for blocking work. It reads or writes files, or waits
+/// for a lock that somebody holds over that, and may never return: whoever
+/// waits here can wait for something else too, and the runtime's other tasks go
+/// on.
+///
+/// Dropped, this no longer waits, and `work` goes on until it returns. A process
+/// that exits does not wait for it.
+///
+/// `what` is what ended, in the error for a panic.
+async fn off_the_runtime<T: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    // Where the caller's log lines go. A test captures those of its thread.
+    let log = tracing::dispatcher::get_default(|log| log.clone());
+    tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&log, work))
+        .await
+        .map_err(|error| format!("{what} stopped unexpectedly: {error}"))
 }
 
 /// Tell the lease agent of a candidate to hand the lease back and end, and wait
@@ -4034,25 +4019,79 @@ fn with_configured_group_commit(
     Ok(broker)
 }
 
-/// Build the leader half of a candidate: replica set from peers minus
-/// self, broker over the reopened range, transfer surface. PURE
-/// CONSTRUCTION — the promotion completes in the supervisor, after it has
-/// confirmed the verdict that ordered this build still stands.
-async fn build_leader_phase(
+/// Open the range of a candidate that follows again.
+fn open_to_follow(
+    config: &DataNodeConfig,
+    range: &RangeIdentity,
+    roll: SegmentRoll,
+    meta: &MetaFencingEpoch,
+) -> Result<Arc<InProcessFollower>, String> {
+    let creation = RangeCreation::from_config(config);
+    let (set, _) = open_range(&config.data_dir, config.segment_id, range, roll, creation)?;
+    let epochs = ProducerEpochJournal::open(config.data_dir.join("epochs"))
+        .map_err(|error| error.to_string())?;
+    build_follower(config, range, meta, set, epochs)
+}
+
+/// The follower half of a candidate, over an open range.
+fn build_follower(
+    config: &DataNodeConfig,
+    range: &RangeIdentity,
+    meta: &MetaFencingEpoch,
+    set: SegmentSet,
+    epochs: ProducerEpochJournal,
+) -> Result<Arc<InProcessFollower>, String> {
+    // Reopened on every role flip, deliberately: the leading phase's
+    // broker holds its own committed cell, and stored it here when it
+    // was quiesced (#727), so this file is the only continuity the
+    // truncation guard has across a demotion. Reopening is one read
+    // of a 104-byte file.
+    let committed_floor = committed_floor(&Env::real(), &config.data_dir)?;
+    let follower = Arc::new(
+        InProcessFollower::new(
+            config.node_uuid,
+            set,
+            epochs,
+            range.clone(),
+            config.fencing_epoch,
+            meta.clone(),
+            ClusterCommittedOffset::new(committed_floor.floor()),
+        )
+        .map_err(|error| error.to_string())?,
+    );
+    follower.set_fencing_epoch_journal(
+        vtop_broker::fencing_epochs::FencingEpochJournal::open(
+            config.data_dir.join("fencing-epochs"),
+        )
+        .map_err(|error| error.to_string())?,
+    );
+    follower.set_committed_floor(committed_floor);
+    if let Some(retention) = &config.retention {
+        follower.set_retention(Some(vtop_log::RetentionPolicy {
+            max_total_bytes: retention.max_total_bytes,
+        }));
+    }
+    Ok(follower)
+}
+
+/// The range of a candidate that takes over, open, and the streams to its
+/// followers, started.
+struct OpenedToLead {
+    set: SegmentSet,
+    epochs: ProducerEpochJournal,
+    follower_ids: Vec<Uuid>,
+    peer_addrs: Vec<(Uuid, String)>,
+    replicas: Arc<NetworkedReplicaSet>,
+}
+
+fn open_to_lead(
     config: &DataNodeConfig,
     range: &RangeIdentity,
     peers: &[crate::config::FollowerPeerConfig],
     roll: SegmentRoll,
-    meta: &MetaFencingEpoch,
-    fencing_epoch: u64,
-) -> Result<BuiltLeader, String> {
-    let (set, _recovery) = open_range(
-        &config.data_dir,
-        config.segment_id,
-        range,
-        roll,
-        RangeCreation::from_config(config),
-    )?;
+) -> Result<OpenedToLead, String> {
+    let creation = RangeCreation::from_config(config);
+    let (set, _) = open_range(&config.data_dir, config.segment_id, range, roll, creation)?;
     let epochs = ProducerEpochJournal::open(config.data_dir.join("epochs"))
         .map_err(|error| error.to_string())?;
     let follower_configs = peers
@@ -4066,17 +4105,66 @@ async fn build_leader_phase(
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let follower_ids: Vec<Uuid> = follower_configs.iter().map(|f| f.node_id).collect();
-    let peer_addrs = describe_peers(&follower_configs);
-    let replicas = Arc::new(start_replica_set(config, follower_configs)?);
+    Ok(OpenedToLead {
+        set,
+        epochs,
+        follower_ids: follower_configs.iter().map(|f| f.node_id).collect(),
+        peer_addrs: describe_peers(&follower_configs),
+        replicas: Arc::new(start_replica_set(config, follower_configs)?),
+    })
+}
+
+/// Build the leader half of a candidate: replica set from peers minus
+/// self, broker over the reopened range, transfer surface. PURE
+/// CONSTRUCTION — the promotion completes in the supervisor, after it has
+/// confirmed the verdict that ordered this build still stands.
+async fn build_leader_phase(
+    config: &DataNodeConfig,
+    range: &RangeIdentity,
+    peers: &[crate::config::FollowerPeerConfig],
+    roll: SegmentRoll,
+    meta: &MetaFencingEpoch,
+    fencing_epoch: u64,
+) -> Result<BuiltLeader, String> {
+    // Both halves read files, so each runs off the runtime, with copies of
+    // what it needs: whoever waits here may stop waiting.
+    let opened = {
+        let (config, range, peers) = (config.clone(), range.clone(), peers.to_vec());
+        off_the_runtime("the opening of the range", move || {
+            open_to_lead(&config, &range, &peers, roll)
+        })
+        .await??
+    };
     // A write quorum of streams, not every stream (#750): after a failover
     // one peer is the node that just went away. This runs in the
     // SUPERVISOR, not the agent loop, so renewals continue underneath it.
-    let wait = wait_for_write_quorum(&follower_ids, STREAM_WAIT_DEADLINE, |node| {
-        replicas.follower_connected(node) == Some(true)
+    let wait = wait_for_write_quorum(&opened.follower_ids, STREAM_WAIT_DEADLINE, |node| {
+        opened.replicas.follower_connected(node) == Some(true)
     })
     .await;
-    report_stream_wait(range.range_id, fencing_epoch, &wait, &peer_addrs);
+    report_stream_wait(range.range_id, fencing_epoch, &wait, &opened.peer_addrs);
+    let (config, range, peers) = (config.clone(), range.clone(), peers.to_vec());
+    let meta = meta.clone();
+    off_the_runtime("the build of the leader", move || {
+        finish_leader(opened, &config, &range, &peers, &meta)
+    })
+    .await?
+}
+
+/// The second half of [`build_leader_phase`], once the streams stand.
+fn finish_leader(
+    opened: OpenedToLead,
+    config: &DataNodeConfig,
+    range: &RangeIdentity,
+    peers: &[crate::config::FollowerPeerConfig],
+    meta: &MetaFencingEpoch,
+) -> Result<BuiltLeader, String> {
+    let OpenedToLead {
+        set,
+        epochs,
+        replicas,
+        ..
+    } = opened;
     let broker = LocalBroker::with_replication(
         set,
         epochs,
