@@ -402,12 +402,44 @@ pub(crate) fn born(file: &std::fs::File) -> Option<DateTime<Utc>> {
     birth_time(file)
 }
 
+/// When the open `file` was made, for the marker of a read: `md` is its
+/// metadata, asked for just before. That was the request that can wait for a
+/// server, so this one answers from what the kernel has and does not block.
+pub(crate) fn born_beside(file: &tokio::fs::File, md: &std::fs::Metadata) -> Option<String> {
+    #[cfg(test)]
+    if NO_BIRTH_TIME.get() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let born = {
+        let _ = md;
+        statx_birth_time(file, rustix::fs::AtFlags::STATX_DONT_SYNC)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let born = {
+        let _ = file;
+        md.created().ok().and_then(in_utc)
+    };
+    // Some filesystems give the time 0 in place of saying that they have none.
+    born.filter(|at| at.timestamp() > 0)
+        .map(|at| at.to_rfc3339())
+}
+
 /// Not `Metadata::created`: the standard library asks the kernel only when it
 /// is built for glibc, and there are releases built for musl.
 #[cfg(target_os = "linux")]
 fn birth_time(file: &std::fs::File) -> Option<DateTime<Utc>> {
+    statx_birth_time(file, rustix::fs::AtFlags::empty())
+}
+
+#[cfg(target_os = "linux")]
+fn statx_birth_time(
+    file: impl std::os::fd::AsFd,
+    how: rustix::fs::AtFlags,
+) -> Option<DateTime<Utc>> {
     use rustix::fs::{AtFlags, StatxFlags};
-    let stat = rustix::fs::statx(file, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?;
+    let how = how | AtFlags::EMPTY_PATH;
+    let stat = rustix::fs::statx(file, c"", how, StatxFlags::BTIME).ok()?;
     if !StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::BTIME) {
         return None;
     }

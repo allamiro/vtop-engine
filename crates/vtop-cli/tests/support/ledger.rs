@@ -60,6 +60,7 @@ impl Ledger {
             tail_fingerprint: fingerprint.clone(),
             ctime: Some("2026-01-01T00:00:00.000000000Z".into()),
             prefix_digest: None,
+            born: None,
         };
         let uri = format!("s3://archive/{}/{NUMBER}", "p".repeat(150));
         let now = "2026-01-01T00:00:00.000000000+00:00";

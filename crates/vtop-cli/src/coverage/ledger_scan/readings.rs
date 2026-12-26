@@ -9,6 +9,9 @@
 //!   position. The second is then a content generation of its own.
 //! - of the same bytes up to a position, if two of their rows agree in all the
 //!   bytes below it.
+//! - of the same bytes, if their files were made at the same time and nothing
+//!   that was committed before the second is read again in it. The engine reads
+//!   committed bytes of a file again only when it finds others in their place.
 //! - neither, and then the rows of one do not show that a failed range of the
 //!   other is archived. The range is *undecided*.
 //!
@@ -43,27 +46,34 @@ pub(super) struct Apart {
 #[derive(Default)]
 struct Content {
     seen: Generation,
-    marks: HashMap<(Of, u64), u128>,
+    /// Each with the birth time of the file it was taken of.
+    marks: HashMap<(Of, u64), (u128, Option<u128>)>,
+}
+
+/// A mark of a content that is not that of a row.
+struct Differs {
+    /// When the file of the content's mark was made.
+    born: Option<u128>,
 }
 
 impl Content {
-    fn differs(&self, evidence: Option<&Evidence>) -> bool {
-        evidence.is_some_and(|evidence| {
-            evidence.marks().any(|mark| {
-                let known = self.marks.get(&(mark.of, mark.at));
-                known.is_some_and(|hash| *hash != mark.hash)
-            })
+    fn differs(&self, evidence: Option<&Evidence>) -> Option<Differs> {
+        evidence?.marks().find_map(|mark| {
+            let (hash, born) = self.marks.get(&(mark.of, mark.at))?;
+            (*hash != mark.hash).then_some(Differs { born: *born })
         })
     }
 
     fn is_not_of(&self, row: &RowRange, evidence: Option<&Evidence>) -> bool {
-        self.seen.is_not_of(row) || self.differs(evidence)
+        self.seen.is_not_of(row) || self.differs(evidence).is_some()
     }
 
     fn take(&mut self, row: &RowRange, evidence: Option<&Evidence>) {
         self.seen.take(row);
-        for mark in evidence.into_iter().flat_map(Evidence::marks) {
-            self.marks.entry((mark.of, mark.at)).or_insert(mark.hash);
+        let Some(evidence) = evidence else { return };
+        for mark in evidence.marks() {
+            let known = self.marks.entry((mark.of, mark.at));
+            known.or_insert((mark.hash, evidence.born()));
         }
     }
 }
@@ -130,6 +140,52 @@ fn without((start, end): (u64, u64), mut covered: Vec<(u64, u64)>) -> Vec<(u64, 
     left
 }
 
+/// Join the parts of a content whose files were made at the same time. `placed`
+/// has the content and the part of each row. A part that reads bytes again which
+/// were committed of that file before is of what it held after that, and so are
+/// the later ones.
+fn join_by_birth(
+    joined: &mut Joined,
+    rows: &[RowRange],
+    placed: &[(usize, usize)],
+    evidence: &[Option<&Evidence>],
+) {
+    /// What is known of one part of a file.
+    #[derive(Default)]
+    struct Part {
+        /// What is committed of it, as one stretch.
+        committed: Option<(u64, u64)>,
+        reads_again: bool,
+    }
+    let mut files: HashMap<(usize, u128), BTreeMap<usize, Part>> = HashMap::new();
+    for ((row, (content, part)), evidence) in rows.iter().zip(placed).zip(evidence) {
+        let Some(born) = evidence.and_then(Evidence::born) else {
+            continue;
+        };
+        let parts = files.entry((*content, born)).or_default();
+        let again = parts.iter().any(|(other, known)| {
+            let stretch = known.committed.filter(|_| other != part);
+            stretch.is_some_and(|(start, end)| start < row.end && row.start < end)
+        });
+        let known = parts.entry(*part).or_default();
+        known.reads_again |= again;
+        if row.state == BatchState::SourceCommitted {
+            let (start, end) = known.committed.unwrap_or((row.start, row.end));
+            known.committed = Some((start.min(row.start), end.max(row.end)));
+        }
+    }
+    for parts in files.values() {
+        // They are numbered in the order of their first rows.
+        let mut same = None;
+        for (part, known) in parts {
+            match same {
+                Some(first) if !known.reads_again => joined.join(first, *part),
+                _ => same = Some(*part),
+            }
+        }
+    }
+}
+
 /// Tell the files of one unit apart. `rows` are in the order they were created,
 /// `evidence` is by [`RowRange::read_order`].
 pub(super) fn tell_apart(rows: &[RowRange], evidence: &HashMap<u64, Evidence>) -> Apart {
@@ -152,14 +208,30 @@ pub(super) fn tell_apart(rows: &[RowRange], evidence: &HashMap<u64, Evidence>) -
     for (at, row) in rows.iter().enumerate() {
         let reading = reading_of[at];
         let newest = contents.len() - 1;
-        let mut content = content_of[reading].unwrap_or_else(|| {
+        let mut content = content_of[reading].unwrap_or(newest);
+        if content_of[reading].is_none() {
             // All of the reading, not only its first row, says what it is of.
-            let mut read = rows_of[reading].iter();
-            if read.any(|row| contents[newest].differs(evidence_of(*row))) {
+            let mut read = rows_of[reading].iter().map(|row| evidence_of(*row));
+            let other = read.find_map(|row| Some((contents[newest].differs(row)?, row?.born())));
+            if let Some((differs, born)) = other {
                 contents.push(Content::default());
+                content += 1;
+                // An earlier reading of this file, too short to show that it is
+                // not of the content before, was taken for it.
+                if born.is_some() && differs.born != born {
+                    for before in 0..at {
+                        let evidence = evidence_of(before);
+                        if placed[before].0 == newest && evidence.and_then(Evidence::born) == born {
+                            contents[content].take(&rows[before], evidence);
+                            let next = parts.len();
+                            let part = parts.entry((reading_of[before], content));
+                            placed[before] = (content, *part.or_insert(next));
+                            content_of[reading_of[before]] = Some(content);
+                        }
+                    }
+                }
             }
-            contents.len() - 1
-        });
+        }
         if contents[content].is_not_of(row, evidence_of(at)) {
             // A range below the position was found in its own file, which need
             // not be the one that is read now.
@@ -195,6 +267,8 @@ pub(super) fn tell_apart(rows: &[RowRange], evidence: &HashMap<u64, Evidence>) -
         .map(|pair| (pair[0].0.at, pair[0].2, pair[1].2))
         .peekable();
     let mut joined = Joined((0..parts.len()).collect());
+    let evidence_of_rows = (0..rows.len()).map(evidence_of).collect::<Vec<_>>();
+    join_by_birth(&mut joined, rows, &placed, &evidence_of_rows);
 
     // The committed rows of each content by their start, each with the highest
     // end up to there, so that a search can stop.

@@ -1679,6 +1679,7 @@ mod tests {
                     content_fingerprint: ContentFingerprint::of(read),
                     tail_fingerprint: ContentFingerprint::of_tail(read).filter(|_| ends),
                     prefix_digest: None,
+                    born: None,
                 });
                 let beside = fs.recovered.as_ref().unwrap().files.len();
                 let cursor = &fs.cursors["/a.log"];

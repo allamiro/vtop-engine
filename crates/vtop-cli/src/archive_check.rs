@@ -1200,6 +1200,7 @@ mod tests {
             tail_fingerprint: below(end_byte).and_then(ContentFingerprint::of_tail),
             ctime: None,
             prefix_digest: digest(end_byte),
+            born: None,
         };
         let at = format!("2026-01-01T00:00:00.{n:09}+00:00");
         BatchRecord {

@@ -298,6 +298,26 @@ pub enum ProgressMarker {
             skip_serializing_if = "Option::is_none"
         )]
         prefix_digest: Option<PrefixDigest>,
+        /// When the file was made (its birth time), as the filesystem said it of
+        /// the open file that was read, written as `ctime` is. A filesystem gives
+        /// the inode number of a deleted file to the next one, and many files
+        /// begin with the same bytes: this tells the two apart where the hashes
+        /// of a row cannot. The same time is the same file. Another one alone is
+        /// no proof of another file: on overlayfs a file has a new one after its
+        /// first write.
+        ///
+        /// LEDGER ONLY: [`ProgressMarker::for_manifest`] clears it. Only the
+        /// marker of a read's end has it. `None` on a row written before the
+        /// field, on a filesystem that does not say (NFS, some FUSE mounts, ext4
+        /// with 128-byte inodes), and for a stored value that does not parse:
+        /// unknown, never a difference. Omitted when `None`, so such a marker
+        /// serializes as the code before it wrote it.
+        #[serde(
+            default,
+            deserialize_with = "plausible_ctime",
+            skip_serializing_if = "Option::is_none"
+        )]
+        born: Option<String>,
     },
     SyslogSpool {
         spool_id: String,
@@ -323,6 +343,13 @@ pub enum ProgressMarker {
             skip_serializing_if = "Option::is_none"
         )]
         content_fingerprint: Option<ContentFingerprint>,
+        /// See [`ProgressMarker::File`]'s field of the same name.
+        #[serde(
+            default,
+            deserialize_with = "plausible_ctime",
+            skip_serializing_if = "Option::is_none"
+        )]
+        born: Option<String>,
     },
 }
 
@@ -500,8 +527,9 @@ pub fn plausible_timestamp(text: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(text).is_ok()
 }
 
-/// A marker's stored ctime, or `None` when it is absent, not a string, or not
-/// a [`plausible_timestamp`] (#619), as for the fingerprints above.
+/// A marker's stored ctime or birth time, or `None` when it is absent, not a
+/// string, or not a [`plausible_timestamp`] (#619), as for the fingerprints
+/// above.
 fn plausible_ctime<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -706,7 +734,7 @@ impl ProgressMarker {
     }
 
     /// This marker as a manifest carries it: without the fields #578, #620
-    /// and #619 (`ctime`) added.
+    /// and #619 (`ctime`) added, and without `born`.
     ///
     /// A manifest is verified by decoding it and hashing the re-encoded
     /// struct, and serde drops fields a reader does not know. An older
@@ -723,12 +751,14 @@ impl ProgressMarker {
                 tail_fingerprint,
                 ctime,
                 prefix_digest,
+                born,
                 ..
             } => {
                 *content_fingerprint = None;
                 *tail_fingerprint = None;
                 *ctime = None;
                 *prefix_digest = None;
+                *born = None;
             }
             ProgressMarker::SyslogSpool {
                 file_size,
@@ -782,6 +812,27 @@ impl ProgressMarker {
     pub fn with_prefix_digest(mut self, digest: Option<PrefixDigest>) -> Self {
         if let ProgressMarker::File { prefix_digest, .. } = &mut self {
             *prefix_digest = digest;
+        }
+        self
+    }
+
+    /// When the file or spool of the marker was made, if its read recorded it.
+    pub fn born(&self) -> Option<&str> {
+        match self {
+            ProgressMarker::File { born, .. } | ProgressMarker::SyslogSpool { born, .. } => {
+                born.as_deref()
+            }
+            ProgressMarker::Kafka { .. } => None,
+        }
+    }
+
+    /// This marker of a file or spool that was made at `at`; a Kafka marker
+    /// unchanged.
+    pub fn with_born(mut self, at: Option<String>) -> Self {
+        if let ProgressMarker::File { born, .. } | ProgressMarker::SyslogSpool { born, .. } =
+            &mut self
+        {
+            *born = at;
         }
         self
     }
@@ -868,6 +919,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             }
         );
         let spool: ProgressMarker = serde_json::from_str(OLD_SPOOL_ROW).unwrap();
@@ -883,6 +935,7 @@ mod tests {
                 received_time_end: None,
                 file_size: None,
                 content_fingerprint: None,
+                born: None,
             }
         );
         // And a marker with nothing new to say is written exactly as before:
@@ -904,6 +957,7 @@ mod tests {
             received_time_end: None,
             file_size: Some(4),
             content_fingerprint: ContentFingerprint::of(b"abc\n"),
+            born: None,
         };
         let json = serde_json::to_string(&marker).unwrap();
         assert!(json.contains("content_fingerprint") && json.contains("file_size"));
@@ -1097,6 +1151,7 @@ mod tests {
                 .flatten(),
             ctime: None,
             prefix_digest: None,
+            born: None,
         }
     }
 
@@ -1122,6 +1177,7 @@ mod tests {
             received_time_end: Some("end".into()),
             file_size: Some(end),
             content_fingerprint: None,
+            born: None,
         }
     }
 

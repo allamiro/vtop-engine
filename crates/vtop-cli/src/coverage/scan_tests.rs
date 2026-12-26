@@ -89,6 +89,7 @@ fn file_marker(
             received_time_end: None,
             file_size: (!numbers.one_in(4)).then_some(size),
             content_fingerprint,
+            born: None,
         }
     } else {
         ProgressMarker::File {
@@ -102,6 +103,7 @@ fn file_marker(
             tail_fingerprint,
             ctime: None,
             prefix_digest: None,
+            born: None,
         }
     }
 }
@@ -438,6 +440,7 @@ fn window(id: &str, start: u64, minute: u32) -> BatchRecord {
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     let created_at = format!("2026-01-01T00:{minute:02}:00.000000000+00:00");
     BatchRecord {

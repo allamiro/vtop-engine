@@ -153,6 +153,7 @@ mod tests {
             tail_fingerprint: ContentFingerprint::of_tail(&text[..end]),
             ctime: None,
             prefix_digest: Some(chain.digest()),
+            born: None,
         }
     }
 

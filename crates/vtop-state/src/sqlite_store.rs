@@ -3756,6 +3756,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");
             store.save_batch_state(&rec).await.unwrap();
@@ -3859,6 +3860,7 @@ mod tests {
                     tail_fingerprint: None,
                     ctime: None,
                     prefix_digest: None,
+                    born: None,
                 };
                 rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");
                 store.save_batch_state(&rec).await.unwrap();

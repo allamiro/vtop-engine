@@ -2081,6 +2081,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         }
     }
 
@@ -2105,6 +2106,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         row(id, state, marker(start), marker(end))
     }
@@ -2222,6 +2224,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             row(id, Committed, marker(start), marker(start))
         };
@@ -3755,6 +3758,7 @@ mod tests {
                     received_time_end: None,
                     file_size: size,
                     content_fingerprint: content.clone(),
+                    born: None,
                 }
             } else {
                 ProgressMarker::File {
@@ -3768,6 +3772,7 @@ mod tests {
                     tail_fingerprint: None,
                     ctime: None,
                     prefix_digest: None,
+                    born: None,
                 }
             }
         };

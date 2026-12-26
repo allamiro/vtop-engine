@@ -211,6 +211,7 @@ async fn a_failed_batch_is_found_by_state_source_and_time() {
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     let spool = |start_byte, end_byte| ProgressMarker::SyslogSpool {
         spool_id: "s".into(),
@@ -222,6 +223,7 @@ async fn a_failed_batch_is_found_by_state_source_and_time() {
         received_time_end: None,
         file_size: None,
         content_fingerprint: None,
+        born: None,
     };
     // A batch of several reads: the end marker has the last read's start.
     for (id, name, start, end, begun) in [

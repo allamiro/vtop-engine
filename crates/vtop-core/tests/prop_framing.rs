@@ -34,6 +34,7 @@ fn marker() -> ProgressMarker {
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     }
 }
 

@@ -32,6 +32,7 @@ fn legacy() -> Value {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             },
             object_uri: "s3://archive/object".into(),
             object_size: 4,

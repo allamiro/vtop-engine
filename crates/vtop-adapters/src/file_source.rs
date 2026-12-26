@@ -4131,6 +4131,7 @@ impl FileSource {
                 .map(|tail| tail.fingerprint.clone()),
             ctime: id.ctime.map(|at| at.to_rfc3339()),
             prefix_digest: None,
+            born: None,
         }
     }
 
@@ -4153,6 +4154,7 @@ impl FileSource {
             end,
             verbatim,
             identity,
+            born,
             discontinuity,
             descriptor,
             start_tail,
@@ -4268,7 +4270,8 @@ impl FileSource {
                 end,
                 identity.pages.tail().as_ref(),
             )
-            .with_prefix_digest(prefix_digest),
+            .with_prefix_digest(prefix_digest)
+            .with_born(born),
             records,
             first_timestamp: None,
             last_timestamp: None,
@@ -4944,7 +4947,8 @@ impl FileSource {
         if data.is_empty() || (data.len() as u64) < len {
             return Ok(None);
         }
-        let mut identity = Self::identity_of(&file.metadata().await?);
+        let md = file.metadata().await?;
+        let (mut identity, born) = (Self::identity_of(&md), continuity::born_beside(&file, &md));
         let end = from + len;
         let records = vec![data];
         let tail = continuity::Tail::at(end, tail_of_read(&below, &records, false));
@@ -4959,6 +4963,7 @@ impl FileSource {
                 at_end: end >= identity.file_size,
                 verbatim: true,
                 identity,
+                born,
                 discontinuity: None,
                 descriptor: None,
                 start_tail: continuity::Tail::at(from, ContentFingerprint::of_tail(&below)),
@@ -4984,7 +4989,8 @@ impl FileSource {
                 slice.start,
                 slice.end,
                 slice.identity.pages.tail().as_ref(),
-            ),
+            )
+            .with_born(slice.born),
             records: slice.records,
             first_timestamp: None,
             last_timestamp: None,
@@ -5323,6 +5329,7 @@ impl FileSource {
             tail_fingerprint: at.tail,
             ctime: None,
             prefix_digest: prefix,
+            born: None,
         };
         self.resumed.insert(path.to_string(), marker);
     }
@@ -6444,7 +6451,8 @@ impl FileSource {
             } else {
                 vec![data]
             };
-            let identity = Self::identity_of(&file.metadata().await?);
+            let md = file.metadata().await?;
+            let identity = Self::identity_of(&md);
             // A whole file is one record: it cannot stop inside a file, so a
             // recorded window of it is not rebuilt as cut (#626).
             let cut = match cut {
@@ -6461,6 +6469,7 @@ impl FileSource {
                 at_end: end >= identity.file_size,
                 verbatim: true,
                 identity,
+                born: continuity::born_beside(&file, &md),
                 discontinuity,
                 descriptor: None,
                 start_tail: None,
@@ -6557,7 +6566,9 @@ impl FileSource {
         }
         // fstat on the descriptor we READ from — the same file even if the
         // path was rotated away mid-read (#65).
-        let identity = Self::identity_of(&reader.get_ref().get_ref().metadata().await?);
+        let file = reader.get_ref().get_ref();
+        let md = file.metadata().await?;
+        let identity = Self::identity_of(&md);
         if let (CutOutcome::None, Some(c)) = (&cut_outcome, cut) {
             if pos == c {
                 cut_outcome = CutOutcome::Reached(c);
@@ -6571,6 +6582,7 @@ impl FileSource {
             at_end: no_more_lines || pos >= identity.file_size,
             verbatim: false,
             identity,
+            born: continuity::born_beside(file, &md),
             discontinuity,
             descriptor: None,
             start_tail: None,
@@ -7043,6 +7055,8 @@ struct SliceRead {
     verbatim: bool,
     /// The identity the read observed, from the open descriptor.
     identity: FileIdentity,
+    /// When the file was made, as its markers record it.
+    born: Option<String>,
     /// Set when the read position could not be applied to the file found at
     /// the path, and the read restarted at byte 0.
     discontinuity: Option<Discontinuity>,
@@ -9970,6 +9984,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         assert_eq!(
             fs.committed_through(&replacement),
@@ -10010,6 +10025,7 @@ mod tests {
             tail_fingerprint: tail,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         let whole = fp(&bytes);
@@ -10134,6 +10150,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         fs.seed_committed_from(&path, 40, Some(inode), Some(100), content, None);
@@ -10330,6 +10347,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
+            born: None,
         };
         let range = ReplayRange {
             start: marker(0, 0),
@@ -10561,6 +10579,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         fs.commit_progress(&marker).await.unwrap();
         assert!(
@@ -11620,6 +11639,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         std::fs::write(&path, "z\n").unwrap();
         let err = fs
@@ -11959,6 +11979,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         fs.commit_progress(&recovered).await.unwrap();
 
@@ -12002,6 +12023,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         fs.commit_progress(&recovered).await.unwrap();
 
@@ -12091,6 +12113,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         // Nothing replayed or read yet: no identity, so nothing to report for a
@@ -12355,6 +12378,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             fs.commit_progress(&recovered).await.unwrap();
             std::fs::OpenOptions::new()
@@ -12415,6 +12439,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             fs.commit_progress(&recovered).await.unwrap();
 
@@ -13603,6 +13628,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             fs.keep_for_range(&marker(0), &marker(4), given_up);
             read_and_commit(&mut fs, &path).await;
@@ -17547,6 +17573,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let range = ReplayRange {
             start: marker(0),
@@ -17899,6 +17926,7 @@ mod tests {
                 ctime: None,
                 pages: continuity::Pages::default(),
             },
+            born: None,
             discontinuity: None,
             start_tail: None,
             descriptor: None,
@@ -18010,6 +18038,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: page,
             tail_fingerprint: ContentFingerprint::of_tail(b"one\ntwo\n"),
+            born: None,
         };
         assert!(fs.replay_rotated(&marker).unwrap());
         assert_eq!(fs.rotated.len(), 2, "the other file's record is left alone");
@@ -18635,6 +18664,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
+            born: None,
         };
         fs.commit_progress(&marker).await.unwrap();
         let seen = fs.cursors[&path].seen.as_ref().unwrap();
@@ -19070,6 +19100,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
+            born: None,
         }
     }
 

@@ -10502,6 +10502,7 @@ mod tests {
                 received_time_end: hi.map(str::to_owned),
                 file_size: Some(300),
                 content_fingerprint: None,
+                born: None,
             }
         };
         let read = |start: u64, end: u64, lo: Option<&str>, hi: Option<&str>| ReadResult {
@@ -10737,6 +10738,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         assert_eq!(buffer_key(&file, &fm).1, "/a.log");
     }
@@ -10965,6 +10967,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let read = ReadResult {
             records: vec![b"one".to_vec()],
@@ -11031,6 +11034,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             ReadResult {
                 records: vec![line.to_vec()],
@@ -13075,6 +13079,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         for round in 0..200u64 {
             let task = tokio::spawn(async move {
@@ -14123,6 +14128,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let row = |id: &str, state: BatchState, object: &str, digest: &str| {
             let mut r = vtop_state::test_battery::sample_record(id);
@@ -18254,6 +18260,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             row.progress_start = marker(0);
             row.progress_end = marker(7);
@@ -18767,6 +18774,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let inodes = |plan: &RewindPlan| -> Vec<Option<u64>> {
             plan.markers().iter().map(marker_inode).collect()
@@ -18803,6 +18811,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let kafka = |partition: i32, start: i64| ProgressMarker::Kafka {
             topic: "t".into(),
@@ -18866,6 +18875,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, 100));
@@ -18903,6 +18913,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file("/a", 1, 100, 150));
@@ -18964,6 +18975,7 @@ mod tests {
             received_time_end: None,
             file_size: None,
             content_fingerprint: None,
+            born: None,
         };
         // Pending range with an inode, VERIFIED range from a legacy marker.
         let mut plan = RewindPlan::default();
@@ -19002,6 +19014,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let spool = |start: u64, content: Option<ContentFingerprint>| ProgressMarker::SyslogSpool {
             spool_id: "s".into(),
@@ -19013,6 +19026,7 @@ mod tests {
             received_time_end: None,
             file_size: Some(8_192),
             content_fingerprint: content,
+            born: None,
         };
         for marker in [file, spool] {
             let mut plan = RewindPlan::default();
@@ -19057,6 +19071,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, ContentFingerprint::of(&text[..100])));
@@ -19103,6 +19118,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, page(b'A')));
@@ -19799,6 +19815,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let limits = BatchLimits::default();
         let src = DiscoveredSource {
@@ -20987,6 +21004,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
         let mut plan = RewindPlan::default();
         plan.hold(&file(1, 0, page(b'A')));
@@ -22115,6 +22133,7 @@ mod tests {
                     prefix_digest: None,
                     content_fingerprint: None,
                     tail_fingerprint: None,
+                    born: None,
                 },
                 _ => ProgressMarker::SyslogSpool {
                     spool_id: "s".into(),
@@ -22126,6 +22145,7 @@ mod tests {
                     received_time_end: None,
                     file_size: None,
                     content_fingerprint: None,
+                    born: None,
                 },
             }
         }
@@ -22650,6 +22670,7 @@ mod tests {
                     prefix_digest: None,
                     content_fingerprint: content,
                     tail_fingerprint: None,
+                    born: None,
                 }
             };
         // The same marker, read again from `start`.
@@ -22794,6 +22815,7 @@ mod tests {
             received_time_end: None,
             file_size: None,
             content_fingerprint: None,
+            born: None,
         };
         assert_eq!(
             rewinds(&spool("/spool", 0), &spool("/spool", 14)),
@@ -23317,6 +23339,7 @@ mod tests {
                 prefix_digest: None,
                 content_fingerprint,
                 tail_fingerprint: None,
+                born: None,
             },
             other => panic!("not a file marker: {other:?}"),
         };

@@ -473,6 +473,44 @@ pub(super) enum Settled {
     Unknown(std::io::Error),
 }
 
+/// A committed row over a range that failed before it, as [`by_pages`] judges it.
+struct Later<'a> {
+    id: &'a str,
+    of: (i128, i128),
+    /// Whether the two files were made at the same time, if both rows say when.
+    same_birth: Option<bool>,
+    /// The first pages are of one length, and the same. False when one was
+    /// shorter: nobody knows then.
+    same_start: bool,
+    /// The two end at the same byte, after the same page.
+    same_end: bool,
+}
+
+/// The row that shows by its pages that `range` is archived: it is of the same
+/// range and has the same page below the end, or `rows` with the same first page
+/// hold all of the range together, and it is one that has the same page below the
+/// same end. `no_end`: the rows of a spool do not record that page.
+fn by_pages<'a, 'r: 'a>(
+    rows: impl Iterator<Item = &'a Later<'r>>,
+    range: (i128, i128),
+    no_end: bool,
+) -> Option<&'r str> {
+    let mut missing = vec![range];
+    let mut last = None;
+    for row in rows {
+        if row.of == range && row.same_end {
+            return Some(row.id);
+        }
+        if row.same_start {
+            missing = without(&missing, row.of);
+            if row.same_end || no_end {
+                last = Some(row.id);
+            }
+        }
+    }
+    last.filter(|_| missing.is_empty())
+}
+
 /// Why a row's range is taken for archived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Proof {
@@ -705,20 +743,18 @@ impl Engine {
     /// Whether the ledger alone shows that `rec`'s range is archived. The file
     /// may be gone or be another one by now, and most ranges that failed were
     /// read again long before. Committed rows of its inode that were written
-    /// after it show it
-    /// - when they prove to be of the same bytes ([`Evidence::same_bytes`]) and
-    ///   together hold all of the range, or
-    /// - without proof, when one has the same range, not another first page, and
-    ///   the same page below its end; or when together they hold all of the
-    ///   range, each with the same first page, and one has the same page below
-    ///   the same end. A spool's rows do not record that page.
+    /// after it show it when they prove to be of the same bytes
+    /// ([`Evidence::same_bytes`]) and together hold all of the range, or when
+    /// their files were made at the same time as this one and their pages say it
+    /// ([`by_pages`]). A row that is of other bytes shows nothing.
     ///
-    /// A row that is of other bytes shows nothing. The second is no proof: a new
-    /// file with the inode of a deleted one can have its two pages, and other
-    /// bytes in between, and a range that was read again without the bytes below
-    /// it has no digest that would tell. The ctime does not help there: it is as
-    /// much later in a file that was only appended to. Taken for archived all the
-    /// same, because nearly always it is, and the row is marked.
+    /// Where a row does not say when its file was made, the pages alone are no
+    /// proof: a new file with the inode of a deleted one can have its two pages,
+    /// and other bytes in between, and a range that was read again without the
+    /// bytes below it has no digest that would tell. The ctime does not help
+    /// there: it is as much later in a file that was only appended to. The range
+    /// is taken for archived all the same, because nearly always it is, and the
+    /// row is marked.
     async fn archived_since(&self, rec: &BatchRecord) -> Result<Option<Proof>, VtopError> {
         let (start, end) = (&rec.progress_start, &rec.progress_end);
         let (ProgressMarker::File {
@@ -746,23 +782,22 @@ impl Engine {
             .committed_over(rec.source_type.clone(), path, *inode, *start_byte..to)
             .await?;
         let tail = end.tail_fingerprint();
-        // What no row holds: of those that prove to be of the same bytes, and of
-        // those that have the same first page.
-        let (mut not_shown, mut missing) = (vec![range], vec![range]);
-        let mut same_end = tail.is_none().then(String::new);
-        let mut same_range = None;
+        // What no row holds that proves to be of the same bytes.
+        let mut not_shown = vec![range];
+        let mut later = Vec::new();
         for row in &committed.over {
+            if (&row.created_at, &row.batch_id) <= (&rec.created_at, &rec.batch_id) {
+                continue;
+            }
             let of = (
                 start_position(&row.progress_start),
                 end_position(&row.progress_end),
             );
-            if (&row.created_at, &row.batch_id) <= (&rec.created_at, &rec.batch_id) {
-                continue;
-            }
             let unsigned = |at: i128| u64::try_from(at).unwrap_or_default();
-            let same = Evidence::of(row, unsigned(of.0), unsigned(of.1))
-                .and_then(|row| failed.same_bytes(&row));
-            match same {
+            let Some(evidence) = Evidence::of(row, unsigned(of.0), unsigned(of.1)) else {
+                continue;
+            };
+            match failed.same_bytes(&evidence) {
                 Some(false) => continue,
                 Some(true) => not_shown = without(&not_shown, of),
                 None => {}
@@ -770,25 +805,24 @@ impl Engine {
             let pages = end
                 .content_fingerprint()
                 .zip(row.progress_end.content_fingerprint());
-            // Unknown when one was shorter.
-            let same_start = pages.and_then(|(then, now)| now.same_content(then));
-            let ends_the_same =
-                of.1 == range.1 && tail.is_some() && row.progress_end.tail_fingerprint() == tail;
-            if of == range && ends_the_same {
-                same_range = Some(row.batch_id.clone());
-            }
-            if same_start == Some(true) {
-                missing = without(&missing, of);
-                if ends_the_same || same_end.as_ref().is_some_and(String::is_empty) {
-                    same_end = Some(row.batch_id.clone());
-                }
-            }
+            later.push(Later {
+                id: &row.batch_id,
+                of,
+                same_birth: failed.same_birth(&evidence),
+                same_start: pages.and_then(|(then, now)| now.same_content(then)) == Some(true),
+                same_end: of.1 == range.1
+                    && tail.is_some()
+                    && row.progress_end.tail_fingerprint() == tail,
+            });
         }
-        if not_shown.is_empty() {
+        let is_spool = tail.is_none();
+        let of_one_file = later.iter().filter(|row| row.same_birth == Some(true));
+        if not_shown.is_empty() || by_pages(of_one_file, range, is_spool).is_some() {
             return Ok(Some(Proof::Shown));
         }
-        let together = same_end.filter(|_| missing.is_empty());
-        Ok(same_range.or(together).map(Proof::Pages))
+        let maybe = later.iter().filter(|row| row.same_birth != Some(false));
+        let by = by_pages(maybe, range, is_spool);
+        Ok(by.map(|by| Proof::Pages(by.to_owned())))
     }
 
     /// Recovery: `rec`'s source is committed past it. Retired when committed

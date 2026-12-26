@@ -76,6 +76,7 @@ fn builder(batch: &str) -> ManifestBuilder {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         },
         object_uri: format!("file:///archive/{batch}.raw"),
         object_size: 30,

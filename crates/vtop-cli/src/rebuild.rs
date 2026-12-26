@@ -672,6 +672,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
+            born: None,
         }
     }
 
@@ -758,6 +759,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: vtop_core::types::ContentFingerprint::of(bytes),
+            born: None,
         };
         let mut windows = RecordedWindows::default();
         let mut w = window(0, 10);
@@ -787,6 +789,7 @@ mod tests {
                 prefix_digest: None,
                 content_fingerprint: None,
                 tail_fingerprint: None,
+                born: None,
             };
             windows.remember(w);
         }

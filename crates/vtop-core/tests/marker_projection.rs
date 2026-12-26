@@ -59,6 +59,7 @@ fn every_variant() -> Vec<(&'static str, ProgressMarker)> {
             tail_fingerprint: fingerprint(b"page below the end"),
             ctime: Some("2026-11-14T11:15:07.000000123+00:00".into()),
             prefix_digest: Some(prefix_digest(b"every byte below the end")),
+            born: None,
         },
         ProgressMarker::SyslogSpool {
             spool_id: "edge-1".into(),
@@ -70,6 +71,7 @@ fn every_variant() -> Vec<(&'static str, ProgressMarker)> {
             received_time_end: Some("2026-11-14T11:05:00.000000002+00:00".into()),
             file_size: Some(4096),
             content_fingerprint: fingerprint(b"spool head"),
+            born: None,
         },
         ProgressMarker::Kafka {
             topic: "events".into(),

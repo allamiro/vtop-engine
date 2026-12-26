@@ -73,6 +73,8 @@ pub(crate) struct Evidence {
     marks: [Option<Mark>; 4],
     /// The [`hash128`] of the object's digest.
     object: Option<u128>,
+    /// The [`hash128`] of when the file was made.
+    born: Option<u128>,
 }
 
 impl Evidence {
@@ -106,7 +108,20 @@ impl Evidence {
             ],
             object: crate::rebuild::recorded_digest(record.object_sha256.as_deref())
                 .map(|digest| hash128(&digest)),
+            born: marker.born().map(hash128),
         })
+    }
+
+    pub(crate) fn born(&self) -> Option<u128> {
+        self.born
+    }
+
+    /// Whether the two rows are of files that were made at the same time, so of
+    /// one file: they have the same inode number. Its bytes can have been
+    /// written over in between. `Some(false)` is no proof of two files
+    /// ([`ProgressMarker::File`]'s `born`), and `None` when a row does not say.
+    pub(crate) fn same_birth(&self, other: &Self) -> Option<bool> {
+        self.born.zip(other.born).map(|(one, other)| one == other)
     }
 
     pub(crate) fn marks(&self) -> impl Iterator<Item = &Mark> {

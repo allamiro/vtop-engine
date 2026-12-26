@@ -60,6 +60,7 @@ impl Ledger {
                     chain.update(&bytes[..end]);
                     chain.digest()
                 }),
+                born: None,
             },
             Kind::Spool => ProgressMarker::SyslogSpool {
                 spool_id: "a".into(),
@@ -71,6 +72,7 @@ impl Ledger {
                 received_time_end: None,
                 file_size: Some(bytes.len() as u64),
                 content_fingerprint: page.clone(),
+                born: None,
             },
         };
         let (start, end) = (marker(from), marker(to));
