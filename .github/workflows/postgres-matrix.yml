@@ -231,6 +231,19 @@ jobs:
             --test renamed_unlisted 2>&1 | tee renamed.log
           grep -q 'test result: ok. 10 passed' renamed.log
           ! grep -q 'not set; skipping' renamed.log
+      # Before a file is deleted, the ledger is asked for the batches it had
+      # under other names. The same generated histories as on SQLite.
+      - name: The batches of a renamed file on PostgreSQL
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres --lib -- --exact \
+            archive_check::tests::histories::the_answers_are_those_of_every_row_on_postgres \
+            archive_check::tests::histories::so_they_are_when_rows_have_the_same_time_on_postgres \
+            archive_check::tests::bounds::no_row_of_one_instant_is_passed_over_on_postgres \
+            archive_check::tests::bounds::a_row_pruned_while_it_is_looked_for_leaves_no_answer_on_postgres \
+            2>&1 | tee archive.log
+          grep -q 'test result: ok. 4 passed' archive.log
+          ! grep -q 'not set; skipping' archive.log
       # What the client's TLS offers and what a server makes of it. sqlx
       # exposes no TLS state, so these read the handshake off the wire. First
       # with no database: rustls servers on loopback with the hybrid group,
