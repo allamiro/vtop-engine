@@ -21,6 +21,7 @@ use vtop_core::secret_file::{self, Override, SecretFile, SecretFileKind, SecretP
 use vtop_observe::audit::{
     self as audit, Action, Actor, AuditEvent, Outcome, ReadRecord, Sink, Stage, Target, LOG_ENV,
 };
+use vtop_observe::one_line::OneLine;
 use vtop_state::{AuditInsert, StateStore};
 
 /// Open the audit file `VTOP_AUDIT_LOG` names, if any. A set but unwritable
@@ -711,8 +712,12 @@ pub fn print_records(args: &ListArgs, lines: &[String], json: bool, out: &mut dy
     }
     for (line, event, why) in matched.into_iter().skip(skip) {
         if let Some(why) = why {
-            eprintln!("warning: {why}; printed as stored");
-            let _ = writeln!(out, "{line}");
+            eprintln!("warning: {}; printed as stored", OneLine(why));
+            let _ = if json {
+                writeln!(out, "{line}")
+            } else {
+                writeln!(out, "{}", OneLine(line))
+            };
             continue;
         }
         let Some(event) = event else { continue };
@@ -724,8 +729,7 @@ pub fn print_records(args: &ListArgs, lines: &[String], json: bool, out: &mut dy
                 Some(id) => format!("{}:{id}", event.target.kind),
                 None => event.target.kind.clone(),
             };
-            let _ = writeln!(
-                out,
+            let row = format!(
                 "{:<24} {:<24} {:<9} {:<8} {:<32} {:<24} {}{}",
                 event.time,
                 event.action.as_str(),
@@ -743,6 +747,8 @@ pub fn print_records(args: &ListArgs, lines: &[String], json: bool, out: &mut dy
                     .map(|r| format!("  ({r})"))
                     .unwrap_or_default()
             );
+            // Names and reasons come from outside: one row a record.
+            let _ = writeln!(out, "{}", OneLine(row));
         }
     }
 }
@@ -784,6 +790,56 @@ mod tests {
         let mut out = Vec::new();
         print_records(args, &fixture(), json, &mut out);
         String::from_utf8(out).unwrap()
+    }
+
+    /// A record keeps a name or a reason as it was. In the table, a line
+    /// break in one does not make a second row.
+    #[test]
+    fn a_line_break_in_a_record_is_no_row_of_the_table() {
+        let mut event = AuditEvent::new(
+            Action::ClusterPropose,
+            Stage::Client,
+            Actor::local(),
+            Target::new("file", Some("a\nTARGET".to_owned())),
+            Outcome::Failure,
+        )
+        .reason("read \u{1b}[2Ka\nREASON");
+        event.actor.name = Some("eve\nNAME".to_owned());
+        event.actor.sudo_user = Some("eve\nSUDO".to_owned());
+        let line = event.to_json();
+        let printed = |json: bool| {
+            let mut out = Vec::new();
+            print_records(&args(&[]), std::slice::from_ref(&line), json, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let table = printed(false);
+        assert_eq!(table.lines().count(), 2, "{table}");
+        for escaped in [
+            "a\\nTARGET",
+            "eve\\nNAME",
+            "eve\\nSUDO",
+            "\\u{1b}[2Ka\\nREASON",
+        ] {
+            assert!(table.contains(escaped), "{escaped}: {table}");
+        }
+        assert_eq!(printed(true), format!("{line}\n"), "as stored");
+    }
+
+    /// The same for a record of a version this build cannot read, which is
+    /// printed as it is stored.
+    #[test]
+    fn an_unreadable_record_is_one_row_of_the_table() {
+        let line = "{\"audit_version\": 2,\n\"reason\": \"a\u{2028}b\"}".to_owned();
+        let printed = |json: bool| {
+            let mut out = Vec::new();
+            print_records(&args(&[]), std::slice::from_ref(&line), json, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        let table = printed(false);
+        let row = r#"{"audit_version": 2,\n"reason": "a\u{2028}b"}"#;
+        assert_eq!(table.lines().nth(1), Some(row), "{table}");
+        assert_eq!(table.lines().count(), 2, "{table}");
+        assert_eq!(printed(true), format!("{line}\n"), "as stored");
     }
 
     /// Review of #767: a crash inside a multibyte character leaves a

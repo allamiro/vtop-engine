@@ -12,7 +12,7 @@ until the reader goes on ([VtopEngineNotCycling](runbooks.md#vtopenginenotcyclin
 
 | Setting | Effect |
 |---|---|
-| `VTOP_LOG_FORMAT=json`, or `--json` | One JSON object per line, for a log pipeline. Otherwise human-readable text. |
+| `VTOP_LOG_FORMAT=json`, or `--json` | One JSON object per line, for a log pipeline. Otherwise human-readable text, also one line each: a control character in a value, such as a line break in a file name, is written as `\n` or `\u{1b}`. |
 | `RUST_LOG` | The log filter. Wins over `--log-level`, which wins over `engine.log_level` (default `INFO`). |
 
 Each step of a batch logs an event with its `batch_id`: `format_detected`,
