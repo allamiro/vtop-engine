@@ -911,6 +911,38 @@ fn a_panic_ends_the_pass_and_not_the_shortening() {
     goes_on(&bare, &before);
 }
 
+/// A pass can fail because the disk is full, and stderr can be a file on the same
+/// disk, or a pipe that nobody reads. The producers are back in memory before the
+/// line about it, and passes can go on whatever becomes of that line.
+#[test]
+fn the_producers_are_back_before_the_line_about_a_failed_pass() {
+    use std::sync::atomic::AtomicBool;
+    let test = "shorten::tests::the_producers_are_back_before_the_line_about_a_failed_pass";
+    if crate::without_stderr::child(test, "".as_ref()).is_none() {
+        return;
+    }
+    let disk = planted();
+    let bare = Bare::new(journal(&disk, 24), log(&disk, SegmentFormat::V1));
+    let before = held(&*bare);
+    let fails = AtomicBool::new(false);
+    let replica = meddled(&bare, FINISH, |bare: &Bare| {
+        let journal = &mut bare.0.lock().unwrap().0;
+        assert!(journal.leaving().count() > 0);
+        journal.spoil_the_shorter();
+        fails.store(true, Ordering::SeqCst);
+    });
+    let went = crate::without_stderr::while_its_line_waits(
+        || shorten(&Arc::downgrade(&replica)),
+        || {
+            fails.load(Ordering::SeqCst)
+                && bare.held(|held| held.journal.plan.run.is_none())
+                && held(&*bare) == before
+        },
+    );
+    assert_eq!(went, 0);
+    goes_on(&bare, &before);
+}
+
 /// Make a cut of the log to one record fail so that the range is left without a
 /// tail. `cut` tries it, and says whether it failed and whether the log is
 /// closed now.

@@ -3027,9 +3027,9 @@ mod tests {
         assert!(!repaired.is_broken());
     }
 
-    /// The mark is written whatever becomes of the line about it. The process
-    /// used to panic at that line, before the mark, and a restart then took the
-    /// history for whole.
+    /// The mark is written before the line about it, and whatever becomes of
+    /// that line. The process used to panic at the line, before the mark, and a
+    /// restart then took the history for whole.
     #[test]
     fn a_break_mark_is_on_disk_when_its_line_cannot_be_written() {
         let name = ReplicaName {
@@ -3041,9 +3041,13 @@ mod tests {
         let test = "fencing_epochs::tests::a_break_mark_is_on_disk_when_its_line_cannot_be_written";
         if let Some(path) = crate::without_stderr::child(test, dir.path().as_os_str()) {
             let journal = FencingEpochJournal::open(Path::new(&path).join("fencing-epochs"));
+            let mark = journal.unwrap().break_marker();
             let health = EpochHistoryHealth::new();
-            health.attach(journal.unwrap().break_marker(), &name);
-            health.mark(&name, "a test", None);
+            health.attach(mark.clone(), &name);
+            crate::without_stderr::while_its_line_waits(
+                || health.mark(&name, "a test", None),
+                || mark.read().unwrap().is_some(),
+            );
             assert!(health.mark_is_durable());
             return;
         }
