@@ -27,7 +27,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use vtop_broker::committed_floor::CommittedFloorFile;
-use vtop_broker::fencing_epochs::{canonicalize_lineage, EpochStart, FencingEpochJournal};
+use vtop_broker::fencing_epochs::{
+    canonicalize_lineage, EpochStart, FencingEpochJournal, KnownEpochs,
+};
 use vtop_broker::replication::{
     ClusterCommittedOffset, InProcessFollower, LeaderLineage, LeaderSegmentTransferHandler,
     ReplicaPeerHandler,
@@ -1414,4 +1416,35 @@ fn an_idle_leader_writes_its_history_once_there_is_room_and_serves_no_repair_bef
     repairs
         .list_sealed_segments(FOLLOWER, &range(), NEW)
         .expect("a leader whose history is written serves a repair");
+}
+
+/// A history that waits for the disk may lack the newest epoch. In both roles
+/// a replica says that it cannot tell the highest one, until it is written.
+#[test]
+fn a_replica_that_owes_a_journal_write_cannot_tell_its_highest_epoch() {
+    let written = KnownEpochs {
+        epoch_starts: starts(&[(OLD, 0), (NEW, 5)]),
+        highest_epoch: Some(NEW),
+    };
+    let full = || {
+        let disk = Disk::holding(&leader_fixture());
+        disk.fill();
+        disk
+    };
+
+    let disk = full();
+    let node = reopen(&disk, "follower");
+    node.adopt_fencing_epoch(NEW);
+    assert!(node.epoch_history_write_pending());
+    assert_eq!(node.known_epochs(), KnownEpochs::default(), "follower");
+    disk.give_space();
+    until_written("follower", || node.known_epochs() != written);
+
+    let disk = full();
+    let broker = open_leader(&disk.env(), &MetaFencingEpoch::new(OLD)).expect("the node starts");
+    broker.adopt_fencing_epoch(NEW);
+    assert!(broker.epoch_history_write_pending());
+    assert_eq!(broker.known_epochs(), KnownEpochs::default(), "leader");
+    disk.give_space();
+    until_written("leader", || broker.known_epochs() != written);
 }
