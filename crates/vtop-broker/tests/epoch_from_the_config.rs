@@ -22,6 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
+use vtop_broker::lease_term::{LeaseStanding, LeaseTerm};
 use vtop_broker::replication::{ClusterCommittedOffset, InProcessFollower};
 use vtop_broker::{LocalBroker, MetaFencingEpoch, ProducerEpochJournal};
 use vtop_log::env::{Env, OpenMode};
@@ -438,6 +439,7 @@ fn with_a_lease_the_configured_epoch_waits_for_its_grant() {
         assert_eq!(node.epoch_starts(), old, "no grant yet ({context})");
         node.adopt(EPOCH + 1);
         meta.observe_holder(EPOCH + 1, LEADER);
+        meta.observe_term(EPOCH + 1, LeaseTerm::NeverLapses);
         meta.set(EPOCH + 1);
         if leads {
             let filed = starts([(EPOCH, 0), (EPOCH + 1, HELD)]);
@@ -447,6 +449,24 @@ fn with_a_lease_the_configured_epoch_waits_for_its_grant() {
         drop(node);
         is_filed_right(&sim, &env, HELD + 1, context);
     });
+}
+
+/// A leader that is built again at an epoch that runs files it at the start.
+/// How long it runs is not asked for here: a renewal that is late, or has not
+/// come yet, changes nothing about who owns the records that follow.
+#[test]
+fn a_granted_epoch_is_filed_at_the_start_without_a_renewal() {
+    for v2 in [false, true] {
+        let sim = ran_at_the_first_epoch(v2, true);
+        let env = sim.env(SEED);
+        let meta = MetaFencingEpoch::new_inactive(EPOCH + 1);
+        meta.observe_holder(EPOCH + 1, LEADER);
+        meta.set(EPOCH + 1);
+        assert_eq!(meta.standing(EPOCH + 1), LeaseStanding::NotKnownYet);
+        let node = Node::start_with(&env, v2, true, EPOCH + 1, meta);
+        let filed = starts([(EPOCH, 0), (EPOCH + 1, HELD)]);
+        assert_eq!(node.epoch_starts(), filed, "v2: {v2}");
+    }
 }
 
 /// A history that is marked broken stays as it is. It has a hole, and an entry

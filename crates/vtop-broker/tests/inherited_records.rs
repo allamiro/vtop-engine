@@ -32,6 +32,7 @@ use vtop_broker::committed_floor::CommittedFloorFile;
 use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
 use vtop_broker::group_commit::GroupCommitConfig;
 use vtop_broker::inherited::{FencedHistory, InheritedNews, Rival, INHERITED_WAIT_REPORT_EVERY};
+use vtop_broker::lease_term::{LeaseClock, LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::replication::{
     ClusterCommittedOffset, FlowControlConfig, InProcessFollower, LeaderLineage,
     NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler, ReplicaPeerServer,
@@ -145,12 +146,12 @@ struct Node {
 }
 
 impl Node {
-    fn new(index: usize, v2: bool) -> Self {
+    fn new(index: usize, v2: bool, clock: LeaseClock) -> Self {
         Self {
             index,
             dir: tempfile::tempdir().unwrap(),
             v2,
-            meta: MetaFencingEpoch::new_inactive(0),
+            meta: MetaFencingEpoch::new_inactive(0).on_clock(clock),
         }
     }
 
@@ -261,7 +262,9 @@ fn promote_v1(broker: &LocalBroker, epoch: u64, boundary: u64, rivals: &[Rival])
     broker.adopt_fencing_epoch(epoch);
     broker.begin_tenure(epoch, rivals);
     broker.offer_boundary(boundary);
-    broker.meta_fencing_epoch().set(epoch);
+    let view = broker.meta_fencing_epoch();
+    view.observe_term(epoch, LeaseTerm::NeverLapses);
+    view.set(epoch);
     broker.announce_mark();
 }
 
@@ -270,7 +273,9 @@ fn promote_v2(broker: &LocalBroker, epoch: u64, rivals: &[Rival]) {
     broker.set_boundary_pending(true);
     broker.adopt_fencing_epoch(epoch);
     broker.begin_tenure(epoch, rivals);
-    broker.meta_fencing_epoch().set(epoch);
+    let view = broker.meta_fencing_epoch();
+    view.observe_term(epoch, LeaseTerm::NeverLapses);
+    view.set(epoch);
 }
 
 type AfterRound = Box<dyn Fn() + Send>;
@@ -398,7 +403,13 @@ impl Leader {
 
 impl Cluster {
     fn new(v2: bool) -> Self {
-        let nodes: Vec<Node> = (0..3).map(|index| Node::new(index, v2)).collect();
+        Self::on_clock(v2, LeaseClock::default())
+    }
+
+    fn on_clock(v2: bool, clock: LeaseClock) -> Self {
+        let nodes: Vec<Node> = (0..3)
+            .map(|index| Node::new(index, v2, clock.clone()))
+            .collect();
         let followers = nodes.iter().map(|node| Some(node.follower())).collect();
         Self {
             v2,
@@ -713,6 +724,58 @@ fn v1_a_suspended_leader_publishes_no_boundary() {
     assert_eq!(leader.mark(), before, "published without a lease");
     assert!(leader.broker.inherited_unproven());
     leader.broker.meta_fencing_epoch().set(3);
+    leader.broker.tend_inherited(Instant::now());
+    assert_eq!(leader.mark(), at);
+}
+
+/// Safety, for a leader whose lease was not renewed in time: it shows no
+/// boundary, and it does not forget what it waits for. It goes on at the same
+/// epoch after the renewal, and the rival is still there then.
+#[test]
+fn v1_a_leader_past_its_deadline_publishes_no_boundary_and_still_waits() {
+    let start = Moment::now();
+    let late = Arc::new(AtomicBool::new(false));
+    let after = move |seconds: u64| Moment {
+        monotonic: start.monotonic + Duration::from_secs(seconds),
+        wall_ms: start.wall_ms + seconds as i64 * 1_000,
+    };
+    let is_late = Arc::clone(&late);
+    let clock = LeaseClock::from_fn(move || {
+        after(if is_late.load(Ordering::SeqCst) {
+            13
+        } else {
+            0
+        })
+    });
+    let cluster = Cluster::on_clock(false, clock);
+    let (leader, at) = cluster.contested(AStops::Killed);
+    leader.promote(&[rival(2, B)]);
+    let renewed = |seconds| {
+        let expiry = LeaseExpiry::of_request(after(seconds), Duration::from_secs(15));
+        let view = leader.broker.meta_fencing_epoch();
+        view.observe_term(3, LeaseTerm::Until(expiry));
+    };
+    renewed(0);
+    let before = leader.mark();
+    assert!(before < at && leader.broker.inherited_unproven());
+
+    late.store(true, Ordering::SeqCst);
+    // The agent's late word about an older epoch.
+    leader.broker.retire_inherited_wait();
+    assert!(leader.broker.inherited_unproven(), "the wait is forgotten");
+    // B comes back, and wrote nothing.
+    leader.plane.histories.lock().unwrap().push(FencedHistory {
+        node_id: node_id(B),
+        fencing_epoch: 3,
+        epoch_starts: vec![EpochStart {
+            epoch: 1,
+            start_offset: 0,
+        }],
+        next_offset: at,
+    });
+    leader.broker.tend_inherited(Instant::now());
+    assert_eq!(leader.mark(), before, "published past the deadline");
+    renewed(13);
     leader.broker.tend_inherited(Instant::now());
     assert_eq!(leader.mark(), at);
 }
@@ -1053,7 +1116,7 @@ fn a_leader_that_stops_stores_its_mark() {
 /// at "latest" would be refused there, and sent back to it for ever.
 #[test]
 fn a_mark_is_never_below_the_start_of_the_log() {
-    let node = Node::new(A, false);
+    let node = Node::new(A, false, LeaseClock::default());
     let range_identity = range();
     SegmentSet::create_in(
         &Env::real(),
@@ -1286,7 +1349,9 @@ impl Network {
             .build()
             .unwrap();
         let identities: Vec<Identity> = (0..3).map(Identity::new).collect();
-        let nodes: Vec<Node> = (0..3).map(|index| Node::new(index, false)).collect();
+        let nodes: Vec<Node> = (0..3)
+            .map(|index| Node::new(index, false, LeaseClock::default()))
+            .collect();
         let mut gates = Vec::new();
         let mut addrs = Vec::new();
         for node in [B, C] {

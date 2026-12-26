@@ -6,6 +6,7 @@
 use super::*;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use vtop_broker::lease_term::{LeaseClock, LeaseExpiry, LeaseStanding, LeaseTerm, Moment};
 use vtop_log::env::{DirEntryInfo, OpenMode, RealStorage, Storage, StorageFile};
 use vtop_protocol::{
     Durability as WireDurability, ErrorCode, ErrorResponse, Message, ProduceRecord, ProduceRequest,
@@ -205,6 +206,159 @@ async fn a_leader_whose_fsync_hangs_hands_the_range_back_and_acknowledges_nothin
         other => panic!("acknowledged after the lease went back: {other:?}"),
     }
     assert_eq!(ends.await, None, "the commit needs a lock of the append");
+}
+
+/// The deadline passes while the last commit waits for an append that hangs. If
+/// the disk answers before the commit is given up, the append is late. If not,
+/// the lease has gone back, and the append gets the answer of the stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deadline_that_passes_under_the_last_commit_leaves_the_append_refused() {
+    for before_the_limit in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (set, hang) = range_that_hangs(dir.path());
+        let now = Arc::new(Mutex::new(Moment::now()));
+        let of_the_lease = Arc::clone(&now);
+        let clock = LeaseClock::from_fn(move || *of_the_lease.lock().unwrap());
+        let view = MetaFencingEpoch::new_inactive(0).on_clock(clock);
+        let broker = Arc::new(
+            LocalBroker::with_meta_fencing_epoch(
+                set,
+                ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
+                range(),
+                EPOCH,
+                view.clone(),
+            )
+            .unwrap(),
+        );
+        let granted = LeaseExpiry::of_request(*now.lock().unwrap(), Duration::from_secs(15));
+        view.observe_term(EPOCH, LeaseTerm::Until(granted));
+        view.set(EPOCH);
+
+        let (is_hanging, goes_on) = the_next_fsync_hangs(&hang);
+        let append = tokio::task::spawn_blocking({
+            let broker = Arc::clone(&broker);
+            move || broker.handle(Role::Producer, produce())
+        });
+        hears(is_hanging).await;
+        {
+            let mut now = now.lock().unwrap();
+            now.monotonic += Duration::from_secs(14);
+            now.wall_ms += 14_000;
+        }
+        let mut goes_on = Some(goes_on);
+        let limit = if before_the_limit {
+            let goes_on = goes_on.take().unwrap();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                goes_on.send(()).unwrap();
+            });
+            Duration::from_secs(20)
+        } else {
+            Duration::from_millis(200)
+        };
+        let mut answer = None;
+        let hand_back = async {
+            if let Some(goes_on) = goes_on {
+                goes_on.send(()).unwrap();
+            }
+            answer = Some(append.await.unwrap().message);
+        };
+        let committed = let_go_of_the_range(&broker, limit, async {}, hand_back).await;
+        let refused = match answer {
+            Some(Message::Error(refused)) => refused,
+            other => panic!("acknowledged past the deadline: {other:?}"),
+        };
+        assert_eq!(refused.code, ErrorCode::Fenced, "{refused:?}");
+        assert_eq!(refused.retryable, before_the_limit, "{refused:?}");
+        let (why, counted, expected) = if before_the_limit {
+            ("not renewed in time", 1, Some(Ok(1)))
+        } else {
+            ("hands its range back", 0, None)
+        };
+        assert!(refused.message.contains(why), "{refused:?}");
+        assert_eq!(view.refused_past_the_deadline(), counted);
+        assert_eq!(committed, expected);
+    }
+}
+
+/// Metadata is gone for longer than the lease while an append hangs. The agent
+/// steps down and waits for the lock of that append, another node takes the
+/// range, and then the node is told to stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_the_agent_steps_down_at_the_deadline_ends_and_leaves_the_rival_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let metadata = Metadata::led_by_a_rival();
+    metadata.is_free();
+    let (endpoint, _serving) = metadata.served().await;
+    let mut config = stream_wait_tests::candidate_config_with(dir.path(), &lease_block(endpoint));
+    config.lease.as_mut().unwrap().lease_duration_ms = 5_000;
+    let (set, hang) = range_that_hangs(dir.path());
+    let broker = Arc::new(
+        LocalBroker::with_meta_fencing_epoch(
+            set,
+            ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
+            range(),
+            EPOCH,
+            MetaFencingEpoch::new_inactive(EPOCH),
+        )
+        .unwrap(),
+    );
+    let publisher = Arc::new(crate::lease_agent::BrokerLeasePublisher::new(Arc::clone(
+        &broker,
+    )));
+    let lease = config.lease.as_ref().unwrap();
+    let agent = lease_agent(&config, lease, publisher, None).unwrap();
+    let (release, released) = tokio::sync::watch::channel(false);
+    let agent = tokio::spawn(agent.run(released));
+    let stands = |expected| {
+        let view = broker.meta_fencing_epoch().clone();
+        async move {
+            let soon = std::time::Instant::now() + Duration::from_secs(20);
+            while view.standing(EPOCH) != expected {
+                assert!(std::time::Instant::now() < soon, "never {expected:?}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    stands(LeaseStanding::InTime).await;
+    while broker.meta_fencing_epoch().try_snapshot() != Some((EPOCH, true)) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (is_hanging, goes_on) = the_next_fsync_hangs(&hang);
+    let append = tokio::task::spawn_blocking({
+        let broker = Arc::clone(&broker);
+        move || broker.handle(Role::Producer, produce())
+    });
+    hears(is_hanging).await;
+    let gone = Arc::clone(&metadata.0.lock().unwrap().fails);
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    stands(LeaseStanding::Over).await;
+    // The agent has stepped down at the end of the round before.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let rival = Some((RIVAL, EPOCH + 1));
+    {
+        let mut leases = metadata.0.lock().unwrap();
+        (leases.now, leases.highest) = (rival, EPOCH + 1);
+    }
+    gone.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let (limit, agent_limit) = (Duration::from_millis(500), Duration::from_secs(2));
+    let hand_back = hand_the_lease_back(&release, agent, || unreachable!(), agent_limit);
+    let ends = let_go_of_the_range(&broker, limit, async {}, hand_back);
+    let committed = tokio::time::timeout(Duration::from_secs(15), ends)
+        .await
+        .expect("the stop waits for the disk");
+    assert_eq!(committed, None);
+    assert!(!append.is_finished(), "nothing hung");
+    goes_on.send(()).unwrap();
+    match append.await.unwrap().message {
+        Message::Error(ErrorResponse { code, .. }) => assert_eq!(code, ErrorCode::Fenced),
+        other => panic!("acknowledged while another node leads: {other:?}"),
+    }
+    // The agent goes on now, and hands back what it holds: nothing.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(metadata.lease(), rival);
 }
 
 /// With a disk that answers, the commit is done before the lease goes back.

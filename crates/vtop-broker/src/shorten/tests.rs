@@ -1,4 +1,5 @@
 use super::*;
+use crate::lease_term::LeaseTerm;
 use crate::replication::network::{resolve_v1_identities, CatchUpRead, LeaderLineage};
 use crate::replication::{ClusterCommittedOffset, InProcessFollower, InProcessReplicaSet};
 use crate::{LocalBroker, MetaFencingEpoch};
@@ -1215,6 +1216,7 @@ fn a_look_before_the_lease_is_read_holds_nothing_up() {
         let weak = Arc::downgrade(replica);
         assert_eq!(shorten(&weak), 0);
         assert_eq!(replica.held(|held| held.log.base_offset()), 0);
+        lease.observe_term(FENCE, LeaseTerm::NeverLapses);
         lease.set(FENCE);
         assert_eq!(shorten(&weak), 100, "the two sealed segments went");
     }

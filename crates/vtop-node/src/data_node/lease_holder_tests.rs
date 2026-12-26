@@ -53,7 +53,8 @@ impl Candidate {
     /// A candidate that follows, as it starts, and its agent, not running yet.
     fn new(configured_epoch: u64) -> (Self, impl std::future::Future<Output = ()>) {
         let metadata = Metadata::with_the_range();
-        let meta = MetaFencingEpoch::new_inactive(configured_epoch);
+        let meta = MetaFencingEpoch::new_inactive(configured_epoch)
+            .on_clock(virtual_clock::of_the_lease());
         let (verdict_tx, verdicts) = tokio::sync::watch::channel(RoleVerdict::Undecided);
         let publisher = Arc::new(CandidateLeasePublisher::new(meta.clone(), verdict_tx));
         let stand_down = Arc::new(StandDownSignal::new());
@@ -294,6 +295,39 @@ async fn after_a_lost_lease_nobody_fences_at_the_nodes_own_epoch() {
     agent.abort();
 }
 
+/// The leader is built after the grant, and on a slow disk or a large log that
+/// takes longer than the lease. The agent renews it meanwhile, and the leader
+/// must know that when it is installed: until the next renewal it would refuse
+/// what it may serve.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_during_the_leader_build_counts_for_the_leader() {
+    let _clock = virtual_clock::follow();
+    let (mut node, agent) = Candidate::new(0);
+    let agent = tokio::spawn(agent);
+    let own = node.granted().await;
+    node.stop_following();
+    tokio::time::sleep(3 * CONFIG.lease_duration).await;
+    assert_eq!(node.meta.standing(own), LeaseStanding::InTime);
+    let (set, epochs) = node.log();
+    let broker = Arc::new(
+        LocalBroker::with_meta_fencing_epoch(set, epochs, range(), own, node.meta.clone()).unwrap(),
+    );
+    let leading = Arc::new(LeadingDemoteAdapter {
+        broker: Arc::clone(&broker),
+        inner: Arc::new(crate::lease_agent::BrokerLeasePublisher::new(Arc::clone(
+            &broker,
+        ))),
+    });
+    assert!(node.publisher.complete_promotion(leading, own, None, &[]));
+    let held = vtop_kafka::LeaseState::Held(own);
+    assert_eq!(broker_lease(&broker), held, "from its first moment");
+
+    // And the renewals after it.
+    tokio::time::sleep(3 * CONFIG.lease_duration).await;
+    assert_eq!(broker_lease(&broker), held);
+    agent.abort();
+}
+
 /// A fresh start. Before its first lease read the node cannot tell the holder
 /// of its configured epoch from any other member, so it takes nothing from
 /// either; its first poll names the holder, which is served from then on.
@@ -447,6 +481,7 @@ impl LeasePublisher for HangingLeader {
     }
     fn demote(&self, _: u64) {}
     fn suspend(&self, _: u64) {}
+    fn observe_term(&self, _: u64, _: LeaseTerm) {}
 }
 
 /// The supervisor completes a promotion under the lock that the agent's calls

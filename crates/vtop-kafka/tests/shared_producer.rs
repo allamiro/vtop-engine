@@ -12,6 +12,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 use vtop_broker::inherited::Rival;
+use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::replication::{
     ClusterCommittedOffset, InProcessFollower, InProcessReplicaSet, ReplicaQuorumResult, ReplicaSet,
 };
@@ -366,6 +367,61 @@ fn a_lease_that_ends_during_the_append_refuses_no_other_client() {
     c.meta.set(EPOCH);
     assert_eq!(c.produce(&["b"]), Ok(1));
     assert_eq!(c.read(), ["a", "b"]);
+}
+
+/// The leader's last granted request for its lease of 15 s was made so long ago.
+fn asked_for_the_lease(meta: &MetaFencingEpoch, seconds_ago: i64) {
+    let mut made = Moment::now();
+    made.wall_ms -= seconds_ago * 1_000;
+    let expiry = LeaseExpiry::of_request(made, Duration::from_secs(15));
+    meta.observe_term(EPOCH, LeaseTerm::Until(expiry));
+}
+
+/// The renewal is late, and the deadline passes between the append and its
+/// answer. The lease is not lost: the bridge stays, and goes on with it.
+#[test]
+fn a_renewal_that_is_late_during_the_append_refuses_no_other_client() {
+    for format in [Format::V1, Format::V2] {
+        let c = cluster(format, 4096);
+        asked_for_the_lease(&c.meta, 0);
+        let meta = c.meta.clone();
+        c.next_rounds([Round::Then(Box::new(move || {
+            asked_for_the_lease(&meta, 14)
+        }))]);
+        assert_eq!(c.produce(&["a"]), Err(ErrorCode::NotLeaderOrFollower));
+        assert_eq!(c.log_end(), 1, "{format:?}: it is in the log");
+        assert_eq!(c.produce(&["b"]), Err(ErrorCode::NotLeaderOrFollower));
+        assert_eq!(c.log_end(), 1, "{format:?}: nothing is written after it");
+        asked_for_the_lease(&c.meta, 0);
+        assert_eq!(c.produce(&["b"]), Ok(1), "{format:?}");
+        assert_eq!(c.read(), ["a", "b"], "{format:?}");
+    }
+}
+
+/// Two sets of an idempotent producer are under way. The first is refused while
+/// the renewal is late, the second arrives after it. The second waits for the
+/// retry of the first, and is not called out of order.
+#[test]
+fn a_late_renewal_keeps_the_order_of_an_idempotent_producer() {
+    let c = cluster(Format::V2, 4096);
+    let at = |first_sequence| {
+        Some(Sequenced {
+            producer_id: 7,
+            producer_epoch: 0,
+            first_sequence,
+        })
+    };
+    asked_for_the_lease(&c.meta, 0);
+    assert_eq!(c.produce_as(&["1"], at(0)), Ok(0));
+    asked_for_the_lease(&c.meta, 14);
+    let late = c.produce_as(&["2"], at(1));
+    assert_eq!(late, Err(ErrorCode::NotLeaderOrFollower));
+    asked_for_the_lease(&c.meta, 0);
+    let early = c.produce_as(&["3"], at(2));
+    assert_eq!(early, Err(ErrorCode::RequestTimedOut), "it waits its turn");
+    assert_eq!(c.produce_as(&["2"], at(1)), Ok(1));
+    assert_eq!(c.produce_as(&["3"], at(2)), Ok(2));
+    assert_eq!(c.read(), ["1", "2", "3"]);
 }
 
 /// The leader is granted epoch 20 after another node had 19, and that node may
