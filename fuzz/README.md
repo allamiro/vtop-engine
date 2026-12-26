@@ -173,6 +173,9 @@ every mutant the tests missed. A pull request that changes the nightly
 workflow runs every gated leg in full; of a report-only leg it lists the
 mutants and builds the tests.
 
+The Kafka legs leave out the tests of the file and the spool source, which
+never call the Kafka source (`test_args` in the workflow).
+
 For `vtop-adapters`, one leg runs `continuity.rs` and `rotated.rs`, and five
 legs run a fifth of the mutants of `file_source.rs` each (cargo-mutants'
 `--shard k/5 --sharding round-robin`). A shard only reports its score. When

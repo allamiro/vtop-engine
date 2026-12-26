@@ -8701,6 +8701,9 @@ mod tests {
     ) -> KafkaSource {
         let mut cfg = cfg();
         cfg.auto_offset_reset = policy.into();
+        // Plain words, which compile fast: one test makes some 50,000 sources.
+        cfg.topic_include_regex = "t".into();
+        cfg.topic_exclude_regex = "_".into();
         let mut src = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
         match id {
             Some(id) => {

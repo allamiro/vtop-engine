@@ -408,9 +408,11 @@ jobs:
           # The other two sources. Report only: neither has a gate yet, and
           # what the Kafka source does against a broker is tested in ci.yml's
           # kafka-integration job, not here. Without its feature the Kafka
-          # source is not compiled, and every mutant of it would survive. Its
-          # 835 mutants take about 33 s each, build and tests: close to eight
-          # hours, so four jobs share them.
+          # source is not compiled, and every mutant of it would survive. Four
+          # jobs share its 1,166 mutants (2026-12-26). `test_args`: the tests of
+          # the file and the spool source never call the Kafka source, so they
+          # are left out, and most of the others wait for a mock broker, so more
+          # of them run at once, and two mutants (`jobs`).
           - package: vtop-adapters
             leg: vtop-adapters-spool
             files: crates/vtop-adapters/src/syslog_spool_source.rs
@@ -419,21 +421,29 @@ jobs:
             features: kafka
             shard: 0/4
             files: crates/vtop-adapters/src/kafka_source.rs
+            test_args: "--lib -- --skip file_source:: --skip syslog_spool_source:: --test-threads 8"
+            jobs: 2
           - package: vtop-adapters
             leg: vtop-adapters-kafka-1
             features: kafka
             shard: 1/4
             files: crates/vtop-adapters/src/kafka_source.rs
+            test_args: "--lib -- --skip file_source:: --skip syslog_spool_source:: --test-threads 8"
+            jobs: 2
           - package: vtop-adapters
             leg: vtop-adapters-kafka-2
             features: kafka
             shard: 2/4
             files: crates/vtop-adapters/src/kafka_source.rs
+            test_args: "--lib -- --skip file_source:: --skip syslog_spool_source:: --test-threads 8"
+            jobs: 2
           - package: vtop-adapters
             leg: vtop-adapters-kafka-3
             features: kafka
             shard: 3/4
             files: crates/vtop-adapters/src/kafka_source.rs
+            test_args: "--lib -- --skip file_source:: --skip syslog_spool_source:: --test-threads 8"
+            jobs: 2
           # Recovery: the ledger's claims, fences and the store's recovery
           # reads. Gated: each file's score after the tests of #729 (fence.rs
           # 36 of 38 = 0.947, sqlite_store.rs 67 of 71 = 0.944, store.rs 13
@@ -449,6 +459,8 @@ jobs:
       FILES: ${{ matrix.files }}
       FEATURES: ${{ matrix.features }}
       SHARD: ${{ matrix.shard }}
+      TEST_ARGS: ${{ matrix.test_args }}
+      JOBS: ${{ matrix.jobs }}
       GATE: ${{ matrix.gate }}
       GATED_BY: ${{ matrix.gated_by }}
       LEG: ${{ matrix.leg || matrix.package }}
@@ -516,7 +528,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           cargo mutants --package "$PACKAGE" $ARGS \
-            --timeout 300 --no-shuffle | tail -40 || true
+            --timeout 300 --no-shuffle ${JOBS:+--jobs $JOBS} ${TEST_ARGS:+-- $TEST_ARGS} | tail -40 || true
       # The mutants of all the shards together: what the gate over them
       # compares the outcomes with. No colors, which CARGO_TERM_COLOR would
       # put into the names.
