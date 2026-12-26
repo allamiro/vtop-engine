@@ -2572,16 +2572,6 @@ impl FollowerDriver {
             Message::ReplicaFenceResponse(response)
                 if response.fencing_epoch == lineage.fencing_epoch =>
             {
-                if response.truncated_records > 0 {
-                    vtop_log::stderr_line!(
-                        "replica {}: discarded {} record(s) from offset {} that this leader \
-                         (epoch {}) supersedes, before the session carried anything (#641)",
-                        self.config.node_id,
-                        response.truncated_records,
-                        response.next_offset,
-                        lineage.fencing_epoch
-                    );
-                }
                 let compared = !lineage.epoch_starts.is_empty()
                     && (!response.epoch_starts.is_empty() || response.next_offset == 0);
                 // Before the session sends anything (#727): what an older
@@ -2603,6 +2593,17 @@ impl FollowerDriver {
                         .collect(),
                     next_offset: response.next_offset,
                 });
+                // After it: a full stderr makes the line wait.
+                if response.truncated_records > 0 {
+                    vtop_log::stderr_line!(
+                        "replica {}: discarded {} record(s) from offset {} that this leader \
+                         (epoch {}) supersedes, before the session carried anything (#641)",
+                        self.config.node_id,
+                        response.truncated_records,
+                        response.next_offset,
+                        lineage.fencing_epoch
+                    );
+                }
                 return Ok((
                     SessionFence::Reconciled {
                         epoch: lineage.fencing_epoch,

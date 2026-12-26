@@ -2374,11 +2374,9 @@ async fn run_leader(
     // drained; the lease agent — racing on the same signal — releases the
     // range so failover need not wait out the lease deadline, and the final
     // commit boundary spares the next open a torn-tail truncation.
-    vtop_meta::stdout_line!(
-        "data_node_stopping role={} node={}",
-        if replicated { "leader" } else { "standalone" },
-        config.node_uuid
-    );
+    let node = config.node_uuid;
+    let role = if replicated { "leader" } else { "standalone" };
+    say_beside(move || vtop_meta::stdout_line!("data_node_stopping role={role} node={node}"));
     // The Kafka gateway drains on the same signal (review): its accept loop
     // has stopped, and its `serve` returns once every session has finished
     // the request it was in — joined HERE, before the lease goes back, so
@@ -2504,10 +2502,9 @@ fn say_why_the_node_stops(config: &DataNodeConfig, error: &str) {
         }
         _ => "",
     };
-    vtop_meta::stderr_line!(
-        "node {} stops on this error{first}: {error}",
-        config.node_uuid
-    );
+    let node = config.node_uuid;
+    let error = error.to_owned();
+    say_beside(move || vtop_meta::stderr_line!("node {node} stops on this error{first}: {error}"));
 }
 
 /// The candidate supervisor (#284): both planes bind ONCE, and the role
@@ -3203,11 +3200,13 @@ async fn run_candidate(
                         // next rounds instead, and stays up as a follower —
                         // which also leaves something diagnosable behind
                         // rather than a restart count.
+                        // The line comes after: a full stderr makes it wait,
+                        // and the agent would go on renewing.
+                        stand_down.raise();
                         vtop_meta::stderr_line!(
                             "leader build failed at epoch {fencing_epoch}; standing down and \
                              letting another candidate take the range: {error}"
                         );
-                        stand_down.raise();
                         (None, " note=leader-build-failed")
                     }
                 }
@@ -3382,10 +3381,8 @@ async fn run_candidate(
     // sessions, and only THEN release — a release racing an admitted
     // produce would let metadata authorize a successor under a broker
     // still acking at the old epoch (review; run_leader's own invariant).
-    vtop_meta::stdout_line!(
-        "data_node_stopping role=candidate node={}",
-        config.node_uuid
-    );
+    let node = config.node_uuid;
+    say_beside(move || vtop_meta::stdout_line!("data_node_stopping role=candidate node={node}"));
     if matches!(phase, Phase::Leading { .. }) {
         slot.clear();
     }
@@ -3438,6 +3435,15 @@ async fn run_candidate(
         return Err(error);
     }
     Ok(())
+}
+
+/// Writes a line of a stop on a thread of its own. The range is handed back only
+/// later in the stop, and that must not wait for the line, which takes as long as
+/// a full stdout or stderr does.
+fn say_beside(write: impl FnOnce() + Send + 'static) {
+    // Without a thread the line is lost. The error of a stop is written once
+    // more when the process ends.
+    let _ = std::thread::Builder::new().spawn(write);
 }
 
 /// What a candidate cannot go on without: the tasks behind its ports, and the

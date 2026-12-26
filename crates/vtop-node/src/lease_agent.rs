@@ -4419,12 +4419,6 @@ impl LeaseAgent {
                     LeaseState::Held { fencing_epoch } => Some(fencing_epoch),
                     _ => None,
                 };
-                tracing::warn!(
-                    range = %self.range_uuid,
-                    recorded_epoch = held,
-                    "standing down: this node was granted an epoch it could not serve, \
-                     so the lease goes back and this node sits out the next rounds"
-                );
                 // Raced against the release signal exactly as the round
                 // is (review): this release can spend two bounded
                 // deadlines, and a shutdown arriving inside it used to
@@ -4469,6 +4463,13 @@ impl LeaseAgent {
                 self.state = LeaseState::NotHeld;
                 self.held_until_ms = None;
                 self.campaign_hold_off_rounds = self.stand_aside_rounds();
+                // After the hand-back: a full stderr makes the line wait.
+                tracing::warn!(
+                    range = %self.range_uuid,
+                    recorded_epoch = held,
+                    "standing down: this node was granted an epoch it could not serve, \
+                     so the lease goes back and this node sits out the next rounds"
+                );
                 // Re-checked AFTER the block (review, round six): the
                 // abandon arm above CONSUMES the watch notification, so the
                 // round's own race below can never wake for it — falling
@@ -4584,31 +4585,17 @@ impl LeaseAgent {
                     // rival may already have been granted the range, so the
                     // broker is demoted locally rather than trusting a future
                     // read to deliver the news.
-                    if let Some(leader) = self.admin.leader_without_address() {
-                        self.unknown_leader.report(self.range_uuid, leader);
-                        tracing::debug!(
-                            %error,
-                            range = %self.range_uuid,
-                            "lease agent round failed; retrying"
-                        );
-                    } else {
-                        tracing::warn!(
-                            %error,
-                            range = %self.range_uuid,
-                            "lease agent round failed; retrying"
-                        );
-                    }
+                    //
+                    // The lines come last: a write to a full stderr waits for
+                    // whoever reads it, for as long as that takes.
+                    let mut demoted = None;
                     if must_demote_locally(self.state, self.held_until_ms, now_ms()) {
                         if let LeaseState::Held { fencing_epoch } = self.state {
-                            tracing::warn!(
-                                range = %self.range_uuid,
-                                fencing_epoch,
-                                "metadata unreachable past the lease deadline; demoting locally"
-                            );
-                            self.publish_lost(fencing_epoch);
                             // A follower from here on, with short waits of its
                             // own: a holder has none.
                             self.failed_reads = self.failed_reads.min(1);
+                            self.publish_lost(fencing_epoch);
+                            demoted = Some(fencing_epoch);
                         }
                     } else if !matches!(self.state, LeaseState::Held { .. }) {
                         // Following, and blind: the watcher's doctrine applies
@@ -4623,6 +4610,27 @@ impl LeaseAgent {
                         if let Some(epoch) = self.observed_rival {
                             self.promoter.publisher.suspend(epoch);
                         }
+                    }
+                    if let Some(fencing_epoch) = demoted {
+                        tracing::warn!(
+                            range = %self.range_uuid,
+                            fencing_epoch,
+                            "metadata unreachable past the lease deadline; demoting locally"
+                        );
+                    }
+                    if let Some(leader) = self.admin.leader_without_address() {
+                        self.unknown_leader.report(self.range_uuid, leader);
+                        tracing::debug!(
+                            %error,
+                            range = %self.range_uuid,
+                            "lease agent round failed; retrying"
+                        );
+                    } else {
+                        tracing::warn!(
+                            %error,
+                            range = %self.range_uuid,
+                            "lease agent round failed; retrying"
+                        );
                     }
                     self.config.poll_interval
                 }
@@ -4698,27 +4706,7 @@ impl LeaseAgent {
             });
         let fencing_epoch = match (recorded, metadata_view) {
             // Metadata answered: its attribution wins, stale or fresh.
-            (recorded, Some(Some(meta_epoch))) => {
-                if recorded.is_none() {
-                    tracing::warn!(
-                        range = %self.range_uuid,
-                        fencing_epoch = meta_epoch,
-                        "metadata says this node holds a lease this agent never \
-                         recorded (a round abandoned mid-acquisition); releasing it \
-                         before exit"
-                    );
-                } else if recorded != Some(meta_epoch) {
-                    tracing::warn!(
-                        range = %self.range_uuid,
-                        recorded = recorded.unwrap_or_default(),
-                        fencing_epoch = meta_epoch,
-                        "metadata attributes this node's lease to a newer epoch than \
-                         the agent recorded (a round abandoned mid-publish); the \
-                         release names metadata's epoch"
-                    );
-                }
-                meta_epoch
-            }
+            (_, Some(Some(meta_epoch))) => meta_epoch,
             // Metadata answered and this node holds nothing: no proposal to
             // make, but a hold that was published is still published as lost.
             (recorded, Some(None)) => {
@@ -4755,6 +4743,17 @@ impl LeaseAgent {
         .await;
         let proposal = match as_holder {
             Ok(Err(error)) if vtop_meta::transport::refuses_holder_release(&error) => {
+                let released = self
+                    .bounded(
+                        "propose release",
+                        self.admin.propose(MetadataCommand::ReleaseRangeLease {
+                            env: envelope(),
+                            topic_uuid: self.topic_uuid,
+                            range_uuid: self.range_uuid,
+                            expected_fencing_epoch: fencing_epoch,
+                        }),
+                    )
+                    .await;
                 tracing::info!(
                     range = %self.range_uuid,
                     fencing_epoch,
@@ -4764,16 +4763,7 @@ impl LeaseAgent {
                      authorization is off",
                     vtop_meta::HOLDER_RELEASE_FEATURE_LEVEL
                 );
-                self.bounded(
-                    "propose release",
-                    self.admin.propose(MetadataCommand::ReleaseRangeLease {
-                        env: envelope(),
-                        topic_uuid: self.topic_uuid,
-                        range_uuid: self.range_uuid,
-                        expected_fencing_epoch: fencing_epoch,
-                    }),
-                )
-                .await
+                released
             }
             Ok(result) => result.map_err(|error| format!("propose release: {error}")),
             Err(_) => Err(format!(
@@ -4781,6 +4771,31 @@ impl LeaseAgent {
                 self.rpc_deadline()
             )),
         };
+        // The lines come after the hand-back and the demotion: a full stderr
+        // makes them wait.
+        if was_published {
+            self.publish_lost(fencing_epoch);
+        }
+        if let Some(Some(meta_epoch)) = metadata_view {
+            if recorded.is_none() {
+                tracing::warn!(
+                    range = %self.range_uuid,
+                    fencing_epoch = meta_epoch,
+                    "metadata says this node holds a lease this agent never \
+                     recorded (a round abandoned mid-acquisition); releasing it \
+                     before exit"
+                );
+            } else if recorded != Some(meta_epoch) {
+                tracing::warn!(
+                    range = %self.range_uuid,
+                    recorded = recorded.unwrap_or_default(),
+                    fencing_epoch = meta_epoch,
+                    "metadata attributes this node's lease to a newer epoch than \
+                     the agent recorded (a round abandoned mid-publish); the \
+                     release names metadata's epoch"
+                );
+            }
+        }
         match proposal {
             Ok(response) => match response.response {
                 MetadataResponse::Ack { .. } => tracing::info!(
@@ -4801,9 +4816,6 @@ impl LeaseAgent {
                 fencing_epoch,
                 "lease release failed; the lease will lapse on its deadline"
             ),
-        }
-        if was_published {
-            self.publish_lost(fencing_epoch);
         }
     }
 
@@ -4962,13 +4974,13 @@ impl LeaseAgent {
             &decision,
         ) {
             StoodDownVerdict::RetryHandBack { fencing_epoch } => {
+                self.release().await;
                 tracing::warn!(
                     range = %self.range_uuid,
                     fencing_epoch,
                     "metadata still names this node while it stands down; retrying \
                      the hand-back instead of renewing"
                 );
-                self.release().await;
                 return Ok(self.config.poll_interval);
             }
             // The latch stays; the Acquire arm below spends a hold-off
@@ -5532,15 +5544,16 @@ impl LeaseAgent {
         stand_aside_rounds_for(self.config.lease_duration, self.config.poll_interval)
     }
 
+    /// Demotes first and says so after: a write to a full stderr waits.
     fn publish_lost(&mut self, fencing_epoch: u64) {
+        self.promoter.lost(fencing_epoch);
+        self.state = LeaseState::NotHeld;
+        self.held_until_ms = None;
         tracing::warn!(
             range = %self.range_uuid,
             fencing_epoch,
             "range lease lost; the broker will refuse writes under this epoch"
         );
-        self.promoter.lost(fencing_epoch);
-        self.state = LeaseState::NotHeld;
-        self.held_until_ms = None;
     }
 }
 
@@ -7479,6 +7492,8 @@ mod tests {
         Holder,
         /// The same, past the end of the lease as this node knows it.
         LapsedHolder,
+        /// A holder whose leader could not be built.
+        StandsDown,
         /// A node with `role: follower`.
         Watcher,
     }
@@ -7553,6 +7568,12 @@ mod tests {
             if who == Reads::Holder {
                 agent.state = LeaseState::Held { fencing_epoch: 5 };
                 agent.observed_rival = Some(4);
+            }
+            if who == Reads::StandsDown {
+                agent.state = LeaseState::Held { fencing_epoch: 5 };
+                let order = Arc::new(StandDownSignal::new());
+                order.raise();
+                agent = agent.with_stand_down(order);
             }
             if who == Reads::LapsedHolder {
                 agent.state = LeaseState::Held { fencing_epoch: 5 };
@@ -7832,6 +7853,151 @@ mod tests {
         let gaps = gaps(&reads);
         assert_eq!(gaps.len(), 3, "{gaps:?}");
         assert!(gaps[0] <= FIRST_RETRY + TICK, "{gaps:?}");
+    }
+
+    /// Whether `who` had `done` its part when it was about to log the first line
+    /// with `text` in it. Until then the log takes no more, as a full pipe.
+    fn before_the_line(
+        text: &'static str,
+        who: Reads,
+        answer: fn(Duration) -> Option<AdminReadRangeLeaseResponse>,
+        done: fn(&FlakyMetadata, &Recorder) -> bool,
+    ) -> bool {
+        use std::sync::mpsc;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone)]
+        struct FullPipe {
+            text: &'static str,
+            full: mpsc::Sender<()>,
+            read_on: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+        }
+        impl std::io::Write for FullPipe {
+            fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+                if String::from_utf8_lossy(line).contains(self.text) {
+                    let _ = self.full.send(());
+                    // Until the other end is dropped, and then at once.
+                    let _ = self.read_on.lock().unwrap().recv();
+                }
+                Ok(line.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (full, is_full) = mpsc::channel();
+        let (reader, read_on) = mpsc::channel();
+        let read_on = Arc::new(std::sync::Mutex::new(read_on));
+        let pipe = FullPipe {
+            text,
+            full,
+            read_on,
+        };
+        let (tell, told) = mpsc::channel();
+        // On a thread of its own: the write holds up the whole runtime.
+        let node = std::thread::spawn(move || {
+            crate::test_logs::keep_every_line_capturable();
+            let writer = move || pipe.clone();
+            let logs =
+                vtop_observe::logging::log_layer_with_writer("info", None, false, false, writer);
+            let _logs = tracing::subscriber::set_default(tracing_subscriber::registry().with(logs));
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let started = start(who, answer, |_| false);
+                let seen = (
+                    Arc::clone(&started.metadata),
+                    Arc::clone(&started.publisher),
+                );
+                tell.send(seen).unwrap();
+                tokio::time::sleep(POLL * 3).await;
+                started.running.abort();
+            });
+        });
+        let (metadata, publisher) = told.recv().unwrap();
+        let logged = is_full.recv_timeout(Duration::from_secs(30));
+        let done = done(&metadata, &publisher);
+        drop(reader);
+        node.join().unwrap();
+        logged.expect("no such line");
+        done
+    }
+
+    /// A write to a full stderr waits for whoever reads it, for as long as that
+    /// takes. So a node stops serving first and says so after.
+    #[test]
+    fn a_node_stops_serving_before_it_says_so() {
+        type Answer = fn(Duration) -> Option<AdminReadRangeLeaseResponse>;
+        // The lease ran out, and metadata does not answer.
+        assert!(
+            before_the_line(
+                " WARN ",
+                Reads::LapsedHolder,
+                |_| None,
+                |_, seen| { *seen.demoted.lock().unwrap() == [5] }
+            ),
+            "a holder"
+        );
+        // The rival leads, and then metadata does not answer.
+        let once: Answer = |at| (at < POLL / 2).then(led_by_a_rival);
+        for who in [Reads::Candidate, Reads::Watcher] {
+            assert!(
+                before_the_line(" WARN ", who, once, |_, seen| {
+                    *seen.suspended.lock().unwrap() == [4]
+                }),
+                "{who:?}"
+            );
+        }
+        // The rival is the first leader this follower hears of.
+        assert!(
+            before_the_line(
+                "follower adopting",
+                Reads::Watcher,
+                |_| Some(led_by_a_rival()),
+                |_, seen| { seen.promoted.lock().unwrap().len() == 1 }
+            ),
+            "a follower that learns of a new epoch"
+        );
+        // A leader that could not be built. The fake answers no release, so the
+        // next round hands the lease back once more.
+        let ours: Answer = |_| Some(view(held_by(THIS_NODE, None)));
+        assert!(
+            before_the_line(" WARN ", Reads::StandsDown, ours, |metadata, seen| {
+                metadata.proposals.lock().unwrap().len() == 1
+                    && *seen.demoted.lock().unwrap() == [4]
+            }),
+            "a node that stands down"
+        );
+        assert!(
+            before_the_line(
+                "metadata still names this node",
+                Reads::StandsDown,
+                ours,
+                |metadata, _| metadata.proposals.lock().unwrap().len() == 2
+            ),
+            "a node that has to hand the lease back again"
+        );
+        // The rival led, and nobody does now.
+        let released: Answer = |at| {
+            Some(if at < POLL / 2 {
+                led_by_a_rival()
+            } else {
+                view(None)
+            })
+        };
+        assert!(
+            before_the_line(
+                "range lease released",
+                Reads::Watcher,
+                released,
+                |_, seen| { *seen.demoted.lock().unwrap() == [4] }
+            ),
+            "a follower whose leader gave the range back"
+        );
     }
 
     /// Metadata that answers now and then, in the rhythms that make the most of
