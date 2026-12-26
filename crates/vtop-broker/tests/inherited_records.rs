@@ -21,7 +21,7 @@
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -1124,6 +1124,9 @@ enum Accepted {
 struct Gate {
     inner: Arc<InProcessFollower>,
     down: AtomicBool,
+    /// Requests refused because of `down`, but for marks: a refused mark is
+    /// not answered, so it ends no session.
+    turned_away: AtomicUsize,
     no_records: AtomicBool,
     no_marks: AtomicBool,
     accepted: Mutex<Vec<Accepted>>,
@@ -1133,10 +1136,32 @@ struct Gate {
 
 impl Gate {
     fn open(&self) -> Result<(), Refusal> {
+        let open = self.open_to_marks();
+        if open.is_err() {
+            self.turned_away.fetch_add(1, Ordering::SeqCst);
+        }
+        open
+    }
+
+    fn open_to_marks(&self) -> Result<(), Refusal> {
         if self.down.load(Ordering::SeqCst) {
             return Err((ErrorCode::Overloaded, "down".to_owned()));
         }
         Ok(())
+    }
+
+    /// Refuse one of the requests that `send` makes, which ends the session.
+    /// One `send` may not do: the leader answers it as soon as the other
+    /// follower has it, and this one can get to it only after that.
+    fn turn_one_away(&self, mut send: impl FnMut()) {
+        let before = self.turned_away.load(Ordering::SeqCst);
+        self.down.store(true, Ordering::SeqCst);
+        let refused = within(PATIENCE, || {
+            send();
+            self.turned_away.load(Ordering::SeqCst) > before
+        });
+        self.down.store(false, Ordering::SeqCst);
+        assert!(refused, "nothing reached the follower while it was down");
     }
 
     fn note(&self, what: String) {
@@ -1196,7 +1221,7 @@ impl ReplicaPeerHandler for Gate {
     }
 
     fn observe_hwm(&self, update: &CommittedHwmUpdate) -> Result<(), Refusal> {
-        self.open()?;
+        self.open_to_marks()?;
         if self.no_marks.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -1280,6 +1305,7 @@ impl Network {
             let gate = Arc::new(Gate {
                 inner: nodes[node].follower(),
                 down: AtomicBool::new(false),
+                turned_away: AtomicUsize::new(0),
                 no_records: AtomicBool::new(false),
                 no_marks: AtomicBool::new(false),
                 accepted: Mutex::default(),
@@ -1527,9 +1553,9 @@ fn a_rival_record_the_resend_replaced_ends_the_wait_at_the_next_fence() {
         "B never took r in place of x"
     );
     // A session that ends is followed by one that is fenced.
-    holder.down.store(true, Ordering::SeqCst);
-    let _ = resend();
-    holder.down.store(false, Ordering::SeqCst);
+    holder.turn_one_away(|| {
+        let _ = resend();
+    });
     let mut answer = Ok(0);
     assert!(
         within(PATIENCE, || {
