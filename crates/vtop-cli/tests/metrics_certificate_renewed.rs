@@ -3,6 +3,10 @@
 //! here it is the real process, which has to look at its files at all.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -83,7 +87,7 @@ fn start(root: &Path, name: &str, address: &str) -> (Engine, PathBuf) {
 
     let log = own.join("engine.log");
     let out = std::fs::File::create(&log).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     for (name, _) in std::env::vars() {
         if name.starts_with("OTEL_") || name.starts_with("VTOP_") || name == "RUST_LOG" {
             command.env_remove(name);

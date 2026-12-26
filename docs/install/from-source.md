@@ -69,8 +69,9 @@ cargo build --release --locked
 ```
 
 On macOS, `.cargo/config.toml` sets `MACOSX_DEPLOYMENT_TARGET=11.0`, so a
-binary built on any macOS release runs on macOS 11 and later. To target a
-different minimum, export that variable yourself.
+binary built on any macOS release is built for macOS 11 and later; only macOS 15
+is [tested](binaries.md#macos-floor). To target a different minimum, export that
+variable yourself.
 
 On Linux there is no such setting: a binary needs at least the glibc of the
 system it was built on, because the C dependencies take the newest symbol

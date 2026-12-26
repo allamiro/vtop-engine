@@ -2,6 +2,10 @@
 //! what an operator and an auditor read is the binary's output, its log
 //! stream, the audit file and the state store's `audit_events` table.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -60,7 +64,7 @@ fn vtopctl(args: &[&str], audit_log: Option<&Path>) -> Output {
 
 /// [`vtopctl`] with its stdout and stderr given.
 fn vtopctl_to(stdout: Stdio, stderr: Stdio, args: &[&str], audit_log: Option<&Path>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command.args(args);
     run(command, stdout, stderr, audit_log)
 }
@@ -513,11 +517,8 @@ async fn an_audit_file_that_takes_nothing_refuses_a_ledger_command_whatever_the_
             .unwrap();
         let mut limited = Command::new("sh");
         limited
-            .args([
-                "-c",
-                r#"trap "" XFSZ; ulimit -f 8192; exec "$0" "$@""#,
-                env!("CARGO_BIN_EXE_vtopctl"),
-            ])
+            .args(["-c", r#"trap "" XFSZ; ulimit -f 8192; exec "$0" "$@""#])
+            .arg(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
             .args(["prune-ledger", "--older-than-days", "0", "--config"])
             .arg(&config);
         let out = run(limited, Stdio::piped(), stderr, Some(&audit_log));
