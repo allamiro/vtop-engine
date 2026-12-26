@@ -214,14 +214,22 @@ impl RaftLogStorage<MetaRaftTypeConfig> for MetaRaftLogStore {
         // recovery prefers that file and would treat the missing interval as
         // readable. Saving first is safe: readers already hide through the
         // frontier even if physical deletion is interrupted.
+        //
+        // Not when the entries are not applied here yet: then the snapshot that
+        // covers them is still being installed (see below), and the install can
+        // fail. The file would name entries this node has never had, and the
+        // next open would take them for the end of its log. The install saves
+        // the frontier when it is done.
         match guard.last_purged {
             Some(prev) if prev.index > log_id.index => {}
             _ => {
                 guard.last_purged = Some(log_id);
-                guard
-                    .storage
-                    .save_purged(log_id.leader_id.term, meta_index)
-                    .map_err(map_store_err)?;
+                if meta_index <= guard.storage.last_applied() {
+                    guard
+                        .storage
+                        .save_purged(log_id.leader_id.term, meta_index)
+                        .map_err(map_store_err)?;
+                }
             }
         }
         let covered = guard
@@ -246,7 +254,8 @@ impl RaftLogStorage<MetaRaftTypeConfig> for MetaRaftLogStore {
         // InstallFullSnapshot without waiting for the SM command to finish
         // (`Command::PurgeLog` has no Condition). On a blank follower the log
         // is empty so skipping the physical purge is safe; `last_purged`
-        // still advanced above so readers honor the logical frontier.
+        // still advanced above so readers honor the logical frontier, and
+        // `install_snapshot` saves it.
         Ok(())
     }
 }
