@@ -1,0 +1,58 @@
+# Installs cosign, with a second and a third try when the first one fails.
+#
+# The pinned installer downloads four files from GitHub. It asks for each one
+# seven times within 30 seconds, and an outage longer than that failed the whole
+# job. Here the installer runs again after one minute, and again after two more,
+# so an outage of about four minutes is waited out. If the third try fails, the
+# job fails.
+#
+# Each try is the whole installer with its own checks of what it downloaded. It
+# puts cosign in place only after they pass. A failed check is tried again too,
+# because the outcome does not say why a try failed; the warning points to it.
+#
+# release.yml and soak.yml use the installer directly, with its own version.
+# Every other job that needs cosign uses this action
+# (scripts/tests/test_cosign_action.py).
+name: install cosign
+description: Install cosign with the pinned installer, and try again if a download fails.
+inputs:
+  cosign-release:
+    # v3: releases are signed in the new Sigstore bundle format, which cosign v2
+    # cannot read (fetch-release.sh refuses a v2). Named here for every job, and
+    # not left to the installer's default. No job gives another.
+    description: The cosign version.
+    default: 'v3.0.2'
+runs:
+  using: composite
+  steps:
+    - name: Install cosign
+      id: first
+      continue-on-error: true
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: ${{ inputs.cosign-release }}
+    - name: Wait one minute
+      if: steps.first.outcome == 'failure'
+      shell: bash
+      run: |
+        echo "::warning::The first try to install cosign failed: a download, or a check of what was downloaded. Its log says which. Trying again in 60 seconds."
+        sleep 60
+    - name: Install cosign, second try
+      id: second
+      if: steps.first.outcome == 'failure'
+      continue-on-error: true
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: ${{ inputs.cosign-release }}
+    - name: Wait two minutes
+      if: steps.second.outcome == 'failure'
+      shell: bash
+      run: |
+        echo "::warning::The second try to install cosign failed: a download, or a check of what was downloaded. Its log says which. Trying a last time in 120 seconds."
+        sleep 120
+    # No continue-on-error: this one decides.
+    - name: Install cosign, last try
+      if: steps.second.outcome == 'failure'
+      uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      with:
+        cosign-release: ${{ inputs.cosign-release }}
