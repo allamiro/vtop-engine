@@ -608,6 +608,54 @@ impl MetaStorage {
         self.purged.save(PurgedLogId { term, index })
     }
 
+    /// Take back a purged frontier that is above the applied one. Returns the
+    /// value that was in the file, if it was one.
+    ///
+    /// Only entries that a snapshot covers are purged, and the applied frontier
+    /// is never below a snapshot this directory has. So a higher purged
+    /// frontier is not one: releases before v0.12.17 saved it when a snapshot
+    /// from the leader was about to be installed, and the install did not
+    /// finish. The purged frontier is what this node gives as the end of its
+    /// log when the log ends sooner, and it does not have those entries.
+    ///
+    /// What is purged for certain is what the newest snapshot here covers, if
+    /// the log does not begin at the first entry.
+    ///
+    /// The saved vote changes first. With the wrong frontier this node may have
+    /// been elected, and the raft library starts a node whose saved vote says
+    /// so as the leader at once. Until now such a node stopped at its first own
+    /// entry. With the shorter log it would write over entries that the others
+    /// have committed. So it starts as a node that voted, and an election by
+    /// the log it has decides. If this is stopped between the two, the next
+    /// open goes on, because the frontier is still too high.
+    ///
+    /// No other start needs this. While a snapshot install is not done, the
+    /// raft library saves no vote, asks for none, and gives no answer that says
+    /// what the log holds. So this node is not elected by what an install only
+    /// promises. `interrupted_snapshot_install.rs` has a test for that.
+    pub(crate) fn correct_purged_frontier(&mut self) -> MetaStoreResult<Option<PurgedLogId>> {
+        let Some(saved) = self.purged.get() else {
+            return Ok(None);
+        };
+        if saved.index <= self.last_applied_index {
+            return Ok(None);
+        }
+        let held = match self.log.first_index() {
+            Some(1) => None,
+            _ => self
+                .snapshots
+                .newest()
+                .filter(|snapshot| snapshot.last_index > 0)
+                .map(|snapshot| PurgedLogId {
+                    term: snapshot.last_term,
+                    index: snapshot.last_index,
+                }),
+        };
+        self.hardstate.forget_election()?;
+        self.purged.correct(held)?;
+        Ok(Some(saved))
+    }
+
     /// Persist the exact log id of the applied membership (meta coordinates).
     pub fn save_membership_log_id(&mut self, term: u64, index: u64) -> MetaStoreResult<()> {
         self.membership_log_id.save(MembershipLogId { term, index })
