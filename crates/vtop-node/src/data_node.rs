@@ -6569,9 +6569,10 @@ pub(crate) mod stream_wait_tests {
         }
     }
 
-    /// An address nothing listens on, held for as long as the value lives:
-    /// a dial to it is refused at once — a peer that is down, not one that
-    /// is slow.
+    /// An address nothing listens on, held for as long as the value lives.
+    /// On Linux a dial to it is refused at once: a peer that is down, not one
+    /// that is slow. On macOS the dial gets no answer and runs into its
+    /// timeout. A test that needs the refusal dials port 1 instead.
     ///
     /// The port is BOUND but never listened on, and the socket is kept, not
     /// dropped. Releasing it (as this helper used to) let another test in

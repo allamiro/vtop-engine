@@ -324,17 +324,15 @@ fn a_syslog_spool_source_says_what_it_could_not_list() {
     every_fault_shows("syslog_spool", "");
 }
 
-/// Nobody listens on the broker's port, so the topics cannot be listed.
+/// Nobody listens on the broker's port, so the topics cannot be listed. It is
+/// port 1, which the system never gives out.
 #[cfg(feature = "kafka")]
 #[test]
 fn a_kafka_source_counts_a_cluster_it_cannot_reach() {
     let dir = tempfile::tempdir().unwrap();
-    let broker = TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .unwrap();
     let config = config(
         dir.path(),
-        &format!("  kafka:\n    enabled: true\n    bootstrap_servers: ['{broker}']\n"),
+        "  kafka:\n    enabled: true\n    bootstrap_servers: ['127.0.0.1:1']\n",
     );
     let engine = Engine::start(dir.path(), &config);
     // One listing gives up after 10 s.

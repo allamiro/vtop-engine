@@ -689,11 +689,9 @@ pub(crate) mod tests {
     /// archiving at its usual pace, and shutdown does not wait on it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unreachable_collector_never_stops_the_batch_path() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", closed.local_addr().unwrap());
-        drop(closed);
+        // Nothing listens on port 1, and the system never gives it out.
         let provider = provider_for(&[
-            (otel::ENDPOINT_ENV, url.as_str()),
+            (otel::ENDPOINT_ENV, "http://127.0.0.1:1"),
             ("OTEL_EXPORTER_OTLP_TIMEOUT", "2000"),
         ]);
         let took = run_batches(&provider, 5).await;
