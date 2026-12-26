@@ -1,0 +1,56 @@
+name: pj December harness tests (temporary)
+on:
+  push:
+    branches: [scratch/pj-dec-tests]
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: ${{ matrix.at.name }} (ruff + pytest)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        at:
+          - {name: dec-kill-points, sha: 010ad97630d794a7590b10a088c5150316efd5d9}
+          - {name: dec-altered-lines, sha: c6d1174157b3202c17179352127f66eec0a51dd0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.at.sha }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install --disable-pip-version-check pytest pyyaml ruff==0.17.0
+      - name: naming
+        run: bash scripts/check-naming.sh
+      - name: actionlint
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+      - name: shellcheck
+        run: |
+          docker run --rm -v "$PWD:/mnt" -w /mnt \
+            koalaman/shellcheck:v0.11.0 docker/*.sh scripts/release-notes.sh \
+            scripts/k8s-smoke.sh scripts/k8s-forward.sh scripts/e2e-smoke.sh \
+            scripts/upgrade-compat.sh \
+            scripts/manifest-compat.sh scripts/ledger-compat.sh scripts/compat/*.sh scripts/compat/cells/*.sh \
+            scripts/restore-drill.sh \
+            scripts/traffic-snapshot.sh scripts/test-progress.sh \
+            scripts/check-naming.sh scripts/check-egress-claims.sh \
+            scripts/check-failpoints-absent.sh scripts/kafka-broker.sh \
+            scripts/gen-kafka-fixtures.sh scripts/kafka-cluster.sh \
+            scripts/kafka-recreated-topic.sh \
+            scripts/kafka-damaged-batch.sh \
+            scripts/update-surface-snapshots.sh \
+            scripts/s3-lab.sh docker/s3-servers/init/bootstrap.sh \
+            benchmarks/kafka_compare/crash/*.sh benchmarks/aws/*.sh
+
+      - name: ruff
+        working-directory: benchmarks
+        run: ruff check .
+      - name: pytest
+        working-directory: benchmarks
+        run: python -m pytest --durations=10
