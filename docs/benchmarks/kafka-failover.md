@@ -130,7 +130,10 @@ The unavailability window is the longest gap between acknowledgements after the 
   that starts after the signal, as an orderly stop's does). *Steady max gap*: the longest such gap in the 30 s
   before the fault, for scale. *Time to new leader*: fault to the first observation naming another leader:
   Kafka, any broker's Metadata answer (`metadata_probe.py`, each broker every 100 ms); VTOP, the range lease
-  read every 100 ms. *Latency*: acknowledgement time minus the record's intended send time on the fixed-rate
+  read every 100 ms, where a holder counts only if its own log says that it led at that epoch (a
+  node can hold the lease and not lead: one with fewer records than another replica, for example, refuses and
+  lets it run out).
+  *Latency*: acknowledgement time minus the record's intended send time on the fixed-rate
   schedule (no coordinated omission), p99 of the records due in the 30 s after the fault vs the 30 s before.
   *Retries*: Kafka, the producer's logged retried requests; VTOP, produce attempts after the first.
   Timestamps are the Docker VM's clock (producer, observers); the fault is stamped on the host and moved onto

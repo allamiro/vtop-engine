@@ -107,7 +107,8 @@ MIN_OK_PER_CELL = 10
 MAX_ATTEMPTS_PER_CELL = 20
 
 # An ok row must carry every one of these as a number. time_to_leader_ms may be
-# empty on an ok row only when the observer saw no new leader (said in `note`).
+# empty on an ok row only when the observer saw no new leader, or a holder of
+# VTOP's lease that no log shows as leader (said in `note`).
 _NUMERIC_OK = ("offered_rate", "records_target", "records_acked", "unavailability_ms", "baseline_max_gap_ms",
                "p99_before_ms", "p99_after_ms", "p50_after_ms", "max_latency_ms", "send_errors", "retries")
 # The correctness columns: numbers whenever the read-back finished. A

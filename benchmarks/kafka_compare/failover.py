@@ -735,11 +735,14 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
     with open(os.path.join(raw, "driver.log")) as handle:
         driver_log = handle.read()
     fault_vm_ms = fault_ms + row["clock_offset_ms"]
-    leader_seen = fstats.vtop_time_to_leader(lease_lines, fault_vm_ms, NODE_UUID[leader], row["clock_uncertainty_ms"])
-    if leader_seen:
-        row.update(time_to_leader_ms=round(leader_seen[0], 1), new_leader_node=int(leader_seen[1][-1]))
-    else:
-        row["note"] = (row.get("note", "") + "; the lease never named a new holder during the run").lstrip("; ")
+    led, unread = vtop_led()
+    leader_seen = fstats.vtop_time_to_leader(lease_lines, fault_vm_ms, NODE_UUID[leader], led,
+                                             row["clock_uncertainty_ms"])
+    if leader_seen.ms is not None and not unread_holders(leader_seen, unread):
+        row.update(time_to_leader_ms=round(leader_seen.ms, 1), new_leader_node=int(leader_seen.holder[-1]))
+    said = new_leader_note(leader_seen, unread)
+    if said:
+        row["note"] = "; ".join(filter(None, (row.get("note"), said)))
     summary = fstats.driver_summary(driver_log)
     acked = acks[-1].first_seq + acks[-1].records if acks else 0
     row.update(send_errors=summary["failed_attempts"], retries=max(0, summary["attempts"] - 1),
@@ -800,6 +803,36 @@ def run_vtop(ctx: dict, fault: str, raw: str, logs: str, row: dict) -> tuple[lis
     origin_ms = anchor_us / 1000.0
     how = "driver finished" if finished else "driver stopped at the drain deadline"
     return acks, {"origin_ms": origin_ms, "fault_vm_ms": fault_vm_ms, "finished": finished, "how": how}
+
+
+def vtop_led() -> tuple[set[tuple[str, int]], dict[int, int]]:
+    """Every (node, epoch) that led in this repetition, by the logs of the nodes (the faulted one's too), and the
+    exit code of `docker logs` for each node whose log could not be read."""
+    led, unread = set(), {}
+    for n in (1, 2, 3):
+        done = sh(["docker", "logs", container("vtop", n)], check=False)
+        if done.returncode != 0:
+            unread[n] = done.returncode
+        led |= fstats.vtop_leaders((done.stdout + done.stderr).splitlines())
+    return led, unread
+
+
+def unread_holders(seen: fstats.NewLeader, unread: dict[int, int]) -> list[int]:
+    """The nodes that held the lease before the new leader and may have led: their log could not be read."""
+    return sorted({int(holder[-1]) for holder, _ in seen.passed_over} & unread.keys())
+
+
+def new_leader_note(seen: fstats.NewLeader, unread: dict[int, int]) -> str:
+    """What the row has to say about its time to leader: nothing after a plain failover."""
+    held = ", ".join(f"node {holder[-1]} at epoch {epoch}" for holder, epoch in seen.passed_over)
+    unknown = unread_holders(seen, unread)
+    if unknown:
+        logs = ", ".join(f"node {n} (docker logs exit {unread[n]})" for n in unknown)
+        return f"no time to leader: the lease named {held}, and the log that says who led could not be read: {logs}"
+    if seen.ms is None:
+        return (f"no time to leader: the lease named {held}, and no log says that it led" if held
+                else "the lease never named a new holder during the run")
+    return f"the lease was held without leading before the new leader took it: {held}" if held else ""
 
 
 def confirmed_vtop_loss(result: fstats.VerifyResult, acked: int) -> list[int]:

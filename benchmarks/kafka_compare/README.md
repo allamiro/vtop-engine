@@ -457,7 +457,7 @@ default) and the VTOP side by its native client (`vtop-node produce` via
   `docker network disconnect`, reconnected after 30 s); 60 s more load; then the whole partition is read
   back (Kafka: `kafka-console-consumer.sh`, compared as text; VTOP: `vtop-node verify`, byte-exact, in
   order). Leaders are observed every 100 ms ([`metadata_probe.py`](metadata_probe.py) for Kafka, the range
-  lease for VTOP).
+  lease for VTOP, where a holder counts only if its own log says that it led at that epoch).
 - **Output.** `results/failover-<stamp>/failover.csv` (one row per system, fault and repetition: unavailability
   window, time to new leader, p99 latency before and after measured from the fixed-rate schedule (a run that
   records `comparable.latency_windows`, #597: "before" holds the records acknowledged in the 30 s before the
