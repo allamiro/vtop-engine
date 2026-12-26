@@ -379,12 +379,40 @@ pub(crate) mod wrap {
             path: &str,
             inode: u64,
             range: std::ops::Range<u64>,
+            after: (&str, &str),
         ) -> Result<vtop_state::CommittedOver, VtopError> {
-            self.0.committed_over(source_type, path, inode, range).await
+            self.0
+                .committed_over(source_type, path, inode, range, after)
+                .await
         }
         async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
             self.0.was_made_before(older, newer).await
         }
+        async fn newest_of_file(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            inode: u64,
+            from: Option<(&str, &str)>,
+            limit: u32,
+        ) -> Result<vtop_state::Newest, VtopError> {
+            self.0
+                .newest_of_file(source_type, path, inode, from, limit)
+                .await
+        }
+
+        async fn files_of_a_path(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            between: (Option<&vtop_state::RowKey>, Option<&vtop_state::RowKey>),
+            limit: u32,
+        ) -> Result<vtop_state::PathPage, VtopError> {
+            self.0
+                .files_of_a_path(source_type, path, between, limit)
+                .await
+        }
+
         async fn is_committed_from(
             &self,
             source_type: SourceType,
