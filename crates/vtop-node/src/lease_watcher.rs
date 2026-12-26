@@ -208,6 +208,7 @@ impl LeaseWatcher {
         let mut published: Option<u64> = None;
         // Reads in a row that got no answer: see `follower_retry`.
         let mut failed_reads: u32 = 0;
+        let mut unknown_leader = crate::unknown_leader::UnknownLeader::default();
         // Whether the next read comes after a short wait: see
         // `LeaseMetadata::look_at_range_lease`.
         let mut looks = false;
@@ -254,6 +255,9 @@ impl LeaseWatcher {
                 Err(NotObserved::NoAnswer(_)) => failed_reads.saturating_add(1),
                 Ok(_) | Err(NotObserved::UnknownRange(_)) => 0,
             };
+            if failed_reads == 0 {
+                unknown_leader = Default::default();
+            }
             match observed {
                 Ok(Some((epoch, holder))) => {
                     if published != Some(epoch) {
@@ -301,11 +305,22 @@ impl LeaseWatcher {
                     // ending, and conflating them is what would make a
                     // transient admin outage need an operator. Suspend keeps
                     // the epoch reactivatable; `demote` would not.
-                    tracing::warn!(
-                        range = %self.range_uuid,
-                        %error,
-                        "lease watch round failed; follower fails closed until it can read again"
-                    );
+                    if let Some(leader) = self.admin.leader_without_address() {
+                        unknown_leader.report(self.range_uuid, leader);
+                        tracing::debug!(
+                            range = %self.range_uuid,
+                            %error,
+                            "lease watch round failed; follower fails closed until it can read \
+                             again"
+                        );
+                    } else {
+                        tracing::warn!(
+                            range = %self.range_uuid,
+                            %error,
+                            "lease watch round failed; follower fails closed until it can read \
+                             again"
+                        );
+                    }
                     if let Some(epoch) = published {
                         beside_the_runtime(|| self.publisher.suspend(epoch));
                     }

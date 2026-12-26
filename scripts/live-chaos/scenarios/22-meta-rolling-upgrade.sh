@@ -568,13 +568,13 @@ dir_digest() { # <dir>
 # follower that watches metadata for its epoch, so it has a lease block and
 # reports, on replica port 3, apart from the range above.
 LEADER="$(wait_meta_leader 1 2 3)"
-meta_admin "$LEADER" create-topic --name "$TOPIC" --topic-uuid "$TOPIC_UUID" \
+meta_admin_leader "$LEADER" create-topic --name "$TOPIC" --topic-uuid "$TOPIC_UUID" \
   --root-range-uuid "$RANGE_ID" > /dev/null \
   || fail "could not create the topic the reporting data node watches"
-meta_admin "$LEADER" register-node --node-uuid "$SPARE_UUID" \
+meta_admin_leader "$LEADER" register-node --node-uuid "$SPARE_UUID" \
   --addr "$REGISTER_HOST_PREFIX.200:$REGISTER_PORT" > /dev/null \
   || fail "could not register the reporting data node $SPARE_UUID"
-REPORTER=$(CHAOS_LEASE_ADMIN_PEERS=1 VTOP_NODE="$OLD_VTOP_NODE" start_follower 3 "" "" "$LEADER")
+REPORTER=$(VTOP_NODE="$OLD_VTOP_NODE" start_follower 3 "" "" "$LEADER")
 REPORTED_LEVEL="$(await_report "$SPARE_UUID" "$OLD_RELEASE")"
 [[ "$REPORTED_LEVEL" == "$OLD_LEVEL" ]] \
   || fail "data node $SPARE_UUID on $OLD_RELEASE reports level $REPORTED_LEVEL; its tag's source says $OLD_LEVEL"
@@ -596,7 +596,7 @@ if [[ "$OLD_LEVEL" -lt "$NEW_LEVEL" ]]; then
     || fail "the refused raise changed the feature level from $LEVEL_BEFORE to $LEVEL_AFTER"
   log "a raise to $NEW_LEVEL was refused while data node $SPARE_UUID runs the previous release"
   stop_node_now "$REPORTER"
-  REPORTER=$(CHAOS_LEASE_ADMIN_PEERS=1 VTOP_NODE="$NEW_VTOP_NODE" start_follower 3 "" "" "$LEADER")
+  REPORTER=$(VTOP_NODE="$NEW_VTOP_NODE" start_follower 3 "" "" "$LEADER")
   await_report "$SPARE_UUID" "$NEW_RELEASE" > /dev/null
   log "data node $SPARE_UUID upgraded: it reports $NEW_RELEASE"
 else

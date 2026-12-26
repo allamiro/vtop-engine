@@ -6105,7 +6105,7 @@ mod tests {
 /// a quorum of durable acks, and a stream that connects late opens
 /// reconciled against the leader (#641).
 #[cfg(test)]
-mod stream_wait_tests {
+pub(crate) mod stream_wait_tests {
     use super::*;
     use std::time::Instant;
 
@@ -6590,7 +6590,7 @@ mod stream_wait_tests {
 
     /// Logs written while `run` executes on this thread, as JSON lines at
     /// INFO and above: the format and filter the binary ships.
-    pub(super) fn capture_logs<T>(run: impl FnOnce() -> T) -> (T, String) {
+    pub(crate) fn capture_logs<T>(run: impl FnOnce() -> T) -> (T, String) {
         #[derive(Clone, Default)]
         struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Captured {

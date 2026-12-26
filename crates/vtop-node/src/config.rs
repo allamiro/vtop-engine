@@ -1881,10 +1881,11 @@ pub struct LeaseConfig {
     /// own co-located metadata node and only the one that happened to
     /// co-locate the leader ever worked (#292).
     ///
-    /// Optional, and empty means today's behaviour exactly: one endpoint, no
-    /// redirect following. That keeps every single-node and harness config
-    /// working untouched, since a single-voter group's only node is always its
-    /// leader.
+    /// Optional, and empty means one endpoint and no redirect following. That
+    /// is enough for a group with a single voter, which is always its leader.
+    /// With more voters list them all: while a voter leads that is not listed,
+    /// this node can neither take the range nor keep it, and says so
+    /// (`crate::unknown_leader`).
     #[serde(default)]
     pub admin_peers: Vec<LeaseAdminPeer>,
 }

@@ -94,3 +94,46 @@ run_wait() {
     [ "$status" -ne 0 ]
     [[ "$output" == *"last reported: 2"* ]]
 }
+
+# with_lib <command> - run <command> with lib.sh sourced and WORK as its
+# scenario directory.
+with_lib() {
+    run bash -c '
+        SCENARIO=leader-test
+        export CHAOS_WORKDIR="$WORK"
+        source "$1/scripts/live-chaos/lib.sh"
+        trap - EXIT
+        WORKDIR="$WORK" CERTS="$WORK/certs"
+        eval "$2"
+    ' _ "$BATS_TEST_DIRNAME/../.." "$1"
+}
+
+@test "a data node's lease names all three metadata voters" {
+    with_lib 'emit_lease_yaml 2'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'admin_endpoint: "127.0.0.1:9202"'* ]]
+    [[ "$output" == *'  admin_peers:'* ]]
+    for id in 1 2 3; do
+        [[ "$output" == *"{ node_id: $id, endpoint: \"127.0.0.1:920$id\" }"* ]]
+    done
+}
+
+@test "a set-up command knows every voter, and a question to one node only that one" {
+    with_lib 'cat "$(emit_leader_admin_config 2)"'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *$'\npeers:\n'* ]]
+    [[ "$output" == *'{ node_id: 3, endpoint: "127.0.0.1:9203" }'* ]]
+    with_lib 'cat "$(emit_admin_config 2)"'
+    [ "$status" -eq 0 ]
+    [[ "$output" == *'endpoint: "127.0.0.1:9202"'* ]]
+    [[ "$output" != *peers* ]]
+}
+
+@test "a lease read goes on to the voters that were not named" {
+    with_lib '
+        lease_field_from() { echo "$1" >>"$WORK/asked"; [[ "$1" == 3 ]] && echo answer; }
+        lease_field 2 field'
+    [ "$status" -eq 0 ]
+    [ "$output" = "answer" ]
+    [ "$(tr '\n' ' ' <"$WORK/asked")" = "2 1 3 " ]
+}

@@ -532,6 +532,47 @@ the code, not run.
 An orderly stop of a healthy node gives an administrative lease back too. So do
 not count on such a lease to keep a range on one node across restarts.
 
+## A data node has no address for the metadata leader
+
+A data node logs this WARN line for a range at once, and then once a minute
+while it lasts. It says it at once again when another such voter leads, or when
+metadata had answered in between:
+
+```text
+the metadata leader is node <N>, and lease.admin_peers has no entry for it, so this node cannot ask it. Until it has one, or another voter leads, this node cannot take the range or keep it, and as a follower it refuses the leader's writes. ...
+```
+
+Only the metadata leader answers for a range's lease. A voter that does not lead
+gives the leader's node id, and the address has to be in the data node's own
+config. So a node that lists one voter works while that voter leads, and is cut
+off by the next metadata election. It has no fault otherwise, and neither does
+the metadata group.
+
+**What it costs.** This node cannot take over the range. If it leads, it loses
+the lease when that runs out. If all replicas of the range have the same gap,
+the range has no leader until a voter that they list leads again.
+
+**What to do.** List every metadata voter in `lease.admin_peers`, the one in
+`admin_endpoint` too, on every data node of the range, and restart them one at a
+time:
+
+```yaml
+lease:
+  admin_endpoint: "meta-1.example.com:9201"
+  admin_peers:
+    - { node_id: 1, endpoint: "meta-1.example.com:9201" }
+    - { node_id: 2, endpoint: "meta-2.example.com:9201" }
+    - { node_id: 3, endpoint: "meta-3.example.com:9201" }
+```
+
+`node_id` is the voter's id in its own config. Do this also after a voter was
+added or replaced. The Helm chart lists every metadata pod by itself.
+
+Releases without this line log `lease agent round failed; retrying`, or on a
+follower `lease watch round failed`, in every round, with `is not the metadata
+leader; it named node <N>`. The same line in every round, with the same number,
+means the same thing. A few of them during an election do not.
+
 ## Cluster plane on Kubernetes
 
 | Symptom | Cause and fix |

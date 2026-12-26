@@ -33,6 +33,7 @@ mod rivals;
 #[path = "../../vtop-adapters/src/test_logs.rs"]
 mod test_logs;
 mod tls;
+mod unknown_leader;
 mod version_report;
 #[cfg(test)]
 mod wedged_range;
