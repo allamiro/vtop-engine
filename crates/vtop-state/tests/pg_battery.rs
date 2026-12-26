@@ -971,6 +971,23 @@ $fn$ LANGUAGE plpgsql;",
     hold.await.unwrap().unwrap();
     let after = store.settings_of_a_connection().await.unwrap();
     assert_eq!(after, before, "after a read that was dropped");
+
+    // ---- 10. What a prune reads ----
+    // For each row it seeks the next one of the path, which it finds at once.
+    let plan = admin.work_of_prune_candidates("2021-01-01T00:00:00+00:00", 1_000);
+    let plan = plan.await.unwrap();
+    let mut next_rows = 0;
+    for (n, line) in plan.iter().enumerate() {
+        if !line.contains(" on batches n") || line.contains("never executed") {
+            continue;
+        }
+        next_rows += 1;
+        assert!(line.contains("idx_batches_commit_newest"), "{plan:#?}");
+        let next = plan[n + 1..].iter().take_while(|l| !l.contains("->"));
+        let mut left_out = next.filter_map(|l| l.split_once("Rows Removed by Filter: "));
+        assert_eq!(left_out.next(), None, "{plan:#?}");
+    }
+    assert_eq!(next_rows, 1, "{plan:#?}");
 }
 
 /// The rows that the scans of a plan passed on, and those they read and left out:

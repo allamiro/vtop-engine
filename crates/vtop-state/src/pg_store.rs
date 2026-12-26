@@ -137,8 +137,10 @@ const MAX_CONFLICT_RETRIES: u32 = 5;
 /// expressions must stay identical to idx_batches_commit_newest and
 /// idx_batches_kafka_max_end in migrations/postgres/0001_state_store.sql. The
 /// Kafka literal is `'kafka'` so the partial index's WHERE is implied by the
-/// query. A committed file or spool row stays while an older row of the same
-/// file that overlaps it is still to be read again, as in the SQLite predicate.
+/// query. For a file or a spool, a row that was archived late replaces the
+/// older rows of its own inode only, and a committed row stays while an older
+/// row of the same file that overlaps it is still to be read again, as in the
+/// SQLite predicate.
 /// A SUPERSEDED row ($4, #567) is deletable on age alone: it is never a
 /// restart cursor.
 macro_rules! pg_prune_predicate_sql {
@@ -225,6 +227,9 @@ macro_rules! pg_prune_predicate_sql {
                   IS NOT DISTINCT FROM (b.progress_end_json::jsonb ->> 'partition') \
               AND (n.progress_end_json::jsonb ->> 'consumer_group') \
                   IS NOT DISTINCT FROM (b.progress_end_json::jsonb ->> 'consumer_group') \
+              AND ((n.progress_end_json::jsonb -> 'resume') IS NULL \
+                   OR (n.progress_end_json::jsonb ->> 'inode') \
+                      IS NOT DISTINCT FROM (b.progress_end_json::jsonb ->> 'inode')) \
               AND (n.created_at > b.created_at \
                    OR (n.created_at = b.created_at AND n.batch_id > b.batch_id)) \
           ) AND NOT EXISTS ( \
@@ -241,6 +246,20 @@ macro_rules! pg_prune_predicate_sql {
               AND (f.progress_end_json::jsonb ->> 'end_byte')::bigint \
                 > (b.progress_start_json::jsonb ->> 'start_byte')::bigint \
           ) END))"
+    };
+}
+
+/// The rows the prune would delete next, as in the SQLite store.
+macro_rules! pg_prune_candidates_sql {
+    () => {
+        concat!(
+            "SELECT ",
+            batch_columns!(),
+            " FROM batches WHERE batch_id IN ( \
+                SELECT b.batch_id FROM batches b WHERE ",
+            pg_prune_predicate_sql!(),
+            " LIMIT $3 ) ORDER BY created_at, batch_id"
+        )
     };
 }
 
@@ -773,6 +792,27 @@ impl PgStateStore {
         }
         read.rollback().await.map_err(map_sqlx)?;
         Ok(work)
+    }
+
+    /// What PostgreSQL did to list the rows a prune would delete: the plan, with
+    /// the rows that each step read. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn work_of_prune_candidates(
+        &self,
+        older_than: &str,
+        limit: u32,
+    ) -> Result<Vec<String>, VtopError> {
+        let lines = sqlx::query_scalar(concat!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) ",
+            pg_prune_candidates_sql!()
+        ))
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(older_than)
+        .bind(i64::from(limit))
+        .bind(BatchState::Superseded.as_str())
+        .fetch_all(&self.pool)
+        .await;
+        lines.map_err(map_sqlx)
     }
 
     /// The answer of the query that read every row of the path, before it was
@@ -1960,19 +2000,12 @@ impl StateStore for PgStateStore {
         limit: u32,
     ) -> Result<Vec<BatchRecord>, VtopError> {
         let rows = with_retry(|| {
-            sqlx::query(concat!(
-                "SELECT ",
-                batch_columns!(),
-                " FROM batches WHERE batch_id IN ( \
-                    SELECT b.batch_id FROM batches b WHERE ",
-                pg_prune_predicate_sql!(),
-                " LIMIT $3 ) ORDER BY created_at, batch_id"
-            ))
-            .bind(BatchState::SourceCommitted.as_str())
-            .bind(older_than)
-            .bind(i64::from(limit))
-            .bind(BatchState::Superseded.as_str())
-            .fetch_all(&self.pool)
+            sqlx::query(pg_prune_candidates_sql!())
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(older_than)
+                .bind(i64::from(limit))
+                .bind(BatchState::Superseded.as_str())
+                .fetch_all(&self.pool)
         })
         .await?;
         rows.into_iter().map(row_to_record).collect()

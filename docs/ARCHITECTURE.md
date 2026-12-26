@@ -513,8 +513,10 @@ What follows from that, in the engine:
   and the old content's higher offset would skip the new content's first
   bytes). A file replaced while the engine was down is read from its first
   byte instead of from the old file's high-water mark. Ledger pruning keeps
-  exactly this row for every path, so the seed is the same before and after
-  any prune. The seed also carries the length the
+  this row for every path, so the seed is the same before and after any prune.
+  A row that was archived late, for a range that failed, does not let the rows
+  of another file at the path go: they stay until a row follows them that is not
+  late. The seed also carries the length the
   most recent committed batch saw its file at (`file_size` in the marker), so a
   `copytruncate` while the engine was down is caught even when the file is
   still longer than the committed offset, and the content fingerprint, so a
@@ -1446,7 +1448,8 @@ Limits:
   bytes no longer match them, is not proven, and the newest row stands: the
   current file is read from byte 0 again, a duplicate bounded by the file,
   never a skip. So does a current file whose rows pruning removed (pruning
-  keeps the newest row per path, which can be the re-read's). Likewise, if
+  keeps the newest row per path, which can be the re-read's; only a row that was
+  archived late, below the position, leaves the current file's row). Likewise, if
   pruning removes the re-read's rows while the rotated file still exists,
   the next restart re-reads it. A file seeded this way keeps its seed. A
   rotated file's own new path has no seed of its own, and is resumed from

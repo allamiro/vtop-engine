@@ -597,7 +597,9 @@ instances never recover the same batch. Required before fleet mode.
   per-path NEWEST committed row (by `(created_at, batch_id)`, which an engine
   never lets go backwards when the host's clock does, #714) so recovery cursor seeding
   is unchanged - the newest, not the highest end_byte, which after a
-  rotation or copytruncate is the old content's row (#564);
+  rotation or copytruncate is the old content's row (#564). A row that was
+  archived late, for a range that failed, only replaces older rows of its own
+  file, not those of the file that is at the path now;
 - for Kafka, retain per (topic, partition, consumer group, topic id) the
   committed row with the HIGHEST end offset - what the restart resumes from
   - and for rows recorded with no topic id the newest, never ranked against a
