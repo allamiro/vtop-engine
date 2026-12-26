@@ -1,0 +1,163 @@
+name: scratch holes (throwaway)
+on:
+  push:
+    branches: [scratch/holes]
+permissions:
+  contents: read
+jobs:
+  overlay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Mount an overlay on a disk and one in memory
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/v/mem
+          sudo mount -t tmpfs -o size=2g tmpfs /mnt/v/mem
+          for on in disk mem; do
+            b=/mnt/v/$on
+            sudo mkdir -p $b/lower $b/upper $b/work /mnt/v/ov-$on
+            sudo mount -t overlay overlay -o "lowerdir=$b/lower,upperdir=$b/upper,workdir=$b/work" /mnt/v/ov-$on
+            sudo chown "$(id -u):$(id -g)" /mnt/v/ov-$on
+            test "$(findmnt -no FSTYPE --target /mnt/v/ov-$on)" = overlay
+          done
+          uname -r
+      - name: What a mapping shows on each filesystem
+        run: |
+          python3 - <<'P'
+          import fcntl, mmap, os, subprocess, sys, time
+          child = '''
+          import mmap, os, sys
+          p, keep = sys.argv[1], sys.argv[2] == "open"
+          fd = os.open(p, os.O_RDWR)
+          m = mmap.mmap(fd, 0)
+          assert m[5000] == ord("x")
+          if keep: fd2 = os.dup(fd)
+          # mmap keeps a duplicate of its own descriptor: closed too, or the file is open.
+          for name in os.listdir("/proc/self/fd"):
+              n = int(name)
+              if n <= 2: continue
+              try:
+                  if os.path.samestat(os.fstat(n), os.stat(p)) and not keep: os.close(n)
+              except OSError: pass
+          print("mapped", flush=True); sys.stdin.readline()
+          m[5000] = ord("y")
+          print("written", flush=True); sys.stdin.readline()
+          os._exit(0)
+          '''
+          child = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in child.split("\n"))
+          for d in ("/dev/shm", os.environ["RUNNER_TEMP"], "/mnt/v/ov-disk", "/mnt/v/ov-mem"):
+              for keep in ("open", "closed"):
+                  p = os.path.join(d, "mapped-" + keep)
+                  with open(p, "wb") as f:
+                      f.write(b"x" * 8192); os.fsync(f.fileno())
+                  before = os.stat(p).st_ctime_ns
+                  time.sleep(0.1)
+                  c = subprocess.Popen([sys.executable, "-c", child, p, keep], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                  assert c.stdout.readline() == "mapped\n"
+                  fd = os.open(p, os.O_RDONLY)
+                  try:
+                      fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK); lease = "granted"
+                  except OSError as e:
+                      lease = "refused (%s)" % e
+                  c.stdin.write("\n"); c.stdin.flush()
+                  assert c.stdout.readline() == "written\n"
+                  now = os.pread(fd, 8192, 0)[5000] == ord("y")
+                  still = fcntl.fcntl(fd, fcntl.F_GETLEASE) == fcntl.F_WRLCK
+                  moved = os.stat(p).st_ctime_ns != before
+                  print(f"{d}: descriptor {keep}: lease {lease}, after the write intact={still}, write read back={now}, ctime moved={moved}")
+                  c.stdin.write("\n"); c.stdin.flush(); c.wait(); os.close(fd)
+          P
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-adapters --lib --test delete_waiting_gauge --locked --no-fail-fast
+      - name: The tests of the comparison, their files on each overlay and in memory
+        if: always()
+        run: |
+          set -o pipefail
+          bad=0
+          for d in /mnt/v/ov-disk /mnt/v/ov-mem /dev/shm; do
+            echo "== $d"
+            TMPDIR=$d cargo test -p vtop-adapters --lib --locked --no-fail-fast -- before_delete_tests 2>&1 | tee on.log || bad=1
+            grep -q 'test result: ok. [1-9]' on.log || bad=1
+          done
+          TMPDIR=/mnt/v/ov-mem timeout 900 cargo test -p vtop-cli --lib --locked --no-fail-fast -- deleted:: 2>&1 | tee on.log || bad=1
+          grep -q 'test result: ok. [1-9]' on.log || bad=1
+          exit $bad
+      - name: A long file on a real overlay
+        if: always()
+        run: |
+          set -o pipefail
+          t=crates/vtop-adapters/src/file_source/before_delete_tests.rs
+          b=crates/vtop-adapters/src/file_source/before_delete.rs
+          cp $t /tmp/t.rs; cp $b /tmp/b.rs
+          test "$(grep -c '"/dev/shm"' $t)" = 1
+          sed -i 's#"/dev/shm"#"/mnt/v/ov-mem"#' $t
+          cargo test -p vtop-adapters --lib --locked -- a_long_file_in_memory 2>&1 | tee with.log
+          grep -q 'test result: ok. 1 passed' with.log
+          sed -i 's/\[TMPFS, RAMFS, OVERLAY\]/[TMPFS, RAMFS]/' $b
+          ! cmp -s $b /tmp/b.rs
+          cargo test -p vtop-adapters --lib --locked -- a_long_file_in_memory 2>&1 | tee without.log || true
+          grep -q 'test result: FAILED. 0 passed; 1 failed' without.log
+          cp /tmp/t.rs $t; cp /tmp/b.rs $b
+          git diff --exit-code -- crates
+      - name: Without each part its test fails
+        if: always()
+        run: |
+          cat > /tmp/put.py <<'P'
+          import sys
+          p, a, b = sys.argv[1:]
+          s = open(p).read()
+          assert s.count(a) == 1, a
+          open(p, 'w').write(s.replace(a, b))
+          P
+          bad=0
+          without() {
+            echo "::group::$1: $2 ($4)"
+            cp "$1" /tmp/keep.rs
+            python3 /tmp/put.py "$1" "$2" "$3"
+            cargo test -p vtop-adapters --lib --locked -- "$4" 2>&1 | tee /tmp/lost.log || true
+            cp /tmp/keep.rs "$1"
+            echo "::endgroup::"
+            if grep -q "test result: FAILED. 0 passed; 1 failed" /tmp/lost.log; then
+              echo "fails without: $2"
+            else
+              echo "NOT CAUGHT: $2"; bad=1
+            fi
+          }
+          d=crates/vtop-adapters/src/file_source/before_delete.rs
+          f=crates/vtop-adapters/src/file_source.rs
+          without $d '[TMPFS, RAMFS, OVERLAY]' '[TMPFS, RAMFS]' 'an_overlay_is_taken_for'
+          without $f 'late.set(Some(until));' 'late.set(Some(until + Duration::from_secs(3600)));' 'a_long_comparison_in_one_attempt'
+          without $f 'late.set(None);' '' 'a_long_comparison_in_one_attempt'
+          without $f 'if !stops {' 'if !stops || each.is_zero() {' 'an_engine_that_stops_compares_no_file'
+          git diff --exit-code -- crates
+          exit $bad
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast
