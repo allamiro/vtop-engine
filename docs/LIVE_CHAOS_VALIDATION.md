@@ -15,6 +15,15 @@ scripts/live-chaos/run-all.sh
 For a faster local correctness pass, build the same packages without
 `--release` and run with `CHAOS_PROFILE=debug`.
 
+The scenarios with a stock Kafka client (17 to 21, 24 to 27, 30, 32 and 33) need
+`kcat` or `kafkacat`. Use one on librdkafka 2.5.0 or newer; `kcat -V` prints the
+release. An idempotent producer of librdkafka 2.3.0 and 2.4.0 can stop by itself with
+`Unable to reconstruct MessageSet` after a failover
+([librdkafka #4736](https://github.com/confluentinc/librdkafka/issues/4736)), and
+Ubuntu 24.04's `kcat` runs on 2.3.0. CI installs its client with
+`scripts/live-chaos/install-kafka-client.sh`: Ubuntu's `kcat` on the
+librdkafka release that `Cargo.lock` pins.
+
 The Linux host needs `bash`, `openssl`, `curl`, a C compiler, `unshare`, `ip`,
 and `iptables`. Unprivileged user and mount namespaces must be enabled. Each
 scenario owns a fresh `$TMPDIR/vtop-chaos.*` directory (`/tmp` when `TMPDIR`
@@ -303,7 +312,8 @@ runs scenarios 27, 28 and 30 to 33 with release binaries and the Helm chart's
 default lease (`helm/vtop/values.yaml`: 15 s long, renewed every 5 s, polled
 every 2 s), `CHAOS_KAFKA_FAILOVER_LIMIT_SECONDS=90`, four times each on a fresh
 cluster, and writes every result line to its job summary and an artifact. It
-runs when dispatched, and on a pull request that changes it or one of those
+runs when dispatched, and on a pull request that changes it, the script that
+installs its client (`scripts/live-chaos/install-kafka-client.sh`) or one of those
 scenarios; it does not run on every pull request.
 
 **Conditions.** One GitHub-hosted `ubuntu-latest` runner (2 vCPUs), every
