@@ -1,0 +1,35 @@
+name: without each part, alone (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/recognised-below-*
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  without:
+    name: without each part of it
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal && rustup default stable
+    - name: of the last commit
+      run: 's=without_below.py
+
+        if git log -1 --format=%s HEAD~1 | grep -q ''a start finds out again''; then
+        s=without.py; fi
+
+        echo "$s"
+
+        python3 ".github/scratch/$s"
+
+        '
