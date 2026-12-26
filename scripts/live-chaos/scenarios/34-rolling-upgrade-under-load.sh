@@ -84,9 +84,7 @@ VALUE_BYTES=128
 
 require_binaries
 transport_plaintext && fail "scenario 34 needs TLS: candidates cannot run under CHAOS_TRANSPORT=plaintext"
-# Voters restart, so every lease agent must follow the metadata leader; v2
-# is the format a replicated range is recommended to use (the soak's choice).
-export CHAOS_LEASE_ADMIN_PEERS=1
+# v2 is the format a replicated range is recommended to use (the soak's choice).
 export CHAOS_SEGMENT_FORMAT=v2
 
 # --- the chain ----------------------------------------------------------------
@@ -359,12 +357,12 @@ for id in 1 2 3; do
 done
 meta_admin 1 init --members 1,2,3 > /dev/null
 META_LEADER_ID="$(wait_meta_leader 1 2 3)"
-meta_admin "$META_LEADER_ID" create-topic \
+meta_admin_leader "$META_LEADER_ID" create-topic \
   --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null \
   || fail "could not create the topic in metadata"
 for n in 1 2 3; do
   read -r uuid _ <<< "$(candidate_identity "$n")"
-  meta_admin "$META_LEADER_ID" register-node \
+  meta_admin_leader "$META_LEADER_ID" register-node \
     --node-uuid "$uuid" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null \
     || fail "could not register data node $uuid"
 done

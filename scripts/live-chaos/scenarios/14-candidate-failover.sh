@@ -59,7 +59,7 @@ log "meta nodes up: $M1 $M2 $M3"
 meta_admin 1 init --members 1,2,3 > /dev/null
 LEADER_ID="$(wait_meta_leader 1 2 3)"
 log "meta leader elected: node $LEADER_ID"
-meta_admin "$LEADER_ID" create-topic \
+meta_admin_leader "$LEADER_ID" create-topic \
   --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null \
   || fail "could not create the topic in metadata"
 # The lease is granted only to a REGISTERED node — an acquisition naming an
@@ -67,7 +67,7 @@ meta_admin "$LEADER_ID" create-topic \
 # indistinguishable from a lost race by design). Found the hard way: three
 # healthy candidates polling forever while metadata refused every one of them.
 for node in "$LEADER_UUID" "$FOLLOWER1_UUID" "$FOLLOWER2_UUID"; do
-  meta_admin "$LEADER_ID" register-node \
+  meta_admin_leader "$LEADER_ID" register-node \
     --node-uuid "$node" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null \
     || fail "could not register data node $node"
 done

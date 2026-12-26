@@ -536,7 +536,7 @@ observability:
 #[cfg(test)]
 mod config_corpus {
     use super::*;
-    use crate::config::{DataNodeConfig, MetaNodeConfig, ObservabilityConfig};
+    use crate::config::{DataNodeConfig, LeaseConfig, MetaNodeConfig, ObservabilityConfig};
     use serde_yaml::Value;
     use std::path::{Path, PathBuf};
 
@@ -594,12 +594,10 @@ mod config_corpus {
         assert!(checked >= 6, "only {checked} node configs were found");
     }
 
-    /// The `observability:` blocks the node docs show are what the node accepts.
-    #[test]
-    fn the_node_observability_snippets_parse() {
-        let path = root().join("docs/NODE_OBSERVABILITY.md");
-        let text = std::fs::read_to_string(&path).expect("docs/NODE_OBSERVABILITY.md");
-        let mut checked = 0;
+    /// What stands under `key` in each YAML block of a page that has only that key.
+    fn snippets_of(page: &str, key: &str) -> Vec<Value> {
+        let text = std::fs::read_to_string(root().join(page)).expect(page);
+        let mut found = Vec::new();
         let mut body: Option<Vec<&str>> = None;
         for line in text.lines() {
             let trimmed = line.trim_start();
@@ -607,16 +605,10 @@ mod config_corpus {
                 None if trimmed == "```yaml" => body = Some(Vec::new()),
                 Some(lines) if trimmed == "```" => {
                     let snippet = lines.join("\n");
-                    let value: Value = serde_yaml::from_str(&snippet).expect("YAML");
-                    if top_level_keys(&value) == ["observability"] {
-                        let observability = value.get("observability").expect("observability");
-                        serde_yaml::from_value::<ObservabilityConfig>(observability.clone())
-                            .unwrap_or_else(|error| {
-                                panic!(
-                                    "an observability snippet does not parse: {error}\n{snippet}"
-                                )
-                            });
-                        checked += 1;
+                    let value: Value = serde_yaml::from_str(&snippet)
+                        .unwrap_or_else(|error| panic!("{page}: no YAML: {error}\n{snippet}"));
+                    if top_level_keys(&value) == [key] {
+                        found.extend(value.get(key).cloned());
                     }
                     body = None;
                 }
@@ -624,9 +616,50 @@ mod config_corpus {
                 None => {}
             }
         }
+        found
+    }
+
+    /// The `observability:` blocks the node docs show are what the node accepts.
+    #[test]
+    fn the_node_observability_snippets_parse() {
+        let snippets = snippets_of("docs/NODE_OBSERVABILITY.md", "observability");
         assert!(
-            checked >= 2,
-            "only {checked} observability snippets were found"
+            snippets.len() >= 2,
+            "only {} observability snippets were found",
+            snippets.len()
         );
+        for snippet in snippets {
+            serde_yaml::from_value::<ObservabilityConfig>(snippet.clone()).unwrap_or_else(
+                |error| panic!("an observability snippet does not parse: {error}\n{snippet:?}"),
+            );
+        }
+    }
+
+    /// The `lease:` block of the troubleshooting page shows the addresses alone. With
+    /// the other two required keys it is what a data node accepts, and it lists each
+    /// voter once, the one in `admin_endpoint` too, as the page says.
+    #[test]
+    fn the_lease_snippet_parses_and_lists_every_voter() {
+        let snippets = snippets_of("docs/operate/troubleshooting.md", "lease");
+        assert!(!snippets.is_empty(), "no lease snippet was found");
+        for mut snippet in snippets {
+            for (key, value) in [
+                ("server_name", "meta"),
+                ("topic_uuid", "aaaaaaaa-0000-0000-0000-0000000000f1"),
+            ] {
+                let known = snippet.as_mapping_mut().expect("a mapping");
+                known.entry(key.into()).or_insert_with(|| value.into());
+            }
+            let lease: LeaseConfig = serde_yaml::from_value(snippet.clone())
+                .unwrap_or_else(|error| panic!("a lease snippet: {error}\n{snippet:?}"));
+            let peers = &lease.admin_peers;
+            let ids: std::collections::BTreeSet<_> = peers.iter().map(|p| p.node_id).collect();
+            assert!(ids.len() == peers.len() && ids.len() >= 3, "{peers:?}");
+            assert!(
+                peers.iter().any(|p| p.endpoint == lease.admin_endpoint),
+                "{} is not in {peers:?}",
+                lease.admin_endpoint
+            );
+        }
     }
 }
