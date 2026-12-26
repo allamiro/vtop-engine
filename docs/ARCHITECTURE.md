@@ -1891,6 +1891,18 @@ upload through a persisted multipart session when the backend advertises
   sends only the missing parts. Under a per-attempt key nothing will name the
   session again, so it is aborted as before. A replay whose bytes differ (the
   source grew) names another key and leaves the old session to the sweep.
+- **The session file is the only record of the upload's id,** so it is not
+  overwritten or deleted while an upload it names may still have to be aborted.
+  Nor does it hold the object up, because the source may lose what is not yet
+  archived. A file that cannot be read (its owner, a bad disk), that a newer
+  release wrote, that is not this upload's, or whose upload the store refuses
+  to abort is renamed to `<id>.<why>.multipart.json`, and the object goes on
+  with a new upload in the same attempt. The sweep looks at such a file too:
+  it aborts the upload once it can read the file, and keeps the file until
+  then. Two cases differ. A read error that passes by itself (no file
+  descriptor or memory left, an interrupted call, a timeout) fails the batch,
+  and the replay reads the file again. A damaged file is replaced, with a
+  warning.
 - Abandoned sessions are swept at startup and, while the engine runs, every
   quarter of `multipart_abandon_after_secs` (at most every 15 minutes). A
   bucket lifecycle rule (`AbortIncompleteMultipartUpload`) is the backstop for

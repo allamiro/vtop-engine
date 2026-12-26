@@ -31,7 +31,7 @@ Built with [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz)
 | `meta_decode` | the metadata tier's payload decoders, selected by the input's first byte: `MetadataCommand::decode`, `MetadataResponse::decode`, `MetaMembership::decode`, `MetaStateMachine::decode_snapshot`, and the log entry frame through `MetaLog::open_in` (frames as written to a chunk, the first frame again with its checksum repaired, and an entry kind with its payload in a valid frame) | never panics. A value that decodes encodes, decodes to itself and encodes to the same bytes again. A log entry the log reads is the value its payload decoder gives, and a payload that decoder refuses is refused by the log as corruption or as a newer release's record (`NewerFormat`), never read and never an I/O error. Seeds: the golden vectors of `crates/vtop-meta/tests/codec_golden.rs` (`golden-*`), one value of every command and response kind, the membership shapes, snapshot payloads and entry frames, and an unknown command kind (`newer-*`) |
 | `vtpm_frame` | `VtpmFrame::decode` and the streaming `read_frame` (the metadata peer and admin transport), then the payload decoder of the frame's kind | never panics; a decoded frame re-encodes to its own bytes. Decoded as sent and with the checksum repaired. Seeds: a frame of every kind, most with a real payload |
 | `ledger_rows` | `vtop_cli::coverage::parse_digest` (the `ledger-digest-*.jsonl` prune digest), `BatchRecord` and `ProgressMarker` JSON per line, and the coverage audit (`audit`, `unit_ranges`, `rotation_unproven`) over what parses | never panics; a row and a marker that read write back to text that reads the same. Seeds: a digest `write_digest` wrote, its rows, and the markers written before #578 and before the tail fingerprint |
-| `session_files` | the multipart upload session (`MultipartSession` JSON) and the scrub cursor (`vtop_cli::scrub::parse_cursor`) | never panics; a session round-trips. Seeds: the v0.8.0 session fixture, a completed session with an Object Lock retention (#684), two cursors |
+| `session_files` | the multipart upload session (`vtop_upload::multipart::parse_session`) and the scrub cursor (`vtop_cli::scrub::parse_cursor`) | never panics; a session round-trips. Seeds: the v0.8.0 session fixture, a completed session with an Object Lock retention (#684), two cursors |
 | `audit_record` | `vtop_observe::audit::read_record` per line | never panics; a newer version or an unknown value stays `Unknown`, not-JSON stays `Malformed`, a v1 record round-trips. Seeds: `audit-v1.jsonl`, its lines, a newer version, an unknown action, a torn line |
 | `redact` | `vtop_observe::otel::redact`, `vtop_observe::audit::redact` and `vtop_upload::multipart::redact_urls`, over the input as a message, and over a message that holds the input as a URL's password and around that URL | never panics; the marks at both ends of the password, the signature and the access key id are gone. Seeds are written by hand: a character of more than one byte before a URL, passwords and queries with quotes, slashes and spaces, an IPv6 host |
 
@@ -173,11 +173,11 @@ every mutant the tests missed. A pull request that changes the nightly
 workflow runs every gated leg in full; of a report-only leg it lists the
 mutants and builds the tests.
 
-For `vtop-adapters`, one leg runs `continuity.rs` and `rotated.rs`, and five
-legs run a fifth of the mutants of `file_source.rs` each (cargo-mutants'
-`--shard k/5 --sharding round-robin`). A shard only reports its score. When
-the legs are done, the job `mutation (gated) vtop-adapters-file-source` puts
-all five outcomes together and gates the file on its score over all of them,
+For `vtop-adapters`, `continuity.rs` and `rotated.rs` have a leg each, and
+eight legs run an eighth of the mutants of `file_source.rs` each
+(cargo-mutants' `--shard k/8 --sharding round-robin`). A shard only reports
+its score. When the legs are done, the job `mutation (gated) vtop-adapters-file-source` puts
+all eight outcomes together and gates the file on its score over all of them,
 with the threshold in the table. It refuses unless every mutant that
 `cargo mutants --list` prints for the file was tested exactly once
 (`scripts/mutants-gate.py --all-mutants`), so a missing or unfinished shard
@@ -189,6 +189,11 @@ caught, 59 survived and 14 timed out. That score of 0.919515 missed the
 0.92 gate. After two assertions were added, five shards took 78 to 122
 minutes each and scored 0.928: 842 of the 907 viable mutants were caught, 52
 survived and 13 timed out.
+
+By 27 December 2026 the file had 1379 mutants, and two of five shards were
+cancelled at the 200-minute limit with 251 and 258 of their 276 done. It runs
+as eight shards since. `continuity.rs` and `rotated.rs` were one leg until it
+was cancelled at the same limit that day.
 
 The original `vtop-adapters` campaign left 17 of 626 mutants alive, with
 none excluded. Examples include

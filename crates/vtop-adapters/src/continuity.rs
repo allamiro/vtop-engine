@@ -430,9 +430,15 @@ fn is_a_birth(at: &DateTime<Utc>) -> bool {
 
 /// Not `Metadata::created`: the standard library asks the kernel only when it
 /// is built for glibc, and there are releases built for musl.
-#[cfg(target_os = "linux")]
 fn birth_time(file: &std::fs::File) -> Option<DateTime<Utc>> {
-    statx_birth_time(file, rustix::fs::AtFlags::empty())
+    #[cfg(target_os = "linux")]
+    {
+        statx_birth_time(file, rustix::fs::AtFlags::empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        in_utc(file.metadata().ok()?.created().ok()?)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -447,11 +453,6 @@ fn statx_birth_time(
         return None;
     }
     DateTime::from_timestamp(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn birth_time(file: &std::fs::File) -> Option<DateTime<Utc>> {
-    in_utc(file.metadata().ok()?.created().ok()?)
 }
 
 #[cfg(test)]
