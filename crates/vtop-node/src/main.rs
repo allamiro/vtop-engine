@@ -28,6 +28,7 @@ mod promotion;
 mod promotion_crash_sweep;
 mod rivals;
 mod tls;
+mod unknown_leader;
 mod version_report;
 #[cfg(test)]
 mod wedged_range;
