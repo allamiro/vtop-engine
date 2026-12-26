@@ -1,0 +1,30 @@
+name: scratch take over
+on:
+  push:
+    branches: [scratch/take-over]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  proof:
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: fmt, clippy, tests, and without the change
+            run: set -o pipefail; cargo fmt --all --check && cargo clippy -p vtop-node --all-targets --locked -- -D warnings && { timeout 1800 cargo test -p vtop-node --locked --no-fail-fast 2>&1 | tee out.txt | grep -E '^test result|FAILED|panicked|^error|Running|open_report|has been running|leader_waits|that_waits_for|disk_hangs' || { tail -n 60 out.txt; exit 1; }; }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
+      - if: always()
+        run: bash .github/without.sh
