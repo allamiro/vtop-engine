@@ -425,7 +425,7 @@ fn sweep_interrupted_writes(env: &Env, directory: &Path, catalog: &StartupCatalo
         // operator will otherwise never see.
         match env.storage.remove_file(path) {
             Ok(()) => removed_any = true,
-            Err(error) => eprintln!(
+            Err(error) => crate::stderr_line!(
                 "could not remove interrupted atomic write {}: {error}",
                 path.display()
             ),
@@ -437,7 +437,7 @@ fn sweep_interrupted_writes(env: &Env, directory: &Path, catalog: &StartupCatalo
     // success should stay done. Failure is as non-fatal as a failed removal.
     if removed_any {
         if let Err(error) = env.storage.sync_dir(directory) {
-            eprintln!(
+            crate::stderr_line!(
                 "could not sync {} after sweeping interrupted writes: {error}",
                 directory.display()
             );
@@ -1800,7 +1800,7 @@ impl SegmentSet {
                     Ok(size) => Some(size),
                     Err(error) => {
                         if tried.is_none() {
-                            eprintln!(
+                            crate::stderr_line!(
                                 "the size of {} could not be read, so retention counts it as \
                                  zero until it can be: {error}",
                                 sidecar.display()

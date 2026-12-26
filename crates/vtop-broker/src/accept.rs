@@ -25,7 +25,7 @@ where
         match accept().await {
             Ok(accepted) => return accepted,
             Err(error) => {
-                vtop_meta::stderr_line!("warning: {plane} accept failed ({error}); retrying");
+                vtop_log::stderr_line!("warning: {plane} accept failed ({error}); retrying");
                 tokio::time::sleep(delay).await;
             }
         }
