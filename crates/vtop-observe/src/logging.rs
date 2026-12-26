@@ -126,7 +126,13 @@ where
         .and_then(|value| tracing_subscriber::EnvFilter::try_new(value).ok())
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new(level.to_lowercase()))
         .or(AuditTarget);
-    let logs = tracing_subscriber::fmt::layer().with_writer(writer);
+    // A line that `writer` does not take is dropped. With this set to true the
+    // library reports that with `eprintln!`, which panics when stderr cannot be
+    // written, and stderr is where the logs go. False is what the layer starts
+    // with today, but its documentation says true.
+    let logs = tracing_subscriber::fmt::layer()
+        .with_writer(writer)
+        .log_internal_errors(false);
     if json && correlate {
         logs.json()
             .event_format(Correlated(
@@ -240,6 +246,81 @@ mod tests {
         std::env::set_var(FORMAT_ENV, "text");
         assert!(!json_requested());
         std::env::remove_var(FORMAT_ENV);
+    }
+
+    /// Logs go to stderr, which can be a file on a full disk or a pipe whose
+    /// reader is gone. Run in a process of its own whose stderr is such a pipe,
+    /// without the harness's capture, which would take the library's own line.
+    #[test]
+    fn a_log_line_that_cannot_be_written_is_dropped() {
+        use std::io::Write as _;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        /// Keeps what it was given, and takes none of it.
+        struct Full(Arc<Mutex<Vec<String>>>);
+        impl std::io::Write for Full {
+            fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+                let line = String::from_utf8_lossy(line).into_owned();
+                self.0.lock().unwrap().push(line);
+                Err(std::io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        const CHILD: &str = "VTOP_TEST_STDERR_IS_CLOSED";
+        if std::env::var_os(CHILD).is_some() {
+            // Until the parent has closed its end of stderr.
+            std::io::read_to_string(std::io::stdin()).unwrap();
+            assert!(writeln!(std::io::stderr(), "is it closed?").is_err());
+            let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+                .with_simple_exporter(opentelemetry_sdk::trace::InMemorySpanExporter::default())
+                .build();
+            for (json, correlate) in [(false, false), (true, false), (true, true)] {
+                let tried = Arc::new(Mutex::new(Vec::new()));
+                let to = Arc::clone(&tried);
+                let writer = move || Full(Arc::clone(&to));
+                let layer = log_layer_with_writer("info", None, json, correlate, writer);
+                let subscriber = tracing_subscriber::registry()
+                    .with(crate::otel::layer(&provider))
+                    .with(layer);
+                tracing::subscriber::with_default(subscriber, || {
+                    let span = tracing::info_span!(target: "vtop_cli", "a span");
+                    let _in_it = span.enter();
+                    tracing::warn!("a line");
+                    tracing::error!("another one");
+                });
+                let tried = tried.lock().unwrap();
+                assert_eq!(tried.len(), 2, "json {json}, correlate {correlate}");
+                for line in tried.iter() {
+                    assert_eq!(line.starts_with("{\"trace_id\":\""), correlate, "{line}");
+                }
+            }
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--nocapture",
+                "logging::tests::a_log_line_that_cannot_be_written_is_dropped",
+            ])
+            .env(CHILD, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        drop(child.stdin.take());
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the test did not run: {stdout}"
+        );
     }
 
     #[test]

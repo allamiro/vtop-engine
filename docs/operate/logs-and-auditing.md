@@ -6,7 +6,9 @@ audit trail, and where the other evidence lives.
 
 ## Logs
 
-Logs go to stderr.
+Logs go to stderr. A line that cannot be written is dropped. A pipe or socket that is
+full because its reader is stuck is another matter: the engine waits at the next line
+until the reader goes on ([VtopEngineNotCycling](runbooks.md#vtopenginenotcycling)).
 
 | Setting | Effect |
 |---|---|
