@@ -1018,27 +1018,13 @@ impl FencingEpochJournal {
             .storage
             .open(&path, OpenMode::CreateAppend)
             .map_err(|source| Self::io(&path, source))?;
-        let mut len = file.len().map_err(|source| Self::io(&path, source))?;
-        if len > 0 && len < HEADER_BYTES {
-            // Only the journal's creation writes a file this short, and it
-            // fsyncs the header before the first open returns, so no entry
-            // was ever written after one cut short by a crash or a full disk.
-            // Written again rather than refused (#727): refusing kept a node
-            // down over a journal that never held an epoch. A short file
-            // that is not the start of a header was not written by this
-            // code, and is still refused.
-            let mut partial = vec![0_u8; len as usize];
-            file.seek(SeekFrom::Start(0))
-                .and_then(|_| file.read_exact(&mut partial))
-                .map_err(|source| Self::io(&path, source))?;
-            let mut header = MAGIC.to_vec();
-            header.extend_from_slice(&VERSION.to_be_bytes());
-            if !header.starts_with(&partial) {
-                return Err(Self::corrupt(format!(
-                    "journal is {len} bytes, shorter than its {HEADER_BYTES}-byte header, and \
-                     they are not the start of one"
-                )));
-            }
+        let DecodedJournal {
+            len,
+            valid_bytes,
+            entries,
+            dispute_gate,
+        } = read_journal(file.as_mut(), &path)?;
+        if len > 0 && valid_bytes == 0 {
             vtop_log::stderr_line!(
                 "warning: fencing-epoch journal {} held only {len} of its {HEADER_BYTES} header \
                  bytes, left by a creation that a crash or a full disk cut short. It never held \
@@ -1047,9 +1033,8 @@ impl FencingEpochJournal {
                  disk is still full: then free space (#727)",
                 path.display()
             );
-            len = 0;
         }
-        if len == 0 {
+        if valid_bytes == 0 {
             // Cut first: a short header found above is written over whole.
             // fsync of the file is not enough: without syncing the directory,
             // a power loss can lose the directory entry itself and take the
@@ -1097,66 +1082,7 @@ impl FencingEpochJournal {
                 break_marker,
             });
         }
-        // Bounded BEFORE allocating. The length comes off a file this process
-        // did not necessarily write, and reserving on it lets a malformed or
-        // truncated-then-grown journal exhaust memory during recovery — taking
-        // the broker down at exactly the moment it is trying to come back.
-        let max_bytes = HEADER_BYTES + (MAX_ENTRIES as u64) * (ENTRY_BYTES as u64);
-        if len > max_bytes {
-            return Err(Self::corrupt(format!(
-                "journal is {len} bytes; the bound for {MAX_ENTRIES} epochs is {max_bytes}"
-            )));
-        }
-        let mut bytes = vec![0_u8; len as usize];
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_exact(&mut bytes))
-            .map_err(|source| Self::io(&path, source))?;
-        if &bytes[0..8] != MAGIC {
-            return Err(Self::corrupt("bad magic".to_owned()));
-        }
-        let version = u16::from_be_bytes([bytes[8], bytes[9]]);
-        if version > VERSION_DISPUTE_PENDING {
-            return Err(Self::corrupt(format!(
-                "unsupported version {version}, written by a newer release; this release \
-                 reads versions {VERSION} and {VERSION_DISPUTE_PENDING}"
-            )));
-        }
-        if version != VERSION && version != VERSION_DISPUTE_PENDING {
-            return Err(Self::corrupt(format!(
-                "invalid version {version}; no release writes it"
-            )));
-        }
-        let dispute_gate = version == VERSION_DISPUTE_PENDING;
-        let body = &bytes[HEADER_BYTES as usize..];
-        // A torn tail is a partial entry, not corruption: the process died
-        // mid-append. Everything before it was fsynced and is usable, so
-        // recover the whole entries and drop the fragment — the same rule the
-        // segment recovery path applies.
-        let whole = body.len() / ENTRY_BYTES;
-        let mut entries = Vec::with_capacity(whole);
-        for index in 0..whole {
-            let at = index * ENTRY_BYTES;
-            let epoch = u64::from_be_bytes(body[at..at + 8].try_into().expect("fixed width"));
-            let start_offset =
-                u64::from_be_bytes(body[at + 8..at + 16].try_into().expect("fixed width"));
-            // Both fields must be non-decreasing. A file that says otherwise
-            // was not written by this code, and reading it would produce a
-            // truncation target that silently discards acknowledged records.
-            if let Some(previous) = entries.last().copied() {
-                let previous: EpochStart = previous;
-                if epoch <= previous.epoch || start_offset < previous.start_offset {
-                    return Err(Self::corrupt(format!(
-                        "entry {index} (epoch {epoch}, start {start_offset}) does not advance on \
-                         (epoch {}, start {})",
-                        previous.epoch, previous.start_offset
-                    )));
-                }
-            }
-            entries.push(EpochStart {
-                epoch,
-                start_offset,
-            });
-        }
+        let whole = entries.len();
         // A torn tail must be removed from the FILE, not just from memory.
         // Leaving the fragment means the next append lands after it, so every
         // entry from then on is misaligned by however many bytes it held — and
@@ -1164,7 +1090,6 @@ impl FencingEpochJournal {
         // boundaries. That either refuses to open, permanently losing a
         // history this code had already recovered once, or silently yields
         // wrong offsets. Same rule the segment recovery path applies.
-        let valid_bytes = HEADER_BYTES + (whole as u64) * (ENTRY_BYTES as u64);
         let mut unsettled = false;
         if valid_bytes != len {
             // A cut the disk refuses is made by the next write, which is the
@@ -2309,6 +2234,125 @@ impl FencingEpochJournal {
     fn corrupt(message: String) -> BrokerError {
         BrokerError::EpochJournalCorrupt(format!("fencing-epoch journal: {message}"))
     }
+}
+
+/// What the file of a journal says.
+pub(crate) struct DecodedJournal {
+    /// The length of the file.
+    len: u64,
+    /// The length of the header and the whole entries. What follows is a torn
+    /// entry. Zero without a whole header: the file is empty, or its creation
+    /// was cut short.
+    valid_bytes: u64,
+    pub(crate) entries: Vec<EpochStart>,
+    /// The version says that a dispute may be recorded beside the journal.
+    dispute_gate: bool,
+}
+
+/// Read a journal and change nothing. What to do about a torn end is for the
+/// caller to say.
+pub(crate) fn read_journal(
+    file: &mut dyn StorageFile,
+    path: &Path,
+) -> BrokerResult<DecodedJournal> {
+    let io = |source| FencingEpochJournal::io(path, source);
+    let corrupt = FencingEpochJournal::corrupt;
+    let len = file.len().map_err(io)?;
+    if len > 0 && len < HEADER_BYTES {
+        // Only the journal's creation writes a file this short, and it
+        // fsyncs the header before the first open returns, so no entry
+        // was ever written after one cut short by a crash or a full disk.
+        // Written again rather than refused (#727): refusing kept a node
+        // down over a journal that never held an epoch. A short file
+        // that is not the start of a header was not written by this
+        // code, and is still refused.
+        let mut partial = vec![0_u8; len as usize];
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_exact(&mut partial))
+            .map_err(io)?;
+        let mut header = MAGIC.to_vec();
+        header.extend_from_slice(&VERSION.to_be_bytes());
+        if !header.starts_with(&partial) {
+            return Err(corrupt(format!(
+                "journal is {len} bytes, shorter than its {HEADER_BYTES}-byte header, and \
+                 they are not the start of one"
+            )));
+        }
+    }
+    if len < HEADER_BYTES {
+        return Ok(DecodedJournal {
+            len,
+            valid_bytes: 0,
+            entries: Vec::new(),
+            dispute_gate: false,
+        });
+    }
+    // Bounded BEFORE allocating. The length comes off a file this process
+    // did not necessarily write, and reserving on it lets a malformed or
+    // truncated-then-grown journal exhaust memory during recovery — taking
+    // the broker down at exactly the moment it is trying to come back.
+    let max_bytes = HEADER_BYTES + (MAX_ENTRIES as u64) * (ENTRY_BYTES as u64);
+    if len > max_bytes {
+        return Err(corrupt(format!(
+            "journal is {len} bytes; the bound for {MAX_ENTRIES} epochs is {max_bytes}"
+        )));
+    }
+    let mut bytes = vec![0_u8; len as usize];
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_exact(&mut bytes))
+        .map_err(io)?;
+    if &bytes[0..8] != MAGIC {
+        return Err(corrupt("bad magic".to_owned()));
+    }
+    let version = u16::from_be_bytes([bytes[8], bytes[9]]);
+    if version > VERSION_DISPUTE_PENDING {
+        return Err(corrupt(format!(
+            "unsupported version {version}, written by a newer release; this release \
+             reads versions {VERSION} and {VERSION_DISPUTE_PENDING}"
+        )));
+    }
+    if version != VERSION && version != VERSION_DISPUTE_PENDING {
+        return Err(corrupt(format!(
+            "invalid version {version}; no release writes it"
+        )));
+    }
+    let dispute_gate = version == VERSION_DISPUTE_PENDING;
+    let body = &bytes[HEADER_BYTES as usize..];
+    // A torn tail is a partial entry, not corruption: the process died
+    // mid-append. Everything before it was fsynced and is usable, so
+    // recover the whole entries and drop the fragment — the same rule the
+    // segment recovery path applies.
+    let whole = body.len() / ENTRY_BYTES;
+    let mut entries = Vec::with_capacity(whole);
+    for index in 0..whole {
+        let at = index * ENTRY_BYTES;
+        let epoch = u64::from_be_bytes(body[at..at + 8].try_into().expect("fixed width"));
+        let start_offset =
+            u64::from_be_bytes(body[at + 8..at + 16].try_into().expect("fixed width"));
+        // Both fields must be non-decreasing. A file that says otherwise
+        // was not written by this code, and reading it would produce a
+        // truncation target that silently discards acknowledged records.
+        if let Some(previous) = entries.last().copied() {
+            let previous: EpochStart = previous;
+            if epoch <= previous.epoch || start_offset < previous.start_offset {
+                return Err(corrupt(format!(
+                    "entry {index} (epoch {epoch}, start {start_offset}) does not advance on \
+                     (epoch {}, start {})",
+                    previous.epoch, previous.start_offset
+                )));
+            }
+        }
+        entries.push(EpochStart {
+            epoch,
+            start_offset,
+        });
+    }
+    Ok(DecodedJournal {
+        len,
+        valid_bytes: HEADER_BYTES + (whole as u64) * (ENTRY_BYTES as u64),
+        entries,
+        dispute_gate,
+    })
 }
 
 /// Where an atomic rewrite of the journal at `path` is staged before it is

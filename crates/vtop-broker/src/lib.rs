@@ -314,6 +314,59 @@ struct EpochJournalHandle {
 static OPEN_EPOCH_JOURNALS: Mutex<BTreeMap<PathBuf, Arc<EpochJournalHandle>>> =
     Mutex::new(BTreeMap::new());
 
+fn check_epoch_header(header: &[u8; EPOCH_HEADER_BYTES as usize]) -> BrokerResult<()> {
+    if &header[..8] != EPOCH_MAGIC {
+        return Err(BrokerError::EpochJournalCorrupt(
+            "journal magic mismatch".to_owned(),
+        ));
+    }
+    let version = u16::from_be_bytes(header[8..].try_into().expect("two bytes"));
+    if version != EPOCH_VERSION {
+        return Err(BrokerError::EpochJournalCorrupt(format!(
+            "unsupported journal version {version}"
+        )));
+    }
+    Ok(())
+}
+
+/// What the whole entries of a producer epoch journal say, taken in the order
+/// of the file.
+#[derive(Default)]
+struct EpochTable {
+    current: HashMap<Uuid, u64>,
+    superseded: HashMap<Uuid, Vec<u64>>,
+    last: Option<(Uuid, u64)>,
+}
+
+impl EpochTable {
+    fn take(&mut self, index: u64, entry: &[u8; EPOCH_ENTRY_BYTES as usize]) -> BrokerResult<()> {
+        let producer_id = Uuid::from_slice(&entry[..16]).map_err(|error| {
+            BrokerError::EpochJournalCorrupt(format!("entry {index} UUID: {error}"))
+        })?;
+        let epoch = u64::from_be_bytes(entry[16..24].try_into().expect("eight bytes"));
+        let expected = epoch_checksum(producer_id, epoch);
+        if expected.as_bytes() != &entry[24..] {
+            return Err(BrokerError::EpochJournalCorrupt(format!(
+                "entry {index} checksum mismatch"
+            )));
+        }
+        let previous = self.current.insert(producer_id, epoch);
+        if previous.is_some_and(|value| epoch <= value) {
+            return Err(BrokerError::EpochJournalCorrupt(format!(
+                "entry {index} does not advance producer {producer_id}"
+            )));
+        }
+        if let Some(previous) = previous {
+            self.superseded
+                .entry(producer_id)
+                .or_default()
+                .push(previous);
+        }
+        self.last = Some((producer_id, epoch));
+        Ok(())
+    }
+}
+
 impl ProducerEpochJournal {
     /// Open the journal at `path` for a replica of this process. The handle
     /// that held it before writes no more.
@@ -439,54 +492,28 @@ impl ProducerEpochJournal {
         let mut header = [0_u8; EPOCH_HEADER_BYTES as usize];
         file.read_exact(&mut header)
             .map_err(|source| io_error(&path, source))?;
-        if &header[..8] != EPOCH_MAGIC {
-            return Err(BrokerError::EpochJournalCorrupt(
-                "journal magic mismatch".to_owned(),
-            ));
-        }
-        let version = u16::from_be_bytes(header[8..].try_into().expect("two bytes"));
-        if version != EPOCH_VERSION {
-            return Err(BrokerError::EpochJournalCorrupt(format!(
-                "unsupported journal version {version}"
-            )));
-        }
+        check_epoch_header(&header)?;
 
         let payload_len = len - EPOCH_HEADER_BYTES;
         let torn = payload_len % EPOCH_ENTRY_BYTES;
         let entries = payload_len / EPOCH_ENTRY_BYTES;
-        let mut current = HashMap::new();
-        let mut superseded: HashMap<Uuid, Vec<u64>> = HashMap::new();
+        let mut table = EpochTable::default();
         let mut entry = [0_u8; EPOCH_ENTRY_BYTES as usize];
         let whole = created || (left_whole && torn == 0);
         let mut found = header.to_vec();
-        let mut last = None;
         for index in 0..entries {
             file.read_exact(&mut entry)
                 .map_err(|source| io_error(&path, source))?;
             if !whole {
                 found.extend_from_slice(&entry);
             }
-            let producer_id = Uuid::from_slice(&entry[..16]).map_err(|error| {
-                BrokerError::EpochJournalCorrupt(format!("entry {index} UUID: {error}"))
-            })?;
-            let epoch = u64::from_be_bytes(entry[16..24].try_into().expect("eight bytes"));
-            let expected = epoch_checksum(producer_id, epoch);
-            if expected.as_bytes() != &entry[24..] {
-                return Err(BrokerError::EpochJournalCorrupt(format!(
-                    "entry {index} checksum mismatch"
-                )));
-            }
-            let previous = current.insert(producer_id, epoch);
-            if previous.is_some_and(|value| epoch <= value) {
-                return Err(BrokerError::EpochJournalCorrupt(format!(
-                    "entry {index} does not advance producer {producer_id}"
-                )));
-            }
-            if let Some(previous) = previous {
-                superseded.entry(producer_id).or_default().push(previous);
-            }
-            last = Some((producer_id, epoch));
+            table.take(index, &entry)?;
         }
+        let EpochTable {
+            current,
+            superseded,
+            last,
+        } = table;
         if torn > 0 {
             // Cut from the FILE, not only skipped in memory: the next accept
             // would otherwise land after the fragment, misaligning every
