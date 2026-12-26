@@ -1215,20 +1215,32 @@ It logs a WARN at its start and once a day. The line names the file and the date
 **What to check.** Find the file in the WARN line, or by the `plane` label of
 `vtop_tls_certificate_not_after_timestamp_seconds`. Look at the file on disk with
 `openssl x509 -enddate -noout -in <file>`. If it has a later date, it was renewed
-and the process was not restarted. Look at the other nodes too: certificates made
-on one day end on one day.
+and the process has not taken it over. The WARN in its log says why
+(`waits for a restart`, or what is wrong with the file). A metrics endpoint
+(`plane="metrics"`) always needs a restart. Look at the other nodes too:
+certificates made on one day end on one day.
 
-**What to do.** For `cert`, replace the certificate and its key, and restart one
-node at a time. For `ca`, add the next CA to the `ca` file on every node and
-client and restart them, before any certificate comes from it. If a CA in the file
-is no longer used, remove it.
+**What to do.** For `cert`, replace the certificate and its key. A node takes a
+certificate from the same CA with the same names over within a minute, without a
+restart. If its log says `waits for a restart`, the line has the reason:
+
+- **Another CA:** do not restart before every node and client trusts it.
+- **Another name, fewer uses, another kind of key, or an intermediate CA that is
+  missing in the file:** the others may refuse the process after a restart. Check
+  first that it is the right certificate for it, and complete.
+- **This process shows another one:** it was renewed in another file. If this file
+  still has the old one, replace it too. Otherwise there is nothing to do.
+
+Then restart one node at a time. For `ca`, add the next CA to the `ca` file on every
+node and client and restart them, before any certificate comes from it. If a CA in
+the file is no longer used, remove it.
 [Renew the certificates in time](../deploy/cluster-plane.md#renew-the-certificates-in-time)
 has the steps in order.
 
 **When it is safe to ignore.** If your certificates are made for less than 14
-days and something renews them and restarts the processes. Then lower the 14 days
-in the rule. A CA's own end does not stop connections between VTOP processes, but
-other programs may refuse what it issued.
+days and something renews them. Then lower the 14 days in the rule. A CA's own end
+does not stop connections between VTOP processes, but other programs may refuse
+what it issued.
 
 ## VtopCertificateEnding
 
@@ -1247,15 +1259,20 @@ writes. A process whose metrics endpoint has the ended certificate can no longer
 be scraped: this alert then goes silent for it and `up` is 0. Do not take that as
 the end of the problem.
 
-**What to do.** Replace the certificate and its key, and restart the process. A new
-file alone changes nothing. Do not restart anything before its new files are in
-place: the restart ends the connections that still work.
+**What to do.** Replace the certificate and its key. A node takes them over within a
+minute, also after the end, if the same CA signed them and the names are the same.
+Its log says so, and then there is nothing to restart. If it says
+`waits for a restart`, read the reason in that line first: the others refuse the
+process after a restart if its certificate is from a CA they do not trust, or has
+another name. A metrics endpoint (`plane="metrics"`) needs a restart. Do not restart
+anything before its new files are in place: the restart ends the connections that
+still work.
 
-If certificates have ended already, the order matters. If a majority of the
-metadata nodes has ended, restart those first. If only data nodes have ended,
-restart them first and leave the metadata nodes alone: a restarted metadata node
-refuses the data nodes that still work. In a co-located cluster each restart
-renews both roles, so there is no such choice. The data nodes of a range cannot
+If you have to restart and certificates have ended already, the order matters. If a
+majority of the metadata nodes has ended, restart those first. If only data nodes
+have ended, restart them first and leave the metadata nodes alone: a restarted
+metadata node refuses the data nodes that still work. In a co-located cluster each
+restart renews both roles, so there is no such choice. The data nodes of a range cannot
 wait for each other then. The steps are at the end of
 [Renew the certificates in time](../deploy/cluster-plane.md#renew-the-certificates-in-time).
 
@@ -1264,8 +1281,8 @@ gauge has the earliest end in the file, so an ended certificate that nobody need
 any more, such as an old intermediate, keeps it firing. Remove it from the file
 and restart the process.
 
-**When it is safe to ignore.** Never. It clears when the process has been
-restarted with a file in which every certificate lasts longer.
+**When it is safe to ignore.** Never. It clears when the process shows a
+certificate from a file in which every certificate lasts longer.
 
 ## VtopMetaRaftStopped
 
