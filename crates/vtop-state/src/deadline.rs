@@ -473,6 +473,15 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
+        self.within(
+            "was_made_before",
+            self.point,
+            self.inner.was_made_before(older, newer),
+        )
+        .await
+    }
+
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError> {
         self.within(
             "mark_failed",
@@ -865,6 +874,7 @@ mod tests {
                 .await,
             "committed_batches_of_path",
         );
+        assert_expired(store.was_made_before("a", "b").await, "was_made_before");
         assert_expired(
             store
                 .prune_committed_history("2000-01-01T00:00:00Z", 1)

@@ -5165,8 +5165,14 @@ impl Engine {
         // meanwhile (the `verification-failed` DR drill). Then this row is
         // retired, not committed, so the range names one object. Unknown is
         // not "no": a failed lookup leaves the row VERIFIED for the next pass.
-        let copy = match self.committed_copy_of(&rec).await {
-            Ok(copy) => copy,
+        let of_the_start = row.recheck.is_some() && !row.held_back;
+        let through = committed_beyond(&*adapter, &rec).filter(|_| of_the_start);
+        let looked = async {
+            let stays = stays_at(&*self.store, &rec, through).await?;
+            Ok::<_, VtopError>((self.committed_copy_of(&rec).await?, stays))
+        };
+        let (copy, stays) = match looked.await {
+            Ok(looked) => looked,
             Err(e) => {
                 tracing::warn!(batch_id = %rec.batch_id, error = %e, "could not check whether the range of an uncommitted VERIFIED row is already committed; retried after the next pass");
                 return false;
@@ -5179,10 +5185,10 @@ impl Engine {
         // file waiting for `delete_after_commit`) sees the commit it expects.
         //
         // Not for a range below what is committed of its file: the source is
-        // past it.
+        // past it. One that a start left can be that too (`stays_at`).
         let moved = match rec.resume {
-            Some(_) => Ok(()),
-            None => adapter.commit_progress(&rec.progress_end).await,
+            None if !stays => adapter.commit_progress(&rec.progress_end).await,
+            _ => Ok(()),
         };
         if let Err(e) = moved {
             if let Some(suppressed) = self.key_notices.admit("commit_failing", &rec.source_name) {
@@ -8067,19 +8073,8 @@ impl Engine {
     /// rotation) is not judged: no one committed point describes both files.
     /// Nor is one whose adapter cannot say, which keeps the replay path.
     fn committed_past(&self, rec: &BatchRecord) -> bool {
-        let (start, end) = (&rec.progress_start, &rec.progress_end);
-        if unit_key(start) != unit_key(end) {
-            return false;
-        }
-        let Some(adapter) = self.adapters.get(&start.source_type()) else {
-            return false;
-        };
-        let range_end = end_position(end);
-        [start, end].into_iter().all(|marker| {
-            adapter
-                .committed_through(marker)
-                .is_some_and(|committed| committed >= range_end)
-        })
+        let adapter = self.adapters.get(&rec.progress_start.source_type());
+        adapter.is_some_and(|adapter| committed_beyond(&**adapter, rec).is_some())
     }
 
     /// Keep the range of `rec`, a row to be read again, for the report of what
@@ -8384,8 +8379,14 @@ impl Engine {
         // its rebuild committed in another object; and two VERIFIED rows of
         // one range are committed here one after the other. A failed lookup
         // leaves the row VERIFIED, for a later pass to settle.
-        let copy = match self.committed_copy_of(rec).await {
-            Ok(copy) => copy,
+        let adapter = self.adapters.get(&rec.source_type);
+        let through = adapter.and_then(|adapter| committed_beyond(&**adapter, rec));
+        let looked = async {
+            let stays = stays_at(&*self.store, rec, through).await?;
+            Ok::<_, VtopError>((self.committed_copy_of(rec).await?, stays))
+        };
+        let (copy, stays) = match looked.await {
+            Ok(looked) => looked,
             Err(e) => {
                 tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not check whether a VERIFIED range is already committed; it stays VERIFIED and is settled by a later pass");
                 summary.still_pending += 1;
@@ -8416,10 +8417,10 @@ impl Engine {
             };
             let started = Instant::now();
             // Of a range below what is committed of its file, nothing: the
-            // source is past it.
+            // source is past it, and stays there.
             let moved = match rec.resume {
-                Some(_) => Ok(()),
-                None => adapter.commit_progress(&range).await,
+                None if !stays => adapter.commit_progress(&range).await,
+                _ => Ok(()),
             };
             if moved.is_ok() {
                 self.failed_ranges
@@ -10164,6 +10165,66 @@ fn say_long_work(rows: &LedgerRows) {
     if let Some(text) = rows.long_work(MUCH_TO_HASH) {
         tracing::info!(event = "recognition_hashes_much", "{text}");
     }
+}
+
+/// Up to where the source of `rec` is committed, if that is at or past the end of
+/// its range, in the same file ([`Engine::committed_past`]).
+fn committed_beyond(adapter: &dyn SourceAdapter, rec: &BatchRecord) -> Option<i128> {
+    let (start, end) = (&rec.progress_start, &rec.progress_end);
+    if unit_key(start) != unit_key(end) || start.source_type() != adapter.source_type() {
+        return None;
+    }
+    let is_past = |through: &i128| *through >= end_position(end);
+    adapter.committed_through(start).filter(is_past)?;
+    adapter.committed_through(end).filter(is_past)
+}
+
+/// Whether the source stays at `through` when `rec`, which a start found
+/// VERIFIED, is committed. Its commit would set the position back to its end,
+/// and what is archived above that would be read and archived again.
+///
+/// It stays only if the row that the position is from was made after `rec`. A
+/// newer `rec` can be of what a file holds since it was written over, and what
+/// is above it then was not archived: a spool with the same first page is not
+/// told apart from what it was (`committed_through`). If the ledger cannot tell
+/// which is older, or the newest row of the file is not among the last 10,000 of
+/// its path, the source is set back.
+async fn stays_at(
+    store: &dyn StateStore,
+    rec: &BatchRecord,
+    through: Option<i128>,
+) -> Result<bool, VtopError> {
+    const PAGE: u32 = 100;
+    let file_of = |marker: &ProgressMarker| match marker {
+        ProgressMarker::File { path, inode, .. }
+        | ProgressMarker::SyslogSpool { path, inode, .. } => Some((path.clone(), (*inode)?)),
+        ProgressMarker::Kafka { .. } => None,
+    };
+    let (Some(through), Some((path, inode))) = (through, file_of(&rec.progress_end)) else {
+        return Ok(false);
+    };
+    let mut below: Option<(String, String)> = None;
+    for _ in 0..100 {
+        let from = below.as_ref().map(|(at, id)| (at.as_str(), id.as_str()));
+        let rows = store
+            .committed_batches_of_path(rec.source_type.clone(), &path, from, PAGE)
+            .await?;
+        for row in &rows {
+            if row.created_at <= rec.created_at {
+                return Ok(false);
+            }
+            if file_of(&row.progress_end).is_some_and(|(_, of)| of == inode) {
+                return Ok(end_position(&row.progress_end) == through
+                    && store.was_made_before(&rec.batch_id, &row.batch_id).await?);
+            }
+        }
+        if rows.len() < PAGE as usize {
+            return Ok(false);
+        }
+        let last = rows.last();
+        below = last.map(|row| (row.created_at.clone(), row.batch_id.clone()));
+    }
+    Ok(false)
 }
 
 /// The files, by path and inode, with an open row that begins below every byte
@@ -16103,13 +16164,15 @@ mod tests {
 
     /// A ledger write [`FaultyLedger`] can refuse: a row's insert, or a
     /// transition to the named state. `mark_failed`, `mark_verified` and
-    /// `mark_source_committed` count as transitions to theirs.
+    /// `mark_source_committed` count as transitions to theirs. Or one answer:
+    /// which of two rows is older.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum LedgerWrite {
         Insert,
         /// A question: what is committed over a range.
         Over,
         To(BatchState),
+        Order,
     }
 
     /// Delegates to a real store, except that each armed write is refused
@@ -16237,6 +16300,10 @@ mod tests {
         }
         async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {
             self.inner.renew_claim(batch_id, lease_until).await
+        }
+        async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
+            self.refuse(LedgerWrite::Order)?;
+            self.inner.was_made_before(older, newer).await
         }
         async fn max_committed_end_bytes(
             &self,

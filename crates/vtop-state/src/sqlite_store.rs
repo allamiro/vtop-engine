@@ -1900,6 +1900,19 @@ impl StateStore for SqliteStateStore {
         rows.into_iter().map(row_to_record).collect()
     }
 
+    async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM batches older, batches newer \
+             WHERE older.batch_id = ? AND newer.batch_id = ? \
+             AND older.created_at < newer.created_at AND older.rowid < newer.rowid)",
+        )
+        .bind(older)
+        .bind(newer)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(map_sqlx)
+    }
+
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError> {
         let patch = BatchPatch {
             error_message: Some(message.to_string()),
@@ -2778,6 +2791,20 @@ mod tests {
             .unwrap();
         };
         test_battery::a_read_of_every_row_is_one_instant(&store, &mut change).await;
+    }
+
+    /// A release before v0.12.7 stamped a row with a clock that can have been set
+    /// back. The order the rows were written in says otherwise, so there is none.
+    #[tokio::test]
+    async fn two_rows_that_the_ledgers_orders_disagree_on_have_no_order() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        for (id, second) in [("first", 2), ("second", 1)] {
+            let mut row = crate::test_battery::sample_record(id);
+            row.created_at = format!("2026-01-01T00:00:{second:02}.000000000+00:00");
+            store.save_batch_state(&row).await.unwrap();
+        }
+        assert!(!store.was_made_before("first", "second").await.unwrap());
+        assert!(!store.was_made_before("second", "first").await.unwrap());
     }
 
     #[tokio::test]

@@ -107,6 +107,7 @@ pub async fn run_all(store: &dyn StateStore) {
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
     committed_batches_of_a_path_are_read_a_page_at_a_time(store).await;
+    the_older_of_two_rows_is_told_by_the_ledger(store).await;
     reads_a_row_or_a_page_at_a_time_give_the_whole_list(store).await;
     a_filter_gives_the_ids_of_the_rows_that_pass_it(store).await;
     the_newest_object_uris_are_the_committed_ones_of_a_bucket(store).await;
@@ -2186,6 +2187,29 @@ pub async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
             .is_empty(),
         "a digest no row has finds nothing"
     );
+}
+
+/// Which of two rows was made first. Rows of one time, a row and itself, and a
+/// row that is gone have no order. Public for the trait's default.
+pub async fn the_older_of_two_rows_is_told_by_the_ledger(store: &dyn StateStore) {
+    for (id, second) in [("made-1", 1), ("made-2", 2), ("made-3", 2)] {
+        let mut row = sample_record(id);
+        row.created_at = format!("2026-01-01T00:00:{second:02}.000000000+00:00");
+        store.save_batch_state(&row).await.unwrap();
+    }
+    for (older, newer, is_before) in [
+        ("made-1", "made-2", true),
+        ("made-1", "made-3", true),
+        ("made-2", "made-1", false),
+        ("made-2", "made-3", false),
+        ("made-3", "made-2", false),
+        ("made-1", "made-1", false),
+        ("made-1", "made-gone", false),
+        ("made-gone", "made-1", false),
+    ] {
+        let told = store.was_made_before(older, newer).await.unwrap();
+        assert_eq!(told, is_before, "{older} before {newer}");
+    }
 }
 
 /// The committed rows of one path, the newest first, each once whatever the
