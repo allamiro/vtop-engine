@@ -115,6 +115,11 @@ impl FirstPage {
         })
     }
 
+    /// What a row records of it now. `None` for an empty file.
+    pub fn fingerprint(&self) -> Option<ContentFingerprint> {
+        ContentFingerprint::of(&self.head)
+    }
+
     /// Whether the row that ends with `end` recorded this first page. `None`
     /// if it recorded none.
     pub fn matches(&mut self, end: &ProgressMarker) -> Option<bool> {
