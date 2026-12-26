@@ -14,7 +14,10 @@ Definitions (the report repeats them next to the numbers):
   (the leader moves while the process shuts down).
 - **Time to new leader**: from the fault to the first observation, by the
   system's own metadata (Kafka: any broker's Metadata answer; VTOP: the
-  range lease), of a leader other than the one faulted.
+  range lease), of a leader other than the one faulted. A holder of VTOP's
+  lease counts only if its own log says that it led at that epoch: one that
+  holds fewer records than another replica, for example, refuses and hands
+  the lease on.
 - **Latency**: acknowledgement time minus the record's INTENDED send time on
   the fixed-rate schedule (origin + sequence / rate). Measured against the
   schedule, not the actual send, so the records an outage held back are
@@ -302,20 +305,45 @@ def parse_ack_log(text: str) -> list[AckEvent]:
     return events
 
 
+_ROLE_LEADER = re.compile(r"data_node_role_changed role=leader node=(\S+) epoch=(\d+)")
+
+
+def vtop_leaders(node_log_lines: Iterable[str]) -> set[tuple[str, int]]:
+    """Every (node, epoch) a node's own log says it led at."""
+    return {(match.group(1), int(match.group(2)))
+            for match in map(_ROLE_LEADER.search, node_log_lines) if match}
+
+
+class NewLeader(NamedTuple):
+    """`ms` is None when no other node led; `passed_over` are the holders before it that did not lead."""
+
+    ms: float | None
+    holder: str | None
+    epoch: int | None
+    passed_over: list[tuple[str, int]]
+
+
 def vtop_time_to_leader(lease_lines: Iterable[str], fault_ms: float, old_holder: str,
-                        tolerance_ms: float = 0.0) -> tuple[float, str, int] | None:
-    """(ms from the fault, new holder, its epoch) at the first lease observation naming a
-    holder other than `old_holder`, or None."""
+                        leaders: set[tuple[str, int]], tolerance_ms: float = 0.0) -> NewLeader:
+    """From the fault to the first lease observation naming a holder other than `old_holder` that led at
+    that epoch (`leaders`, from `vtop_leaders`).
+
+    A holder that holds fewer records than another replica refuses to lead and lets the lease run out, and
+    the other one leads at a later epoch. Until then the lease names a node that is not the leader."""
+    passed_over: list[tuple[str, int]] = []
     for line in lease_lines:
         parts = line.split()
         if len(parts) != 3:
             continue  # "<t> unreadable"
         t_ms = int(parts[0]) / 1000.0
-        if t_ms < fault_ms - tolerance_ms:
+        if t_ms < fault_ms - tolerance_ms or parts[1] == old_holder:
             continue
-        if parts[1] != old_holder:
-            return t_ms - fault_ms, parts[1], int(parts[2])
-    return None
+        seen = (parts[1], int(parts[2]))
+        if seen in leaders:
+            return NewLeader(t_ms - fault_ms, *seen, passed_over)
+        if seen not in passed_over:
+            passed_over.append(seen)
+    return NewLeader(None, None, None, passed_over)
 
 
 def lease_holder_at(lease_lines: Iterable[str], t_ms: float) -> tuple[str, int] | None:

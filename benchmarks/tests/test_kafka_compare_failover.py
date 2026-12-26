@@ -125,13 +125,113 @@ def test_an_ack_log_that_goes_backwards_or_is_malformed_is_refused():
         fstats.parse_ack_log("1000 200\n")
 
 
+A1, A2, A3 = (f"aaaaaaaa-0000-0000-0000-0000000000a{n}" for n in (1, 2, 3))
+
+
+def leads_line(node: str, epoch: int) -> str:
+    return f"2026-11-23T07:44:02.809059100Z data_node_role_changed role=leader node={node} epoch={epoch}"
+
+
 def test_vtop_time_to_leader_reads_the_lease_log():
-    a1, a2 = "aaaaaaaa-0000-0000-0000-0000000000a1", "aaaaaaaa-0000-0000-0000-0000000000a2"
-    lines = [f"500000 {a1} 1", "1200000 unreadable", f"16800000 {a2} 2"]
-    assert fstats.vtop_time_to_leader(lines, 1000, a1) == (15800, a2, 2)
-    assert fstats.vtop_time_to_leader(lines[:2], 1000, a1) is None
-    assert fstats.lease_holder_at(lines, 10_000) == (a1, 1)
-    assert fstats.lease_holder_at(lines, 20_000) == (a2, 2)
+    lines = [f"500000 {A1} 1", "1200000 unreadable", f"16800000 {A2} 2"]
+    led = fstats.vtop_leaders([leads_line(A1, 1), leads_line(A2, 2)])
+    assert led == {(A1, 1), (A2, 2)}
+    assert fstats.vtop_time_to_leader(lines, 1000, A1, led) == (15800, A2, 2, [])
+    assert fstats.vtop_time_to_leader(lines[:2], 1000, A1, led) == (None, None, None, [])
+    assert fstats.lease_holder_at(lines, 10_000) == (A1, 1)
+    assert fstats.lease_holder_at(lines, 20_000) == (A2, 2)
+
+
+def test_vtop_time_to_leader_counts_to_the_node_that_leads_after_a_hand_on():
+    # Node 3 is behind: it holds epoch 2, refuses, and node 2 leads at epoch 3. Node 3 led before, at another epoch.
+    lines = [f"500000 {A1} 1", f"8000000 {A3} 2", "9000000 unreadable", f"9100000 {A3} 2", f"15000000 {A2} 3"]
+    led = fstats.vtop_leaders([leads_line(A1, 1), leads_line(A2, 3), leads_line(A3, 0),
+                               f"WARN refusing promotion: fewer than a majority ... node={A3} fencing_epoch=2"])
+    assert fstats.vtop_time_to_leader(lines, 1000, A1, led) == (14000, A2, 3, [(A3, 2)])
+    # Nobody led: there is no number, and the holders are named.
+    assert fstats.vtop_time_to_leader(lines[:4], 1000, A1, led) == (None, None, None, [(A3, 2)])
+
+
+@pytest.mark.parametrize("lease, logs, ms, node, note", [
+    ([(A2, 4)], {2: [leads_line(A2, 4)]}, "3000.0", "2", ""),
+    ([(A3, 4), (A2, 5)], {2: [leads_line(A2, 5)]}, "4000.0", "2",
+     "the lease was held without leading before the new leader took it: node 3 at epoch 4"),
+    ([(A3, 4)], {}, "", "", "no time to leader: the lease named node 3 at epoch 4, and no log says that it led"),
+    ([], {}, "", "", "the lease never named a new holder during the run"),
+    # A log that could not be read says nothing: not that the node led, and not that it did not.
+    ([(A3, 4)], {3: 1}, "", "", "no time to leader: the lease named node 3 at epoch 4, and the log that says who led "
+     "could not be read: node 3 (docker logs exit 1)"),
+    ([(A3, 4), (A2, 5)], {2: [leads_line(A2, 5)], 3: 1}, "", "", "no time to leader: the lease named node 3 at epoch "
+     "4, and the log that says who led could not be read: node 3 (docker logs exit 1)"),
+    # The log of a node that never held the lease does not matter.
+    ([(A2, 4)], {2: [leads_line(A2, 4)], 3: 1}, "3000.0", "2", ""),
+])
+def test_run_vtop_writes_the_time_to_the_node_that_leads_or_says_why_not(tmp_path, monkeypatch, lease, logs, ms,
+                                                                         node, note):
+    import csv
+    import subprocess
+
+    from kafka_compare import failover
+
+    ctx, _downs = _failed_readback_run(tmp_path, monkeypatch, _archive(b"tgz"), verify=lambda *_a, **_k:
+                                       subprocess.CompletedProcess([], 0, "verify_done records=200 next_offset=200 "
+                                                                   "gaps=0 high_watermark=200\n", ""))
+    up, fake_sh = failover.vtop_up, failover.sh
+
+    def lease_moves(ctx, raw):
+        leader = up(ctx, raw)
+        path = os.path.join(raw, "lease.log")
+        with open(path) as handle:
+            first = handle.readline()
+        t0 = int(first.split()[0])
+        with open(path, "w") as handle:  # t0 is 2 s before the fault
+            handle.write(first + "".join(f"{t0 + (5 + n) * 1_000_000} {holder} {epoch}\n"
+                                         for n, (holder, epoch) in enumerate(lease)))
+        with open(os.path.join(raw, "acks.log"), "w") as handle:
+            handle.write(f"{t0} 50 5000\n{t0 + 1_000_000} 100 5000\n{t0 + 7_000_000} 200 5000\n")
+        return leader
+
+    def node_logs(args, **kwargs):
+        if args[:2] == ["docker", "logs"]:
+            n = next(n for n in (1, 2, 3) if failover.container("vtop", n) == args[-1])
+            said = logs.get(n, [])
+            if isinstance(said, int):
+                return subprocess.CompletedProcess(args, said, "", "Error response from daemon")
+            return subprocess.CompletedProcess(args, 0, "\n".join(said), "")
+        return fake_sh(args, **kwargs)
+
+    monkeypatch.setattr(failover, "vtop_up", lease_moves)
+    monkeypatch.setattr(failover, "sh", node_logs)
+    failover.run_rep(ctx, "vtop", "kill9_leader", 1)
+    with open(ctx["csv"], newline="") as handle:
+        row = next(csv.DictReader(handle))
+    assert (row["status"], row["time_to_leader_ms"], row["new_leader_node"]) == ("ok", ms, node)
+    assert "; ".join(part for part in row["note"].split("; ") if "producer behind" not in part) == note
+
+
+@pytest.mark.parametrize("run", ["failover-20261111T032549Z", "failover-v0111-c6i4x"])
+def test_no_committed_vtop_repetition_had_a_hand_on(run):
+    """Each committed time to leader is the one to the node whose log says that it led."""
+    import csv
+    import datetime
+
+    directory = os.path.join(os.path.dirname(fstats.__file__), "results", run)
+    with open(os.path.join(directory, "failover.csv"), newline="") as handle:
+        rows = [row for row in csv.DictReader(handle) if row["system"] == "vtop"]
+    assert len(rows) == 15
+    for row in rows:
+        logs = os.path.join(directory, "logs", f"vtop-{row['fault']}-{row['repetition']}")
+        led = set()
+        for n in (1, 2, 3):
+            with open(os.path.join(logs, f"node-{n}.log")) as handle:
+                led |= fstats.vtop_leaders(handle)
+        fault_ms = datetime.datetime.fromisoformat(row["fault_at"]).timestamp() * 1000 + float(row["clock_offset_ms"])
+        with open(os.path.join(logs, "lease.log")) as handle:
+            seen = fstats.vtop_time_to_leader(handle, fault_ms, f"{A1[:-1]}{row['leader_node']}", led,
+                                              float(row["clock_uncertainty_ms"]))
+        assert seen.passed_over == []
+        assert seen.ms == pytest.approx(float(row["time_to_leader_ms"]), abs=0.2)
+        assert seen.holder[-1] == row["new_leader_node"]
 
 
 def test_driver_log_summary_counts_attempts_failures_and_leaders():

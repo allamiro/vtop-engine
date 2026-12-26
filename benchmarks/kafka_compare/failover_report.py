@@ -862,7 +862,10 @@ METHOD = """\
   that starts after the signal, as an orderly stop's does). *Steady max gap*: the longest such gap in the 30 s
   before the fault, for scale. *Time to new leader*: fault to the first observation naming another leader:
   Kafka, any broker's Metadata answer (`metadata_probe.py`, each broker every 100 ms); VTOP, the range lease
-  read every 100 ms. *Latency*: acknowledgement time minus the record's intended send time on the fixed-rate
+  read every 100 ms, where a holder counts only if its own log says that it led at that epoch (a
+  node can hold the lease and not lead: one with fewer records than another replica, for example, refuses and
+  lets it run out).
+  *Latency*: acknowledgement time minus the record's intended send time on the fixed-rate
   schedule (no coordinated omission), p99 of the records due in the 30 s after the fault vs the 30 s before.
   *Retries*: Kafka, the producer's logged retried requests; VTOP, produce attempts after the first.
   Timestamps are the Docker VM's clock (producer, observers); the fault is stamped on the host and moved onto
@@ -960,7 +963,8 @@ READING_CELLS = """\
   and a dead follower leaves the ISR only after `replica.lag.time.max.ms`; a VTOP produce is acknowledged at 2
   of 3 replicas. F5 is the cell where that difference is measured, not assumed.
 - **Time to new leader** is empty, with a note, when the partition's leader did not change (F2 and F5 usually):
-  the observer saw no other leader during the run."""
+  the observer saw no other leader during the run. It is also empty when a node of VTOP held the lease and no
+  log says that one led, or its log could not be read; the note then says which."""
 
 NOT_MEASURED = """\
 - **The Kafka client path on VTOP** (see how VTOP is driven, above): this harness still drives VTOP through \
