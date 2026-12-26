@@ -39,6 +39,7 @@
 //! their ranges are committed too. See `file_source::follow`.
 
 use crate::continuity::{self, Identity, Tail};
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -85,6 +86,9 @@ pub(crate) struct HeldFile {
     /// proven against it ends (#620): a rewrite that keeps the first page
     /// changes it.
     pub tail: Option<Tail>,
+    /// The earliest ctime a read saw through which this descriptor was taken, or
+    /// while it was held. `None` until one did.
+    pub since: Option<DateTime<Utc>>,
     pub touched: Instant,
     /// When a read of it last returned records; `None` if none has. Of the
     /// descriptors kept only in case their file is renamed, the one with the
@@ -109,6 +113,7 @@ impl HeldFile {
             committed,
             min_len: min_len.max(read_end),
             tail: None,
+            since: None,
             touched: Instant::now(),
             fed: None,
         }
@@ -138,6 +143,30 @@ impl HeldFile {
                 min_len: tail.map_or(0, |tail| tail.end),
             },
         )
+    }
+
+    /// A read of it that saw the ctime `seen` has just been made.
+    pub fn read_at(&mut self, seen: Option<DateTime<Utc>>) {
+        self.since = match (self.since, seen) {
+            (Some(since), Some(seen)) => Some(since.min(seen)),
+            (since, seen) => since.or(seen),
+        };
+    }
+
+    /// Whether this descriptor was on the file that a range was read from when
+    /// that had the ctime `seen`. That file's inode is then its own, whatever its
+    /// times say by now. A descriptor taken later can be on a new file that has
+    /// the inode of the range's.
+    pub fn was_held_at(&self, seen: Option<DateTime<Utc>>) -> bool {
+        self.since
+            .zip(seen)
+            .is_some_and(|(since, seen)| since <= seen)
+    }
+
+    /// Whether the times of the file leave it to be the one that had the ctime
+    /// `seen` at a read.
+    pub fn can_be_of(&self, seen: Option<DateTime<Utc>>) -> bool {
+        self.was_held_at(seen) || !continuity::made_after(&self.file, seen)
     }
 
     /// The file was seen at least `len` bytes long.
@@ -350,24 +379,26 @@ pub(crate) fn proves(
 /// every file the source's `patterns` match (an `olddir` that is configured
 /// as a source). Only files on the directory's filesystem with the range's
 /// inode are opened, and only one [`proves`] to be the file is returned, with
-/// a descriptor that stays on it whatever happens to its name next.
+/// a descriptor that stays on it whatever happens to its name next. It was
+/// `min_len` bytes long at least, and is not one that `is_new`: a new file with
+/// its inode ([`crate::new_file`]).
 pub(crate) fn find(
     path: &str,
     patterns: &[String],
     inode: u64,
     content: &ContentFingerprint,
-    size_when_read: u64,
-    start: u64,
+    min_len: u64,
     tail: Option<&Tail>,
+    is_new: impl Fn(&std::fs::File) -> bool,
 ) -> Option<(PathBuf, std::fs::File)> {
     #[cfg(unix)]
     {
-        search(path, patterns, inode, content, size_when_read, start, tail)
+        search(path, patterns, inode, content, min_len, tail, is_new)
     }
     // Without inode numbers nothing can be proven to be the file.
     #[cfg(not(unix))]
     {
-        let _ = (path, patterns, inode, content, size_when_read, start, tail);
+        let _ = (path, patterns, inode, content, min_len, tail, is_new);
         None
     }
 }
@@ -378,16 +409,17 @@ fn search(
     patterns: &[String],
     inode: u64,
     content: &ContentFingerprint,
-    size_when_read: u64,
-    start: u64,
+    min_len: u64,
     tail: Option<&Tail>,
+    is_new: impl Fn(&std::fs::File) -> bool,
 ) -> Option<(PathBuf, std::fs::File)> {
     named(path, patterns, inode)
         .ok()?
         .into_iter()
         .find_map(|candidate| {
             let file = continuity::open_regular(&candidate).ok()?;
-            proves(&file, inode, content, size_when_read, start, tail).then_some((candidate, file))
+            let is = proves(&file, inode, content, min_len, 0, tail) && !is_new(&file);
+            is.then_some((candidate, file))
         })
 }
 
@@ -552,6 +584,31 @@ mod tests {
         assert_eq!(held.min_len, 100, "an append-only file never gets shorter");
     }
 
+    /// A descriptor stands for the ranges read while it was held, the first one
+    /// it was taken with included, also when the clock was set back meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_descriptor_was_held_at_the_reads_from_its_first_one_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, inode, content) = file_in(dir.path(), "app.log", b"one\n");
+        let file = std::fs::File::open(path).unwrap();
+        let made = continuity::born(&file).expect("a birth time");
+        let at = |secs| Some(made + chrono::Duration::seconds(secs));
+        let mut held = HeldFile::new(file, inode, content, 4, 0, 4);
+        assert!(!held.was_held_at(at(9)), "no read of it is known");
+        for (seen, since) in [(None, None), (at(9), at(9)), (None, at(9)), (at(20), at(9))] {
+            held.read_at(seen);
+            assert_eq!(held.since, since);
+        }
+        assert!(held.was_held_at(at(9)) && held.was_held_at(at(12)));
+        assert!(!held.was_held_at(at(8)) && !held.was_held_at(None));
+        held.read_at(at(-5));
+        assert!(held.was_held_at(at(-5)), "the clock was set back");
+        assert!(held.can_be_of(at(-5)), "it was held then");
+        assert!(!held.can_be_of(at(-6)), "the file was made after that");
+        assert!(held.can_be_of(None), "a row from before the ctime was kept");
+    }
+
     /// The file a range was read from is found under the name rotation gave
     /// it, and only when it is proven to be that file.
     #[cfg(unix)]
@@ -567,17 +624,19 @@ mod tests {
         std::fs::write(dir.path().join("other.log"), b"one\ntwo\n").unwrap();
 
         let path = at.to_string_lossy().into_owned();
-        let (found, file) = find(&path, &[], inode, &content, 8, 0, None).expect("found");
+        let (found, file) = find(&path, &[], inode, &content, 8, None, |_| false).expect("found");
         assert_eq!(found, rotated);
         assert_eq!(file.metadata().unwrap().ino(), inode);
 
         // The name is not what proves it: another first page is not the file.
         let other = ContentFingerprint::of(b"NOPE\n").unwrap();
-        assert!(find(&path, &[], inode, &other, 8, 0, None).is_none());
+        assert!(find(&path, &[], inode, &other, 8, None, |_| false).is_none());
         // Nor is a file shorter than it was when the range was read.
-        assert!(find(&path, &[], inode, &content, 9, 0, None).is_none());
+        assert!(find(&path, &[], inode, &content, 9, None, |_| false).is_none());
+        // Nor is one that is a new file.
+        assert!(find(&path, &[], inode, &content, 8, None, |_| true).is_none());
         // Another inode is not the file whatever it holds.
-        assert!(find(&path, &[], inode + 1_000_000, &content, 8, 0, None).is_none());
+        assert!(find(&path, &[], inode + 1_000_000, &content, 8, None, |_| false).is_none());
     }
 
     /// An `olddir` that is configured as a source is searched by its pattern.
@@ -594,7 +653,7 @@ mod tests {
 
         let path = at.to_string_lossy().into_owned();
         assert!(
-            find(&path, &[], inode, &content, 8, 0, None).is_none(),
+            find(&path, &[], inode, &content, 8, None, |_| false).is_none(),
             "not in the path's own directory"
         );
         let patterns = [
@@ -602,13 +661,14 @@ mod tests {
             "[".to_string(), // not a pattern at all
             old.join("*.1").to_string_lossy().into_owned(),
         ];
-        let (found, _) = find(&path, &patterns, inode, &content, 8, 0, None).expect("found");
+        let (found, _) =
+            find(&path, &patterns, inode, &content, 8, None, |_| false).expect("found");
         assert_eq!(found, old.join("app.log.1"));
         // Listed by the directory scan and by a pattern, it is one candidate.
         let again = [dir.path().join("*").to_string_lossy().into_owned()];
         let rotated = dir.path().join("app.log.1");
         std::fs::rename(old.join("app.log.1"), &rotated).unwrap();
-        let (found, _) = find(&path, &again, inode, &content, 8, 0, None).expect("found");
+        let (found, _) = find(&path, &again, inode, &content, 8, None, |_| false).expect("found");
         assert_eq!(found, rotated);
     }
 
@@ -632,7 +692,7 @@ mod tests {
         let patterns = vec![old.join("*").to_string_lossy().into_owned()];
         // An inode nothing has: every entry is looked at and none is opened.
         let found = finishes(move || {
-            find(&path, &patterns, u64::MAX, &content, 8, 0, None).map(|(found, _)| found)
+            find(&path, &patterns, u64::MAX, &content, 8, None, |_| false).map(|(found, _)| found)
         });
         assert_eq!(found, None);
     }

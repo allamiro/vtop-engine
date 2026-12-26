@@ -138,9 +138,10 @@ impl FileSource {
             Some(inode),
             candidate.end_byte,
             format!(
-                "{path} was not deleted: its bytes {start}..{end} failed, were given up and are \
-                 not in the archive, so what is left of them is in this file only. Archive them \
-                 from a copy of the file under another name, then delete the file"
+                "{path} was not deleted: its bytes {start}..{end} failed and were given up, and no \
+                 batch is known to hold them. What is left of them can be in this file only. \
+                 Unless you find them in the archive, archive them from a copy of the file under \
+                 another name, then delete the file"
             ),
         );
         true
