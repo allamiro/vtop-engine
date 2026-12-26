@@ -5020,7 +5020,9 @@ impl Engine {
                 continue;
             }
             let started = Instant::now();
-            if !self.settle_one(adapter, &row).await {
+            if self.settle_one(adapter, &row).await {
+                self.owed.forget_the_walks_of(source_type, &row.source_name);
+            } else {
                 self.a_commit_failed_after(source_type, started.elapsed());
                 tried.push(row);
             }
@@ -7638,9 +7640,12 @@ impl Engine {
         }
         // A rewind goes only so far as what is committed: what a failed range
         // misses below that is archived on its own.
+        let mut missing_above = Vec::new();
         for window in &scanned {
-            Box::pin(self.owe_missing_below(window, &verified_rows)).await?;
+            let first = Box::pin(self.owe_missing_below(window, &verified_rows)).await?;
+            missing_above.extend(first.map(|first| (window.clone(), first)));
         }
+        self.owed.forget_the_walks();
         // Group by source type so each adapter rewinds its whole batch in one
         // call (see `SourceAdapter::replay_from_markers`).
         let mut by_source: Vec<(SourceType, Vec<ProgressMarker>)> = Vec::new();
@@ -7840,6 +7845,13 @@ impl Engine {
             }
             self.adapters.insert(source_type, adapter);
         }
+        for (window, first) in &missing_above {
+            let is_refused = |r: &(_, _)| r.0 == window.start && r.1 == window.end;
+            if !refused.iter().any(is_refused) {
+                Box::pin(self.owe_what_is_passed(window, *first, &verified_rows)).await?;
+            }
+        }
+        self.owed.forget_the_walks();
         self.list_names_once(false);
         // The others are read again before their files are read past them.
         for window in &scanned {
@@ -16180,6 +16192,8 @@ mod tests {
         Insert,
         /// A question: what is committed over a range.
         Over,
+        /// A question: a page of the rows of a path.
+        Page,
         To(BatchState),
         Order,
         Copies,
@@ -16203,8 +16217,18 @@ mod tests {
         words: std::sync::atomic::AtomicUsize,
         no_word: std::sync::atomic::AtomicBool,
         only_no: std::sync::atomic::AtomicBool,
+        /// `committed_over` finds none of the rows over a range, among too many
+        /// to read all.
+        only_part: std::sync::atomic::AtomicBool,
         /// How many rows `committed_over` handed over.
         rows_over: std::sync::atomic::AtomicUsize,
+        /// Run when the committed files are read path by path after the newest
+        /// batch of a file was asked for: a start raises the floors of rotated
+        /// files then.
+        before_floors: tokio::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+        newest_asked: std::sync::atomic::AtomicBool,
+        /// Down to which row a path was gone through, page by page.
+        paged_to: std::sync::Mutex<Option<vtop_state::RowKey>>,
         hangs: std::sync::Mutex<Option<Duration>>,
         /// Rows that another engine claimed: their writes are refused as the
         /// real store refuses them.
@@ -16240,7 +16264,11 @@ mod tests {
                 words: Default::default(),
                 no_word: Default::default(),
                 only_no: Default::default(),
+                only_part: Default::default(),
                 rows_over: Default::default(),
+                before_floors: Default::default(),
+                newest_asked: Default::default(),
+                paged_to: Default::default(),
                 hangs: Default::default(),
                 claimed: Default::default(),
                 at_claim: Default::default(),
@@ -16350,14 +16378,55 @@ mod tests {
             path: &str,
             inode: u64,
             range: std::ops::Range<u64>,
+            after: (&str, &str),
         ) -> Result<vtop_state::CommittedOver, VtopError> {
             self.refuse(LedgerWrite::Over)?;
-            let asked = self.inner.committed_over(source_type, path, inode, range);
+            let asked = self
+                .inner
+                .committed_over(source_type, path, inode, range, after);
             let rows = asked.await?;
+            if self.only_part.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(vtop_state::CommittedOver::Part(Vec::new()));
+            }
             self.rows_over
-                .fetch_add(rows.over.len(), std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(rows.found().len(), std::sync::atomic::Ordering::Relaxed);
             Ok(rows)
         }
+        async fn newest_of_file(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            inode: u64,
+            from: Option<(&str, &str)>,
+            limit: u32,
+        ) -> Result<vtop_state::Newest, VtopError> {
+            let newest = self
+                .inner
+                .newest_of_file(source_type, path, inode, from, limit);
+            let newest = newest.await;
+            self.newest_asked
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            newest
+        }
+
+        async fn files_of_a_path(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            between: (Option<&vtop_state::RowKey>, Option<&vtop_state::RowKey>),
+            limit: u32,
+        ) -> Result<vtop_state::PathPage, VtopError> {
+            self.refuse(LedgerWrite::Page)?;
+            let page = self
+                .inner
+                .files_of_a_path(source_type, path, between, limit)
+                .await?;
+            if between.1.is_none() {
+                self.paged_to.lock().unwrap().clone_from(&page.last);
+            }
+            Ok(page)
+        }
+
         async fn is_committed_from(
             &self,
             source_type: SourceType,
@@ -16382,6 +16451,11 @@ mod tests {
             source_type: SourceType,
             visit: &mut vtop_state::CommittedPathVisitor<'_>,
         ) -> Result<(), VtopError> {
+            if self.newest_asked.load(std::sync::atomic::Ordering::Relaxed) {
+                if let Some(change) = self.before_floors.lock().await.take() {
+                    change.await;
+                }
+            }
             self.inner
                 .for_each_committed_path(source_type, visit)
                 .await?;

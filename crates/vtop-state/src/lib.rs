@@ -40,6 +40,7 @@ pub mod audit;
 pub mod deadline;
 mod fence;
 pub mod models;
+pub mod path_walk;
 #[cfg(feature = "postgres")]
 pub mod pg_store;
 pub mod sqlite_store;
@@ -54,7 +55,7 @@ pub mod test_battery;
 pub use audit::{verify_chain, AuditInsert, AuditRow, ChainReport};
 pub use models::{
     BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver,
-    FileRange, HeldByAnother, ReplacedContent, VerificationClass,
+    FileRange, HeldByAnother, Newest, PathPage, ReplacedContent, RowKey, VerificationClass,
 };
 #[cfg(feature = "postgres")]
 pub use pg_store::PgStateStore;
