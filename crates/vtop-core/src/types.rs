@@ -302,9 +302,10 @@ pub enum ProgressMarker {
         /// the open file that was read, written as `ctime` is. A filesystem gives
         /// the inode number of a deleted file to the next one, and many files
         /// begin with the same bytes: this tells the two apart where the hashes
-        /// of a row cannot. The same time is the same file. Another one alone is
-        /// no proof of another file: on overlayfs a file has a new one after its
-        /// first write.
+        /// of a row cannot. The same time is the same file, unless the old one was
+        /// read and deleted and the new one made within one tick of the clock
+        /// (some milliseconds). Another time alone is no proof of another file: on
+        /// overlayfs a file has a new one after its first write.
         ///
         /// LEDGER ONLY: [`ProgressMarker::for_manifest`] clears it. Only the
         /// marker of a read's end has it. `None` on a row written before the
@@ -1112,6 +1113,46 @@ mod tests {
                 .unwrap_or_else(|e| panic!("a bad ctime failed the whole row: {e}: {row}"));
             assert_eq!(marker.ctime(), None, "{bad}");
         }
+    }
+
+    /// The birth time of the file, as the ctime above, and of a spool too: a row
+    /// without it is read and written as before, byte for byte.
+    #[test]
+    fn the_birth_time_is_ledger_only_optional_and_read_as_absent_when_implausible() {
+        const BORN: &str = "2026-01-01T00:00:29.000000456+00:00";
+        let spool = serde_json::to_string(&spool(Some(877), 0, 100, Some("start"))).unwrap();
+        for before in [PRE_CTIME_FILE_ROW, spool.as_str()] {
+            let old: ProgressMarker = serde_json::from_str(before).unwrap();
+            assert_eq!(old.born(), None);
+            assert_eq!(serde_json::to_string(&old).unwrap(), before);
+
+            let marker = old.clone().with_born(Some(BORN.into()));
+            assert_eq!(marker.born(), Some(BORN));
+            let json = serde_json::to_string(&marker).unwrap();
+            let open = &before[..before.len() - 1];
+            assert_eq!(json, format!(r#"{open},"born":"{BORN}"}}"#));
+            let read: ProgressMarker = serde_json::from_str(&json).unwrap();
+            assert_eq!(read, marker);
+            assert_eq!(marker.for_manifest(), old.for_manifest());
+            assert_eq!(marker.with_born(None), old);
+
+            for bad in [
+                r#""""#,
+                r#""yesterday""#,
+                r#"1700000000"#,
+                r#"{"secs":1}"#,
+                r#"null"#,
+            ] {
+                let row = format!(r#"{open},"born":{bad}}}"#);
+                let marker: ProgressMarker = serde_json::from_str(&row)
+                    .unwrap_or_else(|e| panic!("a bad birth time failed the row: {e}: {row}"));
+                assert_eq!(marker, old, "{bad}");
+            }
+        }
+        // A partition has none, and gets none.
+        let partition = kafka("t", 2, 100, 249).with_born(Some(BORN.into()));
+        assert_eq!(partition, kafka("t", 2, 100, 249));
+        assert_eq!(partition.born(), None);
     }
 
     /// A tail fingerprint covers the LAST page of what it is given, and

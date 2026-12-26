@@ -108,8 +108,11 @@ struct Rare {
     /// The digest of every byte below the committed point and below the end of
     /// each read after it, by position. What failed is read again from one of
     /// these, and the cursor's digest is of more by then: it goes on from this
-    /// one. Else the file would have none any more, and none is deleted without
-    /// one. Kept only with `delete_after_commit`.
+    /// one. Else the file would have none any more. None is deleted without
+    /// one, and it is what shows that a range which failed is archived by a
+    /// later row. With `delete_after_commit` they are kept for as long as the
+    /// file is; without it only while something above the committed point is
+    /// read and not committed ([`FileCursor::drop_digests_if_settled`]).
     digests: Vec<(u64, SeededDigest)>,
 }
 
@@ -197,6 +200,15 @@ impl FileCursor {
                 rare.digests.remove(1);
             }
         });
+    }
+
+    /// Nothing above the committed point is read, or it is read again from
+    /// there: the cursor's own digest is all that is needed. Without
+    /// `delete_after_commit` every file ever archived would keep some else.
+    fn drop_digests_if_settled(&mut self) {
+        if self.read_byte <= self.committed_byte {
+            self.set_rare(false, |rare| rare.digests = Vec::new());
+        }
     }
 
     /// Everything below `at` is committed, and `digest` is of that. Nothing
@@ -4246,6 +4258,12 @@ impl FileSource {
                     cursor.note_committed_digest(at, Some(digest));
                 }
             }
+        } else if cursor.digests().is_empty() && end > start {
+            // What this read is taken of, should it be read again.
+            let below = PrefixState::seed_at(cursor.prefix.as_ref(), start);
+            cursor.note_committed_digest(start, below);
+        }
+        if self.delete_after_commit || end > start {
             let digest = prefix_digest.as_ref().and_then(SeededDigest::of);
             cursor.note_digest(start, end, digest);
         }
@@ -8161,10 +8179,8 @@ impl SourceAdapter for FileSource {
                 return Ok(());
             }
             c.committed_byte = *end_byte;
-            if self.delete_after_commit {
-                let digest = marker.prefix_digest().and_then(SeededDigest::of);
-                c.note_committed_digest(*end_byte, digest);
-            }
+            let digest = marker.prefix_digest().and_then(SeededDigest::of);
+            c.note_committed_digest(*end_byte, digest);
             c.confirmed_for = crate::continuity::ConfirmedFile::of(
                 *marker_inode,
                 marker_content.as_ref(),
@@ -8189,6 +8205,9 @@ impl SourceAdapter for FileSource {
                 c.read_byte = *end_byte;
             }
             c.take_up_digest();
+            if !self.delete_after_commit {
+                c.drop_digests_if_settled();
+            }
             if recovered {
                 // Whatever its end, a recovered commit judged current
                 // describes the file now at the path, and the seed may
@@ -8562,6 +8581,9 @@ impl SourceAdapter for FileSource {
         c.read_byte = (*start_byte).max(c.committed_byte);
         c.set_rewound_for(current_inode.map(|inode| (inode, c.read_byte)));
         c.take_up_digest();
+        if !self.delete_after_commit {
+            c.drop_digests_if_settled();
+        }
         // These bytes will be handed out again, with fresh records.
         c.generations.reissue_from(c.read_byte);
         tracing::warn!(

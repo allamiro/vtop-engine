@@ -3,8 +3,8 @@
 //!
 //! `ProgressMarker::for_manifest()` strips the ledger-only fields: the
 //! content and tail fingerprints (#578, #620), the spool's `file_size`, the
-//! file read's `ctime` (#619) and its `prefix_digest` (#748). If a
-//! ledger-only field reached a manifest, the bytes a released
+//! file read's `ctime` (#619) and its `prefix_digest` (#748), and `born`, when
+//! the file or the spool was made. If a ledger-only field reached a manifest, the bytes a released
 //! `verify-manifest` re-encodes would change. So each variant is built with
 //! EVERY optional field set, projected, and compared byte for byte with
 //! `fixtures/markers/<variant>-0.3.json`, the shape manifest version 0.3
@@ -59,7 +59,7 @@ fn every_variant() -> Vec<(&'static str, ProgressMarker)> {
             tail_fingerprint: fingerprint(b"page below the end"),
             ctime: Some("2026-11-14T11:15:07.000000123+00:00".into()),
             prefix_digest: Some(prefix_digest(b"every byte below the end")),
-            born: None,
+            born: Some("2026-11-14T10:00:00.000000789+00:00".into()),
         },
         ProgressMarker::SyslogSpool {
             spool_id: "edge-1".into(),
@@ -71,7 +71,7 @@ fn every_variant() -> Vec<(&'static str, ProgressMarker)> {
             received_time_end: Some("2026-11-14T11:05:00.000000002+00:00".into()),
             file_size: Some(4096),
             content_fingerprint: fingerprint(b"spool head"),
-            born: None,
+            born: Some("2026-11-14T10:00:00.000000789+00:00".into()),
         },
         ProgressMarker::Kafka {
             topic: "events".into(),
@@ -127,6 +127,7 @@ fn every_variant_projects_to_its_committed_0_3_golden() {
             "tail_fingerprint",
             "ctime",
             "prefix_digest",
+            "born",
             "file_size\":4096",
         ] {
             assert!(
@@ -155,8 +156,9 @@ fn the_ledger_marker_carries_what_the_projection_drops() {
                 "tail_fingerprint",
                 "\"ctime\"",
                 "\"prefix_digest\"",
+                "\"born\"",
             ],
-            "syslog_spool" => &["content_fingerprint", "\"file_size\""],
+            "syslog_spool" => &["content_fingerprint", "\"file_size\"", "\"born\""],
             _ => &[],
         };
         for field in expected {

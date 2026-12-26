@@ -456,6 +456,15 @@ written before the field has none, and neither does a stored value with another
 block size or a malformed digest; such a copy is read from byte 0, as before.
 An older release ignores the key and reads every such copy from byte 0.
 
+The key `born` of a file's or a spool's marker (from v0.13.0) says when the file
+was made, where the filesystem tells. It is optional and **ledger only** too. It
+is in the marker of a row's end, and a prune digest keeps it with the row. It tells
+a file from a later one that got its inode number and begins with the same bytes.
+No value, on a row of an older release or of a filesystem that does not say, is
+never taken for a difference, and neither is another value alone: the other
+evidence decides then. An older release ignores the key, reads such rows and
+digests, and goes on writing rows without it.
+
 The table is generated from the format registry,
 [`scripts/compat/formats.yaml`](../../scripts/compat/formats.yaml), which also
 names the source constants behind each format.
@@ -477,7 +486,7 @@ table differs from what the registry generates. Edit the registry and run
 | 4 | Ledger digest (`ledger-digest-*.jsonl`) | `vtop_ledger_digest` `1` | A | evolving | stable, read forever | unfrozen |
 | 5 | State ledger, SQLite | `PRAGMA user_version` `1` | B | evolving | stable | unfrozen |
 | 6 | State ledger, PostgreSQL | schema marker `3` | B | evolving | stable | unfrozen |
-| 7 | Progress markers (ledger, digests, manifests) | none: optional fields (Kafka `topic_id`, `resume` of a late range: ledger only, never in a manifest) | B | evolving; key names frozen | stable | unfrozen |
+| 7 | Progress markers (ledger, digests, manifests) | none: optional fields (Kafka `topic_id`, `resume` of a late range, `born`: ledger only, never in a manifest) | B | evolving; key names frozen | stable | unfrozen |
 | 8 | `audit_events` table and hash chain | `audit_version` column | B | evolving | stable | unfrozen |
 | 9 | Audit record (JSONL) | `audit_version` `1` | B | evolving | stable | unfrozen |
 | 10 | Segment log v1 and v2, index, chunk sidecar, commit marker | `VTOPSEG1`, `VTOPREC1`, `VTOPIDX1`; `VTOPSEG2`, `VTOPREC2`; `VTOPCHK1`; `VTOPCMT1` | B | v1 stable, v2 evolving | v1 stable; v2's status and the release that makes it the default writer are decided in their own issue | unfrozen |

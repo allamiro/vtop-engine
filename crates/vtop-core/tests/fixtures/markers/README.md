@@ -2,8 +2,9 @@
 
 `ProgressMarker::for_manifest()` is the marker a manifest carries in its
 `source_progress`. The ledger keeps more than that: the content and tail
-fingerprints (#578, #620), the spool's `file_size`, and the file read's
-`ctime` (#619). Those fields are ledger-only, and they must never reach a
+fingerprints (#578, #620), the spool's `file_size`, the file read's `ctime`
+(#619) and `prefix_digest` (#748), and `born`, when the file or the spool was
+made. Those fields are ledger-only, and they must never reach a
 manifest. If one did, the bytes a released `verify-manifest` re-encodes would
 change.
 
