@@ -82,6 +82,39 @@ const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50
 /// default is the default heartbeat interval.
 pub const DEFAULT_UNREACHABLE_BACKOFF: std::time::Duration = std::time::Duration::from_millis(60);
 
+/// How long the leader waits for a member to install a snapshot, which is what
+/// the answer to the last piece says.
+///
+/// openraft's default is 200 ms. A member that took longer finished its install,
+/// but the leader did not hear of it: it sent the whole snapshot again, and once
+/// more after that if it had taken a new one meanwhile. An install writes the
+/// file once, and reads, hashes and decodes it several times. For the largest
+/// snapshot (256 MiB) that is estimated, not measured, at 5 to 18 seconds on a
+/// disk of 125 MB/s.
+pub(crate) const SNAPSHOT_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long one piece that is not the last may take, 3 MiB and a new connection.
+///
+/// With openraft's 200 ms a link below about 15 MiB/s could not carry one, so a
+/// member behind it never got a snapshot of more than one piece. The member
+/// closes a connection whose first request takes longer than this.
+const SNAPSHOT_PIECE_TIMEOUT: std::time::Duration =
+    crate::transport::limit::DEFAULT_HANDSHAKE_DEADLINE;
+
+/// How long to wait for the answer to one snapshot request.
+///
+/// openraft ends a request after `hard_ttl` too. For the last piece its limit
+/// has to be the one that ends it: then it starts a new transfer. A timeout
+/// reported from here makes it send the same piece again, up to five times in
+/// all, to a member that no longer has the pieces before it.
+fn snapshot_deadline(last: bool, hard_ttl: std::time::Duration) -> std::time::Duration {
+    if last {
+        hard_ttl + std::time::Duration::from_secs(1)
+    } else {
+        hard_ttl.min(SNAPSHOT_PIECE_TIMEOUT)
+    }
+}
+
 /// Peer address directory keyed by Raft node id.
 #[derive(Clone, Debug, Default)]
 pub struct PeerDirectory {
@@ -586,6 +619,7 @@ impl RaftNetwork<MetaRaftTypeConfig> for TlsRaftNetwork {
             other => install_unreachable(other),
         })?;
         let request = install_to_wire(&rpc).map_err(install_unreachable)?;
+        let option = RPCOption::new(snapshot_deadline(rpc.done, option.hard_ttl()));
         let response =
             match with_rpc_deadline(option.hard_ttl(), client.install(addr, &request)).await {
                 Ok(response) => response,
@@ -1223,6 +1257,23 @@ mod tests {
             "a refused connection is a peer that cannot be reached; got {outcome:?}"
         );
         task.abort();
+    }
+
+    /// Only the last piece waits for the install. Another one is given up while
+    /// the member would still take it.
+    #[test]
+    fn a_piece_is_given_up_sooner_than_an_install() {
+        let install = SNAPSHOT_INSTALL_TIMEOUT;
+        assert!(
+            snapshot_deadline(true, install) > install,
+            "openraft's own limit has to end the wait for an install"
+        );
+        assert_eq!(
+            snapshot_deadline(false, install),
+            crate::transport::limit::DEFAULT_HANDSHAKE_DEADLINE
+        );
+        let short = std::time::Duration::from_millis(60);
+        assert_eq!(snapshot_deadline(false, short), short);
     }
 
     /// After an unreachable peer, replication tries again well inside the
