@@ -4,6 +4,8 @@
 //!
 //! Kafka has no such range: a hand-back asks the broker nothing.
 
+mod replaced;
+
 use super::*;
 use crate::coverage::HoleReason;
 use crate::engine::late::LateRows;
@@ -483,7 +485,10 @@ async fn every_row_says_when_its_file_was_made() {
             let born = made.get(&inode).map(String::as_str);
             assert!(born.is_some(), "{source:?}: {row:?}");
             assert_eq!(row.progress_end.born(), born, "{source:?}: {row:?}");
-            assert_eq!(row.progress_start.born(), None, "{source:?}: {row:?}");
+            // A spool's position is told by it, so a range is handed back with it.
+            let is_spool = matches!(row.progress_end, ProgressMarker::SyslogSpool { .. });
+            let at_start = born.filter(|_| is_spool);
+            assert_eq!(row.progress_start.born(), at_start, "{source:?}: {row:?}");
             read.insert(inode);
         }
         assert_eq!(read.len(), 2, "{source:?}: both were read");
@@ -785,6 +790,39 @@ async fn a_kept_file_that_cannot_be_read_is_waited_for() {
         rig.settle().await;
         rig.assert_once("read after all").await;
         assert_eq!(rig.refused(), 0, "{source:?}");
+    }
+}
+
+/// A part of a range is archived, and its file is kept open for the rest and is
+/// replaced. Then the object of another batch of the range turns out bad: the range is
+/// still read from the file that is kept, and is not given up.
+#[tokio::test]
+async fn a_range_whose_file_is_kept_stays_owed_when_a_batch_of_it_is_bad() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = rig(source, "owed-parts-bad-batch", 10).await;
+        rig.leave_behind(APP, "failed", 10, "above", true).await;
+        rig.restart_for_parts().await;
+        let window = RecordedWindow::from_row(&rig.row_of(0, BatchState::ReplayRequired).await);
+        let _ = rig.pass(false).await;
+        assert_eq!(rig.lines_lost().await, ["failed (8 of 10)"], "{at}");
+        std::fs::remove_file(rig.path(APP)).unwrap();
+        rig.write(APP, "new", 2).await;
+
+        let source_type = source.source_type();
+        let engine = rig.engine();
+        let mut adapter = engine.adapters.remove(&source_type).unwrap();
+        let bad = "the object of its batch is bad";
+        let owe = engine.owe(adapter.as_mut(), &window, Vec::new(), &bad, true);
+        assert!(Box::pin(owe).await, "{at}: it is given up");
+        engine.adapters.insert(source_type.clone(), adapter);
+        assert_eq!(rig.engine().ranges_owed(&source_type), 1, "{at}");
+        rig.settle().await;
+        rig.assert_once(&at).await;
+        assert_eq!(rig.refused(), 0, "{at}");
     }
 }
 

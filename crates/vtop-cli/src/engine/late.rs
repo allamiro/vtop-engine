@@ -1314,7 +1314,17 @@ impl Engine {
         }
         let window = RecordedWindow::from_row(rec);
         let why = &check.detail;
-        if self.owe(adapter, &window, Vec::new(), why, true).await {
+        let is_settled = self.owe(adapter, &window, Vec::new(), why, true).await;
+        if is_settled && !self.owed.holds(&window) {
+            // Another VERIFIED batch holds it, or it was just given up, which was said.
+            tracing::warn!(
+                batch_id = id,
+                source = window.source(),
+                range = %window.range(),
+                detail = %why,
+                "the object of VERIFIED batch {id} does not check out: {why}"
+            );
+        } else if is_settled {
             tracing::warn!(
                 batch_id = id,
                 source = window.source(),

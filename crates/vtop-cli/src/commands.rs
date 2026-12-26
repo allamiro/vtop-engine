@@ -764,7 +764,9 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // by them, and as one event for whoever reads the log.
             let left = engine.files_left_for_next_run();
             let not_read = engine.sources_not_read();
-            let recovered_left = recovered.left_of(&source_type);
+            let mut recovered_left = recovered.left_of(&source_type);
+            // Or a pass found that out. A drain must not end as if nothing was lost.
+            recovered_left.not_handed_back += engine.ranges_given_up(&source_type);
             let unfinished = engine.ranges_unfinished(&source_type);
             let owed = engine.ranges_owed(&source_type);
             let waiting = engine.partitions_waiting(&source_type);

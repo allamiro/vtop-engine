@@ -233,6 +233,9 @@ scenarios! {
     RewrittenAndStoreUnreadable => a_rewritten_file_and_a_store_that_cannot_be_read_at_the_start,
     /// The same, with a batch of each content.
     RewrittenTwiceAndStoreUnreadable => a_rewritten_file_with_a_batch_of_each_content_and_such_a_store,
+    /// The same as the first, and the file cannot be opened while the engine starts.
+    RewrittenAndCommitNotRecordedAndUnreadable =>
+        a_rewritten_file_not_recorded_as_committed_that_cannot_be_opened_at_the_start,
     /// A batch fails and its source grows before the range is read again.
     GrownBeforeReRead => a_failed_range_whose_source_grows_before_it_is_read_again,
     /// More is waiting than the engine may hold, and the store is stalled.
@@ -249,8 +252,9 @@ scenarios! {
     /// was, while the engine runs.
     ReplacedWhileRunning => a_source_deleted_and_made_again_while_running,
     /// The same while the engine is stopped, and nothing but the content past
-    /// the first page tells the two apart: a file is made again at the inode
-    /// it had.
+    /// the first page tells the two apart: a file is written over in place, so
+    /// that it keeps its inode and the time it was made. One that was made anew
+    /// is in `tests/renamed_unlisted.rs`.
     ReplacedWhileStopped => a_source_deleted_and_made_again_while_stopped,
     /// A batch fails, its range is handed back, and the source is deleted and
     /// made again under its name, longer than it was, before it is read again.
@@ -309,7 +313,8 @@ enum Told {
     /// archived. What it holds above that is archived twice.
     ReadFromGap,
     /// A range cannot be read again as it was. The line adds that nothing is
-    /// lost, which is not so when the range never was archived.
+    /// lost, which is not so when the range never was archived: that is said of
+    /// one that is there to be read, under another name.
     NotAsCut,
     /// Renamed files are let go to keep the descriptors within their limit.
     /// Nothing about lines that are missing: at most, that what a writer still
@@ -370,6 +375,7 @@ impl Told {
             ],
             Told::ReadFromStart => &[
                 "file replaced (inode",
+                "file replaced at the same inode",
                 "file content replaced at the same inode",
                 "rewritten at the same inode",
                 "file truncated (length",
@@ -593,16 +599,16 @@ const NOTHING_THERE: &str = "process-once found nothing, with records waiting";
 const FILE_DROPPED: &str = "a range handed back to a file not held is dropped when the file is \
                             renamed first: a line names the file and the byte, and the range is \
                             not counted as refused";
-const SPOOL_DROPPED: &str = "a spool range handed back is dropped when its file is renamed or \
-                             replaced first, and the engine says that nothing is lost until it \
-                             is started again";
+const SPOOL_DROPPED: &str = "a spool range handed back is lost when its file is renamed or \
+                             replaced first: the source keeps no descriptor on a spool. It is \
+                             named and counted at once";
 
 /// [`SPOOL_DROPPED`], for so many spools.
 fn dropped(ranges: u64) -> Outcome {
     Outcome::once()
         .lost_for_good(&["failed"])
+        .refused(ranges)
         .told(Told::ReadFromStart)
-        .told(Told::NotAsCut)
         .then_refused(ranges)
 }
 
@@ -888,6 +894,24 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                 Kafka => NotApplicable(NO_PATHS),
             }
         }
+        RewrittenAndCommitNotRecordedAndUnreadable => match source {
+            File | WholeFile => Repeats(
+                "the start could not find out that the file is another one, so what it read of it \
+                 before is read again",
+                Outcome::once()
+                    .twice(&["page", "fresh"])
+                    .told(Told::ReadFromStart),
+            ),
+            SyslogSpool => gap(
+                "a spool written over in place is read on from the position of the old content: \
+                 its rows have no hash of what lies behind the first page",
+                Outcome::once()
+                    .lost_for_good(&["later (2 of 10)"])
+                    .twice(&["page"])
+                    .told(Told::ReadFromStart),
+            ),
+            Kafka => NotApplicable(NO_PATHS),
+        },
         // A whole file is one record and cannot stop at a recorded end (#626).
         GrownBeforeReRead => match source {
             File | SyslogSpool | Kafka => Runs(Outcome::once().note(AS_CUT)),
@@ -929,7 +953,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                 Outcome::once().twice(&["page"]).told(Told::ReadFromStart),
             ),
             SyslogSpool => gap(
-                "a spool made again at the inode it had, with the same first page, is read on",
+                "a spool written over in place, with the same first page, is read on",
                 Outcome::once().lost_for_good(&["fresh (4 of 8)"]),
             ),
             Kafka => Repeats(
@@ -1578,6 +1602,7 @@ impl Scenario {
                 | CommittedPastWhileUnreadable
                 | RotatedAndUnreadableAtStart
                 | LowerCommitNotRecordedAndUnreadable
+                | RewrittenAndCommitNotRecordedAndUnreadable
         )
     }
 }
@@ -1996,6 +2021,7 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             rig.outcome().await
         }
         Scenario::RewrittenAndCommitNotRecorded
+        | Scenario::RewrittenAndCommitNotRecordedAndUnreadable
         | Scenario::RewrittenAndNoAnswer
         | Scenario::RewrittenAndTwoNotRecorded
         | Scenario::RewrittenAndStoreUnreadable
@@ -2067,10 +2093,18 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             if fault && scenario == Scenario::RewrittenAndNoAnswer {
                 FaultyLedger::install(&mut engine, &[LedgerWrite::Copies]).await;
             }
+            let path = rig.path(APP);
+            let closed = fault && scenario == Scenario::RewrittenAndCommitNotRecordedAndUnreadable;
+            if closed {
+                lock_out(&path);
+            }
             if fault && is_unread {
                 rig.recover_unread(engine).await;
             } else {
                 rig.recover(engine).await;
+            }
+            if closed {
+                let_in(&path);
             }
             rig.outcome().await
         }
