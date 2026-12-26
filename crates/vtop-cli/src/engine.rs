@@ -8067,19 +8067,8 @@ impl Engine {
     /// rotation) is not judged: no one committed point describes both files.
     /// Nor is one whose adapter cannot say, which keeps the replay path.
     fn committed_past(&self, rec: &BatchRecord) -> bool {
-        let (start, end) = (&rec.progress_start, &rec.progress_end);
-        if unit_key(start) != unit_key(end) {
-            return false;
-        }
-        let Some(adapter) = self.adapters.get(&start.source_type()) else {
-            return false;
-        };
-        let range_end = end_position(end);
-        [start, end].into_iter().all(|marker| {
-            adapter
-                .committed_through(marker)
-                .is_some_and(|committed| committed >= range_end)
-        })
+        let adapter = self.adapters.get(&rec.progress_start.source_type());
+        adapter.is_some_and(|adapter| committed_beyond(&**adapter, rec).is_some())
     }
 
     /// Keep the range of `rec`, a row to be read again, for the report of what
@@ -8384,16 +8373,22 @@ impl Engine {
         // its rebuild committed in another object; and two VERIFIED rows of
         // one range are committed here one after the other. A failed lookup
         // leaves the row VERIFIED, for a later pass to settle.
-        let copy = match self.committed_copy_of(rec).await {
-            Ok(copy) => copy,
-            Err(e) => {
-                tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not check whether a VERIFIED range is already committed; it stays VERIFIED and is settled by a later pass");
-                summary.still_pending += 1;
-                self.unsettled
-                    .push(Unsettled::recovered_commit_failed(rec, recheck));
-                return Ok(());
-            }
+        //
+        // The source is committed all the same, and set back to the end of the
+        // range: its position can be of what a spool held before it was written
+        // over. A pass would read on from there and commit past what is between
+        // the two, before it settles the row, and nothing would read that again.
+        let adapter = self.adapters.get(&rec.source_type);
+        let through = adapter.and_then(|adapter| committed_beyond(&**adapter, rec));
+        let looked = async {
+            let stays = stays_at(&*self.store, rec, through).await?;
+            Ok::<_, VtopError>((self.committed_copy_of(rec).await?, stays))
         };
+        let looked = looked.await;
+        if let Err(e) = &looked {
+            tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not check whether a VERIFIED range is already committed; it stays VERIFIED and is settled by a later pass");
+        }
+        let stays = matches!(looked, Ok((_, true)));
         let adapter = self.adapters.get(&rec.source_type);
         if adapter.is_some_and(|adapter| {
             self.commits_have_waited(adapter.as_ref(), self.commit_waits_in_recovery)
@@ -8414,12 +8409,18 @@ impl Engine {
                 }
                 _ => rec.progress_end.clone(),
             };
+            if let ProgressMarker::SyslogSpool { path, .. } = &range {
+                let spools = adapter.as_any_mut().downcast_mut::<SyslogSpoolSource>();
+                if let Some(spools) = spools {
+                    spools.forget_confirmed(path);
+                }
+            }
             let started = Instant::now();
             // Of a range below what is committed of its file, nothing: the
-            // source is past it.
+            // source is past it, and stays there.
             let moved = match rec.resume {
-                Some(_) => Ok(()),
-                None => adapter.commit_progress(&range).await,
+                None if !stays => adapter.commit_progress(&range).await,
+                _ => Ok(()),
             };
             if moved.is_ok() {
                 self.failed_ranges
@@ -8427,8 +8428,13 @@ impl Engine {
             } else {
                 self.a_commit_failed_after(&rec.source_type, started.elapsed());
             }
-            match (moved, &copy) {
-                (Ok(()), Some(copy)) => {
+            match (moved, &looked) {
+                (Ok(()), Err(_)) => {
+                    summary.still_pending += 1;
+                    self.unsettled
+                        .push(Unsettled::recovered_commit_failed(rec, recheck));
+                }
+                (Ok(()), Ok((Some(copy), _))) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     match self.retire_committed_copy(rec, copy).await {
                         Ok(true) => summary.superseded += 1,
@@ -8441,7 +8447,7 @@ impl Engine {
                         }
                     }
                 }
-                (Ok(()), None) => {
+                (Ok(()), Ok((None, _))) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     self.store.mark_source_committed(&rec.batch_id).await?;
                     // A restart-recovery commit is still a commit:
@@ -10166,6 +10172,68 @@ fn say_long_work(rows: &LedgerRows) {
     }
 }
 
+/// Up to where the source of `rec` is committed, if that is at or past the end of
+/// its range, in the same file ([`Engine::committed_past`]).
+fn committed_beyond(adapter: &dyn SourceAdapter, rec: &BatchRecord) -> Option<i128> {
+    let (start, end) = (&rec.progress_start, &rec.progress_end);
+    if unit_key(start) != unit_key(end) || start.source_type() != adapter.source_type() {
+        return None;
+    }
+    let is_past = |through: &i128| *through >= end_position(end);
+    adapter.committed_through(start).filter(is_past)?;
+    adapter.committed_through(end).filter(is_past)
+}
+
+/// Whether the source stays at `through` when `rec`, which a start found
+/// VERIFIED, is committed. Its commit would set the position back to its end,
+/// and what is archived above that would be read and archived again.
+///
+/// It stays only if the row that the position is from was made after `rec`: a
+/// newer `rec` can be of what the file holds since it was written over. If the
+/// ledger cannot tell which is older, or the newest row of the file is not among
+/// the last 10,000 of its path, the source is set back.
+///
+/// A spool is always set back. Its marker does not hold the last bytes of its
+/// range, as a file's does, so a spool that was written over with the same first
+/// page is not told apart from what it was (`committed_through`), and what is
+/// between the two rows can be in no object.
+async fn stays_at(
+    store: &dyn StateStore,
+    rec: &BatchRecord,
+    through: Option<i128>,
+) -> Result<bool, VtopError> {
+    const PAGE: u32 = 100;
+    let file_of = |marker: &ProgressMarker| match marker {
+        ProgressMarker::File { path, inode, .. } => Some((path.clone(), (*inode)?)),
+        ProgressMarker::SyslogSpool { .. } | ProgressMarker::Kafka { .. } => None,
+    };
+    let (Some(through), Some((path, inode))) = (through, file_of(&rec.progress_end)) else {
+        return Ok(false);
+    };
+    let mut below: Option<(String, String)> = None;
+    for _ in 0..100 {
+        let from = below.as_ref().map(|(at, id)| (at.as_str(), id.as_str()));
+        let rows = store
+            .committed_batches_of_path(rec.source_type.clone(), &path, from, PAGE)
+            .await?;
+        for row in &rows {
+            if row.created_at <= rec.created_at {
+                return Ok(false);
+            }
+            if file_of(&row.progress_end).is_some_and(|(_, of)| of == inode) {
+                return Ok(end_position(&row.progress_end) == through
+                    && store.was_made_before(&rec.batch_id, &row.batch_id).await?);
+            }
+        }
+        if rows.len() < PAGE as usize {
+            return Ok(false);
+        }
+        let last = rows.last();
+        below = last.map(|row| (row.created_at.clone(), row.batch_id.clone()));
+    }
+    Ok(false)
+}
+
 /// The files, by path and inode, with an open row that begins below every byte
 /// that is archived under their own path, of those that `looks_at` says yes to.
 /// An earlier start may have resumed such a file above that row, because what is
@@ -10718,6 +10786,8 @@ mod tests {
     /// Every source through the same faults, one table.
     #[cfg(unix)]
     mod source_matrix;
+
+    mod kept_position;
 
     /// #559: a buffered window spans several reads; its event-time range is
     /// the earliest and latest of theirs, not the first read's start and the
@@ -16103,13 +16173,16 @@ mod tests {
 
     /// A ledger write [`FaultyLedger`] can refuse: a row's insert, or a
     /// transition to the named state. `mark_failed`, `mark_verified` and
-    /// `mark_source_committed` count as transitions to theirs.
+    /// `mark_source_committed` count as transitions to theirs. Or one answer:
+    /// which of two rows is older, or what is committed with the same bytes.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum LedgerWrite {
         Insert,
         /// A question: what is committed over a range.
         Over,
         To(BatchState),
+        Order,
+        Copies,
     }
 
     /// Delegates to a real store, except that each armed write is refused
@@ -16237,6 +16310,21 @@ mod tests {
         }
         async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {
             self.inner.renew_claim(batch_id, lease_until).await
+        }
+        async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
+            self.refuse(LedgerWrite::Order)?;
+            self.inner.was_made_before(older, newer).await
+        }
+        async fn committed_batches_with_digest(
+            &self,
+            source_type: SourceType,
+            source_name: &str,
+            object_sha256: &str,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.refuse(LedgerWrite::Copies)?;
+            self.inner
+                .committed_batches_with_digest(source_type, source_name, object_sha256)
+                .await
         }
         async fn max_committed_end_bytes(
             &self,
