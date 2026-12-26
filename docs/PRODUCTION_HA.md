@@ -1950,7 +1950,10 @@ Short procedures now; expand into a full ops runbook before go-live.
   install does not fit the recorded epochs and boundaries.
 
   Only the leader serves a repair; any other replica refuses it. The leader
-  holds every acknowledged record. `--seal-tail` makes the copy reach the
+  holds every acknowledged record, unless the range's `fencing_epoch` was ever
+  raised in the configuration: then read
+  [these steps](operate/upgrades.md#a-range-whose-epoch-was-raised-in-the-configuration)
+  before you repair. `--seal-tail` makes the copy reach the
   leader's last record at that moment, so the rebuilt replica holds everything
   it had acknowledged before and that retention has not removed. Without it the
   copy stops at the last sealed segment, which can be short of that.
