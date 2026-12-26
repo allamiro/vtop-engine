@@ -27,6 +27,16 @@
 #                               crates/*/tests/fixtures and tests/snapshots,
 #                               docs/surface and fuzz/corpus/**/golden-* must
 #                               be named by some entry;
+#   cells                       cells of scripts/compat/expected.yaml that
+#                               exchange the format with released binaries;
+#   marker_tests                file::test_name, tests that its reader checks
+#                               the version before it decodes the rest;
+#   enums                       {file, name, values, unknown}: the closed
+#                               enums whose values the format holds, every
+#                               variant, and how a reader that does not know a
+#                               value takes it. A variant added in the sources
+#                               fails until it is added here. [] says the
+#                               review found none;
 #   state                       unfrozen (the default) or frozen. Freezing is
 #                               a release decision (policy, "What frozen
 #                               means"), made by adding
@@ -34,12 +44,16 @@
 #                                 frozen:
 #                                   at: <release it froze at, e.g. v0.12.0>
 #                                   digest: <check-format-registry.py --digest ID>
-#                                   waive: {cells: <why>, fuzz: <why>}   # only if needed
-#                               A frozen entry needs golden files, upgrade and
-#                               forward cells and a fuzz target (or a waiver
-#                               with its reason). After that, any change to its
-#                               constants, magics, tags or golden bytes fails
-#                               until recorded under frozen.exceptions:
+#                                   waive: {<condition>: <why>}   # only if needed
+#                               A frozen entry needs golden files, and a marker
+#                               test, a released fixture, upgrade and forward
+#                               cells, a fuzz target and an enum review, or a
+#                               waiver with its reason (marker, fixtures, cells,
+#                               fuzz, enums). `--readiness` prints what each
+#                               format lacks. After the freeze, any change to
+#                               its constants, magics, tags, enums or golden
+#                               bytes fails until recorded under
+#                               frozen.exceptions:
 #                                 exceptions:
 #                                   - {digest: <new digest>, ref: "#N", why: <reason>}
 #                               and CI (--base) refuses to un-freeze it or

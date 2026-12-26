@@ -435,6 +435,31 @@ not_formats:""")
         self.assertEqual(self.problems(), [])
 
 
+EVIDENCE = """    marker_tests: ['crates/demo/tests/reader.rs::a_newer_version_is_refused_first']
+    enums:
+      - {file: crates/demo/src/kind.rs, name: Kind, values: [First, Second], unknown: behind the version}
+"""
+
+KIND = """/// What a demo holds.
+#[derive(Debug)]
+pub enum Kind {
+    /// One, two.
+    #[serde(rename = "first, {")]
+    First,
+    // Third,
+    Second { inner: u8, other: Option<u8> },
+}
+"""
+
+READER_TEST = """#[test]
+fn a_newer_version_is_refused_first() {}
+
+fn a_helper() {}
+
+// #[test]
+// fn a_commented_out_test() {}
+"""
+
 FROZEN_BLOCK = """    state: frozen
     frozen:
       at: v0.12.0
@@ -446,10 +471,18 @@ class Frozen(GoldenRegistryCase):
     def setUp(self):
         super().setUp()
         (self.root / "scripts/compat/expected.yaml").write_text(EXPECTED_CELLS)
-        self.base = GOLDEN_REGISTRY.replace("    tag_sets:", "    cells: [demo]\n    fuzz: [demo_decode]\n    tag_sets:")
+        released = self.fixtures / "v0.9.0"
+        released.mkdir()
+        (released / "frame.bin").write_bytes(b"\x00VTOPDEMO\x01")
+        (released / "PROVENANCE").write_text("tag: v0.9.0\n")
+        (self.root / "crates/demo/tests/reader.rs").write_text(READER_TEST)
+        (self.root / "crates/demo/src/kind.rs").write_text(KIND)
+        self.base = GOLDEN_REGISTRY.replace(
+            "    tag_sets:", "    cells: [demo]\n    fuzz: [demo_decode]\n" + EVIDENCE + "    tag_sets:")
         (self.root / "fuzz/fuzz_targets").mkdir(parents=True)
         (self.root / "fuzz/fuzz_targets/demo_decode.rs").write_text("")
         self.registry(self.base)
+        self.assertEqual(self.run_check("--write-lock"), 0)
         self.assertEqual(self.problems(), [])
 
     def digest(self):
@@ -589,13 +622,84 @@ class Frozen(GoldenRegistryCase):
     def test_a_frozen_format_with_no_golden_files_is_refused(self):
         bare = REGISTRY.replace("    tag_sets:", "    cells: [demo]\n    fuzz: [demo_decode]\n    tag_sets:")
         bare = bare + "golden_lock: scripts/compat/golden.lock\n"
-        for file in self.fixtures.iterdir():
-            file.unlink()
+        for file in self.fixtures.rglob("*"):
+            if file.is_file():
+                file.unlink()
         self.registry(bare)
         self.assertEqual(self.run_check("--write-lock"), 0)
         digest = self.digest()
         self.registry(bare.replace("    tag_sets:", FROZEN_BLOCK.format(digest=digest) + "    tag_sets:"))
         self.assertIn("no golden files", self.joined())
+        # The byte lock is the one condition no waiver covers.
+        self.registry(bare.replace(
+            "    tag_sets:", FROZEN_BLOCK.format(digest=digest) + "      waive: {golden: x}\n    tag_sets:"))
+        joined = self.joined()
+        self.assertIn("may hold only marker, fixtures, cells, fuzz, enums", joined)
+        self.assertIn("no golden files", joined)
+
+    def test_a_frozen_format_needs_a_marker_test_an_enum_review_and_a_released_fixture(self):
+        self.base = self.base.replace(EVIDENCE, "")
+        self.freeze()
+        joined = self.joined()
+        self.assertIn("no marker_tests", joined)
+        self.assertIn("no enum review", joined)
+        self.assertNotIn("no fixture written by a released binary", joined)
+        # A tag directory without its PROVENANCE says nothing about who wrote it.
+        (self.fixtures / "v0.9.0/PROVENANCE").unlink()
+        self.assertEqual(self.run_check("--write-lock"), 1)
+        self.freeze()
+        self.assertIn("no fixture written by a released binary", self.joined())
+        self.freeze(extra="      waive: {marker: no version to read, enums: '', fixtures: never released}\n")
+        joined = self.joined()
+        self.assertIn("frozen.waive.enums needs a reason", joined)
+        self.assertNotIn("condition unmet", joined)
+
+    def test_an_empty_enum_list_is_a_review_that_found_none(self):
+        self.base = self.base.replace(EVIDENCE, EVIDENCE.split("    enums:")[0] + "    enums: []\n")
+        self.registry(self.base)
+        self.freeze()
+        self.assertEqual(self.problems(), [])
+
+    def test_a_new_variant_fails_until_the_registry_says_how_it_reads_and_moves_a_frozen_digest(self):
+        kind = self.root / "crates/demo/src/kind.rs"
+        for changed in (KIND.replace("    // Third,", "    Third(u8),"), KIND.replace("Second {", "Renamed {")):
+            kind.write_text(changed)
+            self.assertIn("enum Kind in crates/demo/src/kind.rs differs", self.joined())
+        self.freeze()
+        kind.write_text(KIND.replace("    // Third,", "    Third,"))
+        self.registry(self.registry_text().replace("[First, Second]", "[First, Second, Third]"))
+        self.assertIn("is frozen at v0.12.0", self.joined())
+
+    def test_an_enum_that_is_gone_or_a_row_without_how_unknown_reads_fails(self):
+        self.registry(self.base.replace("name: Kind,", "name: Kinds,"))
+        self.assertIn("has no enum Kinds", self.joined())
+        self.registry(self.base.replace(", unknown: behind the version", ""))
+        self.assertIn("needs file, name, values and unknown", self.joined())
+
+    def test_a_marker_test_must_be_a_test_in_the_file_it_names(self):
+        name = "a_newer_version_is_refused_first"
+        for other in ("gone", "a_helper", "a_commented_out_test"):
+            self.registry(self.base.replace("::" + name, "::" + other))
+            self.assertIn(f"reader.rs::{other} is not a test", self.joined())
+        self.registry(self.base.replace("::" + name, ""))
+        self.assertIn("is not a test", self.joined())
+
+    def test_readiness_prints_what_is_missing_and_what_is_waived(self):
+        import contextlib
+        import io
+
+        def readiness():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(self.run_check("--readiness"), 0)
+            return out.getvalue()
+
+        self.assertEqual(readiness(), "1. Demo (class B, unfrozen; at 1.0: stable)\n")
+        self.registry(GOLDEN_REGISTRY)
+        self.assertRegex(readiness(), r"(?s)marker: .*cells: .*it has none.*fuzz: .*enums: ")
+        self.registry(self.base.replace("    fuzz: [demo_decode]\n", FROZEN_BLOCK.format(digest="a" * 64)
+                                        + "      waive: {fuzz: a text format}\n"))
+        self.assertIn("fuzz: waived, a text format", readiness())
 
     def registry_text(self):
         return (self.root / "scripts/compat/formats.yaml").read_text()
