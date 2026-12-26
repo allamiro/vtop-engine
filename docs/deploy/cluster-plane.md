@@ -443,6 +443,13 @@ to 1.5 a consumer asks three times, about 15 s in all, and 1.6 to 1.9 do not ask
 again after the first answer. Use 2.0 or later. The node counts these requests in
 `vtop_kafka_requests_refused_total{api="offset_fetch",reason="not_read"}`.
 
+**While the leader's disk does not answer a read**, a consumer gets
+`KAFKA_STORAGE_ERROR`, after 5 s at the latest. It asks again and skips nothing.
+The node says so in its log, and counts it in
+`vtop_kafka_requests_refused_total{api="fetch",reason="not_read"}`. Up to v0.12.16
+the JVM consumer ended there with "Unexpected error code 7". So did one at the end
+of the log whose `fetch.max.wait.ms` was 5 s or more.
+
 `kafka.brokers` must name what clients dial: a client that cannot
 reach or resolve the host a member advertises cannot follow a failover to it.
 
