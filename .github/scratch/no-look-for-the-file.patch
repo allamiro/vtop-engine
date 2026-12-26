@@ -1,0 +1,14 @@
+diff --git a/crates/vtop-upload/src/multipart.rs b/crates/vtop-upload/src/multipart.rs
+index 774bb578b..440d7c7a9 100644
+--- a/crates/vtop-upload/src/multipart.rs
++++ b/crates/vtop-upload/src/multipart.rs
+@@ -350,8 +350,7 @@ fn read_session_file(path: &Path) -> SessionFile {
+     // Linux answers EMFILE before it looks for the file. A stat takes no
+     // descriptor, so it can still tell.
+     let is_there = match std::fs::symlink_metadata(path) {
+-        Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return SessionFile::Missing,
+-        stat => stat.is_ok(),
++        stat => stat.is_ok() || true,
+     };
+     let kept = if is_there {
+         "the file is kept, because nothing else records the upload it names; "

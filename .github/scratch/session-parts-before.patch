@@ -1,0 +1,58 @@
+diff --git a/crates/vtop-upload/src/multipart.rs b/crates/vtop-upload/src/multipart.rs
+index 774bb578b..7b4eaf7f3 100644
+--- a/crates/vtop-upload/src/multipart.rs
++++ b/crates/vtop-upload/src/multipart.rs
+@@ -303,7 +303,8 @@ pub fn parse_session(bytes: &[u8]) -> Result<MultipartSession, NotResumable> {
+     }
+     let Version { schema_version } =
+         serde_json::from_slice(bytes).map_err(NotResumable::Damaged)?;
+-    let session = serde_json::from_slice(bytes);
++    let session: Result<MultipartSession, serde_json::Error> =
++        Ok(serde_json::from_slice(bytes).map_err(NotResumable::Damaged)?);
+     if schema_version > u64::from(SESSION_SCHEMA) {
+         return Err(NotResumable::Newer {
+             schema_version,
+@@ -333,7 +334,7 @@ enum SessionFile {
+ fn passes_by_itself(e: &std::io::Error) -> bool {
+     use std::io::ErrorKind::{Interrupted, OutOfMemory, TimedOut, WouldBlock};
+     // ENFILE and EMFILE, which std gives no kind of their own.
+-    let out_of_files = cfg!(unix) && matches!(e.raw_os_error(), Some(23 | 24));
++    let out_of_files = false;
+     out_of_files || matches!(e.kind(), Interrupted | OutOfMemory | TimedOut | WouldBlock)
+ }
+ 
+@@ -516,11 +517,7 @@ fn set_aside(
+     moved.map_err(|e| {
+         report.session_in_the_way = std::fs::symlink_metadata(path).is_ok();
+         VtopError::Upload(format!(
+-            "multipart session {} {why}, and it could not be renamed either ({e}); the object \
+-             waits until it can be: let this process read and rename files in that directory \
+-             (its owner, its permissions, a disk that went read-only), or move the file out of \
+-             it; only a bucket lifecycle rule (AbortIncompleteMultipartUpload) then ends the \
+-             upload the file names",
++            "setting multipart session {} aside: {why}: {e}",
+             path.display()
+         ))
+     })?;
+@@ -874,8 +871,11 @@ impl SessionCall<'_> {
+                     // (checksums are off), so it is never resumed (#668): its
+                     // upload is aborted, best effort, and the object starts
+                     // again.
+-                    let why = "that has no digest to resume it by";
+-                    abort_or_set_aside(backend, path, &existing, why, report).await?;
++                    let aborted = backend
++                        .abort_multipart_upload(&existing.object_uri, &existing.upload_id)
++                        .await;
++                    report.count(&aborted);
++                    delete_session(path)?;
+                     self.create(report).await?
+                 } else {
+                     report.resumed = true;
+@@ -1659,6 +1659,7 @@ pub async fn cleanup_abandoned_except(
+             Ok(None) => continue,
+             Err(e) => {
+                 unread += 1;
++                tracing::warn!(event = "multipart_session_unreadable", "{e}");
+                 first.get_or_insert(e);
+                 continue;
+             }

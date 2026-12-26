@@ -1,0 +1,14 @@
+diff --git a/crates/vtop-upload/src/multipart.rs b/crates/vtop-upload/src/multipart.rs
+index 774bb578b..47197b9e4 100644
+--- a/crates/vtop-upload/src/multipart.rs
++++ b/crates/vtop-upload/src/multipart.rs
+@@ -1040,7 +1040,8 @@ impl SessionCall<'_> {
+             completed_version_id: None,
+             retention: created.retention,
+         };
+-        if let Err(e) = save_session(self.path, &session) {
++        save_session(self.path, &session)?;
++        if let Err(e) = Ok::<(), VtopError>(()) {
+             // Nothing else knows the id, so the upload ends with this call.
+             let aborted = self
+                 .backend

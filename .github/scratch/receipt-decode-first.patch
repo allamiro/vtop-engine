@@ -1,0 +1,22 @@
+diff --git a/crates/vtop-core/src/manifest/receipt.rs b/crates/vtop-core/src/manifest/receipt.rs
+index 6dc6dfbcb..d1c5ffbc1 100644
+--- a/crates/vtop-core/src/manifest/receipt.rs
++++ b/crates/vtop-core/src/manifest/receipt.rs
+@@ -270,6 +270,8 @@ impl ParsedReceipt {
+                 "verification receipt protocol must be {VTOP_PROTOCOL}"
+             )));
+         }
++        let decoded = VerificationReceipt::deserialize(&value)
++            .map_err(|e| VtopError::Manifest(format!("verification receipt is malformed: {e}")))?;
+         let version = value
+             .get("receipt_version")
+             .and_then(serde_json::Value::as_str)
+@@ -292,8 +294,6 @@ impl ParsedReceipt {
+                 format!("malformed verification receipt version {shown:?}")
+             }));
+         }
+-        let decoded = VerificationReceipt::deserialize(&value)
+-            .map_err(|e| VtopError::Manifest(format!("verification receipt is malformed: {e}")))?;
+         let auth_bytes = canonical_auth_bytes_of(value, "receipt")?;
+         Ok(Self {
+             decoded,

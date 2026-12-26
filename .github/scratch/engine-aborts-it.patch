@@ -1,0 +1,13 @@
+diff --git a/crates/vtop-cli/src/engine.rs b/crates/vtop-cli/src/engine.rs
+index bb24882b9..fa6839255 100644
+--- a/crates/vtop-cli/src/engine.rs
++++ b/crates/vtop-cli/src/engine.rs
+@@ -908,7 +908,7 @@ impl<'a> Pipeline<'a> {
+     ) {
+         let cause = multipart::redact_urls(&error.to_string());
+         let abandon = self.config.upload.multipart_abandon_after_secs;
+-        if report.session_in_the_way {
++        if report.session_in_the_way && batch_id.is_empty() {
+             // Neither resumed nor aborted: `cause` says why, and what to do.
+             if let Some(mx) = telemetry::metrics() {
+                 mx.multipart_sessions_total

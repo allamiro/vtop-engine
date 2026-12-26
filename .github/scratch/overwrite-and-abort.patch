@@ -1,0 +1,27 @@
+diff --git a/crates/vtop-upload/src/multipart.rs b/crates/vtop-upload/src/multipart.rs
+index 774bb578b..8f3ce1bd4 100644
+--- a/crates/vtop-upload/src/multipart.rs
++++ b/crates/vtop-upload/src/multipart.rs
+@@ -503,10 +503,11 @@ fn set_aside(
+     let mut more = 1_u32;
+     let moved = loop {
+         match std::fs::symlink_metadata(&aside) {
+-            Ok(_) => {
++            Ok(_) if more == 0 => {
+                 more += 1;
+                 aside = path.with_file_name(format!("{stem}.{tag}-{more}.multipart.json"));
+             }
++            Ok(_) => break std::fs::rename(path, &aside),
+             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                 break std::fs::rename(path, &aside);
+             }
+@@ -844,6 +845,9 @@ impl SessionCall<'_> {
+             None => self.create(report).await?,
+             Some(existing) => {
+                 if let Err(refused) = validate_resume(&existing, backend, object_uri, fence) {
++                    let _ = backend
++                        .abort_multipart_upload(&existing.object_uri, &existing.upload_id)
++                        .await;
+                     self.set_refused_aside(&existing, &refused.to_string(), report)?;
+                     self.create(report).await?
+                 } else if existing.phase == MultipartSessionPhase::Completed {
