@@ -51,6 +51,11 @@ and freezing is a release decision, not something a change makes by itself
    `PROVENANCE` file naming the tag, the asset, the asset's SHA-256 from the
    release's `SHA256SUMS`, the command and the input. A fixture built by the
    code under test only proves that the format agrees with itself.
+   *The baseline* of a format is the oldest release whose data 1.0 must read,
+   by the [class table](#four-classes-of-format): for class A the first release
+   that wrote the format, for class B the oldest release that may be upgraded
+   to 1.0 (the bridge release, and N-2 at rest), for class C the N-1 of 1.0.
+   Class D is held as committed snapshots, from 1.0.
 3. **A cell in the compatibility matrix** for upgrade (the old release
    writes, the current build reads) and for forward (the current build
    writes, the old release reads), each with a recorded expected result:
@@ -78,12 +83,28 @@ and freezing is a release decision, not something a change makes by itself
   commit the lock, and the diff of the lock is what review reads.
 - **The state.** `state` is `unfrozen` (the default) or `frozen`; anything
   else is refused. A frozen entry records the release it froze at and a
-  digest of its constants, magics, tag sets and golden-file hashes
-  (`check-format-registry.py --digest ID` prints it). It needs golden files,
-  upgrade and forward cells and a fuzz target, or a recorded waiver with its
-  reason.
-- **After the freeze,** a version bump, a new tag or a changed or added golden
-  file fails the check until the change is recorded under the entry's
+  digest of its constants, magics, tag sets, closed enums and golden-file
+  hashes (`check-format-registry.py --digest ID` prints it).
+- **The conditions.** A frozen entry names a test that its reader checks the
+  version first (`marker_tests`), a fixture in a `vX.Y.Z` directory whose
+  `PROVENANCE` names that tag, upgrade and forward cells, a fuzz target and its
+  closed-enum review (`enums`: what each enum stores for each value and how an
+  older reader takes an unknown one, or an empty list with the reason in
+  `no_enums`), or records a waiver with its reason for the one it lacks. Golden
+  files cannot be waived. A named test must be a test and not an ignored one.
+- **What a person reads.** The check sees that a name is there, not that it is
+  the right one. `check-format-registry.py --readiness` prints under each
+  format what it still lacks, and what to read before a freeze: that the test
+  asserts what its name says; that the cells, the fuzz targets and the fixtures
+  are this format's, and the fuzz seeds come from the fixtures; that every
+  version written since the baseline has its fixture; and that no closed enum
+  is missing from `enums`.
+- **Closed enums,** frozen or not: a value added to an enum an entry lists,
+  removed, or stored under another spelling fails until the registry is edited
+  in the same change. The spelling is the one serde writes and the one the
+  enum's `as_str` gives.
+- **After the freeze,** a version bump, a new tag or enum value, or a changed or
+  added golden file fails the check until the change is recorded under the entry's
   `frozen.exceptions`: the new digest, the issue or pull request that approved
   it, and why. On a pull request the check also compares the registry with
   the base's, so a frozen format cannot be un-frozen, re-dated or re-digested,
