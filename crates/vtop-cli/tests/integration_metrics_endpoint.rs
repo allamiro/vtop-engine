@@ -737,33 +737,42 @@ async fn connection_cap_rejects_excess_and_recovers() {
         .expect("endpoint must start");
     std::env::remove_var(metrics_server::ADDR_ENV);
 
-    // Fill every permit with idle connections that send nothing.
+    // Fill every permit with idle connections that send nothing, from several
+    // addresses, because one gets at most half of them. Linux has all of
+    // 127.0.0.0/8; elsewhere all are the same, and the connection over the cap
+    // is closed for its address.
+    let connect_from = |last: u8| async move {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let last = if cfg!(target_os = "linux") { last } else { 1 };
+        socket.bind(([127, 0, 0, last], 0).into()).unwrap();
+        socket.connect(addr).await.expect("connect")
+    };
     let mut parked = Vec::new();
-    for _ in 0..metrics_server::MAX_CONNECTIONS {
-        parked.push(
-            tokio::net::TcpStream::connect(addr)
-                .await
-                .expect("parked connect"),
-        );
+    for _ in 0..metrics_server::MAX_CONNECTIONS / 2 {
+        parked.push(connect_from(2).await);
+        parked.push(connect_from(3).await);
     }
-    // Give the accept loop a beat to take the permits.
+    // The accept loop takes the permits, and the next connection is clearly
+    // the younger one.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     // The connection over the cap is accepted by the OS but closed by the
-    // server without being served: the read must hit EOF fast, NOT wait out
-    // the 10s connection deadline (which would mean it held a task).
-    let mut over = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("over-cap connect");
-    let mut buf = [0u8; 64];
-    let n = tokio::time::timeout(std::time::Duration::from_secs(3), over.read(&mut buf))
-        .await
-        .expect("over-cap connection must be closed promptly, not parked")
-        .expect("read after server close");
-    assert_eq!(n, 0, "server must close the over-cap connection unserved");
+    // server without being served. The server also closes a silent connection
+    // that it serves, 2s after it was opened. So the order tells the two apart:
+    // the last one is closed while the first is open.
+    let mut over = connect_from(4).await;
+    let (mut first_buf, mut buf) = ([0u8; 1], [0u8; 64]);
+    tokio::select! {
+        biased;
+        _ = parked[0].read(&mut first_buf) => panic!("the over-cap connection was served"),
+        n = over.read(&mut buf) => {
+            let n = n.expect("read after server close");
+            assert_eq!(n, 0, "server must close the over-cap connection unserved");
+        }
+    }
 
-    // Free the permits: the endpoint must serve again.
-    drop(parked);
+    // Free one permit: the endpoint must serve again.
+    drop(parked.remove(0));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let out = tokio::process::Command::new("curl")
         .args([

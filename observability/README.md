@@ -326,11 +326,14 @@ listener, each hold at most a configured number of connections at once (#732).
 A connection over the cap is closed at accept, before its TLS handshake;
 connections already open are not touched. A connection that has not sent its
 first request 10 s after accept (dialect check, TLS handshake, first frame)
-is closed too, so silent sockets cannot keep the slots. Both are counted in
+is closed too, so silent sockets cannot keep the slots. The two metadata
+listeners also close a connection that sent no further request, or did not
+take its answer, for 60 s: `vtopctl` and the nodes use a connection for one
+request. The replica listener has no idle limit. All three are counted in
 `vtop_listener_connections_refused_total{plane,reason}`, with `reason`
-`capacity` or `handshake_timeout`. A WARN line says which listener closed
-whose connection, why, and which key raises the cap, at most once per 10
-seconds per listener and reason, with the number suppressed since. Both
+`capacity`, `handshake_timeout` or `idle_timeout`. A WARN line says which
+listener closed whose connection, why, and which key raises the cap, at most
+once per 10 seconds per listener and reason, with the number suppressed since. Both
 labels are fixed sets, exported at zero from the first scrape:
 
 | `plane` | Listener | Cap (default) |
@@ -344,7 +347,9 @@ legitimate load that needs a larger cap, or a flood from a peer holding a
 certificate the cluster's CA signed (or anything that reaches a plaintext
 plane). An increase of `reason="handshake_timeout"` means something opens
 connections and sends nothing, or a peer too slow to finish a handshake in
-10 s. The WARN line names the peer's address.
+10 s. An increase of `reason="idle_timeout"` means a client that is neither
+`vtopctl` nor a node keeps connections open. The WARN line names the peer's
+address.
 
 `vtop_kafka_gateway_serving` (gauge, no labels) is 1 while the node's gateway
 serves its range and 0 while it only redirects clients (#751). Across the
