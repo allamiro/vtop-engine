@@ -356,12 +356,13 @@ While running, the partition list changes in ways a restart never sees, and
 - **A partition added to a topic being read**, **a topic that listed no
   partitions when first asked for** (created moments later, or not yet known to
   the broker), or **a topic first read after the engine started** (discovery
-  lists every topic each cycle, so it was created since) starts from the
+  lists every topic in each cycle, or uses a listing that is at most a second old,
+  so it was created since) starts from the
   group's committed offset, else, under `latest`, from its **beginning**:
   every record in it is newer than the start `latest` promised when the engine
-  began reading. Partition counts are re-checked every cycle from discovery's
-  own listing (with no listing, one metadata request every 30s), so a new
-  partition is assigned within a cycle. An answer with no partitions is never
+  began reading. Partition counts are re-checked from each of discovery's
+  own listings (with no listing, one metadata request every 30s), so a new
+  partition is assigned within a second or a cycle. An answer with no partitions is never
   cached. When the start cannot be established, the partition waits, never
   assigned at `Offset::Stored`.
 - **A whole re-assign** (the topic set or a partition count changed, a record

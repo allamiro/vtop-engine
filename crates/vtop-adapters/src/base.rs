@@ -310,6 +310,15 @@ pub trait SourceAdapter: Send + Sync {
     /// ([`crate::file_source::PassLimit`]).
     fn limit_next_pass_bytes(&mut self, _room: Option<usize>) {}
 
+    /// Says that the caller reads again after the next pass, as `run` does: at
+    /// once, or after a wait when a batch failed. For that one pass only.
+    ///
+    /// An adapter that waits for all its sources together may then end the pass
+    /// once one of them has given its budget. Without this the pass is the last
+    /// one (`process-once`, the flush at a stop), and every source has the whole
+    /// of `max_wait`. The default does nothing: files and spools do not wait.
+    fn another_pass_follows(&mut self) {}
+
     /// Commit source progress. MUST only be invoked by the engine after the
     /// batch reaches `VERIFIED`.
     ///

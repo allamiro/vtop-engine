@@ -80,6 +80,10 @@ const COMMIT_WAITS_IN_RECOVERY: Duration = Duration::from_secs(120);
 /// gave an error.
 const MAX_PARTITION_SEARCHES: u32 = 5;
 
+/// How long [`Engine::run`] reads the Kafka topics it has listed before it
+/// lists them again.
+const LIST_TOPICS_EVERY: Duration = Duration::from_secs(1);
+
 /// How many file sources with new data one read pass may hold between read
 /// and settlement, counting those already buffered or in flight (#736).
 ///
@@ -3726,6 +3730,8 @@ pub struct Engine {
     /// sources the pass did not finish with (#736). `None` in `run`, whose
     /// next pass lists every source again.
     left: Option<LeftBehind>,
+    /// The Kafka topics as last listed, and when ([`LIST_TOPICS_EVERY`]).
+    topics_listed: Option<(Instant, Vec<DiscoveredSource>)>,
     /// The sources the next pass reads, in place of all that are found.
     only: Option<Vec<DiscoveredSource>>,
     /// Exclusive work-dir lock held for the engine's lifetime (#66).
@@ -4364,6 +4370,7 @@ impl Engine {
             settled_before_error: Vec::new(),
             memory_holds: HashMap::new(),
             left: None,
+            topics_listed: None,
             only: None,
             _instance_locks: Vec::new(),
         })
@@ -5349,11 +5356,19 @@ impl Engine {
         // Memory is full: nothing is looked for or read, and the rest of the
         // cycle goes on, for that is what makes room.
         let held = self.hold_reading(source_type, force_flush, &[]);
-        // Whether `sources` is every live source, or a part of them.
-        let listed_all = only.is_none() && !held;
-        let sources = match only {
+        // `run` lists the Kafka topics again only when the listing is too old.
+        let known = if force_flush {
+            None
+        } else {
+            self.topics_listed_lately(source_type)
+        };
+        // Whether `sources` is every live source as of now. It is not in a cycle
+        // that reads nothing, goes on with what an earlier pass left, or uses the
+        // last listing: what depends on a source being gone waits for the next.
+        let listed_all = only.is_none() && known.is_none() && !held;
+        let sources = match only.or(known) {
             _ if held => Vec::new(),
-            Some(left) => left,
+            Some(known) => known,
             None => match adapter.discover_sources().await {
                 Ok(sources) => sources,
                 Err(e) => {
@@ -5372,6 +5387,9 @@ impl Engine {
             },
         };
         let discovery_ms = discovery_started.elapsed().as_millis() as u64;
+        if listed_all && *source_type == SourceType::Kafka {
+            self.topics_listed = Some((Instant::now(), sources.clone()));
+        }
         // How long ONE PASS may wait for data. Whether that is paid once or
         // once per source is the adapter's business, not this loop's: the
         // Kafka adapter multiplexes every topic-partition into a single poll
@@ -5471,6 +5489,14 @@ impl Engine {
         let read = if held {
             Ok(AdapterReadReport::nothing())
         } else {
+            // `run` reads again when this cycle is over: at once, or after the
+            // wait that follows a failed batch. `process-once` and the flush at
+            // a stop do not, and give every source its turn in this one pass.
+            // Not said in a cycle that reads nothing: it would be left for the
+            // flush.
+            if !force_flush {
+                adapter.another_pass_follows();
+            }
             adapter
                 .read_all_batch_candidates(
                     &sources,
@@ -5494,6 +5520,8 @@ impl Engine {
                 failed_read_ms += read_started.elapsed().as_millis() as u64;
                 failed_sources += sources.len();
                 pass_failed = true;
+                // What failed may be a topic that is gone.
+                self.topics_listed = None;
                 tracing::warn!(source_type = %source_type, error = %e, "adapter read pass failed; skipping this cycle");
             }
             Ok(report) => {
@@ -6257,6 +6285,13 @@ impl Engine {
             .filter(|source_type| !(whole_file && *source_type == SourceType::File))
             .map(|source_type| (source_type, CatchUp::new()))
             .collect();
+    }
+
+    /// The Kafka topics, if they were listed within [`LIST_TOPICS_EVERY`].
+    fn topics_listed_lately(&self, source_type: &SourceType) -> Option<Vec<DiscoveredSource>> {
+        let (at, topics) = self.topics_listed.as_ref()?;
+        let lately = *source_type == SourceType::Kafka && at.elapsed() < LIST_TOPICS_EVERY;
+        lately.then(|| topics.clone())
     }
 
     /// The sources of `source_type` with a sealed window that has not
@@ -19160,6 +19195,27 @@ mod tests {
         assert_eq!(failure_backoff(Duration::ZERO, 3, 7), Duration::ZERO);
     }
 
+    /// Beside batches that commit, one that fails in every cycle does not make
+    /// the wait longer. So a Kafka topic with a backlog gives its budget every two
+    /// seconds at the latest: 10,000 records or 100 MiB with the defaults. That
+    /// is one pass, and it ends at the first full topic, so the other topics get
+    /// what they have in between, not a budget of their own.
+    #[test]
+    fn a_batch_that_keeps_failing_leaves_one_pass_in_two_seconds() {
+        let batching: vtop_core::config::BatchingConfig = serde_json::from_str("{}").unwrap();
+        let idle = Duration::from_millis(batching.idle_poll_interval_ms);
+        let mut streak = 0;
+        for seed in 0..1_000 {
+            streak = next_failure_streak(streak, true, true, true);
+            let wait = failure_backoff(idle, streak, seed);
+            assert!((1_500..=2_000).contains(&wait.as_millis()), "{wait:?}");
+        }
+        assert_eq!(
+            (batching.max_records, batching.max_bytes),
+            (10_000, 100 << 20)
+        );
+    }
+
     /// #102 (review on #391): with `create_bucket` set, provisioning ran
     /// inside `process_until_verified`, so every batch of a soak paid a live
     /// CreateBucket round trip against the very store whose absorption
@@ -21997,6 +22053,160 @@ mod tests {
         }
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
+        }
+    }
+
+    /// Notes for each pass whether the engine said that another one follows, and
+    /// counts how often it was asked for its topics.
+    struct NotesWhatFollows {
+        said: bool,
+        passes: Arc<std::sync::Mutex<Vec<bool>>>,
+        listings: Arc<std::sync::atomic::AtomicUsize>,
+        fails: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for NotesWhatFollows {
+        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![DiscoveredSource {
+                source_type: SourceType::Kafka,
+                source_name: "t".into(),
+                format: vtop_core::types::TelemetryFormat::Raw,
+            }])
+        }
+        async fn read_batch_candidates(
+            &mut self,
+            _source: &DiscoveredSource,
+            _max_records: usize,
+            _max_bytes: usize,
+            _max_wait: Duration,
+        ) -> Result<Vec<ReadResult>, VtopError> {
+            Ok(Vec::new())
+        }
+        async fn read_all_batch_candidates(
+            &mut self,
+            _sources: &[DiscoveredSource],
+            _max_records: usize,
+            _max_bytes: usize,
+            _max_wait: Duration,
+        ) -> Result<vtop_adapters::base::AdapterReadReport, VtopError> {
+            let said = std::mem::take(&mut self.said);
+            self.passes.lock().unwrap().push(said);
+            if self.fails.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(VtopError::Source("the topic is gone".into()));
+            }
+            Ok(vtop_adapters::base::AdapterReadReport {
+                outcomes: Vec::new(),
+                productive_ms: 0,
+                empty_ms: 0,
+                failed_ms: 0,
+                retention_lost: Vec::new(),
+            })
+        }
+        fn another_pass_follows(&mut self) {
+            self.said = true;
+        }
+        async fn commit_progress(&mut self, _marker: &ProgressMarker) -> Result<(), VtopError> {
+            Ok(())
+        }
+        async fn replay_from_marker(&mut self, _marker: &ProgressMarker) -> Result<(), VtopError> {
+            Ok(())
+        }
+        fn source_type(&self) -> SourceType {
+            SourceType::Kafka
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A pass may leave a topic for the next one only if there is a next one:
+    /// not in `process-once`, and not in the flush at a stop.
+    #[tokio::test]
+    async fn only_the_passes_of_run_say_that_another_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = SourceType::Kafka;
+        let mut engine = ScriptedEngine::new(dir.path(), "follows", of.clone(), false, 0)
+            .await
+            .engine;
+        let passes: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+        let source = NotesWhatFollows {
+            said: false,
+            passes: Arc::clone(&passes),
+            listings: Arc::default(),
+            fails: Arc::default(),
+        };
+        engine.adapters.insert(of.clone(), Box::new(source));
+        let noted = || std::mem::take(&mut *passes.lock().unwrap());
+
+        engine.process_once(of.clone()).await.unwrap();
+        let once = noted();
+        assert!(!once.is_empty() && !once.contains(&true), "{once:?}");
+        engine.run_source(of.clone(), false).await.unwrap();
+        assert_eq!(noted(), [true], "a pass of `run`");
+
+        let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
+        stop.send("test-stop").unwrap();
+        engine.run_until(ChannelShutdown(requests)).await.unwrap();
+        assert_eq!(noted(), [false], "the flush at a stop");
+    }
+
+    /// Passes that follow each other at once do not list the topics each time:
+    /// that is a new client, a connection and a sign-in. A listing is used for
+    /// [`LIST_TOPICS_EVERY`], and not after a pass that failed. `process-once`
+    /// asks each time, and files are always looked for.
+    #[tokio::test]
+    async fn passes_in_a_row_list_the_topics_once() {
+        use std::sync::atomic::Ordering;
+        for of in [SourceType::Kafka, SourceType::File] {
+            let spared = of == SourceType::Kafka;
+            let dir = tempfile::tempdir().unwrap();
+            let mut engine = ScriptedEngine::new(dir.path(), "lists", of.clone(), false, 0)
+                .await
+                .engine;
+            let passes: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+            let listings: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+            let fails: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+            let source = NotesWhatFollows {
+                said: false,
+                passes: Arc::clone(&passes),
+                listings: Arc::clone(&listings),
+                fails: Arc::clone(&fails),
+            };
+            engine.adapters.insert(of.clone(), Box::new(source));
+            let listed = || listings.swap(0, Ordering::SeqCst);
+            // However slow the host, the listing is as old as the test says.
+            let age = |engine: &mut Engine, by: Duration| {
+                if let Some((at, _)) = engine.topics_listed.as_mut() {
+                    *at = Instant::now().checked_sub(by).unwrap();
+                }
+            };
+
+            engine.run_source(of.clone(), false).await.unwrap();
+            assert_eq!(listed(), 1, "{of:?}: the first pass");
+            for _ in 0..5 {
+                age(&mut engine, Duration::ZERO);
+                engine.run_source(of.clone(), false).await.unwrap();
+            }
+            assert_eq!(listed(), if spared { 0 } else { 5 }, "{of:?}: in a row");
+            assert_eq!(passes.lock().unwrap().len(), 6, "{of:?}: each was read");
+            age(&mut engine, LIST_TOPICS_EVERY);
+            engine.run_source(of.clone(), false).await.unwrap();
+            assert_eq!(listed(), 1, "{of:?}: the listing is too old");
+
+            age(&mut engine, Duration::ZERO);
+            fails.store(true, Ordering::SeqCst);
+            let _ = engine.run_source(of.clone(), false).await;
+            listed();
+            fails.store(false, Ordering::SeqCst);
+            engine.run_source(of.clone(), false).await.unwrap();
+            assert_eq!(listed(), 1, "{of:?}: after a pass that failed");
+
+            age(&mut engine, Duration::ZERO);
+            engine.process_once(of.clone()).await.unwrap();
+            assert!(listed() > 0, "{of:?}: process-once");
         }
     }
 

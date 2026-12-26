@@ -24,6 +24,8 @@ struct Partitions {
     until: HashMap<usize, i64>,
     turn: usize,
     room: Option<usize>,
+    /// Whether the engine said that another pass follows the next one.
+    follows: bool,
     seen: Arc<Seen>,
 }
 
@@ -98,6 +100,7 @@ impl SourceAdapter for Partitions {
         _max_bytes: usize,
         _max_wait: Duration,
     ) -> Result<AdapterReadReport, VtopError> {
+        self.follows = false;
         let given = self.room.take();
         let room = given.unwrap_or(usize::MAX);
         let from = self.next.clone();
@@ -152,6 +155,10 @@ impl SourceAdapter for Partitions {
 
     fn limit_next_pass_bytes(&mut self, room: Option<usize>) {
         self.room = room;
+    }
+
+    fn another_pass_follows(&mut self) {
+        self.follows = true;
     }
 
     async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
@@ -417,6 +424,9 @@ async fn reading_stops_behind_a_store_that_takes_nothing_and_goes_on_after_it() 
     );
     for _ in 0..10 {
         topic.cycle().await;
+        // It would be left for the pass of a stop, which has to give every
+        // topic its turn.
+        assert!(!topic.source().follows, "said of a pass that is not made");
     }
     assert_eq!(topic.seen.passes().len(), passes, "it read on");
     assert_eq!(topic.seen.listings.load(Ordering::SeqCst), listings);

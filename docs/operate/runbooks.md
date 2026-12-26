@@ -397,7 +397,9 @@ retention has removed unread records* names the broker.
 
 **What to check.** The WARN line for the topic, partition and offsets; the
 consumer lag against the topic's `retention.ms` (`VtopSourceLagGrowing`); why
-the engine fell behind.
+the engine fell behind. The count is the most it can be: what the client had
+fetched before retention removed it is still archived, so compare the offsets
+with what the archive holds of the partition.
 
 **What to do.** Record the loss (topic, partition, offset range, time) for
 whoever relies on the archive. Raise the topic's retention above the engine's

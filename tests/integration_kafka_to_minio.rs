@@ -1318,6 +1318,178 @@ async fn read_pass(adapter: &mut KafkaSource, sources: &[DiscoveredSource]) -> V
         .collect()
 }
 
+/// A topic of `partitions` partitions, each with `records` records of 10 KiB.
+async fn wide_topic(tag: &str, partitions: i32, records: usize) -> (String, TopicCleanup) {
+    use rdkafka::admin::{AdminClient, AdminOptions, NewTopic, TopicReplication};
+    use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+
+    let topic = fresh_topic_name(tag);
+    let cfg = build_client_config(&kafka_cfg(&bootstrap(), "vtop-it-admin")).unwrap();
+    let admin: AdminClient<_> = cfg.create().unwrap();
+    admin
+        .create_topics(
+            &[NewTopic::new(
+                &topic,
+                partitions,
+                TopicReplication::Fixed(1),
+            )],
+            &AdminOptions::new(),
+        )
+        .await
+        .expect("create_topics call failed")
+        .pop()
+        .expect("one topic result")
+        .expect("topic creation failed");
+    let cleanup = TopicCleanup(topic.clone());
+    let producer: BaseProducer = cfg.create().unwrap();
+    let payload = "x".repeat(10 << 10);
+    for partition in 0..partitions {
+        for _ in 0..records {
+            let record = BaseRecord::<(), str>::to(&topic)
+                .partition(partition)
+                .payload(&payload);
+            producer.send(record).expect("enqueue produce");
+        }
+        producer
+            .flush(std::time::Duration::from_secs(30))
+            .expect("flush produce");
+    }
+    (topic, cleanup)
+}
+
+/// Passes over `sources`, and what each partition is to give next.
+struct Passes {
+    adapter: KafkaSource,
+    sources: Vec<DiscoveredSource>,
+    /// What a topic may give in one pass, in records and in bytes.
+    budget: (usize, usize),
+    next: HashMap<(usize, i32), i64>,
+}
+
+impl Passes {
+    fn over(topics: &[&str], budget: (usize, usize)) -> Self {
+        let mut cfg = kafka_cfg(&bootstrap(), &unique_group("turns"));
+        cfg.topic_include_regex = format!("^({})$", topics.join("|"));
+        Self {
+            adapter: KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap(),
+            sources: topics.iter().copied().map(kafka_source).collect(),
+            budget,
+            next: HashMap::new(),
+        }
+    }
+
+    /// One pass, and how many records it read of each topic. Every record comes
+    /// once and in order, whatever an earlier pass left in the client's queue.
+    async fn one(&mut self, another_follows: bool) -> Vec<usize> {
+        let report = through_warm_up!("a pass", {
+            if another_follows {
+                self.adapter.another_pass_follows();
+            }
+            self.adapter
+                .read_all_batch_candidates(
+                    &self.sources,
+                    self.budget.0,
+                    self.budget.1,
+                    std::time::Duration::from_secs(3),
+                )
+                .await
+        });
+        let mut read = vec![0; self.sources.len()];
+        for outcome in report.outcomes {
+            for one in outcome.result.expect("every topic can be read") {
+                let ProgressMarker::Kafka {
+                    partition,
+                    start_offset,
+                    end_offset,
+                    ..
+                } = &one.progress_end
+                else {
+                    panic!("not a kafka marker")
+                };
+                let of = (outcome.source_index, *partition);
+                let next = self.next.entry(of).or_default();
+                assert_eq!(*start_offset, *next, "topic and partition {of:?}");
+                *next = end_offset + 1;
+                assert_eq!(one.records.len() as i64, *next - start_offset);
+                read[outcome.source_index] += one.records.len();
+            }
+        }
+        read
+    }
+}
+
+/// One topic, more behind in each partition than one fetch brings. A pass that
+/// another one follows ends at the topic's budget and pauses nothing, so the
+/// partitions take turns. The pause dropped what was fetched and put all of
+/// them back in the client's order: the first partition was read to its end,
+/// then the second. A topic that is written to all the time has no such end, and
+/// its last partitions were not read at all.
+///
+/// The topic is alone: with another one the client's list of partitions is never
+/// empty, and it goes on where it was after a pause. One answer of the broker
+/// holds records of all 12 partitions. This says nothing of a topic with more
+/// partitions than one answer holds.
+///
+/// The passes end by bytes, with the 98th record of 10 KiB: it was handed out and
+/// does not fit. Its partition is not paused, so only the seek at the start of
+/// the next pass brings it back.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn the_partitions_of_one_busy_topic_take_turns() {
+    const PARTITIONS: i32 = 12;
+    const RECORDS: usize = 400;
+    let (busy, _busy) = wide_topic("turns", PARTITIONS, RECORDS).await;
+    let mut passes = Passes::over(&[&busy], (10_000, 1_000_000));
+    let all = PARTITIONS as usize * RECORDS;
+    let (mut read, mut count, mut all_had_a_turn_at) = (0, 0, None);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while read < all {
+        assert!(std::time::Instant::now() < deadline, "{read} of {all}");
+        let of_the_pass = passes.one(true).await[0];
+        assert!(of_the_pass <= 97, "{of_the_pass} records");
+        read += of_the_pass;
+        count += 1;
+        let had_a_turn = passes.next.len();
+        if had_a_turn == PARTITIONS as usize {
+            all_had_a_turn_at.get_or_insert(read);
+        }
+        assert!(
+            read < all / 2 || all_had_a_turn_at.is_some(),
+            "{had_a_turn} of {PARTITIONS} partitions had a turn in {read} of {all} records"
+        );
+    }
+    println!("{count} passes; every partition had a turn after {all_had_a_turn_at:?} records");
+    assert_eq!(passes.adapter.assignments(), 1);
+}
+
+/// A pass that no other follows, as in `process-once`, gives each topic its
+/// whole budget, also between passes that end at the first full one.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn the_only_pass_gives_each_topic_its_whole_budget() {
+    const RECORDS: usize = 600;
+    const BUDGET: usize = 100;
+    let (one, _one) = wide_topic("only-a", 2, RECORDS / 2).await;
+    let (two, _two) = wide_topic("only-b", 1, RECORDS).await;
+    let mut passes = Passes::over(&[&one, &two], (BUDGET, 100 << 20));
+    let mut read = [0, 0];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    for pass in 0.. {
+        if read == [RECORDS; 2] {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{read:?}");
+        let of = passes.one(pass != 1).await;
+        assert!(of.iter().all(|&n| n <= BUDGET), "{of:?}");
+        assert!(
+            pass != 1 || of == [BUDGET; 2],
+            "{of:?} records in the only pass"
+        );
+        read = [read[0] + of[0], read[1] + of[1]];
+    }
+    assert_eq!(passes.adapter.assignments(), 1);
+}
+
 /// #623, reproduced: ONE pass that reads nothing, while a partition assigned
 /// at `Offset::Stored` has not delivered yet, stopped the consumer for good.
 ///
