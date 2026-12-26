@@ -1,0 +1,74 @@
+name: scratch together 0.12
+on:
+  push:
+    branches: [scratch/together-0.12]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  workspace:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: fmt and clippy of the workspace
+            run: |
+              bad=0
+              for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+                patch -p1 --batch --forward --dry-run < "$patch" > /dev/null || { echo "does not apply: $patch"; bad=1; }
+              done
+              cargo fmt --all --check || bad=1
+              cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings || bad=1
+              exit $bad
+          - name: tests of the workspace
+            run: cargo test --workspace --locked --no-fail-fast
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.run }}
+        shell: bash
+  cli-and-postgres:
+    name: vtop-cli with failpoints, and the PostgreSQL battery
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    services:
+      postgres:
+        # 18.7, as pinned in postgres-matrix.yml.
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - name: vtop-cli with failpoints
+        run: cargo test -p vtop-cli --features failpoints --locked --no-fail-fast
+      - name: PostgreSQL battery
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        run: |
+          set -o pipefail
+          cargo test -p vtop-state --features postgres,test-support --test pg_battery --locked --no-fail-fast 2>&1 | tee battery.log
+          ! grep -q 'test result: ok. 0 passed' battery.log
