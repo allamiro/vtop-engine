@@ -139,6 +139,26 @@ impl HardStateFile {
                 )));
             }
         }
+        self.write(next)
+    }
+
+    /// Take back that the node with the saved vote was elected. The vote stays
+    /// given: nobody else gets one in that term. [`Self::save`] refuses this,
+    /// because to forget an election is to forget who leads.
+    pub(crate) fn forget_election(&mut self) -> MetaStoreResult<()> {
+        if self.poisoned {
+            return Err(MetaStoreError::Poisoned("hard state"));
+        }
+        if !self.state.vote_committed {
+            return Ok(());
+        }
+        self.write(HardState {
+            vote_committed: false,
+            ..self.state
+        })
+    }
+
+    fn write(&mut self, next: HardState) -> MetaStoreResult<()> {
         let generation = self.generation + 1;
         let bytes = encode(&next, generation);
         if let Err(error) = write_atomic(&self.env, &self.path, &bytes) {
@@ -424,6 +444,32 @@ mod tests {
             vote_committed: false,
         })
         .unwrap();
+    }
+
+    #[test]
+    fn an_election_is_forgotten_and_the_vote_stays_given() {
+        let (_sim, env) = sim_env();
+        let path = Path::new("/meta/meta.hardstate");
+        let vote = |node, vote_committed| HardState {
+            term: 5,
+            voted_for: Some(MetaNodeId(node)),
+            vote_committed,
+        };
+        let mut file = HardStateFile::open_in(&env, path).unwrap();
+        file.save(vote(1, true)).unwrap();
+        // Once more changes nothing.
+        for _ in 0..2 {
+            file.forget_election().unwrap();
+            assert_eq!(file.state(), &vote(1, false));
+            let reopened = HardStateFile::open_in(&env, path).unwrap();
+            assert_eq!(reopened.state(), &vote(1, false));
+        }
+        assert!(matches!(
+            file.save(vote(2, false)),
+            Err(MetaStoreError::InvalidConfig(_))
+        ));
+        // The one it voted for can still lead in that term.
+        file.save(vote(1, true)).unwrap();
     }
 
     #[test]

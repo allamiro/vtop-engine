@@ -17,8 +17,8 @@ use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
     VoteRequest, VoteResponse,
 };
-use openraft::storage::{RaftLogStorage, RaftStateMachine};
-use openraft::{Config, EmptyNode, Raft, ServerState, SnapshotPolicy};
+use openraft::storage::RaftStateMachine;
+use openraft::{Config, EmptyNode, LogId, Raft, ServerState, SnapshotPolicy, Vote};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -28,8 +28,10 @@ use vtop_log::sim::SimStorage;
 use vtop_meta::raft::{
     MetaRaftLogStore, MetaRaftStateMachine, MetaRaftStore, MetaRaftTypeConfig, NodeId,
 };
+use vtop_meta::storage::hardstate::HardState;
 use vtop_meta::{
-    CommandEnvelope, MetaKey, MetaValue, MetadataCommand, MetadataResponse, NodeState,
+    CommandEnvelope, MetaKey, MetaLogConfig, MetaNodeId, MetaStorage, MetaStorageConfig, MetaValue,
+    MetadataCommand, MetadataResponse, NodeState,
 };
 
 const SEED: u64 = 0x5eed_0093;
@@ -59,6 +61,8 @@ struct RouterInner {
     /// unreachable peer and recorded in `undecodable`.
     old_voters: HashMap<NodeId, u16>,
     undecodable: Vec<(NodeId, u16)>,
+    /// What the followers are told is committed, at most.
+    commit_ceiling: Option<LogId<NodeId>>,
 }
 
 impl Router {
@@ -71,6 +75,7 @@ impl Router {
                 seed,
                 old_voters: HashMap::new(),
                 undecodable: Vec::new(),
+                commit_ceiling: None,
             })),
         }
     }
@@ -98,6 +103,10 @@ impl Router {
     fn heal(&self, id: NodeId) {
         let mut guard = self.inner.lock().unwrap();
         guard.blocked.retain(|&(a, b)| a != id && b != id);
+    }
+
+    fn hold_commits_at(&self, ceiling: Option<LogId<NodeId>>) {
+        self.inner.lock().unwrap().commit_ceiling = ceiling;
     }
 
     fn raft(&self, id: NodeId) -> Option<MemRaft> {
@@ -216,11 +225,15 @@ impl RaftNetwork<MetaRaftTypeConfig> for NetworkClient {
 
     async fn append_entries(
         &mut self,
-        rpc: AppendEntriesRequest<MetaRaftTypeConfig>,
+        mut rpc: AppendEntriesRequest<MetaRaftTypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, EmptyNode, RaftError<NodeId>>> {
         let raft = self.target_raft()?;
         let target = self.target;
+        let ceiling = self.router.inner.lock().unwrap().commit_ceiling;
+        if ceiling.is_some() && rpc.leader_commit > ceiling {
+            rpc.leader_commit = ceiling;
+        }
         // An old voter fails to decode a kind it does not know, and with it
         // the whole batch carrying it (#554): the leader sees a peer that
         // cannot be reached.
@@ -537,31 +550,56 @@ impl Cluster {
     }
 
     async fn restart_node(&mut self, id: NodeId, sim: SimStorage, root: String) {
-        let config = Arc::new(
-            Config {
-                cluster_name: "vtop-meta-raft".into(),
-                election_timeout_min: 10_000,
-                election_timeout_max: 20_000,
-                heartbeat_interval: 1_000,
-                enable_tick: false,
-                enable_heartbeat: false,
-                enable_elect: false,
-                snapshot_policy: SnapshotPolicy::Never,
-                max_in_snapshot_log_to_keep: 1,
-                purge_batch_size: 1,
-                ..Default::default()
-            }
-            .validate()
-            .expect("raft config"),
-        );
-        let handle = spawn_node_on(id, self.seed, self.router.clone(), config, sim, root)
-            .await
-            .unwrap_or_else(|e| panic!("restart {id} seed={:#x}: {e}", self.seed));
-        self.nodes.insert(id, handle);
+        self.start_again(id, sim, root).await;
         // Nudge the leader so replication resumes toward the restarted node.
         let leader = self.leader_id();
         let _ = self.nodes[&leader].raft.trigger().heartbeat().await;
     }
+
+    /// The same for a group that can be without a leader.
+    async fn start_again(&mut self, id: NodeId, sim: SimStorage, root: String) {
+        let handle = spawn_node_on(id, self.seed, self.router.clone(), explicit(), sim, root)
+            .await
+            .unwrap_or_else(|e| panic!("restart {id} seed={:#x}: {e}", self.seed));
+        self.nodes.insert(id, handle);
+    }
+
+    fn state_of(&self, id: NodeId) -> ServerState {
+        self.nodes[&id].raft.metrics().borrow().state
+    }
+
+    /// Let everything happen that waits for nothing but its turn.
+    async fn settle(&self) {
+        for _ in 0..2_000 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Longer than a leader's lease and any election timeout.
+    async fn leases_end(&self) {
+        tokio::time::advance(Duration::from_secs(21)).await;
+    }
+}
+
+/// Nothing happens without a trigger.
+fn explicit() -> Arc<Config> {
+    Arc::new(
+        Config {
+            cluster_name: "vtop-meta-raft".into(),
+            election_timeout_min: 10_000,
+            election_timeout_max: 20_000,
+            heartbeat_interval: 1_000,
+            enable_tick: false,
+            enable_heartbeat: false,
+            enable_elect: false,
+            snapshot_policy: SnapshotPolicy::Never,
+            max_in_snapshot_log_to_keep: 1,
+            purge_batch_size: 1,
+            ..Default::default()
+        }
+        .validate()
+        .expect("raft config"),
+    )
 }
 
 async fn spawn_node(
@@ -574,6 +612,15 @@ async fn spawn_node(
     let root = format!("/meta/{id}");
     sim.create_dir_all(std::path::Path::new(&root));
     spawn_node_on(id, seed, router, config, sim, root).await
+}
+
+/// Tiny chunks, so that a purge removes files.
+fn tiny() -> MetaStorageConfig {
+    MetaStorageConfig {
+        log: MetaLogConfig {
+            max_chunk_bytes: 256,
+        },
+    }
 }
 
 async fn spawn_node_on(
@@ -921,6 +968,138 @@ async fn follower_restart_recovers_from_sim_disk_and_catches_up() {
     cluster.assert_converged_snapshots();
 }
 
+/// The directory of a follower in which an older release left a purged frontier
+/// above everything the follower holds. It joins the group again.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_follower_with_a_purged_frontier_it_never_reached_catches_up() {
+    let seed = SEED ^ 0x5b;
+    let mut cluster = Cluster::boot(seed).await;
+    let follower = [1u64, 2, 3]
+        .into_iter()
+        .find(|id| *id != cluster.leader_id())
+        .unwrap();
+    let (sim, root) = cluster.take_and_shutdown(follower).await;
+    for i in 0..6u128 {
+        let env = cluster.envelope();
+        cluster
+            .write(register_cmd(env, Uuid::from_u128(0x5b00 + i)))
+            .await;
+    }
+    let last = cluster.leader().raft.metrics().borrow().last_applied;
+    let last = last.expect("the leader has applied its writes");
+    let mut storage = MetaStorage::open_with(&sim.env(seed), &root, CLUSTER, tiny()).unwrap();
+    assert!(storage.last_applied() < last.index + 1);
+    storage
+        .save_purged(last.leader_id.term, last.index + 1)
+        .unwrap();
+    drop(storage);
+
+    cluster.restart_node(follower, sim, root).await;
+    let env = cluster.envelope();
+    cluster
+        .write(register_cmd(env, Uuid::from_u128(0x5bff)))
+        .await;
+    cluster.assert_converged_snapshots();
+}
+
+/// An earlier release was killed while it installed a snapshot. When it started
+/// again it took the end of that snapshot for the end of its log, was elected
+/// with that, and stopped at its first own entry, because the entries before it
+/// were not there. Now this release starts with its directory. An entry that a
+/// client was told of is not in it, and must stay in the group.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_node_elected_with_a_log_it_does_not_have_takes_no_committed_entry_away() {
+    let seed = SEED ^ 0x5b1;
+    let mut cluster = Cluster::boot(seed).await;
+    for i in 0..3u128 {
+        let env = cluster.envelope();
+        cluster
+            .write(register_cmd(env, Uuid::from_u128(0x5b10 + i)))
+            .await;
+    }
+    let leader = cluster.leader_id();
+    let mut followers = [1u64, 2, 3].into_iter().filter(|id| *id != leader);
+    let (behind, other) = (followers.next().unwrap(), followers.next().unwrap());
+    let (sim, root) = cluster.take_and_shutdown(behind).await;
+
+    // `other` has the entry. Only the leader and the client know that it is
+    // committed when the leader goes away for good.
+    let applied = |c: &Cluster, id: NodeId| c.nodes[&id].raft.metrics().borrow().last_applied;
+    cluster.router.hold_commits_at(applied(&cluster, other));
+    let told = Uuid::from_u128(0x5b20);
+    let env = cluster.envelope();
+    let written = cluster.nodes[&leader]
+        .raft
+        .client_write(register_cmd(env, told))
+        .await
+        .unwrap()
+        .log_id;
+    let _ = cluster.take_and_shutdown(leader).await;
+    cluster.router.hold_commits_at(None);
+    assert!(applied(&cluster, other) < Some(written));
+
+    // `other` votes for a log that ends with it.
+    cluster.leases_end().await;
+    let term = written.leader_id.term;
+    let vote = Vote::new(term + 1, behind);
+    let answer = cluster.nodes[&other]
+        .raft
+        .vote(VoteRequest::new(vote, Some(written)))
+        .await
+        .unwrap();
+    assert!(answer.vote_granted, "{answer:?}");
+
+    // What the earlier release leaves. A debug build of openraft does not start
+    // with that, so it is not done by running it.
+    let mut storage = MetaStorage::open_with(&sim.env(seed), &root, CLUSTER, tiny()).unwrap();
+    assert!(storage.log().last_index() < Some(written.index + 1));
+    storage.save_purged(term, written.index + 1).unwrap();
+    for vote_committed in [false, true] {
+        storage
+            .save_hard_state(HardState {
+                term: term + 1,
+                voted_for: Some(MetaNodeId(behind)),
+                vote_committed,
+            })
+            .unwrap();
+    }
+    drop(storage);
+
+    cluster.start_again(behind, sim, root).await;
+    cluster.settle().await;
+    let leads = |c: &Cluster| {
+        [behind, other]
+            .into_iter()
+            .any(|id| c.state_of(id) == ServerState::Leader)
+    };
+    if !leads(&cluster) {
+        // With the log it has, it does not win.
+        cluster.nodes[&behind].raft.trigger().elect().await.unwrap();
+        cluster.settle().await;
+        assert!(!leads(&cluster), "it won with a shorter log");
+    }
+    for _ in 0..4 {
+        if leads(&cluster) {
+            break;
+        }
+        cluster.nodes[&other].raft.trigger().elect().await.unwrap();
+        cluster.settle().await;
+    }
+    cluster.wait_leader().await;
+    let env = cluster.envelope();
+    cluster
+        .write(register_cmd(env, Uuid::from_u128(0x5b30)))
+        .await;
+    for (id, node) in &cluster.nodes {
+        let key = MetaKey::Node { node_uuid: told };
+        let there = node
+            .store
+            .with_storage(|s| s.state().record(&key).is_some());
+        assert!(there, "the confirmed entry is gone from node {id}");
+    }
+    cluster.assert_converged_snapshots();
+}
+
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn snapshot_install_brings_blank_follower_to_byte_identical_state() {
     let seed = SEED ^ 0x33;
@@ -978,12 +1157,7 @@ async fn snapshot_install_brings_blank_follower_to_byte_identical_state() {
         .await
         .unwrap_or_else(|e| panic!("leader get_current_snapshot seed={seed:#x}: {e}"))
         .unwrap_or_else(|| panic!("leader has no snapshot on disk seed={seed:#x}"));
-    let mut leader_log = MetaRaftLogStore::new(cluster.nodes[&leader].store.clone());
-    let vote = leader_log
-        .read_vote()
-        .await
-        .unwrap_or_else(|e| panic!("leader read_vote seed={seed:#x}: {e}"))
-        .unwrap_or_else(|| panic!("leader has no vote seed={seed:#x}"));
+    let vote = cluster.nodes[&leader].raft.metrics().borrow().vote;
     cluster.nodes[&follower]
         .raft
         .install_full_snapshot(vote, snapshot)
