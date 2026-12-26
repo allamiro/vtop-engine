@@ -567,7 +567,9 @@ pub async fn dispatch(cli: Cli) -> i32 {
             // quote what a store or a tool answered.
             let error = crate::batch_list::redact_error(&e.to_string());
             tracing::error!(%error, "command failed");
-            eprintln!("error: {error}");
+            // Not `eprintln!`, which panics when stderr cannot be written: the
+            // spans below would not be sent, and the exit status would be 101.
+            vtop_meta::stderr_line!("error: {error}");
             1
         }
     };
@@ -670,6 +672,23 @@ fn process_once_output(
         text = format!("no records available for source type {source:?}\n");
     }
     Ok((text + &notes, String::new()))
+}
+
+/// Print what [`process_once_output`] returned, in one write each: a run can
+/// settle thousands of batches. An output that does not take its part is an
+/// error for the command to return, the notes on stderr too: with `--json`
+/// nothing else a script reads says that data is left at the source.
+fn print_process_once(stdout: &str, stderr: &str) -> Result<(), VtopError> {
+    use std::io::Write as _;
+    let mut out = crate::report::Printer::stdout();
+    let printed = out.text(stdout).and_then(|()| out.flush());
+    // No notes are no write: a run with nothing left does not need stderr.
+    let told = std::io::stderr().lock().write_all(stderr.as_bytes());
+    let told = told.map_err(|error| {
+        let what = "what was not archived could not be written to stderr";
+        VtopError::Other(format!("{what}: {error}"))
+    });
+    printed.and(told)
 }
 
 async fn run_command(cli: &Cli) -> Result<(), VtopError> {
@@ -810,12 +829,11 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 cli.json,
                 error.is_some(),
             )?;
-            // One write each: a run can settle thousands of batches.
-            print!("{stdout}");
-            eprint!("{stderr}");
+            let printed = print_process_once(&stdout, &stderr);
+            // Why the run failed says more than that nobody could read it.
             match error {
                 Some(e) => Err(e),
-                None => Ok(()),
+                None => printed,
             }
         }
         Command::Replay { batch_id, config } => {

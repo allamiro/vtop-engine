@@ -200,13 +200,28 @@ and prints the batches that settled and these lines before the error; with
 An empty array does not mean that nothing is left. When something is, the log
 has one WARN event with the counts in `sources_not_read`, `files_left_behind`,
 `ranges_not_handed_back`, `ranges_unfinished`, `partitions_waiting`,
-`files_left`, `sources_read_in_part` and `batches_not_committed`.
+`transactions_open`, `transactions_unknown`, `files_left`,
+`sources_read_in_part` and `batches_not_committed`.
+
+If stdout cannot be written, for example to a full disk, the run ends with `the
+output could not be written` and exits 1. So does a run with `--json` that has
+such lines for stderr and cannot write them there. The batches it committed stay
+committed, and `vtopctl list-batches` has them. Run it again when the output can
+be written: it does not archive those a second time, and it says again what it
+still finds.
+
+**Do not delete sources on the strength of that next run alone.** A file that was
+renamed, before the run read it, to a name that no pattern matches is named only
+once, so its line can be lost with the first run. Compare the files with the
+ledger first. A script that deletes sources must also read these lines after every
+run that exits 0: a run that could write them exits 0 whatever is left, also when
+stderr goes to `/dev/null`.
 
 It cannot report what its patterns do not reach, and prints `no records
 available` all the same: a directory that the engine may not list or enter, a
 link whose target is gone, a path whose metadata cannot be read (an I/O error,
-a stale network mount), a share that is not mounted. Nor does it report a last
-line with no newline yet.
+a stale network mount), a share that is not mounted. A last line with no newline
+yet is not archived either; it is named beside that line.
 
 For Kafka the line says less: one poll got no record within
 `batching.source_poll_wait_ms`. A slow broker looks the same. A partition left

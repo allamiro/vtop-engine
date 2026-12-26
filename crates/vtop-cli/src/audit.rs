@@ -229,7 +229,8 @@ pub fn ledger_attempt(action: Action, target: Target, engine: &str) -> AuditEven
 /// command is not one that is refused for it.
 pub fn record_best_effort(event: &AuditEvent) {
     if let Err(error) = audit::record(event) {
-        eprintln!("warning: {error}");
+        // Also in a running engine, so never a line that can panic.
+        vtop_meta::stderr_line!("warning: {error}");
     }
 }
 
