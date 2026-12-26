@@ -27,15 +27,17 @@ use tokio::runtime::Runtime;
 use uuid::Uuid;
 use vtop_broker::replication::version::LEGACY_PEERS_ACCEPTED_THROUGH;
 use vtop_broker::replication::{
-    ClusterFeatureLevel, FlowControlConfig, NetworkFollowerConfig, NetworkedReplicaSet,
-    ReplicaPeerHandler, ReplicaPeerServer, ReplicaSet, ReplicaStatusClient, ReplicaVersionPolicy,
+    ClusterFeatureLevel, FlowControlConfig, HighestEpoch, NetworkFollowerConfig,
+    NetworkedReplicaSet, ReplicaEpochs, ReplicaPeerHandler, ReplicaPeerServer, ReplicaSet,
+    ReplicaStatusClient, ReplicaVersionPolicy,
 };
 use vtop_broker::BrokerError;
 use vtop_protocol::{
     read_frame, write_frame, CommittedHwmUpdate, ErrorCode, ErrorResponse, Message, ProduceRecord,
-    ProtocolLimits, RangeIdentity, ReplicaAppendRequest, ReplicaAppendResponse, ReplicaHello,
-    ReplicaHelloAccept, ReplicaStatusRequest, ReplicaStatusResponse, WireFrame,
-    REPLICA_PROTOCOL_HANDSHAKE, REPLICA_PROTOCOL_LEGACY, REPLICA_PROTOCOL_MAX,
+    ProtocolLimits, RangeIdentity, ReplicaAppendRequest, ReplicaAppendResponse,
+    ReplicaEpochHistoryResponse, ReplicaEpochStart, ReplicaHello, ReplicaHelloAccept,
+    ReplicaStatusRequest, ReplicaStatusResponse, WireFrame, REPLICA_PROTOCOL_HANDSHAKE,
+    REPLICA_PROTOCOL_LEGACY, REPLICA_PROTOCOL_MAX,
 };
 
 const LEADER: Uuid = Uuid::from_u128(0x634a);
@@ -120,6 +122,14 @@ async fn serve_like_a_release_before_the_handshake(
                         Message::ReplicaStatusResponse(ReplicaStatusResponse {
                             local_committed_offset: at,
                             next_offset: at,
+                        })
+                    }
+                    Message::ReplicaEpochHistoryRequest(_) => {
+                        Message::ReplicaEpochHistoryResponse(ReplicaEpochHistoryResponse {
+                            epoch_starts: vec![ReplicaEpochStart {
+                                epoch: 5,
+                                start_offset: 0,
+                            }],
                         })
                     }
                     Message::CommittedHwmUpdate(_) => continue,
@@ -254,6 +264,65 @@ fn status_client(level: ClusterFeatureLevel) -> ReplicaStatusClient {
     ReplicaStatusClient::plaintext()
         .with_timeout(Duration::from_secs(5))
         .with_version_policy(ReplicaVersionPolicy::new(LEADER, level))
+}
+
+/// Every release sends an answer on the stream it was asked on. That is not
+/// taken for an epoch: such a replica gave its history and no more.
+#[test]
+fn an_older_replica_does_not_tell_its_highest_epoch() {
+    let runtime = Runtime::new().unwrap();
+    let ask = |addr| {
+        let client = status_client(ClusterFeatureLevel::unknown());
+        runtime
+            .block_on(client.known_epochs(addr, "localhost", FOLLOWER, &range()))
+            .unwrap()
+    };
+    let older = runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_like_a_release_before_the_handshake(
+            listener,
+            Arc::default(),
+        ));
+        addr
+    });
+    let history = vec![ReplicaEpochStart {
+        epoch: 5,
+        start_offset: 0,
+    }];
+    assert_eq!(
+        ask(older),
+        ReplicaEpochs {
+            epoch_starts: history,
+            highest_epoch: HighestEpoch::NotTold,
+        }
+    );
+    // A handler of this release that keeps no epochs says that it cannot tell.
+    let this_build = runtime.block_on(serve_this_build(ClusterFeatureLevel::unknown()));
+    assert_eq!(ask(this_build).highest_epoch, HighestEpoch::Unknown);
+    // One that refuses the question has told nothing.
+    let refusing = runtime.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            while let Ok(Some(asked)) = read_frame(&mut stream, LIMITS).await {
+                let refusal = WireFrame {
+                    request_id: asked.request_id,
+                    // Not a number it tells, whatever stream it comes on.
+                    stream_id: 9,
+                    message: Message::Error(ErrorResponse {
+                        code: ErrorCode::InvalidRequest,
+                        retryable: false,
+                        message: "unsupported replica peer message".to_owned(),
+                    }),
+                };
+                write_frame(&mut stream, &refusal, LIMITS).await.unwrap();
+            }
+        });
+        addr
+    });
+    assert_eq!(ask(refusing), ReplicaEpochs::default());
 }
 
 /// A new leader meets a follower that predates the handshake: it falls back

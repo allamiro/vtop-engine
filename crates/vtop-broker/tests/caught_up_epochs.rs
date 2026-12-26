@@ -24,10 +24,17 @@ use uuid::Uuid;
 use vtop_broker::fencing_epochs::{
     clamp_lineage, compare_lineages, EpochStart, FencingEpochJournal, Lineage,
 };
-use vtop_broker::replication::{ClusterCommittedOffset, InProcessFollower};
+use vtop_broker::replication::{
+    ClusterCommittedOffset, HighestEpoch, InProcessFollower, ReplicaEpochs, ReplicaPeerServer,
+    ReplicaStatusClient,
+};
 use vtop_broker::{MetaFencingEpoch, ProducerEpochJournal};
 use vtop_log::{ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentDescriptor};
-use vtop_protocol::{ProduceRecord, RangeIdentity, ReplicaAppendRequest};
+use vtop_protocol::{
+    read_frame, write_frame, Message, ProduceRecord, ProtocolLimits, RangeIdentity,
+    ReplicaAppendRequest, ReplicaEpochHistoryRequest, ReplicaEpochStart, WireFrame,
+    REPLICA_HIGHEST_EPOCH_STREAM, REPLICA_HIGHEST_EPOCH_UNKNOWN,
+};
 
 const OLD_EPOCH: u64 = 18;
 const C_EPOCH: u64 = 19;
@@ -137,6 +144,26 @@ impl Replica {
         drop(node);
         drop(meta);
         let (meta, node) = Self::open(dir.path(), id);
+        Replica {
+            dir,
+            id,
+            meta,
+            node,
+        }
+    }
+
+    /// Reopen holding `held`, with the file of its epoch history lost.
+    fn without_its_history(self, held: u64) -> Self {
+        let Replica {
+            dir,
+            id,
+            meta,
+            node,
+        } = self;
+        drop(node);
+        drop(meta);
+        std::fs::remove_file(dir.path().join("fencing-epochs")).unwrap();
+        let (meta, node) = Self::open_holding(dir.path(), id, held);
         Replica {
             dir,
             id,
@@ -270,6 +297,130 @@ fn at_the_fence_the_followers_adoptions_at_its_tail_own_nothing() {
         "at the fence C owns nothing under 19 or 20: its adoptions at its tail were \
          provisional, and the leader's history says neither epoch wrote at 5"
     );
+}
+
+/// What `node` answers over the replica plane: to this release's client, and
+/// the frame it sends to a request on `stream`, which is read as every release
+/// before this one reads it.
+fn asked(node: &Replica, stream: u64) -> (ReplicaEpochs, u64, Vec<ReplicaEpochStart>) {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = ReplicaPeerServer::plaintext(node.id, node.node.clone());
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        tokio::spawn(server.serve(listener, stopped));
+        let known = ReplicaStatusClient::plaintext()
+            .known_epochs(addr, "localhost", node.id, &range_identity())
+            .await
+            .unwrap();
+
+        let limits = ProtocolLimits::default();
+        let mut older = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = WireFrame {
+            request_id: 1,
+            stream_id: stream,
+            message: Message::ReplicaEpochHistoryRequest(ReplicaEpochHistoryRequest {
+                range: range_identity(),
+            }),
+        };
+        write_frame(&mut older, &request, limits).await.unwrap();
+        let reply = read_frame(&mut older, limits).await.unwrap();
+        let reply = reply.expect("the replica closed the connection");
+        let history = match reply.message {
+            Message::ReplicaEpochHistoryResponse(response) => response.epoch_starts,
+            other => panic!("not a history: {other:?}"),
+        };
+        (known, reply.stream_id, history)
+    })
+}
+
+fn told(history: &[(u64, u64)], highest_epoch: HighestEpoch) -> ReplicaEpochs {
+    let entry = |&(epoch, start_offset): &(u64, u64)| ReplicaEpochStart {
+        epoch,
+        start_offset,
+    };
+    ReplicaEpochs {
+        epoch_starts: history.iter().map(entry).collect(),
+        highest_epoch,
+    }
+}
+
+/// Metadata restored from an older copy can grant an epoch again that this
+/// replica was already fenced at. Its history does not name that epoch before
+/// the leader has caught it up, so the answer tells it apart from the history.
+#[test]
+fn a_follower_tells_an_epoch_that_the_fence_took_out_of_its_history() {
+    let (r, c) = up_to_the_fence_at_20();
+    let behind = told(&[(OLD_EPOCH, 0)], HighestEpoch::AtLeast(R_EPOCH));
+    let on_disk = |c: &Replica| {
+        let (known, stream, history) = asked(c, REPLICA_HIGHEST_EPOCH_STREAM);
+        assert_eq!(known, behind);
+        // A reader that does not know the number sees the same history.
+        assert_eq!((stream, &history), (R_EPOCH, &behind.epoch_starts));
+        // On any other stream the answer is what it always was.
+        for other in [0, 7] {
+            let (_, stream, history) = asked(c, other);
+            assert_eq!((stream, &history), (other, &behind.epoch_starts));
+        }
+    };
+    on_disk(&c);
+    // Before its lease watcher has told it anything.
+    let c = c.reopen();
+    on_disk(&c);
+
+    let c = c.restart(R_EPOCH);
+    catch_up_and_write(&r, &c);
+    let caught_up = [(OLD_EPOCH, 0), (C_EPOCH, R_TAIL), (R_EPOCH, R_TAIL)];
+    let (known, ..) = asked(&c, 0);
+    assert_eq!(known, told(&caught_up, HighestEpoch::AtLeast(R_EPOCH)));
+}
+
+/// "None" is an answer. A replica that cannot tell does not give it.
+#[test]
+fn a_follower_tells_that_it_knows_no_epoch_only_if_that_is_so() {
+    let new = Replica::new(0xB1).without_its_history(0);
+    let (known, stream, _) = asked(&new, REPLICA_HIGHEST_EPOCH_STREAM);
+    let none = told(&[], HighestEpoch::AtLeast(0));
+    assert_eq!((known, stream), (none, 0));
+
+    // Records, and no history of who wrote them.
+    let c = Replica::new(0xB2);
+    c.append(OLD_EPOCH, 0);
+    let c = c.without_its_history(OLD_EPOCH);
+    let (known, stream, _) = asked(&c, REPLICA_HIGHEST_EPOCH_STREAM);
+    let unknown = told(&[], HighestEpoch::Unknown);
+    assert_eq!((known, stream), (unknown, REPLICA_HIGHEST_EPOCH_UNKNOWN));
+}
+
+/// The file with the leader's history names the epoch, and it is damaged. What
+/// is left names 18, and the replica knows that this may not be all.
+#[test]
+fn a_follower_that_cannot_read_its_leaders_history_says_that_it_cannot_tell() {
+    let (_r, c) = up_to_the_fence_at_20();
+    let beside = c.dir.path().join("fencing-epochs.leader");
+    let mut bytes = std::fs::read(&beside).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&beside, bytes).unwrap();
+    let c = c.reopen();
+    let (known, stream, history) = asked(&c, REPLICA_HIGHEST_EPOCH_STREAM);
+    let unknown = told(&[(OLD_EPOCH, 0)], HighestEpoch::Unknown);
+    assert_eq!(stream, REPLICA_HIGHEST_EPOCH_UNKNOWN);
+    // An older reader sees the history that it always saw.
+    assert_eq!(history, unknown.epoch_starts);
+    assert_eq!(known, unknown);
+}
+
+/// A leader whose own history broke goes on leading, and sends none when it
+/// opens its session again. The follower drops the one it had, which was all
+/// that named the epoch, and still holds that epoch.
+#[test]
+fn a_follower_tells_the_epoch_it_holds_after_its_leader_sent_no_history() {
+    let (_r, c) = up_to_the_fence_at_20();
+    c.node.fence(R_EPOCH, &[]).unwrap();
+    let (known, ..) = asked(&c, 0);
+    let holds = told(&[(OLD_EPOCH, 0)], HighestEpoch::AtLeast(R_EPOCH));
+    assert_eq!(known, holds);
 }
 
 #[test]

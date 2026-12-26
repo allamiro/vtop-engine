@@ -52,8 +52,9 @@ pub use fault::{
 };
 pub use network::{
     address_now, beside_the_runtime, certificate_names_node, CatchUpRead, FlowControlConfig,
-    LeaderLineage, LeaderLineageSnapshot, NetworkFollowerConfig, NetworkedReplicaSet,
-    ReplicaPeerHandler, ReplicaPeerServer, ReplicaStatusClient, ReplicaTlsMaterial, SessionStatus,
+    HighestEpoch, LeaderLineage, LeaderLineageSnapshot, NetworkFollowerConfig, NetworkedReplicaSet,
+    ReplicaEpochs, ReplicaPeerHandler, ReplicaPeerServer, ReplicaStatusClient, ReplicaTlsMaterial,
+    SessionStatus,
 };
 pub use transfer::{LeaderSegmentTransferHandler, SegmentTransferClient, TransferredPrefix};
 pub use version::{ClusterFeatureLevel, PeerVersion, ReplicaVersionPolicy};
@@ -2239,15 +2240,37 @@ impl InProcessFollower {
     /// again: a candidate that waits for its own history to be provable asks
     /// for nothing else.
     pub fn epoch_starts(&self) -> Vec<crate::fencing_epochs::EpochStart> {
-        // It names what is cut until the cut is finished.
-        if self.reopen_if_closed().is_err() {
+        if !self.finish_owed_history() {
             return Vec::new();
+        }
+        self.epoch_starts_now()
+    }
+
+    /// Try again what the disk refused. `false` while a cut is still owed: the
+    /// history names what is cut until then.
+    fn finish_owed_history(&self) -> bool {
+        if self.reopen_if_closed().is_err() {
+            return false;
         }
         if self.fencing_epoch_history_broken.write_pending() {
             let _meta = self.meta_fencing_epoch.lock();
             let _ = self.history_ready();
         }
-        self.epoch_starts_now()
+        true
+    }
+
+    /// [`Self::epoch_starts`], with the highest epoch this replica knows. It
+    /// cannot tell where the history is not usable.
+    pub fn known_epochs(&self) -> crate::fencing_epochs::KnownEpochs {
+        if !self.finish_owed_history() {
+            return Default::default();
+        }
+        crate::fencing_epochs::known_epochs_in(
+            &self.fencing_epoch_journal,
+            &self.fencing_epoch_history_broken,
+            &self.held_fencing_epoch,
+            || self.next_offset() > 0,
+        )
     }
 
     /// [`Self::epoch_starts`] without the retry, for callers that hold the

@@ -568,6 +568,67 @@ pub struct SessionStatus {
     pub acknowledged_there: bool,
 }
 
+/// What a replica says about the highest fencing epoch it knows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HighestEpoch {
+    /// Nothing: it is of an older release, or it refused the question. The last
+    /// epoch in its history is all there is to go by.
+    #[default]
+    NotTold,
+    /// That it cannot tell: there may be a higher one than its history names.
+    Unknown,
+    /// At least this one; 0 when it knows none.
+    AtLeast(u64),
+}
+
+impl HighestEpoch {
+    /// The stream that answers [`vtop_protocol::REPLICA_HIGHEST_EPOCH_STREAM`].
+    fn stream(self) -> u64 {
+        match self {
+            Self::NotTold => vtop_protocol::REPLICA_HIGHEST_EPOCH_STREAM,
+            Self::Unknown => vtop_protocol::REPLICA_HIGHEST_EPOCH_UNKNOWN,
+            Self::AtLeast(epoch) => epoch,
+        }
+    }
+
+    fn from_stream(stream_id: u64) -> Self {
+        match stream_id {
+            // An older replica answers on the stream it was asked on.
+            vtop_protocol::REPLICA_HIGHEST_EPOCH_STREAM => Self::NotTold,
+            vtop_protocol::REPLICA_HIGHEST_EPOCH_UNKNOWN => Self::Unknown,
+            epoch => Self::AtLeast(epoch),
+        }
+    }
+}
+
+/// What a replica answers when it is asked for its fencing epochs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplicaEpochs {
+    /// Its epoch history. Empty means unknown, never "no leadership changes".
+    pub epoch_starts: Vec<vtop_protocol::ReplicaEpochStart>,
+    /// The highest epoch it knows, which can be higher than the last one in its
+    /// history.
+    pub highest_epoch: HighestEpoch,
+}
+
+impl From<crate::fencing_epochs::KnownEpochs> for ReplicaEpochs {
+    fn from(known: crate::fencing_epochs::KnownEpochs) -> Self {
+        Self {
+            epoch_starts: known
+                .epoch_starts
+                .into_iter()
+                .map(|entry| vtop_protocol::ReplicaEpochStart {
+                    epoch: entry.epoch,
+                    start_offset: entry.start_offset,
+                })
+                .collect(),
+            highest_epoch: known
+                .highest_epoch
+                .map_or(HighestEpoch::Unknown, HighestEpoch::AtLeast),
+        }
+    }
+}
+
 /// Apply surface hosted by a follower peer server.
 pub trait ReplicaPeerHandler: Send + Sync {
     fn node_id(&self) -> Uuid;
@@ -659,6 +720,22 @@ pub trait ReplicaPeerHandler: Send + Sync {
         _range: &vtop_protocol::RangeIdentity,
     ) -> Result<Vec<vtop_protocol::ReplicaEpochStart>, (ErrorCode, String)> {
         Ok(Vec::new())
+    }
+
+    /// [`Self::epoch_history`], with the highest epoch this replica knows
+    /// ([`vtop_protocol::REPLICA_HIGHEST_EPOCH_STREAM`]). One call, so both
+    /// come from one role of a node that changes it.
+    ///
+    /// The default says that it cannot tell the highest epoch. A handler that
+    /// passes requests on to a replica has to pass this one on.
+    fn known_epochs(
+        &self,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<ReplicaEpochs, (ErrorCode, String)> {
+        Ok(ReplicaEpochs {
+            epoch_starts: self.epoch_history(range)?,
+            highest_epoch: HighestEpoch::Unknown,
+        })
     }
 
     /// Fence this replica and report what it holds at that instant (#240).
@@ -825,19 +902,20 @@ impl ReplicaPeerHandler for InProcessFollower {
         &self,
         range: &vtop_protocol::RangeIdentity,
     ) -> Result<Vec<vtop_protocol::ReplicaEpochStart>, (ErrorCode, String)> {
+        ReplicaPeerHandler::known_epochs(self, range).map(|known| known.epoch_starts)
+    }
+
+    fn known_epochs(
+        &self,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<ReplicaEpochs, (ErrorCode, String)> {
         if range != self.range() {
             return Err((
                 ErrorCode::WrongRange,
                 "epoch history range identity does not match this follower".to_owned(),
             ));
         }
-        Ok(InProcessFollower::epoch_starts(self)
-            .into_iter()
-            .map(|entry| vtop_protocol::ReplicaEpochStart {
-                epoch: entry.epoch,
-                start_offset: entry.start_offset,
-            })
-            .collect())
+        Ok(InProcessFollower::known_epochs(self).into())
     }
 }
 
@@ -1412,10 +1490,17 @@ fn dispatch_replica_frame(
                 return None;
             }
             Message::ReplicaEpochHistoryRequest(request) => {
-                match handler.epoch_history(&request.range) {
-                    Ok(epoch_starts) => Message::ReplicaEpochHistoryResponse(
-                        vtop_protocol::ReplicaEpochHistoryResponse { epoch_starts },
-                    ),
+                match handler.known_epochs(&request.range) {
+                    Ok(known) => {
+                        if stream_id == vtop_protocol::REPLICA_HIGHEST_EPOCH_STREAM {
+                            answer_stream = known.highest_epoch.stream();
+                        }
+                        Message::ReplicaEpochHistoryResponse(
+                            vtop_protocol::ReplicaEpochHistoryResponse {
+                                epoch_starts: known.epoch_starts,
+                            },
+                        )
+                    }
                     Err((code, message)) => error_message(code, message),
                 }
             }
@@ -4443,6 +4528,20 @@ impl ReplicaStatusClient {
         expected_node: Uuid,
         range: &RangeIdentity,
     ) -> BrokerResult<Vec<vtop_protocol::ReplicaEpochStart>> {
+        self.known_epochs(addr, server_name, expected_node, range)
+            .await
+            .map(|known| known.epoch_starts)
+    }
+
+    /// [`Self::epoch_history`], with the highest epoch the replica knows. A
+    /// replica that does not know the message, or refuses it, did not tell.
+    pub async fn known_epochs(
+        &self,
+        addr: SocketAddr,
+        server_name: &str,
+        expected_node: Uuid,
+        range: &RangeIdentity,
+    ) -> BrokerResult<ReplicaEpochs> {
         let tls_name = self.tls_name(server_name)?;
         timeout(self.timeout, async {
             let tcp = TcpStream::connect(addr)
@@ -4471,7 +4570,7 @@ impl ReplicaStatusClient {
             super::version::open_session(&mut stream, &self.version).await?;
             let frame = WireFrame {
                 request_id: 1,
-                stream_id: 0,
+                stream_id: vtop_protocol::REPLICA_HIGHEST_EPOCH_STREAM,
                 message: Message::ReplicaEpochHistoryRequest(
                     vtop_protocol::ReplicaEpochHistoryRequest {
                         range: range.clone(),
@@ -4493,12 +4592,15 @@ impl ReplicaStatusClient {
                 // being returned — we do not know this replica's history — and
                 // unknown only ever disables epoch reconciliation, never
                 // authorises a truncation.
-                return Ok(Vec::new());
+                return Ok(ReplicaEpochs::default());
             };
             match reply.message {
-                Message::ReplicaEpochHistoryResponse(response) => Ok(response.epoch_starts),
+                Message::ReplicaEpochHistoryResponse(response) => Ok(ReplicaEpochs {
+                    epoch_starts: response.epoch_starts,
+                    highest_epoch: HighestEpoch::from_stream(reply.stream_id),
+                }),
                 // Refusal is "unknown", not a probe failure — see above.
-                Message::Error(_) => Ok(Vec::new()),
+                Message::Error(_) => Ok(ReplicaEpochs::default()),
                 other => Err(crate::BrokerError::InvalidConfig(format!(
                     "unexpected reply to an epoch-history request: {other:?}"
                 ))),

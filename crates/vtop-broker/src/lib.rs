@@ -2276,6 +2276,19 @@ impl LocalBroker {
         self.epoch_starts_if_written().unwrap_or_default()
     }
 
+    /// [`Self::epoch_starts`], with the highest epoch this replica knows. It
+    /// cannot tell where the history is not usable.
+    pub fn known_epochs(&self) -> crate::fencing_epochs::KnownEpochs {
+        // Tries a write that is owed again.
+        let _ = self.epoch_starts_if_written();
+        crate::fencing_epochs::known_epochs_in(
+            &self.fencing_epoch_journal,
+            &self.fencing_epoch_history_broken,
+            &self.held_fencing_epoch,
+            || self.local_offsets().1 > 0,
+        )
+    }
+
     /// [`Self::epoch_starts`], telling a history that is unknown (empty) from
     /// one that waits for the disk (`None`). The second must not open a
     /// follower's session: a leader with an empty history compares nothing
