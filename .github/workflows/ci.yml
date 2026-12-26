@@ -1736,6 +1736,7 @@ jobs:
             scripts/live-chaos/lib.sh \
             scripts/live-chaos/run-all.sh \
             scripts/live-chaos/gen-certs.sh \
+            scripts/live-chaos/install-kafka-client.sh \
             scripts/live-chaos/scenarios/*.sh \
             scripts/live-chaos/engine/*.sh \
             scripts/live-chaos/soak/*.sh \
@@ -2101,15 +2102,14 @@ jobs:
             echo "note: sysctl unavailable on this image; relying on the probe"
           unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
 
-      # Scenario 17 drives the Kafka gateway with a stock client: kafkacat is
+      # Scenario 17 drives the Kafka gateway with a stock client: kcat is
       # librdkafka, the library under every non-JVM Kafka client (#225).
-      # Scenarios 17 to 21, 24, 26, 27 and 30 to 33 use it (27 and 30 follow a
+      # Scenarios 17 to 21, 24 to 27 and 30 to 33 use it (27 and 30 follow a
       # failover, split and co-located; 32 a paused leader; 33 a consumer
-      # group across a failover, #751).
-      - name: Install a stock Kafka client for scenarios 17 to 21, 24, 26, 27 and 30 to 33
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq kafkacat
+      # group across a failover, #751). Its librdkafka is the one Cargo.lock
+      # pins, not the distribution's; the script says why.
+      - name: Install a stock Kafka client for scenarios 17 to 21, 24 to 27 and 30 to 33
+        run: scripts/live-chaos/install-kafka-client.sh
 
       - name: Build harness binaries
         run: |
@@ -2146,7 +2146,7 @@ jobs:
       # 4.4.0 line of kafka-matrix.yml, by the same digest) and run on the
       # runner's JVM, once per metadata.recovery.strategy, each a full
       # failover. Measured at 75 s for both on two CPUs with debug binaries,
-      # plus the image pull; scenario 27 (librdkafka, the kafkacat above) 43 s.
+      # plus the image pull; scenario 27 (librdkafka, the kcat above) 43 s.
       # Scenarios 30 and 31 are 27 and 28 again on three co-located
       # `vtop-node node` processes (each a metadata voter and a candidate), and
       # 32 pauses the leader past its lease, which a stock client waits out
