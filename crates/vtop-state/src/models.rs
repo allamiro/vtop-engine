@@ -362,14 +362,51 @@ pub(crate) fn resume_in(progress_end_json: &str) -> Option<ProgressMarker> {
     serde_json::from_value(stored.get("resume")?.clone()).ok()
 }
 
-/// What [`crate::StateStore::committed_over`] answers of one file.
+/// The committed rows of one file over a range of it
+/// ([`crate::StateStore::committed_over`]).
+#[derive(Debug, Clone)]
+pub enum CommittedOver {
+    /// Every one: what none of them holds is not archived by a row.
+    All(Vec<BatchRecord>),
+    /// Some: more rows were written at the path since than are read. What these
+    /// hold is archived. What they do not hold is not known.
+    Part(Vec<BatchRecord>),
+}
+
+impl CommittedOver {
+    /// The rows that were found, for what they show by being there.
+    pub fn found(&self) -> &[BatchRecord] {
+        match self {
+            Self::All(rows) | Self::Part(rows) => rows,
+        }
+    }
+}
+
+/// The newest committed row of a file ([`crate::StateStore::newest_of_file`]).
+#[derive(Debug, Clone)]
+pub enum Newest {
+    /// This one: two where the ledger's two orders of its rows name different
+    /// ones ([`CommittedCursor::passed_over`]).
+    Is(Vec<BatchRecord>),
+    /// The path was looked through to its end: the file has none.
+    Absent,
+    /// Not among the rows that were looked at, and the path has more.
+    NotKnown,
+}
+
+/// When a row was created, and its id: the place it has among those of a path.
+pub type RowKey = (String, String);
+
+/// Some of the committed rows of a path, one after the other
+/// ([`crate::StateStore::files_of_a_path`]).
 #[derive(Debug, Clone, Default)]
-pub struct CommittedOver {
-    /// The newest committed row of the file: two where the ledger's two
-    /// orders of its rows name different ones ([`CommittedCursor::passed_over`]).
-    pub newest: Vec<BatchRecord>,
-    /// The committed rows whose range overlaps the one asked about.
-    pub over: Vec<BatchRecord>,
+pub struct PathPage {
+    /// The first of them, which is the newest.
+    pub first: Option<RowKey>,
+    /// The newest of them of each file, by inode.
+    pub files: Vec<(u64, RowKey)>,
+    /// The last of them, where the path can have older ones.
+    pub last: Option<RowKey>,
 }
 
 impl CommittedCursor {

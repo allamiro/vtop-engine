@@ -18,7 +18,7 @@
 
 use crate::models::{
     BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver,
-    FileRange, HeldByAnother, ReplacedContent,
+    FileRange, HeldByAnother, Newest, PathPage, ReplacedContent, RowKey,
 };
 use crate::store::{
     BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
@@ -240,11 +240,46 @@ impl StateStore for DeadlineStore {
         path: &str,
         inode: u64,
         range: std::ops::Range<u64>,
+        after: (&str, &str),
     ) -> Result<CommittedOver, VtopError> {
         self.within(
             "committed_over",
             self.scan,
-            self.inner.committed_over(source_type, path, inode, range),
+            self.inner
+                .committed_over(source_type, path, inode, range, after),
+        )
+        .await
+    }
+
+    async fn newest_of_file(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        from: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Newest, VtopError> {
+        self.within(
+            "newest_of_file",
+            self.scan,
+            self.inner
+                .newest_of_file(source_type, path, inode, from, limit),
+        )
+        .await
+    }
+
+    async fn files_of_a_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        between: (Option<&RowKey>, Option<&RowKey>),
+        limit: u32,
+    ) -> Result<PathPage, VtopError> {
+        self.within(
+            "files_of_a_path",
+            self.scan,
+            self.inner
+                .files_of_a_path(source_type, path, between, limit),
         )
         .await
     }
@@ -817,9 +852,21 @@ mod tests {
         );
         assert_expired(
             store
-                .committed_over(SourceType::File, "/a.log", 1, 0..1)
+                .committed_over(SourceType::File, "/a.log", 1, 0..1, ("", ""))
                 .await,
             "committed_over",
+        );
+        assert_expired(
+            store
+                .newest_of_file(SourceType::File, "/a.log", 1, None, 1)
+                .await,
+            "newest_of_file",
+        );
+        assert_expired(
+            store
+                .files_of_a_path(SourceType::File, "/a.log", (None, None), 1)
+                .await,
+            "files_of_a_path",
         );
         assert_expired(
             store
