@@ -1395,7 +1395,7 @@ client configuration without `peers`, or compare the `node_id` in the answer.
 - **It ends at once, and the line says `the file changed while the log was
   opened`.** Another process wrote to the directory in that moment, and the lock
   did not stop the two. Either that process is a release that takes no lock
-  (v0.12.15 and older), or a node could not lock and logged `warning: cannot
+  (v0.12.16 and older), or a node could not lock and logged `warning: cannot
   lock`, for example on a filesystem without locks. Look for the other process,
   as above.
 - **The disk failed, or the log names damaged data.** Do not start the node
@@ -1561,9 +1561,14 @@ one that holds data it did not write, and the stopped replica's own directory
 still holds its segments and the mark. Set the data node config's `data_dir`
 to the repaired directory and start the node again. It carries the source's
 history and no mark; the replica rejoins through an ordinary session and
-catches up. Keep the old directory until it has, then remove it. Do not delete
-`fencing-epochs.broken` by hand to bring the old directory back: the history
-beside it may have the hole the mark is there to refuse.
+catches up. Keep the old directory until it has. Then remove it only if you know
+that the leader has every acknowledged record: the repair does not compare the
+two, and an old directory can hold the only copy of a record. If the range's
+`fencing_epoch` was ever raised in the configuration, read
+[this](upgrades.md#a-range-whose-epoch-was-raised-in-the-configuration) before
+you repair. Do not delete `fencing-epochs.broken` by hand to bring the old
+directory back: the history beside it may have the hole the mark is there to
+refuse.
 
 **When it is safe to ignore.** Never while the range is meant to run at its
 full replication factor. Why the node does not repair itself is in
@@ -1770,7 +1775,9 @@ vtopctl node repair --config node-client.yaml \
 
 [VtopEpochHistoryBroken](#vtopepochhistorybroken) says where each value comes
 from. Then set the data node's `data_dir` to the new directory and start it.
-Keep the old directory until the follower has caught up.
+Keep the old directory until the follower has caught up, and after that until you
+know that the leader has every acknowledged record. The repair does not compare
+the two ([more](upgrades.md#a-range-whose-epoch-was-raised-in-the-configuration)).
 
 Do not delete `epochs` in the old directory by hand to get past the refusal. It
 is the replica's record of which producer epochs are fenced; without it, the
@@ -1855,7 +1862,7 @@ where `vtop_broker_lease_active` is 1) names the follower by node UUID.
 | The leader logs that it `has to compare` records of the follower `with its own` and could not read them, again and again | The leader compares what the follower holds above its last acknowledged record before it counts it, and cannot read its own log there. The follower stays out | Look for a disk error on the leader first. If the leader's disk is sound, rebuild the follower ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
 | The leader's log says that this leader is `missing acknowledged records`, by itself or in the reason why the follower `refused a comparison` | The follower holds an acknowledged record, and the leader has none or another one at that offset. The follower keeps its own and stays out | Do not rebuild the follower from this leader. Keep every directory as it is, because each side can hold acknowledged records that the other lacks. Then follow the steps below this table |
 | The leader logs that the follower `refused a comparison` for another reason, again and again | The follower cannot read its own log there, or cannot cut what differs. The reason is in the line | Look for a disk error on the follower. If it goes on, rebuild the follower ([VtopFollowerDisconnected](#vtopfollowerdisconnected)) |
-| It was just repaired or copied, or upgraded from a release before v0.13.0, and nothing in the log is wrong | It has no stored mark, so the leader compares all it holds, once, before it counts it. 100 GB take about 15 to 20 minutes or more (by arithmetic, see [known limitations](../reference/limitations.md)) | Wait. The follower's disk is read and its network traffic is high meanwhile |
+| It was just repaired or copied, or it led on a release before v0.13.0 and was killed, or led on one before v0.12.8, and nothing in the log is wrong | It has no stored mark, or an old one, so the leader compares all it holds above that, once, before it counts it. 100 GB take about 15 to 20 minutes or more (by arithmetic, see [known limitations](../reference/limitations.md)) | Wait. The follower's disk is read and its network traffic is high meanwhile |
 | `vtop_broker_follower_below_catch_up_horizon` is 1 for it | Retention reclaimed the records it lacks | Rebuild it from the leader, with the command in [VtopFollowerDisconnected](#vtopfollowerdisconnected) |
 | `vtop_broker_follower_connected` goes back and forth between 0 and 1 for it | It is dropped at each append, and stays behind | See [VtopFollowerDisconnected](#vtopfollowerdisconnected) before you rebuild it |
 | None of these | The network, or certificates | Read the leader's log for the dial or handshake error |
@@ -1891,7 +1898,7 @@ repair` copies only from the node that leads:
    enabled `group_commit`, which a follower refuses. Set the same
    `fencing_epoch` on all of them, higher than before. Then start the new leader
    and the other followers, but not the old leader. Clients need the new address,
-   and native ones the new epoch. **On a release before v0.13.0** the higher
+   and native ones the new epoch. **On a release before v0.12.16** the higher
    epoch is not written into the epoch history, so the nodes cannot tell the old
    leader's records from the new leader's. There, start the new leader alone, and
    rebuild each other replica from it, as in step 4, before that replica starts.
