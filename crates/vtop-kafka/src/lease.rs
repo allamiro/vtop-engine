@@ -12,6 +12,11 @@
 pub enum LeaseState {
     /// This node holds the range at this fencing epoch.
     Held(u64),
+    /// It holds the range at this epoch, but the lease was not renewed in time
+    /// and another node may be about to get it. Nothing is read or appended
+    /// until it is renewed. The groups go on: their commits carry the epoch,
+    /// and metadata takes them only from the holder.
+    Paused(u64),
     /// It does not: never granted, released, or fenced by a newer holder.
     Gone,
     /// Not knowable right now without waiting — the broker's own view is

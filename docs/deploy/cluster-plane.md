@@ -164,6 +164,66 @@ The ports the Helm chart uses for each plane:
 | 9400 | Native produce and fetch |
 | 9500 | `/metrics`, `/healthz`, `/readyz` (unauthenticated) |
 
+### When a lease is not renewed in time
+
+**A leader whose lease is not renewed in time stops by itself**, from v0.13.0. It
+counts the lease from the moment the renewal was asked for, and refuses from twice
+the largest clock difference metadata tolerates before its end: with the defaults
+13 s after the last request that was granted. From then on another node may hold
+the range. The leader appends nothing, answers no read, deletes nothing and sends
+its log to nobody. It stops also when the rest of the process stands still,
+because it looks at the clock itself for each request. It looks at two, the wall
+clock and one that cannot be set, and the one that is further on counts.
+
+This is not a change of leader. If the renewal still comes through, the lease was
+given to nobody else, and the leader goes on at the same epoch. So one lost round
+and a slow one after it stop the range for a few seconds, 4 at most with the
+defaults; after that the node gives the range up. Meanwhile:
+
+- `vtop_broker_lease_active` is 0, and `/readyz` says that the lease was not
+  renewed in time. The chart takes a pod out of a Service after three refused
+  probes in a row, 5 s apart, so a pause of 4 s does not. With
+  `failureThreshold: 1`, or a load balancer that acts on one refusal, it does.
+- A Kafka client gets `NOT_LEADER_OR_FOLLOWER` for a produce, a fetch and a list of
+  offsets, finds no leader in the metadata, and tries again. A fetch gets it only
+  after the time the client lets it wait (`fetch.max.wait.ms`), so that consumers
+  do not ask in a tight loop. The consumer group stays as it is, and commits go
+  on.
+- A native client gets `Fenced` with `retryable` set. After an append that was
+  under way, the record can be in the log all the same: sent again with the same
+  sequence, it is stored once.
+- A refused request counts in
+  `vtop_broker_requests_refused_past_lease_deadline_total`.
+
+A node can also find that it holds a lease and not know for how long: the answer
+to its request was lost, or it was restarted before metadata had recorded it as
+the leader. It then refuses until its first renewal is granted, which it asks for
+as soon as it has taken the range up. The members of a consumer group wait as
+long. If metadata has no leader just then, the node asks again at most 7 seconds
+after the last time, with the defaults, until metadata answers. If the lease has
+run out by then, it asks for a new one.
+
+A leader that was recorded and is restarted within its lease is not in this
+position. As before, it serves nothing under the old epoch and lets the lease run
+out. After about two lease lengths, 30 seconds by default, a replica leads at a new
+epoch, and knows from the start how long that one runs
+([Troubleshooting](../operate/troubleshooting.md#a-range-without-a-leader-after-its-node-restarted)).
+
+What this does not cover:
+
+- A machine that was suspended, or paused by its hypervisor, until its wall clock
+  is right again: the other clock can have stood still too. Records that a
+  majority acknowledged are safe then as well, because the new leader fenced that
+  majority. A read can miss the newest of them.
+- An answer that was still in time when it was checked, and leaves the machine
+  late.
+- An operator's grant to another node, or a release. They take the lease away at
+  once. An old leader whose lease agent stands still goes on until its own time
+  is up. A grant by an operator itself never runs out, and neither does an epoch
+  from the configuration of a range without a `lease` block.
+- A data node of an earlier release does not look at the clock. The above holds
+  once every data node of the range is on v0.13.0.
+
 ### Keep the clocks of all nodes in step
 
 Run a time service (NTP or chrony) on every metadata and data node, and alert
@@ -416,7 +476,8 @@ records) for each GiB the range holds on a 4-vCPU runner, and twice that before
 ([measured](../LIVE_CHAOS_VALIDATION.md#the-time-grows-with-the-retained-range)).
 Set `retention.max_total_bytes` with that in mind.
 A leader that stalls past its lease and comes back acknowledges nothing and
-refuses by name (scenario 32).
+refuses by name (scenario 32). One that is only late with a renewal
+[pauses](#when-a-lease-is-not-renewed-in-time) and goes on.
 
 Known limits. An idempotent producer can send 2,147,483,647 records to one
 partition in one session. The next ones are refused with `INVALID_RECORD`, and

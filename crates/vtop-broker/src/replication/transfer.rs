@@ -107,7 +107,9 @@ impl LeaderSegmentTransferHandler {
                 "this leader's lease is inactive or fenced by a newer metadata grant".to_owned(),
             ));
         }
-        Ok(())
+        self.broker
+            .may_acknowledge()
+            .map_err(|refusal| (refusal.code, refusal.message.to_owned()))
     }
 
     fn check_range(&self, range: &RangeIdentity) -> Result<(), (ErrorCode, String)> {

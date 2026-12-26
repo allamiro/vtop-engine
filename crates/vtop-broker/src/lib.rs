@@ -37,6 +37,7 @@ pub mod group_commit;
 pub mod inherited;
 pub mod journal_fill;
 pub mod kept_dispute;
+pub mod lease_term;
 pub mod log_health;
 pub mod memory_budget;
 pub mod produce_phases;
@@ -49,6 +50,7 @@ mod without_stderr;
 
 use crate::group_commit::{GroupCommitConfig, GroupCommitCoordinator, GroupStage, QueuedProduce};
 use crate::journal_fill::JournalFill;
+use crate::lease_term::{LeaseClock, LeaseStanding, LeaseTerm, LeaseTerms};
 use crate::log_health::{LogFailing, LogHealth, LogRead, LogRole};
 use crate::memory_budget::{reject_message, BudgetReservation, ConnectionBudget};
 use crate::produce_phases::ProducePhase;
@@ -1000,6 +1002,30 @@ pub(crate) fn storage_producer_id(producer_id: Uuid, epoch: u64) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+/// Why a leader does not serve.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Refusal {
+    pub(crate) code: ErrorCode,
+    pub(crate) message: &'static str,
+    /// The lease was not renewed in time, and this is where it stands.
+    late: Option<LeaseStanding>,
+}
+
+impl Refusal {
+    fn new(code: ErrorCode, message: &'static str) -> Self {
+        Self {
+            code,
+            message,
+            late: None,
+        }
+    }
+
+    /// No renewal of the lease changes it.
+    fn is_for_good(&self) -> bool {
+        self.late.is_none()
+    }
+}
+
 /// On-disk segment format the broker writes to.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SegmentFormat {
@@ -1064,6 +1090,10 @@ pub struct MetaFencingEpoch {
     /// Replicated writes refused because this view was inactive (#727).
     /// Shared and outside the mutex for the same reasons.
     refused_inactive: Arc<InactiveRefusals>,
+    /// How long the epoch may be served, for the functions of a leader. A
+    /// follower goes by its leader's epoch and never asks. Outside the mutex,
+    /// so that a renewal does not wait for an append.
+    terms: LeaseTerms,
 }
 
 /// See [`MetaFencingEpoch::writes_refused_view_inactive`].
@@ -1125,6 +1155,7 @@ impl MetaFencingEpoch {
             published: Arc::new(Mutex::new((epoch, true))),
             refused_not_holder: Arc::default(),
             refused_inactive: Arc::default(),
+            terms: LeaseTerms::of_the_config(),
         }
     }
 
@@ -1153,7 +1184,37 @@ impl MetaFencingEpoch {
             published: Arc::new(Mutex::new((epoch, false))),
             refused_not_holder: Arc::default(),
             refused_inactive: Arc::default(),
+            terms: LeaseTerms::of_a_lease(),
         }
+    }
+
+    /// Reads the time from `clock` from here on, for tests.
+    #[doc(hidden)]
+    pub fn on_clock(mut self, clock: LeaseClock) -> Self {
+        self.terms = self.terms.on(clock);
+        self
+    }
+
+    /// Record how long `epoch` may be served: at every grant and renewal, and
+    /// never for a lease that was only read. Does not wait for an append.
+    pub fn observe_term(&self, epoch: u64, term: LeaseTerm) {
+        self.terms.tell(epoch, term);
+    }
+
+    /// Where the holder of `epoch` stands against its deadline. For a leader
+    /// only, and beside the epoch and the lease bit, not in their place.
+    pub fn standing(&self, epoch: u64) -> LeaseStanding {
+        self.terms.standing(epoch)
+    }
+
+    /// How many requests a leader refused because its lease was not renewed in
+    /// time.
+    pub fn refused_past_the_deadline(&self) -> u64 {
+        self.terms.refused()
+    }
+
+    pub(crate) fn count_refused_past_the_deadline(&self) {
+        self.terms.count_refused();
     }
 
     /// Latest metadata fencing epoch (whether or not a lease is live).
@@ -1882,7 +1943,7 @@ impl LocalBroker {
         let (replicate_from, leader_committed) = {
             let meta = self.meta_fencing_epoch.lock();
             self.check_range(&meta, &self.range, fencing_epoch)
-                .map_err(|(_, message)| BrokerError::BoundaryMarker(message.to_owned()))?;
+                .map_err(|refusal| BrokerError::BoundaryMarker(refusal.message.to_owned()))?;
             let mut state = self
                 .state
                 .lock()
@@ -1925,8 +1986,11 @@ impl LocalBroker {
             let outcomes = outcomes?;
             // Reclaim AFTER the append that may have rolled, under the same
             // lock — the produce path's #290 promise, and a marker landing
-            // exactly on the byte bound is still an append that rolled.
-            self.run_retention(&mut state.segment);
+            // exactly on the byte bound is still an append that rolled. Its
+            // fsync can have outlasted the lease.
+            if self.may_acknowledge().is_ok() {
+                self.run_retention(&mut state.segment);
+            }
             // A duplicate outcome is the republish path: the marker already
             // sits at its original offset, and the fan-out must retransmit
             // from there so a follower that missed it the first time can
@@ -1967,7 +2031,7 @@ impl LocalBroker {
         let committed = {
             let meta = self.meta_fencing_epoch.lock();
             self.check_range(&meta, &self.range, fencing_epoch)
-                .map_err(|(_, message)| BrokerError::BoundaryMarker(message.to_owned()))?;
+                .map_err(|refusal| BrokerError::BoundaryMarker(refusal.message.to_owned()))?;
             cluster.advance_to(leader_committed)
         };
         replicas.propagate_committed_hwm(&CommittedHwmUpdate {
@@ -2692,7 +2756,7 @@ impl LocalBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         self.check_range(&meta, range, fencing_epoch)
-            .map_err(|(code, message)| (code, message.to_owned()))?;
+            .map_err(|refusal| (refusal.code, refusal.message.to_owned()))?;
         let tail_base = state.segment.active().base_offset();
         let tail_next = state.segment.next_offset();
         if tail_next == tail_base {
@@ -2789,10 +2853,9 @@ impl LocalBroker {
                     );
                 }
                 let meta = self.meta_fencing_epoch.lock();
-                if let Err((code, message)) =
-                    self.check_range(&meta, &request.range, request.fencing_epoch)
+                if let Err(refusal) = self.check_range(&meta, &request.range, request.fencing_epoch)
                 {
-                    return error(request_id, stream_id, code, message);
+                    return self.refused(request_id, stream_id, &refusal);
                 }
                 // A boundary this epoch has not proven is not served (#240,
                 // §5.4.2): the cell holds the durable floor, and a consumer
@@ -2840,6 +2903,11 @@ impl LocalBroker {
                 let fetched = read.run(&mut state.segment);
                 self.log_health
                     .note_read(&self.replica_name(), read, &fetched);
+                // Once more: the disk can have held up the read for longer
+                // than the lease lasted.
+                if let Err(refusal) = self.may_acknowledge() {
+                    return self.refused(request_id, stream_id, &refusal);
+                }
                 match fetched {
                     Ok(batch) => WireFrame {
                         request_id,
@@ -3218,10 +3286,14 @@ impl LocalBroker {
             let mut admitted_here = Vec::with_capacity(batch.len());
             for (index, item) in batch.iter().enumerate() {
                 admitted_here.push(false);
-                if let Err((code, message)) =
+                if let Err(refusal) =
                     self.check_range(&meta, &item.request.range, item.request.fencing_epoch)
                 {
-                    early.push(Some(error(item.request_id, item.stream_id, code, message)));
+                    early.push(Some(self.refused(
+                        item.request_id,
+                        item.stream_id,
+                        &refusal,
+                    )));
                     member_record_counts.push(0);
                     continue;
                 }
@@ -3340,8 +3412,11 @@ impl LocalBroker {
                     }
                     // Reclaim AFTER the append that may have rolled, under
                     // the same lock, so the sealed prefix never outlives the
-                    // policy by more than one group (#290).
-                    self.run_retention(&mut state.segment);
+                    // policy by more than one group (#290). The fsync can
+                    // have outlasted the lease, and then nothing is deleted.
+                    if self.may_acknowledge().is_ok() {
+                        self.run_retention(&mut state.segment);
+                    }
                     let leader_committed = state.segment.committed_offset();
                     let mut wire_by_member = Vec::with_capacity(batch.len());
                     let mut cursor = 0usize;
@@ -3424,15 +3499,24 @@ impl LocalBroker {
                 return self.flush_each_alone(batch, &problem, &readmit);
             }
         };
-        if let Err((code, message)) = self.may_acknowledge() {
-            return batch
-                .iter()
-                .zip(wire_by_member)
-                .map(|(item, member)| match member {
-                    Err(frame) => frame,
-                    Ok(_) => error(item.request_id, item.stream_id, code, message),
-                })
-                .collect();
+        // The records stay in the log, like those of a lost quorum. If only the
+        // lease is late, the round still goes to the replicas: the renewal can
+        // land, and each of them would then have a gap. The look after the
+        // quorum decides. It may acknowledge after a renewal, because metadata
+        // renews only the epoch that is in force, and every acquisition gets a
+        // new one: nobody else had the lease in between.
+        match self.may_acknowledge() {
+            Err(refusal) if durability == WireDurability::LocalFsync || refusal.is_for_good() => {
+                return batch
+                    .iter()
+                    .zip(wire_by_member)
+                    .map(|(item, member)| match member {
+                        Err(frame) => frame,
+                        Ok(_) => self.refused(item.request_id, item.stream_id, &refusal),
+                    })
+                    .collect();
+            }
+            _ => {}
         }
         if durability == WireDurability::LocalFsync {
             return batch
@@ -3560,7 +3644,7 @@ impl LocalBroker {
         let committed = {
             let meta = self.meta_fencing_epoch.lock();
             for item in batch {
-                if let Err((code, message)) =
+                if let Err(refusal) =
                     self.check_range(&meta, &item.request.range, item.request.fencing_epoch)
                 {
                     self.produce_phases
@@ -3570,9 +3654,11 @@ impl LocalBroker {
                         .zip(wire_by_member)
                         .map(|(member_item, member)| match member {
                             Err(frame) => frame,
-                            Ok(_) => {
-                                error(member_item.request_id, member_item.stream_id, code, message)
-                            }
+                            Ok(_) => self.refused(
+                                member_item.request_id,
+                                member_item.stream_id,
+                                &refusal,
+                            ),
                         })
                         .collect();
                 }
@@ -3695,34 +3781,23 @@ impl LocalBroker {
             .collect()
     }
 
-    fn may_acknowledge(&self) -> Result<(), (ErrorCode, &'static str)> {
-        if self.acknowledges_nothing.load(Ordering::SeqCst) {
-            return Err((
-                ErrorCode::Fenced,
-                "this broker hands its range back and acknowledges nothing more",
-            ));
-        }
-        Ok(())
-    }
-
     fn check_range(
         &self,
         meta: &MetaLeaseState,
         range: &RangeIdentity,
         fencing_epoch: u64,
-    ) -> Result<(), (ErrorCode, &'static str)> {
-        self.may_acknowledge()?;
+    ) -> Result<(), Refusal> {
         // Every produce passes here: a break whose mark a full disk refused
         // is retried before the next record can land (#881).
         self.fencing_epoch_history_broken.persist_pending();
         if range != &self.range {
-            return Err((
+            return Err(Refusal::new(
                 ErrorCode::WrongRange,
                 "request range identity does not match this broker",
             ));
         }
         if fencing_epoch != self.held_fencing_epoch() {
-            return Err((
+            return Err(Refusal::new(
                 ErrorCode::Fenced,
                 "request fencing epoch does not match this broker's lease",
             ));
@@ -3730,12 +3805,73 @@ impl LocalBroker {
         // Release clears lease_active without bumping the epoch; a steal
         // advances fencing_epoch. Either case fences this leaseholder.
         if !meta.lease_active || meta.fencing_epoch != self.held_fencing_epoch() {
-            return Err((
+            return Err(Refusal::new(
                 ErrorCode::Fenced,
                 "broker lease is inactive or fenced by a newer metadata grant",
             ));
         }
-        Ok(())
+        self.may_acknowledge()
+    }
+
+    /// Whether this broker may still answer for the epoch it holds: an append, a
+    /// read, or a follower. The one place that knows both reasons why not (#727),
+    /// neither of which the epoch shows. It takes no lock that an append holds,
+    /// so it can be asked again after a disk or a quorum took its time.
+    ///
+    /// First a stop, which is for good. Then the lease, with room for clocks that
+    /// differ: past its deadline a leader only refuses, and goes on if the
+    /// renewal still lands.
+    pub(crate) fn may_acknowledge(&self) -> Result<(), Refusal> {
+        if self.acknowledges_nothing.load(Ordering::SeqCst) {
+            return Err(Refusal::new(
+                ErrorCode::Fenced,
+                "this broker hands its range back and acknowledges nothing more",
+            ));
+        }
+        let standing = self.meta_fencing_epoch.standing(self.held_fencing_epoch());
+        let message = match standing {
+            LeaseStanding::InTime => return Ok(()),
+            LeaseStanding::NotKnownYet => {
+                "broker has not renewed its lease since it took the range up"
+            }
+            LeaseStanding::Paused => {
+                "the lease was not renewed in time; the broker serves again once it is"
+            }
+            LeaseStanding::Over => {
+                "the lease was not renewed in time, and another node may hold the range"
+            }
+        };
+        Err(Refusal {
+            code: ErrorCode::Fenced,
+            message,
+            late: Some(standing),
+        })
+    }
+
+    /// `(fencing_epoch, lease_active)` for a scrape, as
+    /// [`MetaFencingEpoch::published`], with the lease of this leader inactive
+    /// while it refuses past the deadline.
+    pub fn published_lease(&self) -> (u64, bool) {
+        let view = &self.meta_fencing_epoch;
+        let (epoch, live) = view.published();
+        (epoch, live && view.standing(epoch) == LeaseStanding::InTime)
+    }
+
+    /// The answer to a client that is refused.
+    fn refused(&self, request_id: u64, stream_id: u64, refusal: &Refusal) -> WireFrame {
+        let mut frame = error(request_id, stream_id, refusal.code, refusal.message);
+        if matches!(
+            refusal.late,
+            Some(LeaseStanding::Paused | LeaseStanding::Over)
+        ) {
+            self.meta_fencing_epoch.count_refused_past_the_deadline();
+        }
+        if let Message::Error(answer) = &mut frame.message {
+            // Only while a renewal can still land. A client that is told to try
+            // again stays with this node, and its agent may never run again.
+            answer.retryable |= refusal.late == Some(LeaseStanding::Paused);
+        }
+        frame
     }
 }
 

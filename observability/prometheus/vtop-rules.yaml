@@ -76,7 +76,7 @@
 #   follower_lag_before          10m      VtopFollowerLagGrowing (...is above the highest in the one that ended this long ago)
 #   follower_lag_hold            15m      VtopFollowerLagGrowing (...held this long)
 #   replicas_short_hold          10m      VtopRangeShortOfReplicas (a rolling restart of the range fits in it)
-#   no_leader_bridge             3m       VtopRangeShortOfReplicas (a gap without a leader does not start the 10m again)
+#   no_leader_bridge             3m       VtopRangeShortOfReplicas, VtopGroupCursorBelowLogStart (a gap without a leader does not start the hold again)
 #   no_leader_hold               2m       VtopRangeWithoutLeader
 #   refusals_window              5m       VtopPromotionsRefused (a refusal in this window...)
 #   refusals_hold                10m      VtopPromotionsRefused (...at every check for this long)
@@ -1209,14 +1209,25 @@ groups:
       # (#571). The log start is that of the replica that serves: the one with
       # the lease and no boundary pending, since replicas reclaim on their
       # own. The metadata and the data nodes may be scraped under two jobs, so
-      # the join is on namespace, topic and range only. A ticket, where the
-      # lab's rule pages: the records are gone already, and a group nobody
-      # uses any more keeps its cursor and would page for ever.
+      # the join is on namespace, topic and range only. A leader whose lease
+      # is renewed a few seconds late reports 0 for a scrape, which must not
+      # start the hold again: the last holder still counts for 3 minutes, as
+      # long as no replica leads. A ticket, where the lab's rule pages: the
+      # records are gone already, and a group nobody uses any more keeps its
+      # cursor and would page for ever.
       - alert: VtopGroupCursorBelowLogStart
         expr: |
           max by (namespace, topic, range) (
             vtop_broker_log_start_offset
-            and on (job, namespace, instance, topic, range) vtop_broker_lease_active == 1
+            and on (job, namespace, instance, topic, range) (
+              vtop_broker_lease_active == 1
+              or
+              (
+                max_over_time(vtop_broker_lease_active[3m]) == 1
+                unless on (job, namespace, topic, range)
+                vtop_broker_lease_active == 1
+              )
+            )
             unless on (job, namespace, instance, topic, range) vtop_broker_boundary_pending == 1
           )
           - on (namespace, topic, range) group_right ()

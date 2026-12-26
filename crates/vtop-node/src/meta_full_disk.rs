@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use uuid::Uuid;
 use vtop_broker::inherited::Rival;
+use vtop_broker::lease_term::LeaseTerm;
 use vtop_log::env::{DirEntryInfo, Env, OpenMode, RealStorage, Storage, StorageFile};
 use vtop_meta::command::CommandEnvelope;
 use vtop_meta::{
@@ -576,6 +577,8 @@ impl LeasePublisher for Published {
     fn suspend(&self, fencing_epoch: u64) {
         self.end(fencing_epoch);
     }
+
+    fn observe_term(&self, _: u64, _: LeaseTerm) {}
 }
 
 fn envelope() -> CommandEnvelope {

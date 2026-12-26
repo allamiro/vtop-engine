@@ -6,6 +6,7 @@
 mod common;
 
 use common::*;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use vtop_kafka::{
@@ -220,6 +221,47 @@ fn a_leader_whose_lease_is_gone_refuses_without_asking_its_bridge() {
     );
     assert_eq!(cluster.nodes[0].refusals.get(Refusal::ProduceNotLeader), 1);
     assert_eq!(log_values(&cluster.shared), vec!["acked"]);
+}
+
+/// Another node may be about to get the range, so nothing is read from this
+/// one. A produce goes on to the bridge, whose broker refuses it: the bridge
+/// then knows which set of an idempotent producer is missing. The group's
+/// coordinator stays.
+#[test]
+fn a_leader_that_is_late_with_its_renewal_serves_nothing_and_stays_the_coordinator() {
+    let cluster = Cluster::start(3);
+    cluster.promote(0);
+    let addr = cluster.nodes[0].addr;
+    assert_eq!(produce(addr, TOPIC, &["before"]).0, 0);
+    let itself = find_coordinator(addr, "g");
+    assert_eq!(itself.1, broker_id(0));
+
+    cluster.shared.renewal_is_late.store(true, Ordering::SeqCst);
+    let asked = cluster.bridge_calls(0);
+    assert_eq!(fetch(addr, TOPIC, 0, -1).0, NOT_LEADER);
+    assert_eq!(fetch(addr, TOPIC, 0, 1).0, NOT_LEADER);
+    assert_eq!(list_latest(addr, TOPIC, -1).0, NOT_LEADER);
+    assert_eq!(cluster.bridge_calls(0), asked, "a read reached the bridge");
+    assert_eq!(produce(addr, TOPIC, &["late"]).0, NOT_LEADER);
+    assert_eq!(cluster.bridge_calls(0), asked + 1, "the bridge must know");
+    assert_eq!(
+        metadata(addr, TOPIC).partitions,
+        vec![(LEADER_NOT_AVAILABLE, 0, -1, -1)],
+        "there is no leader until the renewal, and no other to name"
+    );
+    assert_eq!(find_coordinator(addr, "g"), itself);
+
+    cluster
+        .shared
+        .renewal_is_late
+        .store(false, Ordering::SeqCst);
+    assert_eq!(produce(addr, TOPIC, &["after"]).0, 0);
+    assert_eq!(values(&fetch(addr, TOPIC, 0, 1).1), ["before", "after"]);
+    assert_eq!(
+        metadata(addr, TOPIC).partitions,
+        vec![(0, 0, broker_id(0), 1)],
+        "at the same epoch"
+    );
 }
 
 #[test]

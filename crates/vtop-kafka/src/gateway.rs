@@ -782,7 +782,8 @@ impl Gateway {
 
     /// Whether this gateway still speaks for its range. `Unknown` is not
     /// evidence of a handoff — a busy broker view is not a lost lease — so it
-    /// keeps serving and the commit path answers retryably.
+    /// keeps serving and the commit path answers retryably. Neither is
+    /// `Paused`: a renewal that is a few seconds late must not end the groups.
     fn speaks_for_the_range(&self) -> bool {
         !matches!(
             self.lease.as_ref().map(|lease| lease.lease()),
@@ -795,16 +796,17 @@ impl Gateway {
     ///
     /// The lease is read here and not left to the bridge. A node whose lease
     /// is gone is deposed: its bridge may still answer a read, and a read from
-    /// a deposed leader can miss records the new leader has acknowledged. A
-    /// client that names an epoch is held to it as Kafka holds it: older than
-    /// this node's is `FENCED_LEADER_EPOCH` (the client is behind a failover),
+    /// a deposed leader can miss records the new leader has acknowledged. So
+    /// can one from a leader whose lease was not renewed in time. A client that
+    /// names an epoch is held to it as Kafka holds it: older than this node's
+    /// is `FENCED_LEADER_EPOCH` (the client is behind a failover),
     /// newer is `UNKNOWN_LEADER_EPOCH` (this node is the one behind). Both are
     /// answered by a metadata refresh, and neither touches the bridge. A busy
     /// view is no evidence of either, and a node with no lease view has no
     /// epoch to hold a client to.
     fn not_serving(&self, requested_epoch: i32) -> Option<ErrorCode> {
         match self.lease.as_ref()?.lease() {
-            LeaseState::Gone => Some(ErrorCode::NotLeaderOrFollower),
+            LeaseState::Gone | LeaseState::Paused(_) => Some(ErrorCode::NotLeaderOrFollower),
             LeaseState::Held(epoch) => {
                 let held = leader_epoch(epoch);
                 if requested_epoch < 0 || requested_epoch == held {
@@ -1446,7 +1448,7 @@ impl Gateway {
         // (#751): a Metadata that read them per topic could name this node as
         // the leader of one topic and a peer as the leader of the next.
         let state = self.lease.as_ref().map(|lease| lease.lease());
-        let leads = !matches!(state, Some(LeaseState::Gone));
+        let leads = !matches!(state, Some(LeaseState::Gone | LeaseState::Paused(_)));
         let own_epoch = match state {
             Some(LeaseState::Held(epoch)) => leader_epoch(epoch),
             _ => NO_LEADER_EPOCH,
@@ -1606,7 +1608,9 @@ impl Gateway {
     /// or has no leader this node can name (`LEADER_NOT_AVAILABLE`, which a
     /// client answers by asking again). A node that holds the lease while its
     /// bridge is not installed yet (a promotion's last step) names itself to
-    /// nobody: the client asks again a moment later and finds it installed.
+    /// nobody: the client asks again a moment later and finds it installed. The
+    /// same for one whose lease was not renewed in time: there is no leader
+    /// until it is, or until another node has the range.
     fn topic_behind_the_holder(
         &self,
         name: String,
@@ -1621,7 +1625,7 @@ impl Gateway {
             error: ErrorCode::LeaderNotAvailable,
         };
         let own_entry = match (state, holder) {
-            (Some(LeaseState::Held(_)), _) | (_, None) => none,
+            (Some(LeaseState::Held(_) | LeaseState::Paused(_)), _) | (_, None) => none,
             (_, Some(holder)) => crate::api::MetadataPartition {
                 index: own,
                 leader: holder.broker_id,
@@ -2650,10 +2654,13 @@ impl Gateway {
         }
         // A deposed leader is refused before the bridge is asked (#751): the
         // broker behind it would refuse the append on its own epoch, and this
-        // refusal is the same answer without the work.
-        if let Some(error) = self.not_serving(NO_LEADER_EPOCH) {
+        // refusal is the same answer without the work. A paused one goes on to
+        // the bridge: the broker refuses the append, and the bridge remembers
+        // which set of an idempotent producer is missing. Refused here, its
+        // next set could arrive after the renewal and be called out of order.
+        if !self.speaks_for_the_range() {
             return Err((
-                error,
+                ErrorCode::NotLeaderOrFollower,
                 "this node does not hold the range's lease".to_owned(),
             ));
         }
@@ -2872,6 +2879,7 @@ impl Gateway {
             let mut remaining = fetch_response_budget(request.max_bytes);
             let mut total = 0_usize;
             let mut any_error = false;
+            let mut no_leader = false;
             for topic in &request.topics {
                 let mut partitions = Vec::with_capacity(topic.partitions.len());
                 for partition in &topic.partitions {
@@ -2956,12 +2964,20 @@ impl Gateway {
                             }
                         }
                         Err(error) => {
+                            // An error is an answer; do not wait on it. Except
+                            // when this node does not lead and knows nobody
+                            // else who does, as while its lease was not renewed
+                            // in time. The other brokers still name this one
+                            // then, and a client that is refused at once asks
+                            // again at once, thousands of times a second.
                             if error == ErrorCode::NotLeaderOrFollower
                                 && self.leads(partition.index)
+                                && self.reachable_holder(&self.listed_brokers()).is_none()
                             {
-                                self.not_leader(Refusal::FetchNotLeader, &topic.name);
+                                no_leader = true;
+                            } else {
+                                any_error = true;
                             }
-                            any_error = true; // an error is an answer; do not wait on it
                             FetchPartitionResponse {
                                 index: partition.index,
                                 error,
@@ -2982,7 +2998,17 @@ impl Gateway {
             // here, by asking again until `min_bytes` is met (review) — zero
             // returns at once — or the wait is up, when whatever is there is
             // the answer.
-            if any_error || total >= min_bytes || tokio::time::Instant::now() >= deadline {
+            let enough = total >= min_bytes && (total > 0 || !no_leader);
+            if any_error || enough || tokio::time::Instant::now() >= deadline {
+                for topic in &topics {
+                    for partition in &topic.partitions {
+                        if partition.error == ErrorCode::NotLeaderOrFollower
+                            && self.leads(partition.index)
+                        {
+                            self.not_leader(Refusal::FetchNotLeader, &topic.name);
+                        }
+                    }
+                }
                 return topics;
             }
             tokio::time::sleep(
@@ -6112,6 +6138,150 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_find_coordinator(&reply, 1).0, 0);
+    }
+
+    /// A renewal that is a few seconds late does not end the groups: a member
+    /// with a short session would be thrown out by the first refused heartbeats,
+    /// and the group would rebalance after the leader is back.
+    #[tokio::test]
+    async fn a_gateway_whose_renewal_is_late_keeps_its_groups() {
+        struct View(std::sync::Mutex<LeaseState>);
+        impl crate::lease::LeaseView for View {
+            fn lease(&self) -> LeaseState {
+                *self.0.lock().unwrap()
+            }
+        }
+        let view = Arc::new(View(std::sync::Mutex::new(LeaseState::Held(3))));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let gateway = Gateway::new(
+            Arc::new(MemoryBridge::with_topics(["events"])),
+            GatewayConfig {
+                advertised_port: addr.port() as i32,
+                groups: GroupConfig {
+                    initial_rebalance_delay: Duration::from_millis(50),
+                    ..GroupConfig::default()
+                },
+                ..GatewayConfig::default()
+            },
+        )
+        .with_lease(Arc::clone(&view) as Arc<dyn crate::lease::LeaseView>);
+        tokio::spawn(gateway.serve(listener, rx));
+        let range = [("range", b"m".as_slice())];
+        let join = join_body(2, "g", "", &range);
+        let joined = read_join(&call(addr, 11, 2, 1, &join).await.unwrap(), 2);
+        assert_eq!(joined.error, 0);
+        let member = joined.member_id.as_str();
+        let assignment = consumer_assignment("events", &[0]);
+        let sync = sync_body(1, "g", joined.generation, member, &[(member, &assignment)]);
+        let synced = call(addr, 14, 1, 2, &sync).await.unwrap();
+        assert_eq!(read_sync(&synced, 1).0, 0);
+        let heartbeat = heartbeat_body(1, "g", joined.generation, member);
+        for (state, error) in [
+            (LeaseState::Held(3), 0),
+            (LeaseState::Paused(3), 0),
+            (LeaseState::Held(3), 0),
+            (
+                LeaseState::Gone,
+                ErrorCode::CoordinatorNotAvailable.as_i16(),
+            ),
+        ] {
+            *view.0.lock().unwrap() = state;
+            let answer = call(addr, 12, 1, 3, &heartbeat).await.unwrap();
+            assert_eq!(read_error_only(&answer, 1), error, "{state:?}");
+            let answer = call(addr, 10, 1, 4, &find_coordinator_body(1, "g", 0)).await;
+            let coordinator = read_find_coordinator(&answer.unwrap(), 1).0;
+            assert_eq!(coordinator, error, "{state:?}");
+        }
+    }
+
+    /// While nobody leads, a fetch is held for as long as the client allows, and
+    /// not refused at once: the other brokers still name this one, so the client
+    /// would ask again at once. It is answered when the leader goes on, and as
+    /// soon as another one can be named.
+    #[tokio::test]
+    async fn a_fetch_waits_while_nobody_leads() {
+        struct View(std::sync::Mutex<(LeaseState, Option<RangeHolder>)>);
+        impl crate::lease::LeaseView for View {
+            fn lease(&self) -> LeaseState {
+                self.0.lock().unwrap().0
+            }
+        }
+        impl HolderView for View {
+            fn holder(&self) -> Option<RangeHolder> {
+                self.0.lock().unwrap().1
+            }
+        }
+        let holder = |broker_id| {
+            Some(RangeHolder {
+                broker_id,
+                epoch: 3,
+            })
+        };
+        let view = Arc::new(View(std::sync::Mutex::new((
+            LeaseState::Held(3),
+            holder(1),
+        ))));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let gateway = Gateway::new(
+            Arc::new(MemoryBridge::with_topics(["events"])),
+            GatewayConfig {
+                advertised_port: addr.port() as i32,
+                brokers: (1..=2)
+                    .map(|node_id| KafkaBroker {
+                        node_id,
+                        host: addr.ip().to_string(),
+                        port: i32::from(addr.port()),
+                    })
+                    .collect(),
+                ..GatewayConfig::default()
+            },
+        )
+        .with_lease(Arc::clone(&view) as Arc<dyn crate::lease::LeaseView>)
+        .with_holder(Arc::clone(&view) as Arc<dyn HolderView>);
+        let refusals = gateway.refusals();
+        tokio::spawn(gateway.serve(listener, rx));
+        let record = produce_body("events", 0, 1, None, &batch_bytes(&["a"], false));
+        let answer = call(addr, 0, 3, 1, &record).await.unwrap();
+        assert_eq!(read_produce(&answer, 3).0, 0);
+        let refused = ErrorCode::NotLeaderOrFollower.as_i16();
+        let fetch = |wait: Duration| async move {
+            let asked = std::time::Instant::now();
+            let body = fetch_body(4, "events", 0, 0, wait.as_millis() as i32);
+            let answer = call(addr, 1, 4, 1, &body).await.unwrap();
+            (read_fetch(&answer, 4).0, asked.elapsed())
+        };
+        let wait = Duration::from_millis(400);
+        for state in [LeaseState::Paused(3), LeaseState::Gone] {
+            *view.0.lock().unwrap() = (state, holder(1));
+            let before = refusals.get(Refusal::FetchNotLeader);
+            let (error, took) = fetch(wait).await;
+            assert_eq!(error, refused, "{state:?}");
+            assert!(took >= wait, "{state:?}: refused after {took:?}");
+            let counted = refusals.get(Refusal::FetchNotLeader) - before;
+            assert_eq!(counted, 1, "{state:?}: one request, one refusal");
+        }
+
+        // The renewal lands while the fetch waits: the client sees no error.
+        let long = Duration::from_secs(4);
+        *view.0.lock().unwrap() = (LeaseState::Paused(3), holder(1));
+        let renewed = async {
+            tokio::time::sleep(wait).await;
+            *view.0.lock().unwrap() = (LeaseState::Held(3), holder(1));
+        };
+        let ((error, took), ()) = tokio::join!(fetch(long), renewed);
+        assert!(
+            error == 0 && took >= wait && took < long,
+            "{error}, {took:?}"
+        );
+
+        // Another node has the range: the client is sent there without a wait.
+        *view.0.lock().unwrap() = (LeaseState::Gone, holder(2));
+        let (error, took) = fetch(long).await;
+        assert!(error == refused && took < long, "{error}, {took:?}");
     }
 
     #[tokio::test]

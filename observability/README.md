@@ -283,7 +283,9 @@ warned before it happened (#571). Two series meet in PromQL:
 gap divided by how fast retention moves the log start (`deriv`, the gauge's
 slope). The log start is the SERVING replica's - the one holding the lease
 (`vtop_broker_lease_active == 1`) with its boundary published
-(`vtop_broker_boundary_pending` not 1) - because replicas reclaim
+(`vtop_broker_boundary_pending` not 1), or, while nobody holds it, the one that
+held it in the last 3 minutes, so that a renewal that is a few seconds late does
+not start the wait again - because replicas reclaim
 independently: after a failover the leader can still hold records a follower
 has dropped, and the group fetches from the leader. The rate is taken over
 samples from while that replica served, and only once it has served the whole
@@ -347,7 +349,8 @@ connections and sends nothing, or a peer too slow to finish a handshake in
 10 s. The WARN line names the peer's address.
 
 `vtop_kafka_gateway_serving` (gauge, no labels) is 1 while the node's gateway
-serves its range and 0 while it only redirects clients (#751). Across the
+serves its range and 0 while it only redirects clients (#751) or its lease was
+not renewed in time. Across the
 members of a candidate range, exactly one should read 1 once a failover has
 settled; none for longer than an election means no member holds the range.
 
