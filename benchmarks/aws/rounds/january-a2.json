@@ -4,7 +4,7 @@
     746,
     748
   ],
-  "about": "A Kafka topic to object storage at full size (crash and fault cells, three tools), then the latency of files and a syslog spool at a steady rate.",
+  "about": "Kafka crash and fault cells for three tools, followed by full-size file crash and rotation for VTOP. The file stage runs here so both rounds have room for the cooldowns.",
   "instance_type": "c6i.4xlarge",
   "root_gib": 30,
   "data_gib": 200,
@@ -30,23 +30,20 @@
       "name": "correct",
       "kind": "archive",
       "plan": "jan-kafka-correct",
-      "minutes": 390,
+      "minutes": 438,
       "sources": [
         "kafka"
       ],
-      "assert": "archive_compare.assert_readback",
-      "pending": true
+      "assert": "archive_compare.assert_readback"
     },
     {
-      "name": "live",
+      "name": "files-correct",
       "kind": "spool",
-      "plan": "jan-live",
-      "minutes": 325,
+      "plan": "jan-files-correct-vtop",
+      "minutes": 192,
       "sources": [
-        "file",
-        "syslog-spool"
-      ],
-      "pending": true
+        "file"
+      ]
     }
   ]
 }

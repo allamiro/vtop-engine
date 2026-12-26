@@ -7,7 +7,9 @@ name: archive comparison (VTOP, Vector, Kafka Connect S3)
 # benchmarks/archive_compare/plans.json that a hosted runner is valid for:
 # `smoke` (the default, and the nightly run: every tool, 2,000 records read back byte for byte, one K2 kill; about
 # 25 minutes with the image builds), `hosted-store-kills` (smoke, then crash-K1 and crash-K2: 9 kills per kind per
-# tool), `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault) or `hosted-verify-readback` (smoke, then one
+# tool), `hosted-time-kills-fault` (smoke, then crash-K3 and verify-fault), `hosted-live` (smoke, then live-check: a
+# producer beside each tool at a small fixed rate, and at a rate no producer can write; the job fails unless
+# `compare_common.assert_live` finds the first `ok` and the second refused) or `hosted-verify-readback` (smoke, then one
 # verify-fault run with VTOP's `verify-readback` profile, which is designed to read every object back; the job then
 # fails unless `archive_compare.assert_readback` finds VTOP read a corrupted object back, failed its batch on the
 # read-back check and committed none of it). Each tool gets 1 CPU, as #746 asks of a hosted run. Durations are the
@@ -26,7 +28,7 @@ on:
   workflow_dispatch:
     inputs:
       plan:
-        description: "smoke, hosted-store-kills, hosted-time-kills-fault or hosted-verify-readback"
+        description: "smoke, hosted-store-kills, hosted-time-kills-fault, hosted-live or hosted-verify-readback"
         required: false
         default: "smoke"
   schedule:
@@ -36,8 +38,9 @@ on:
 permissions:
   contents: read
 
+# A manual run is hours long and has a group of its own: the nightly smoke, or another manual run, must not cancel it.
 concurrency:
-  group: archive-compare-${{ github.ref }}
+  group: archive-compare-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 # Hosted Linux jobs are pinned to the ubuntu-24.04 release, as in every other
@@ -54,8 +57,8 @@ jobs:
       - name: The plan input is one a hosted runner is valid for
         run: |
           case "${PLAN}" in
-            smoke|hosted-store-kills|hosted-time-kills-fault|hosted-verify-readback) ;;
-            *) echo "::error::plan must be smoke, hosted-store-kills, hosted-time-kills-fault or hosted-verify-readback, got '${PLAN}'"; exit 1 ;;
+            smoke|hosted-store-kills|hosted-time-kills-fault|hosted-live|hosted-verify-readback) ;;
+            *) echo "::error::plan must be smoke, hosted-store-kills, hosted-time-kills-fault, hosted-live or hosted-verify-readback, got '${PLAN}'"; exit 1 ;;
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -86,16 +89,35 @@ jobs:
           python3 -m archive_compare.assert_readback \
             "archive_compare/results/archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
+      - name: The low rate was offered and the impossible one refused
+        if: env.PLAN == 'hosted-live'
+        working-directory: benchmarks
+        run: |
+          python3 -m compare_common.assert_live \
+            "archive_compare/results/archive-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
       - name: Upload the run directory
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-compare-${{ inputs.plan || 'smoke' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          # This run's directory, not the committed runs beside it, and not the bucket snapshots the checker read.
           path: |
-            benchmarks/archive_compare/results/
+            benchmarks/archive_compare/results/archive-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}/
+            !benchmarks/archive_compare/results/archive-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}/logs/*/snap-*/**
             ${{ runner.temp }}/archive-run.log
           if-no-files-found: warn
           retention-days: 30
+
+      # What the tools stored, to read when a job failed: large, so apart and kept for a few days only.
+      - name: Upload the bucket snapshots of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-compare-snapshots-${{ inputs.plan || 'smoke' }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: benchmarks/archive_compare/results/archive-${{ env.PLAN }}-${{ github.run_id }}-${{ github.run_attempt }}/logs/*/snap-*/
+          if-no-files-found: ignore
+          retention-days: 5
 
       - name: Leave no lab behind
         if: always()

@@ -32,6 +32,13 @@ answers name the account's instances and buckets: do not paste them into an issu
 | `guard.py`, `remote.py`, `kit.py` | the money guard, the code the scripts are cut from, and what the commands share |
 | `userdata.sh.tmpl`, `queue.sh`, `sync.py` | the host: its first boot, its queue, its uploader |
 
+## January comparison schedule
+
+The times include plan cooldowns. The queue needs 20 minutes in reserve to start the final stage.
+The first round (`january-a1`) runs drain, spool crash and rotation, and the live measurements for both
+sources. The second (`january-a2`) pairs Kafka correctness with file crash and rotation. A slow stage can still
+cause the queue to skip a later one.
+
 ## Seven-day cluster soak
 
 The `soak-7d` round (#727) reserves 176 hours on one host. It cannot be shortened.

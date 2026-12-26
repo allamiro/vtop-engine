@@ -50,9 +50,18 @@ Each system run is its own Compose project ([`compose.yml`](compose.yml)) on fre
 | `smoke` | correctness | records across the 3 partitions, every one read back against the seeded value (byte-exact where a tool stores the value as it came, JSON-equal where Connect rewrites it); anything else and the tool is `failed` and nothing is timed |
 | `drain` | performance | 2,000,000 x 100 B and 1,000,000 x 1 KiB pre-loaded; the window runs from the tool's start to the later of its last object and the group's lag reaching 0: records/s and MiB/s of source bytes, CPU-seconds per GiB and sampled peak RSS over that window (the tool's cgroup), store requests per GiB by method (MinIO's own counters, never the tap), object count and size p50 and p99 |
 | `live` | performance | a producer at 50% of the slowest tool's median drain rate for the size; 2 min warm-up excluded, 10 min measured; per record the time to store-visible (MinIO's LastModified) and the time to source-committed (the broker's stamp on the group's first commit past it), p50 and p99; `achieved_rate` is the sink's rate, the records a second the tool's group committed past in the measured window (the producer is open-loop, so its own count is only the offer); `sustained` is true only if that rate is within 5% of the offered rate, the group's lag did not grow by more than 5% of the window's offered records, and no record was lost, so a tool that drains its backlog after the window is `sustained = false` and not ranked (a tool that commits before delivering, such as Vector's disk buffer, is judged on its commits) |
+| `live-check` | correctness | the `live` cell's path at a rate its plan fixes, on any host: the counts, `offered_rate`, `achieved_rate` and `sustained`, and no latency. The `hosted-live` plan runs it at a rate the producer can write and at one it cannot. Its window there is two minutes, so `sustained` says little about a tool that commits once a minute (Connect), and `assert_live` does not judge it |
 | `crash-K1`, `crash-K2` | correctness | through the S3 tap: `kill -9` at the start of the Nth object PUT (K1), or right after the store answered it (K2; a PUT answered with an error does not fire it); a bucket-level PUT such as CreateBucket is not counted (#748); restart at once; three kills per run; after the last, run unfaulted to quiescence, then check. A run whose tool went idle before every trigger fired keeps its observed counts and says so in `note` |
 | `crash-K3` | correctness | `kill -9` at a seeded time after each (re)start |
 | `verify-fault` | correctness | the tap flips one bit in the body of a read-back for one object in ten (one in five in the `verify-readback` plans; a seeded hash of the key). Per run: objects selected, read back, noticed, and committed past ([`faults.py`](faults.py)). A tool the tap saw issue no object GET in the run is a `refused` row whose note gives its HEAD and PUT counts, not a score: it was shown nothing corrupt (VTOP `strong` verifies with the store's own SHA-256 over HEAD, so it is refused here). VTOP's `verify-readback` profile is designed to read every object back, so that the flip reaches its read-back check (the SDK's check of the checksum the store sent with the body, or, when the store sent none, VTOP's own BLAKE3 over it): the batch is designed to fail, its range to be replayed, and the replay to go under a fresh attempt key while the corrupt-looking key is left as it is. Its row's `note` carries the evidence from VTOP's own log (`read-back evidence: gets=... readback_failures=... object_readback_failures=... readback_verified=... key_fallbacks=... failed_then_committed=... flipped_data_keys=... ranges_short=... flipped_attempts_accepted=...`): each data object the tap flipped must have failed its own verification, so a replay's second copy of the records is not taken for a refusal, and `duplicates` above 0 is expected there: the failed batch's object and its replay hold the same records |
+
+**A live cell is refused when its producer cannot write the rate.** Before the tool starts, the runner runs the
+producer flat out for ten seconds through the same path (the seeded producer, the pipe, the console producer, the
+broker, on a topic no tool reads), and measures the last five. A rate above 0.8 of that is a `refused` row that names
+both figures; an accepted row carries the capacity and the rate really written in its `note`. A run whose producer still
+wrote more than 5% under the rate in the measured window is refused too. A `live` row refused either way ends the run
+with an exit code of its own ([Exit codes](#exit-codes)). The rules are in
+[`compare_common/capacity.py`](../compare_common/capacity.py).
 
 The kill schedule (the Nth PUT, the seconds) comes from a recorded seed and the run number, never from the tool, so
 every tool meets the same schedule. `kills.csv` records each kill, its trigger and the seconds from
@@ -72,8 +81,17 @@ Docker work. **Durations are plan settings**: a plan lists each cell's size, rep
 | `hosted-time-kills-fault` | smoke, then K3 and `verify-fault` | about 3 hours | a hosted runner (correctness only) |
 | `hosted` | the two above as one plan | about 6.2 hours | one machine; over a hosted job's limit |
 | `hosted-verify-readback` | smoke, then one `verify-fault` run (100,000 x 1 KiB, one in five) with VTOP in `verify-readback`; the job fails unless `assert_readback` passes | about 0.5 hours | a hosted runner (correctness only) |
-| `verify-readback` | the same with three `verify-fault` runs | about 1.1 hours | the dedicated Linux host |
+| `hosted-live` | smoke, then `live-check` at 1,000 records/s of 1 KiB and at 200,000 records/s of 100 B; the job fails unless `assert_live` finds the first `ok` and the second refused | about 0.6 hours | a hosted runner (correctness only) |
+| `verify-readback` | `hosted-verify-readback` with three `verify-fault` runs | about 1.1 hours | the dedicated Linux host |
 | `full` | every cell at the sizes #746 names, Vector in both profiles, VTOP in `strong` and `verify-off` for `drain` and `live` | about 16 hours | the dedicated Linux host, in resumable pieces |
+| `jan-kafka-correct` | the January 2027 round: `full`'s K1, K2 and K3 for the three tools, and `verify-fault` for VTOP's `verify-readback` only (the other profiles issue no object GET, so the cell refuses them); 44 rows | about 7.3 hours | the dedicated Linux host |
+| `dec-drain`, `dec-live` | the December 2026 runs `archive-v0127-drain` and `archive-v0127-live`, as they were run; a test compares each with the plan its run recorded | about 3.2 and 3 hours | the dedicated Linux host |
+
+A plan may state its `expected_rows` and `projected_hours`, as the `jan-*` plans do; the runner refuses one whose cells
+no longer add up to them. The January plan's hours hold the 60 seconds it sleeps between runs (its `cooldown_seconds`;
+`--cooldown-seconds` overrides it). The January round has no Kafka drain or live plan: those are December's, on v0.12.7. What it
+runs for files and a syslog spool is in [`spool_compare`](../spool_compare/README.md#the-january-round-by-source);
+whole files are [`link_compare`](../link_compare/)'s.
 
 The projections are estimates from per-run costs, not measurements. `python3 benchmarks/archive_compare/run.py --plan
 full --dry-run` prints the cells and the sum; `--max-hours` refuses a plan over it.
@@ -89,8 +107,12 @@ python3 benchmarks/archive_compare/run.py --plan smoke --host-class laptop
 # The full plan on the dedicated Linux host, in resumable pieces.
 python3 benchmarks/archive_compare/run.py --plan full --budget-minutes 180 --cooldown-seconds 60
 python3 benchmarks/archive_compare/run.py --resume archive-<stamp> --budget-minutes 180
+# The January plan, and December's two as they were run.
+python3 benchmarks/archive_compare/run.py --plan jan-kafka-correct
+python3 benchmarks/archive_compare/run.py --plan dec-drain
+python3 benchmarks/archive_compare/run.py --plan dec-live
 # (a resume reads the plan, the --tools selection and the host class the run recorded; repeating one that
-# disagrees is refused)
+# disagrees is refused, and so is a --plans file whose plan of that name is another one)
 
 # What a run directory still lacks: exit 0 when complete, 2 with the missing keys listed.
 python3 benchmarks/archive_compare/run.py --check benchmarks/archive_compare/results/archive-<stamp>
@@ -99,6 +121,9 @@ python3 benchmarks/archive_compare/run.py --check benchmarks/archive_compare/res
 # a corrupted object back, failed its batch on the read-back check, wrote the replay under a fresh attempt key and
 # committed none of the corrupt reads, judged key by key from the row's own logs; the tap's GETs per tool either way.
 (cd benchmarks && python3 -m archive_compare.assert_readback archive_compare/results/archive-<stamp>)
+
+# Whether a hosted-live run accepted the possible rate and refused the impossible one.
+(cd benchmarks && python3 -m compare_common.assert_live archive_compare/results/archive-<stamp>)
 
 # The checker alone, on a mirror of a bucket.
 python3 benchmarks/archive_compare/check_bucket.py --objects <dir> --tag <run tag> --expected <N>
@@ -125,9 +150,21 @@ understated but does not grow with the length of the run.
 
 The correctness plans also run on a GitHub-hosted runner:
 [`archive-compare.yml`](../../.github/workflows/archive-compare.yml) (`workflow_dispatch` with `plan` = `smoke`,
-`hosted-store-kills`, `hosted-time-kills-fault` or `hosted-verify-readback`; `smoke` nightly, never on a pull
+`hosted-store-kills`, `hosted-time-kills-fault`, `hosted-live` or `hosted-verify-readback`; `smoke` nightly, never on a pull
 request). The run directory is
 uploaded as an artifact; a data PR commits it under `results/` by hand.
+
+## Exit codes
+
+| code | what it means | what to do |
+|---|---|---|
+| 0 | every row the plan owes is there, and every `live` row was offered its rate | read the rows: a `failed` or `refused` row for any other reason is a result, and still 0 |
+| 2 | nothing was run (the reason is on stderr), or rows are missing or break the schema (`--check` lists them) | a run its `--budget-minutes` stopped ends like this: `--resume` it |
+| 3 | complete, but in at least one `live` row the generator fell short of the rate beside the tool | `--resume` it: those rows, and only those, are taken out (`events` in `environment.json` keeps each with its reason) and run again |
+| 4 | complete, but at least one `live` row asks for more than 0.8 of what this host's generator writes flat out | a resume does not help, since it runs the same plan on the same host: start a new run with a lower `rate` in a plans file of your own (`--plans`), or on a faster host |
+
+`--check` gives the same codes. `live-check` rows, which are refused on purpose, never cause 3 or 4. A queue that goes
+on to its next stage only after a 0 stops at a live round that measured nothing.
 
 ## Adding a tool or a profile
 
@@ -141,13 +178,30 @@ deviations to state: it flushes by `offset.flush.interval.ms` and `file.max.reco
 `format.output.type=jsonl` wraps the value under `format.output.fields`. It is **not** shipped here: the open
 question is the maintainer's.
 
+## Adding a cell
+
+A fault cell is one method and these entries:
+
+1. [`kind.py`](kind.py): the name and class in `CELLS`, the columns an `ok` row must carry in `REQUIRED`, a line in the
+   docstring. A new CSV column changes the header, which every committed run is checked against, so evidence goes in `note`
+   or in a file under `logs/`.
+2. [`run.py`](run.py): a driver method beside `_offer_live` and `_kill_and_restart`, called where `_cell` runs the
+   started tool, and the cell in `uses_tap` if the tool must reach the store through the S3 tap (`compare_common/tap.py`'s
+   `TAP_CELLS` must allow it).
+3. [`plans.json`](plans.json): a hosted plan that proves it, and the dedicated host's.
+4. [`report.py`](report.py): the cell in a chart's cells, or a chart of its own; [`fixture.py`](fixture.py): its columns.
+5. The workflow's list of plans, and a step that fails the job when the rows do not show the fault was reached
+   (`assert_readback`, `assert_live`): `run.py` itself exits 0 on any complete run.
+
 ## Output
 
 `results/<run-id>/archive.csv` (one row per system, profile, cell, record size and repetition; the columns are
 `compare_common.schema`'s plus [`kind.py`](kind.py)'s), `kills.csv`, `environment.json` (host, Docker VM, limits, image
 digests, every configuration verbatim with its sha256 and the Connect worker's, the JVM flags, the telemetry
-statement of each tool, the plan, the deviations), and `logs/<key>/` (the tool's log, the tap trace in tap cells, the
-offset commits, the producer's log, the bucket snapshot the checker read).
+statement of each tool, the plan, the command that started the run and one more per resume (`commands`; a path
+outside the repository keeps only its last part), the deviations), and `logs/<key>/` (the tool's log, the tap trace in tap cells, the
+offset commits, the producer's log, the bucket snapshot the checker read; the hosted workflow uploads the snapshots on their own, and
+only when the job failed).
 
 ## Deviations (rule 15), recorded in every run's `environment.json`
 

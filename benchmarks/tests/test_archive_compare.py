@@ -20,7 +20,8 @@ from compare_common import tap as tap_module
 HERE = os.path.dirname(os.path.abspath(__file__))
 ARCHIVE = os.path.join(os.path.dirname(HERE), "archive_compare")
 TAG = "abcd1234"
-WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault", "hosted-verify-readback")
+WORKFLOW_PLANS = ("smoke", "hosted-store-kills", "hosted-time-kills-fault", "hosted-live", "hosted-verify-readback")
+PLANS = sorted(plans.load_plans(os.path.join(ARCHIVE, "plans.json"))["plans"])
 
 
 def _read(rel):
@@ -460,7 +461,7 @@ def test_the_tap_is_refused_in_a_drain_or_live_cell_and_only_k1_k2_and_the_fault
         with pytest.raises(tap_module.TapRefused, match="only in crash and fault cells"):
             run.Lab("p", "vector", "/dev/null", cell=cell, vtop_image="", tap=True, logs=str(tmp_path / cell),
                     cpus="1", memory="2g", partitions=3)
-    assert [run.uses_tap(c) for c in KIND.cells] == [False, False, False, True, True, False, True]
+    assert {c for c in KIND.cells if run.uses_tap(c)} == {"crash-K1", "crash-K2", "verify-fault"}
     assert not any(run.uses_tap(c) for c in ("smoke", "drain", "live", "crash-K3"))
 
 
@@ -1069,8 +1070,7 @@ def test_the_archive_package_names_no_tooling_that_wrote_it():
 # ---------------------------------------------- plans and durations
 
 
-@pytest.mark.parametrize("name", ["smoke", "hosted", "hosted-store-kills", "hosted-time-kills-fault",
-                                  "hosted-verify-readback", "verify-readback", "full"])
+@pytest.mark.parametrize("name", PLANS)
 def test_every_shipped_plan_is_one_the_kind_can_run_and_names_committed_configs(name):
     plan = plans.select(plans.load_plans(os.path.join(ARCHIVE, "plans.json")), name)
     plans.check_plan(plan, KIND)
@@ -1080,7 +1080,7 @@ def test_every_shipped_plan_is_one_the_kind_can_run_and_names_committed_configs(
 
 
 def test_hosted_plans_hold_correctness_cells_only_and_a_hosted_plan_with_a_performance_cell_is_refused():
-    for name in ("smoke", "hosted", "hosted-store-kills", "hosted-time-kills-fault", "hosted-verify-readback"):
+    for name in ("hosted", *WORKFLOW_PLANS):
         plan = plans.select(plans.load_plans(os.path.join(ARCHIVE, "plans.json")), name)
         assert {KIND.cells[c["cell"]] for c in plan["cells"]} == {"correctness"}
     plan = plans.select(plans.load_plans(os.path.join(ARCHIVE, "plans.json")), "full")
@@ -1217,7 +1217,7 @@ def test_the_checker_reads_the_whole_bucket_a_runs_one_tool_in_a_fresh_one():
     assert kills.KILLS_COLUMNS[0] == "run_id"
 
 
-@pytest.mark.parametrize("name", ["smoke", "hosted", "hosted-store-kills", "full"])
+@pytest.mark.parametrize("name", ["smoke", "hosted", "hosted-store-kills", "full", "jan-kafka-correct"])
 def test_every_put_trigger_is_reachable_by_the_tool_that_makes_the_fewest_puts(name):
     # Vector writes one object per 32 MiB, or per 60 s of an idle tail, from all three partitions together: the
     # fewest PUTs of the three tools. A life holding `remaining` bytes makes at most remaining/32 MiB + 1 PUTs, and a

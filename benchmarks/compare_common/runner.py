@@ -14,18 +14,29 @@ could not start: a smoke that failed, a configuration the tool would not
 take). Anything else is a harness fault: it stops the run with no row written,
 so a resume tries that run again.
 
+A `live` row that names the generator and not the tool (`compare_common.capacity`)
+describes nothing, so a run that holds one does not end like a good run: its exit
+code is `LIVE_SHORT` or `LIVE_REFUSED` (`live_verdict`). A SHORT row is a load that
+went wrong once, beside a tool on a busy host: `--resume` drops it and runs it again
+(`drop_short`). A REFUSED row is the host's answer to the plan's rate, and a resume
+runs the same plan: it stays, and the operator lowers the rate or takes a faster host.
+
 `--budget-minutes` stops cleanly after the run that crosses the budget;
 `--cooldown-seconds` sleeps between runs (the Mac overheats, #744 section 4.4).
 """
 from __future__ import annotations
 
+import csv
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
+from compare_common import capacity, schema
 from compare_common import plan as plans
-from compare_common import schema
+
+LIVE_SHORT = 3  # exit code: a `live` row whose generator fell short of the rate; `--resume` runs it again
+LIVE_REFUSED = 4  # exit code: a `live` row whose rate this host's generator cannot write; a resume cannot help
 
 
 class ToolFailed(Exception):
@@ -47,6 +58,61 @@ def finished_keys(csv_path: str, kind: schema.Kind) -> set[tuple[str, ...]]:
     if not os.path.exists(csv_path) or os.path.getsize(csv_path) == 0:
         return set()
     return {schema.row_key(row, kind) for row in schema.read_rows(csv_path, kind)}
+
+
+def _live_rows(rows: Sequence[dict[str, str]], reason: str) -> list[dict[str, str]]:
+    return [row for row in rows if row["cell"] == "live" and row["status"] == "refused"
+            and row["note"].startswith(reason)]
+
+
+def live_verdict(rows: Sequence[dict[str, str]], kind: schema.Kind, run_id: str,
+                 log: Callable[[str], None] = print) -> int:
+    """The exit code of a complete run by its `live` rows, saying what to do: 0, `LIVE_SHORT` while a resume has
+    something to run again, else `LIVE_REFUSED`. A `live-check` row is refused on purpose and never counts."""
+    short, refused = _live_rows(rows, capacity.SHORT), _live_rows(rows, capacity.REFUSED)
+    for row in short + refused:
+        log(f"no live result: {'/'.join(schema.row_key(row, kind))}: {row['note']}")
+    if short:
+        log(f"{len(short)} live rows were not offered their rate: --resume {run_id} runs them again "
+            f"(exit {LIVE_SHORT})")
+        return LIVE_SHORT
+    if refused:
+        log(f"{len(refused)} live rows ask for more than this host's generator writes, and a resume would ask for the "
+            "same: start a new run with a lower `rate` (--plans FILE) or on a faster host "
+            f"(exit {LIVE_REFUSED})")
+        return LIVE_REFUSED
+    return 0
+
+
+def drop_short(run_dir: str, kind: schema.Kind, env: dict[str, Any], log: Callable[[str], None] = print) -> int:
+    """On a resume: take the `live` rows whose generator fell short out of the CSV, so that they are run again.
+    Each goes into `env["events"]` with its reason, saved before the CSV is replaced; returns how many."""
+    path = os.path.join(run_dir, f"{kind.name}.csv")
+    if not finished_keys(path, kind):
+        return 0
+    rows = schema.read_rows(path, kind)
+    short = _live_rows(rows, capacity.SHORT)
+    if not short:
+        return 0
+    for row in short:
+        key = "/".join(schema.row_key(row, kind))
+        env.setdefault("events", []).append({"event": "live row run again", "row": key, "note": row["note"],
+                                             "started_at": row["started_at"], "dropped_at": _now()})
+        log(f"{key}: runs again ({row['note']})")
+    env["run_state"] = "running"
+    env.pop("finished_at", None)
+    from compare_common import environment
+
+    environment.save(run_dir, env)
+    again = {schema.row_key(row, kind) for row in short}
+    with open(path + ".tmp", "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=kind.columns)
+        writer.writeheader()
+        writer.writerows(row for row in rows if schema.row_key(row, kind) not in again)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(path + ".tmp", path)
+    return len(short)
 
 
 def check_resume(env_recorded: dict[str, Any], comparable_now: dict[str, Any]) -> None:

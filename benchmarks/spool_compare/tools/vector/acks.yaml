@@ -14,18 +14,23 @@ sources:
   spool:
     # reference/configuration/sources/file/
     type: file
-    # The active file and its rotated names, the same pattern every tool is given;
-    # a renamed file keeps its fingerprint (below) and is not read twice
-    # (sources/file/ "File rotation").
+    # The active file and its rotated names. For copytruncate the page recommends "including the
+    # first rotated file in Vector's `include` option"; a renamed or copied file keeps its
+    # fingerprint (below) and is not read twice.
+    # https://vector.dev/docs/reference/configuration/sources/file/#file-rotation
     include:
       - /spool/file/app.log*
       - /spool/syslog-spool/app.log*
     # A backlog is read from its first byte, as every other tool reads it.
     read_from: beginning
-    # sources/file/#fingerprint: device and inode, so a copytruncate rotation's
-    # truncated file is recognised as the same file and re-read from zero.
+    # sources/file/#fingerprint: the default, stated: a checksum of the first line. "This strategy
+    # avoids the common pitfalls associated with using device and inode names since inode names can
+    # be reused across files. This enables Vector to properly tail files across various rotation
+    # strategies." It needs one whole first line, unlike any other file's; every line here has its
+    # own number. The runs of v0.11.1 and v0.12.7 had `device_and_inode`.
+    # https://vector.dev/docs/reference/configuration/sources/file/#fingerprinting
     fingerprint:
-      strategy: device_and_inode
+      strategy: checksum
     # sources/file/#acknowledgements is deprecated in favour of the sink's setting below.
 
 sinks:
