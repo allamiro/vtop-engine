@@ -1,0 +1,82 @@
+name: "scratch: proof"
+on:
+  push:
+    branches: ["scratch/offset-fetch"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-offset-fetch
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config kafkacat
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $APT
+      - id: check
+        if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-kafka -p vtop-node --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-kafka -p vtop-node --locked --no-fail-fast
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: python3 .github/scratch/without.py && python3 .github/scratch/without2.py
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+      CHAOS_PROFILE: release
+      S: scripts/live-chaos/scenarios/92-groups-through-a-metadata-outage.sh
+      H: scripts/live-chaos/scenarios/93-reads-that-hang.sh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 4 }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $APT
+      - id: build
+        run: cargo build --release --locked -p vtop-node --bin vtop-node && cargo build --release --locked -p vtop-cli --no-default-features --bin vtopctl
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: CHAOS_WORKDIR="$RUNNER_TEMP/s92" $S
+      - name: the same with the default lease, which ends during the outage, counted only
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ONLY_COUNT=1 CHAOS_LEASE_DURATION_MS=15000 CHAOS_LEASE_RENEW_MS=5000 CHAOS_WORKDIR="$RUNNER_TEMP/s92lease" $S
+      - name: reads of the log hang
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: CHAOS_WORKDIR="$RUNNER_TEMP/s93" $H
+      - name: scenario 33
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: CHAOS_WORKDIR="$RUNNER_TEMP/s33" scripts/live-chaos/scenarios/33-kafka-consumer-group-failover.sh
+      - name: a gateway that closes the connection for every version, counted only
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python3 - <<'PY'
+          p="crates/vtop-kafka/src/gateway.rs"; s=open(p).read()
+          a="    if version < 2 {\n        return Err(format!("
+          assert s.count(a)==1; open(p,"w").write(s.replace(a,a.replace("< 2","< 9")))
+          PY
+          cargo build --release --locked -p vtop-node --bin vtop-node
+          ONLY_COUNT=1 CHAOS_WORKDIR="$RUNNER_TEMP/s92c" $S || echo "RESULT ended early"
+          ONLY_COUNT=1 CHAOS_LEASE_DURATION_MS=15000 CHAOS_LEASE_RENEW_MS=5000 CHAOS_WORKDIR="$RUNNER_TEMP/s92cl" $S || echo "RESULT ended early"
+      - name: all without the changes, counted only
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          git worktree add -q "$RUNNER_TEMP/before" HEAD~3
+          (cd "$RUNNER_TEMP/before" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --locked -p vtop-node --bin vtop-node)
+          ONLY_COUNT=1 CHAOS_WORKDIR="$RUNNER_TEMP/s92b" $S || echo "RESULT ended early"
+          ONLY_COUNT=1 CHAOS_LEASE_DURATION_MS=15000 CHAOS_LEASE_RENEW_MS=5000 CHAOS_WORKDIR="$RUNNER_TEMP/s92bl" $S || echo "RESULT ended early"
+          ONLY_COUNT=1 CHAOS_WORKDIR="$RUNNER_TEMP/s93b" $H || echo "RESULT ended early"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs
+          path: |
+            ${{ runner.temp }}/s*/logs/*
+            ${{ runner.temp }}/s*/*.out
+          retention-days: 3
