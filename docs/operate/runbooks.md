@@ -1691,9 +1691,10 @@ fill at about the same time.
 A retry of a record the log already holds does not count. If the disk has room
 and nobody writes to the range, produce one record to it. `read` clears when the
 same read works again, or when retention has removed those records, and
-`producer_epoch` when the disk takes the write. On a follower both `append` and
-`producer_epoch` wait for the next record from the leader. A replica that changes
-its role, or restarts, starts at 0 and is back at 1 with the next refusal.
+`producer_epoch` when the disk takes the write. On a follower `append` waits for the
+next record from the leader. `producer_epoch` is tried again there with each record
+it takes, and without one every five minutes. A replica that changes its role, or
+restarts, starts at 0 and is back at 1 with the next refusal.
 
 ## VtopFollowerDisconnected
 

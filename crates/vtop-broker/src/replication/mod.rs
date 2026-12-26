@@ -3394,9 +3394,9 @@ impl InProcessFollower {
         self.log_health.note_append(&self.replica_name(), &appended);
         match appended {
             Ok(_) => {
-                // Only the leader's retries try a refused producer epoch
-                // again, and a new leader may not send that producer's
-                // record. An atomic load while nothing is refused.
+                // Without this only the leader's retries try a refused producer
+                // epoch again soon, and a new leader may not send that
+                // producer's record. An atomic load while nothing is refused.
                 if self.log_failing().producer_epoch {
                     state.producer_epochs.retry_refused();
                 }
