@@ -77,6 +77,21 @@ Phase 1 of [#595](https://github.com/allamiro/vtop-engine/issues/595) ([#596](ht
 | 1 KiB | Apache Kafka | 1,226,060 (787,768-1,764,489) | 1,197.32 (769.30-1,723.13) |
 | 1 KiB | VTOP (Kafka gateway) | 222,626 (210,489-223,922) | 217.41 (205.56-218.67) |
 
+## Where VTOP is slower, and by how much
+
+From this run only: Apple M5 Max (Mac17,6), Docker Desktop 4.99.0 (245822), 1 partition, 1 producer, `acks=all`, profile `defaults`, 3 repetitions, VTOP at fb200f6a7. Each cell is the median with the min-max, as in the tables above, and the last column compares the medians. Read *Method* first: what an acknowledgement means differs between the two systems under this profile.
+
+| measure | record size | Apache Kafka | VTOP | VTOP against Kafka |
+|---|---|---|---|---|
+| produce at saturation, records/s | 100 B | 293,112 (221,750-402,145) | 24,419 (24,181-25,107) | slower: Kafka's rate is 12.0x VTOP's |
+| produce at saturation, records/s | 1 KiB | 32,965 (31,829-35,871) | 2,374 (2,243-3,164) | slower: Kafka's rate is 13.9x VTOP's |
+| consume, records/s | 100 B | 2,217,313 (2,083,350-4,894,003) | 645,180 (422,488-718,412) | slower: Kafka's rate is 3.4x VTOP's |
+| consume, records/s | 1 KiB | 1,226,060 (787,768-1,764,489) | 222,626 (210,489-223,922) | slower: Kafka's rate is 5.5x VTOP's |
+
+Latency at a fixed offered rate is left out where either system did not hold the rate in every repetition (or a median is zero): 100 B at 25%, 100 B at 50%, 100 B at 75%, 1 KiB at 25%, 1 KiB at 50%, 1 KiB at 75%.
+
+Apache Kafka did not hold the offered rate in 1 of 18 repetitions: 1 KiB at 75% (1 of 3). VTOP (Kafka gateway) held none of the 6 offered rates in any repetition.
+
 ## Reading the results
 
 Where Kafka is faster, the reasons known from the code and the configuration are these. None of them was

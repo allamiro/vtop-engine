@@ -313,6 +313,40 @@ def test_report_tables_come_from_the_csv(run_dir, tmp_path):
     assert "**Kafka** saturates at 10.0x" in text
 
 
+def test_the_slower_table_compares_the_medians_and_only_rates_that_were_held(run_dir, tmp_path):
+    pytest.importorskip("matplotlib")
+    doc = tmp_path / "kafka-comparison.md"
+    assert report.main([run_dir, "--img-dir", str(tmp_path / "img"), "--doc", str(doc)]) == 0
+    section = doc.read_text().split("## Where VTOP is slower, and by how much")[1].split("## ")[0]
+    assert ("| produce at saturation, records/s | 100 B | 306,000 (303,000-309,000) | 30,600 (30,300-30,900) | "
+            "slower: Kafka's rate is 10.0x VTOP's |") in section
+    # VTOP never holds an offered rate in this fixture, so no latency gets a factor.
+    assert "produce latency" not in section
+    assert "100 B at 25%" in section
+    assert "Apache Kafka held every one of the 6 offered rates in every repetition." in section
+    assert "VTOP (Kafka gateway) held none of the 6 offered rates in any repetition." in section
+
+
+def test_the_slower_table_counts_the_repetitions_a_system_missed(run_dir, tmp_path):
+    pytest.importorskip("matplotlib")
+
+    def miss(rows):
+        row = next(r for r in rows if r["system"] == "kafka" and r["mode"] == "fixed_rate" and r["load_pct"] == "75")
+        row["sustained"] = "false"
+        return rows
+
+    rewrite(run_dir, miss)
+    doc = tmp_path / "kafka-comparison.md"
+    assert report.main([run_dir, "--img-dir", str(tmp_path / "img"), "--doc", str(doc)]) == 0
+    section = doc.read_text().split("## Where VTOP is slower, and by how much")[1].split("## ")[0]
+    assert "Apache Kafka did not hold the offered rate in 1 of 18 repetitions: 100 B at 75% (1 of 3)." in section
+
+
+@pytest.mark.parametrize("ratio, printed", [(1.04, "1.04x"), (1.06, "1.1x"), (10.0, "10.0x")])
+def test_a_factor_near_one_is_not_printed_as_one_point_zero(ratio, printed):
+    assert report._times(ratio) == printed
+
+
 # ------------------------------------------------------------ review follow-ups
 
 

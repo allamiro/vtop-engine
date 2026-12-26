@@ -242,6 +242,7 @@ nav:
   - Benchmarks:
       - benchmarks/index.md
       - Comparison summary: benchmarks/comparison-summary.md
+      - Reproducing the charts: benchmarks/reproduce.md
       - Kafka comparison: benchmarks/kafka-comparison.md
       - Kafka failover: benchmarks/kafka-failover.md
       - AWS results, v0.12.7: benchmarks/aws-v0.12.7.md
