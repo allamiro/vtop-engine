@@ -19,10 +19,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 use vtop_cli::testkit::file_config;
 use vtop_cli::Engine;
-use vtop_core::config::{StreamsConfig, VtopConfig};
+use vtop_core::config::{StreamsConfig, SyslogSpoolConfig, VtopConfig};
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::{CompressionType, SourceType};
-use vtop_upload::multipart::{load_session, MultipartSession};
+use vtop_upload::multipart::{load_session, save_session, MultipartSession};
 use vtop_upload::{MockBackend, PartFault, UploadBackend};
 
 const TEMPLATE: &str = "tenant={tenant}/source={source}/format={format}/";
@@ -286,6 +286,121 @@ async fn a_restart_between_attempts_resumes_the_session() {
         "the restarted engine sent part 2 alone"
     );
     assert!(sessions(dir.path()).is_empty());
+}
+
+/// #743: a session file that this build cannot use, with a role that may not
+/// abort uploads. Nothing that is still to be archived waits for it: the next
+/// passes archive the range on a new upload and go on with what came after,
+/// every line once, for each source that reads a file. The session file is
+/// kept beside, as the only record of the old upload. (A Kafka batch takes the
+/// same path from the upload on; a broker is not run here.)
+#[tokio::test]
+async fn a_session_file_that_cannot_be_used_holds_no_source() {
+    let _serial = SERIAL.lock().await;
+    let spoilt = ["refused", "newer", "newer shape", "never readable"];
+    for (source, spoil) in ["file", "whole file", "syslog spool"]
+        .into_iter()
+        .flat_map(|source| spoilt.map(|spoil| (source, spoil)))
+    {
+        let case = format!("{source}, {spoil}");
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("app-1.log");
+        write_records(&input, "first");
+        let backend = Arc::new(
+            MockBackend::new()
+                .with_part_fault(2, PartFault::Reset, 2)
+                .with_failing_abort(),
+        );
+        let pattern = dir.path().join("app-*.log");
+        let mut cfg = with_part_attempts(config(dir.path(), &pattern), 2);
+        let mut kind = SourceType::File;
+        // What the source has after the range the session is for: the same
+        // file grown, or the next whole file.
+        let mut next = input.clone();
+        match source {
+            "whole file" => {
+                cfg.sources.file.as_mut().unwrap().whole_file = true;
+                next = dir.path().join("app-2.log");
+            }
+            "syslog spool" => {
+                kind = SourceType::SyslogSpool;
+                cfg.sources.file = None;
+                cfg.sources.syslog_spool = Some(SyslogSpoolConfig {
+                    enabled: true,
+                    paths: vec![pattern.to_string_lossy().into_owned()],
+                });
+            }
+            _ => {}
+        }
+        let mut engine = engine(cfg, &backend).await;
+        let failed = engine.process_once(kind.clone()).await.unwrap();
+        assert_eq!(failed.len(), 1, "{case}: {failed:?}");
+        assert_eq!(failed[0].final_state, BatchState::Failed, "{case}");
+        let (file, mut session) = sessions(dir.path()).remove(0);
+
+        match spoil {
+            "refused" => {
+                session.part_size_bytes = 0;
+                save_session(&file, &session).unwrap();
+            }
+            "newer" => {
+                session.schema_version = 2;
+                save_session(&file, &session).unwrap();
+            }
+            "newer shape" => {
+                std::fs::write(&file, r#"{"schema_version":2,"phase":"paused"}"#).unwrap();
+            }
+            // A link to itself fails every read, for root too.
+            _ => {
+                std::fs::remove_file(&file).unwrap();
+                std::os::unix::fs::symlink(&file, &file).unwrap();
+            }
+        }
+        write_records(&next, "second");
+        let (logs, guard) = Logs::capture();
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            out.extend(engine.process_once(kind.clone()).await.unwrap());
+        }
+        drop(guard);
+        assert!(
+            out.iter().all(|o| o.committed),
+            "{case}: the source is held: {out:?}"
+        );
+
+        let mut archived = String::new();
+        for o in &out {
+            let uri = o.object_uri.as_deref().unwrap();
+            archived += &String::from_utf8(backend.get_object(uri).await.unwrap()).unwrap();
+        }
+        let mut lines = std::fs::read_to_string(&input).unwrap();
+        if next != input {
+            lines += &std::fs::read_to_string(&next).unwrap();
+        }
+        assert_eq!(lines.lines().count(), 80);
+        for line in lines.lines() {
+            assert_eq!(archived.matches(line).count(), 1, "{case}: {line}");
+        }
+
+        let left: Vec<PathBuf> = std::fs::read_dir(dir.path().join("work"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".multipart.json"))
+            .collect();
+        assert_eq!(left.len(), 1, "{case}: the file is kept: {left:?}");
+        assert_ne!(left[0], file, "{case}: and is out of the way");
+        let notice = logs.one("multipart_session_set_aside");
+        assert_eq!(notice["level"], "WARN");
+        assert_eq!(notice["key"], session.object_uri.as_str());
+        says(
+            &notice,
+            &[
+                "the object does not wait for it and goes on with a new upload",
+                &format!("the file is kept as {}", left[0].display()),
+            ],
+        );
+        assert!(logs.events("multipart_session_kept").is_empty(), "{case}");
+    }
 }
 
 /// Two engines and one session: the work directory, and the sessions in it,

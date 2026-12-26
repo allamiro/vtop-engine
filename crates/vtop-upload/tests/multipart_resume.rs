@@ -26,10 +26,11 @@ use std::path::Path;
 use std::time::Duration;
 use vtop_core::config::UploadConfig;
 use vtop_core::errors::VtopError;
-use vtop_upload::multipart::{load_session, session_file_name};
+use vtop_upload::multipart::{cleanup_abandoned, load_session, save_session, session_file_name};
 use vtop_upload::{
     upload_resumable, upload_resumable_with_report, MockBackend, MultipartFence, MultipartReport,
-    MultipartUploadConfig, ObjectChecksum, PartFault, UploadBackend,
+    MultipartUploadConfig, ObjectChecksum, ObjectLockMode, ObjectLockPolicy, PartFault,
+    UploadBackend,
 };
 
 const PART: usize = 1_000;
@@ -487,26 +488,290 @@ async fn a_complete_refused_twice_leaves_nothing_to_resume() {
     assert!(verifies(&backend, uri, &data).await);
 }
 
-/// A session file that cannot be read (a torn write before the session was
-/// synced, or a hand edit) does not block the object: a new upload takes
-/// its place and completes.
+/// A damaged session file (a torn write before the session was synced, or a
+/// hand edit) does not block the object: a new upload takes its place and
+/// completes.
 #[tokio::test(start_paused = true)]
-async fn an_unreadable_session_file_is_replaced_by_a_new_upload() {
+async fn a_damaged_session_file_is_replaced_by_a_new_upload() {
     let dir = tempfile::tempdir().unwrap();
     let data = three_parts(14);
     let path = write(dir.path(), "batch.raw", &data);
     let backend = MockBackend::new();
-    let uri = "s3://b/unreadable.raw";
+    let uri = "s3://b/damaged-file.raw";
     let (_, fence) = fence_for(&data);
     let session = dir.path().join(session_file_name(uri, &fence));
-    std::fs::write(&session, b"").unwrap();
+    for left in [
+        "",
+        r#"{"schema_version":1,"backend_id":"mo"#,
+        r#"{"schema_version":1}"#,
+        r#"{"phase":"in_progress"}"#,
+    ] {
+        std::fs::write(&session, left).unwrap();
+        upload(&backend, &config(dir.path(), 3, 3), &path, uri, &data)
+            .await
+            .unwrap();
+        assert!(verifies(&backend, uri, &data).await);
+        assert!(
+            !session.exists(),
+            "the replacement of {left:?} completed and was removed"
+        );
+    }
+}
 
-    upload(&backend, &config(dir.path(), 3, 3), &path, uri, &data)
+/// Part 2 of `data` fails, so the call leaves a session with part 1 at
+/// `backend`. Returns its file.
+async fn interrupted(
+    backend: &MockBackend,
+    cfg: &MultipartUploadConfig,
+    path: &Path,
+    uri: &str,
+    data: &[u8],
+) -> std::path::PathBuf {
+    backend.set_part_fault(2, PartFault::Reset, 1);
+    upload(backend, cfg, path, uri, data)
         .await
-        .unwrap();
-    assert!(verifies(&backend, uri, &data).await);
-    assert!(
-        !session.exists(),
-        "the replacement completed and was removed"
+        .expect_err("part 2 fails and the session is kept");
+    let (_, fence) = fence_for(data);
+    cfg.state_dir.join(session_file_name(uri, &fence))
+}
+
+/// The session files in `dir`, sorted.
+fn session_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut left: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().ends_with(".multipart.json"))
+        .collect();
+    left.sort();
+    left
+}
+
+/// #743: a session file that no read will get (its owner, the disk). The object
+/// goes on with a new upload, and the file is kept under a name of its own,
+/// beside one that was set aside before. The sweep keeps it too, until it can
+/// read it, and then ends the upload it names.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_session_file_that_can_never_be_read_is_set_aside() {
+    use std::os::unix::fs::PermissionsExt;
+    for case in ["a link to itself", "a directory", "no permission"] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = three_parts(21);
+        let path = write(dir.path(), "batch.raw", &data);
+        let backend = MockBackend::new();
+        let uri = "s3://b/never-readable.raw";
+        let mut cfg = config(dir.path(), 1, 1);
+        let file = interrupted(&backend, &cfg, &path, uri, &data).await;
+        let session = std::fs::read(&file).unwrap();
+        let stem = file.to_string_lossy().replace(".multipart.json", "");
+        let earlier = std::path::PathBuf::from(format!("{stem}.unreadable.multipart.json"));
+        std::fs::write(&earlier, "set aside before").unwrap();
+
+        std::fs::remove_file(&file).unwrap();
+        match case {
+            "a link to itself" => std::os::unix::fs::symlink(&file, &file).unwrap(),
+            "a directory" => std::fs::create_dir(&file).unwrap(),
+            _ => {
+                std::fs::write(&file, &session).unwrap();
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        if std::fs::read(&file).is_ok() {
+            // Root reads it all the same; the other two cases hold for root.
+            continue;
+        }
+
+        upload(&backend, &cfg, &path, uri, &data)
+            .await
+            .unwrap_or_else(|e| panic!("{case}: the object waits for the file: {e}"));
+        assert!(verifies(&backend, uri, &data).await, "{case}");
+        let aside = std::path::PathBuf::from(format!("{stem}.unreadable-2.multipart.json"));
+        let both = vec![aside.clone(), earlier.clone()];
+        assert_eq!(session_files(dir.path()), both, "{case}: both are kept");
+        assert_eq!(
+            std::fs::read_to_string(&earlier).unwrap(),
+            "set aside before"
+        );
+
+        cfg.abandon_after_secs = 0;
+        for _ in 0..2 {
+            assert_eq!(cleanup_abandoned(&backend, &cfg).await.unwrap(), 0);
+            assert_eq!(session_files(dir.path()), both, "{case}: by the sweep too");
+        }
+        assert_eq!(backend.pending_multipart_count(), 1, "{case}");
+
+        if case == "a directory" {
+            std::fs::remove_dir(&aside).unwrap();
+        } else {
+            std::fs::remove_file(&aside).unwrap();
+        }
+        std::fs::write(&aside, &session).unwrap();
+        assert_eq!(cleanup_abandoned(&backend, &cfg).await.unwrap(), 1);
+        assert_eq!(backend.pending_multipart_count(), 0, "{case}");
+        assert_eq!(session_files(dir.path()), vec![earlier], "{case}");
+    }
+}
+
+/// #743: a node put back on this build finds a session a newer release wrote.
+/// It is not resumed, the object goes on with a new upload, and the file is
+/// kept as the record of the old one: the sweep ends that upload if it can
+/// still tell its id, and otherwise leaves the file to the newer release. A
+/// role that may not abort uploads changes nothing for the object.
+#[tokio::test(start_paused = true)]
+async fn a_newer_session_is_set_aside_and_the_object_goes_on() {
+    for (shape, may_abort) in [(1, true), (1, false), (2, true), (2, false)] {
+        let case = format!("shape {shape}, may abort: {may_abort}");
+        let dir = tempfile::tempdir().unwrap();
+        let data = three_parts(22);
+        let path = write(dir.path(), "batch.raw", &data);
+        let backend = if may_abort {
+            MockBackend::new()
+        } else {
+            MockBackend::new().with_failing_abort()
+        };
+        let uri = "s3://b/newer.raw";
+        let mut cfg = config(dir.path(), 1, 1);
+        let file = interrupted(&backend, &cfg, &path, uri, &data).await;
+        let mut session = load_session(&file).unwrap();
+        session.schema_version = 2;
+        save_session(&file, &session).unwrap();
+        if shape == 2 {
+            let text = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, text.replace("in_progress", "paused")).unwrap();
+        }
+        let newer = std::fs::read(&file).unwrap();
+
+        upload(&backend, &cfg, &path, uri, &data)
+            .await
+            .unwrap_or_else(|e| panic!("{case}: the object waits for the file: {e}"));
+        assert!(verifies(&backend, uri, &data).await, "{case}");
+        assert_eq!(backend.part_sends(1), 2, "{case}: a new upload, all of it");
+        let left = session_files(dir.path());
+        assert_eq!(left.len(), 1, "{case}: the file is kept: {left:?}");
+        assert_ne!(left[0], file, "{case}: under a name no upload looks at");
+        assert_eq!(std::fs::read(&left[0]).unwrap(), newer, "{case}");
+        assert!(
+            backend.has_pending_multipart(uri, &session.upload_id),
+            "{case}: its upload is left to the sweep"
+        );
+        assert_eq!(backend.pending_multipart_count(), 1, "{case}");
+
+        assert_eq!(cleanup_abandoned(&backend, &cfg).await.unwrap(), 0);
+        assert_eq!(session_files(dir.path()), left, "{case}: young");
+        cfg.abandon_after_secs = 0;
+        let ends = usize::from(shape == 1 && may_abort);
+        for swept in [ends, 0] {
+            let got = cleanup_abandoned(&backend, &cfg).await.unwrap();
+            assert_eq!(got, swept, "{case}");
+            assert_eq!(session_files(dir.path()).len(), 1 - ends, "{case}");
+            assert_eq!(backend.pending_multipart_count(), 1 - ends, "{case}");
+        }
+    }
+}
+
+/// A session under this upload's name that is not this upload's (a file copied
+/// or edited by hand) is not resumed, and does not hold the object up. Nor is
+/// its upload aborted here: it can be another object's, still to be resumed.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_is_not_this_uploads_is_set_aside_and_not_aborted() {
+    for case in ["another object", "another generation", "no part size"] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = three_parts(23);
+        let path = write(dir.path(), "batch.raw", &data);
+        let backend = MockBackend::new();
+        let uri = "s3://b/refused.raw";
+        let cfg = config(dir.path(), 1, 1);
+        let other = "s3://b/other.raw";
+        let theirs = interrupted(&backend, &cfg, &path, other, &data).await;
+        let mut session = load_session(&theirs).unwrap();
+        match case {
+            "another generation" => {
+                session.object_uri = uri.into();
+                session.fence.expected_segment_generation = 7;
+            }
+            "no part size" => {
+                session.object_uri = uri.into();
+                session.part_size_bytes = 0;
+            }
+            _ => {}
+        }
+        let (_, fence) = fence_for(&data);
+        let file = dir.path().join(session_file_name(uri, &fence));
+        save_session(&file, &session).unwrap();
+
+        upload(&backend, &cfg, &path, uri, &data)
+            .await
+            .unwrap_or_else(|e| panic!("{case}: the object waits for the file: {e}"));
+        assert!(verifies(&backend, uri, &data).await, "{case}");
+        assert!(!file.exists(), "{case}");
+        assert_eq!(session_files(dir.path()).len(), 2, "{case}: it is kept");
+
+        upload(&backend, &cfg, &path, other, &data).await.unwrap();
+        assert!(verifies(&backend, other, &data).await, "{case}");
+        assert_eq!(
+            backend.part_sends(1),
+            2,
+            "{case}: the other object's upload was still there to resume"
+        );
+    }
+}
+
+/// An upload that nothing can go on with (created without the lock, with no
+/// digest to resume it by, or refused by the store on complete) is aborted. A
+/// store that refuses the abort does not hold the object up, and the upload's
+/// id is not lost with it: the session is set aside, and the sweep tries again
+/// until the store answers.
+#[tokio::test(start_paused = true)]
+async fn an_upload_that_could_not_be_aborted_is_left_to_the_sweep() {
+    let lock = ObjectLockPolicy::with_retention_for_tests(
+        ObjectLockMode::Governance,
+        Duration::from_secs(30 * 86_400),
+        false,
     );
+    for case in ["without the lock", "without a digest", "refused complete"] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = three_parts(24);
+        let path = write(dir.path(), "batch.raw", &data);
+        let uri = "s3://b/not-aborted.raw";
+        let mut cfg = config(dir.path(), 1, 1);
+        let (digest, mut fence) = fence_for(&data);
+        let mut checksum = Some(ObjectChecksum::new("sha256", &digest));
+        let backend = MockBackend::new().with_failing_abort();
+        let backend = match case {
+            "without the lock" => backend.with_object_lock(lock),
+            "refused complete" => backend.with_complete_faults(1),
+            _ => {
+                fence.content_digest_hex.clear();
+                fence.content_digest_algorithm = "none".into();
+                checksum = None;
+                backend
+            }
+        };
+        if case != "refused complete" {
+            // An earlier process left it, at a store that knew no lock.
+            let earlier = MockBackend::new().with_part_fault(2, PartFault::Reset, 1);
+            upload_resumable(&earlier, &cfg, &path, uri, checksum, fence.clone())
+                .await
+                .expect_err("part 2 fails");
+        }
+
+        upload_resumable(&backend, &cfg, &path, uri, checksum, fence.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{case}: the object does not wait for the abort: {e}"));
+
+        let left = || session_files(dir.path());
+        let aside = left();
+        assert_eq!(aside.len(), 1, "{case}: the upload's id is kept: {aside:?}");
+        let own = dir.path().join(session_file_name(uri, &fence));
+        assert_ne!(aside[0], own, "{case}: under a name no upload resumes");
+        assert_eq!(load_session(&aside[0]).unwrap().object_uri, uri, "{case}");
+
+        cfg.abandon_after_secs = 0;
+        assert_eq!(cleanup_abandoned(&backend, &cfg).await.unwrap(), 0);
+        assert_eq!(left(), aside, "{case}: kept while the store refuses");
+        // A store that answers: it no longer holds the upload.
+        let answers = MockBackend::new();
+        assert_eq!(cleanup_abandoned(&answers, &cfg).await.unwrap(), 1);
+        assert!(left().is_empty(), "{case}");
+    }
 }

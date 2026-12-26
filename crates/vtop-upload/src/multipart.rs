@@ -119,9 +119,14 @@ pub struct MultipartReport {
     pub parts_kept: u32,
     /// When the call failed: an in-progress session is on disk that a later
     /// call with the same bytes resumes. False when there is nothing to
-    /// resume, or when the session on disk cannot be resumed (it disagrees
-    /// with this upload's fence), which a caller should abort.
+    /// resume, or when the session on disk is not one to resume, which a
+    /// caller should abort.
     pub session_left: bool,
+    /// When the call failed: a session file is there that this call could not
+    /// use, and it is still under the name the next call looks at: its read
+    /// failed in a way that passes, or it could not be renamed. The file is
+    /// kept, as the only record of the upload it names.
+    pub session_in_the_way: bool,
 }
 
 impl MultipartReport {
@@ -261,16 +266,270 @@ fn session_path(state_dir: &Path, object_uri: &str, fence: &MultipartFence) -> P
     state_dir.join(session_file_name(object_uri, fence))
 }
 
+/// Why a session file's bytes are not a session this build resumes.
+#[derive(Debug)]
+pub enum NotResumable {
+    /// No session: a torn write from before it was synced, or a hand edit.
+    Damaged(serde_json::Error),
+    /// A later release wrote it (#743). `known` is the session when it still
+    /// decodes here, which is enough to abort its upload; `None` when the
+    /// release changed its shape.
+    Newer {
+        schema_version: u64,
+        known: Option<Box<MultipartSession>>,
+    },
+}
+
+impl std::fmt::Display for NotResumable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Damaged(e) => write!(f, "it is not a session ({e})"),
+            Self::Newer { schema_version, .. } => write!(
+                f,
+                "it is schema version {schema_version}, newer than this build reads \
+                 ({SESSION_SCHEMA})"
+            ),
+        }
+    }
+}
+
+/// Parse a session file's bytes. The version first: a later one may change
+/// every other field, and is then newer, not damaged. Public for the
+/// `session_files` fuzz target, which drives the parser a run uses.
+pub fn parse_session(bytes: &[u8]) -> Result<MultipartSession, NotResumable> {
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: u64,
+    }
+    let Version { schema_version } =
+        serde_json::from_slice(bytes).map_err(NotResumable::Damaged)?;
+    let session = serde_json::from_slice(bytes);
+    if schema_version > u64::from(SESSION_SCHEMA) {
+        return Err(NotResumable::Newer {
+            schema_version,
+            known: session.ok().map(Box::new),
+        });
+    }
+    session.map_err(NotResumable::Damaged)
+}
+
+/// What reading a session file gave.
+enum SessionFile {
+    Missing,
+    Bytes(Vec<u8>),
+    /// The read failed for a reason that passes by itself, and says nothing
+    /// about the file. `is_there`: the file is known to exist.
+    NotNow {
+        error: VtopError,
+        is_there: bool,
+    },
+    /// The read failed, and will again until someone acts.
+    Unreadable(std::io::Error),
+}
+
+/// Whether a read error passes without anyone acting on the file: the process
+/// or the system is out of descriptors or memory, or the call was interrupted
+/// or timed out.
+fn passes_by_itself(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, OutOfMemory, TimedOut, WouldBlock};
+    // ENFILE and EMFILE, which std gives no kind of their own.
+    let out_of_files = cfg!(unix) && matches!(e.raw_os_error(), Some(23 | 24));
+    out_of_files || matches!(e.kind(), Interrupted | OutOfMemory | TimedOut | WouldBlock)
+}
+
+/// Read the session file at `path`. Only "not found" means that there is none:
+/// a process out of descriptors would otherwise overwrite the only record of
+/// an upload.
+fn read_session_file(path: &Path) -> SessionFile {
+    let e = match std::fs::read(path) {
+        Ok(bytes) => return SessionFile::Bytes(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SessionFile::Missing,
+        Err(e) if !passes_by_itself(&e) => return SessionFile::Unreadable(e),
+        Err(e) => e,
+    };
+    // Linux answers EMFILE before it looks for the file. A stat takes no
+    // descriptor, so it can still tell.
+    let is_there = match std::fs::symlink_metadata(path) {
+        Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => return SessionFile::Missing,
+        stat => stat.is_ok(),
+    };
+    let kept = if is_there {
+        "the file is kept, because nothing else records the upload it names; "
+    } else {
+        ""
+    };
+    SessionFile::NotNow {
+        error: VtopError::Upload(format!(
+            "reading multipart session {}: {e}; {kept}the next attempt reads it again; if this \
+             repeats, give the process more of what it ran out of (open files, memory)",
+            path.display()
+        )),
+        is_there,
+    }
+}
+
+fn unreadable(path: &Path, e: &std::io::Error) -> VtopError {
+    VtopError::Upload(format!("reading multipart session {}: {e}", path.display()))
+}
+
+fn unusable(path: &Path, why: &NotResumable) -> VtopError {
+    VtopError::Upload(format!(
+        "multipart session {} cannot be used: {why}",
+        path.display()
+    ))
+}
+
+/// The session in the file at `path`, which must be there.
 pub fn load_session(path: &Path) -> Result<MultipartSession, VtopError> {
-    let bytes = std::fs::read(path).map_err(|e| {
-        VtopError::Upload(format!("reading multipart session {}: {e}", path.display()))
-    })?;
-    serde_json::from_slice(&bytes).map_err(|e| {
+    match read_session_file(path) {
+        SessionFile::Bytes(bytes) => parse_session(&bytes).map_err(|why| unusable(path, &why)),
+        SessionFile::Missing => Err(VtopError::Upload(format!(
+            "there is no multipart session {}",
+            path.display()
+        ))),
+        SessionFile::NotNow { error, .. } => Err(error),
+        SessionFile::Unreadable(e) => Err(unreadable(path, &e)),
+    }
+}
+
+/// The session whose upload an abort can end: one of this build's, or one a
+/// newer release wrote that still decodes here. `None` when there is no file.
+fn session_to_abort(path: &Path) -> Result<Option<MultipartSession>, VtopError> {
+    let bytes = match read_session_file(path) {
+        SessionFile::Bytes(bytes) => bytes,
+        SessionFile::Missing => return Ok(None),
+        SessionFile::NotNow { error, .. } => return Err(error),
+        SessionFile::Unreadable(e) => return Err(unreadable(path, &e)),
+    };
+    match parse_session(&bytes) {
+        Ok(session) => Ok(Some(session)),
+        Err(NotResumable::Newer {
+            known: Some(session),
+            ..
+        }) => Ok(Some(*session)),
+        Err(why) => Err(unusable(path, &why)),
+    }
+}
+
+/// The session this build wrote at `path`, for an upload of `object_uri`, or
+/// `None` when a new upload may take the file's place. A file that this build
+/// cannot use never holds the object up: it is renamed, and kept as the only
+/// record of its upload. The one exception is a read error that passes by
+/// itself, which fails the call and leaves the file where it is.
+fn open_session(
+    path: &Path,
+    object_uri: &str,
+    report: &mut MultipartReport,
+) -> Result<Option<MultipartSession>, VtopError> {
+    let bytes = match read_session_file(path) {
+        SessionFile::Bytes(bytes) => bytes,
+        SessionFile::Missing => return Ok(None),
+        SessionFile::NotNow { error, is_there } => {
+            report.session_in_the_way = is_there;
+            return Err(error);
+        }
+        SessionFile::Unreadable(e) => {
+            let why = format!("cannot be read ({e})");
+            let aside = set_aside(path, "unreadable", &why, report)?;
+            tracing::warn!(
+                event = "multipart_session_set_aside",
+                key = object_uri,
+                session = %aside.display(),
+                error = %e,
+                "the multipart session file for {object_uri} {why}; the object does not wait for \
+                 it and goes on with a new upload; the file is kept as {}; find out why it cannot \
+                 be read (its owner, its permissions, the disk): once it can, the \
+                 abandoned-session sweep aborts the upload it names, and until then only a \
+                 bucket lifecycle rule (AbortIncompleteMultipartUpload) removes that upload's \
+                 parts",
+                aside.display()
+            );
+            return Ok(None);
+        }
+    };
+    let (why, tag) = match parse_session(&bytes) {
+        Ok(session) => return Ok(Some(session)),
+        Err(why @ NotResumable::Damaged(_)) => {
+            // An upload id may still stand in it, but not one to act on: what
+            // damaged the file may have changed the id too.
+            tracing::warn!(
+                event = "multipart_session_unreadable",
+                key = object_uri,
+                error = %why,
+                "the multipart session file for {object_uri} is damaged ({why}); starting a new \
+                 upload in its place; the parts of the upload it named are reclaimed only by a \
+                 bucket lifecycle rule (AbortIncompleteMultipartUpload); nothing else to do"
+            );
+            return Ok(None);
+        }
+        Err(why @ NotResumable::Newer { .. }) => {
+            let tag = match &why {
+                NotResumable::Newer { known: Some(s), .. } => upload_tag(&s.upload_id),
+                _ => "newer".to_owned(),
+            };
+            (format!("was written by a newer release ({why})"), tag)
+        }
+    };
+    let aside = set_aside(path, &tag, &why, report)?;
+    tracing::warn!(
+        event = "multipart_session_set_aside",
+        key = object_uri,
+        session = %aside.display(),
+        error = %why,
+        "the multipart session file for {object_uri} {why}; the object does not wait for it and \
+         goes on with a new upload; the file is kept as {}; the abandoned-session sweep of that \
+         newer release, or of this one if it can still tell the upload's id, aborts the upload it \
+         names, and so does a bucket lifecycle rule (AbortIncompleteMultipartUpload); once that \
+         rule has done so, the file can be deleted",
+        aside.display()
+    );
+    Ok(None)
+}
+
+/// Rename the session file at `path`, so that the next upload can begin its
+/// own there. The new name is one that no upload looks at and the sweep does,
+/// and it never takes the place of a file that was set aside before: only one
+/// upload at a time works on a session's name, so nothing makes the new name
+/// between the look and the rename.
+fn set_aside(
+    path: &Path,
+    tag: &str,
+    why: &str,
+    report: &mut MultipartReport,
+) -> Result<PathBuf, VtopError> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let stem = name.strip_suffix(".multipart.json").unwrap_or(&name);
+    let mut aside = path.with_file_name(format!("{stem}.{tag}.multipart.json"));
+    let mut more = 1_u32;
+    let moved = loop {
+        match std::fs::symlink_metadata(&aside) {
+            Ok(_) => {
+                more += 1;
+                aside = path.with_file_name(format!("{stem}.{tag}-{more}.multipart.json"));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                break std::fs::rename(path, &aside);
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    moved.map_err(|e| {
+        report.session_in_the_way = std::fs::symlink_metadata(path).is_ok();
         VtopError::Upload(format!(
-            "decoding multipart session {}: {e}",
+            "multipart session {} {why}, and it could not be renamed either ({e}); the object \
+             waits until it can be: let this process read and rename files in that directory \
+             (its owner, its permissions, a disk that went read-only), or move the file out of \
+             it; only a bucket lifecycle rule (AbortIncompleteMultipartUpload) then ends the \
+             upload the file names",
             path.display()
         ))
-    })
+    })?;
+    Ok(aside)
+}
+
+/// What a session set aside is named by: its upload.
+fn upload_tag(upload_id: &str) -> String {
+    blake3::hash(upload_id.as_bytes()).to_hex().as_str()[..16].to_owned()
 }
 
 pub fn save_session(path: &Path, session: &MultipartSession) -> Result<(), VtopError> {
@@ -483,12 +742,12 @@ pub async fn upload_resumable_with_report(
                  abandoning it and starting a new upload that every part is sent to; no data \
                  is affected, nothing to do"
             );
-            abort_and_forget(backend, &path, report).await?;
+            abort_and_forget(backend, &path, object_uri, report).await?;
             report.restarted = true;
             report.session_left = false;
             match call.run(report).await {
                 Err(VtopError::UploadSessionGone(again)) => {
-                    abort_and_forget(backend, &path, report).await?;
+                    abort_and_forget(backend, &path, object_uri, report).await?;
                     report.session_left = false;
                     report.parts_kept = 0;
                     Err(VtopError::Upload(format!(
@@ -505,35 +764,58 @@ pub async fn upload_resumable_with_report(
     }
 }
 
-/// Abort the upload a session names, best effort, and delete the session
-/// (#668). Used when the store cannot continue it: a gone upload answers the
-/// abort with NoSuchUpload, which is what was wanted; any other failure
-/// leaves parts a bucket lifecycle rule reclaims.
+/// End the upload that the session at `path` names, when the store cannot
+/// continue it (#668).
 async fn abort_and_forget(
     backend: &dyn UploadBackend,
     path: &Path,
+    object_uri: &str,
     report: &mut MultipartReport,
 ) -> Result<(), VtopError> {
-    if let Ok(session) = load_session(path) {
-        if session.phase == MultipartSessionPhase::InProgress {
-            let aborted = backend
-                .abort_multipart_upload(&session.object_uri, &session.upload_id)
-                .await;
-            report.count(&aborted);
-            if let Err(e) = aborted {
-                if !matches!(e, VtopError::UploadSessionGone(_)) {
-                    tracing::warn!(
-                        event = "multipart_abort_failed",
-                        key = %session.object_uri,
-                        error = %redact_urls(&e.to_string()),
-                        "could not abort the multipart upload for {} that the store cannot \
-                         continue ({}); its parts stay at the store until a bucket lifecycle \
-                         rule (AbortIncompleteMultipartUpload) removes them; add one if the \
-                         bucket has none",
-                        session.object_uri,
-                        redact_urls(&e.to_string())
-                    );
-                }
+    let Some(session) = open_session(path, object_uri, report)? else {
+        return Ok(());
+    };
+    let why = "that the store cannot continue";
+    abort_or_set_aside(backend, path, &session, why, report).await
+}
+
+/// Abort `session`'s upload and delete its file at `path`, so that another
+/// upload can take its place. A gone upload answers the abort with
+/// NoSuchUpload, which is what was wanted. A store that refuses the abort does
+/// not hold the object up: the file is renamed, so that the sweep still finds
+/// the upload's id and tries the abort again once the session is old enough.
+async fn abort_or_set_aside(
+    backend: &dyn UploadBackend,
+    path: &Path,
+    session: &MultipartSession,
+    why: &str,
+    report: &mut MultipartReport,
+) -> Result<(), VtopError> {
+    if session.phase == MultipartSessionPhase::InProgress {
+        let aborted = backend
+            .abort_multipart_upload(&session.object_uri, &session.upload_id)
+            .await;
+        report.count(&aborted);
+        match aborted {
+            Ok(()) | Err(VtopError::UploadSessionGone(_)) => {}
+            Err(e) => {
+                let cause = redact_urls(&e.to_string());
+                let kept = format!("names an upload that could not be aborted ({cause})");
+                let aside = set_aside(path, &upload_tag(&session.upload_id), &kept, report)?;
+                tracing::warn!(
+                    event = "multipart_abort_failed",
+                    key = %session.object_uri,
+                    session = %aside.display(),
+                    error = %cause,
+                    "could not abort the multipart upload for {} {why} ({cause}); the object does \
+                     not wait for it, and its session is kept as {}, from which the \
+                     abandoned-session sweep tries the abort again; if this role may not abort \
+                     uploads, only a bucket lifecycle rule (AbortIncompleteMultipartUpload) \
+                     removes the parts",
+                    session.object_uri,
+                    aside.display()
+                );
+                return Ok(());
             }
         }
     }
@@ -558,23 +840,20 @@ impl SessionCall<'_> {
         let (backend, object_uri, fence, path) =
             (self.backend, self.object_uri, self.fence, self.path);
         let mut adopted = false;
-        let mut session = match load_session(path) {
-            Ok(existing) => {
+        let mut session = match open_session(path, object_uri, report)? {
+            None => self.create(report).await?,
+            Some(existing) => {
                 if let Err(refused) = validate_resume(&existing, backend, object_uri, fence) {
-                    // The session on disk cannot be this upload's: the caller
-                    // aborts it rather than keep it.
-                    report.session_left = false;
-                    return Err(refused);
-                }
-                if existing.phase == MultipartSessionPhase::Completed {
+                    self.set_refused_aside(&existing, &refused.to_string(), report)?;
+                    self.create(report).await?
+                } else if existing.phase == MultipartSessionPhase::Completed {
                     let stored =
                         finish_idempotent(backend, object_uri, &existing, self.checksum, report)
                             .await?;
                     delete_session(path)?;
                     report.completed = true;
                     return Ok(stored);
-                }
-                if let Some(why) = lock_mismatch(&existing, backend) {
+                } else if let Some(why) = lock_mismatch(&existing, backend) {
                     // S3 fixed the session's lock when it was created
                     // (#684): an upload created without the lock this
                     // backend asks for, or with another mode or hold, would
@@ -587,61 +866,22 @@ impl SessionCall<'_> {
                         "the multipart session for {object_uri} was created {why}; aborting it \
                          and starting a new upload that carries the lock; nothing to do"
                     );
-                    let aborted = backend
-                        .abort_multipart_upload(&existing.object_uri, &existing.upload_id)
-                        .await;
-                    report.count(&aborted);
-                    if let Err(e) = aborted {
-                        if !matches!(e, VtopError::UploadSessionGone(_)) {
-                            let cause = redact_urls(&e.to_string());
-                            tracing::warn!(
-                                event = "multipart_abort_failed",
-                                key = %existing.object_uri,
-                                error = %cause,
-                                "could not abort the multipart upload for {} that cannot carry \
-                                 the lock ({cause}); its parts stay at the store until a bucket \
-                                 lifecycle rule (AbortIncompleteMultipartUpload) removes them; \
-                                 add one if the bucket has none",
-                                existing.object_uri
-                            );
-                        }
-                    }
-                    delete_session(path)?;
+                    let why = "that cannot carry the lock";
+                    abort_or_set_aside(backend, path, &existing, why, report).await?;
                     self.create(report).await?
                 } else if existing.fence.content_digest_hex.is_empty() {
                     // Nothing identifies the bytes this session was for
                     // (checksums are off), so it is never resumed (#668): its
                     // upload is aborted, best effort, and the object starts
-                    // again. A failed abort leaves parts the abandon window
-                    // and a bucket lifecycle rule reclaim.
-                    let aborted = backend
-                        .abort_multipart_upload(&existing.object_uri, &existing.upload_id)
-                        .await;
-                    report.count(&aborted);
-                    delete_session(path)?;
+                    // again.
+                    let why = "that has no digest to resume it by";
+                    abort_or_set_aside(backend, path, &existing, why, report).await?;
                     self.create(report).await?
                 } else {
                     report.resumed = true;
                     adopted = true;
                     existing
                 }
-            }
-            Err(e) => {
-                if path.exists() {
-                    // A session file that cannot be read names an upload
-                    // nothing else records; it is replaced, and the upload's
-                    // parts are left to a bucket lifecycle rule.
-                    tracing::warn!(
-                        event = "multipart_session_unreadable",
-                        key = object_uri,
-                        error = %e,
-                        "the multipart session file for {object_uri} could not be read ({e}); \
-                         starting a new upload in its place; the parts of the upload it named \
-                         are reclaimed only by a bucket lifecycle rule \
-                         (AbortIncompleteMultipartUpload); nothing else to do"
-                    );
-                }
-                self.create(report).await?
             }
         };
 
@@ -751,6 +991,32 @@ impl SessionCall<'_> {
         Ok(stored)
     }
 
+    /// A session under this upload's name that is not this upload's: a file
+    /// copied or edited by hand. Its upload is not aborted here, because it can
+    /// be another object's, and in use: the sweep aborts it, once it is old
+    /// enough and no upload of that object is running.
+    fn set_refused_aside(
+        &self,
+        session: &MultipartSession,
+        refused: &str,
+        report: &mut MultipartReport,
+    ) -> Result<(), VtopError> {
+        let object_uri = self.object_uri;
+        let why = format!("cannot be continued ({refused})");
+        let aside = set_aside(self.path, &upload_tag(&session.upload_id), &why, report)?;
+        tracing::warn!(
+            event = "multipart_session_set_aside",
+            key = object_uri,
+            session = %aside.display(),
+            error = refused,
+            "the multipart session file for {object_uri} {why}; the object does not wait for it \
+             and goes on with a new upload; the file is kept as {}, from which the \
+             abandoned-session sweep aborts the upload it names; nothing to do",
+            aside.display()
+        );
+        Ok(())
+    }
+
     async fn create(&self, report: &mut MultipartReport) -> Result<MultipartSession, VtopError> {
         let created = self
             .backend
@@ -774,7 +1040,27 @@ impl SessionCall<'_> {
             completed_version_id: None,
             retention: created.retention,
         };
-        save_session(self.path, &session)?;
+        if let Err(e) = save_session(self.path, &session) {
+            // Nothing else knows the id, so the upload ends with this call.
+            let aborted = self
+                .backend
+                .abort_multipart_upload(self.object_uri, &session.upload_id)
+                .await;
+            report.count(&aborted);
+            if let Err(abort) = aborted {
+                let cause = redact_urls(&abort.to_string());
+                tracing::warn!(
+                    event = "multipart_abort_failed",
+                    key = self.object_uri,
+                    error = %cause,
+                    "could not abort the multipart upload just begun for {} ({cause}), whose \
+                     session could not be saved; it holds no parts, and only a bucket lifecycle \
+                     rule (AbortIncompleteMultipartUpload) removes it; nothing else to do",
+                    self.object_uri
+                );
+            }
+            return Err(e);
+        }
         Ok(session)
     }
 }
@@ -1349,6 +1635,8 @@ pub async fn cleanup_abandoned_except(
     }
     let now = now_unix_secs();
     let mut cleaned = 0_usize;
+    // Kept on every pass, so they share one line: how many, and the first.
+    let (mut unread, mut first) = (0_usize, None);
     let entries = std::fs::read_dir(dir).map_err(|e| {
         VtopError::Upload(format!(
             "listing multipart state dir {}: {e}",
@@ -1366,17 +1654,12 @@ pub async fn cleanup_abandoned_except(
         if !name.ends_with(".multipart.json") {
             continue;
         }
-        let session = match load_session(&path) {
-            Ok(s) => s,
+        let session = match session_to_abort(&path) {
+            Ok(Some(s)) => s,
+            Ok(None) => continue,
             Err(e) => {
-                tracing::warn!(
-                    event = "multipart_session_unreadable",
-                    path = %path.display(),
-                    error = %e,
-                    "an unreadable multipart session file was skipped by the sweep ({e}); \
-                     the upload it named, if any, is reclaimed only by a bucket lifecycle rule \
-                     (AbortIncompleteMultipartUpload); remove the file once the bucket has one"
-                );
+                unread += 1;
+                first.get_or_insert(e);
                 continue;
             }
         };
@@ -1389,8 +1672,10 @@ pub async fn cleanup_abandoned_except(
         };
         // With the key held no upload can resume this session; one that did
         // so before the claim has rewritten it (or finished and removed it).
-        let session = match load_session(&path) {
-            Ok(s) if now.saturating_sub(s.updated_at_unix_secs) >= cfg.abandon_after_secs => s,
+        let session = match session_to_abort(&path) {
+            Ok(Some(s)) if now.saturating_sub(s.updated_at_unix_secs) >= cfg.abandon_after_secs => {
+                s
+            }
             _ => continue,
         };
         // The session file is the ONLY record of the remote upload id
@@ -1428,10 +1713,23 @@ pub async fn cleanup_abandoned_except(
         delete_session(&path)?;
         cleaned += 1;
     }
+    if let Some(first) = first {
+        tracing::warn!(
+            event = "multipart_session_unreadable",
+            files = unread,
+            error = %first,
+            "the sweep kept {unread} multipart session file(s) that it could not read, the first \
+             because of: {first}; every sweep tries them again; the uploads they name stay at the \
+             store until the release that wrote them, or a bucket lifecycle rule \
+             (AbortIncompleteMultipartUpload), ends them; once the bucket has that rule and a file \
+             is older than it allows, the file can be deleted"
+        );
+    }
     Ok(cleaned)
 }
 
-/// Abort a live session that failed a fence check (operator-driven).
+/// Abort a live session that failed a fence check (operator-driven). A session
+/// file whose upload this build cannot tell is an error, and is kept.
 pub async fn abort_session(
     backend: &dyn UploadBackend,
     state_dir: &Path,
@@ -1439,7 +1737,7 @@ pub async fn abort_session(
     fence: &MultipartFence,
 ) -> Result<(), VtopError> {
     let path = session_path(state_dir, object_uri, fence);
-    if let Ok(session) = load_session(&path) {
+    if let Some(session) = session_to_abort(&path)? {
         if session.phase == MultipartSessionPhase::InProgress {
             match backend
                 .abort_multipart_upload(&session.object_uri, &session.upload_id)
@@ -2093,6 +2391,7 @@ mod tests {
                 completed: true,
                 parts_kept: 0,
                 session_left: false,
+                session_in_the_way: false,
             }
         );
     }
@@ -2311,6 +2610,159 @@ mod tests {
             .await
             .unwrap();
         assert!(v.passed && !v.backend_limited, "{v:?}");
+    }
+
+    /// #743: a later schema is newer whatever it did to the other fields, a
+    /// phase this build does not know included, and a damaged session never
+    /// is. One that still decodes says which upload it names.
+    #[test]
+    fn a_newer_session_is_newer_whatever_else_it_changed() {
+        let v1 = include_str!("../tests/fixtures/multipart-session-v0.8.0.json");
+        parse_session(v1.as_bytes()).unwrap();
+        let v2 = v1.replace("\"schema_version\": 1", "\"schema_version\": 2");
+        assert_ne!(v2, v1, "the version is where the test expects it");
+        for (text, upload) in [
+            (v2.as_str(), Some("mpu-1")),
+            (v2.replace("in_progress", "paused").as_str(), None),
+            (r#"{"schema_version":2}"#, None),
+            (r#"{"schema_version":4294967296}"#, None),
+        ] {
+            match parse_session(text.as_bytes()) {
+                Err(NotResumable::Newer { known, .. }) => {
+                    assert_eq!(known.map(|s| s.upload_id).as_deref(), upload, "{text}");
+                }
+                other => panic!("{text}: {other:?}"),
+            }
+        }
+        for text in [
+            v1.replace("in_progress", "paused").as_str(),
+            r#"{"schema_version":0}"#,
+            r#"{"schema_version":"2"}"#,
+            r#"{"phase":"in_progress"}"#,
+            r#"{"schema_version":2"#,
+            "",
+        ] {
+            let read = parse_session(text.as_bytes());
+            assert!(
+                matches!(read, Err(NotResumable::Damaged(_))),
+                "{text}: {read:?}"
+            );
+        }
+    }
+
+    /// #743: which read errors leave the file for the next attempt. Every other
+    /// one sets it aside, so an error missing here costs an upload, and one
+    /// that does not belong here holds a source.
+    #[cfg(unix)]
+    #[test]
+    fn only_an_error_that_passes_by_itself_leaves_the_file_to_the_next_attempt() {
+        use std::io::{Error, ErrorKind};
+        let (emfile, enfile, eacces, eio, eisdir) = (24, 23, 13, 5, 21);
+        for passes in [
+            Error::from_raw_os_error(emfile),
+            Error::from_raw_os_error(enfile),
+            ErrorKind::OutOfMemory.into(),
+            ErrorKind::Interrupted.into(),
+            ErrorKind::WouldBlock.into(),
+            ErrorKind::TimedOut.into(),
+        ] {
+            assert!(passes_by_itself(&passes), "{passes:?}");
+        }
+        for stays in [
+            Error::from_raw_os_error(eacces),
+            Error::from_raw_os_error(eio),
+            ErrorKind::PermissionDenied.into(),
+            Error::from_raw_os_error(eisdir),
+            ErrorKind::InvalidData.into(),
+        ] {
+            assert!(!passes_by_itself(&stays), "{stays:?}");
+        }
+    }
+
+    /// The store cannot continue an upload whose session file no read will get:
+    /// the file is set aside, and a new upload can begin. If the file cannot be
+    /// renamed either, it stays, and the error says what the operator does. (No
+    /// longer name fits beside the longest one, for root too.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lost_upload_whose_session_file_cannot_be_read_or_moved_says_what_to_do() {
+        for (stem, moves) in [("s".to_owned(), true), ("s".repeat(240), false)] {
+            let state = tempfile::tempdir().unwrap();
+            let path = state.path().join(format!("{stem}.multipart.json"));
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+            let mut report = MultipartReport::default();
+            let done = abort_and_forget(&MockBackend::new(), &path, "s3://b/k", &mut report).await;
+            assert_eq!(report.session_in_the_way, !moves, "{report:?}");
+            assert_eq!(path.is_symlink(), !moves, "{done:?}");
+            if moves {
+                done.unwrap();
+                let aside = state.path().join("s.unreadable.multipart.json");
+                assert!(aside.is_symlink(), "the file was deleted unread");
+                continue;
+            }
+            let error = done.expect_err("the file is in the way").to_string();
+            for part in [
+                "cannot be read",
+                "could not be renamed either",
+                "let this process read and rename files in that directory",
+                "or move the file out of it",
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+    }
+
+    /// Session files that no sweep can read are kept on every pass, and share
+    /// one line of it, however many they are.
+    #[tokio::test]
+    async fn a_pass_of_the_sweep_logs_the_files_it_cannot_read_once() {
+        let state = tempfile::tempdir().unwrap();
+        for (name, left) in [
+            ("a", r#"{"schema_version":2,"phase":"paused"}"#),
+            ("b.newer", r#"{"schema_version":2}"#),
+            ("c.unreadable", ""),
+        ] {
+            std::fs::write(state.path().join(format!("{name}.multipart.json")), left).unwrap();
+        }
+        let mut cfg = cfg(state.path(), 1_000);
+        cfg.abandon_after_secs = 0;
+        let (log, _guard) = EventLog::capture();
+        for passes in 1..=3 {
+            assert_eq!(
+                cleanup_abandoned(&MockBackend::new(), &cfg).await.unwrap(),
+                0
+            );
+            assert_eq!(log.count("multipart_session_unreadable"), passes);
+            assert_eq!(std::fs::read_dir(state.path()).unwrap().count(), 3);
+        }
+    }
+
+    /// A session with no digest is aborted and replaced; a failed abort is the
+    /// operator's news, as for the other two kinds below.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_abort_of_a_session_without_a_digest_is_logged() {
+        let (file, data, _) = three_part_file(20);
+        let state = tempfile::tempdir().unwrap();
+        let uri = "s3://b/no-digest.raw";
+        let f = fence("", data.len() as u64, 1);
+        save_session(
+            &session_path(state.path(), uri, &f),
+            &earlier_session(uri, file.path(), &f, 1_000, None),
+        )
+        .unwrap();
+        let backend = MockBackend::new().with_failing_abort();
+        let (log, _guard) = EventLog::capture();
+        upload_resumable(
+            &backend,
+            &cfg(state.path(), 1_000),
+            file.path(),
+            uri,
+            None,
+            f,
+        )
+        .await
+        .unwrap();
+        assert_eq!(log.count("multipart_abort_failed"), 1);
     }
 
     // ---- #729: what the resumable upload accepts, refuses and keeps ----
