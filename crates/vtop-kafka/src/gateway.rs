@@ -7866,6 +7866,52 @@ pub(crate) mod tests {
         assert_eq!(read_offset_commit(&reply, 7), vec![(0, 0)]);
     }
 
+    /// A member that waits in a JoinGroup when the node gives up its range is
+    /// answered `NOT_COORDINATOR`, at once and with the member id it sent.
+    /// `REBALANCE_IN_PROGRESS` ends a Java client before 2.8 there, and is an
+    /// error for an application on librdkafka.
+    #[tokio::test]
+    async fn a_join_that_waits_when_the_range_is_given_up_is_sent_to_look_for_the_coordinator() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let gateway = Gateway::new(
+            Arc::new(MemoryBridge::with_topics(["events"])),
+            GatewayConfig {
+                advertised_port: addr.port() as i32,
+                groups: GroupConfig {
+                    initial_rebalance_delay: Duration::from_secs(60),
+                    ..GroupConfig::default()
+                },
+                ..GatewayConfig::default()
+            },
+        );
+        let handle = gateway.handle();
+        tokio::spawn(gateway.serve(listener, stopped));
+        let protocols: &[(&str, &[u8])] = &[("range", b"sub-events")];
+        let first = call(addr, 11, 4, 1, &join_body(4, "g", "", protocols))
+            .await
+            .unwrap();
+        let member = read_join(&first, 4).member_id;
+        let body = join_body(4, "g", &member, protocols);
+        let mut waits = tokio::spawn(async move { call(addr, 11, 4, 2, &body).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut waits)
+                .await
+                .is_err(),
+            "the join waits for its round"
+        );
+        handle.reset_groups();
+        let reply = tokio::time::timeout(Duration::from_secs(5), waits)
+            .await
+            .expect("answered at the reset, not at the end of the round")
+            .unwrap()
+            .expect("answered, not closed");
+        let refused = read_join(&reply, 4);
+        assert_eq!(refused.error, ErrorCode::NotCoordinator.as_i16());
+        assert_eq!((refused.generation, refused.member_id), (-1, member));
+    }
+
     /// The default minimum session clears every wait a heartbeat can queue
     /// behind on one connection (review): the fetch ceiling and the offset
     /// ceiling, so the heartbeat is read before the session it keeps alive

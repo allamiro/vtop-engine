@@ -16,7 +16,8 @@
 //!
 //! Every code a client acts on is the protocol's own: `UNKNOWN_MEMBER_ID`
 //! when a member is not one, `ILLEGAL_GENERATION` when its generation is
-//! stale, `REBALANCE_IN_PROGRESS` when it must rejoin, `MEMBER_ID_REQUIRED`
+//! stale, `REBALANCE_IN_PROGRESS` when it must rejoin, `NOT_COORDINATOR` when
+//! the node gives the group up while the member waits, `MEMBER_ID_REQUIRED`
 //! (KIP-394) for a first join that must come back with the id minted here,
 //! `INCONSISTENT_GROUP_PROTOCOL` when members cannot agree, and the bounds
 //! by name. Nothing here is a guess a client would act on wrongly.
@@ -211,8 +212,8 @@ impl Coordinator {
     }
 
     /// The listener is stopping (review): every parked join and sync is
-    /// released now — its holder hears `REBALANCE_IN_PROGRESS` and will find
-    /// its coordinator elsewhere — and no join is admitted again, so the
+    /// released now — its holder hears `NOT_COORDINATOR` and looks for its
+    /// coordinator again — and no join is admitted again, so the
     /// drain that follows is bounded by the produce and fetch ceilings and
     /// never by a rebalance timeout.
     pub fn shutdown(&self) {
@@ -226,7 +227,7 @@ impl Coordinator {
     ///
     /// Group state is this coordinator's memory of one leadership. A node
     /// that is demoted must not hold members in a round they will never
-    /// finish here (they hear `REBALANCE_IN_PROGRESS` now and find the new
+    /// finish here (they hear `NOT_COORDINATOR` now and find the new
     /// coordinator), and a node that is promoted again must not judge a
     /// member against a generation from a leadership that has since moved
     /// to another node and back. Committed offsets are not here: they live
@@ -235,13 +236,20 @@ impl Coordinator {
         self.forget_every_group();
     }
 
+    /// The parked members hear `NOT_COORDINATOR`: clients look for the
+    /// coordinator on it, and pause before they join again. On
+    /// `REBALANCE_IN_PROGRESS` in answer to a JoinGroup the Java client before
+    /// 2.8 throws out of `poll`, later ones ask this node again without a
+    /// pause, and librdkafka reports an error to the application.
     fn forget_every_group(&self) {
         let mut groups = self.lock();
         for group in groups.values_mut() {
             for member in group.members.values_mut() {
-                member.join_waiter = None;
+                if let Some(parked) = member.join_waiter.take() {
+                    let _ = parked.send(Err(ErrorCode::NotCoordinator));
+                }
                 if let Some(parked) = member.sync_waiter.take() {
-                    let _ = parked.send(Err(ErrorCode::RebalanceInProgress));
+                    let _ = parked.send(Err(ErrorCode::NotCoordinator));
                 }
             }
         }
@@ -1771,7 +1779,7 @@ mod tests {
         coordinator.shutdown();
         assert_eq!(
             parked.await.unwrap(),
-            Err(ErrorCode::RebalanceInProgress),
+            Err(ErrorCode::NotCoordinator),
             "released, not held for the round's window"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -1800,7 +1808,7 @@ mod tests {
         coordinator.reset();
         assert_eq!(
             parked.await.unwrap(),
-            Err(ErrorCode::RebalanceInProgress),
+            Err(ErrorCode::NotCoordinator),
             "released, not held for the round's window"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -1823,6 +1831,42 @@ mod tests {
         );
         coordinator.shutdown();
         let _ = again.await;
+    }
+
+    /// A follower that waits for its assignment when the leadership ends is
+    /// sent to look for the coordinator, as one that waits in a join is.
+    #[tokio::test]
+    async fn a_reset_sends_a_parked_sync_to_look_for_the_coordinator() {
+        let coordinator = Arc::new(Coordinator::new(config()));
+        let sweeper = tokio::spawn(complete_by_sweeping(
+            Arc::clone(&coordinator),
+            Duration::from_secs(2),
+        ));
+        let (ja, jb) = tokio::join!(coordinator.join(request("g", "", "a")), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            coordinator.join(request("g", "", "b")).await
+        });
+        let Joined::Complete(ja) = ja.unwrap() else {
+            panic!()
+        };
+        let Joined::Complete(jb) = jb.unwrap() else {
+            panic!()
+        };
+        let follower = if ja.leader == ja.member_id { jb } else { ja };
+        let started = Instant::now();
+        let (parked, _) = tokio::join!(
+            coordinator.sync("g", 1, &follower.member_id, Vec::new()),
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                coordinator.reset();
+            }
+        );
+        assert_eq!(parked, Err(ErrorCode::NotCoordinator));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "released at the reset, not at the sync deadline"
+        );
+        sweeper.abort();
     }
 
     /// A member's session starts again when its round completes (review):
