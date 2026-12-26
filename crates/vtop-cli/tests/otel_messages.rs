@@ -3,6 +3,10 @@
 //! collector. Each case runs the binary in its own process with its own
 //! environment, so the cases do not race over process-wide state.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::Path;
 use std::process::Output;
 use std::time::{Duration, Instant};
@@ -219,7 +223,7 @@ fn config(dir: &Path) -> std::path::PathBuf {
 
 /// `vtopctl` with only the given OTel variables set.
 fn command(args: &[&str], config: &Path, vars: &[(&str, &str)]) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = tokio::process::Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command.args(args).arg("--config").arg(config);
     for (name, _) in std::env::vars() {
         if name.starts_with("OTEL_") || name == "RUST_LOG" || name == "VTOP_LOG_FORMAT" {

@@ -10,6 +10,10 @@
 //! did before #526 for SIGINT, and always did for SIGTERM.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -144,7 +148,7 @@ fn signal_a_busy_engine(signal: &str) {
 
     let log_file = std::fs::File::create(&log).unwrap();
     let mut engine = Engine(
-        Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+        Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
             .arg("--log-level")
             .arg("info")
             .arg("run")

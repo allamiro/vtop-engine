@@ -14,6 +14,10 @@
 //! SQLite file could.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -82,7 +86,7 @@ fn state_url(dir: &Path) -> String {
 }
 
 fn vtopctl(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(args)
         .env("VTOP_LOG_FORMAT", "json")
         .env("RUST_LOG", "error")
@@ -96,7 +100,7 @@ fn vtopctl(args: &[&str]) -> Output {
 
 /// `vtopctl audit verify` without the key: only what the chain itself shows.
 fn vtopctl_without_key(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(args)
         .env("VTOP_LOG_FORMAT", "json")
         .env("RUST_LOG", "error")

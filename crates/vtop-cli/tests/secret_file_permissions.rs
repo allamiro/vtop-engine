@@ -3,6 +3,10 @@
 //! stderr, and the audit file.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -85,7 +89,7 @@ upload:
 }
 
 fn vtopctl(args: &[&str], config: &Path, audit_log: Option<&Path>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command
         .args(args)
         .arg("--config")
@@ -453,7 +457,7 @@ fn run_counts_an_override_on_the_audit_file() {
         .unwrap()
         .port();
     let addr = format!("127.0.0.1:{port}");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    let mut child = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(["run", "--config"])
         .arg(&config)
         .env("VTOP_METRICS_ADDR", &addr)

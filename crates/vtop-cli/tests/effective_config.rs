@@ -1,3 +1,7 @@
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -5,7 +9,7 @@ fn config(dir: &Path) {
     std::fs::write(dir.join("config.yaml"), "engine:\n  name: effective-test\n  tenant: global-tenant\n  state_store: {env: SECRET_DATABASE_ENV}\n  work_dir: /unused\nbatching: {}\ncompression: {}\nsources: {}\nupload:\n  backend: localfs\n  bucket: archive\n  local_path: /unused\n").unwrap();
 }
 fn run(dir: &Path, json: bool, effective: bool) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut c = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     if json {
         c.arg("--json");
     }
@@ -83,7 +87,7 @@ fn effective_output_never_resolves_or_prints_secret_references() {
         let yaml = base.replace("{env: SECRET_DATABASE_ENV}", state).replace("sources: {}", "manifest_mac_key_env: SECRET_MAC_ENV\nsources:\n  kafka:\n    enabled: false\n    bootstrap_servers: [nowhere]\n    topics: []\n    group_id: test\n    sasl_password_env: SECRET_KAFKA_ENV");
         std::fs::write(&path, yaml).unwrap();
         for json in [false, true] {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+            let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
             if json {
                 command.arg("--json");
             }
@@ -261,7 +265,7 @@ fn the_manifest_keyring_is_shown_by_id_and_source_kind_only() {
     );
     std::fs::write(&path, yaml).unwrap();
     for json in [false, true] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+        let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
         if json {
             command.arg("--json");
         }

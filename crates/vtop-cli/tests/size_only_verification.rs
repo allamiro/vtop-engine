@@ -6,6 +6,10 @@
 //! a config check. These tests drive the real binary, because what they pin is
 //! what an operator reads: the config check's output and the engine's log.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -58,7 +62,7 @@ upload:
 }
 
 fn vtopctl(args: &[&str], config: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(args)
         .arg("--config")
         .arg(config)
@@ -290,7 +294,7 @@ fn run_serves_the_verification_mode_gauge() {
     let log = dir.path().join("engine.log");
     let log_file = std::fs::File::create(&log).unwrap();
     let _engine = Running(
-        Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+        Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
             .args(["--log-level", "warn", "run", "--config"])
             .arg(&config)
             .env("VTOP_METRICS_ADDR", format!("127.0.0.1:{port}"))

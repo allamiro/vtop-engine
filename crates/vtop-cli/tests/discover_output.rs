@@ -1,6 +1,10 @@
 //! What `vtopctl discover` prints, which it does one source at a time (#736):
 //! the text it printed when it built the whole of it first.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::process::{Command, Output, Stdio};
 
 struct Files {
@@ -34,7 +38,7 @@ impl Files {
     }
 
     fn discover(&self, args: &[&str], stdout: Stdio) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+        Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
             .args(args)
             .arg("discover")
             .arg("--config")

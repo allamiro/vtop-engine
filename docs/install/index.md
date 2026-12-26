@@ -8,7 +8,7 @@ SBOM. Pick the form that matches where you will run them.
 
 | You want to | Use | Notes |
 |---|---|---|
-| Run on a Linux or macOS host | [Release binaries](binaries.md) | Linux x86_64 and aarch64 (glibc 2.17 or newer, or a static musl build for any Linux), macOS 11 or newer on arm64 and x86_64. Windows is not built. |
+| Run on a Linux or macOS host | [Release binaries](binaries.md) | Linux x86_64 and aarch64 (glibc 2.17 or newer, or a static musl build for any Linux), macOS on arm64 and x86_64 (built for macOS 11 or newer, [tested on 15](binaries.md#macos-floor)). Windows is not built. |
 | Run in Docker or another container runtime | [Container image](container.md) | `ghcr.io/allamiro/vtop-engine`, `linux/amd64` and `linux/arm64`. |
 | Run the cluster plane on Kubernetes | [Helm chart](helm.md) | Deploys `vtop-node`, not the archive engine. |
 | Use PostgreSQL, Kerberos, or change the build | [Container image](container.md) or [Build from source](from-source.md) | The container image includes the `postgres` feature from v0.11.0; the release binaries do not. Kerberos needs a source build. |

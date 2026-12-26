@@ -19,13 +19,31 @@
 # Usage:
 #   scripts/e2e-smoke.sh            # up, assert, tear down
 #   KEEP=1 scripts/e2e-smoke.sh     # leave the stack running for debugging
+#
+# On the binaries of a release archive (#741), whose directory ENGINE_ARCHIVE
+# names, instead of the engine image built from this checkout:
+#   ENGINE_ARCHIVE=dir ENGINE_IMAGE=debian:12 scripts/e2e-smoke.sh
+#       the same lab, with the archive's vtopctl running in that image
+#   ENGINE_ARCHIVE=dir LAB=native KAFKA_HOME=dir MINIO=file MC=file scripts/e2e-smoke.sh
+#       without Docker, which GitHub's macOS runners do not have: Kafka (it
+#       needs a Java 17 or newer), MinIO and the engine as processes of this
+#       host, on 127.0.0.1 ports 9000, 9090, 9092 and 9093
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 TIMEOUT="${TIMEOUT:-240}"
 KEEP="${KEEP:-0}"
+LAB="${LAB:-compose}"
+ENGINE_ARCHIVE="${ENGINE_ARCHIVE:-}"
+ENGINE_IMAGE="${ENGINE_IMAGE:-}"
 COMPOSE=(docker compose)
+# A directory of this run's own, deleted at the end.
+SCRATCH=""
+if [ -n "$ENGINE_IMAGE" ] && [ -z "$ENGINE_ARCHIVE" ]; then
+  echo "e2e-smoke: ENGINE_IMAGE is the image an archive's vtopctl runs in, and ENGINE_ARCHIVE names no archive" >&2
+  exit 2
+fi
 
 pass() { printf '  \033[32mPASS\033[0m  %s\n' "$1"; }
 fail() { printf '  \033[31mFAIL\033[0m  %s\n' "$1"; FAILED=$((FAILED + 1)); }
@@ -36,13 +54,215 @@ FAILED=0
 cleanup() {
   if [ "$KEEP" = "1" ]; then
     echo
-    echo "KEEP=1: stack left running. Tear down with: docker compose down -v"
+    echo "KEEP=1: stack left running. Tear down with: $KEPT"
     return
   fi
   echo
   echo "--- tearing down ---"
-  "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
+  lab_down
+  [ -z "$SCRATCH" ] || rm -rf "$SCRATCH"
 }
+
+# ---------------------------------------------------------------------------
+# The two labs. Each has the same seven functions, and the assertions below
+# use nothing else, so they are the same for both.
+# ---------------------------------------------------------------------------
+case "$LAB" in
+compose)
+KEPT="docker compose down -v"
+lab_down() { "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true; }
+# kafka-ui is excluded: it binds 8080, which collides on many machines and is
+# irrelevant to whether telemetry flows.
+lab_up() {
+  "${COMPOSE[@]}" up -d --wait kafka minio minio-init kafka-init vtop-engine 2>&1 && return
+  # --wait fails if a one-shot init container exits, which is expected; only a
+  # missing engine is fatal. Retry without --wait and keep BOTH transcripts: if
+  # the first failure was real rather than the init container, the second says
+  # so again, and the pair is what tells them apart.
+  "${COMPOSE[@]}" up -d kafka minio minio-init kafka-init vtop-engine 2>&1 || true
+}
+engine_started() { [ -n "$("${COMPOSE[@]}" ps -q vtop-engine 2>/dev/null)" ]; }
+engine_log() { "${COMPOSE[@]}" logs "$@" vtop-engine 2>&1; }
+
+# mc runs AS the compose service that owns it (#507, #550), never from an
+# image name written or parsed here. A second literal drifts from the
+# manifest Dependabot bumps; parsing `config --images` broke once the lab
+# began building its MinIO image instead of pulling one (no registry serves
+# it any more). `compose run` takes the image, the network and the
+# credentials from the same file that started the server, so the three
+# cannot disagree - including credentials overridden in .env or the shell,
+# which this script used to re-derive by parsing .env with Compose's rules.
+#   --no-deps     the server is already up
+#   --pull never  the image was built by `up`; do not build it again here
+#   -T            no TTY, so the listing is plain text
+# shellcheck disable=SC2016  # expanded by the container's shell, from the service's environment
+list_store() {
+  "${COMPOSE[@]}" run --rm --no-deps --pull never -T --entrypoint /bin/sh minio-init -c \
+    'mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null 2>&1; mc ls --recursive local'
+}
+consumer_group() {
+  "${COMPOSE[@]}" exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh \
+    --bootstrap-server localhost:9092 --describe --group vtop-engine
+}
+engine_metrics() {
+  # The lab is segmented by role (issue #81), so the engine sits on TWO
+  # networks and `Networks` names both. This client needs the STORAGE plane,
+  # where the engine also lives. Picking whichever name came first would work
+  # or fail depending on Docker's ordering — select the storage network by
+  # name instead.
+  local net
+  net="$("${COMPOSE[@]}" ps --format json vtop-engine 2>/dev/null | head -1 | python3 -c 'import json,sys
+try:
+    nets = json.loads(sys.stdin.read()).get("Networks", "")
+    if isinstance(nets, list):
+        nets = ",".join(nets)
+    names = [n.strip() for n in nets.split(",") if n.strip()]
+    storage = [n for n in names if "storage" in n]
+    print((storage or names or [""])[0])
+except Exception:
+    print("")' 2>/dev/null || true)"
+  docker run --rm --network "${net:-vtop-engine_storage-net}" curlimages/curl:latest -s \
+    http://vtop-engine:9090/metrics
+}
+
+if [ -n "$ENGINE_ARCHIVE" ]; then
+  : "${ENGINE_IMAGE:?ENGINE_ARCHIVE needs ENGINE_IMAGE, the image to run its vtopctl in}"
+  ENGINE_ARCHIVE="$(cd "$ENGINE_ARCHIVE" && pwd)"
+  # The engine's service with another image and the archive mounted; all else,
+  # its config, volumes, networks and limits, stays the lab's. No entrypoint
+  # script: it is bash, which not every distribution's image has. The engine
+  # is the invoking user, so that the next run can delete what it wrote.
+  SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/vtop-smoke.XXXXXX")"
+  cat >"$SCRATCH/engine.yml" <<YAML
+services:
+  vtop-engine:
+    build: !reset null
+    image: "$ENGINE_IMAGE"
+    user: "$(id -u):$(id -g)"
+    entrypoint: ["/archive/vtopctl"]
+    command: ["run", "--config", "/app/examples/config.yaml"]
+    volumes:
+      - "$ENGINE_ARCHIVE:/archive:ro"
+YAML
+  COMPOSE=(docker compose -f docker-compose.yml -f "$SCRATCH/engine.yml")
+fi
+;;
+
+native)
+: "${ENGINE_ARCHIVE:?LAB=native runs the vtopctl in ENGINE_ARCHIVE}"
+: "${KAFKA_HOME:?LAB=native needs KAFKA_HOME, an unpacked Apache Kafka}"
+: "${MINIO:?LAB=native needs MINIO, the path of a minio binary}"
+: "${MC:?LAB=native needs MC, the path of an mc binary}"
+ENGINE_ARCHIVE="$(cd "$ENGINE_ARCHIVE" && pwd)"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/vtop-smoke.XXXXXX")"
+lab="$SCRATCH"
+KEPT="kill \$(cat $lab/*.pid)"
+export MC_CONFIG_DIR="$lab/mc"
+
+lab_down() {
+  local pid
+  # The engine first, so that it does not end on a store that is gone.
+  for pid in "$lab"/engine.pid "$lab"/kafka.pid "$lab"/minio.pid; do
+    [ -f "$pid" ] || continue
+    kill "$(cat "$pid")" 2>/dev/null || true
+    # `wait` would do for a child of this shell, but not forever.
+    for _ in $(seq 1 30); do
+      kill -0 "$(cat "$pid")" 2>/dev/null || break
+      sleep 1
+    done
+    kill -9 "$(cat "$pid")" 2>/dev/null || true
+    rm -f "$pid"
+  done
+}
+until_it_answers() { # <what> <command...>: up to two minutes, while it runs
+  local what="$1"
+  shift
+  for _ in $(seq 1 60); do
+    if "$@" >/dev/null 2>&1; then return; fi
+    kill -0 "$(cat "$lab/$what.pid")" 2>/dev/null || break
+    sleep 2
+  done
+  echo "$what did not answer; the end of its log:"
+  tail -n 40 "$lab/$what.log"
+  return 1
+}
+# In the foreground of the caller's `$(...)` nothing may keep its stdout, so
+# each process writes to a file of its own.
+lab_up() {
+  local topic format count bucket
+  export MINIO_ROOT_USER=minioadmin MINIO_ROOT_PASSWORD=minioadmin
+  nohup "$MINIO" server "$lab/minio" --address 127.0.0.1:9000 >"$lab/minio.log" 2>&1 </dev/null &
+  echo $! >"$lab/minio.pid"
+  # The single-node settings docker-compose.yml gives its broker.
+  cat >"$lab/kafka.properties" <<PROPERTIES
+node.id=1
+process.roles=broker,controller
+controller.quorum.voters=1@127.0.0.1:9093
+listeners=PLAINTEXT://127.0.0.1:9092,CONTROLLER://127.0.0.1:9093
+advertised.listeners=PLAINTEXT://127.0.0.1:9092
+listener.security.protocol.map=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+controller.listener.names=CONTROLLER
+offsets.topic.replication.factor=1
+transaction.state.log.replication.factor=1
+transaction.state.log.min.isr=1
+group.initial.rebalance.delay.ms=0
+log.dirs=$lab/kafka
+PROPERTIES
+  LOG_DIR="$lab/kafka-logs" "$KAFKA_HOME/bin/kafka-storage.sh" format \
+    -t "$("$KAFKA_HOME/bin/kafka-storage.sh" random-uuid)" -c "$lab/kafka.properties" || return 1
+  LOG_DIR="$lab/kafka-logs" nohup "$KAFKA_HOME/bin/kafka-server-start.sh" "$lab/kafka.properties" \
+    >"$lab/kafka.log" 2>&1 </dev/null &
+  echo $! >"$lab/kafka.pid"
+  until_it_answers minio curl -fsS -m 5 http://127.0.0.1:9000/minio/health/live || return 1
+  until_it_answers kafka "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --list || return 1
+  # The buckets of `minio-init` and the topics of `kafka-init`.
+  "$MC" alias set local http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" || return 1
+  for bucket in data cef leef json jsonl syslog raw; do
+    "$MC" mb --ignore-existing "local/telemetry-$bucket" || return 1
+  done
+  while read -r topic format count; do
+    "$KAFKA_HOME/bin/kafka-topics.sh" --bootstrap-server 127.0.0.1:9092 --create --if-not-exists \
+      --topic "$topic" --partitions 1 --replication-factor 1 </dev/null || return 1
+    bash docker/seed-events.sh "$format" "$count" \
+      | "$KAFKA_HOME/bin/kafka-console-producer.sh" --bootstrap-server 127.0.0.1:9092 --topic "$topic" || return 1
+  done <<'TOPICS'
+cef_events cef 60
+json_events json 60
+syslog_events syslog 60
+mixed_events mixed 90
+TOPICS
+  # The lab's own config, with this host's paths and addresses.
+  mkdir -p "$lab/examples"
+  cp examples/streams.yaml "$lab/examples/"
+  sed -e "s|/data/|$PWD/data/|g" -e 's|kafka:9092|127.0.0.1:9092|' -e 's|http://minio:9000|http://127.0.0.1:9000|' \
+    examples/config.yaml >"$lab/examples/config.yaml"
+  AWS_ACCESS_KEY_ID="$MINIO_ROOT_USER" AWS_SECRET_ACCESS_KEY="$MINIO_ROOT_PASSWORD" AWS_REGION=us-east-1 \
+    VTOP_S3_ENDPOINT_URL=http://127.0.0.1:9000 VTOP_S3_FORCE_PATH_STYLE=true VTOP_S3_VERIFY_TLS=false \
+    RUST_LOG=info VTOP_LOG_FORMAT=json VTOP_METRICS_ADDR=127.0.0.1:9090 \
+    nohup "$ENGINE_ARCHIVE/vtopctl" run --config "$lab/examples/config.yaml" >"$lab/engine.log" 2>&1 </dev/null &
+  echo $! >"$lab/engine.pid"
+  sleep 2
+}
+engine_started() { [ -f "$lab/engine.pid" ] && kill -0 "$(cat "$lab/engine.pid")" 2>/dev/null; }
+engine_log() {
+  [ -f "$lab/engine.log" ] || return 0
+  case "${1:-}" in
+    --tail=*) tail -n "${1#--tail=}" "$lab/engine.log" ;;
+    *) cat "$lab/engine.log" ;;
+  esac
+}
+list_store() { "$MC" ls --recursive local; }
+consumer_group() {
+  "$KAFKA_HOME/bin/kafka-consumer-groups.sh" --bootstrap-server 127.0.0.1:9092 --describe --group vtop-engine
+}
+engine_metrics() { curl -fsS -m 10 http://127.0.0.1:9090/metrics; }
+;;
+
+*)
+echo "e2e-smoke: LAB is '$LAB'; it is compose or native" >&2
+exit 2
+;;
+esac
 trap cleanup EXIT
 
 # ---------------------------------------------------------------------------
@@ -50,7 +270,7 @@ info "1/6  Starting from a clean slate"
 # ---------------------------------------------------------------------------
 # A previous run's state store would let the engine skip already-committed data,
 # so the test could pass without ingesting anything. Wipe it.
-"${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
+lab_down
 rm -rf data/state data/work data/input data/spool
 mkdir -p data/state data/work data/input data/spool
 # The engine runs as uid 10001 (see docker/Dockerfile) and its entrypoint refuses
@@ -76,30 +296,36 @@ pass "seeded file + syslog sources (600 records)"
 # ---------------------------------------------------------------------------
 info "2/6  Bringing up the lab"
 # ---------------------------------------------------------------------------
-# kafka-ui is excluded: it binds 8080, which collides on many machines and is
-# irrelevant to whether telemetry flows.
 # Compose's own output is KEPT, not discarded (#507). It is the only place the
 # real reason appears — a withdrawn image, a bound port, a failed build — and
 # discarding it is precisely how "minio/minio no longer exists on Docker Hub"
 # reached CI as the bare line "engine container did not start", accusing the
 # engine of a registry's decision. Captured rather than streamed so a passing
 # run stays quiet.
-up_out="$("${COMPOSE[@]}" up -d --wait kafka minio minio-init kafka-init vtop-engine 2>&1)" || {
-  # --wait fails if a one-shot init container exits, which is expected; only a
-  # missing engine is fatal. Retry without --wait and keep BOTH transcripts: if
-  # the first failure was real rather than the init container, the second says
-  # so again, and the pair is what tells them apart.
-  up_out="${up_out}"$'\n'"$("${COMPOSE[@]}" up -d kafka minio minio-init kafka-init vtop-engine 2>&1 || true)"
-}
-if [ -z "$("${COMPOSE[@]}" ps -q vtop-engine 2>/dev/null)" ]; then
-  fail "engine container did not start"
-  printf '%s\n' "--- what compose reported ---" "$up_out" "--- end compose output ---" | sed 's/^/  /'
+up_out="$(lab_up)" || true
+if ! engine_started; then
+  fail "the engine did not start"
+  printf '%s\n' "--- what the lab reported ---" "$up_out" "--- end of its output ---" | sed 's/^/  /'
   # Usually empty when the failure was a pull: there is no container to log.
   # Printed anyway, because when there IS one this is the whole diagnosis.
-  "${COMPOSE[@]}" logs --tail=30 vtop-engine 2>&1 | sed 's/^/  /' || true
+  engine_log --tail=30 | sed 's/^/  /' || true
   exit 1
 fi
 pass "stack is up"
+if [ -n "$ENGINE_ARCHIVE" ] && [ "$LAB" = compose ]; then
+  # What runs is the archive's file, and in the distribution it is meant to.
+  want="$(sha256sum "$ENGINE_ARCHIVE/vtopctl" | awk '{ print $1 }')"
+  # shellcheck disable=SC2016  # expanded by the container's shell
+  runs="$("${COMPOSE[@]}" exec -T vtop-engine sh -c \
+    'sha256sum </proc/1/exe; . /etc/os-release; echo "$PRETTY_NAME, $(uname -m)"' 2>&1 || true)"
+  if [ "${runs%% *}" = "$want" ]; then
+    pass "the engine is the archive's vtopctl, on $(tail -n 1 <<<"$runs")"
+  else
+    fail "the engine is not the archive's vtopctl ($want): $runs"
+  fi
+elif [ -n "$ENGINE_ARCHIVE" ]; then
+  pass "the engine is $ENGINE_ARCHIVE/vtopctl, on $(uname -srm)"
+fi
 
 # ---------------------------------------------------------------------------
 info "3/6  Waiting for every source type to commit"
@@ -125,7 +351,7 @@ pattern_for() {
 deadline=$((SECONDS + TIMEOUT))
 seen=""
 while [ $SECONDS -lt $deadline ]; do
-  logs=$("${COMPOSE[@]}" logs vtop-engine 2>&1 || true)
+  logs=$(engine_log || true)
   for k in $SOURCES; do
     case " $seen " in *" $k "*) continue ;; esac
     pat="$(pattern_for "$k")"
@@ -153,40 +379,9 @@ info "4/6  Asserting objects AND manifests landed in MinIO"
 # ---------------------------------------------------------------------------
 # An object without its manifest is unusable: the manifest carries the checksum a
 # consumer verifies against. Assert BOTH, per format.
-# The lab is segmented by role (issue #81), so the engine sits on TWO
-# networks and `Networks` names both. The clients below need the STORAGE
-# plane: the mc listing talks to minio, and the metrics check talks to the
-# engine, which also lives there. Picking whichever name came first would
-# work or fail depending on Docker's ordering — select the storage network
-# by name instead.
-NET="$("${COMPOSE[@]}" ps --format json vtop-engine 2>/dev/null | head -1 | python3 -c 'import json,sys
-try:
-    nets = json.loads(sys.stdin.read()).get("Networks", "")
-    if isinstance(nets, list):
-        nets = ",".join(nets)
-    names = [n.strip() for n in nets.split(",") if n.strip()]
-    storage = [n for n in names if "storage" in n]
-    print((storage or names or [""])[0])
-except Exception:
-    print("")' 2>/dev/null || true)"
-NET="${NET:-vtop-engine_storage-net}"
-
-# mc runs AS the compose service that owns it (#507, #550), never from an
-# image name written or parsed here. A second literal drifts from the
-# manifest Dependabot bumps; parsing `config --images` broke once the lab
-# began building its MinIO image instead of pulling one (no registry serves
-# it any more). `compose run` takes the image, the network and the
-# credentials from the same file that started the server, so the three
-# cannot disagree - including credentials overridden in .env or the shell,
-# which this script used to re-derive by parsing .env with Compose's rules.
-#   --no-deps     the server is already up
-#   --pull never  the image was built by `up`; do not build it again here
-#   -T            no TTY, so the listing is plain text
 # Only lines in `mc ls` form ("[date] size class bucket/key") are kept: any
 # other stdout (build or pull progress) counted as objects otherwise.
-# shellcheck disable=SC2016  # expanded by the container's shell, from the service's environment
-raw_listing=$("${COMPOSE[@]}" run --rm --no-deps --pull never -T --entrypoint /bin/sh minio-init -c \
-  'mc alias set local http://minio:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null 2>&1; mc ls --recursive local' 2>/tmp/vtop-smoke-mc.err || true)
+raw_listing=$(list_store 2>/tmp/vtop-smoke-mc.err || true)
 listing=$(grep '^\[' <<<"$raw_listing" || true)
 # An mc run that never ran is not an empty bucket (#507). Swallowing this
 # one turned a pull failure into "no data objects in MinIO" — the listing came
@@ -234,8 +429,7 @@ info "5/6  Asserting Kafka offsets advanced (only happens post-verify)"
 # ---------------------------------------------------------------------------
 # Lag reaching 0 is the end-to-end proof: VTOP commits offsets ONLY after
 # VERIFIED, so a drained consumer group means the whole verified path worked.
-groups=$("${COMPOSE[@]}" exec -T kafka /opt/kafka/bin/kafka-consumer-groups.sh \
-  --bootstrap-server localhost:9092 --describe --group vtop-engine 2>/dev/null || true)
+groups=$(consumer_group 2>/dev/null || true)
 if grep -qE '^vtop-engine' <<<"$groups"; then
   # `|| true`: with pipefail, a grep that matches nothing (all partitions at 0
   # lag can render as "-") fails the pipe and set -e aborts mid-assertion.
@@ -252,8 +446,7 @@ info "6/6  Asserting the engine's own metrics agree"
 # ---------------------------------------------------------------------------
 # The engine measures itself; if its metrics disagree with the logs, one of them
 # is lying. Most importantly this re-checks the invariant from a second angle.
-metrics=$(docker run --rm --network "$NET" curlimages/curl:latest -s \
-  http://vtop-engine:9090/metrics 2>/dev/null || true)
+metrics=$(engine_metrics 2>/dev/null || true)
 if grep -q '^vtop_' <<<"$metrics"; then
   pass "engine serves /metrics"
   # awk alone, no grep pipeline: with `set -o pipefail` a grep that matches
@@ -276,10 +469,10 @@ else
 fi
 
 # A panic is NEVER acceptable.
-panics=$("${COMPOSE[@]}" logs vtop-engine 2>&1 | grep -c 'panicked' || true)
+panics=$(engine_log | grep -c 'panicked' || true)
 if [ "${panics:-0}" -eq 0 ]; then pass "no panics"; else
   fail "$panics panic(s) in the engine log"
-  "${COMPOSE[@]}" logs vtop-engine 2>&1 | grep 'panicked' | head -3
+  engine_log | grep 'panicked' | head -3
 fi
 
 # Errors are filtered, NOT ignored. A brand-new broker creates __consumer_offsets
@@ -288,7 +481,7 @@ fi
 # topic still committed with lag 0 above. That transient is expected and
 # self-healing. ANY OTHER error is not, and still fails this test - the point is
 # to be precise, not lenient.
-other_errors=$("${COMPOSE[@]}" logs vtop-engine 2>&1 \
+other_errors=$(engine_log \
   | sed 's/\x1b\[[0-9;]*m//g' \
   | grep -E '\bERROR\b' \
   | grep -vc 'NotCoordinator' || true)
@@ -296,7 +489,7 @@ if [ "${other_errors:-0}" -eq 0 ]; then
   pass "no unexpected errors (transient NotCoordinator on a fresh broker is expected)"
 else
   fail "$other_errors unexpected error line(s) in the engine log"
-  "${COMPOSE[@]}" logs vtop-engine 2>&1 | sed 's/\x1b\[[0-9;]*m//g' \
+  engine_log | sed 's/\x1b\[[0-9;]*m//g' \
     | grep -E '\bERROR\b' | grep -v 'NotCoordinator' | head -5
 fi
 
@@ -310,5 +503,5 @@ printf '\033[31mE2E SMOKE FAILED\033[0m — %d assertion(s)\n' "$FAILED"
 # Dump logs HERE, before the exit trap tears the stack down - otherwise the
 # CI "logs on failure" step finds no container. This is the real diagnostic.
 echo "--- engine log (tail) ---"
-"${COMPOSE[@]}" logs --tail=60 vtop-engine 2>&1 || true
+engine_log --tail=60 || true
 exit 1

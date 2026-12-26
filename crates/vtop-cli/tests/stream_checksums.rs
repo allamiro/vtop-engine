@@ -1,4 +1,9 @@
 //! Per-stream algorithms survive restart and coexist in one archive (#669).
+
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -278,7 +283,7 @@ fn validate_rejects_stream_none_under_strong_floor_and_warns_under_opt_out() {
         // the old reader, hiding precisely the compatibility bug under test.
         let stream = &streams.streams[0];
         std::fs::write(dir.path().join("streams.yaml"), format!("streams:\n  - source_name: {}\n    source_type: file\n    format: raw\n    checksum:\n      algorithm: none\n", stream.source_name)).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+        let out = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
             .args(["--json", "validate", "--config"])
             .arg(path)
             .output()
@@ -365,7 +370,7 @@ fn startup_reports_each_streams_resolved_algorithm_and_method() {
         serde_yaml::to_string(&streams).unwrap(),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    let out = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(["--log-level", "info", "replay", "--config"])
         .arg(path)
         .env_remove("RUST_LOG")
@@ -426,7 +431,7 @@ fn effective_output_resolves_stream_algorithm_and_origin_with_shared_helper() {
         serde_yaml::to_string(&streams).unwrap(),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    let out = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(["--json", "validate", "--print-effective", "--config"])
         .arg(path)
         .output()
@@ -473,7 +478,7 @@ fn global_none_warning_accounts_for_streams_that_override_it() {
         serde_yaml::to_string(&streams).unwrap(),
     )
     .unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    let out = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(["--json", "validate", "--config"])
         .arg(path)
         .output()

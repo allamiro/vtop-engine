@@ -25,6 +25,10 @@
 //! `pg_dump` writes settings an older server rejects. Without
 //! `VTOP_TEST_POSTGRES` the tests skip. Build with `--features postgres`.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -369,7 +373,7 @@ upload:
 /// `vtopctl migrate` as an operator runs it, with the state store's URL in
 /// the variable the config names.
 fn vtopctl_migrate(config: &Path, url: &str) {
-    let out = Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    let out = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(["migrate", "--config", config.to_str().unwrap()])
         .env("VTOP_STATE_STORE", url)
         .env_remove("VTOP_AUDIT_LOG")
@@ -638,7 +642,7 @@ fn clear_the_migrations_audit_rows(pg: &Pg, owner: &str) {
 async fn after_the_restore(config: &Path, owner: &str, runtime: &str) {
     vtopctl_migrate(config, owner);
     // The migration's records follow the restored ones, and the chain holds.
-    let out = Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    let out = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(["audit", "verify", "--config", config.to_str().unwrap()])
         .env("VTOP_STATE_STORE", owner)
         .output()

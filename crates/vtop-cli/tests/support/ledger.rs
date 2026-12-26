@@ -2,6 +2,10 @@
 //! tests of the commands that read a whole ledger.
 #![allow(dead_code)] // Each test binary uses a part.
 
+#[path = "../../../../tests/tested_binary.rs"]
+mod tested_binary;
+pub use tested_binary::tested_binary;
+
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -180,7 +184,7 @@ upload:
 
     /// [`Self::command`] with the config file a test has changed.
     pub fn command_with_config_as_it_is(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+        let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
         command
             .args(args)
             .arg("--config")

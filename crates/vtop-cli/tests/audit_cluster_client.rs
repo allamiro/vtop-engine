@@ -3,6 +3,10 @@
 //! asked, for what, and what came back, under the request id the metadata
 //! nodes record the same command by.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use async_trait::async_trait;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -87,7 +91,7 @@ async fn serve(refuse: bool, dir: &Path) -> (std::path::PathBuf, tokio::task::Jo
 async fn vtopctl(args: Vec<String>, audit_log: &Path) -> Output {
     let audit_log = audit_log.to_owned();
     tokio::task::spawn_blocking(move || {
-        Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+        Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
             .args(&args)
             .env("VTOP_AUDIT_LOG", &audit_log)
             .env_remove("RUST_LOG")
