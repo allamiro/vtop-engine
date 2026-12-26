@@ -1856,6 +1856,31 @@ async fn a_start_counts_what_is_missing_besides_the_ranges_it_names() {
     }
 }
 
+/// A file whose only batch waits for the object store is named with what it held
+/// above that, and is not taken for archived up to there: under a listed name it
+/// is read from its start.
+#[tokio::test]
+async fn a_file_of_a_batch_that_waits_is_named_and_not_resumed() {
+    for (mode, whole) in MODES {
+        let mut run = Run::new(whole, &["app.log"]);
+        let at = run.at("app.log");
+        std::fs::write(&at, "one\n").unwrap();
+        let row = one_batch(&mut run).await;
+        append(&at, "two\n");
+        std::fs::rename(&at, run.at("app.log.1")).unwrap();
+        std::fs::write(&at, "fresh\n").unwrap();
+        restarted(&mut run, whole, &["app.log"], &[]);
+        run.fs
+            .range_waits(&read_at(&row, 0, 4), &read_at(&row, 4, 4));
+        let (events, _guard) = Events::capture();
+        run.fs.report_left_behind();
+        let named = events.levels("4 bytes of ");
+        assert_eq!(named, [tracing::Level::WARN], "{mode}");
+        assert_eq!(run.fs.take_left_behind(), 1, "{mode}");
+        assert!(run.fs.departed.is_empty(), "{mode}: taken for archived");
+    }
+}
+
 /// `marker`, at `byte` of its file when that was `len` bytes long.
 fn read_at(marker: &ProgressMarker, byte: u64, len: u64) -> ProgressMarker {
     let mut marker = marker.clone();

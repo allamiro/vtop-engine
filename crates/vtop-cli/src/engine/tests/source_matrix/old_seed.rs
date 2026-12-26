@@ -29,9 +29,17 @@ enum Before {
     Shorter,
 }
 
-/// An engine that was killed with the lines of `lower` under way, or failed,
-/// and those of `upper` VERIFIED. The store works again.
-async fn killed(source: Source, tag: &str, before: Before, failed: bool, delete: bool) -> Rig {
+/// What became of the first range of the file that is there now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lower {
+    UnderWay,
+    Failed,
+    Verified,
+}
+
+/// An engine that was killed with the lines of `lower` as [`Lower`] says, and
+/// those of `upper` VERIFIED. The store works again.
+async fn killed(source: Source, tag: &str, before: Before, lower: Lower, delete: bool) -> Rig {
     let mut rig = Rig::new(source, tag, &[APP], |cfg| {
         cfg.batching.max_records = 2;
         if let Some(file) = cfg.sources.file.as_mut().filter(|_| delete) {
@@ -74,7 +82,16 @@ async fn killed(source: Source, tag: &str, before: Before, failed: bool, delete:
         rows.iter().any(is_verified) && rows.iter().any(is_lower)
     })
     .await;
-    if failed {
+    if lower == Lower::Verified {
+        gate.add_permits(1_000_000);
+        // No pass after that: it would commit them.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let is_done = |row: &BatchRecord| is_lower(row) && row.state == BatchState::Verified;
+        while !rig.rows().await.iter().any(is_done) {
+            assert!(Instant::now() < deadline, "the lower range is not verified");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    } else if lower == Lower::Failed {
         for _ in 0..200 {
             rig.store.refuse_once(&format!("-b{start}-"));
         }
@@ -160,22 +177,22 @@ fn holes(rows: &[BatchRecord]) -> Vec<(u64, u64)> {
 /// what is said of it.
 async fn is_read_as_if_nothing_was_there(source: Source, before: Before, delete: bool) {
     let mut wrong = Vec::new();
-    for failed in [false, true] {
+    for lower in [Lower::UnderWay, Lower::Failed] {
         let mut left = Vec::new();
         for was in [Before::Nothing, before] {
-            let case = format!("{source:?}, before it {was:?}, failed {failed}, delete {delete}");
-            let tag = format!("old-seed-{before:?}-{was:?}-{failed}-{delete}");
-            let mut rig = killed(source, &tag, was, failed, delete).await;
+            let case = format!("{source:?}, before it {was:?}, {lower:?}, delete {delete}");
+            let tag = format!("old-seed-{before:?}-{was:?}-{lower:?}-{delete}");
+            let mut rig = killed(source, &tag, was, lower, delete).await;
             assert!(rig.path(APP).exists(), "{case}: it has open ranges");
             left.push(two_starts(&mut rig, &case).await);
             assert_eq!(rig.path(APP).exists(), !delete, "{case}: it is archived");
         }
-        eprintln!("LEFT {source:?}, {before:?}, failed {failed}, delete {delete}: {left:?}");
+        eprintln!("LEFT {source:?}, {before:?}, {lower:?}, delete {delete}: {left:?}");
         let is_quiet = left
             .iter()
             .all(|l| (l.refused, l.named, l.open) == (0, 0, 0));
         if left[0] != left[1] || !(is_quiet || delete) {
-            wrong.push((failed, left));
+            wrong.push((lower, left));
         }
     }
     assert!(wrong.is_empty(), "{source:?}, {before:?}: {wrong:?}");
@@ -218,5 +235,112 @@ starts! {
 async fn a_file_is_not_deleted_before_its_first_range_is_archived() {
     for source in [Source::File, Source::WholeFile] {
         is_read_as_if_nothing_was_there(source, Before::Renamed, true).await;
+    }
+}
+
+/// The same, and the object store cannot be read at the start: the VERIFIED
+/// batches wait for it, and what is below them is handed back meanwhile. Nothing
+/// is lost or called lost for what was at the path before, also when the file is
+/// gone by then.
+///
+/// Whole files are cut anew when they are read again, so the range that was handed
+/// back is archived together with the VERIFIED ones above it, and those once more
+/// from their own objects. The position stays above them, and nothing that follows
+/// is read again.
+async fn is_read_while_the_store_is_silent(source: Source) {
+    let cases = [
+        (Lower::UnderWay, false),
+        (Lower::Failed, false),
+        (Lower::Verified, false),
+        (Lower::Verified, true),
+    ];
+    let befores = [
+        Before::Nothing,
+        Before::Renamed,
+        Before::RenamedAndShorter,
+        Before::Longer,
+        Before::Shorter,
+    ];
+    let mut wrong = Vec::new();
+    for (lower, is_gone) in cases {
+        for was in befores {
+            if is_gone && matches!(was, Before::RenamedAndShorter | Before::Shorter) {
+                // Its last lines would be gone before they were read.
+                continue;
+            }
+            let case = format!("{source:?}, before it {was:?}, {lower:?}, gone {is_gone}");
+            let tag = format!("old-seed-silent-{was:?}-{lower:?}-{is_gone}");
+            let mut rig = Box::pin(killed(source, &tag, was, lower, false)).await;
+            let waiting = |rows: &[BatchRecord]| {
+                let is_waiting = |row: &&BatchRecord| row.state == BatchState::Verified;
+                rows.iter().filter(is_waiting).count()
+            };
+            let before = waiting_rows(&mut rig, is_gone).await;
+            let rows = rig.rows().await;
+            assert_eq!(waiting(&rows), before, "{case}: {rows:#?}");
+            assert_eq!(before, if lower == Lower::Verified { 2 } else { 1 });
+            rig.store.speak();
+            // One read of a whole file is one record, and only a forced pass
+            // seals it.
+            rig.settle().await;
+            Box::pin(rig.ask_until_archived()).await;
+            rig.settle().await;
+            let heard = rig.heard();
+            assert!(!heard.names_a_loss(), "{case}: {heard:?}");
+            assert_eq!(rig.refused(), 0, "{case}");
+            rig.stop();
+            let after = Box::pin(two_starts(&mut rig, &case)).await;
+            eprintln!("LEFT {case}: {after:?}");
+            let twice = [("lower", lower == Lower::Verified), ("upper", true)];
+            let is_cut_anew = source == Source::WholeFile && !is_gone;
+            let twice = twice
+                .iter()
+                .filter(|(_, is_twice)| is_cut_anew && *is_twice);
+            let expected = Left {
+                twice: twice.map(|(group, _)| group.to_string()).collect(),
+                ..Left::default()
+            };
+            if after != expected {
+                wrong.push((lower, is_gone, was, after));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{source:?}: {wrong:#?}");
+}
+
+/// Start an engine that cannot read the store, let it try for some passes, and
+/// say how many VERIFIED batches there were before.
+async fn waiting_rows(rig: &mut Rig, is_gone: bool) -> usize {
+    rig.store.silence(Silence::Forbidden, "");
+    if is_gone {
+        std::fs::remove_file(rig.path(APP)).unwrap();
+    }
+    let engine = rig.new_engine().await;
+    let rows = engine.store.list_batches().await.unwrap();
+    let verified = rows.iter().filter(|row| row.state == BatchState::Verified);
+    let count = verified.count();
+    rig.recover(engine).await;
+    for _ in 0..3 {
+        let _ = rig.pass(true).await;
+    }
+    count
+}
+
+mod the_store_cannot_be_read {
+    use super::*;
+
+    #[tokio::test]
+    async fn file() {
+        is_read_while_the_store_is_silent(Source::File).await;
+    }
+
+    #[tokio::test]
+    async fn whole_file() {
+        is_read_while_the_store_is_silent(Source::WholeFile).await;
+    }
+
+    #[tokio::test]
+    async fn spool() {
+        is_read_while_the_store_is_silent(Source::SyslogSpool).await;
     }
 }
