@@ -217,15 +217,11 @@ run_client() {
   delivered_at_kill="$(delivered_count)"
   log "candidate $WINNER (the leader and the group's coordinator) SIGKILLed with $delivered_at_kill records delivered and offset $committed_before committed"
 
-  local new_holder new_epoch new_leader
-  read -r new_holder new_epoch <<<"$(await_lease_holder_changed "$(lease_readers_without "$WINNER")" "$HOLDER" \
-    $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))"
-  new_leader="$(candidate_by_uuid "$new_holder")"
-  [[ "$new_epoch" -gt "$EPOCH" ]] || fail "a new hold must mint a newer epoch: old $EPOCH, new $new_epoch"
-  await_log_line "$(candidate_log "$new_leader")" \
-    "kafka gateway for range .* is now serving at epoch $new_epoch" \
+  await_failover_leader "$WINNER" "$EPOCH" "$(lease_readers_without "$WINNER")"
+  await_log_line "$(candidate_log "$NEW_LEADER")" \
+    "kafka gateway for range .* is now serving at epoch $NEW_EPOCH" \
     "the promoted candidate's gateway must say it is serving, at the new epoch"
-  log "candidate $new_leader took the range (and the group) at epoch $new_epoch"
+  log "candidate $NEW_LEADER took the range (and the group) at epoch $NEW_EPOCH"
 
   # --- the producer finishes ----------------------------------------------------
   local finish_deadline=$((SECONDS + FAILOVER_LIMIT_SECONDS + RECORDS * 3 / 100 + PROGRESS_TIMEOUT_SECONDS))
@@ -244,7 +240,7 @@ run_client() {
     || fail "the producer exited $producer_exit with $(acked_count) of $RECORDS acknowledged: $(tail -3 "$acks")"
   local watermark
   watermark="$("$KCAT" -Q -b "$KAFKA_BOOTSTRAP" -t "$TOPIC:0:-1" 2>/dev/null | awk '{ print $NF }')"
-  require_integer_in_range "the high watermark" "$watermark" "$RECORDS" $((RECORDS + new_epoch))
+  require_integer_in_range "the high watermark" "$watermark" "$RECORDS" $((RECORDS + NEW_EPOCH))
 
   # --- the same consumer delivers the last record ------------------------------
   deadline=$((SECONDS + FAILOVER_LIMIT_SECONDS + PROGRESS_TIMEOUT_SECONDS))
