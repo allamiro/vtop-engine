@@ -792,7 +792,7 @@ What follows from that, in the engine:
   position can be past such a range, and at the end of the file. The delete waits
   until the range is archived, and at a start until its ledger rows are judged. If
   the range was given up, the file stays for good, is counted as `not_archived`,
-  and a WARN names it: what is left of the range is in that file only.
+  and a WARN names it: what is left of the range can be in that file only.
 
 Limits, stated plainly:
 
@@ -939,6 +939,60 @@ Limits, stated plainly:
     stops before the window becomes a ledger row. Resuming at the read
     position would skip it in that last case: a restart seeds the new path
     from its own rows, which would start above the window.
+  - **A new file with the inode of a deleted one is not a renamed file.** A
+    filesystem gives the inode number of a deleted file to the next new one. If
+    that starts with all the old one held, such as a header, it has the same
+    inode and the same pages. Up to v0.12.x it was therefore resumed at the end
+    of the old one, and no row under its own path covered the bytes before that.
+    So both recognitions above also compare three times: when the file was made
+    (its birth time), its ctime now, and the ctime it had when the archived bytes
+    were read, which the row and the cursor hold. The file that was read was made
+    no later than that ctime, and no rename or write moves its ctime back; a new
+    one was made after the old one was deleted, which is later. All three are of
+    the filesystem's own clock. When they do not fit, the file is read from byte 0
+    and an INFO line says so
+    (`nothing shows that it is that file renamed and not a new one`).
+
+    A new file can also be at the old path. The position is the path's own there,
+    and bytes that are the same are archived under its name already. So it is not
+    asked whether the file can be the old one, but whether it is surely another.
+    First the times: made after the ctime of the last read, and changed no earlier
+    than it was made. The old file itself can look like that. It was made while the
+    clock was ahead, read after that was set back, and changed once the clock had
+    passed that time again; and on overlayfs a file of a lower layer is given another
+    birth time by the first write to it. So where the times say "new", every byte
+    below the position is compared with the digest of what was read. If they are the
+    same, the file is read on. If not, it is read from byte 0, with the WARN `file
+    replaced at the same inode (made at ...)`. The digest is not known after a start
+    from a row written before v0.12.0, after a start that also committed a verified
+    batch above that row, once a failed range above byte 0 was read a second time,
+    and for a file that was renamed while the engine ran. There the first page can
+    stand for it: if it reaches as far as the position, as it does in every file of
+    up to 4 KiB, it holds every byte that was read, and is compared instead. In a
+    longer file the times alone decide, and the old file is read again from byte 0,
+    once, and archived twice.
+    While a descriptor is held on the old file its inode is not free, and nothing is
+    asked. A file whose size and mtime are those of the last read is not opened, so
+    not asked about either.
+
+    The comparison reads the file up to the position, in blocks of 1 MiB. An INFO
+    line says so (`are compared with what was read`). Sources are read in turn, so
+    no other file and no other source is read or committed meanwhile: about 10
+    minutes for 100 GB from a disk that gives 170 MB/s. The answer is remembered, so
+    a pass does not ask again. A question about another end, such as that of a failed
+    range, reads on from the highest end below it that was asked about before; with
+    none, from byte 0. All of it is forgotten at a stop.
+
+    NFS, some FUSE mounts and ext4 with 128-byte inodes give no birth time, and
+    rows written before v0.10.0 have no ctime. There only a full first page counts:
+    a renamed file that had less than 4 KiB when it was read is read again from
+    byte 0. A longer one is resumed as before, so a new file with the
+    same inode, the same first 4 KiB and the same 4 KiB below the old end is still
+    taken for it. On a filesystem with birth times that takes a clock that was
+    set back: the new file must be made while the clock shows a time no later
+    than the ctime that the last read of the old one saw, and be changed after
+    the clock has passed that ctime. A file that was really renamed after the
+    clock was set back is read again from byte 0, however large it is.
   - **While the engine was stopped, by `copytruncate` (#748).** The copy
     (`app.log.1`) is a new inode holding a byte copy of the old content, and
     the original (`app.log`) keeps its inode but is truncated. The inode does
@@ -1083,7 +1137,10 @@ Limits, stated plainly:
     was seen to be; a copy two or more rows could be of; a copy that changed
     while it was hashed (still being written); a plain copy whose original
     still holds the archived bytes, which is a source of its own, as an alias
-    is; a copy of an earlier content that was written to after the original's
+    is; a renamed file that had less than 4 KiB when it was read, where its birth
+    time or the ctime of that read is not known, and any renamed file whose ctime
+    is now earlier than it was at that read, after the clock was set back; a copy
+    of an earlier content that was written to after the original's
     next content was first archived, or whose row another file with the same
     bytes was resumed by, or, with more than 64 new files, whose row was read
     when the file was shorter than 4 KiB, or, with more than 8,192 rows that
@@ -1122,7 +1179,10 @@ Limits, stated plainly:
   file under one page whose new content repeats all of the old - and a
   change confined to the bytes BETWEEN the two pages, which only a full
   re-hash of everything below the position would see. Those look like a
-  continuation.
+  continuation. This is about a file at the path it was read at, so the bytes
+  that match are archived under its name. At another path, where they would not
+  be, the times of the file are compared as well
+  ([above](#72-rotation-and-truncation-of-file-and-spool-sources)).
 - Late commits are judged against the file as it is NOW (another inode, an
   end beyond its length, other first bytes, or other bytes below the range's
   end than the batch read). The in-process generation record still orders
@@ -1180,7 +1240,24 @@ the range was read from: the inode the marker recorded, the first page its
 fingerprint covers (#578), the page that ends where the marker's position is
 when it recorded one (its tail fingerprint, #620 - so a rotated file rewritten
 in place below an unchanged first page is not taken for the range's), and no
-shorter than when the range was read. The descriptor is proven again before
+shorter than when the range was read. The file must also not have been made
+after the range was read, as far as the filesystem says when it was made and the
+marker has the ctime of that read. If it was, every byte below the end of the range
+is compared with the digest that its row has, once, as in
+[section 7.2](#72-rotation-and-truncation-of-file-and-spool-sources). If they are
+the same, it is the range's file, whose clock was set back, and the range is read
+from it. A row written before v0.12.0 has no digest, and neither has that of a range
+that was itself read again: there a page that begins at byte 0 and reaches to the end
+of the range is compared instead. If the bytes are others, or if there is neither, it
+is a new file with the inode of a deleted one, and
+the range is reported as missing: its ERROR line and its count
+are those of a file that is gone. The same holds for the search described in §13.
+A descriptor that was held when the range was read, and still is, is on the range's
+file whatever the times say; one that was opened later is asked about like any
+other file.
+Where one of the times is not known, the pages decide, as before: to give the
+range up on a doubt would lose it. The
+descriptor is proven again before
 every re-read, against the same first page, the page below where it was last
 read, and the longest the file has been seen to be: a rotated file truncated above
 its first page keeps its fingerprint, and reading on would archive a
@@ -1347,9 +1424,13 @@ What it does not reach:
   them is not archived. One WARN for each pass says how many files that was.
 - **A new file with the old one's inode, at the same path.** A deleted file's inode
   number can go to the next file created. If that is the new file at the path, it
-  is taken for the same file, truncated or rewritten: it is read from its start,
-  and nothing says that bytes of the old one were not read. At any other path the
-  pages tell the two files apart.
+  is taken for the same file, truncated, rewritten or replaced: it is read from its
+  start, and nothing says that bytes of the old one were not read. At any other path
+  the pages, and the time the file was made, tell the two files apart: such a file is
+  read from its start, and what is missing of the old one is said. Where one of
+  the times is not known, the pages alone decide what is said. If the new file
+  then starts with all that was read of the old one, no WARN says what was missing of
+  that, and at the old path it is read on from where the old one ended.
 - **`copytruncate`.** The unread bytes are only in the copy.
 - **A stop, or a crash.** A descriptor does not outlive the process, and an
   orderly stop does not finish a long read first. A range the ledger has a row
@@ -1791,14 +1872,14 @@ On startup, the `replay` module inspects `vtop-state` and maps each incomplete b
 
    **A range the source has committed past is retired, not handed back (#567).** Before the rewind is planned, recovery asks the row's adapter for the committed point of the row's unit (`SourceAdapter::committed_through`). At startup that is the ledger's newest committed row for the unit, newest by `(created_at, batch_id)` as in both stores and in pruning, the same row the restart cursor is seeded from, which retention never prunes. For Kafka it is the ledger frontier the adapter trusts (#614): the highest committed end offset of the partition and group among the rows of the topic's current id, not the end of the newest-created row, because recovery can commit a window created earlier above one created later (a damaged range re-read as a new row while the window above it is held), and retention keeps that highest-ending row. The id is the broker's UUID for the topic, recorded in the progress marker: a topic deleted and created again numbers its offsets from zero under a new id, so its rows are never ranked against the old topic's, and a partition whose rows are all of another id is not resumed from them. A row written before the id was recorded keeps the older rule (the newest row), and is never ranked against a row of a known id. For files and spools it is the cursor's committed byte, answered only when the row's marker is PROVEN to be the cursor's file: the same inode (a legacy marker without one is never retired), and the same content - both fingerprints matching the first bytes of the file now at the path, equal ones too, since equal fingerprints say only that the marker and the cursor read the same content, not that the file still holds it - and, for a marker with a tail fingerprint, the same bytes below its end, and for a cursor with one, the same bytes below its position; and the file no shorter than any length or position either recorded. This is one test (`continuity::proves`), shared with the choice of the restart seed and the re-read of a rotated file (#621, section 7.2). Anything less keeps the replay path, because `SUPERSEDED` is terminal. If that point is at or past the end of the row's range, the rewind would land there and read nothing again. So the row moves to `SUPERSEDED` (from `FAILED` or `REPLAY_REQUIRED`; an in-flight row is written `FAILED` first), it is counted in the summary as superseded, not as a replay, and no rewind is planned for it. `SUPERSEDED` is terminal. Neither the claim nor the incomplete listing returns it, so later restarts never touch it, and retention deletes it with committed history, digesting it first. If a write fails, nothing is rewound: a row that was `FAILED` or `REPLAY_REQUIRED` stays as it was, and an in-flight row whose `FAILED` write landed but whose `SUPERSEDED` write did not is left `FAILED`. Nothing below the committed point would be read anyway, and the next recovery decides again. A row whose range spans two files, or whose adapter cannot say, keeps the replay path. Before this, every such row was claimed at every restart, written `FAILED` and `REPLAY_REQUIRED` again, counted in `replay_required_total`, and given a no-op rewind, and retention never removed it.
 
-   **For a file or a spool, the position is not enough.** A range whose file could not be opened when its batch failed is left behind while ranges above it are committed. So a row the source has committed past is retired only when committed batches, or `VERIFIED` ones that this start commits, hold the whole range. Such a batch counts only if its row was written after the failed one's, and if the file still proves what that row recorded (inode, first page, the page below its end), so that a row from before a truncation does not stand for new content (`StateStore::committed_over`). When the file is gone or is another one by then, the rows alone can show it: one of the same inode, written later, with the same range and the same page below its end or the same object digest, but not with another first page, or several that hold the range with the same first page. If the source is not past the range and the file is there, a rewind reads on to its end; if the file cannot be opened, the row stays for the next start, with a WARN. A row whose markers name no first page is retired by the position, as before. A file that a start recognised under a new name, renamed or copied, is archived below the byte it resumes at, under its earlier name. A failed row of the new name counts those bytes as archived. If the row also has bytes above that one, this start leaves it `FAILED`, and the engine sets it to `SUPERSEDED` itself, as soon as those bytes are archived: the next start would find a committed row of the new name, no longer look for the earlier one, and archive the first bytes again. If the engine stops before anything of the file is committed, the next start does all of this again. If it is killed between that commit and the write of the row, the next start archives the first bytes a second time, and the start after that closes the row. Until it is closed, a `FAILED` row counts as a `REPLAY_REQUIRED` one does for a start, retention and the coverage audit. Kafka keeps the rule above: a partition is handed back by setting a number, which nothing refuses.
+   **For a file or a spool, the position is not enough.** A range whose file could not be opened when its batch failed is left behind while ranges above it are committed. So a row the source has committed past is retired only when committed batches, or `VERIFIED` ones that this start commits, hold the whole range. Such a batch counts only if its row was written after the failed one's, and if the file still proves what that row recorded (inode, first page, the page below its end), so that a row from before a truncation does not stand for new content (`StateStore::committed_over`). When the file is gone or is another one by then, the rows alone can show it: one of the same inode, written later, with the same range and the same page below its end or the same object digest, but not with another first page, or several that hold the range with the same first page. Where both rows have the digest of every byte below the end of the range, that has to be the same too: a new file with the inode of a deleted one can have both its pages. If the source is not past the range and the file is there, a rewind reads on to its end; if the file cannot be opened, the row stays for the next start, with a WARN. A row whose markers name no first page is retired by the position, as before. A file that a start recognised under a new name, renamed or copied, is archived below the byte it resumes at, under its earlier name. A failed row of the new name counts those bytes as archived. If the row also has bytes above that one, this start leaves it `FAILED`, and the engine sets it to `SUPERSEDED` itself, as soon as those bytes are archived: the next start would find a committed row of the new name, no longer look for the earlier one, and archive the first bytes again. If the engine stops before anything of the file is committed, the next start does all of this again. If it is killed between that commit and the write of the row, the next start archives the first bytes a second time, and the start after that closes the row. Until it is closed, a `FAILED` row counts as a `REPLAY_REQUIRED` one does for a start, retention and the coverage audit. Kafka keeps the rule above: a partition is handed back by setting a number, which nothing refuses.
 
-   **A failed range that is owed.** What the archive does not hold of such a range is *owed* (`crates/vtop-cli/src/engine/owed.rs`). So is a range whose hand-back is refused while the engine runs, or at a start, because the file cannot be opened or read (its mode or its directory's, no descriptor left, a mount that is away). One WARN names the range and the reason. The engine tries again after a second, then after longer pauses, at least once a minute, and every start does. After five minutes the range is also counted in `vtop_source_replay_refused_total`, with an ERROR, and the tries go on. Ranges above it are archived meanwhile. A re-read that fails after its hand-back was accepted is owed in the same way. The range keeps the time of its first failed read until a commit covers it, so one that is handed back and fails each time (a bad sector) is counted once, after five minutes, and the file now at the path is read in the pauses between. The same count comes while the source itself tries a renamed file again, which it does for up to an hour. When a re-read fails, `process-once` makes one more pass for the file now at the path, and one more for each other renamed file of the path whose re-read fails. The flush at a stop tries nothing that is owed: the next start does. `process-once` goes on with it until none was archived for a minute, and then says how many are left. Each attempt to archive a range leaves a row of its own. The range is owed, named and counted once, and one start closes all of its rows. If a range that was counted is given up after all, because its file was removed or replaced, one more ERROR says so (`is given up now`), and it is not counted again. A range whose batch has no ledger row (the write failed) is owed in memory only, and its WARN says so. When the engine stops, an ERROR names each such range that the next start will not read on from, and it is counted if it was not yet. When the file can be read again and is proven to be the one:
+   **A failed range that is owed.** What the archive does not hold of such a range is *owed* (`crates/vtop-cli/src/engine/owed.rs`). So is a range whose hand-back is refused while the engine runs, or at a start, because the file cannot be opened or read (its mode or its directory's, no descriptor left, a mount that is away). While the engine runs, so is a range of a file whose times say that it is a new one ([section 7.2](#72-rotation-and-truncation-of-file-and-spool-sources)): the marker it is handed back by has no digest, so if the file was longer than its first page the first hand-back is refused, the search for the file compares its bytes, and one of the next tries archives the range. One WARN names the range and the reason. The engine tries again after a second, then after longer pauses, at least once a minute, and every start does. After five minutes the range is also counted in `vtop_source_replay_refused_total`, with an ERROR, and the tries go on. Ranges above it are archived meanwhile. A re-read that fails after its hand-back was accepted is owed in the same way. The range keeps the time of its first failed read until a commit covers it, so one that is handed back and fails each time (a bad sector) is counted once, after five minutes, and the file now at the path is read in the pauses between. The same count comes while the source itself tries a renamed file again, which it does for up to an hour. When a re-read fails, `process-once` makes one more pass for the file now at the path, and one more for each other renamed file of the path whose re-read fails. The flush at a stop tries nothing that is owed: the next start does. `process-once` goes on with it until none was archived for a minute, and then says how many are left. Each attempt to archive a range leaves a row of its own. The range is owed, named and counted once, and one start closes all of its rows. If a range that was counted is given up after all, because its file was removed or replaced, one more ERROR says so (`is given up now`), and it is not counted again. A range whose batch has no ledger row (the write failed) is owed in memory only, and its WARN says so. When the engine stops, an ERROR names each such range that the next start will not read on from, and it is counted if it was not yet. When the file can be read again and is proven to be the one:
 
    - what is missing above the newest committed range is handed back as any failed range is;
    - what is missing below it is read through the proven descriptor and archived as a batch of its own, through every state of the state machine. The position of the source does not move, in the adapter or in the ledger. The new row would be the newest of its file, from which a restart resumes, so it also carries the marker the file really resumes from (`resume` in `progress_end_json`, in the ledger only). A later such row carries the same marker on. If the batch limits were lowered since, this can take many batches. The pass reads nothing else meanwhile. For a file it therefore stops after five seconds, when one of the batches is committed, and a later pass, a second or more after it, goes on with the rest; the engine keeps the file open until then (at most 16 files, a range of one more is archived in one pass), so a file that is renamed or removed in between is still read to the end of the range. A range of a spool is archived in one pass, however many batches it takes, because a restart resumes a spool from the newest row of its path, and that row has to be of the spool that is there. A forced pass, as of `process-once`, goes on to the end as well.
 
-   A crash before the new batch is `VERIFIED` leaves its row for the next start, which judges the range again. A crash after that leaves a `VERIFIED` row that the next start commits, without a move of the position. The failed row stays open until the next start, as that of any range that was read again: that start finds the range archived and retires the row. If the file at the path is another one, or was cut or rewritten, the range is given up: named at ERROR and counted, at each start. A file that is gone from its path is counted at once and looked for during one more hour, because a mount that is away can leave an empty directory. Retention keeps the committed rows that overlap a failed row of the same file until that row is closed, because they are the proof.
+   A crash before the new batch is `VERIFIED` leaves its row for the next start, which judges the range again. A crash after that leaves a `VERIFIED` row that the next start commits, without a move of the position. The failed row stays open until the next start, as that of any range that was read again: that start finds the range archived and retires the row. If the file at the path is another one, or was cut or rewritten, or if its times say that it is new and nothing shows that it is the same one, the range is given up: named at ERROR and counted, at each start. A file that is gone from its path is counted at once and looked for during one more hour, because a mount that is away can leave an empty directory. Retention keeps the committed rows that overlap a failed row of the same file until that row is closed, because they are the proof.
 
    `SUPERSEDED` of a Kafka range, and of a row an earlier release retired, claims only that the source committed past the range. It does not claim that a committed range covers the range's records. The coverage audit (#560) still judges a `SUPERSEDED` range exactly as a `FAILED` one and names it in any hole.
 3. **A replay that produces the same bytes resolves to the object already stored (#626).** The object key, under the partition prefix (`vtop_core::batch::build_object_name`), is `vtop-<engine>-<source>-<range>[-i<inode>]-<digest>.<format>[.<compression>]` for a file or spool range and `vtop-<source>-<range>-<digest>.<format>[.<compression>]` for a Kafka range: the source name, the batch's whole range (`ProgressMarker::spanning`) and the first 32 hex digits of the object's checksum, plus, for a file or spool file, the engine name and the inode. A name is bounded so that every file name derived from it (the object, the manifest and the receipt, and the localfs staging copy) fits the 255 bytes a filesystem allows one path component: a name that fits in 200 bytes is exactly as above, and a longer one has its source token cut to its last 48 bytes (the file's own name) plus the first 16 hex digits of the SHA-256 of the full source path, so the same range of the same source still names the same key and two long paths that share a prefix do not meet. The batch id and the `source=` partition component follow the same rule (a component over 255 bytes becomes its first 200 bytes plus 16 hex digits of the SHA-256 of the component). Nothing reads the source path back out of a name: scrub, coverage and rebuild take it from the ledger row or the manifest. An object is shared only by attempts at one unit's range. A file or spool file is one host's unit, so two engines archiving byte-identical windows of their own files, or a new file at a path holding the old file's bytes, get separate objects. A Kafka topic-partition is one unit wherever it is read, so an engine that replays a range another engine sharing the ledger uploaded finds that object. The name does not carry the topic's ID: a topic deleted and recreated under the same name restarts its offsets at 0, and a new incarnation whose records are byte-identical at the same offsets would reuse the old incarnation's object, so a reader deduping by object URI would drop them. Only byte-identical records can do this, and the Kafka source reports a recreated topic as `recreated_or_truncated` in `vtop_kafka_partition_events_total` (#675); adding the topic ID to the name is left for later. Compression output is a function of the records and the level within one build (gzip writes no timestamp; a compression library upgrade may change the bytes and so the key, which costs one more object, nothing else), so the same range of the same source re-read with the same settings gives the same key. Before the put, the engine looks at that key:

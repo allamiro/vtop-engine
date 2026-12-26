@@ -482,12 +482,15 @@ async fn a_rotated_replay_at_start_does_not_report_the_old_file_as_lost() {
             run.fs.replay_from_marker(&start).await.unwrap();
             run.fs.raise_rotated_replay_floor(
                 &at,
-                &[ArchivedEnd {
-                    inode: Some(inode),
-                    end_byte: floor,
-                    content: ContentFingerprint::of(archived),
-                    tail: ContentFingerprint::of_tail(archived),
-                }],
+                &[(
+                    ArchivedEnd {
+                        inode: Some(inode),
+                        end_byte: floor,
+                        content: ContentFingerprint::of(archived),
+                        tail: ContentFingerprint::of_tail(archived),
+                    },
+                    None,
+                )],
             );
             if !already_archived {
                 assert_eq!(
@@ -1458,6 +1461,7 @@ fn restarted(run: &mut Run, whole: bool, patterns: &[&str], rows: &[&ProgressMar
             file_size,
             content_fingerprint,
             tail_fingerprint,
+            ctime,
             ..
         } = row
         else {
@@ -1471,6 +1475,8 @@ fn restarted(run: &mut Run, whole: bool, patterns: &[&str], rows: &[&ProgressMar
             content_fingerprint.clone(),
             tail_fingerprint.clone(),
         );
+        let ctime = ctime.as_deref().and_then(recorded_ctime);
+        run.fs.seed_ctime(path, ctime);
     }
 }
 
@@ -1932,7 +1938,7 @@ fn a_listed_file_on_another_filesystem_is_another_file() {
             len: 8,
         };
         let files = follow::Listed::from([(inode, vec![file])]);
-        FileSource::is_listed(&files, &at("app.log"), inode, pages, 8)
+        FileSource::is_listed(&files, &at("app.log"), inode, pages, None, 8)
     };
     assert!(listed("old.log", dev, &pages));
     assert!(!listed("other.log", dev + 1, &pages), "the same number");
@@ -1986,6 +1992,72 @@ async fn a_listed_file_given_the_inode_of_a_deleted_one_is_not_that_file() {
         let warned = events.levels("while no descriptor was kept on it");
         assert_eq!(warned, [tracing::Level::WARN], "{mode}");
         assert_eq!(run.fs.take_left_behind(), 1, "{mode}");
+    }
+}
+
+/// The new file starts with all that was read of the deleted one. Only the
+/// time it was made tells the two apart: what is missing of the old one is not
+/// looked for in the new one, whether a pattern matches that or not. Where the
+/// time of the last read is not known, the new one is taken for the old one.
+#[tokio::test]
+async fn a_file_made_after_the_last_read_is_not_searched_for_the_rest_of_that_one() {
+    for (mode, whole) in MODES {
+        for (name, in_new) in [("app2.log", 0), ("app2.old", 1)] {
+            for known in [true, false] {
+                for running in [true, false] {
+                    let case = format!("{mode}, {name}, known {known}, running {running}");
+                    let mut run = Run::new(whole, &["*.log"]);
+                    run.fs = run.fs.with_hold_limits(0, Duration::from_secs(3600));
+                    run.archived("app1.log", "one\n").await;
+                    let (at, new) = (run.at("app1.log"), run.at(name));
+                    let seen = run.fs.cursors[&at].seen.clone().unwrap();
+                    // Not in the same tick of the filesystem's clock.
+                    std::thread::sleep(Duration::from_millis(30));
+                    std::fs::write(&new, "one\nmore\n").unwrap();
+                    std::fs::write(run.at("next"), "fresh\n").unwrap();
+                    std::fs::rename(run.at("next"), &at).unwrap();
+                    if !running {
+                        let patterns = vec![run.at("*.log")];
+                        run.fs =
+                            FileSource::with_mode(patterns, TelemetryFormat::Raw, false, whole);
+                        let pages = seen.pages;
+                        run.fs.seed_committed_from(
+                            &at,
+                            4,
+                            seen.inode,
+                            Some(4),
+                            pages.content(),
+                            pages.tail().map(|tail| tail.fingerprint),
+                        );
+                    }
+                    // The number app1.log had goes to the new file.
+                    let cursor = run.fs.cursors.get_mut(&at).unwrap();
+                    let was = cursor.seen.as_mut().unwrap();
+                    was.inode = Some(inode_at(&new));
+                    was.ctime = seen.ctime.filter(|_| known);
+                    assert_eq!(was.ctime.is_some(), known, "{case}: the control");
+
+                    let (events, _guard) = Events::capture();
+                    if running {
+                        run.settle().await;
+                    } else {
+                        run.fs.report_left_behind();
+                    }
+                    let gone = if running {
+                        "no source pattern matches the name it has now"
+                    } else {
+                        "cannot be found"
+                    };
+                    let (gone, taken) = (events.levels(gone), events.levels("5 bytes of "));
+                    let warn = tracing::Level::WARN;
+                    let as_old = if known { 0 } else { in_new };
+                    assert_eq!(gone, vec![warn; usize::from(known)], "{case}");
+                    assert_eq!(taken, vec![warn; as_old], "{case}");
+                    let said = usize::from(known) + as_old;
+                    assert_eq!(run.fs.take_left_behind(), said, "{case}");
+                }
+            }
+        }
     }
 }
 

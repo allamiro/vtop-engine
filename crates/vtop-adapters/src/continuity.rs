@@ -19,6 +19,9 @@
 //!   length both agree with the old file. Its first bytes do not: a read
 //!   fingerprints the file's first page ([`ContentFingerprint`]) and the next
 //!   read checks it.
+//! - **A new file with the inode and both pages of the old one.** It was made
+//!   after the last read ([`made_after`]), which only the file source looks at,
+//!   and has other bytes between the pages ([`crate::new_file`]).
 //! - **A rewrite that keeps the first page** (#620). A fixed header longer
 //!   than a page, a file restored from a copy, or a reused inode whose new
 //!   file starts like the old one agrees with the first-page fingerprint
@@ -57,6 +60,9 @@ pub enum Discontinuity {
     /// that end at byte `end` are not the ones the cursor last read there
     /// (#620): rewritten in place, or a reused inode with the same first page.
     Rewritten { end: u64, len: u64 },
+    /// A new file at the same inode, `born` after the cursor's last read of the
+    /// old one, with the same bytes in both places ([`crate::new_file`]).
+    Remade { born: DateTime<Utc> },
 }
 
 impl std::fmt::Display for Discontinuity {
@@ -85,6 +91,11 @@ impl std::fmt::Display for Discontinuity {
                 "file content rewritten at the same inode (the {len} bytes before byte {end} \
                  changed, though its first page did not); the new file is read from byte 0"
             ),
+            Discontinuity::Remade { born } => write!(
+                f,
+                "file replaced at the same inode (made at {born}, after the last read of the old \
+                 one, whose first and last bytes it has); the new file is read from byte 0"
+            ),
         }
     }
 }
@@ -103,6 +114,8 @@ pub struct Observed {
     pub size: u64,
     pub content: Option<ContentFingerprint>,
     pub tail: Option<Tail>,
+    /// Its ctime at that read, for [`made_after`]. The spool source keeps none.
+    pub ctime: Option<DateTime<Utc>>,
 }
 
 /// The fingerprint of the bytes that end at `end` (#620): what a read saw
@@ -377,6 +390,109 @@ pub(crate) async fn open_regular_async(path: &std::path::Path) -> std::io::Resul
 /// the engine at every pass and every start until the file is found.
 pub(crate) fn modified(md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
     in_utc(md.modified().ok()?)
+}
+
+/// When `file` was made. `None` where the platform or the filesystem does not
+/// say: NFS, some FUSE mounts, ext4 with 128-byte inodes.
+pub(crate) fn born(file: &std::fs::File) -> Option<DateTime<Utc>> {
+    #[cfg(test)]
+    if NO_BIRTH_TIME.get() {
+        return None;
+    }
+    birth_time(file)
+}
+
+/// Not `Metadata::created`: the standard library asks the kernel only when it
+/// is built for glibc, and there are releases built for musl.
+#[cfg(target_os = "linux")]
+fn birth_time(file: &std::fs::File) -> Option<DateTime<Utc>> {
+    use rustix::fs::{AtFlags, StatxFlags};
+    let stat = rustix::fs::statx(file, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?;
+    if !StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::BTIME) {
+        return None;
+    }
+    DateTime::from_timestamp(stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn birth_time(file: &std::fs::File) -> Option<DateTime<Utc>> {
+    in_utc(file.metadata().ok()?.created().ok()?)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test that wants no file to have a birth time on its thread.
+    pub(crate) static NO_BIRTH_TIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a file with the inode and the pages of one read before can be that
+/// file, and not a new one: a filesystem gives the inode number of a deleted
+/// file to the next one, and that can start with the same bytes, such as a
+/// header. Those are then its own bytes all the same, to be archived under its
+/// own name.
+///
+/// `seen` is the ctime that the read saw. A rename keeps the birth time, and no
+/// change of a file moves its ctime back. So the file that was read was
+/// `born` no later than `seen`, and is `changed` last no earlier. A new one was
+/// made after the old one was deleted, and that after it was read. All three
+/// times are of the clock that the filesystem has, so that no clock is compared
+/// with another. If that one is set back, a file can fail this that is the
+/// same. A new one can pass it only if it was made while the clock showed a
+/// time no later than `seen` once more, and was changed again after that.
+///
+/// With one of the times unknown, only a full first page (`content`) counts: a
+/// file that had less is read again, at most those 4 KiB. A birth at the time 0
+/// is unknown too: some filesystems give it in place of saying so.
+pub(crate) fn can_be_the_one_seen(
+    born: Option<DateTime<Utc>>,
+    changed: Option<DateTime<Utc>>,
+    seen: Option<DateTime<Utc>>,
+    content: &ContentFingerprint,
+) -> bool {
+    match (born, changed, seen) {
+        (Some(born), Some(changed), Some(seen)) if born.timestamp() > 0 => {
+            born <= seen && seen <= changed
+        }
+        _ => content.len >= ContentFingerprint::MAX_LEN as u64,
+    }
+}
+
+/// Whether `file` was made after the ctime of the file read before was `seen`:
+/// going by its times it is a new one with that one's inode. False when one of
+/// the times is not known, and for a file that was changed before it was made: a
+/// clock was set back then, and `seen` can be of this file too.
+///
+/// The file that was read can answer yes as well: one that was made while its
+/// clock was ahead, read after that was set back, and changed once it had passed
+/// that time again. Where a range is given up or a position is left for this
+/// answer, its bytes are compared first ([`crate::new_file`]).
+///
+/// This is for what is said of the old file, for a range of it that is still to
+/// be archived, and for a file that is at its path as before. Whether a file is
+/// read on where one at another path ended takes more
+/// ([`can_be_the_one_seen`]): a doubt there has it read again, and here a doubt
+/// would have it said of a file that it was lost, or read again in every pass.
+pub(crate) fn made_after(file: &std::fs::File, seen: Option<DateTime<Utc>>) -> bool {
+    birth_after(file, seen).is_some()
+}
+
+/// When `file` was made, if that was [`made_after`] `seen`.
+pub(crate) fn birth_after(
+    file: &std::fs::File,
+    seen: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    let born = born(file)?;
+    let changed = crate::file_source::ctime_at(&file.metadata().ok()?)?;
+    is_born_after(born, changed, seen?).then_some(born)
+}
+
+/// The rule of [`made_after`]. A birth at the time 0 is unknown.
+pub(crate) fn is_born_after(
+    born: DateTime<Utc>,
+    changed: DateTime<Utc>,
+    seen: DateTime<Utc>,
+) -> bool {
+    born.timestamp() > 0 && seen < born && born <= changed
 }
 
 fn in_utc(at: SystemTime) -> Option<DateTime<Utc>> {
@@ -919,6 +1035,7 @@ mod tests {
             size,
             content: None,
             tail: None,
+            ctime: None,
         })
     }
 
@@ -961,6 +1078,7 @@ mod tests {
             size: head.len() as u64,
             content: ContentFingerprint::of(head),
             tail: None,
+            ctime: None,
         }
     }
 
@@ -1030,6 +1148,7 @@ mod tests {
             size: end,
             content: ContentFingerprint::of(&old),
             tail: Tail::at(end, Some(tail.clone())),
+            ctime: None,
         };
         let below = |file: &[u8]| -> Vec<u8> {
             let end = (end as usize).min(file.len());

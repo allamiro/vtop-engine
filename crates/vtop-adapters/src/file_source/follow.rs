@@ -68,6 +68,8 @@ pub(super) struct Unheld {
     from: u64,
     settled: Option<Settled>,
     pages: continuity::Pages,
+    /// Its ctime when it was last read.
+    ctime: Option<DateTime<Utc>>,
 }
 
 /// What recovery committed of the files their paths' cursors do not name, at
@@ -120,6 +122,8 @@ struct Recovered {
     /// The longest it was when a batch of it was read.
     size: u64,
     pages: continuity::Pages,
+    /// Its ctime when the batch that ends at `end` was read.
+    ctime: Option<DateTime<Utc>>,
 }
 
 impl RecoveredFiles {
@@ -172,6 +176,8 @@ struct Missing {
     /// Its length when it was last read.
     size: u64,
     pages: continuity::Pages,
+    /// Its ctime then.
+    ctime: Option<DateTime<Utc>>,
     /// Whole lines of it are, or may be, missing ([`FileCursor::stopped_short`]).
     stopped_short: bool,
     /// Another file is at the path.
@@ -395,7 +401,8 @@ impl FileSource {
     /// Whether one of the files `listed` is the file `inode` read at `path`,
     /// `len` bytes long at least. The inode alone does not say so: that of a
     /// deleted file goes to the next new one. The file has to have the first
-    /// page and the page below the last read, as far as they are known. On
+    /// page and the page below the last read, as far as they are known, and not
+    /// to be made after its ctime was `seen` ([`continuity::made_after`]). On
     /// another filesystem than that of the path's directory it is some other
     /// file, unless a name is a link to it: there both have to be known.
     pub(super) fn is_listed(
@@ -403,6 +410,7 @@ impl FileSource {
         path: &str,
         inode: u64,
         pages: &continuity::Pages,
+        seen: Option<DateTime<Utc>>,
         len: u64,
     ) -> bool {
         let Some(named) = listed.get(&inode) else {
@@ -413,18 +421,16 @@ impl FileSource {
         named.iter().any(|file| {
             let name = Path::new(&file.path);
             if file.id.map(|(dev, _)| dev) != dev {
-                return proven_len(name, inode, pages, len).is_some();
+                return proven_len(name, inode, pages, seen, len).is_some();
             }
-            let Some(content) = pages.content() else {
+            // One that cannot be opened is reported by its own read.
+            let Ok(file) = continuity::open_regular(name) else {
                 return true;
             };
-            // One that cannot be opened is reported by its own read.
-            match continuity::open_regular(name) {
-                Ok(file) => {
+            !continuity::made_after(&file, seen)
+                && pages.content().is_none_or(|content| {
                     rotated::proves(&file, inode, &content, len, len, pages.tail().as_ref())
-                }
-                Err(_) => true,
-            }
+                })
         })
     }
 
@@ -758,7 +764,7 @@ impl FileSource {
         };
         let content = ContentFingerprint::of(&continuity::read_head(&mut file).await?);
         opened.pages.set_content(content.as_ref());
-        let size = opened.file_size;
+        let (size, ctime) = (opened.file_size, opened.ctime);
         let file = file.into_std().await;
         self.start_on(path, Discontinuity::Rotated { from, to }, opened);
         if !self.cuts.contains_key(path) {
@@ -769,6 +775,7 @@ impl FileSource {
             let at = cursor.read_byte;
             let mut held = HeldFile::new(file, to, content, at, cursor.committed_byte, size);
             held.tail = cursor.seen.as_ref().and_then(|seen| seen.pages.tail());
+            held.read_at(ctime);
             self.held.insert(path.to_owned(), held);
         }
         Ok(())
@@ -1002,12 +1009,14 @@ impl FileSource {
             file_size,
             content_fingerprint,
             tail_fingerprint,
+            ctime,
             ..
         } = marker
         else {
             return;
         };
         let tail = continuity::Tail::at(*end_byte, tail_fingerprint.clone());
+        let ctime = ctime.as_deref().and_then(recorded_ctime);
         let Some(cursor) = self.cursors.get_mut(path) else {
             return;
         };
@@ -1025,6 +1034,7 @@ impl FileSource {
                     end: *end_byte,
                     size: *file_size,
                     pages: continuity::Pages::new(content_fingerprint.as_ref(), tail.as_ref()),
+                    ctime,
                 });
             }
             return;
@@ -1036,7 +1046,7 @@ impl FileSource {
             inode: Some(*inode),
             file_size: 0,
             mtime: None,
-            ctime: None,
+            ctime,
             pages: continuity::Pages::new(content_fingerprint.as_ref(), None),
         });
         seen.file_size = seen.file_size.max(*file_size);
@@ -1067,6 +1077,7 @@ impl FileSource {
                 end: cursor.committed_byte,
                 size: seen.file_size,
                 pages: seen.pages,
+                ctime: seen.ctime,
             });
         }
     }
@@ -1158,6 +1169,7 @@ impl FileSource {
             from: settled.map_or(0, |s| s.from).max(cursor.read_byte),
             settled,
             pages: cursor.seen.as_ref().map(|s| s.pages).unwrap_or_default(),
+            ctime: cursor.seen.as_ref().and_then(|s| s.ctime),
         });
     }
 
@@ -1183,9 +1195,7 @@ impl FileSource {
         }
         let mut unheld = std::mem::take(&mut self.unheld);
         let listed = self.listed(&unheld.iter().map(|file| file.inode).collect());
-        unheld.retain(|file| {
-            !Self::is_listed(&listed, &file.path, file.inode, &file.pages, file.from)
-        });
+        unheld.retain(|f| !Self::is_listed(&listed, &f.path, f.inode, &f.pages, f.ctime, f.from));
         let lookup = Lookup::of(unheld.iter().map(|file| (file.path.as_str(), file.inode)));
         let advice = advice(self.delete_after_commit);
         let mut said = 0_usize;
@@ -1196,6 +1206,7 @@ impl FileSource {
                 from,
                 settled,
                 pages,
+                ctime,
             } = file;
             let found = lookup.find(path, *inode);
             // Nothing of a file that was empty tells it from another one.
@@ -1203,7 +1214,7 @@ impl FileSource {
             if *from == 0 && found.is_some_and(empty) {
                 continue;
             }
-            let found = found.and_then(|f| Some((f, proven_len(f, *inode, pages, *from)?)));
+            let found = found.and_then(|f| Some((f, proven_len(f, *inode, pages, *ctime, *from)?)));
             let unread = match (found, settled) {
                 (Some((_, len)), _) if len <= settled.map_or(*from, |s| s.len.max(*from)) => {
                     continue
@@ -1294,7 +1305,8 @@ impl FileSource {
             return;
         }
         let listed = self.listed(&missing.iter().map(|file| file.inode).collect());
-        missing.retain(|f| !Self::is_listed(&listed, &f.path, f.inode, &f.pages, f.archived));
+        missing
+            .retain(|f| !Self::is_listed(&listed, &f.path, f.inode, &f.pages, f.ctime, f.archived));
         missing.sort_unstable_by(|a, b| (&a.path, a.inode).cmp(&(&b.path, b.inode)));
         for file in &mut missing {
             let named = recovered.named_above(file);
@@ -1307,19 +1319,21 @@ impl FileSource {
         let lookup = Lookup::of(missing.iter().map(|file| (file.path.as_str(), file.inode)));
         let (mut said, mut noted) = (0_usize, 0_usize);
         for file in &missing {
-            let found = lookup.find(&file.path, file.inode);
-            let found = found
-                .and_then(|f| Some((f, proven_len(f, file.inode, &file.pages, file.archived)?)));
+            let (path, inode, archived) = (file.path.as_str(), file.inode, file.archived);
+            let found = lookup.find(path, inode);
+            let found = found.and_then(|f| {
+                let len = proven_len(f, inode, &file.pages, file.ctime, archived)?;
+                Some((f, len))
+            });
             if file.own {
                 // Said here, or nothing to say: the first read of the file
                 // now at the path says only what is written to it after this.
                 let settled = Settled {
-                    from: file.archived,
-                    len: found.map_or(file.size, |(_, len)| len).max(file.archived),
+                    from: archived,
+                    len: found.map_or(file.size, |(_, len)| len).max(archived),
                 };
-                self.settle(&file.path, file.inode, settled);
+                self.settle(path, inode, settled);
             }
-            let (path, inode, archived) = (file.path.as_str(), file.inode, file.archived);
             let unlisted = lookup.unlisted.get(&dir_of(path));
             let verdict = self.judge(file, found, unlisted.map(String::as_str));
             let len = found.map_or(file.size, |(_, len)| len);
@@ -1384,6 +1398,7 @@ impl FileSource {
                     archived: cursor.committed_byte,
                     size: seen.file_size,
                     pages: seen.pages,
+                    ctime: seen.ctime,
                     stopped_short: cursor.stopped_short(),
                     replaced,
                     own: true,
@@ -1404,6 +1419,7 @@ impl FileSource {
                     archived: file.end,
                     size: file.size,
                     pages: file.pages,
+                    ctime: file.ctime,
                     // Whether its last batch was a full one is not known.
                     stopped_short: true,
                     replaced,
@@ -1432,6 +1448,7 @@ impl FileSource {
                 content,
                 tail,
                 min_len: file.archived,
+                ctime: file.ctime,
             });
         }
     }
@@ -1558,14 +1575,23 @@ fn advice(delete_after_commit: bool) -> &'static str {
 
 /// How long the file `found` is, when it is proven to be the file `inode` with
 /// the first page and the page below its last read `pages`, and is `len` bytes
-/// long at least. There is no page below byte 0.
-fn proven_len(found: &Path, inode: u64, pages: &continuity::Pages, len: u64) -> Option<u64> {
+/// long at least. There is no page below byte 0. One made after its ctime was
+/// `seen` is a new file with its inode ([`continuity::made_after`]).
+fn proven_len(
+    found: &Path,
+    inode: u64,
+    pages: &continuity::Pages,
+    seen: Option<DateTime<Utc>>,
+    len: u64,
+) -> Option<u64> {
     let (content, tail) = (pages.content()?, pages.tail());
     if tail.is_none() && len > 0 {
         return None;
     }
     let file = continuity::open_regular(found).ok()?;
-    rotated::proves(&file, inode, &content, len, len, tail.as_ref()).then_some(())?;
+    let same = rotated::proves(&file, inode, &content, len, len, tail.as_ref())
+        && !continuity::made_after(&file, seen);
+    same.then_some(())?;
     Some(file.metadata().ok()?.len())
 }
 
@@ -1577,4 +1603,94 @@ fn ends_in_part_of_a_line(found: &Path, from: u64, bytes: u64) -> bool {
         && continuity::open_regular(found)
             .and_then(|file| continuity::read_at_most(&file, from, bytes))
             .is_ok_and(|rest| !rest.is_empty() && !rest.contains(&b'\n'))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const TEXT: &[u8] = b"one\ntwo\nthree\n";
+
+    fn pages(end: u64) -> continuity::Pages {
+        let read = &TEXT[..end as usize];
+        let tail = continuity::Tail::at(end, ContentFingerprint::of_tail(read));
+        continuity::Pages::new(ContentFingerprint::of(read).as_ref(), tail.as_ref())
+    }
+
+    /// Only a file that no cursor names, that is archived from its start and is
+    /// not known yet can be read on from what recovery committed of it.
+    #[test]
+    fn a_recovered_file_is_remembered_once_and_only_if_it_is_archived_whole() {
+        let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
+        let mut missing = |inode, own, whole| -> Vec<u64> {
+            fs.remember_recovered(&Missing {
+                path: "/a.log".to_owned(),
+                inode,
+                archived: 8,
+                size: 14,
+                pages: pages(8),
+                ctime: None,
+                stopped_short: true,
+                replaced: true,
+                own,
+                whole,
+            });
+            fs.departed.iter().map(|known| known.inode).collect()
+        };
+        let remembered: [Vec<u64>; 5] = [
+            missing(1, true, true),
+            missing(2, false, false),
+            missing(3, false, true),
+            missing(3, false, true),
+            missing(4, false, true),
+        ];
+        let known: [&[u64]; 5] = [&[], &[], &[3], &[3], &[3, 4]];
+        assert_eq!(remembered, known);
+    }
+
+    /// A batch that recovery commits moves a cursor that names no file only if
+    /// it joins what is archived and says how it ends, and one that names the
+    /// file only if it ends above that. What does neither is kept beside it.
+    #[test]
+    fn a_recovered_batch_moves_only_the_cursor_it_joins() {
+        let recovered =
+            |seen: Option<u64>, committed: u64, (start, end): (u64, u64), ends: bool| {
+                let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
+                fs.seed_committed("/a.log", committed);
+                let cursor = fs.cursors.get_mut("/a.log").unwrap();
+                cursor.seen = seen.map(|inode| FileIdentity {
+                    inode: Some(inode),
+                    file_size: committed,
+                    mtime: None,
+                    ctime: None,
+                    pages: pages(committed),
+                });
+                let read = &TEXT[..end as usize];
+                fs.recovered_of_departed(&ProgressMarker::File {
+                    path: "/a.log".to_owned(),
+                    inode: Some(7),
+                    start_byte: start,
+                    end_byte: end,
+                    file_size: 14,
+                    mtime: String::new(),
+                    ctime: None,
+                    content_fingerprint: ContentFingerprint::of(read),
+                    tail_fingerprint: ContentFingerprint::of_tail(read).filter(|_| ends),
+                    prefix_digest: None,
+                });
+                let beside = fs.recovered.as_ref().unwrap().files.len();
+                let cursor = &fs.cursors["/a.log"];
+                (cursor.committed_byte, cursor.stopped_short(), beside)
+            };
+        // No file is named: the first range of one, one after a gap, and one
+        // that does not say how it ends.
+        assert_eq!(recovered(None, 0, (0, 8), true), (8, true, 0));
+        assert_eq!(recovered(None, 0, (4, 8), true), (0, false, 1));
+        assert_eq!(recovered(None, 0, (0, 8), false), (0, false, 1));
+        // The file is named: the next range, and one that is known already.
+        assert_eq!(recovered(Some(7), 4, (4, 8), true), (8, true, 0));
+        assert_eq!(recovered(Some(7), 8, (4, 8), true), (8, false, 0));
+        // Another file is.
+        assert_eq!(recovered(Some(6), 4, (4, 8), true), (4, false, 1));
+    }
 }

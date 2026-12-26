@@ -463,7 +463,8 @@ pub struct CommittedCursor {
     /// `ctime`, #619): the file source re-arms a deferred
     /// `delete_after_commit` after a restart only while the file still has
     /// it, which catches a same-length rewrite between the first page and the
-    /// page below `end_byte` that also set the mtime back. `None` for a row
+    /// page below `end_byte` that also set the mtime back. It also tells the
+    /// file, renamed, from a new one with its inode. `None` for a row
     /// written before the marker recorded it (armed as before), a stored
     /// value that is not a timestamp, and every spool row. Read out of the
     /// stored JSON, like the fields above: no migration.

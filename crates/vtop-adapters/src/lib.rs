@@ -13,6 +13,7 @@ pub mod kafka_source;
 mod kafka_topic_id;
 mod listing;
 pub mod lost_range;
+mod new_file;
 pub mod open_lines;
 #[cfg(feature = "kafka")]
 mod open_transactions;
