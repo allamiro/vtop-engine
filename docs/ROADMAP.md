@@ -2741,6 +2741,17 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     so far: put that name into `upload.bucket` and nothing else changes.
     `vtopctl validate` with the new release tells you before the upgrade.
   - **Upper case and `_`** still work, with a warning.
+- **Two bounds on the connections one client holds.** On the metadata peer and
+  admin listeners, and on the observability endpoint (`/metrics`, `/healthz`,
+  `/readyz`) of a node and the engine.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **60 seconds without a request close a peer or admin connection.**
+    `vtopctl` and the nodes use a connection for one request. Another client
+    of the admin endpoint has to connect again.
+  - **The observability endpoint serves at most 8 connections from one
+    address**, of 16. Everything behind one proxy, NAT or port mapping shares 8
+    connections, and no key changes that.
 
 ---
 

@@ -22,7 +22,9 @@ Only `vtopctl run` serves it; one-shot commands such as `process-once` and
 archiving: telemetry never stops the data path.
 
 The endpoint is **unauthenticated**. Bind it to loopback or a management
-network. It accepts at most 16 connections, each with a 10-second deadline.
+network. It serves 16 connections, at most 8 from one address, each with a
+10-second deadline. Everything behind one proxy, NAT or port mapping shares 8
+connections, and no key changes that.
 For TLS, set `VTOP_METRICS_TLS_CERT` and `VTOP_METRICS_TLS_KEY`, and add
 `VTOP_METRICS_TLS_CLIENT_CA` to require client certificates. A renewed certificate
 is taken over without a restart if the file also has
