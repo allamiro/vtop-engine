@@ -46,11 +46,14 @@ use tokio::sync::mpsc::{
 use tokio::sync::Semaphore;
 use vtop_adapters::lost_range::Reached;
 
-use super::owed::{is_archived, is_judged, list_names_once, reach, release_file, Archived, Proof};
+use super::owed::{
+    is_archived, is_judged, keep_file, list_names_once, reach, release_file, Archived, Proof,
+};
 use super::shown::{is_held_by, Shown};
 use super::*;
+use crate::archive_place::check_batch;
 use crate::failed_ranges::without;
-use crate::scrub::{check_stored_batch, BatchCheck, ScrubResult};
+use crate::scrub::{BatchCheck, ScrubResult};
 
 /// The first pause before a row is looked at again, and the longest.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -66,6 +69,10 @@ const ROWS_AT_ONCE: usize = 64;
 const SOURCES_AT_ONCE: usize = 4;
 /// After so many questions in a row without an answer the store is away.
 const AWAY_AFTER: usize = 4;
+/// How many questions to a mount that does not answer are left behind, at most.
+const LEFT_BEHIND: usize = 4;
+/// How long a row waits before the log says what for.
+const SAY_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// How long the store may take.
 #[derive(Debug, Clone)]
@@ -81,6 +88,8 @@ pub(super) struct Limits {
     at_start: Duration,
     /// For one object at a start, whose claim on the rows lasts ten minutes.
     one_at_start: Duration,
+    /// The places of [`LEFT_BEHIND`].
+    left_behind: Arc<Semaphore>,
 }
 
 const BYTES_A_SECOND: u64 = 512 * 1024;
@@ -92,6 +101,7 @@ impl Default for Limits {
             whole: Duration::from_secs(60),
             at_start: Duration::from_secs(60),
             one_at_start: Duration::from_secs(5 * 60),
+            left_behind: Arc::new(Semaphore::new(LEFT_BEHIND)),
         }
     }
 }
@@ -132,18 +142,41 @@ impl Limits {
         answer.ok_or_else(|| format!("no answer within {} s", limit.as_secs()))
     }
 
-    /// [`check_stored_batch`]. A store that does not answer in time could not be
-    /// read.
+    /// [`check_batch`]. A store that does not answer in time could not be read.
     pub(super) async fn check(
         &self,
-        backend: &dyn UploadBackend,
-        keyring: &ManifestKeyring,
+        engine: &OwnedPipeline,
         rec: &BatchRecord,
         at_most: Option<Duration>,
     ) -> BatchCheck {
-        let check = Box::pin(check_stored_batch(backend, keyring, rec));
-        let check = self.wait(backend, rec, at_most, check).await;
-        check.unwrap_or_else(BatchCheck::unreadable)
+        if self.left_behind.available_permits() == 0 {
+            let why = "not asked: the disk has not answered the last questions yet";
+            return BatchCheck::unreadable(why);
+        }
+        let (of, row) = (engine.clone(), rec.clone());
+        let mut question = Box::pin(async move {
+            let (store, backend) = (of.store.as_ref(), of.backend.as_ref());
+            check_batch(store, backend, &of.manifest_keyring, &row).await
+        });
+        let backend = engine.backend.as_ref();
+        let check = self.wait(backend, rec, at_most, question.as_mut()).await;
+        check.unwrap_or_else(|why| {
+            if backend.backend_name() == "localfs" {
+                self.leave_behind(question);
+            }
+            BatchCheck::unreadable(why)
+        })
+    }
+
+    /// A read of a mount that hangs cannot be ended, and keeps a thread until the
+    /// mount answers. So `question` is kept as long, and counted.
+    fn leave_behind(&self, question: impl Future<Output = BatchCheck> + Send + 'static) {
+        if let Ok(place) = Arc::clone(&self.left_behind).try_acquire_owned() {
+            tokio::spawn(async move {
+                question.await;
+                drop(place);
+            });
+        }
     }
 }
 
@@ -194,6 +227,8 @@ struct LateRow {
     /// what it read, or by the id of the topic. The ledger is asked before that
     /// counts for a file ([`Engine::is_second_copy`]).
     unread: Vec<Span>,
+    /// Since when it waits.
+    since: Instant,
     next: Instant,
     pause: Duration,
 }
@@ -222,6 +257,16 @@ struct Answer {
     /// Of a good one: the committed batches that have its range and its bytes in
     /// another object ([`OwnedPipeline::committed_copy_of`]).
     copies: Copies,
+    /// Of a bad one: [`OwnedPipeline::bad_twin`].
+    twin: Option<Twin>,
+}
+
+/// A committed batch whose object is bad, and what is wrong with it.
+#[derive(Debug)]
+struct Twin {
+    batch_id: String,
+    object_uri: String,
+    detail: String,
 }
 
 /// The rows of one source that are being asked about. Dropped, it ends.
@@ -288,7 +333,7 @@ impl Questions {
 }
 
 /// See the module documentation.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct LateRows {
     rows: Vec<LateRow>,
     /// Failed rows of re-reads since the start, whose ranges the rows may hold.
@@ -301,9 +346,36 @@ pub(super) struct LateRows {
     asking: HashMap<String, Asking>,
     questions: HashMap<SourceType, Questions>,
     pub(super) limits: Limits,
+    /// [`SAY_AFTER`].
+    say_after: Duration,
+}
+
+impl Default for LateRows {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            tries: HashMap::new(),
+            close_now: false,
+            asking: HashMap::new(),
+            questions: HashMap::new(),
+            limits: Limits::default(),
+            say_after: SAY_AFTER,
+        }
+    }
 }
 
 impl LateRows {
+    /// `vtop_verified_batches_waiting`.
+    fn export(&self, source_type: &SourceType) {
+        if let Some(mx) = telemetry::metrics() {
+            let waiting = i64::try_from(self.of(source_type).count()).unwrap_or(i64::MAX);
+            let gauge = &mx.verified_batches_waiting;
+            gauge
+                .with_label_values(&[source_type.as_str()])
+                .set(waiting);
+        }
+    }
+
     /// How long a start asks the store about one row, after it `waited` for
     /// others without an answer. `None`: it does not ask any more.
     pub(super) fn patience_at_start(&self, waited: Duration) -> Option<Duration> {
@@ -440,9 +512,11 @@ impl LateRows {
             is_below: rec.resume.is_some() || at_hold.is_some_and(|at| at >= range.1),
             unread: vec![range],
             rec: rec.clone(),
+            since: Instant::now(),
             next: Instant::now(),
             pause: FIRST_PAUSE,
         });
+        self.export(&rec.source_type);
     }
 
     /// This process archived and committed the range from `start` to `end`.
@@ -497,6 +571,7 @@ impl LateRows {
             self.tries
                 .retain(|_, failed| unit_key(&failed.progress_start) != gone.unit);
         }
+        self.export(&gone.window.start.source_type());
         Some(gone)
     }
 
@@ -559,6 +634,7 @@ impl LateRows {
             batch_id: self.rows[0].rec.batch_id.clone(),
             check,
             copies: Copies::default(),
+            twin: None,
         }
     }
 
@@ -570,7 +646,21 @@ impl LateRows {
             whole: limit,
             at_start: limit,
             one_at_start: limit,
+            ..Limits::default()
         };
+    }
+
+    /// As many questions were left behind as may be, until this is dropped.
+    #[cfg(test)]
+    pub(super) fn hang(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let places = Arc::clone(&self.limits.left_behind);
+        places.try_acquire_many_owned(LEFT_BEHIND as u32).unwrap()
+    }
+
+    /// Say at once what a row waits for.
+    #[cfg(test)]
+    pub(super) fn say_now(&mut self) {
+        self.say_after = Duration::ZERO;
     }
 }
 
@@ -654,10 +744,8 @@ async fn ask(
         if unanswered.load(Ordering::Relaxed) >= AWAY_AFTER {
             return;
         }
-        let backend = engine.backend.as_ref();
-        let keyring = &engine.manifest_keyring;
-        let mut check = limits.check(backend, keyring, &rec, None).await;
-        let mut copies = Copies::default();
+        let mut check = limits.check(&engine, &rec, None).await;
+        let (mut copies, mut twin) = (Copies::default(), None);
         let mut is_good = engine.may_commit_on(check.result);
         if is_good {
             match Box::pin(engine.committed_copy_of(&rec, Some(&limits))).await {
@@ -666,6 +754,14 @@ async fn ask(
                     check = BatchCheck::unreadable(e.to_string());
                     is_good = false;
                 }
+            }
+        } else if !matches!(
+            check.result,
+            ScrubResult::Unreadable | ScrubResult::UnsupportedVersion
+        ) {
+            match Box::pin(engine.bad_twin(&rec, &limits)).await {
+                Ok(found) => twin = found,
+                Err(why) => check = BatchCheck::unreadable(why),
             }
         }
         if check.result == ScrubResult::Unreadable {
@@ -681,11 +777,54 @@ async fn ask(
             batch_id: rec.batch_id,
             check,
             copies,
+            twin,
         };
         // The engine is gone if nobody takes it.
         if answers.send(answer).is_err() || !is_good {
             return;
         }
+    }
+}
+
+impl OwnedPipeline {
+    /// The object of `rec` does not check out. A re-read of its range can have
+    /// found it in the store, good then, and committed it under a batch of its
+    /// own, or have committed the same bytes in an object of its own that is bad
+    /// by now: that batch. `None` when there is none, or one that checks out.
+    async fn bad_twin(&self, rec: &BatchRecord, limits: &Limits) -> Result<Option<Twin>, String> {
+        let object = crate::rebuild::recorded_object_uri(rec.object_uri.as_deref());
+        let digest = crate::rebuild::recorded_digest(rec.object_sha256.as_deref());
+        let (Some(object), Some(digest)) = (object, digest) else {
+            return Ok(None);
+        };
+        let (of, name) = (rec.source_type.clone(), &rec.source_name);
+        let rows = self
+            .store
+            .committed_batches_with_digest(of, name, &digest)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut bad = None;
+        for row in rows {
+            let of_row = crate::rebuild::recorded_object_uri(row.object_uri.as_deref());
+            if of_row.as_ref() != Some(&object) && !is_committed_copy(rec, &row) {
+                continue;
+            }
+            let check = limits.check(self, &row, None).await;
+            match check.result {
+                ScrubResult::Ok | ScrubResult::Limited => return Ok(None),
+                ScrubResult::Unreadable | ScrubResult::UnsupportedVersion => {
+                    return Err(check.detail)
+                }
+                _ => {
+                    bad = Some(Twin {
+                        batch_id: row.batch_id,
+                        object_uri: of_row.unwrap_or_default(),
+                        detail: check.detail,
+                    })
+                }
+            }
+        }
+        Ok(bad)
     }
 }
 
@@ -965,13 +1104,30 @@ impl Engine {
         self.late.asking.insert(unit, asking);
     }
 
-    /// The row cannot be committed yet, for the reason `why`.
+    /// The row cannot be committed yet, for the reason `why`. The log says so
+    /// about one that has waited for [`SAY_AFTER`].
     fn waits(&mut self, batch_id: &str, why: &str) {
         self.late.put_off(batch_id);
-        tracing::debug!(
+        let row = self.late.get(batch_id);
+        let Some(row) = row.filter(|row| row.since.elapsed() >= self.late.say_after) else {
+            return;
+        };
+        let source = row.window.source();
+        let Some(suppressed) = self.key_notices.admit("verified_batch_waits", source) else {
+            return;
+        };
+        tracing::warn!(
+            event = "verified_batch_waits",
             batch_id,
+            source_type = %row.window.start.source_type(),
+            source,
+            range = %row.window.range(),
+            waited_seconds = row.since.elapsed().as_secs(),
+            suppressed,
             reason = why,
-            "a VERIFIED batch waits: {why}. It is looked at again at least once a minute"
+            "VERIFIED batch {batch_id} of {source} is still not committed: {why}. As far as the \
+             state store knows, its object is in the object store. It is looked at again at least \
+             once a minute. See `Batches stay VERIFIED` in the runbooks if this goes on"
         );
     }
 
@@ -1024,7 +1180,7 @@ impl Engine {
             Err(why) => return self.waits(batch_id, &why),
         };
         if recheck == Recheck::Failed {
-            return self.fail_late(adapter, &rec, check, pass).await;
+            return self.fail_late(adapter, &rec, &answer, pass).await;
         }
         let row = self.late.get(batch_id);
         let is_read_again = row.is_some_and(|row| row.unread.is_empty());
@@ -1099,10 +1255,10 @@ impl Engine {
         &mut self,
         adapter: &mut dyn SourceAdapter,
         rec: &BatchRecord,
-        check: &BatchCheck,
+        answer: &Answer,
         pass: &mut Pass,
     ) {
-        let id = rec.batch_id.as_str();
+        let (id, check) = (rec.batch_id.as_str(), &answer.check);
         let archived = match self.archived_again_by(rec).await {
             Ok(archived) => archived,
             Err(e) => {
@@ -1110,6 +1266,9 @@ impl Engine {
                 return self.late.put_off(id);
             }
         };
+        if let (Some(twin), Archived::Yes(proof)) = (&answer.twin, &archived) {
+            return self.retire_bad_twin(adapter, rec, proof, twin, pass).await;
+        }
         // Or its row stays open, as that of any failed batch would.
         if let Archived::Yes(proof) = &archived {
             if !self
@@ -1160,6 +1319,50 @@ impl Engine {
         } else {
             self.report_not_read_again(&rec.source_type, &window.start, &window, why);
         }
+    }
+
+    /// The range of `rec` is committed, by a twin whose object is bad.
+    /// Nothing reads the range again, and its file may be all that has it.
+    async fn retire_bad_twin(
+        &mut self,
+        adapter: &mut dyn SourceAdapter,
+        rec: &BatchRecord,
+        proof: &Proof,
+        twin: &Twin,
+        pass: &mut Pass,
+    ) {
+        let id = rec.batch_id.as_str();
+        let (by, detail) = (&twin.batch_id, &twin.detail);
+        let patch = patch_of_retired(rec, proof.not_proven_by());
+        if let Err(e) = self.write_superseded(rec, &patch).await {
+            tracing::warn!(batch_id = id, error = %e, "could not retire a VERIFIED batch whose range was archived again; tried again");
+            return self.late.put_off(id);
+        }
+        count_superseded(rec);
+        let window = RecordedWindow::from_row(rec);
+        let what_to_do = if is_judged(&rec.source_type) {
+            "Keep the file, which this process does not delete, and archive the range from a copy \
+             of it"
+        } else {
+            "Copy the records out of the topic while it still has them"
+        };
+        tracing::error!(
+            event = "committed_object_does_not_check_out",
+            batch_id = id,
+            committed_batch_id = %by,
+            source = window.source(),
+            range = %window.range(),
+            object_uri = %twin.object_uri,
+            detail = %detail,
+            "the object of committed batch {by} does not check out: {detail}. It was good when \
+             the batch was committed. Range {} of {} has no other object in the archive, and the \
+             engine does not read it again. {what_to_do}. `vtopctl scrub` names the batch too",
+            window.range(),
+            window.source()
+        );
+        pass.close(id);
+        self.late.remove(id);
+        keep_file(adapter, &window, true);
     }
 
     /// The range of `rec` was read again and is committed in other batches.
@@ -1552,6 +1755,26 @@ mod tests {
             assert_eq!(why.unwrap_err(), format!("no answer within {within} s"));
             assert!(began.elapsed().as_secs() >= within);
         }
+    }
+
+    /// A mount that hangs keeps the threads of a few questions, and no more.
+    #[tokio::test]
+    async fn a_mount_that_hangs_is_not_asked_for_ever() {
+        let limits = Limits::default();
+        let mount = Arc::new(Semaphore::new(0));
+        for left in (0..LEFT_BEHIND).rev().chain([0]) {
+            let mount = Arc::clone(&mount);
+            limits.leave_behind(async move {
+                drop(mount.acquire().await);
+                BatchCheck::unreadable("too late")
+            });
+            assert_eq!(limits.left_behind.available_permits(), left);
+        }
+        // It answers after all.
+        mount.add_permits(1);
+        let all = limits.left_behind.acquire_many(LEFT_BEHIND as u32);
+        let all = tokio::time::timeout(Duration::from_secs(60), all).await;
+        assert!(all.unwrap().is_ok());
     }
 
     /// A range that is owed and that a waiting batch holds keeps nothing above
