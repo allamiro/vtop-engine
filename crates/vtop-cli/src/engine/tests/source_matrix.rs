@@ -349,6 +349,7 @@ impl Told {
             Told::NoFile => &["source pattern matches no file"],
             Told::WaitsForTheStore => &[
                 "so the batch stays VERIFIED and is not given up",
+                "is still not committed: ",
                 "wait for the object store, and their source cannot be read again now",
             ],
             Told::BadObject => &["recovery re-check: the stored batch does not check out"],

@@ -667,13 +667,13 @@ impl Round {
         });
         let mut found = stream::iter(wanted)
             .map(|(uri, size)| {
-                let backend = Arc::clone(&self.backend);
+                let (store, backend) = (Arc::clone(&self.store), Arc::clone(&self.backend));
                 async move {
                     if began.elapsed() >= STORE_ANSWER_HOLDS {
                         return Err("the store took more than an hour to answer".to_owned());
                     }
                     match uri {
-                        Ok(uri) => missing(backend, &uri, size).await,
+                        Ok(uri) => missing(store, backend, &uri, size).await,
                         Err(none) => Ok(Some(none)),
                     }
                 }
@@ -1041,6 +1041,7 @@ async fn under_other_names(
 /// answer, and so is any but "it is there" from a backend that cannot tell a
 /// missing object from a refused request.
 async fn missing(
+    store: Arc<dyn StateStore>,
     backend: Arc<dyn UploadBackend>,
     uri: &str,
     size: Option<u64>,
@@ -1053,6 +1054,8 @@ async fn missing(
             _ => None,
         }),
         Ok(Err(VtopError::NotFound(_))) if backend.reports_absent_objects() => {
+            // Of a disk that is not mounted this says nothing.
+            crate::archive_place::is_here(store.as_ref(), backend.as_ref(), uri).await?;
             Ok(Some(format!("the store says that {uri} does not exist")))
         }
         Ok(Err(e)) => Err(format!("{uri} ({e})")),
@@ -1308,6 +1311,27 @@ mod tests {
 
     fn names(answer: &ArchiveAnswer, what: &str) -> bool {
         matches!(answer, ArchiveAnswer::Missing(why) if why.contains(what))
+    }
+
+    /// `localfs`: with its disk away nothing is there, and that is no answer.
+    #[tokio::test]
+    async fn a_disk_that_is_not_mounted_is_no_answer() {
+        let disk = tempfile::tempdir().unwrap();
+        let store = ledger().await;
+        let backend = || {
+            Arc::new(vtop_upload::localfs_backend::LocalFsBackend::new(
+                disk.path(),
+            ))
+        };
+        let uri = "s3://b/a.log";
+        let away = missing(store.clone(), backend(), uri, None).await;
+        assert!(away.unwrap_err().contains("not mounted"));
+
+        std::fs::create_dir(disk.path().join("b")).unwrap();
+        let marker = vtop_upload::localfs_backend::ARCHIVE_MARKER;
+        std::fs::write(disk.path().join("b").join(marker), "").unwrap();
+        let gone = missing(store, backend(), uri, None).await.unwrap();
+        assert!(gone.unwrap().contains("does not exist"));
     }
 
     #[tokio::test]

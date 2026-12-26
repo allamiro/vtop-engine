@@ -55,4 +55,5 @@ vtop_verification_backend_limited_total counter format,source_type,tenant
 vtop_verification_failures_total counter format,source_type,tenant
 vtop_verification_mode gauge mode,tenant
 vtop_verification_receipts_total counter result,tenant
+vtop_verified_batches_waiting gauge source_type
 vtop_verified_total counter format,source_type,tenant

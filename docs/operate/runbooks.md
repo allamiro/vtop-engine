@@ -5,7 +5,8 @@ One section per alert in
 Each alert's `runbook_url` points at its section here, and
 `scripts/check-alert-runbooks.py` fails CI when an alert has no section, a
 link points at a heading that does not exist, or a section names an alert that
-does not. How to load the rules, and what each objective is, is on
+does not. The last section, [Batches stay VERIFIED](#batches-stay-verified), belongs to
+a log line and a gauge, and to no alert. How to load the rules, and what each objective is, is on
 [Metrics and alerts](monitoring.md#alerts) and [Service level objectives](slos.md).
 
 Severity `page` means data is missing, at risk, or not being archived.
@@ -2508,3 +2509,36 @@ and range ids.
 **When it is safe to ignore.** For a group nobody uses any more. Its cursor stays
 where it is, so silence the alert for that group. This is why it is a ticket: the
 records are gone when it fires, and waking somebody does not bring them back.
+
+## Batches stay VERIFIED
+
+**What it means.** `vtop_verified_batches_waiting` is above zero, or the log says
+`VERIFIED batch ... is still not committed: ...`. An earlier run stored and verified
+these batches and stopped before it committed them. At the start of this run the
+object store could not be read, or a batch below them in the same source waits.
+
+**What the engine already did.** It looks at each batch again, at least once a
+minute, and commits it as soon as it may. After five minutes it says what a batch
+waits for, for one batch of a source at a time.
+
+**Nothing is lost by the waiting.** Do not delete the objects, the rows of the ledger
+or the source files. A restart is not needed and changes nothing.
+
+**What to do** depends on the reason in the line:
+
+| The line says | What to do |
+|---|---|
+| `could not be read back from the object store` | See that the engine can reach the store and may read from it (`s3:GetObject`, `s3:GetObjectVersion`, the KMS key). With `backend: localfs` and `not mounted` in the line: mount the disk. With `the disk has not answered the last questions yet`: the mount hangs. Bring it back; the engine then goes on by itself. |
+| `its file is there and cannot be opened or read` | Make the file readable for the engine. It is read again, and its range is committed by that. |
+| `its file is there, and is read again` | Nothing. If it goes on, look for `batch failed` in the log: the re-read fails, and that line says why. |
+| `its partition has not committed anything above it` | Nothing, if the topic still gets records: the next commit of the partition takes the batch along. A partition that gets no more records keeps it waiting. Its object is in the store. |
+| `range ... below it in the same source failed and is not archived` | Look for that range in the log, or in `vtopctl list-batches --json`. If it was given up, follow [VtopSourceReplayRefused](#vtopsourcereplayrefused). The batches above it stay `VERIFIED` for good. Their objects are in the store. |
+| `a batch below it in the same source waits too` | See what the log says of that batch. |
+
+**An ERROR line `the object of committed batch ... does not check out`** can end the
+waiting. The range was read again and committed under the object that was already
+stored, and that object has been lost or damaged since. This run keeps the source file,
+even with `delete_after_commit`. Copy the file away before the next start, and find
+out what changed the object. To archive the range again, give the copy a new name that a
+source pattern matches. If the log then says `it is a copy of the file archived under`,
+the engine has taken it for archived: keep the copy itself.

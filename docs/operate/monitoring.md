@@ -48,6 +48,7 @@ These carry the commit rule:
 | `vtop_retention_lost_records_total` | Kafka records deleted by broker retention before the engine read them. Never archived; any increase is an incident. |
 | `vtop_source_replay_refused_total` | A failed range its source could not hand back, so it is missing from the archive. For a file that cannot be opened it is counted after five minutes, and the engine still tries. |
 | `vtop_recovery_held_total{reason}` | A range recovery held instead of rewinding (#782). `reason="ledger_write_failed"`: the state store refused the replay decision; check its disk, permissions and connectivity. The range is read again with the ranges above it, so nothing is lost. `reason="store_unreadable"`: a batch was stored and verified by an earlier run, and its object could not be read back at this start. It waits and is checked again; see that the engine may read from the store. |
+| `vtop_verified_batches_waiting{source_type}` | Batches that an earlier run stored and verified, and that still wait to be committed since this start. Nothing is lost. Above zero for long: see [Batches stay VERIFIED](runbooks.md#batches-stay-verified). |
 | `vtop_source_read_errors_total` | A source that cannot be read. |
 | `vtop_last_cycle_timestamp_seconds` | When the engine last finished a pass over its sources. It stands still while one source blocks it. |
 | `vtop_replay_required_total`, `vtop_failed_total` | Work repeated, batches failed. |

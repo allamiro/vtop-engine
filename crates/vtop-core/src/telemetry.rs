@@ -438,6 +438,11 @@ pub struct Metrics {
     /// them, never a label.
     pub source_open_lines: IntGaugeVec,
 
+    /// VERIFIED batches of an earlier run that this start did not commit,
+    /// because their objects, or those of a batch below them, could not be read
+    /// back. They wait, and are not lost; the WARN line says for what.
+    pub verified_batches_waiting: IntGaugeVec,
+
     /// Changes to a Kafka topic's partition list seen while reading, and what
     /// the source did about them (#675), by `event`: `no_partitions` (a topic
     /// listed without partitions), `lookup_failed`, `grew`,
@@ -702,6 +707,14 @@ impl Metrics {
             &["source_type"],
         )?;
         registry.register(Box::new(source_open_lines.clone()))?;
+        let verified_batches_waiting = IntGaugeVec::new(
+            Opts::new(
+                "verified_batches_waiting",
+                "VERIFIED batches of an earlier run that wait to be committed since a start at which the object store could not be read; not lost (the WARN line says what they wait for)",
+            ),
+            &["source_type"],
+        )?;
+        registry.register(Box::new(verified_batches_waiting.clone()))?;
         let retention_lost_records_total = cv(
             "retention_lost_records_total",
             "Records source-side retention removed before the engine read them; any increase is data loss upstream of the archive (see logs for topic/partition)",
@@ -861,6 +874,7 @@ impl Metrics {
             source_files_matched,
             source_patterns_empty,
             source_open_lines,
+            verified_batches_waiting,
             object_key_decisions_total,
             replay_rebuilds_total,
             kafka_partition_events_total,

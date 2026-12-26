@@ -218,7 +218,7 @@ Each batch gets one result:
 | `missing` | The object, the pinned manifest version or the manifest's current key is gone. | Yes |
 | `mismatched` | Something is stored, and it is not what was committed. | Yes |
 | `unauthenticated` | The manifest does not parse, fails its self-hash or MAC, or does not bind to the ledger row. Also a manifest signed with a key this config does not hold, or a retired one: the detail names the key id ([key rotation](manifest-key-rotation.md#what-the-messages-mean)). | Yes |
-| `unreadable` | The store answered with an error other than absence, or the batch left the ledger during the run and no digest has it. Nothing was proven. | Yes |
+| `unreadable` | The store answered with an error other than absence, or, with `backend: localfs`, the disk is probably not mounted, or the batch left the ledger during the run and no digest has it. Nothing was proven. | Yes |
 | `unsupported_version` | The manifest is from a newer release than this binary reads. Upgrade the scrub's binary and run it again. | Yes |
 
 The scrub can run for hours beside a running engine. It reads which batches are

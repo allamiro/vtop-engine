@@ -1880,6 +1880,8 @@ pub async fn scrub_held(
     let mut incomplete = None;
 
     let pacer = &pacer;
+    let store = batches.ledger.as_ref().map(|ledger| ledger.store);
+    let newest = &crate::archive_place::Newest::default();
     for page in selected.chunks(batches.page) {
         // The checks of the page before are done, so no request to the object
         // store is out while the ledger is read, and the read is closed before
@@ -1919,6 +1921,19 @@ pub async fn scrub_held(
                 let mut check = scrub_one(backend, keyring, &row.record)
                     .instrument(span.clone())
                     .await;
+                // Not missing while the disk of a `localfs` bucket is away.
+                let mut away = None;
+                if let (ScrubResult::Missing, Some(store)) = (check.result, store) {
+                    let uri = row.record.object_uri.as_deref().unwrap_or("");
+                    let is_here = crate::archive_place::is_here_by(store, backend, uri, newest);
+                    away = Box::pin(is_here).await.err();
+                }
+                if let Some(why) = &away {
+                    check = BatchCheck {
+                        key: check.key,
+                        ..BatchCheck::unreadable(format!("{}; {why}", check.detail))
+                    };
+                }
                 // Retention only where the content passed (#684): a missing
                 // or damaged object is already its own finding.
                 let mut retention = None;
@@ -1939,7 +1954,7 @@ pub async fn scrub_held(
                 // outgrows a 2 MiB test stack with the receipt check
                 // (integration_scrub.rs), and the retention read adds an
                 // await to it (#710).
-                let receipt = if check_receipts {
+                let mut receipt = if check_receipts {
                     Some(
                         Box::pin(receipt_check(
                             backend,
@@ -1952,6 +1967,12 @@ pub async fn scrub_held(
                 } else {
                     None
                 };
+                if let (Some(why), Some(receipt)) = (away, receipt.as_mut()) {
+                    if receipt.result == ReceiptResult::Missing {
+                        receipt.result = ReceiptResult::Unreadable;
+                        receipt.detail = format!("{}; {why}", receipt.detail);
+                    }
+                }
                 span.record("result", check.result.as_str());
                 span.record(
                     "otel.status_code",
