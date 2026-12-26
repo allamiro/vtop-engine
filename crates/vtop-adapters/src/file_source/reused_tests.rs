@@ -85,6 +85,17 @@ impl Logs {
         inode_at(&self.at(name))
     }
 
+    /// `a.log` is renamed to `name`, or copied there and truncated.
+    fn moved(&self, copied: bool, name: &str) {
+        let (from, to) = (self.at("a.log"), self.at(name));
+        if copied {
+            std::fs::copy(&from, &to).unwrap();
+            std::fs::write(&from, "").unwrap();
+        } else {
+            rename(&from, &to, "");
+        }
+    }
+
     /// The next process, seeded from the ledger's `row` as the engine does it,
     /// and the files it resumes.
     async fn start(&self, row: &CommittedFile) -> (FileSource, Vec<Recognised>) {
@@ -455,18 +466,65 @@ async fn a_renamed_file_is_resumed_as_far_as_it_is_known_to_be_the_one_read() {
 }
 
 /// A file renamed twice before it is read again: what the first rename was
-/// recognised by carries to the second.
+/// recognised by carries to the second. So it is for a copy that is renamed.
 #[tokio::test]
 async fn a_file_renamed_again_after_a_start_is_resumed() {
     for (mode, whole) in MODES {
-        let logs = Logs::new(whole, false);
-        let row = row_of(&logs.archived(&mut logs.source(), "one\ntwo\n").await);
-        rename(&row.path, &logs.at("b.log"), "");
-        let (mut fs, recognised) = logs.start(&row).await;
-        assert_eq!(recognised.len(), 1, "{mode}");
-        rename(&logs.at("b.log"), &logs.at("c.log"), "three\n");
-        let rest = (logs.at("c.log"), 8, 14);
-        assert_eq!(ranges(&mut fs).await, [rest], "{mode}");
+        for copied in [false, true] {
+            let logs = Logs::new(whole, false);
+            let row = row_of(&logs.archived(&mut logs.source(), "one\ntwo\n").await);
+            logs.moved(copied, "b.log");
+            let (mut fs, recognised) = logs.start(&row).await;
+            assert_eq!(recognised.len(), 1, "{mode}, copied {copied}");
+            rename(&logs.at("b.log"), &logs.at("c.log"), "three\n");
+            let rest = (logs.at("c.log"), 8, 14);
+            assert_eq!(ranges(&mut fs).await, [rest], "{mode}, copied {copied}");
+        }
+    }
+}
+
+/// What a start recognised is archived under the earlier name. A new file that
+/// is given the inode later, and has the two pages, is another one: nothing of
+/// it is archived there, or what is missing of it would be passed over.
+#[tokio::test]
+async fn what_a_start_recognised_does_not_stand_for_a_new_file_with_the_inode() {
+    let (old, new) = (
+        long(),
+        long().replace("line 700\n", "LINE 700\n") + "more\n",
+    );
+    for (mode, whole) in MODES {
+        for copied in [false, true] {
+            let case = format!("{mode}, copied {copied}");
+            let logs = Logs::new(whole, false);
+            let row = row_of(&logs.archived(&mut logs.source(), &old).await);
+            logs.moved(copied, "b.log");
+            let (mut fs, recognised) = logs.start(&row).await;
+            assert_eq!(recognised.len(), 1, "{case}");
+            for is_new in [false, true] {
+                let at = logs.at("b.log");
+                if is_new {
+                    std::fs::remove_file(&at).unwrap();
+                    std::thread::sleep(Duration::from_millis(30));
+                    std::fs::write(&at, &new).unwrap();
+                } else {
+                    std::fs::write(&at, old.clone() + "more\n").unwrap();
+                }
+                let (range, end) = read_all(&mut fs).await.remove(0);
+                let from = if is_new { 0 } else { old.len() as u64 };
+                assert_eq!(range.1, from, "{case}: the control");
+                // Not every filesystem gives the number away again at once.
+                let noted = fs.resumed.get_mut(&at).unwrap();
+                if let ProgressMarker::File { inode, .. } = noted {
+                    *inode = Some(inode_at(&at));
+                }
+                let reached = fs.reach_range(&end, &end).await;
+                let Some(Reached::Same(file)) = reached else {
+                    panic!("{case}: {reached:?}");
+                };
+                let stands = file.resumed().unwrap().is_some();
+                assert_eq!(stands, !is_new, "{case}, new {is_new}");
+            }
+        }
     }
 }
 
