@@ -810,8 +810,9 @@ $fn$ LANGUAGE plpgsql;",
     // ---- 7. What a start asks about a file with a long history ----
     // The answer comes from the rows next to the byte, by the index that has
     // the ends of a path in their order.
-    let long = test_battery::A_LONG_HISTORY_POSTGRES;
-    admin.execute_raw(long).await.unwrap();
+    let long = test_battery::a_long_history_postgres("history", 20_000);
+    admin.execute_raw(&long).await.unwrap();
+    admin.execute_raw("ANALYZE batches").await.unwrap();
     test_battery::a_long_history_is_not_read_to_its_end(&store).await;
     for (inode, at, _) in test_battery::OF_A_LONG_HISTORY {
         let of = (test_battery::LONG_PATH, inode, at);
@@ -832,11 +833,172 @@ $fn$ LANGUAGE plpgsql;",
         assert!(read.sum::<f64>() <= most, "{of:?}: {plan:#?}");
     }
 
+    // ---- 8. What is committed over a range ----
+    // Many histories: the answer is that of the query that read every row of
+    // the path.
+    test_battery::write_the_histories(&store).await;
+    let commit = test_battery::COMMIT_THE_HISTORIES;
+    admin.execute_raw(commit).await.unwrap();
+    let mut seen = test_battery::AnswersSeen::default();
+    let mut parts = test_battery::PartsSeen::default();
+    for ask in test_battery::questions_of_the_histories() {
+        let whole = store.committed_over_from_the_whole_path(
+            &ask.source_type,
+            &ask.path,
+            ask.inode,
+            ask.range.clone(),
+        );
+        let whole = whole.await.unwrap();
+        let answer = store.committed_over_within(
+            ask.source_type.clone(),
+            &ask.path,
+            ask.inode,
+            ask.range.clone(),
+            (&ask.after.0, &ask.after.1),
+            test_battery::LOW_LIMITS,
+        );
+        parts.compare(&ask, &answer.await.unwrap(), &whole);
+        parts.compare_newest(&store, &ask, &whole).await;
+        let below = store.committed_over_from_the_whole_path(
+            &ask.source_type,
+            &ask.path,
+            ask.inode,
+            0..ask.range.start + 1,
+        );
+        let (_, below) = below.await.unwrap();
+        seen.compare(&store, &ask, whole, !below.is_empty()).await;
+    }
+    seen.check(false);
+    parts.check();
+
+    // A path with more rows than are read: each part gives the rows that only it
+    // has.
+    test_battery::write_the_rows_of_each_part(&store).await;
+    for ask in test_battery::OF_EACH_PART {
+        let (path, limits) = (test_battery::PARTS_PATH, test_battery::ONE_OF_EACH_PART);
+        let (inode, range) = (ask.0, ask.1.clone());
+        let of = vtop_core::types::SourceType::File;
+        let answer = store.committed_over_within(of, path, inode, range, ("", ""), limits);
+        test_battery::has_the_row_of_each_part(&ask, &answer.await.unwrap());
+    }
+
+    // A long history: no more rows are read than the limit of each question, and
+    // no more of 100,000 than of 20,000. Nor does it take statistics: the longer one
+    // is asked about with those of before it was written, without any, which is how a
+    // restored ledger is, with those of before any batch was committed, and with fresh
+    // ones. Each state is made here: an ANALYZE by the server itself would decide what
+    // is tested.
+    test_battery::what_is_committed_over_a_range_of_a_long_history(&store).await;
+    let longer = "ALTER TABLE batches SET (autovacuum_enabled = false); ANALYZE batches; "
+        .to_owned()
+        + &test_battery::a_long_history_postgres("longer", 100_000);
+    admin.execute_raw(&longer).await.unwrap();
+    let mut of_the_first = Vec::new();
+    let no_statistics = "DELETE FROM pg_statistic WHERE starelid = 'batches'::regclass";
+    // Then an index on the state alone looks as good as one that has the path.
+    let of_when_none_was_committed = "\
+        ALTER TABLE batches DISABLE TRIGGER USER; \
+        CREATE TEMP TABLE done AS SELECT batch_id FROM batches WHERE state = 'source_committed'; \
+        UPDATE batches SET state = 'verified' WHERE state = 'source_committed'; \
+        ANALYZE batches; \
+        UPDATE batches SET state = 'source_committed' \
+         WHERE batch_id IN (SELECT batch_id FROM done); \
+        DROP TABLE done; \
+        ALTER TABLE batches ENABLE TRIGGER USER";
+    for (path, rows, late, first) in [
+        ("/longer.log", 100_000, "2020-01-02T03:45:00", "SELECT 1"),
+        ("/history.log", 20_000, "2020-01-01T05:31:40", no_statistics),
+        ("/longer.log", 100_000, "2020-01-02T03:45:00", "SELECT 1"),
+        (
+            "/longer.log",
+            100_000,
+            "2020-01-02T03:45:00",
+            of_when_none_was_committed,
+        ),
+        (
+            "/longer.log",
+            100_000,
+            "2020-01-02T03:45:00",
+            "ANALYZE batches",
+        ),
+    ] {
+        admin.execute_raw(first).await.unwrap();
+        let mut of_path = Vec::new();
+        // Late in the file, amid it, the file that came after it, and one that has
+        // no row there. After the last hundred rows, and after nearly none.
+        for (inode, from) in [(1, rows * 10 - 1_000), (1, 100_000), (2, 100_000), (3, 0)] {
+            for after in [late, "2020-01-01T00:00:10"] {
+                let work = admin.work_of_committed_over(path, inode, from..from + 10, after);
+                of_path.extend(work.await.unwrap().iter().map(rows_read));
+            }
+        }
+        if of_the_first.is_empty() {
+            of_the_first.clone_from(&of_path);
+        }
+        assert_eq!(of_path, of_the_first, "{path}, {first}");
+    }
+    // All 20,000 of this one end at the same byte.
+    for inode in [7, 3] {
+        let work = admin.work_of_committed_over("/long.log", inode, 0..10, "");
+        work.await.unwrap().iter().for_each(|work| {
+            rows_read(work);
+        });
+    }
+    let again = "ALTER TABLE batches RESET (autovacuum_enabled)";
+    admin.execute_raw(again).await.unwrap();
+
+    // ---- 9. The settings of that read end with it ----
+    // One connection, so the next query has the one that the read had.
+    let store = PgStateStore::connect_once(&runtime_conn).await.unwrap();
+    let before = store.settings_of_a_connection().await.unwrap();
+    assert_eq!(before.1, "on off read committed");
+    let ask = || {
+        let of = vtop_core::types::SourceType::File;
+        store.committed_over(of, "/history.log", 1, 100_000..100_010, ("", ""))
+    };
+    ask().await.unwrap();
+    let after = store.settings_of_a_connection().await.unwrap();
+    assert_eq!(after, before, "after a read");
+    // One that fails after it began.
+    let rename = "ALTER TABLE batches RENAME COLUMN created_at TO created_at_away";
+    admin.execute_raw(rename).await.unwrap();
+    let failed = ask().await;
+    let back = "ALTER TABLE batches RENAME COLUMN created_at_away TO created_at";
+    admin.execute_raw(back).await.unwrap();
+    failed.expect_err("a read of a table without the column");
+    let after = store.settings_of_a_connection().await.unwrap();
+    assert_eq!(after, before, "after a read that failed");
+    // One that is dropped while it waits for the table, as at the deadline of a
+    // request.
+    let until = |lock: &str| {
+        format!(
+            "DO $$ BEGIN WHILE NOT EXISTS (SELECT 1 FROM pg_locks \
+               WHERE relation = 'batches'::regclass AND {lock}) \
+             LOOP PERFORM pg_sleep(0.01); END LOOP; END $$"
+        )
+    };
+    let holder = PgStateStore::connect(&migrator_conn).await.unwrap();
+    let hold = tokio::spawn(async move {
+        let hold = "BEGIN; LOCK TABLE batches IN ACCESS EXCLUSIVE MODE; \
+                    SELECT pg_sleep(3); COMMIT";
+        holder.execute_raw(hold).await
+    });
+    let is_held = until("granted AND mode = 'AccessExclusiveLock'");
+    admin.execute_raw(&is_held).await.unwrap();
+    let is_waiting = until("NOT granted AND mode = 'AccessShareLock'");
+    tokio::select! {
+        answer = ask() => panic!("the table is locked: {answer:?}"),
+        waiting = admin.execute_raw(&is_waiting) => waiting.unwrap(),
+    }
+    hold.await.unwrap().unwrap();
+    let after = store.settings_of_a_connection().await.unwrap();
+    assert_eq!(after, before, "after a read that was dropped");
+
     // An end that is text the index refuses, see below.
     let damaged = [None, Some(serde_json::Value::Null)];
     test_battery::a_row_without_an_end_is_not_passed_over(&admin, &damaged).await;
 
-    // ---- 8. Rows that cannot be read, and the oldest ledger there is ----
+    // ---- 10. Rows that cannot be read, and the oldest ledger there is ----
     admin.execute_raw("TRUNCATE batches").await.unwrap();
     test_battery::every_shape_of_position_since_v0_1_0_is_read(&admin).await;
     // Two indexes have the end as a number, so PostgreSQL itself refuses text
@@ -894,4 +1056,26 @@ $fn$ LANGUAGE plpgsql;",
     PgStateStore::migrate(&migrator_conn).await.unwrap();
     let admin = PgStateStore::connect(&migrator_conn).await.unwrap();
     test_battery::a_ledger_of_v0_1_0_is_read(&admin).await;
+}
+
+/// The rows that the scans of a plan passed on, and those they read and left out:
+/// no more than the most of them.
+fn rows_read((most, plan): &(i64, Vec<String>)) -> f64 {
+    let (mut read, mut of_scan, mut scans) = (0.0, false, 0);
+    for line in plan {
+        let passed = line.split_once("actual rows=");
+        if passed.is_some() || line.contains("(never executed)") {
+            of_scan = line.contains(" on batches");
+            scans += usize::from(of_scan);
+        }
+        let left_out = line.split_once("Rows Removed by ");
+        let left_out = left_out.and_then(|(_, by)| by.split_once(": "));
+        if let (true, Some((_, rows))) = (of_scan, passed.or(left_out)) {
+            let rows = rows.split(' ').next().unwrap_or_default();
+            read += rows.parse::<f64>().expect("a number of rows");
+        }
+    }
+    assert!(scans > 0, "{plan:#?}");
+    assert!(read <= *most as f64, "{read} rows, not {most}: {plan:#?}");
+    read
 }
