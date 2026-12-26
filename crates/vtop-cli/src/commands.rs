@@ -1,5 +1,6 @@
 //! `vtopctl` command-line interface.
 
+use crate::batch_list::{print_batches, BatchArgs, Status};
 use crate::engine::Engine;
 use clap::{Parser, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
@@ -51,22 +52,38 @@ pub enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Run recovery / replay for incomplete batches (optionally one batch).
+    /// Run recovery once, for every batch that is not finished. The engine has
+    /// to be stopped.
     Replay {
+        /// Print the state of this batch first. Recovery covers every batch
+        /// that is not finished, whichever one this names.
         #[arg(long)]
         batch_id: Option<String>,
         #[arg(long)]
         config: PathBuf,
     },
-    /// Show a summary of batch states.
+    /// Count the batches in each state, and name the newest that failed: their
+    /// source, range and error. With --json it prints the counts only.
     Status {
         #[arg(long)]
         config: PathBuf,
+        #[command(flatten)]
+        batches: BatchArgs,
+        /// Name at most this many failed batches. 0 names none.
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u32).range(0..=1_000))]
+        limit: u32,
     },
-    /// List all batches in the state store.
+    /// List the batches in the ledger, newest first, with their source and
+    /// range, and the error of those that failed. --json adds the id, the
+    /// times, and the object and manifest of every batch.
     ListBatches {
         #[arg(long)]
         config: PathBuf,
+        #[command(flatten)]
+        batches: BatchArgs,
+        /// List at most this many batches: the newest.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: Option<u32>,
     },
     /// Verify a manifest object in storage.
     VerifyManifest {
@@ -590,74 +607,6 @@ fn print_sources(
     out.flush()
 }
 
-/// Rows `list-batches` reads and prints at a time.
-const LIST_PAGE: usize = 500;
-
-/// `list-batches`: the ledger's rows, newest first, a page at a time (#736).
-///
-/// The ids are read first and each page of rows by its ids, so no statement
-/// is open while a page is printed: a pager left open over the output would
-/// otherwise hold a snapshot, and SQLite's WAL or PostgreSQL's dead rows
-/// would grow behind it. A row that a prune deletes before its page is left
-/// out, and a row is printed as it was when its page was read.
-async fn print_batches(store: &dyn vtop_state::StateStore, json: bool) -> Result<(), VtopError> {
-    let ids = store.batch_ids_newest_first().await?;
-    let mut rows = crate::report::JsonRows::top_level();
-    let mut out = crate::report::Printer::stdout();
-    let mut header = !json;
-    // Nothing is printed before the first page was read: a ledger that cannot
-    // be read at all prints no table. An error later leaves a JSON array
-    // without its end, which does not parse.
-    let mut pages = ids.chunks(LIST_PAGE);
-    let mut page = pages.next().unwrap_or_default();
-    loop {
-        let mut found: std::collections::HashMap<String, vtop_state::BatchRecord> = store
-            .batches_by_ids(page)
-            .await?
-            .into_iter()
-            .map(|row| (row.batch_id.clone(), row))
-            .collect();
-        if std::mem::take(&mut header) {
-            out.line(&format!(
-                "{:<18} {:<10} {:<14} SOURCE",
-                "STATE", "RECORDS", "TYPE"
-            ))?;
-        }
-        for b in page.iter().filter_map(|id| found.remove(id)) {
-            if json {
-                let row = serde_json::json!({
-                    "batch_id": b.batch_id,
-                    "state": b.state.as_str(),
-                    "source_type": b.source_type.as_str(),
-                    "source_name": b.source_name,
-                    "object_uri": b.object_uri,
-                    "record_count": b.record_count,
-                });
-                out.text(&rows.row(&row)?)?;
-            } else {
-                out.line(&format!(
-                    "{:<18} {:<10} {:<14} {}",
-                    b.state,
-                    b.record_count.unwrap_or(0),
-                    b.source_type,
-                    b.source_name
-                ))?;
-            }
-        }
-        match pages.next() {
-            Some(next) => page = next,
-            None => break,
-        }
-        // Before the ledger is asked again: a page is on its way to the
-        // reader while the next one is read. The last page goes with the end.
-        out.flush()?;
-    }
-    if json {
-        out.line(rows.end())?;
-    }
-    out.flush()
-}
-
 /// What `process-once` prints on stdout and on stderr: its batches, then the
 /// `notes` on what it did not archive.
 ///
@@ -929,7 +878,11 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             .instrument(span)
             .await
         }
-        Command::Status { config } => {
+        Command::Status {
+            config,
+            batches,
+            limit,
+        } => {
             let (cfg, streams) = load(config)?;
             init_tracing(
                 cli.log_level.as_deref().unwrap_or(&cfg.engine.log_level),
@@ -940,29 +893,24 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
-            // Counted from whole rows, not by the database: a row this release
-            // cannot read fails the command, as it fails every other.
-            let mut total = 0usize;
-            let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
-            engine
-                .store
-                .for_each_batch(&mut |b| {
-                    total += 1;
-                    *counts.entry(b.state.to_string()).or_default() += 1;
-                    Ok(())
-                })
-                .await?;
+            let filter = batches.clone().filter();
+            let status = Status::read(engine.store.as_ref(), &filter, *limit as usize).await?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&counts)?);
+                println!("{}", serde_json::to_string_pretty(&status.counts)?);
             } else {
-                println!("total batches: {total}");
-                for (state, n) in counts {
-                    println!("  {state:<18} {n}");
+                let mut out = crate::report::Printer::stdout();
+                for line in status.lines(chrono::Utc::now()) {
+                    out.line(&line)?;
                 }
+                out.flush()?;
             }
             Ok(())
         }
-        Command::ListBatches { config } => {
+        Command::ListBatches {
+            config,
+            batches,
+            limit,
+        } => {
             let (cfg, streams) = load(config)?;
             init_tracing(
                 cli.log_level.as_deref().unwrap_or(&cfg.engine.log_level),
@@ -973,7 +921,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             // under the override is recorded in the audit file too (#733).
             crate::audit::init_sink(&cfg.secret_policy())?;
             let engine = Engine::new(cfg, streams).await?;
-            print_batches(engine.store.as_ref(), cli.json).await
+            let filter = batches.clone().filter();
+            print_batches(engine.store.as_ref(), cli.json, &filter, *limit).await
         }
         Command::VerifyManifest { manifest, config } => {
             let (cfg, streams) = load(config)?;

@@ -17,7 +17,7 @@
 //! incomplete. The worst case is a range archived twice, never a lost one.
 
 use crate::models::{
-    BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, HeldByAnother,
 };
 use crate::store::{BatchVisitor, CommittedPathVisitor, StateStore};
 use async_trait::async_trait;
@@ -292,6 +292,19 @@ impl StateStore for DeadlineStore {
             "batch_ids_newest_first",
             self.scan,
             self.inner.batch_ids_newest_first(),
+        )
+        .await
+    }
+
+    async fn batch_ids_matching(
+        &self,
+        filter: &BatchFilter,
+        limit: Option<u32>,
+    ) -> Result<Vec<String>, VtopError> {
+        self.within(
+            "batch_ids_matching",
+            self.scan,
+            self.inner.batch_ids_matching(filter, limit),
         )
         .await
     }
@@ -688,6 +701,12 @@ mod tests {
         assert_expired(
             store.batch_ids_newest_first().await,
             "batch_ids_newest_first",
+        );
+        assert_expired(
+            store
+                .batch_ids_matching(&BatchFilter::default(), None)
+                .await,
+            "batch_ids_matching",
         );
         assert_expired(
             store.newest_object_uris(None, 1).await,

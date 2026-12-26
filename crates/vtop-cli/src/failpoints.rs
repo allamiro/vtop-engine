@@ -370,6 +370,13 @@ pub(crate) mod wrap {
         async fn batch_ids_newest_first(&self) -> Result<Vec<String>, VtopError> {
             self.0.batch_ids_newest_first().await
         }
+        async fn batch_ids_matching(
+            &self,
+            filter: &vtop_state::BatchFilter,
+            limit: Option<u32>,
+        ) -> Result<Vec<String>, VtopError> {
+            self.0.batch_ids_matching(filter, limit).await
+        }
         async fn batches_by_ids(
             &self,
             batch_ids: &[String],

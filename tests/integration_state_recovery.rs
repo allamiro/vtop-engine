@@ -1552,14 +1552,7 @@ async fn verified_ledger(
     );
     cfg.engine.tenant = tenant.into();
     cfg.upload.require_strong_verification = strict;
-    if url.starts_with("postgres") {
-        // The engine takes a PostgreSQL URL only from a secret reference:
-        // the variable the Postgres test reads `url` from.
-        cfg.engine.state_store =
-            vtop_core::config::StateStoreConfig::Env(vtop_core::config::StateStoreEnvRef {
-                env: "VTOP_TEST_POSTGRES".into(),
-            });
-    }
+    refer_to_postgres(&mut cfg, url);
     let engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
         .await
         .unwrap();
@@ -1719,6 +1712,87 @@ async fn on_postgres_a_recovered_commit_is_counted_by_its_stored_class() {
     })
     .await;
     admin.execute_raw("TRUNCATE batches").await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    assert_recovery_keeps_why_a_batch_failed(dir.path(), &url, &admin).await;
+    admin.execute_raw("TRUNCATE batches").await.unwrap();
+}
+
+/// The engine takes a PostgreSQL URL only from a secret reference: the variable
+/// the Postgres test reads `url` from.
+fn refer_to_postgres(cfg: &mut vtop_core::config::VtopConfig, url: &str) {
+    if url.starts_with("postgres") {
+        cfg.engine.state_store =
+            vtop_core::config::StateStoreConfig::Env(vtop_core::config::StateStoreEnvRef {
+                env: "VTOP_TEST_POSTGRES".into(),
+            });
+    }
+}
+
+/// Two starts, with ranges that no source has committed past: the text of each
+/// row afterwards. `vtopctl status` shows it, so the reason of a failure must
+/// not be replaced by the word that recovery saw the row.
+async fn assert_recovery_keeps_why_a_batch_failed(dir: &Path, url: &str, store: &dyn StateStore) {
+    let input = dir.join("in.log");
+    std::fs::write(&input, vec![b'x'; 28]).unwrap();
+    let path = input.to_str().unwrap();
+    let recovered = "recovered: replay required";
+    // Written half-way by the retirement of a copy: why it was to be retired,
+    // and not why it is read again.
+    let copy = "superseded: batch b-other committed the same range";
+    let rows = [
+        (
+            "b-handed-back",
+            Some("upload failed"),
+            true,
+            "upload failed",
+        ),
+        ("b-failed", Some("no space left"), false, "no space left"),
+        ("b-cut-off", None, false, recovered),
+        ("b-copy", Some(copy), false, recovered),
+    ];
+    for (n, (id, error, handed_back, _)) in (0u64..).zip(rows) {
+        let range = (n * 7, (n + 1) * 7);
+        let row = file_row(
+            id,
+            path,
+            inode_of(&input),
+            range,
+            "2026-01-01T00:00:00+00:00",
+        );
+        store.save_batch_state(&row).await.unwrap();
+        if let Some(error) = error {
+            store.mark_failed(id, error).await.unwrap();
+        }
+        if handed_back {
+            let state = BatchState::ReplayRequired;
+            let patch = BatchPatch::default();
+            store.update_batch_state(id, state, &patch).await.unwrap();
+        }
+    }
+    for start in 1..=2 {
+        let work = dir.join("work");
+        let mut cfg = file_config(work.to_str().unwrap(), url, vec![path.into()], "mock");
+        refer_to_postgres(&mut cfg, url);
+        let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let summary = engine.recover().await.unwrap();
+        assert_eq!(summary.replay_required, 4, "start {start}: {summary:?}");
+        for (id, _, _, expected) in rows {
+            let row = store.get_batch(id).await.unwrap().unwrap();
+            assert_eq!(row.state, BatchState::ReplayRequired, "start {start}: {id}");
+            let error = row.error_message.as_deref();
+            assert_eq!(error, Some(expected), "start {start}: {id}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_keeps_why_a_batch_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite://{}", dir.path().join("state.db").display());
+    let store = SqliteStateStore::connect(&url).await.unwrap();
+    assert_recovery_keeps_why_a_batch_failed(dir.path(), &url, &store).await;
 }
 
 /// `vtop_verification_backend_limited_total` for one tenant's raw file batches.

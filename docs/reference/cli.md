@@ -37,6 +37,11 @@ cargo run -p vtop-cli -- list-batches \
   --config examples/config.yaml \
   --json
 
+# The batches that failed, with their source, range and error.
+cargo run -p vtop-cli -- list-batches \
+  --state failed,replay_required \
+  --config examples/config.yaml
+
 cargo run -p vtop-cli -- verify-manifest \
   --manifest s3://telemetry-data/.../batch.manifest.json \
   --config examples/config.yaml

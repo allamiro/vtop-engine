@@ -7,6 +7,7 @@
 mod archive_check;
 mod archive_place;
 pub mod audit;
+mod batch_list;
 mod bucket_versioning;
 pub mod commands;
 #[cfg(test)]
