@@ -222,7 +222,10 @@ Every failure is counted on `vtop_audit_write_failures_total{sink}`. On a
 metadata node `sink="log"` counts a record that could not be built at all. The
 node writes a short record in its place: the action, the command, the actor (for
 an applied record, the node that applied it), the outcome, the request id, and
-the log index and term, with a `reason` that says what was left out.
+the log index and term, with a `reason` that says what was left out. A data node
+does the same for the record of a refused native session and of a segment
+transfer. Its short record leaves out the range, the name in the client's
+certificate and the reason of the refusal.
 
 ## Reading it
 

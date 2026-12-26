@@ -2185,7 +2185,7 @@ async fn run_leader(
                 served
             }
             // The gateway ending first is the shutdown both share — the
-            // native server is about to return too — or its listener failing
+            // native server is about to return too — or its task failing
             // (review): a leader whose advertised Kafka endpoint is gone must
             // not stay ready, so the node exits the way it does when the
             // native server fails, and a restart brings both back.
