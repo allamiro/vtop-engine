@@ -1,0 +1,69 @@
+name: "scratch: proof"
+on:
+  push:
+    branches: ["scratch/notes-left"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-notes-left
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  notes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      KAFKA_IMAGE: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+      KAFKA_BROKER_NAME: vtop-kafka-broker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - id: check
+        run: |
+          cargo clippy -p vtop-state -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+          cargo clippy -p vtop-cli --no-default-features --locked -- -D warnings
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        env:
+          VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        run: |
+          cargo test -p vtop-state --features test-support --lib --locked --no-fail-fast
+          cargo test -p vtop-state --features postgres,test-support --test pg_battery --locked --no-fail-fast
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: |
+          cargo test -p vtop-adapters --lib --locked --no-fail-fast
+          cargo test -p vtop-cli --locked --no-fail-fast --lib --test process_once_messages --test process_once_kafka_waits --test process_once_backlog --test process_once_rebuild --test open_last_line --test output_not_written
+      - name: a topic that an earlier release did not read from its beginning
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain
+          mkdir "$RUNNER_TEMP/old" && cd "$RUNNER_TEMP/old"
+          gh release download v0.12.8 -R "$GITHUB_REPOSITORY" -p '*x86_64-unknown-linux-gnu.tar.gz' -p SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          tar xzf ./*.tar.gz
+          echo "RECREATED_OLD_VTOPCTL=$(find "$PWD" -name vtopctl -type f | head -n 1)" | tee -a "$GITHUB_ENV" > env; . ./env; export RECREATED_OLD_VTOPCTL
+          cd "$GITHUB_WORKSPACE"
+          cargo build -q --locked -p vtop-cli --features failpoints,postgres
+          bash scripts/kafka-recreated-topic.sh target/debug/vtopctl skipped
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: python3 .github/scratch/without.py
