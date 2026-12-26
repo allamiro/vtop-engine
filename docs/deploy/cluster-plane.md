@@ -315,6 +315,11 @@ chart's co-located shape: with release binaries and the chart's default lease
 (15 s) a producer resumed 12.5 s to 15.9 s after the leader was killed, on one
 GitHub-hosted runner (2 vCPUs, every process on one host)
 ([Kafka clients and a failover](../LIVE_CHAOS_VALIDATION.md#kafka-clients-and-a-failover-751)).
+Those ranges were nearly empty. The survivor reads the whole range before it
+serves it. From v0.13.0 that adds about 3 s (1 KiB records) to 8 s (100-byte
+records) for each GiB the range holds on a 4-vCPU runner, and twice that before
+([measured](../LIVE_CHAOS_VALIDATION.md#the-time-grows-with-the-retained-range)).
+Set `retention.max_total_bytes` with that in mind.
 A leader that stalls past its lease and comes back acknowledges nothing and
 refuses by name (scenario 32).
 

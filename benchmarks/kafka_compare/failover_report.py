@@ -435,7 +435,9 @@ def write_markdown(run: fschema.FailoverRun, images: dict[str, str], csv_rel: di
         "every 5 s, polled every 2 s), four runs each on one GitHub-hosted runner (2 vCPUs, every process on one "
         "host), producers resumed 12.5 s to 13.5 s after the kill under librdkafka and 13.7 s to 15.9 s under the "
         "JVM client, in the split shape and in the co-located `vtop-node node` shape this page's cluster uses "
-        "alike, and a consumer group rejoined and read on 13.0 s to 14.4 s after it. Those numbers are one host "
+        "alike, and a consumer group rejoined and read on 13.0 s to 14.4 s after it. The ranges were nearly empty; "
+        "a new leader reads the whole range before it serves, so [the time grows with what a range retains]"
+        "(../LIVE_CHAOS_VALIDATION.md#the-time-grows-with-the-retained-range). Those numbers are one host "
         "and a different client path from the ones below, so they are not comparable with them.")
     add("")
     add("**What was measured here, labelled everywhere:** VTOP's failover through its **native** client "

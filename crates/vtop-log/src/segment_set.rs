@@ -29,7 +29,7 @@
 //! a boundary, and the two halves could then be transferred, truncated, or
 //! retained independently.
 
-use crate::catalog::unfinished_first_segment;
+use crate::catalog::{unfinished_first_segment, DiscoveredRange};
 use crate::env::{Env, OpenMode};
 use crate::producer_snapshot::ProducerSnapshot;
 use crate::retention_intent::{RetainedSegment, RetentionIntent, RETENTION_INTENT_FILE};
@@ -37,7 +37,7 @@ use crate::roll_intent::{RollIntent, ROLL_INTENT_FILE};
 use crate::segment::{
     finish_first_segment, io_error, remove_roll_intent, rewrite_empty_header_in_place,
     roll_in_with, segment_stem, write_atomic, ActiveSegment, FirstSegmentHeader, SegmentReader,
-    SuccessorConfig, UnfinishedCreation,
+    SuccessorConfig, UnfinishedCreation, UnmendedReader,
 };
 use crate::truncate_intent::{DoomedSegment, TruncateIntent, TRUNCATE_INTENT_FILE};
 use crate::{
@@ -115,16 +115,17 @@ fn finish_pending_retention(env: &Env, directory: &Path) -> VtopLogResult<()> {
     Ok(())
 }
 
-/// The catalog of a range that is about to be opened, its markers finished.
+/// What discovery finds in a range that is about to be opened, its markers
+/// finished.
 ///
 /// One that discovery can decode was finished and removed before, unless the
 /// disk gave other bytes for it then. The range does not open beside it;
 /// another open reads it again.
-fn discover_to_open(env: &Env, directory: &Path) -> VtopLogResult<StartupCatalog> {
-    let catalog = StartupCatalog::discover_in(env, directory)?;
-    let unfinished = catalog.truncate_intent.as_ref();
-    match unfinished.or(catalog.retention_intent.as_ref()) {
-        None => Ok(catalog),
+fn discover_to_open(env: &Env, directory: &Path) -> VtopLogResult<DiscoveredRange> {
+    let found = StartupCatalog::discover_range_in(env, directory)?;
+    let unfinished = found.catalog.truncate_intent.as_ref();
+    match unfinished.or(found.catalog.retention_intent.as_ref()) {
+        None => Ok(found),
         Some(marker) => Err(io_error(
             marker,
             std::io::Error::other("two reads of this file gave different bytes"),
@@ -726,6 +727,39 @@ fn finish_creation(
     }
 }
 
+/// The first two segments, the open one last, of which the second does not
+/// begin where the first ends. Discovery refuses an overlap and not a gap.
+fn first_gap(entries: &[CatalogEntry]) -> Option<(&CatalogEntry, &CatalogEntry)> {
+    let mut ordered: Vec<_> = entries.iter().collect();
+    ordered.sort_by_key(|entry| {
+        let open = entry.state == CatalogSegmentState::Active;
+        (open, entry.descriptor.base_offset)
+    });
+    let mut pairs = ordered.windows(2).map(|pair| (pair[0], pair[1]));
+    pairs.find(|(before, after)| before.next_offset != after.descriptor.base_offset)
+}
+
+fn gap_error(state: CatalogSegmentState, begins: u64, ended: u64) -> LogError {
+    LogError::InvalidDescriptor(match state {
+        CatalogSegmentState::Sealed => {
+            format!("segment begins at offset {begins} but the previous one ended at {ended}")
+        }
+        CatalogSegmentState::Active => format!(
+            "active segment begins at offset {begins} but the last sealed one ended at {ended}"
+        ),
+    })
+}
+
+/// The sealed segments of a range that is known to be whole, by offset, with
+/// the sidecars rewritten that were missing or wrong.
+fn in_order(env: &Env, mut sealed: Vec<UnmendedReader>) -> VtopLogResult<Vec<SegmentReader>> {
+    sealed.sort_by_key(UnmendedReader::base_offset);
+    sealed
+        .into_iter()
+        .map(|reader| reader.into_reader(env))
+        .collect()
+}
+
 fn first_segment_path(directory: &Path, base_offset: u64) -> PathBuf {
     directory.join(format!("{}.active", segment_stem(base_offset)))
 }
@@ -757,27 +791,35 @@ impl SegmentSet {
         // the marker says exactly which prefix is doomed. Finish it before
         // discovery so the catalog sees the completed range (#290).
         finish_pending_retention(env, &directory)?;
-        let mut catalog = discover_to_open(env, &directory)?;
-        sweep_interrupted_writes(env, &directory, &catalog);
+        // The segments are read here, once, and handed to the range below.
+        let mut found = discover_to_open(env, &directory)?;
+        sweep_interrupted_writes(env, &directory, &found.catalog);
         // The roll-window repairs, to a fixed point: discarding a torn
         // successor can expose the orphan sidecar its roll wrote first, so
         // one pass is not always enough. Two suffice — the windows are
         // sequential — and the bound is a backstop, not a loop condition.
         let roll = pending_roll(env, &directory)?.ok();
         for _ in 0..3 {
-            if sweep_roll_window_sidecar(env, &directory, &catalog)?
-                || repair_roll_window_successor(env, &catalog)?
-                || discard_unfinished_successor(env, &directory, &catalog, roll.as_ref())?
+            if sweep_roll_window_sidecar(env, &directory, &found.catalog)?
+                || repair_roll_window_successor(env, &found.catalog)?
+                || discard_unfinished_successor(env, &directory, &found.catalog, roll.as_ref())?
             {
                 // The layout changed — a consumed sidecar, a rebuilt
                 // boundary, or a discarded torn create — so re-read it: the
                 // refusal below must describe what is on disk NOW, and a
-                // healed tail must open normally.
-                catalog = discover_to_open(env, &directory)?;
+                // healed tail must open normally. What was read before goes
+                // first, or every segment would be held open twice.
+                drop(found);
+                found = discover_to_open(env, &directory)?;
             } else {
                 break;
             }
         }
+        let DiscoveredRange {
+            catalog,
+            sealed,
+            mut tails,
+        } = found;
         if !catalog.quarantined.is_empty() {
             // Name every quarantined bundle and its reasons in the refusal.
             // This error is what an operator sees at startup, and "N
@@ -812,28 +854,15 @@ impl SegmentSet {
         // below compares OFFSETS, and two different ranges can abut perfectly.
         validate_single_lineage(&catalog.entries, &directory)?;
 
-        let mut sealed_paths: Vec<(u64, PathBuf)> = Vec::new();
-        let mut active_path: Option<PathBuf> = None;
-        for entry in &catalog.entries {
-            match entry.state {
-                CatalogSegmentState::Sealed => {
-                    sealed_paths.push((entry.descriptor.base_offset, entry.path.clone()));
-                }
-                CatalogSegmentState::Active => {
-                    if active_path.is_some() {
-                        // Discovery already quarantines this, so reaching here
-                        // means the two disagree — refuse rather than pick.
-                        return Err(LogError::InvalidDescriptor(
-                            "range has more than one active segment".to_owned(),
-                        ));
-                    }
-                    active_path = Some(entry.path.clone());
-                }
-            }
+        let tail = tails.pop();
+        if !tails.is_empty() {
+            // Discovery already quarantines this, so reaching here means the
+            // two disagree — refuse rather than pick.
+            return Err(LogError::InvalidDescriptor(
+                "range has more than one active segment".to_owned(),
+            ));
         }
-        sealed_paths.sort_by_key(|(base, _)| *base);
-
-        let Some(active_path) = active_path else {
+        let Some(tail) = tail else {
             // A crash between sealing a segment and creating its successor
             // leaves a range whose tail is closed. That is recoverable — open a
             // new active at its end — but it is a decision for a writer, not
@@ -842,11 +871,16 @@ impl SegmentSet {
             return Err(LogError::TailSealedWithoutSuccessor { directory });
         };
 
-        let mut sealed = Vec::with_capacity(sealed_paths.len());
-        for (_, path) in sealed_paths {
-            sealed.push(SegmentReader::open_in(env, &path)?);
+        // Before anything is written: a range that is refused stays as it was.
+        if let Some((before, after)) = first_gap(&catalog.entries) {
+            return Err(gap_error(
+                after.state,
+                after.descriptor.base_offset,
+                before.next_offset,
+            ));
         }
-        let active = ActiveSegment::recover_in(env, &active_path)?;
+        let sealed = in_order(env, sealed)?;
+        let active = ActiveSegment::recover_checked(env, tail)?;
         // There is a tail, so whatever roll the marker spoke of is over. Left
         // behind, it could later vouch for a tail that somebody deleted.
         remove_roll_intent(env, &directory.join(ROLL_INTENT_FILE))?;
@@ -900,16 +934,18 @@ impl SegmentSet {
         // the marker says exactly which prefix is doomed. Finish it before
         // discovery so the catalog sees the completed range (#290).
         finish_pending_retention(env, &directory)?;
-        let catalog = discover_to_open(env, &directory)?;
-        sweep_interrupted_writes(env, &directory, &catalog);
+        let mut found = discover_to_open(env, &directory)?;
+        sweep_interrupted_writes(env, &directory, &found.catalog);
         // Adoption is exactly the writer the roll-window sidecar is waiting
         // for, and `open_successor_in` rewrites that sidecar from the sealed
         // predecessor — so consuming the orphan here loses nothing.
-        let catalog = if sweep_roll_window_sidecar(env, &directory, &catalog)? {
-            discover_to_open(env, &directory)?
-        } else {
-            catalog
-        };
+        if sweep_roll_window_sidecar(env, &directory, &found.catalog)? {
+            drop(found);
+            found = discover_to_open(env, &directory)?;
+        }
+        let DiscoveredRange {
+            catalog, sealed, ..
+        } = found;
         if !catalog.quarantined.is_empty() {
             return Err(LogError::InvalidDescriptor(format!(
                 "range at {} has {} quarantined artifact bundle(s); refusing to adopt an \
@@ -923,35 +959,25 @@ impl SegmentSet {
         // the difference and discovery does not look across ranges at all.
         validate_single_lineage(&catalog.entries, &directory)?;
 
-        let mut sealed_paths: Vec<(u64, PathBuf)> = Vec::new();
-        for entry in &catalog.entries {
-            match entry.state {
-                CatalogSegmentState::Sealed => {
-                    sealed_paths.push((entry.descriptor.base_offset, entry.path.clone()))
-                }
-                CatalogSegmentState::Active => {
-                    return Err(LogError::InvalidDescriptor(format!(
-                        "range at {} already has an active segment at {}; adoption mints a tail \
-                         and this range has one, so a second would give the same offsets two \
-                         writers. Use `open_in` for a range that is already live.",
-                        directory.display(),
-                        entry.path.display()
-                    )))
-                }
-            }
+        if let Some(tail) = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.state == CatalogSegmentState::Active)
+        {
+            return Err(LogError::InvalidDescriptor(format!(
+                "range at {} already has an active segment at {}; adoption mints a tail and this \
+                 range has one, so a second would give the same offsets two writers. Use \
+                 `open_in` for a range that is already live.",
+                directory.display(),
+                tail.path.display()
+            )));
         }
-        if sealed_paths.is_empty() {
+        if sealed.is_empty() {
             return Err(LogError::InvalidDescriptor(format!(
                 "range at {} holds no sealed segments; there is nothing to adopt and no offset \
                  to begin a tail at. Use `create_in` for a new range.",
                 directory.display()
             )));
-        }
-        sealed_paths.sort_by_key(|(base, _)| *base);
-
-        let mut sealed = Vec::with_capacity(sealed_paths.len());
-        for (_, path) in &sealed_paths {
-            sealed.push(SegmentReader::open_in(env, path)?);
         }
         // Contiguity BEFORE the tail is minted. The wire decoder refuses a
         // gapped listing (#292) and discovery refuses an ambiguous directory,
@@ -959,19 +985,18 @@ impl SegmentSet {
         // backup, a hand-copied directory. Minting a tail onto a prefix with a
         // hole would bless the hole: the range opens from then on, and the
         // missing offsets are simply never served.
-        for pair in sealed.windows(2) {
-            if pair[0].next_offset() != pair[1].base_offset() {
-                return Err(LogError::InvalidDescriptor(format!(
-                    "cannot adopt {}: sealed segments are not contiguous — {} ends at offset {} \
-                     but {} begins at {}. Adopting would make the gap permanent.",
-                    directory.display(),
-                    pair[0].path().display(),
-                    pair[0].next_offset(),
-                    pair[1].path().display(),
-                    pair[1].base_offset()
-                )));
-            }
+        if let Some((before, after)) = first_gap(&catalog.entries) {
+            return Err(LogError::InvalidDescriptor(format!(
+                "cannot adopt {}: sealed segments are not contiguous — {} ends at offset {} but \
+                 {} begins at {}. Adopting would make the gap permanent.",
+                directory.display(),
+                before.path.display(),
+                before.next_offset,
+                after.path.display(),
+                after.descriptor.base_offset
+            )));
         }
+        let sealed = in_order(env, sealed)?;
 
         let last = sealed.last().expect("checked non-empty above");
         let active = crate::segment::open_successor_in(env, last.path(), successor_id)?;
@@ -1273,21 +1298,16 @@ impl SegmentSet {
         for reader in &self.sealed {
             if let Some(expected) = expected {
                 if reader.base_offset() != expected {
-                    return Err(LogError::InvalidDescriptor(format!(
-                        "segment begins at offset {} but the previous one ended at {expected}",
-                        reader.base_offset()
-                    )));
+                    let state = CatalogSegmentState::Sealed;
+                    return Err(gap_error(state, reader.base_offset(), expected));
                 }
             }
             expected = Some(reader.next_offset());
         }
         if let Some(expected) = expected {
             if self.tail().base_offset() != expected {
-                return Err(LogError::InvalidDescriptor(format!(
-                    "active segment begins at offset {} but the last sealed one ended at \
-                     {expected}",
-                    self.tail().base_offset()
-                )));
+                let state = CatalogSegmentState::Active;
+                return Err(gap_error(state, self.tail().base_offset(), expected));
             }
         }
         Ok(())

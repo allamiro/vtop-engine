@@ -1,7 +1,9 @@
 use crate::env::Env;
 use crate::retention_intent::{RetentionIntent, RETENTION_INTENT_FILE};
 use crate::roll_intent::ROLL_INTENT_FILE;
-use crate::segment::{inspect_active_segment, inspect_sealed_segment, SegmentInspection};
+use crate::segment::{
+    check_active_segment, check_sealed_segment, CheckedTail, SegmentInspection, UnmendedReader,
+};
 use crate::truncate_intent::{TruncateIntent, TRUNCATE_INTENT_FILE};
 use crate::{LogError, SegmentDescriptor, SegmentId, VtopLogResult};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,18 +124,53 @@ pub struct StartupCatalog {
     pub temporary: Vec<PathBuf>,
 }
 
+/// A directory's catalog, with the segments that discovery read to make it, so
+/// that opening the range does not read them again.
+///
+/// They match `catalog.entries` one for one.
+pub(crate) struct DiscoveredRange {
+    pub(crate) catalog: StartupCatalog,
+    pub(crate) sealed: Vec<UnmendedReader>,
+    pub(crate) tails: Vec<CheckedTail>,
+}
+
+/// What discovery read of one segment and hands on.
+enum Checked {
+    Active(Box<CheckedTail>),
+    Sealed(Box<UnmendedReader>),
+}
+
+/// `EMFILE` or `ENFILE`: the process, or the host, may open no more files.
+fn out_of_file_descriptors(error: &LogError) -> bool {
+    matches!(error, LogError::Io { source, .. } if matches!(source.raw_os_error(), Some(23 | 24)))
+}
+
 impl StartupCatalog {
     /// Discover and validate native-log artifacts in one directory.
     ///
     /// Invalid or ambiguous bundles are described in `quarantined`; this
     /// method never moves, deletes, repairs, truncates, or otherwise modifies
     /// them. Files unrelated to the native segment naming contract are ignored.
+    ///
+    /// One failure is an error and not a quarantine: to run out of file
+    /// descriptors says nothing about the segment that came next, and a
+    /// quarantine would send the operator to rebuild a range that is whole.
     pub fn discover(directory: impl AsRef<Path>) -> VtopLogResult<Self> {
         Self::discover_in(&Env::real(), directory)
     }
 
     pub fn discover_in(env: &Env, directory: impl AsRef<Path>) -> VtopLogResult<Self> {
-        let directory = directory.as_ref();
+        Self::discover_with(env, directory.as_ref(), false).map(|found| found.catalog)
+    }
+
+    /// [`Self::discover_in`] for the one who opens the range: just as
+    /// read-only, but what was read and found valid is kept. Each sealed
+    /// segment then holds its file open, as the open range will.
+    pub(crate) fn discover_range_in(env: &Env, directory: &Path) -> VtopLogResult<DiscoveredRange> {
+        Self::discover_with(env, directory, true)
+    }
+
+    fn discover_with(env: &Env, directory: &Path, keep: bool) -> VtopLogResult<DiscoveredRange> {
         let mut discovered = env
             .storage
             .read_dir(directory)
@@ -233,15 +270,25 @@ impl StartupCatalog {
                 }
             };
             let inspected = match primary.0 {
-                CatalogSegmentState::Active => inspect_active_segment(env, primary.1),
-                CatalogSegmentState::Sealed => inspect_sealed_segment(env, primary.1),
+                CatalogSegmentState::Active => check_active_segment(env, primary.1).map(|tail| {
+                    let summary = tail.summary();
+                    (summary, keep.then(|| Checked::Active(Box::new(tail))))
+                }),
+                CatalogSegmentState::Sealed => check_sealed_segment(env, primary.1).map(|sealed| {
+                    let summary = sealed.summary();
+                    let checked = keep.then(|| {
+                        let reader = sealed.into_unmended(env.storage.as_ref());
+                        Checked::Sealed(Box::new(reader))
+                    });
+                    (summary, checked)
+                }),
             };
             match inspected {
                 // A v1 segment never publishes a `.chunks` sidecar, so one
                 // sitting beside a valid v1 bundle is an orphan of some other
                 // history and quarantines the whole bundle. A v2 segment
                 // without its rebuildable sidecar stays catalogable.
-                Ok(inspection)
+                Ok((inspection, _))
                     if inspection.format_version == crate::types::FORMAT_VERSION
                         && bundle_has_chunks =>
                 {
@@ -250,10 +297,12 @@ impl StartupCatalog {
                         reasons: vec![QuarantineReason::OrphanSidecars],
                     });
                 }
-                Ok(inspection) => candidates.push(Candidate {
+                Ok((inspection, checked)) => candidates.push(Candidate {
                     entry: catalog_entry(primary.0, primary.1.clone(), inspection),
                     paths,
+                    checked,
                 }),
+                Err(error) if out_of_file_descriptors(&error) => return Err(error),
                 Err(error) => quarantined.push(QuarantinedArtifacts {
                     paths,
                     reasons: vec![QuarantineReason::InvalidArtifact(error.to_string())],
@@ -269,9 +318,16 @@ impl StartupCatalog {
         mark_multiple_active_segments(&candidates, &mut reasons);
 
         let mut entries = Vec::new();
+        let mut sealed = Vec::new();
+        let mut tails = Vec::new();
         for (candidate, reasons) in candidates.into_iter().zip(reasons) {
             if reasons.is_empty() {
                 entries.push(candidate.entry);
+                match candidate.checked {
+                    Some(Checked::Sealed(reader)) => sealed.push(*reader),
+                    Some(Checked::Active(tail)) => tails.push(*tail),
+                    None => {}
+                }
             } else {
                 quarantined.push(QuarantinedArtifacts {
                     paths: candidate.paths,
@@ -285,12 +341,16 @@ impl StartupCatalog {
                 .cmp(&right.paths)
                 .then_with(|| left.reasons.cmp(&right.reasons))
         });
-        Ok(Self {
-            entries,
-            temporary,
-            quarantined,
-            truncate_intent,
-            retention_intent,
+        Ok(DiscoveredRange {
+            catalog: Self {
+                entries,
+                temporary,
+                quarantined,
+                truncate_intent,
+                retention_intent,
+            },
+            sealed,
+            tails,
         })
     }
 }
@@ -562,6 +622,8 @@ pub(crate) fn unfinished_first_segment(
 struct Candidate {
     entry: CatalogEntry,
     paths: Vec<PathBuf>,
+    /// Present when discovery was asked to keep what it reads.
+    checked: Option<Checked>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

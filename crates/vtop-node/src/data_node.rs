@@ -789,7 +789,11 @@ fn open_range(
     creation: RangeCreation,
 ) -> Result<(SegmentSet, Option<RecoveryReport>), String> {
     let first_segment = FirstSegment::new(segment_id, range, roll, creation);
+    let large = open_report::begin(data_dir, range);
     let (set, created) = open_segments(&Env::real(), data_dir, first_segment, range)?;
+    if let Some(large) = large {
+        large.done();
+    }
     if !created {
         // The tail is the only segment recovery had judgement calls to make
         // about; sealed segments either validate or quarantine.
@@ -4833,6 +4837,8 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
     }
 }
 
+mod open_report;
+
 #[cfg(test)]
 mod certificate_tests;
 #[cfg(test)]
@@ -4966,7 +4972,7 @@ mod tests {
     /// The production roll thresholds, so these tests exercise the same
     /// rolling behaviour a real node has rather than a size chosen to make
     /// them pass.
-    fn test_roll() -> SegmentRoll {
+    pub(super) fn test_roll() -> SegmentRoll {
         SegmentRoll {
             max_bytes: crate::config::default_max_segment_bytes(),
             max_records: crate::config::default_max_segment_records(),
@@ -4979,7 +4985,7 @@ mod tests {
         creation_in(crate::config::SegmentFormatConfig::V1)
     }
 
-    fn creation_in(format: crate::config::SegmentFormatConfig) -> RangeCreation {
+    pub(super) fn creation_in(format: crate::config::SegmentFormatConfig) -> RangeCreation {
         RangeCreation {
             format,
             node_uuid: Uuid::from_u128(0xA1),
@@ -5083,7 +5089,7 @@ mod tests {
     use super::*;
     use vtop_log::{Durability, LogRecord};
 
-    fn test_range() -> RangeIdentity {
+    pub(super) fn test_range() -> RangeIdentity {
         RangeIdentity {
             topic: "events.v1".to_owned(),
             topic_epoch: 1,
