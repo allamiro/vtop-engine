@@ -283,6 +283,59 @@ async fn a_range_left_behind_is_archived_and_the_position_stays() {
     }
 }
 
+/// Each row says in its end when its file was made: of a read at the path, of one
+/// of a range left behind, and of one of a file that was renamed. The object does
+/// not say it.
+#[tokio::test]
+async fn every_row_says_when_its_file_was_made() {
+    use std::os::unix::fs::MetadataExt;
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in FILES {
+        let mut rig = rig(source, "owed-born", 2).await;
+        rig.leave_behind(APP, "failed", 2, "above", true).await;
+        rig.restart().await;
+        rig.pass(true).await.unwrap();
+        rig.write(APP, "last", 2).await;
+        let renamed = format!("{APP}.1");
+        rotate(&rig.path(APP));
+        // In another tick of the file system's clock.
+        std::thread::sleep(Duration::from_millis(20));
+        rig.write(APP, "new", 2).await;
+        rig.settle().await;
+
+        let made: HashMap<u64, String> = [APP, &renamed]
+            .map(|name| {
+                let file = std::fs::metadata(rig.path(name)).unwrap();
+                let born = file.created().expect("a birth time");
+                (file.ino(), chrono::DateTime::<Utc>::from(born).to_rfc3339())
+            })
+            .into();
+        assert_eq!(made.len(), 2, "{source:?}: the control");
+        let mut read = BTreeSet::new();
+        for row in rig.rows().await {
+            let (ProgressMarker::File { inode, .. } | ProgressMarker::SyslogSpool { inode, .. }) =
+                &row.progress_end
+            else {
+                panic!("a file's or a spool's: {row:?}");
+            };
+            let inode = inode.expect("an inode");
+            let born = made.get(&inode).map(String::as_str);
+            assert!(born.is_some(), "{source:?}: {row:?}");
+            assert_eq!(row.progress_end.born(), born, "{source:?}: {row:?}");
+            assert_eq!(row.progress_start.born(), None, "{source:?}: {row:?}");
+            read.insert(inode);
+        }
+        assert_eq!(read.len(), 2, "{source:?}: both were read");
+        for uri in rig.store.inner.object_uris() {
+            let body = rig.store.get_object(&uri).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(!text.contains("born"), "{uri}: {text}");
+        }
+    }
+}
+
 /// The newest row of the file is then one that carries a position itself.
 #[tokio::test]
 async fn ranges_left_behind_are_archived_one_after_the_other_over_restarts() {
