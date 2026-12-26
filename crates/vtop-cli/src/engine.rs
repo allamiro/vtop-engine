@@ -7881,21 +7881,36 @@ impl Engine {
         row: &tracing::Span,
         summary: &mut RecoverySummary,
     ) {
-        match self.retire_superseded(rec).await {
+        let patch = BatchPatch::default();
+        if self.retire(rec, &patch, row, summary).await {
+            let why = if owed::is_judged(&rec.source_type) {
+                "later batches hold its range"
+            } else {
+                "its source has committed past it"
+            };
+            tracing::info!(
+                batch_id = %rec.batch_id,
+                state = %rec.state,
+                "recovered: SUPERSEDED ({why}; nothing to re-read)"
+            );
+        }
+    }
+
+    /// Recovery: write `rec` as SUPERSEDED with `patch`, and count it. Whether
+    /// the ledger took it.
+    async fn retire(
+        &self,
+        rec: &BatchRecord,
+        patch: &BatchPatch,
+        row: &tracing::Span,
+        summary: &mut RecoverySummary,
+    ) -> bool {
+        match self.write_superseded(rec, patch).await {
             Ok(()) => {
                 spans::decide(row, "superseded");
                 summary.superseded += 1;
                 count_superseded(rec);
-                let why = if owed::is_judged(&rec.source_type) {
-                    "later batches hold its range"
-                } else {
-                    "its source has committed past it"
-                };
-                tracing::info!(
-                    batch_id = %rec.batch_id,
-                    state = %rec.state,
-                    "recovered: SUPERSEDED ({why}; nothing to re-read)"
-                );
+                true
             }
             Err(e) => {
                 tracing::error!(
@@ -7906,6 +7921,7 @@ impl Engine {
                 );
                 spans::decide_error(row, "superseded_write_failed");
                 summary.still_pending += 1;
+                false
             }
         }
     }
@@ -8132,6 +8148,14 @@ impl Engine {
     /// handed-back range, so a row a crashed engine left in flight is
     /// recorded as FAILED first. Neither write moves any source progress.
     async fn retire_superseded(&self, rec: &BatchRecord) -> Result<(), VtopError> {
+        self.write_superseded(rec, &BatchPatch::default()).await
+    }
+
+    async fn write_superseded(
+        &self,
+        rec: &BatchRecord,
+        patch: &BatchPatch,
+    ) -> Result<(), VtopError> {
         if !matches!(rec.state, BatchState::Failed | BatchState::ReplayRequired) {
             self.store
                 .mark_failed(
@@ -8141,11 +8165,7 @@ impl Engine {
                 .await?;
         }
         self.store
-            .update_batch_state(
-                &rec.batch_id,
-                BatchState::Superseded,
-                &BatchPatch::default(),
-            )
+            .update_batch_state(&rec.batch_id, BatchState::Superseded, patch)
             .await
     }
 

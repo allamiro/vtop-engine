@@ -215,11 +215,11 @@ pub(super) fn tell_apart(rows: &[RowRange], evidence: &HashMap<u64, Evidence>) -
     failed.sort_unstable_by_key(|row| Reverse(rows[*row].end));
     let mut undecided = Vec::new();
     for at in failed {
-        let (row, (content, part)) = (&rows[at], placed[at]);
+        let (row, (content, own)) = (&rows[at], placed[at]);
         while let Some((_, one, other)) = same.next_if(|(to, _, _)| *to >= row.end) {
             joined.join(one, other);
         }
-        let part = joined.of(part);
+        let part = joined.of(own);
         let of_content = &committed[content];
         let below = of_content.partition_point(|(over, _)| rows[*over].start < row.end);
         let (mut shown, mut covered) = (Vec::new(), Vec::new());
@@ -229,7 +229,12 @@ pub(super) fn tell_apart(rows: &[RowRange], evidence: &HashMap<u64, Evidence>) -
             }
             let range = (rows[*over].start, rows[*over].end);
             covered.push(range);
-            let is_same = joined.of(placed[*over].1) == part || {
+            // Where a file has no birth time and no digest, the engine reads a
+            // range from whatever has the two pages, and says that it did. The
+            // rows look like one reading then, and that is no proof.
+            let other = placed[*over].1;
+            let is_joined = joined.of(other) == part && !(row.not_proven && other == own);
+            let is_same = is_joined || {
                 let both = evidence_of(at).zip(evidence_of(*over));
                 both.and_then(|(failed, over)| failed.same_bytes(over)) == Some(true)
             };

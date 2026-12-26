@@ -29,6 +29,7 @@
 
 use super::*;
 use crate::failed_ranges::without;
+use crate::same_bytes::{closed_without_proof, Evidence};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vtop_adapters::lost_range::{RangeFile, Reached};
 
@@ -465,11 +466,22 @@ fn failed_at(window: &RecordedWindow, row: Option<&BatchRecord>) -> (String, Str
 #[derive(Debug)]
 pub(super) enum Settled {
     /// Nothing of its file is left to read because of it.
-    Yes,
+    Yes(Proof),
     /// The range is not archived, or its file may have more.
     No,
     /// The file cannot be opened now, so nobody can tell.
     Unknown(std::io::Error),
+}
+
+/// Why a row's range is taken for archived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Proof {
+    /// Committed rows hold the bytes that the row read.
+    Shown,
+    /// Later committed batches have the range, this one among them, and the same
+    /// first page or the same page below the end. The bytes in between are not
+    /// known to be the same.
+    Pages(String),
 }
 
 /// What an operator reads of the next chance, after this process, of a range
@@ -594,20 +606,20 @@ impl Engine {
     /// rotated to: what is above the range in that file may be missing too, and
     /// a rewind reads on to its end. A file that is gone has nothing to read.
     pub(super) async fn settled(&mut self, rec: &BatchRecord) -> Result<Settled, VtopError> {
-        if !self.archived_since(rec).await? {
+        let Some(proof) = self.archived_since(rec).await? else {
             return Ok(Settled::No);
-        }
+        };
         if self.committed_past(rec) {
-            return Ok(Settled::Yes);
+            return Ok(Settled::Yes(proof));
         }
         let Some(adapter) = self.adapters.get_mut(&rec.source_type) else {
-            return Ok(Settled::Yes);
+            return Ok(Settled::Yes(proof));
         };
         let window = RecordedWindow::from_row(rec);
         Ok(match reach(adapter.as_mut(), &window, false).await {
             Some(Reached::Same(_)) => Settled::No,
             Some(Reached::Unopenable(why)) => Settled::Unknown(why),
-            Some(Reached::Gone | Reached::Other { .. }) | None => Settled::Yes,
+            Some(Reached::Gone | Reached::Other { .. }) | None => Settled::Yes(proof),
         })
     }
 
@@ -622,9 +634,16 @@ impl Engine {
     ) {
         let window = RecordedWindow::from_row(rec);
         self.release_file_of(&window);
-        let Settled::Unknown(why) = settled else {
-            self.retire_passed(rec, row, summary).await;
-            return;
+        let why = match settled {
+            Settled::Unknown(why) => why,
+            Settled::Yes(Proof::Pages(by)) => {
+                self.retire_without_proof(rec, by, row, summary).await;
+                return;
+            }
+            Settled::Yes(Proof::Shown) | Settled::No => {
+                self.retire_passed(rec, row, summary).await;
+                return;
+            }
         };
         tracing::warn!(
             batch_id = %rec.batch_id,
@@ -641,6 +660,40 @@ impl Engine {
         summary.still_pending += 1;
     }
 
+    /// Recovery: close `rec` for the committed batch `by`, which has its range
+    /// and its two pages, and say so: in the log now, and in the row for the
+    /// audit, which would else take the range for archived.
+    async fn retire_without_proof(
+        &self,
+        rec: &BatchRecord,
+        by: &str,
+        row: &tracing::Span,
+        summary: &mut RecoverySummary,
+    ) {
+        let window = RecordedWindow::from_row(rec);
+        let error = rec.error_message.as_deref().unwrap_or("no error recorded");
+        let patch = BatchPatch {
+            error_message: Some(closed_without_proof(error, by)),
+            ..BatchPatch::default()
+        };
+        if self.retire(rec, &patch, row, summary).await {
+            tracing::warn!(
+                batch_id = %rec.batch_id,
+                archived_by = by,
+                source = window.source(),
+                range = %window.range(),
+                "failed range {} of {} is taken as archived, without proof: batch {by} of the \
+                 same path and inode number has it, alone or with other later ones. What the rows record of the first bytes of the file and of \
+                 those before the end of the range does not differ, but that is not all of the \
+                 range. If the file was replaced by another one with the same inode number, the \
+                 range is not archived: look for its lines in the objects of those later batches. \
+                 `vtopctl audit-coverage` lists the range as undecided",
+                window.range(),
+                window.source()
+            );
+        }
+    }
+
     /// Recovery looks for the files of many rows one after the other: list the
     /// names they may have once, or no more.
     pub(super) fn list_names_once(&mut self, once: bool) {
@@ -652,19 +705,21 @@ impl Engine {
     /// Whether the ledger alone shows that `rec`'s range is archived. The file
     /// may be gone or be another one by now, and most ranges that failed were
     /// read again long before. Committed rows of its inode that were written
-    /// after it show it when
-    /// - one has the same range, and the same page below its end or the same
-    ///   object, and not another first page, or
-    /// - together they hold all of the range, each with the same first page,
-    ///   and one with the same page below the same end. A spool's rows do not
-    ///   record that page.
+    /// after it show it
+    /// - when they prove to be of the same bytes ([`Evidence::same_bytes`]) and
+    ///   together hold all of the range, or
+    /// - without proof, when one has the same range, not another first page, and
+    ///   the same page below its end; or when together they hold all of the
+    ///   range, each with the same first page, and one has the same page below
+    ///   the same end. A spool's rows do not record that page.
     ///
-    /// Where both rows have the digest of every byte below that end, those are
-    /// the same too: a new file with the inode of a deleted one can have its two
-    /// pages, and other bytes in between. A range that is read again without the
-    /// bytes below it has none, and is told by the pages. The ctime does not help
-    /// there: it is as much later in a file that was only appended to.
-    async fn archived_since(&self, rec: &BatchRecord) -> Result<bool, VtopError> {
+    /// A row that is of other bytes shows nothing. The second is no proof: a new
+    /// file with the inode of a deleted one can have its two pages, and other
+    /// bytes in between, and a range that was read again without the bytes below
+    /// it has no digest that would tell. The ctime does not help there: it is as
+    /// much later in a file that was only appended to. Taken for archived all the
+    /// same, because nearly always it is, and the row is marked.
+    async fn archived_since(&self, rec: &BatchRecord) -> Result<Option<Proof>, VtopError> {
         let (start, end) = (&rec.progress_start, &rec.progress_end);
         let (ProgressMarker::File {
             path,
@@ -679,24 +734,23 @@ impl Engine {
             ..
         }) = start
         else {
-            return Ok(false);
+            return Ok(None);
         };
         let range = (start_position(start), end_position(end));
         let to = u64::try_from(range.1).unwrap_or_default();
+        let Some(failed) = Evidence::of(rec, *start_byte, to) else {
+            return Ok(None);
+        };
         let committed = self
             .store
             .committed_over(rec.source_type.clone(), path, *inode, *start_byte..to)
             .await?;
-        let same_end = |row: &BatchRecord| {
-            let tail = end.tail_fingerprint();
-            let below = (end.prefix_digest(), row.progress_end.prefix_digest());
-            end_position(&row.progress_end) == range.1
-                && tail.is_some()
-                && row.progress_end.tail_fingerprint() == tail
-                && !matches!(below, (Some(then), Some(now)) if then != now)
-        };
-        let mut missing = vec![range];
-        let mut is_same_end = end.tail_fingerprint().is_none();
+        let tail = end.tail_fingerprint();
+        // What no row holds: of those that prove to be of the same bytes, and of
+        // those that have the same first page.
+        let (mut not_shown, mut missing) = (vec![range], vec![range]);
+        let mut same_end = tail.is_none().then(String::new);
+        let mut same_range = None;
         for row in &committed.over {
             let of = (
                 start_position(&row.progress_start),
@@ -705,25 +759,36 @@ impl Engine {
             if (&row.created_at, &row.batch_id) <= (&rec.created_at, &rec.batch_id) {
                 continue;
             }
-            let same_object = crate::rebuild::recorded_digest(rec.object_sha256.as_deref())
-                .is_some_and(|digest| {
-                    crate::rebuild::recorded_digest(row.object_sha256.as_deref()) == Some(digest)
-                });
+            let unsigned = |at: i128| u64::try_from(at).unwrap_or_default();
+            let same = Evidence::of(row, unsigned(of.0), unsigned(of.1))
+                .and_then(|row| failed.same_bytes(&row));
+            match same {
+                Some(false) => continue,
+                Some(true) => not_shown = without(&not_shown, of),
+                None => {}
+            }
             let pages = end
                 .content_fingerprint()
                 .zip(row.progress_end.content_fingerprint());
-            // Two versions of a file can end in the same page and not be the
-            // same: padding, or a footer. Unknown when one was shorter.
+            // Unknown when one was shorter.
             let same_start = pages.and_then(|(then, now)| now.same_content(then));
-            if of == range && same_start != Some(false) && (same_end(row) || same_object) {
-                return Ok(true);
+            let ends_the_same =
+                of.1 == range.1 && tail.is_some() && row.progress_end.tail_fingerprint() == tail;
+            if of == range && ends_the_same {
+                same_range = Some(row.batch_id.clone());
             }
             if same_start == Some(true) {
                 missing = without(&missing, of);
-                is_same_end |= same_end(row);
+                if ends_the_same || same_end.as_ref().is_some_and(String::is_empty) {
+                    same_end = Some(row.batch_id.clone());
+                }
             }
         }
-        Ok(missing.is_empty() && is_same_end)
+        if not_shown.is_empty() {
+            return Ok(Some(Proof::Shown));
+        }
+        let together = same_end.filter(|_| missing.is_empty());
+        Ok(same_range.or(together).map(Proof::Pages))
     }
 
     /// Recovery: `rec`'s source is committed past it. Retired when committed
@@ -926,7 +991,7 @@ impl Engine {
             }
             // One that was read again is open until the next start. An error of
             // the ledger is no reason to leave the range out.
-            let archived = self.archived_since(&row).await.unwrap_or(false);
+            let archived = matches!(self.archived_since(&row).await, Ok(Some(_)));
             let window = RecordedWindow::from_row(&row);
             match found.get_mut(&window) {
                 Some((_, rows)) if archived => {

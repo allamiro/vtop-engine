@@ -21,7 +21,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::*;
-use crate::same_bytes::Evidence;
+use crate::same_bytes::{is_closed_without_proof, Evidence};
 
 mod readings;
 
@@ -73,6 +73,8 @@ struct RowRange {
     /// The range lay below the file's committed position when it was read
     /// ([`BatchRecord::resume`]). Not known of a row from a prune digest.
     below_position: bool,
+    /// The engine closed the row without proof that the range is archived.
+    not_proven: bool,
 }
 
 impl RowRange {
@@ -303,6 +305,8 @@ const HANDED_BACK: u8 = 1;
 const FROM_THE_START: u8 = 2;
 /// More than one does.
 const FROM_THE_START_AGAIN: u8 = 4;
+/// A range of it was closed without proof that it is archived.
+const NOT_PROVEN: u8 = 8;
 
 /// The flags of a unit with the rows of both.
 fn joined(one: u8, other: u8) -> u8 {
@@ -316,7 +320,8 @@ fn joined(one: u8, other: u8) -> u8 {
 /// Whether rows of another file may lie over a failed range of `unit`.
 fn to_tell_apart(unit: &Unit, flags: u8) -> bool {
     const BOTH: u8 = HANDED_BACK | FROM_THE_START_AGAIN;
-    unit.contiguous() && unit.judgeable() && flags & BOTH == BOTH
+    let may_be_others = flags & BOTH == BOTH || flags & NOT_PROVEN != 0;
+    unit.contiguous() && unit.judgeable() && may_be_others
 }
 
 /// The rows as the verdict needs them.
@@ -381,8 +386,12 @@ impl RowRanges {
             };
             let unit = self.unit(unit);
             let flags = &mut self.flags[unit as usize];
+            let not_proven = handed_back(record.state) && is_closed_without_proof(record);
             if handed_back(record.state) {
                 *flags |= HANDED_BACK;
+            }
+            if not_proven {
+                *flags |= NOT_PROVEN;
             }
             if start == 0 {
                 *flags = joined(*flags, FROM_THE_START);
@@ -404,6 +413,7 @@ impl RowRanges {
                 state: record.state,
                 has_content: content.is_some() || topic_id.is_some(),
                 below_position: record.resume.is_some(),
+                not_proven,
             };
             self.ranges.push(row);
         }

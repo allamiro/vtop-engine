@@ -12,6 +12,27 @@ use vtop_state::BatchRecord;
 
 use crate::coverage::hash128;
 
+/// In the ledger, behind the error of a failed row: the engine closed the row
+/// although nothing proves that its range is archived. The audit reads it there
+/// and lists the range as undecided, so this text is a format: a release that
+/// words it otherwise no longer finds what an earlier one wrote.
+const NOT_PROVEN: &str = "; closed without proof that its range is archived: batch ";
+
+/// The error of a failed row that is closed for later committed batches, `by`
+/// among them: what it was, and the reason behind it.
+pub(crate) fn closed_without_proof(error: &str, by: &str) -> String {
+    format!(
+        "{error}{NOT_PROVEN}{by} has the range, alone or with others, and what the rows record of the \
+         first bytes of the file and of those before the end of the range does not differ"
+    )
+}
+
+/// Whether [`closed_without_proof`] wrote the error of `record`.
+pub(crate) fn is_closed_without_proof(record: &BatchRecord) -> bool {
+    let error = record.error_message.as_deref();
+    error.is_some_and(|error| error.contains(NOT_PROVEN))
+}
+
 /// Which bytes of a file a [`Mark`] was taken of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Of {
@@ -116,5 +137,22 @@ impl Evidence {
             }
         }
         same.then_some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text is in ledgers and prune digests, so it stays as it is.
+    #[test]
+    fn the_reason_of_a_row_closed_without_proof_stands_behind_its_first_error() {
+        let error = closed_without_proof("upload failed: 503", "b-7");
+        assert_eq!(
+            error,
+            "upload failed: 503; closed without proof that its range is archived: batch b-7 has \
+             the range, alone or with others, and what the rows record of the first bytes of the \
+             file and of those before the end of the range does not differ"
+        );
     }
 }
