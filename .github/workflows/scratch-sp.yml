@@ -1,0 +1,33 @@
+name: scratch shared producer
+on:
+  push:
+    branches: [scratch/shared-producer-0.12]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  proof:
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: fmt, clippy and naming
+            run: code=0; cargo fmt --all --check || code=1; cargo clippy --workspace --all-targets --locked -- -D warnings || code=1; RUSTDOCFLAGS='-D warnings' cargo doc --no-deps --locked -p vtop-kafka -p vtop-broker -p vtop-log || echo "docs warn"; bash scripts/check-naming.sh || code=1; exit $code
+          - name: the whole workspace
+            run: cargo test --workspace --locked --no-fail-fast
+          - name: the old code, and without one part of the change
+            run: bash .github/without.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 4
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - shell: bash {0}
+        run: ${{ matrix.part.run }}
