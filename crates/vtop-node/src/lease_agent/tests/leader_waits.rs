@@ -108,6 +108,10 @@ impl CandidateLocalView for Appending {
         let _lock = self.0.hold_for_test();
         Vec::new()
     }
+    fn highest_epoch(&self) -> Option<u64> {
+        let _lock = self.0.hold_for_test();
+        Some(0)
+    }
     fn sealed_prefix_end(&self) -> Option<u64> {
         let _lock = self.0.hold_for_test();
         Some(0)
@@ -135,12 +139,15 @@ impl CandidateLocalView for Appending {
 #[test]
 fn an_agent_that_waits_for_its_own_replica_leaves_the_threads_to_other_work() {
     type Question = fn(&dyn CandidateLocalView);
-    const QUESTIONS: [(&str, Question); 7] = [
+    const QUESTIONS: [(&str, Question); 8] = [
         ("local_committed_offset", |view| {
             view.local_committed_offset();
         }),
         ("epoch_starts", |view| {
             view.epoch_starts();
+        }),
+        ("highest_epoch", |view| {
+            view.highest_epoch();
         }),
         ("sealed_prefix_end", |view| {
             view.sealed_prefix_end();

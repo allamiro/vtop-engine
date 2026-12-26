@@ -994,21 +994,20 @@ impl ReplicaPeerHandler for LeaderStatusReplica {
         &self,
         range: &RangeIdentity,
     ) -> Result<Vec<vtop_protocol::ReplicaEpochStart>, (vtop_protocol::ErrorCode, String)> {
+        self.known_epochs(range).map(|known| known.epoch_starts)
+    }
+
+    fn known_epochs(
+        &self,
+        range: &RangeIdentity,
+    ) -> Result<vtop_broker::replication::ReplicaEpochs, (vtop_protocol::ErrorCode, String)> {
         if range != self.broker.range() {
             return Err((
                 vtop_protocol::ErrorCode::WrongRange,
                 "epoch history range identity does not match this leader".to_owned(),
             ));
         }
-        Ok(self
-            .broker
-            .epoch_starts()
-            .into_iter()
-            .map(|entry| vtop_protocol::ReplicaEpochStart {
-                epoch: entry.epoch,
-                start_offset: entry.start_offset,
-            })
-            .collect())
+        Ok(self.broker.known_epochs().into())
     }
 
     // INSIDE THE TRAIT IMPL, deliberately noted: these first landed in an
@@ -4834,6 +4833,13 @@ impl ReplicaPeerHandler for SwitchingReplicaHandler {
         self.current().epoch_history(range)
     }
 
+    fn known_epochs(
+        &self,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<vtop_broker::replication::ReplicaEpochs, (vtop_protocol::ErrorCode, String)> {
+        self.current().known_epochs(range)
+    }
+
     fn list_sealed_segments(
         &self,
         peer: Uuid,
@@ -4926,6 +4932,14 @@ impl crate::lease_agent::CandidateLocalView for SwitchingLocalView {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map_or_else(Vec::new, |view| view.epoch_starts())
+    }
+
+    fn highest_epoch(&self) -> Option<u64> {
+        self.delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|view| view.highest_epoch())
     }
 
     fn sealed_prefix_end(&self) -> Option<u64> {
@@ -5398,6 +5412,8 @@ mod certificate_tests;
 #[cfg(test)]
 mod inherited_report_tests;
 #[cfg(test)]
+mod known_epochs_tests;
+#[cfg(test)]
 mod lease_deadline_tests;
 #[cfg(test)]
 mod lease_holder_tests;
@@ -5764,6 +5780,9 @@ mod tests {
             }
             fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
                 Vec::new()
+            }
+            fn highest_epoch(&self) -> Option<u64> {
+                Some(5)
             }
         }
         impl crate::observe::ReplicaObservation for Leading {
@@ -6358,6 +6377,7 @@ mod tests {
     fn a_cleared_view_slot_abstains_from_the_probe_instead_of_voting_zero() {
         use crate::lease_agent::CandidateLocalView;
         let view = SwitchingLocalView::empty();
+        assert_eq!(view.highest_epoch(), None, "nor does it know no epoch");
         assert!(
             view.fence_for_probe(5).is_err(),
             "a probe across a role flip must abstain; a zero vote from a cleared slot \

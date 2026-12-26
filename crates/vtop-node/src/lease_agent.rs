@@ -375,6 +375,15 @@ impl KnownReplicas {
 pub trait CandidateLocalView: Send + Sync {
     fn local_committed_offset(&self) -> u64;
     fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart>;
+    /// The highest fencing epoch this replica knows, as it tells the others
+    /// ([`vtop_broker::fencing_epochs::KnownEpochs`]): `Some(0)` for none and
+    /// `None` when it cannot tell. No default: a view that forgot to pass it on
+    /// would leave out an epoch that nothing else remembers.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the check of a grant against it reads it")
+    )]
+    fn highest_epoch(&self) -> Option<u64>;
     /// Where this replica's sealed prefix ends (#306), for the transition
     /// record (#240 item 5); `None` when the view cannot say.
     fn sealed_prefix_end(&self) -> Option<u64> {
@@ -437,6 +446,10 @@ impl CandidateLocalView for LocalBroker {
         self.epoch_starts()
     }
 
+    fn highest_epoch(&self) -> Option<u64> {
+        self.known_epochs().highest_epoch
+    }
+
     fn sealed_prefix_end(&self) -> Option<u64> {
         self.sealed_segment_handles()
             .last()
@@ -463,6 +476,10 @@ impl CandidateLocalView for vtop_broker::replication::InProcessFollower {
 
     fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
         self.epoch_starts()
+    }
+
+    fn highest_epoch(&self) -> Option<u64> {
+        self.known_epochs().highest_epoch
     }
 
     fn sealed_prefix_end(&self) -> Option<u64> {
@@ -508,6 +525,10 @@ impl CandidateLocalView for BesideTheRuntime {
 
     fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
         beside_the_runtime(|| self.0.epoch_starts())
+    }
+
+    fn highest_epoch(&self) -> Option<u64> {
+        beside_the_runtime(|| self.0.highest_epoch())
     }
 
     fn sealed_prefix_end(&self) -> Option<u64> {
@@ -6711,6 +6732,9 @@ mod tests {
             }
             fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
                 Vec::new()
+            }
+            fn highest_epoch(&self) -> Option<u64> {
+                None
             }
             fn sealed_prefix_end(&self) -> Option<u64> {
                 Some(self.0)

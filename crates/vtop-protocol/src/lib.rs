@@ -331,6 +331,26 @@ pub struct ReplicaAppendBatchRequest {
 ///   first differ, or where the records end.
 pub const REPLICA_COMPARE_STREAM: u64 = u64::from_be_bytes(*b"compare1");
 
+/// The [`WireFrame::stream_id`] of a [`ReplicaEpochHistoryRequest`] that also
+/// asks for the highest fencing epoch the replica knows. That can be higher than
+/// the last one in its history: the history names an epoch only where the
+/// replica holds records up to its start.
+///
+/// The replica answers on the stream with the number of that epoch, or on
+/// stream 0 if it knows none. It answers on [`REPLICA_HIGHEST_EPOCH_UNKNOWN`]
+/// if it cannot tell. The number means "at least this one": what a replica has
+/// lost it does not know of.
+///
+/// An answer on this same stream does not say anything about it. So answers a
+/// replica that predates this, on the stream it was asked on, and so is every
+/// refusal sent. No epoch has either number: metadata grants them one by one. A
+/// request on any other stream is answered on that one.
+pub const REPLICA_HIGHEST_EPOCH_STREAM: u64 = u64::from_be_bytes(*b"hiepoch1");
+
+/// The answer to [`REPLICA_HIGHEST_EPOCH_STREAM`] of a replica that cannot tell:
+/// it knows that there may be a higher epoch than its history names.
+pub const REPLICA_HIGHEST_EPOCH_UNKNOWN: u64 = u64::MAX;
+
 /// Leader → follower probe of local durability / tip after reconnect.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaStatusRequest {
@@ -358,6 +378,8 @@ pub struct ReplicaEpochStart {
 /// that does not know the message refuses it, and the caller reads that as
 /// "history unknown" — which is already how an absent or broken vector is
 /// treated, so the degraded path is one that must work anyway.
+///
+/// Sent on [`REPLICA_HIGHEST_EPOCH_STREAM`] it asks for the highest epoch too.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplicaEpochHistoryRequest {
     pub range: RangeIdentity,
@@ -2270,6 +2292,17 @@ impl<'a> Decoder<'a> {
 
 #[cfg(test)]
 mod tests {
+    /// Two releases have to agree on the numbers that a request is marked with.
+    #[test]
+    fn the_marked_streams_keep_their_numbers() {
+        use super::{
+            REPLICA_COMPARE_STREAM, REPLICA_HIGHEST_EPOCH_STREAM, REPLICA_HIGHEST_EPOCH_UNKNOWN,
+        };
+        assert_eq!(REPLICA_COMPARE_STREAM, 0x636f_6d70_6172_6531);
+        assert_eq!(REPLICA_HIGHEST_EPOCH_STREAM, 0x6869_6570_6f63_6831);
+        assert_eq!(REPLICA_HIGHEST_EPOCH_UNKNOWN, 0xffff_ffff_ffff_ffff);
+    }
+
     /// #634: the replica hello is a kind-1 frame that today's decoder - the
     /// one every replica peer before the handshake runs, unchanged - reads
     /// as an ordinary `ClientHello`, and its answer a kind-2 `ServerHello`.
