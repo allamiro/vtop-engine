@@ -614,6 +614,28 @@ pub async fn seed_rows_for_every_read_path(store: &dyn StateStore) {
         .unwrap();
 }
 
+/// What a newer release can leave in the ledger: an open batch of a source type
+/// that this one does not know, held by another engine name. Seed it, run
+/// [`A_LATER_SOURCE_TYPE`], and call [`a_held_row_of_a_later_source_type_is_counted`].
+pub async fn seed_a_held_row(store: &dyn StateStore) {
+    let mut row = sample_record("held-later-type");
+    row.owner = Some("engine-later".into());
+    row.lease_expires_at = Some("2100-01-01T00:00:00+00:00".into());
+    store.save_batch_state(&row).await.unwrap();
+}
+
+pub const A_LATER_SOURCE_TYPE: &str =
+    "UPDATE batches SET source_type = 'journal' WHERE batch_id = 'held-later-type'";
+
+/// Each start asks this, and must not fail on it.
+pub async fn a_held_row_of_a_later_source_type_is_counted(store: &dyn StateStore) {
+    let now = "2050-01-01T00:00:00+00:00";
+    let held = store.batches_held_by_others("engine-b", now).await.unwrap();
+    let mut held = held.into_iter();
+    let held = held.find(|held| held.owner == "engine-later").unwrap();
+    assert_eq!((held.source_type.as_str(), held.batches), ("journal", 1));
+}
+
 /// Every read that returns whole rows returns the rows
 /// [`seed_rows_for_every_read_path`] wrote, class included. Run it, have
 /// ANOTHER connection add a column to `batches` (as `vtopctl migrate`, or a
@@ -3716,6 +3738,16 @@ pub async fn claims_respect_live_leases_and_take_over_expired_ones(store: &dyn S
     let of_a = held("engine-b").await.expect("engine-a holds a row");
     assert_eq!((of_a.batches, of_a.lease_until), (1, future.clone()));
     assert_eq!(held("engine-a").await, None, "its own rows are not others'");
+    // One entry for each source type: a run reads the sources of one.
+    let mut file = sample_record("claim-live-file");
+    file.source_type = SourceType::File;
+    file.owner = Some("engine-a".into());
+    file.lease_expires_at = Some(future.clone());
+    store.save_batch_state(&file).await.unwrap();
+    let of_a = store.batches_held_by_others("engine-b", now).await.unwrap();
+    let of_a = of_a.into_iter().filter(|held| held.owner == "engine-a");
+    let of_a: Vec<_> = of_a.map(|held| (held.source_type, held.batches)).collect();
+    assert_eq!(of_a, [("file".to_owned(), 1), ("kafka".to_owned(), 1)]);
 
     // engine-b recovers: gets the expired batch and the orphan - NOT the live
     // one, NOT the committed one.
