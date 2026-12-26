@@ -837,6 +837,44 @@ kafka-console-consumer.sh --bootstrap-server BROKER --topic TOPIC \
 
 **When it is safe to ignore.** Never: the partition is not archived.
 
+## VtopKafkaPartitionWaiting
+
+**What it means.** A Kafka partition holds records, and the engine has read none of them for
+over half an hour. No read fails: the partition waits.
+
+**What the engine already did.** It reads the other partitions. Nothing is skipped: a
+partition that waits is read from where it stands once it has its turn. What retention
+removes before that is lost. **`vtop_retention_lost_records_total` does not count it for a
+partition that nothing was archived of yet**, and `VtopRetentionLoss` does not fire: the
+engine has no position there to compare with.
+
+**What to check.** The WARN line `kafka partitions are still waiting` comes once a minute from
+ten minutes on. `partitions` is how many wait, `lag` how many offsets they are behind in all,
+and `named` lists the ten that have waited longest, each with its lag.
+A partition that is not assigned yet, because its start or the topic's id is not known, is not
+among them and has lines of its own. The wait counts from the first look after a start of the
+engine, so a restart begins it again.
+
+| What you see | Usual cause |
+|---|---|
+| Many partitions of one topic, while others of it are archived | a backlog in more partitions than a read pass gets to |
+| Most partitions, and `vtop_commits_total` rises slowly or not at all | the object store takes less than arrives |
+| One partition, and the others are read to their ends | its leader, or a record that cannot be archived: look for lines that name the partition |
+| Lines that say `re-assigned after stall` for it | the engine has tried to start it again |
+
+**What to do.**
+
+1. **Raise the topic's retention first**, `retention.ms` and `retention.bytes`. It has to be
+   longer than the backlog takes at the pace the engine archives now.
+2. Remove the cause: the store's throughput or throttling, or the record or the broker that
+   the other lines name.
+
+Do not start a second engine to share the work: each engine reads every partition, and
+everything is archived twice.
+
+**When it is safe to ignore.** While a backlog is worked off, if the topic keeps its records
+for much longer than that takes.
+
 ## VtopKafkaTransactionOpen
 
 **What it means.** A transaction in a Kafka partition has been open for over 20 minutes.
