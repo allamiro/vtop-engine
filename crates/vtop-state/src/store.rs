@@ -13,7 +13,7 @@
 
 use crate::models::{
     BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver,
-    FileRange, HeldByAnother, ReplacedContent, VerificationClass,
+    FileRange, HeldByAnother, Newest, PathPage, ReplacedContent, RowKey, VerificationClass,
 };
 use crate::sqlite_store::SqliteStateStore;
 use async_trait::async_trait;
@@ -136,6 +136,20 @@ pub(crate) fn canonical_created_at(s: &str) -> String {
         .unwrap_or_else(|_| s.to_owned())
 }
 
+/// `created_at` cut to its second, to compare the column with: nothing that was
+/// written later sorts below it, in any of the forms that releases wrote, and
+/// under a collation that leaves out the signs between the digits.
+/// [`is_after`] then decides about the rows of that second.
+pub(crate) fn to_the_second(created_at: &str) -> &str {
+    const SECOND: usize = "2026-01-01T00:00:00".len();
+    created_at.get(..SECOND).unwrap_or(created_at)
+}
+
+/// Whether `row` comes after the row with this `created_at` and `batch_id`.
+pub(crate) fn is_after(row: &BatchRecord, after: (&str, &str)) -> bool {
+    (row.created_at.as_str(), row.batch_id.as_str()) > after
+}
+
 /// [`StateStore::newest_created_at`] from the text a store answered.
 pub(crate) fn parse_newest_created_at(
     newest: Option<String>,
@@ -154,6 +168,10 @@ pub(crate) const NOT_A_TIME: &str = "it is not the time that the row was created
 
 /// Above the `created_at` of every row, as text and in every collation.
 pub(crate) const ABOVE_EVERY_TIME: &str = "9999-12-31T23:59:59Z";
+
+/// Above every row, and below every one.
+pub(crate) const ABOVE_EVERY_ROW: (&str, &str) = (ABOVE_EVERY_TIME, "");
+pub(crate) const BELOW_EVERY_ROW: (&str, &str) = ("", "");
 
 /// The path a row's marker names; its source name for a marker without one.
 fn marker_path(row: &BatchRecord) -> &str {
@@ -215,6 +233,121 @@ pub type FileRangeVisitor<'a> = dyn FnMut(FileRange) -> Result<(), VtopError> + 
 /// byte. A path of `logrotate` has a new inode at each rotation, and the rows of
 /// all of them lie among those of the file asked about.
 pub const NEAREST_ROWS: i64 = 1_000;
+
+/// How many rows a SQL store reads to answer [`StateStore::committed_over`]. A
+/// path can have millions, and the question is asked for each open row at a
+/// start, and again and again while a range is owed.
+#[derive(Debug, Clone, Copy)]
+pub struct CommittedLimits {
+    /// All that were written at the path since the range failed, up to so many.
+    pub since: i64,
+    /// Where there are more, so many of the first and of the last of them, of
+    /// those that end in the range from its end down, and of those that end next
+    /// above it.
+    pub nearest: i64,
+}
+
+impl CommittedLimits {
+    pub const OF_A_QUESTION: Self = Self {
+        since: 10_000,
+        nearest: NEAREST_ROWS,
+    };
+}
+
+/// Why a SQL store did not answer: what the database said, or a row that was read
+/// and is damaged. The first names no row.
+#[derive(Debug)]
+pub(crate) enum ReadError {
+    Database(sqlx::Error),
+    Row(VtopError),
+}
+
+impl From<sqlx::Error> for ReadError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+impl From<VtopError> for ReadError {
+    fn from(error: VtopError) -> Self {
+        Self::Row(error)
+    }
+}
+
+/// Whether the batch `row` of a file or spool begins below the byte `end`.
+pub(crate) fn begins_below(row: &BatchRecord, end: u64) -> bool {
+    match &row.progress_start {
+        ProgressMarker::File { start_byte, .. }
+        | ProgressMarker::SyslogSpool { start_byte, .. } => *start_byte < end,
+        ProgressMarker::Kafka { .. } => false,
+    }
+}
+
+/// The answer from the parts that a SQL store read, whose rows are over the
+/// range: those after `after`, each once, oldest first.
+pub(crate) fn committed_over_of(
+    mut over: Vec<BatchRecord>,
+    after: (&str, &str),
+    is_part: bool,
+) -> CommittedOver {
+    over.retain(|row| is_after(row, after));
+    over.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+    over.dedup_by(|a, b| a.batch_id == b.batch_id);
+    match is_part {
+        true => CommittedOver::Part(over),
+        false => CommittedOver::All(over),
+    }
+}
+
+/// The files of one page of a path, from its rows in their order, the newest
+/// first: the inode as text, the time and the id of each.
+pub(crate) fn page_of_a_path(
+    rows: impl IntoIterator<Item = (Option<String>, RowKey)>,
+    limit: u32,
+) -> PathPage {
+    let mut page = PathPage::default();
+    let mut seen = std::collections::HashSet::new();
+    let mut read = 0;
+    for (inode, key) in rows {
+        read += 1;
+        page.first.get_or_insert_with(|| key.clone());
+        let inode = inode.and_then(|inode| inode.parse().ok());
+        if let Some(inode) = inode.filter(|inode| seen.insert(*inode)) {
+            page.files.push((inode, key.clone()));
+        }
+        page.last = Some(key);
+    }
+    if read < limit {
+        page.last = None;
+    }
+    page
+}
+
+/// The path and the inode of a marker of a file or a spool.
+fn file_of_marker(marker: &ProgressMarker) -> Option<(&str, Option<u64>)> {
+    match marker {
+        ProgressMarker::File { path, inode, .. }
+        | ProgressMarker::SyslogSpool { path, inode, .. } => Some((path, *inode)),
+        ProgressMarker::Kafka { .. } => None,
+    }
+}
+
+/// The committed rows of one path, the newest first, for the defaults of the
+/// trait.
+async fn committed_rows_of(
+    store: &(impl StateStore + ?Sized),
+    source_type: &SourceType,
+    path: &str,
+) -> Result<Vec<BatchRecord>, VtopError> {
+    let mut rows = store.list_batches().await?;
+    rows.retain(|row| {
+        row.state == BatchState::SourceCommitted
+            && row.source_type == *source_type
+            && marker_path(row) == path
+    });
+    rows.sort_by(|a, b| (&b.created_at, &b.batch_id).cmp(&(&a.created_at, &a.batch_id)));
+    Ok(rows)
+}
 
 /// A durable, replay-safe ledger of batch state transitions.
 ///
@@ -458,51 +591,92 @@ pub trait StateStore: Send + Sync {
         Ok(())
     }
 
-    /// Of the committed rows of one file, the source `path` and `inode`: the
-    /// newest, and those that overlap `range` (bytes). Recovery asks it before
-    /// it retires a range that failed: only rows that hold the range show that
-    /// it was archived since, not a position above it.
+    /// The committed rows of one file, the source `path` and `inode`, that
+    /// overlap `range` (bytes) and come after `after`, the `created_at` and
+    /// `batch_id` of the row of a range that failed. Recovery asks it before it
+    /// retires that range: only rows that hold the range show that it was
+    /// archived since, not a position above it, and none from before it failed.
     ///
-    /// The default reads the whole ledger; the SQL stores ask for the path's
-    /// rows, and a store that wraps another forwards it.
+    /// It is asked again and again while a range is owed, and a path can have
+    /// millions of rows. The SQL stores read no more than [`CommittedLimits`]
+    /// says, and answer [`CommittedOver::Part`] where there are more. No row is
+    /// there that the whole path would not give. And where the rows that end at
+    /// the end of the range are too many, none is: each can show that the file
+    /// was written again. The default reads the whole ledger; a store that wraps
+    /// another forwards it.
     async fn committed_over(
         &self,
         source_type: SourceType,
         path: &str,
         inode: u64,
         range: std::ops::Range<u64>,
+        after: (&str, &str),
     ) -> Result<CommittedOver, VtopError> {
-        let span = |marker: &ProgressMarker| match marker {
-            ProgressMarker::File {
-                path,
-                inode,
-                start_byte,
-                end_byte,
-                ..
-            }
-            | ProgressMarker::SyslogSpool {
-                path,
-                inode,
-                start_byte,
-                end_byte,
-                ..
-            } => Some((path.clone(), *inode, *start_byte, *end_byte)),
+        let mut rows = committed_rows_of(self, &source_type, path).await?;
+        let end = |marker: &ProgressMarker| match marker {
+            ProgressMarker::File { end_byte, .. }
+            | ProgressMarker::SyslogSpool { end_byte, .. } => Some(*end_byte),
             ProgressMarker::Kafka { .. } => None,
         };
-        let mut rows = self.list_batches().await?;
         rows.retain(|row| {
-            row.state == BatchState::SourceCommitted
-                && row.source_type == source_type
-                && span(&row.progress_end).is_some_and(|(of, i, ..)| of == path && i == Some(inode))
+            file_of_marker(&row.progress_end).is_some_and(|(_, of)| of == Some(inode))
+                && begins_below(row, range.end)
+                && end(&row.progress_end).is_some_and(|to| to > range.start)
         });
-        rows.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
-        let newest = rows.last().cloned().into_iter().collect();
-        rows.retain(|row| {
-            let from = span(&row.progress_start).map(|(_, _, start, _)| start);
-            let to = span(&row.progress_end).map(|(_, _, _, end)| end);
-            from.is_some_and(|from| from < range.end) && to.is_some_and(|to| to > range.start)
+        Ok(committed_over_of(rows, after, false))
+    }
+
+    /// The newest committed row of one file, the source `path` and `inode`:
+    /// looked for among the `limit` rows of the path that come first from `from`
+    /// on, a row that is one of them, or from the newest one. A path has the rows
+    /// of every file that was there, and
+    /// [`PathWalk`](crate::path_walk::PathWalk) goes on where this answers
+    /// [`Newest::NotKnown`]. The default reads the whole ledger; a store that
+    /// wraps another forwards it.
+    async fn newest_of_file(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        from: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Newest, VtopError> {
+        let mut rows = committed_rows_of(self, &source_type, path).await?;
+        rows.retain(|row| from.is_none_or(|from| (&*row.created_at, &*row.batch_id) <= from));
+        let is_part = from.is_some() || rows.len() > limit as usize;
+        rows.truncate(limit as usize);
+        let is_it = |row: &BatchRecord| {
+            file_of_marker(&row.progress_end).and_then(|(_, of)| of) == Some(inode)
+        };
+        Ok(match rows.into_iter().find(is_it) {
+            Some(row) => Newest::Is(vec![row]),
+            None if is_part => Newest::NotKnown,
+            None => Newest::Absent,
+        })
+    }
+
+    /// `limit` of the committed rows of a path, the newest first, that come
+    /// after the first of `between` and before the second: where they begin and
+    /// end, and which files they are of. The default reads the whole ledger; a
+    /// store that wraps another forwards it.
+    async fn files_of_a_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        between: (Option<&RowKey>, Option<&RowKey>),
+        limit: u32,
+    ) -> Result<PathPage, VtopError> {
+        let rows = committed_rows_of(self, &source_type, path).await?;
+        let rows = rows.into_iter().map(|row| {
+            let inode = file_of_marker(&row.progress_end).and_then(|(_, inode)| inode);
+            let key = (row.created_at, row.batch_id);
+            (inode.map(|inode| inode.to_string()), key)
         });
-        Ok(CommittedOver { newest, over: rows })
+        let (below, above) = between;
+        let rows = rows
+            .filter(|(_, key)| below.is_none_or(|below| key < below))
+            .filter(|(_, key)| above.is_none_or(|above| key > above));
+        Ok(page_of_a_path(rows.take(limit as usize), limit))
     }
 
     /// Whether a committed row of one file, the source `path` and `inode`,
@@ -522,8 +696,11 @@ pub trait StateStore: Send + Sync {
         at: u64,
     ) -> Result<bool, VtopError> {
         let below = 0..at.saturating_add(1);
-        let rows = self.committed_over(source_type, path, inode, below).await?;
-        Ok(!rows.over.is_empty())
+        let of_any_time = ("", "");
+        let rows = self
+            .committed_over(source_type, path, inode, below, of_any_time)
+            .await?;
+        Ok(!rows.found().is_empty())
     }
 
     /// All batches, newest first.
@@ -1098,6 +1275,14 @@ mod tests {
             &store,
         )
         .await;
+    }
+
+    /// As above, for `files_of_a_path` and `newest_of_file`, one page after the
+    /// other.
+    #[tokio::test]
+    async fn the_default_files_of_a_path_answer_like_the_sql_stores() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        crate::test_battery::a_walk_through_a_path_holds_while_the_ledger_changes(&store).await;
     }
 
     /// As above, for `is_committed_from`.
