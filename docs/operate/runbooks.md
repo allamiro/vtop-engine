@@ -430,7 +430,8 @@ or `its range was handed back to the source and will be re-read` and the batches
 that are committed. The counter does not go back, and the row of the failed batch stays
 `REPLAY_REQUIRED` until the next start, which sets it to `SUPERSEDED`. If the file is
 removed or replaced before that, the ERROR line `was named and counted before, and is
-given up now` names the range: it is not archived, and the counter does not rise again.
+given up now` names the range: it was not archived as this range, and the counter does not rise
+again. Judge it as described below for a line at a start.
 
 Otherwise look at the ERROR lines `it will not be re-read`: one for each range, with the topic or path and
 `range`. When it was the re-read of a file that failed, the line has only the path,
@@ -453,14 +454,21 @@ and is then silent. It cannot tell for a file that was shorter than 4,096 bytes 
 the batch failed and whose range was archived in other parts than it was read in (in
 whole-file mode the usual case when the file has grown since), nor
 for a syslog spool that was that short and has grown before its range was archived, nor
-in releases before v0.13.0, which never look. Every start then repeats the line. Its
-`start` field has the path and the inode. Look for the line of `vtopctl
+in releases before v0.13.0, which never look. Nor can it tell, since v0.13.0, for a file
+that seems to be made after the range was read, because its clock was set back or on
+overlayfs ([known limitations](../reference/limitations.md)). Every start then repeats the
+line. Its `start` field has the path and the inode. Look for the line of `vtopctl
 audit-coverage` with the same path and inode. If it is not marked `skip`, its
 `committed range(s) over [a, b)` covers the whole range, and no `hole` below it
 touches the range, the range is in the archive. If there is no such line, or
 several for that inode, treat the range as lost. `vtopctl list-batches` does not
 decide it. `vtopctl --json list-batches --source <path>` has the `range` of each
 batch, with the inode, but only the audit puts the ranges together.
+
+The audit takes a file that was deleted and made again with the same inode number and
+the same first bytes (it compares up to 4,096) for one file, unless the new one was seen
+shorter than what had been read of the old one. If that can have happened, treat the range
+as lost, unless you find its lines in the archive: the rows of the new file can cover it.
 
 What the audit reports for a range that is lost:
 
@@ -475,8 +483,8 @@ What the audit reports for a range that is lost:
 
 With `delete_after_commit`, a file that is still at its path is not deleted then. It is
 counted in `vtop_file_delete_decisions_total{outcome="not_archived"}`, and a WARN line
-says `were given up and are not in the archive`, once for each start. What is left of
-the range is in that file only.
+says `were given up, and no batch is known to hold them`, once for each start. What is
+left of the range can be in that file only.
 
 **What to do.** Recover the range from another copy of the source data if one
 exists. For a file that was copied and truncated (`copytruncate`), that is the copy.
