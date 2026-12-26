@@ -156,6 +156,12 @@ it, and is not in the archive. [What to do](troubleshooting.md).
 - Files that an earlier release deleted this way cannot be found by the engine. Records that hold
   long runs of NUL bytes in the archive are the sign of it.
 
+**A new WARN line and a new alert name partitions that wait.** `kafka partitions are still
+waiting` comes once a minute while nothing was read for ten minutes of a partition that holds
+records, and [`VtopKafkaPartitionWaiting`](runbooks.md#vtopkafkapartitionwaiting) fires after
+half an hour. Older releases left such partitions waiting too, and mostly without a word. An
+alert of your own on WARN can fire for it.
+
 ### Check the S3 permissions before you stop the old release
 
 This is not a change of v0.13.0. The documentation of earlier releases left
