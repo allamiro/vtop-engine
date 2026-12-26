@@ -704,7 +704,8 @@ impl MetaRaftStore {
                 "the audit sink refused the applied record for log index {index} ({error}). The \
                  node keeps serving and delivers it again at the next apply, within {}s, and at \
                  restart (delivered through {}, applied {applied}). Fix the audit sink: disk \
-                 space and permissions of the file VTOP_AUDIT_LOG names",
+                 space and permissions of the file VTOP_AUDIT_LOG names or, without one, of \
+                 what stderr goes to",
                 crate::audit::AUDIT_RETRY_INTERVAL.as_secs(),
                 delivery.delivered,
             ),

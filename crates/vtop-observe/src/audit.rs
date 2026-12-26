@@ -693,6 +693,17 @@ impl AuditEvent {
         next
     }
 
+    /// The record with the ids of the active trace, unless it has some.
+    pub fn in_current_span(mut self) -> Self {
+        if self.correlation.trace_id.is_none() {
+            if let Some((trace_id, span_id)) = crate::otel::current_ids() {
+                self.correlation.trace_id = Some(trace_id);
+                self.correlation.span_id = Some(span_id);
+            }
+        }
+        self
+    }
+
     /// The same record with another outcome: for a record built before its
     /// outcome was known (a client's, filled in from the reply).
     pub fn with_outcome(mut self, outcome: Outcome) -> Self {
@@ -754,8 +765,15 @@ impl Sink {
 pub enum AuditError {
     /// `VTOP_AUDIT_LOG` names a file that cannot be opened for appending.
     Open { path: PathBuf, error: String },
-    /// A record could not be appended to the file.
-    Write { path: PathBuf, error: String },
+    /// A record could not be appended to the file. `log` is why the log stream
+    /// did not take it either, if it did not.
+    Write {
+        path: PathBuf,
+        error: String,
+        log: Option<String>,
+    },
+    /// There is no file, and the log stream did not take the record.
+    Lost { error: String },
 }
 
 impl std::fmt::Display for AuditError {
@@ -768,11 +786,21 @@ impl std::fmt::Display for AuditError {
                  the log stream only",
                 path.display()
             ),
-            AuditError::Write { path, error } => write!(
+            AuditError::Write { path, error, log } => {
+                let path = path.display();
+                write!(
+                    f,
+                    "the audit record could not be appended to {LOG_ENV}={path} ({error}); "
+                )?;
+                match log {
+                    None => write!(f, "it is in the log stream (target {TARGET})"),
+                    Some(log) => write!(f, "the log stream did not take it either ({log})"),
+                }
+            }
+            AuditError::Lost { error } => write!(
                 f,
-                "the audit record could not be appended to {LOG_ENV}={} ({error}); it is in \
-                 the log stream (target {TARGET})",
-                path.display()
+                "the log stream (target {TARGET}) did not take the audit record ({error}), and \
+                 {LOG_ENV} names no file"
             ),
         }
     }
@@ -1035,19 +1063,18 @@ impl AuditSink {
 
     /// Write `event` to the log stream and, when configured, the file.
     ///
-    /// The log event is always written. `Err` means the file write failed:
-    /// the record is in the log stream but not the file; the caller decides
-    /// whether the action may go on.
+    /// `Err` means that the file did not take the record, or that there is no
+    /// file and the log stream did not take it; the caller decides whether the
+    /// action may go on. Each sink that did not take it is counted.
     pub fn record(&self, event: &AuditEvent) -> Result<Recorded, AuditError> {
-        let mut event = event.clone();
-        if event.correlation.trace_id.is_none() {
-            if let Some((trace_id, span_id)) = crate::otel::current_ids() {
-                event.correlation.trace_id = Some(trace_id);
-                event.correlation.span_id = Some(span_id);
-            }
-        }
+        let event = event.clone().in_current_span();
         let json = event.to_json();
-        emit_log(&event, &json);
+        let not_logged = crate::logging::line_lost(|| emit_log(&event, &json));
+        if not_logged.is_some() {
+            // The count is all that can say so: the log is where it would be
+            // written.
+            self.count_failure(Sink::Log);
+        }
         if let Some((events, _)) = self.counters.get() {
             events
                 .with_label_values(&[event.action.as_str(), event.outcome.as_str()])
@@ -1067,14 +1094,19 @@ impl AuditSink {
                     action = event.action.as_str(),
                     path = %path.display(),
                     error = %e,
-                    "the audit record could not be appended to the audit file; it is in this \
-                     log stream only. Fix the file (disk space, permissions) and check {LOG_ENV}"
+                    log_error = not_logged.as_deref(),
+                    "the audit record could not be appended to the audit file. Unless log_error \
+                     is set, it is in this log stream. Fix the file (disk space, permissions) \
+                     and check {LOG_ENV}"
                 );
                 return Err(AuditError::Write {
                     path,
                     error: e.to_string(),
+                    log: not_logged,
                 });
             }
+        } else if let Some(error) = not_logged {
+            return Err(AuditError::Lost { error });
         }
         Ok(Recorded {
             audit_id: event.audit_id,
@@ -1731,6 +1763,82 @@ mod tests {
             "every audit record must pass RUST_LOG=error; got:\n{text}"
         );
         assert!(!text.contains("an ordinary INFO line"), "{text}");
+    }
+
+    /// A log stream that takes no line with this text in it.
+    #[derive(Clone)]
+    struct Refuses(&'static str);
+
+    impl std::io::Write for Refuses {
+        fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(line).contains(self.0) {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            Ok(line.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A record the log stream does not take is counted. It is lost only when
+    /// no file took it either, and then the caller is told.
+    #[test]
+    fn a_record_the_log_does_not_take_is_counted_and_an_error_without_a_file() {
+        let full = || Refuses("audit: ");
+        let layer = crate::logging::log_layer_with_writer("info", None, true, false, full);
+        let _guard = crate::test_support::set_default(tracing_subscriber::registry().with(layer));
+        let counter = |name: &str, labels: &[&str]| {
+            IntCounterVec::new(prometheus::Opts::new(name, "help"), labels).unwrap()
+        };
+        let failures = counter("failures", &["sink"]);
+        let sink = AuditSink::new();
+        sink.set_counters(counter("events", &["action", "outcome"]), failures.clone());
+        let failed = |sink: Sink| failures.with_label_values(&[sink.as_str()]).get();
+
+        let lost = sink.record(&prune_event()).unwrap_err();
+        assert!(matches!(lost, AuditError::Lost { .. }), "{lost}");
+        assert_eq!((failed(Sink::Log), failed(Sink::File)), (1, 0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        sink.open_file(&path).unwrap();
+        let recorded = sink.record(&prune_event()).unwrap();
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(file, format!("{}\n", recorded.json));
+        assert_eq!((failed(Sink::Log), failed(Sink::File)), (2, 0));
+    }
+
+    /// A line the log did not take before a record is not that record's.
+    #[test]
+    fn an_ordinary_line_the_log_does_not_take_is_not_the_next_record() {
+        let some = || Refuses("an ordinary line");
+        let layer = crate::logging::log_layer_with_writer("info", None, true, false, some);
+        let _guard = crate::test_support::set_default(tracing_subscriber::registry().with(layer));
+        let lost = crate::logging::line_lost(|| tracing::warn!("an ordinary line"));
+        assert!(lost.is_some(), "the writer refuses it");
+        tracing::warn!("an ordinary line");
+        AuditSink::new().record(&prune_event()).unwrap();
+    }
+
+    /// With an audit file it is the file that counts: an error that the file
+    /// did not take the record says so also when the log did not take it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_record_neither_the_file_nor_the_log_takes_is_an_error_of_the_file() {
+        let layer =
+            crate::logging::log_layer_with_writer("info", None, true, false, || Refuses(""));
+        let _guard = crate::test_support::set_default(tracing_subscriber::registry().with(layer));
+        let sink = AuditSink::new();
+        sink.open_file(Path::new("/dev/full")).unwrap();
+        let error = sink.record(&prune_event()).unwrap_err();
+        assert!(
+            matches!(&error, AuditError::Write { log: Some(_), .. }),
+            "{error:?}"
+        );
+        let error = error.to_string();
+        assert!(error.contains("/dev/full"), "{error}");
+        assert!(!error.contains("it is in the log stream"), "{error}");
     }
 
     /// The message is the action and the outcome only (a pipeline may index

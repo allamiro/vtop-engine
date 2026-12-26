@@ -655,7 +655,16 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
                     checked.map_or("not_requested", Checked::as_str),
                 );
             crate::audit::record_best_effort(&event);
-            repaired.map(|copy| copy.exit_code())
+            // Printed after it is recorded: the copy is there, also when
+            // nobody can read that.
+            let copy = repaired?;
+            if let Some(warning) = &copy.warning {
+                vtop_log::stderr_line!("{warning}");
+            }
+            if let Some(report) = &copy.report {
+                crate::report::print(report).map_err(|error| error.to_string())?;
+            }
+            Ok(copy.exit_code())
         }
         NodeCommand::PromoteUnproven {
             meta_config,
@@ -749,8 +758,8 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
                 vtop_observe::audit::Actor::local(),
                 vtop_observe::audit::Target::new("data_dir", Some(data_dir.display().to_string())),
                 match &reconfigured {
-                    Ok(0) => vtop_observe::audit::Outcome::Success,
-                    _ => vtop_observe::audit::Outcome::Failure,
+                    Ok(_) => vtop_observe::audit::Outcome::Success,
+                    Err(_) => vtop_observe::audit::Outcome::Failure,
                 },
             )
             .param("data_dir", data_dir.display());
@@ -768,7 +777,8 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
                 event = event.reason(error);
             }
             crate::audit::record_best_effort(&event);
-            reconfigured
+            crate::report::print(&reconfigured?).map_err(|error| error.to_string())?;
+            Ok(0)
         }
     }
 }
@@ -878,11 +888,12 @@ fn refuse_without_a_range(env: &Env, data_dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Returns the report, for the caller to print once the change is recorded.
 fn reconfigure_range(
     data_dir: &Path,
     thresholds: vtop_log::RollThresholds,
     json: bool,
-) -> Result<i32, String> {
+) -> Result<String, String> {
     if thresholds == vtop_log::RollThresholds::default() {
         return Err(
             "no threshold given; pass at least one of --max-record-bytes, --max-group-bytes, \
@@ -962,7 +973,7 @@ fn reconfigure_range(
         }
     };
     if resumed && !json {
-        println!(
+        vtop_log::stdout_line!(
             "resumed: an interrupted roll left this range's tail sealed without a successor; \
              a fresh tail was adopted at its end before reconfiguring"
         );
@@ -988,43 +999,38 @@ fn reconfigure_range(
         vtop_log::ReconfigureOutcome::RewrittenInPlace => ("rewritten_in_place", None),
     };
     if json {
-        println!(
-            "{}",
-            crate::report::pretty(&serde_json::json!({
-                "outcome": outcome_name,
-                "resumed_from_sealed_tail": resumed,
-                "format_version": before.0,
-                "successor_base": successor_base,
-                "previous": describe(before),
-                "current": describe(after),
-            }))
-            .map_err(|error| error.to_string())?
-        );
-    } else {
-        match outcome {
-            vtop_log::ReconfigureOutcome::Unchanged => {
-                println!("unchanged: the tail already runs these thresholds; nothing was sealed")
-            }
-            vtop_log::ReconfigureOutcome::Rolled { successor_base } => println!(
-                "rolled: tail sealed, successor opened at offset {successor_base} under the \
-                 new thresholds"
-            ),
-            vtop_log::ReconfigureOutcome::RewrittenInPlace => println!(
-                "rewritten in place: the tail holds no records, so its header now carries the \
-                 new thresholds without sealing an empty segment"
-            ),
-        }
-        println!(
-            "thresholds (format v{}): record {} -> {}, group {} -> {}, segment bytes {} -> {}, \
-             segment records {} -> {}",
-            before.0, before.1, after.1, before.2, after.2, before.3, after.3, before.4, after.4
-        );
-        println!(
-            "remember to update the node YAML to match: a recreation from an empty directory \
-             starts from the YAML, not from this range's headers"
-        );
+        return crate::report::pretty(&serde_json::json!({
+            "outcome": outcome_name,
+            "resumed_from_sealed_tail": resumed,
+            "format_version": before.0,
+            "successor_base": successor_base,
+            "previous": describe(before),
+            "current": describe(after),
+        }))
+        .map_err(|error| error.to_string());
     }
-    Ok(0)
+    let what = match outcome {
+        vtop_log::ReconfigureOutcome::Unchanged => {
+            "unchanged: the tail already runs these thresholds; nothing was sealed".to_owned()
+        }
+        vtop_log::ReconfigureOutcome::Rolled { successor_base } => format!(
+            "rolled: tail sealed, successor opened at offset {successor_base} under the new \
+             thresholds"
+        ),
+        vtop_log::ReconfigureOutcome::RewrittenInPlace => {
+            "rewritten in place: the tail holds no records, so its header now carries the new \
+             thresholds without sealing an empty segment"
+                .to_owned()
+        }
+    };
+    Ok(format!(
+        "{what}\n\
+         thresholds (format v{}): record {} -> {}, group {} -> {}, segment bytes {} -> {}, \
+         segment records {} -> {}\n\
+         remember to update the node YAML to match: a recreation from an empty directory starts \
+         from the YAML, not from this range's headers",
+        before.0, before.1, after.1, before.2, after.2, before.3, after.3, before.4, after.4
+    ))
 }
 
 /// The three files `node repair` writes into a destination, and the only names
@@ -1274,7 +1280,7 @@ async fn repair(
                     into.display()
                 ),
             })?,
-        None => eprintln!(
+        None => vtop_log::stderr_line!(
             "warning: this repair is not checked against metadata. If {from} is no longer the \
              range's leader, or {fencing_epoch} not its current epoch, the copy can lack \
              acknowledged records. Give --meta-config and --topic to have both checked"
@@ -1451,12 +1457,12 @@ async fn repair(
         sealed_tail_end = Some(sealed_end);
         if !json {
             if records_sealed > 0 {
-                println!(
+                vtop_log::stdout_line!(
                     "the leader sealed {records_sealed} tail record(s); the sealed prefix now \
                      reaches offset {sealed_end}"
                 );
             } else {
-                println!(
+                vtop_log::stdout_line!(
                     "the leader's tail was already empty; the sealed prefix already reaches \
                      offset {sealed_end}"
                 );
@@ -1607,7 +1613,7 @@ async fn repair(
     // review).
     if let (Some(promised), Some(listed)) = (sealed_tail_end, transferred_end) {
         if listed < promised && !json {
-            println!(
+            vtop_log::stdout_line!(
                 "note: the leader sealed through offset {promised}, but the transfer listing \
                  reaches only {listed} — the leader's retention reclaimed sealed segments \
                  between the two (its bound is smaller than what was sealed). The repair \
@@ -1631,7 +1637,7 @@ async fn repair(
         // received records unable to prove lineage; say so now instead of
         // letting the operator find out at the next failover.
         if let Some(warning) = empty_history_warning(&from.to_string(), transferred_end) {
-            eprintln!("{warning}");
+            vtop_log::stderr_line!("{warning}");
         }
     } else if let Some(tail) = transferred_end {
         let entries: Vec<vtop_broker::fencing_epochs::EpochStart> = history
@@ -1719,35 +1725,32 @@ async fn repair(
                 "the prefix landed and was adopted, but {from}'s current offset could not be \
                  read, so whether the replica can still catch up is UNKNOWN: {error}"
             );
-            if json {
-                println!(
-                    "{}",
-                    crate::report::report_json!({
-                        "from": from.to_string(),
-                        "directory": into.display().to_string(),
-                        "segments_installed": installed.len(),
-                        "sealed_segments": sealed,
-                        "next_offset": next_offset,
-                        // BOTH null, not just the gap. Automation reading this
-                        // asks for a field that is always present in the success
-                        // shape; dropping one on the error path makes the two
-                        // shapes different objects and a consumer indexing the
-                        // field fails on the branch it most needs to handle.
-                        "source_next_offset": serde_json::Value::Null,
-                        "remaining_gap": serde_json::Value::Null,
-                        "error": message,
-                    })
-                );
+            let (report, warning) = if json {
+                let report = crate::report::report_json!({
+                    "from": from.to_string(),
+                    "directory": into.display().to_string(),
+                    "segments_installed": installed.len(),
+                    "sealed_segments": sealed,
+                    "next_offset": next_offset,
+                    // BOTH null, not just the gap. Automation reading this
+                    // asks for a field that is always present in the success
+                    // shape; dropping one on the error path makes the two
+                    // shapes different objects and a consumer indexing the
+                    // field fails on the branch it most needs to handle.
+                    "source_next_offset": serde_json::Value::Null,
+                    "remaining_gap": serde_json::Value::Null,
+                    "error": message,
+                });
+                (Some(report.to_string()), None)
             } else {
-                eprintln!("warning: {message}");
-                eprintln!(
-                    "{}",
-                    after_an_unmeasured_repair(&from.to_string(), next_offset, seal_tail)
-                );
-            }
+                let advice = after_an_unmeasured_repair(&from.to_string(), next_offset, seal_tail);
+                (None, Some(format!("warning: {message}\n{advice}")))
+            };
             return Ok(RepairedCopy {
                 next_offset,
                 gap: None,
+                report,
+                warning,
             });
         }
     };
@@ -1776,31 +1779,36 @@ async fn repair(
         }
     };
 
-    if json {
-        println!(
-            "{}",
-            crate::report::report_json!({
-                "from": from.to_string(),
-                "directory": into.display().to_string(),
-                "segments_installed": installed.len(),
-                "sealed_segments": sealed,
-                "next_offset": next_offset,
-                "source_next_offset": source_tip,
-                "remaining_gap": gap,
-            })
-        );
+    let report = if json {
+        crate::report::report_json!({
+            "from": from.to_string(),
+            "directory": into.display().to_string(),
+            "segments_installed": installed.len(),
+            "sealed_segments": sealed,
+            "next_offset": next_offset,
+            "source_next_offset": source_tip,
+            "remaining_gap": gap,
+        })
+        .to_string()
     } else {
-        println!("repaired {} from {from}", into.display());
-        println!("  segments transferred : {}", installed.len());
-        println!("  sealed segments      : {sealed}");
-        println!("  tail begins at offset: {next_offset}");
-        println!("  source is at offset  : {source_tip}");
-        println!("  remaining gap        : {gap} record(s)");
-        println!("{}", after_a_repair(&from.to_string(), gap, seal_tail));
-    }
+        format!(
+            "repaired {} from {from}\n  \
+               segments transferred : {}\n  \
+               sealed segments      : {sealed}\n  \
+               tail begins at offset: {next_offset}\n  \
+               source is at offset  : {source_tip}\n  \
+               remaining gap        : {gap} record(s)\n\
+             {}",
+            into.display(),
+            installed.len(),
+            after_a_repair(&from.to_string(), gap, seal_tail)
+        )
+    };
     Ok(RepairedCopy {
         next_offset,
         gap: Some(gap),
+        report: Some(report),
+        warning: None,
     })
 }
 
@@ -1810,6 +1818,10 @@ struct RepairedCopy {
     /// How many records the source was ahead when the copy was done; `None`
     /// when its offset could not be read.
     gap: Option<u64>,
+    /// What stdout is told of it, once it is recorded.
+    report: Option<String>,
+    /// And stderr.
+    warning: Option<String>,
 }
 
 impl RepairedCopy {
@@ -2279,6 +2291,8 @@ replicas: []
             let copy = RepairedCopy {
                 next_offset: 40,
                 gap,
+                report: None,
+                warning: None,
             };
             assert_eq!(copy.exit_code(), exit_code);
             let record = repair_record(None, &Ok(copy));
@@ -2370,7 +2384,7 @@ replicas: []
         let directory = tempfile::tempdir().unwrap();
         drop(create_range(directory.path()));
 
-        let code = reconfigure_range(
+        reconfigure_range(
             directory.path(),
             vtop_log::RollThresholds {
                 max_segment_bytes: Some(4096),
@@ -2380,7 +2394,6 @@ replicas: []
             false,
         )
         .expect("reconfiguring a healthy stopped range must succeed");
-        assert_eq!(code, 0);
 
         let reopened = SegmentSet::open_in(&Env::real(), directory.path())
             .unwrap()
@@ -2429,7 +2442,7 @@ replicas: []
                 .expect("sealing the tail stages the crash layout"),
         );
 
-        let code = reconfigure_range(
+        reconfigure_range(
             directory.path(),
             vtop_log::RollThresholds {
                 max_segment_bytes: Some(4096),
@@ -2439,7 +2452,6 @@ replicas: []
             false,
         )
         .expect("rerunning reconfigure-range must recover the interrupted layout, not refuse it");
-        assert_eq!(code, 0);
 
         let reopened = SegmentSet::open_in(&Env::real(), directory.path())
             .unwrap()
@@ -2491,7 +2503,7 @@ replicas: []
         );
     }
 
-    fn reconfigure_records(directory: &std::path::Path) -> Result<i32, String> {
+    fn reconfigure_records(directory: &std::path::Path) -> Result<String, String> {
         reconfigure_range(
             directory,
             vtop_log::RollThresholds {
