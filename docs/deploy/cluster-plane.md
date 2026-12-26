@@ -102,7 +102,9 @@ voter that refuses the connection, answers that it cannot serve, or names
 another leader is passed over at once. One that has not answered after a fifth
 of `renew_interval_ms`, at most a second, is still listened to while the next is
 asked. Each change of voter is logged with its reason and counted in
-`vtop_meta_client_voter_changes_total`.
+`vtop_meta_client_voter_changes_total`. A voter that is not listed is no help: while
+it leads, the node cannot take or keep its range, and
+[says so once a minute](../operate/troubleshooting.md#a-data-node-has-no-address-for-the-metadata-leader).
 
 What that leaves of the lease, in seconds, when voters hang. A rival with the
 largest clock difference metadata tolerates can see up to 2 seconds less than

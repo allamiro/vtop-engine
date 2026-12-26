@@ -313,7 +313,7 @@ fn classify(value: &Value) -> Option<Kind> {
     if has("range") && has("replicas") {
         return Some(Kind::NodeClient);
     }
-    if only(&["observability"]) || only(&["range"]) {
+    if only(&["observability"]) || only(&["range"]) || only(&["lease"]) {
         return Some(Kind::NodeFragment);
     }
     if !keys.is_empty() && only(ENGINE_SECTIONS) {
