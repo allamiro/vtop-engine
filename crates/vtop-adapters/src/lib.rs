@@ -8,6 +8,8 @@ pub mod base;
 pub mod continuity;
 pub mod file_source;
 #[cfg(feature = "kafka")]
+mod kafka_queues;
+#[cfg(feature = "kafka")]
 pub mod kafka_source;
 #[cfg(feature = "kafka")]
 mod kafka_topic_id;

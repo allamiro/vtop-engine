@@ -8,6 +8,7 @@ use crate::base::{
     held_bytes, AdapterReadReport, DiscoveredSource, ReadResult, SourceAdapter, SourceReadOutcome,
     SourceRetentionLoss,
 };
+use crate::kafka_queues::Queues;
 use crate::open_transactions::Open;
 use crate::stepped_over::Counted;
 use crate::unreadable::{from_the_group, is_partition_error, Change, Probe};
@@ -21,6 +22,7 @@ use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::Offset;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vtop_core::config::KafkaSourceConfig;
 use vtop_core::errors::VtopError;
@@ -1793,7 +1795,9 @@ pub struct KafkaSource {
     format: TelemetryFormat,
     include: Regex,
     exclude: Regex,
-    consumer: Option<BaseConsumer>,
+    consumer: Option<Arc<BaseConsumer>>,
+    /// The queues of what is assigned ([`crate::kafka_queues`]).
+    queues: Option<Queues>,
     // key: (topic, partition)
     cursors: HashMap<(String, i32), PartitionCursor>,
     /// Where each partition resumes according to the LEDGER, for this
@@ -2064,6 +2068,7 @@ impl KafkaSource {
             include,
             exclude,
             consumer: None,
+            queues: None,
             cursors: HashMap::new(),
             known_committed: HashMap::new(),
             group_at_first_rewind: HashMap::new(),
@@ -4204,6 +4209,8 @@ impl KafkaSource {
             );
             return false;
         }
+        // They keep the client.
+        self.queues = None;
         self.consumer = None;
         self.assigned.clear();
         self.delivered.clear();
@@ -4933,7 +4940,7 @@ impl KafkaSource {
             let c: BaseConsumer = build_client_config(&self.cfg)?
                 .create()
                 .map_err(|e| VtopError::Source(format!("creating kafka consumer: {e}")))?;
-            self.consumer = Some(c);
+            self.consumer = Some(Arc::new(c));
         }
         Ok(self.consumer.as_ref().unwrap())
     }
@@ -6109,6 +6116,13 @@ impl SourceAdapter for KafkaSource {
                 );
             }
             self.assignments += 1;
+            // Before the assignment, so that no record comes to the queue of all.
+            self.queues = Queues::split(consumer, &assignment_set);
+            if self.queues.is_none() {
+                return Err(VtopError::Source(
+                    "the kafka client gave no queue for a partition".into(),
+                ));
+            }
             consumer.assign(&tpl).map_err(|e| {
                 VtopError::Source(format!("assign ({} topics): {e}", sources.len()))
             })?;
@@ -6185,6 +6199,11 @@ impl SourceAdapter for KafkaSource {
         // the borrow the assignment block held — so the poll loop takes its
         // own.
         let consumer = self.consumer.as_ref().expect("consumer built above");
+        let queues = self.queues.as_ref().expect("split at the assignment");
+        queues.begin_pass();
+        // Once a topic is full and another pass follows, only what is at hand is
+        // read of the others.
+        let at_hand_only = std::cell::Cell::new(false);
 
         // Budgets are PER TOPIC (the trait contract's per-source budgets),
         // enforced inside the accumulator. An aggregate budget would let one
@@ -6232,7 +6251,6 @@ impl SourceAdapter for KafkaSource {
                 }
             }
         }
-        let mut paused = vec![false; sources.len()];
         let stood_at = positions(consumer);
         let mut steps: Vec<((usize, i32), i64, i64)> = Vec::new();
         // Partitions with a record that was not taken in. The client is past
@@ -6260,7 +6278,14 @@ impl SourceAdapter for KafkaSource {
             Ok(PollPass::default())
         } else {
             poll_pass(
-                |wait| consumer.poll(wait),
+                |wait| {
+                    let wait = if at_hand_only.get() {
+                        Duration::ZERO
+                    } else {
+                        wait
+                    };
+                    queues.poll(consumer, wait)
+                },
                 deadline,
                 |msg| {
                     // A message for a topic we did not assign should be
@@ -6332,42 +6357,23 @@ impl SourceAdapter for KafkaSource {
                         // fetching for the rest of the pass (#626): what
                         // follows is the next window, read next pass.
                         if acc.at_until(idx, msg.partition()) {
-                            let mut ptpl = TopicPartitionList::new();
-                            ptpl.add_partition(&sources[idx].source_name, msg.partition());
-                            if consumer.pause(&ptpl).is_ok() {
-                                self.paused
-                                    .push((sources[idx].source_name.clone(), msg.partition()));
-                            }
+                            queues.partition_is_done(&(
+                                sources[idx].source_name.clone(),
+                                msg.partition(),
+                            ));
                         }
                     }
-                    if acc.leaves_the_rest() {
-                        return Ok(true);
+                    if acc.is_full(idx) {
+                        queues.topic_is_done(&sources[idx].source_name);
                     }
-                    // A full topic keeps DELIVERING otherwise: rdkafka would
-                    // go on fetching its tail, and every discarded message is
-                    // bandwidth spent on data the next pass refetches anyway.
-                    // Pausing its partitions stops the fetcher for the rest of
-                    // the pass; the next pass resumes them.
-                    if acc.is_full(idx) && !paused[idx] {
-                        let topic = &sources[idx].source_name;
-                        let mut ptpl = TopicPartitionList::new();
-                        for &p in &partitions_by_source[idx] {
-                            ptpl.add_partition(topic, p);
-                        }
-                        if let Err(e) = consumer.pause(&ptpl) {
-                            // Fetching a discarded tail is waste, not danger —
-                            // never fail the pass over pause.
-                            tracing::debug!(topic, error = %e, "pause of full topic failed");
-                        }
-                        paused[idx] = true;
-                    }
+                    at_hand_only.set(acc.leaves_the_rest());
                     Ok(acc.all_full(assigned_topics) || acc.out_of_room())
                 },
             )
         };
         // Before anything of it is thrown away.
         let pass_end = match &polled {
-            Ok(pass) if pass.drained => PassEnd::Drained,
+            Ok(pass) if pass.drained && acc.full_topics == 0 => PassEnd::Drained,
             _ => PassEnd::Behind(acc.held),
         };
         for ((idx, what), at) in not_kept {
@@ -6521,7 +6527,7 @@ impl SourceAdapter for KafkaSource {
         // Without a record behind it, a step shows only in where the client
         // stands. Only a position that moved in this pass counts: after a seek
         // back the client can still name the one before.
-        let stands_at = self.consumer.as_ref().map(positions).unwrap_or_default();
+        let stands_at = self.consumer.as_deref().map(positions).unwrap_or_default();
         for (key, at) in stands_at {
             let moved = stood_at.get(&key).is_none_or(|before| at > *before);
             let (Some(record), Some(next)) =
@@ -6537,13 +6543,6 @@ impl SourceAdapter for KafkaSource {
             }
         }
         self.settle_steps();
-        for (idx, was_paused) in paused.iter().enumerate() {
-            if *was_paused {
-                for &p in &partitions_by_source[idx] {
-                    self.paused.push((sources[idx].source_name.clone(), p));
-                }
-            }
-        }
         // Per-partition liveness (#623). This replaces a retry that
         // re-assigned every partition after ANY pass that read nothing while a
         // partition assigned at Offset::Stored had not delivered yet. That
@@ -6552,12 +6551,13 @@ impl SourceAdapter for KafkaSource {
         // restart does not finish within a 250ms window, so the next pass also
         // read nothing and re-assigned again, until a restart.
         if !self.assigned.is_empty() {
+            let queues = self.queues.as_ref();
             self.liveness.record_pass(
                 &self.assigned,
-                |(topic, p)| {
-                    topic_index
-                        .get(topic.as_str())
-                        .is_some_and(|&idx| progressed.contains(&(idx, *p)))
+                |key| {
+                    let idx = topic_index.get(key.0.as_str());
+                    idx.is_some_and(|&idx| progressed.contains(&(idx, key.1)))
+                        || queues.is_some_and(|queues| queues.holds(key))
                 },
                 pass_end,
                 Instant::now(),
@@ -10586,7 +10586,7 @@ mod tests {
     /// contract). A minimal subscriber, so no logging crate is needed here.
     fn logged<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
         use std::fmt::Write as _;
-        use std::sync::{Arc, Mutex};
+        use std::sync::Mutex;
         use tracing::field::{Field, Visit};
 
         struct Line(String);

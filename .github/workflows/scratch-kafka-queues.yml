@@ -1,0 +1,68 @@
+name: a queue for each Kafka partition, prototype (throwaway)
+on:
+  push:
+    branches: ["scratch/kafka-queues-*"]
+permissions:
+  contents: read
+env:
+  KAFKA_IMAGE: apache/kafka:4.3.1@sha256:77e3df9054047a88b520d0cc46e16696d3b22022e1d580aeccd2632df6532837
+  KAFKA_BROKER_NAME: vtop-kafka-broker
+  KAFKA_ADVERTISED_HOST: localhost
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  compile:
+    name: it compiles, the tests of the Kafka source, and three short cases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - id: check
+        run: cargo clippy -p vtop-cli -p vtop-adapters --features vtop-adapters/kafka --all-targets --locked
+      - name: vtop-adapters, with the Kafka source
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test --locked -p vtop-adapters --features kafka --no-fail-fast
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed && bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+      - name: the live tests of the Kafka source
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test --locked -p vtop-cli --test integration_kafka_to_minio --no-fail-fast -- --ignored
+      - name: the Kafka column of the every-source table on SQLite
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: cargo test -p vtop-cli --lib --locked -- source_matrix --ignored --nocapture
+      - name: both engines, with the same probe
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+          CARGO_TARGET_DIR: /tmp/target
+        run: |
+          for one in "main 4f35ab6d0" "queues HEAD"; do
+            set -- $one
+            git worktree add -q /tmp/$1 $2
+            git -C /tmp/$1 log --oneline -1
+            python3 .github/scratch/probe.py /tmp/$1
+            (cd /tmp/$1 && cargo build --release -p vtop-cli --bin vtopctl --locked)
+            cp /tmp/target/release/vtopctl /tmp/$1-bin
+          done
+          ! cmp -s /tmp/main-bin /tmp/queues-bin
+          rm -rf /tmp/target
+      - name: three short cases
+        if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          python3 -m venv /tmp/venv && /tmp/venv/bin/pip install -q confluent-kafka==2.12.2 zstandard==0.25.0
+          C=queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100
+          failed=0
+          run() { /tmp/venv/bin/python -u .github/scratch/measure.py "$@" --answer-mib 50 </dev/null || failed=1; }
+          run --name p-main --engine /tmp/main-bin --kind once
+          run --name p-queues --engine /tmp/queues-bin --kind once --client $C
+          run --name f-queues --engine /tmp/queues-bin --kind faults --client $C
+          exit $failed
