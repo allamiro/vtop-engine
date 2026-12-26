@@ -859,12 +859,12 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             async {
                 if let Some(id) = batch_id {
                     match engine.store.get_batch(id).await? {
-                        Some(rec) => println!(
+                        Some(rec) => crate::report::print(&format!(
                             "batch {} is in state {} — recovery will {}",
                             id,
                             rec.state,
                             describe_recovery(rec.state)
-                        ),
+                        ))?,
                         None => return Err(VtopError::NotFound(format!("batch {id}"))),
                     }
                 }
@@ -892,7 +892,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                         if let Err(unrecorded) =
                             audit.finish(Some(engine.store.as_ref()), &failed).await
                         {
-                            eprintln!("error: {unrecorded}");
+                            vtop_log::stderr_line!("error: {unrecorded}");
                         }
                         return Err(error);
                     }
@@ -903,7 +903,10 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     .after("replay_required", summary.replay_required)
                     .after("superseded", summary.superseded)
                     .after("still_pending", summary.still_pending);
-                println!(
+                // Before it is printed: rows have moved, also when nobody can
+                // read that.
+                let recorded = audit.finish(Some(engine.store.as_ref()), &done).await;
+                let printed = crate::report::print(&format!(
                     "recovery complete: committed={} replay_required={} superseded={} \
                      still_pending={}; audit record {}",
                     summary.committed,
@@ -911,8 +914,8 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     summary.superseded,
                     summary.still_pending,
                     done.audit_id
-                );
-                audit.finish(Some(engine.store.as_ref()), &done).await
+                ));
+                recorded.and(printed)
             }
             .instrument(span)
             .await
@@ -1120,36 +1123,43 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                         .terminal(vtop_observe::audit::Outcome::Failure)
                         .reason(&error);
                     if let Err(unrecorded) = audit.finish(None, &failed).await {
-                        eprintln!("error: {unrecorded}");
+                        vtop_log::stderr_line!("error: {unrecorded}");
                     }
                     return Err(error);
                 }
+                // To the log and the file at once: the ledger is migrated,
+                // whether or not the store then opens and takes the rows.
                 let done = attempt.terminal(vtop_observe::audit::Outcome::Success);
+                let recorded = audit.finish(None, &done).await;
                 // Both rows, now that the table exists: with the migration
                 // identity, which may write it.
-                let store = crate::engine::connect_configured_store(&cfg, &state_store)
-                    .await
-                    .map_err(|e| {
-                        VtopError::Other(format!(
-                            "the migration completed, but its audit rows could not be written \
-                             (the state store did not open: {e}); the log stream (target \
-                             vtop::audit) holds them"
-                        ))
-                    })?;
-                audit.append_to_ledger(store.as_ref(), &attempt).await?;
-                audit.finish(Some(store.as_ref()), &done).await?;
-                if cli.json {
-                    println!(
-                        "{}",
-                        crate::report::report_json!({"status": "ok", "backend": backend, "audit_id": done.audit_id})
-                    );
+                let rows = async {
+                    let store = crate::engine::connect_configured_store(&cfg, &state_store)
+                        .await
+                        .map_err(|e| {
+                            VtopError::Other(format!(
+                                "the migration completed, but its audit rows could not be \
+                                 written (the state store did not open: {e}); look for them \
+                                 in the log stream (target vtop::audit)"
+                            ))
+                        })?;
+                    audit.append_to_ledger(store.as_ref(), &attempt).await?;
+                    audit.append_to_ledger(store.as_ref(), &done).await
+                }
+                .await;
+                if let (Err(unrecorded), Err(_)) = (&recorded, &rows) {
+                    vtop_log::stderr_line!("error: {unrecorded}");
+                }
+                rows.and(recorded)?;
+                crate::report::print(&if cli.json {
+                    crate::report::report_json!({"status": "ok", "backend": backend, "audit_id": done.audit_id})
+                        .to_string()
                 } else {
-                    println!(
+                    format!(
                         "state-store migration complete ({backend}); audit record {}",
                         done.audit_id
-                    );
-                }
-                Ok(())
+                    )
+                })
             }
             .instrument(span)
             .await
@@ -1522,7 +1532,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                             .reason(&error);
                         if let Err(unrecorded) = audit.finish(Some(store.as_ref()), &failed).await
                         {
-                            eprintln!("error: {unrecorded}");
+                            vtop_log::stderr_line!("error: {unrecorded}");
                         }
                         return Err(error);
                     }
@@ -1534,25 +1544,22 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                     done = done.after("digest", path.display().to_string());
                 }
                 audit.finish(Some(store.as_ref()), &done).await?;
-                if cli.json {
-                    println!(
-                        "{}",
-                        crate::report::report_json!({"status": "ok", "deleted": deleted, "digest": digest, "audit_id": done.audit_id})
-                    );
+                crate::report::print(&if cli.json {
+                    crate::report::report_json!({"status": "ok", "deleted": deleted, "digest": digest, "audit_id": done.audit_id})
+                        .to_string()
                 } else {
                     match digest {
-                        Some(path) => println!(
+                        Some(path) => format!(
                             "pruned {deleted} committed ledger row(s); digest {}; audit record {}",
                             path.display(),
                             done.audit_id
                         ),
-                        None => println!(
+                        None => format!(
                             "pruned 0 committed ledger row(s); audit record {}",
                             done.audit_id
                         ),
                     }
-                }
-                Ok(())
+                })
             }
             .instrument(span)
             .await

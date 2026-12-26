@@ -136,8 +136,8 @@ impl LedgerAudit {
         self.write(store, terminal).await.map_err(|failure| {
             VtopError::Other(format!(
                 "{} ran, but its outcome record {} could not be written ({failure}); the \
-                 attempt record and the log stream (target {}) hold what was asked. Fix the \
-                 audit sink that failed",
+                 attempt record holds what was asked, and unless it says otherwise above, the \
+                 log stream (target {}) holds the outcome. Fix the audit sink that failed",
                 self.command,
                 terminal.audit_id,
                 audit::TARGET
@@ -152,7 +152,9 @@ impl LedgerAudit {
         store: &dyn StateStore,
         event: &AuditEvent,
     ) -> Result<(), VtopError> {
-        let row = AuditInsert::from_record(&event.to_json()).map_err(VtopError::Other)?;
+        // With the trace's ids, as the log and the file have it.
+        let record = event.clone().in_current_span().to_json();
+        let row = AuditInsert::from_record(&record).map_err(VtopError::Other)?;
         store
             .append_audit(&row, &self.keyring)
             .await
@@ -161,7 +163,7 @@ impl LedgerAudit {
                 audit::count_failure(Sink::Ledger);
                 VtopError::Other(format!(
                     "{} ran, but its record {} could not be written to the state store's \
-                     audit_events table ({e}); the log stream (target {}) holds it",
+                     audit_events table ({e}); look for it in the log stream (target {})",
                     self.command,
                     event.audit_id,
                     audit::TARGET
@@ -174,7 +176,7 @@ impl LedgerAudit {
         store: Option<&dyn StateStore>,
         event: &AuditEvent,
     ) -> Result<(), String> {
-        let recorded = audit::record(event).map_err(|e| e.to_string());
+        let recorded = audit::record(event);
         let json = match &recorded {
             Ok(recorded) => recorded.json.clone(),
             Err(_) => event.to_json(),
@@ -196,7 +198,7 @@ impl LedgerAudit {
                             action = event.action.as_str(),
                             error = %e,
                             "the audit record could not be written to the state store's \
-                             audit_events table; it is in the log stream"
+                             audit_events table; look for it in the log stream"
                         );
                         format!("state store audit_events: {e}")
                     })
@@ -204,7 +206,9 @@ impl LedgerAudit {
         };
         match (recorded, ledger) {
             (Ok(_), Ok(())) => Ok(()),
-            (Err(file), Ok(())) => Err(file),
+            // There is no audit file, and the table has it: it is not lost.
+            (Err(audit::AuditError::Lost { .. }), Ok(())) if store.is_some() => Ok(()),
+            (Err(file), Ok(())) => Err(file.to_string()),
             (Ok(_), Err(ledger)) => Err(ledger),
             (Err(file), Err(ledger)) => Err(format!("{file}; {ledger}")),
         }

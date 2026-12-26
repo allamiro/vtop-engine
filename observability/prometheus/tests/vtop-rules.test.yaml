@@ -1761,7 +1761,7 @@ tests:
         sink: file
       exp_annotations:
         summary: 'meta-1:9601 could not write audit records (sink file)'
-        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it.'
+        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. For sink=log, check where stderr goes: the lines of this process are not kept there. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the sink that has it.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed'
   - eval_time: 20m
     alertname: VtopAuditWriteFailed
@@ -1773,7 +1773,7 @@ tests:
         sink: file
       exp_annotations:
         summary: 'meta-1:9601 could not write audit records (sink file)'
-        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it.'
+        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. For sink=log, check where stderr goes: the lines of this process are not kept there. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the sink that has it.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed'
     - exp_labels:
         severity: ticket
@@ -1782,7 +1782,7 @@ tests:
         sink: file
       exp_annotations:
         summary: 'engine-1:9090 could not write audit records (sink file)'
-        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it.'
+        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. For sink=log, check where stderr goes: the lines of this process are not kept there. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the sink that has it.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed'
   - eval_time: 120m
     alertname: VtopAuditWriteFailed
@@ -1794,7 +1794,7 @@ tests:
         sink: file
       exp_annotations:
         summary: 'meta-1:9601 could not write audit records (sink file)'
-        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the log stream, which has it.'
+        description: 'At least one audit record did not reach a configured sink, so the audit trail there has a hole or is behind. The process goes on working. For sink=file, check the disk space and permissions of the file VTOP_AUDIT_LOG names. For sink=log, check where stderr goes: the lines of this process are not kept there. A metadata node delivers its records again by itself once the file can be written; for another process, take the record from the sink that has it.'
         runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopauditwritefailed'
 - name: 'VtopAuditWriteFailed: quiet an hour after the last failure, and while records are written'
   interval: 1m

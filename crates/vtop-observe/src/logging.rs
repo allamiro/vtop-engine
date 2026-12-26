@@ -126,12 +126,13 @@ where
         .and_then(|value| tracing_subscriber::EnvFilter::try_new(value).ok())
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new(level.to_lowercase()))
         .or(AuditTarget);
-    // A line that `writer` does not take is dropped. With this set to true the
-    // library reports that with `eprintln!`, which panics when stderr cannot be
-    // written, and stderr is where the logs go. False is what the layer starts
-    // with today, but its documentation says true.
+    // A line that `writer` does not take is dropped, and [`line_lost`] can tell.
+    // With this set to true the library reports that with `eprintln!`, which
+    // panics when stderr cannot be written, and stderr is where the logs go.
+    // False is what the layer starts with today, but its documentation says
+    // true.
     let logs = tracing_subscriber::fmt::layer()
-        .with_writer(writer)
+        .with_writer(Noticing(writer))
         .log_internal_errors(false);
     if json && correlate {
         logs.json()
@@ -184,6 +185,59 @@ impl<S> tracing_subscriber::layer::Filter<S> for AuditTarget {
     fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
         // Audit records are INFO, WARN or ERROR.
         Some(tracing::level_filters::LevelFilter::INFO)
+    }
+}
+
+thread_local! {
+    /// Why the last line of this thread that was not written was not.
+    static LINE_LOST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `log`, which logs one line, and return why the log stream did not take
+/// it. `None` when it did, and when no log is installed. The layer formats and
+/// writes a line on the thread that logs it.
+pub(crate) fn line_lost(log: impl FnOnce()) -> Option<String> {
+    LINE_LOST.take();
+    log();
+    LINE_LOST.take()
+}
+
+/// The log's writer, which keeps the error of a line for [`line_lost`]: the
+/// library drops it.
+struct Noticing<W>(W);
+
+impl<'w, W: tracing_subscriber::fmt::MakeWriter<'w>> tracing_subscriber::fmt::MakeWriter<'w>
+    for Noticing<W>
+{
+    type Writer = NoticingWriter<W::Writer>;
+
+    fn make_writer(&'w self) -> Self::Writer {
+        NoticingWriter(self.0.make_writer())
+    }
+
+    fn make_writer_for(&'w self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        NoticingWriter(self.0.make_writer_for(meta))
+    }
+}
+
+struct NoticingWriter<W>(W);
+
+impl<W: std::io::Write> std::io::Write for NoticingWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    /// What the layer calls, once for each line.
+    fn write_all(&mut self, line: &[u8]) -> std::io::Result<()> {
+        let written = self.0.write_all(line);
+        if let Err(error) = &written {
+            LINE_LOST.set(Some(error.to_string()));
+        }
+        written
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
     }
 }
 
