@@ -1,0 +1,31 @@
+name: scratch compat (throwaway)
+on:
+  push:
+    branches: ['scratch/release-ledger-*']
+permissions:
+  contents: read
+jobs:
+  which:
+    name: which commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: The ledgers of the releases, on each commit of the chain
+        run: |
+          for c in e0afb4cec a7fc11e34 df9cd9313 a70479006; do
+            git checkout -q "$c"
+            echo "===== $(git log -1 --format='%h %s')"
+            cargo test -p vtop-cli --no-default-features --locked --no-fail-fast --test ledger_sqlite_compat --test ledger_v0_9_0 2>&1 \
+              | grep -E "^test |panicked|every handed-back|^error" || true
+          done
