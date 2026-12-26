@@ -1168,4 +1168,122 @@ mod feature_level_refusal_tests {
         let reopened = MetaSnapshots::open_in(&env, "/n1", cluster()).unwrap();
         assert!(reopened.newest().is_none(), "the refused bytes were kept");
     }
+
+    /// The bytes of a snapshot whose header says that `payload` follows.
+    fn snapshot_of(payload: &[u8]) -> MetaStoreResult<Vec<u8>> {
+        snapshot::encode_snapshot_file(
+            cluster(),
+            9,
+            1,
+            &MetaMembership::default(),
+            "large",
+            payload,
+            None,
+        )
+    }
+
+    /// A length above 256 MiB, which older releases refuse, is read, and one
+    /// above 512 MiB is refused before anything is allocated for it. Judged by
+    /// the header alone: the payload is missing in both.
+    #[test]
+    fn a_snapshot_may_say_that_it_holds_up_to_512_mib() {
+        let empty = snapshot_of(&[]).unwrap();
+        let says = |length: u64| {
+            let mut bytes = empty[..empty.len() - 32 - 8].to_vec();
+            bytes.extend_from_slice(&length.to_be_bytes());
+            let checksum = blake3::hash(&bytes);
+            bytes.extend_from_slice(checksum.as_bytes());
+            snapshot::decode_snapshot_file(Path::new("probe"), cluster(), &bytes)
+                .unwrap_err()
+                .to_string()
+        };
+        const MIB: u64 = 1024 * 1024;
+        for length in [256 * MIB + 1, 512 * MIB] {
+            let error = says(length);
+            assert!(!error.contains("exceeds its bound"), "{length}: {error}");
+        }
+        let error = says(512 * MIB + 1);
+        assert!(error.contains("exceeds its bound"), "{error}");
+    }
+
+    /// A node that stopped because its state had outgrown the ceiling, and again
+    /// at each start, goes on under a higher one: it starts from its last
+    /// snapshot and its log, writes the snapshot it could not write, and starts
+    /// from that. With a ceiling of a few KiB, by the code that has the real one.
+    #[test]
+    fn a_node_stopped_by_the_ceiling_goes_on_under_a_higher_one() {
+        let group = |index: u64| MetaLogEntry {
+            term: 1,
+            index,
+            payload: MetaLogPayload::Normal(MetadataCommand::CreateConsumerGroup {
+                env: CommandEnvelope {
+                    request_id: Uuid::from_u128(u128::from(index)),
+                    issued_at_ms: 1_750_000_000_000,
+                },
+                name: format!(
+                    "{index:0>width$}",
+                    width = crate::keys::MAX_GROUP_NAME_BYTES
+                ),
+                group_uuid: Uuid::from_u128(u128::from(index)),
+            }),
+        };
+        let too_large = |node: &mut MetaStorage| {
+            let error = node.write_snapshot().unwrap_err().to_string();
+            assert!(error.contains("exceeds its bound"), "{error}");
+        };
+        let (_sim, env) = sim();
+        let mut node = MetaStorage::open_in(&env, "/n1", cluster()).unwrap();
+        node.append(&(1..=10).map(group).collect::<Vec<_>>())
+            .unwrap();
+        node.apply_through(10).unwrap();
+        node.write_snapshot().unwrap();
+        let held = node.state().encode_snapshot().unwrap().len() as u64;
+
+        snapshot::CEILING_FOR_TEST.set(Some(held + 100));
+        node.append(&(11..=20).map(group).collect::<Vec<_>>())
+            .unwrap();
+        node.apply_through(20).unwrap();
+        too_large(&mut node);
+        drop(node);
+        let mut node = MetaStorage::open_in(&env, "/n1", cluster()).unwrap();
+        too_large(&mut node);
+        drop(node);
+
+        snapshot::CEILING_FOR_TEST.set(None);
+        let mut node = MetaStorage::open_in(&env, "/n1", cluster()).unwrap();
+        assert_eq!(node.last_applied(), 20);
+        assert_eq!(node.snapshots().newest().unwrap().last_index, 10);
+        assert_eq!(node.write_snapshot().unwrap().last_index, 20);
+        let state = node.state().encode_snapshot().unwrap();
+        drop(node);
+        let node = MetaStorage::open_in(&env, "/n1", cluster()).unwrap();
+        assert_eq!(node.snapshots().newest().unwrap().last_index, 20);
+        assert!(node.state().encode_snapshot().unwrap() == state);
+    }
+
+    /// The whole way of a snapshot above the ceiling of older releases: made
+    /// from a state, published, found at the next start, and installed on
+    /// another node. Needs a few GiB of memory.
+    #[test]
+    #[ignore = "needs a few GiB of memory; run it alone, in a release build"]
+    fn a_state_above_256_mib_is_written_read_and_installed() {
+        const OLD_CEILING: usize = 256 * 1024 * 1024;
+        let state = MetaStateMachine::with_groups_for_test(340_000);
+        let payload = state.encode_snapshot().unwrap();
+        assert!(payload.len() > OLD_CEILING, "{}", payload.len());
+        let (_sim, env) = sim();
+        let mut snapshots = MetaSnapshots::open_in(&env, "/n1", cluster()).unwrap();
+        snapshots
+            .write(9, 1, MetaMembership::default(), "large", &payload, None)
+            .unwrap();
+        drop(snapshots);
+        let reopened = MetaSnapshots::open_in(&env, "/n1", cluster()).unwrap();
+        let newest = reopened.newest().unwrap();
+        assert!(reopened.read(&newest).unwrap() == payload);
+
+        let mut follower = MetaSnapshots::open_in(&env, "/n2", cluster()).unwrap();
+        follower.install(&snapshot_of(&payload).unwrap()).unwrap();
+        let read = follower.read(&follower.newest().unwrap()).unwrap();
+        assert!(MetaStateMachine::decode_snapshot(&read).unwrap() == state);
+    }
 }

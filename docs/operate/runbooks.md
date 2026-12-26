@@ -2904,7 +2904,8 @@ on purpose. It clears within an hour of the last change.
 
 - the replicated metadata state gained more than 1,000 records in 6 hours, is
   still gaining more than 100 an hour, and has done so for 2 hours; or
-- its newest snapshot is over 64 MiB. A snapshot may hold at most 256 MiB. A
+- its newest snapshot is over 64 MiB. A snapshot may hold at most 512 MiB, and
+  256 MiB in releases before v0.12.17. A
   node that has to write a larger one cannot go on: its Raft core stops and it
   ends its process ([VtopMetaRaftStopped](#vtopmetaraftstopped)), and free disk
   space does not help. Every voter holds the same state, so they get there at
@@ -2917,7 +2918,7 @@ of topics with 24-byte names, 0.13 to 0.14 s for 64 MiB (median of 10 rounds, on
 two types of hosted runner). Writing and checking the file does not add to it.
 Installing a snapshot still stops everything else for as long as it takes. A node
 that is sent one while it builds its own needs disk space for four files of that
-size, not three, and memory for both.
+size, not three, and memory for both ([how much](#memory-for-a-large-metadata-state)).
 
 **What the node already did.** Nothing: it applies what the cluster commits.
 It never drops a record to save space. From feature level 11 it keeps at most
@@ -2941,11 +2942,119 @@ every node to v0.13.0 or later and raise the level to 11: the raise folds them
 ([what it gives
 up](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). Then restart
 the metadata nodes one at a time, because a process may hold on to the memory it
-had. Until the cause is fixed, give the metadata nodes memory for about three
-times the snapshot's size on top of what they use.
+had. Until the cause is fixed, give the metadata nodes
+[memory for what they have](#memory-for-a-large-metadata-state).
 
 **When it is safe to ignore.** After you created that many topics or groups on
 purpose, over several hours. A bulk creation that has ended does not raise it.
+
+## VtopMetaSnapshotLarge
+
+**What it means.** The newest metadata snapshot on `instance` is over 128 MiB.
+Every voter holds the same state, so the others are there too. What happens as it
+grows on:
+
+| Snapshot | What happens |
+|---|---|
+| over 192 MiB | the leader takes no new consumer group ([VtopMetaGroupsRefused](#vtopmetagroupsrefused)) |
+| over 224 MiB | nor a new partition of a known group |
+| over 256 MiB | a voter of a release before v0.12.17 stops when it writes the next one, and does so again after a start |
+| over 512 MiB | every voter stops when it writes the next one, and does so again after a start |
+
+Records of leases, segments and topics are not refused at any size.
+
+**What the node already did.** Nothing yet. It never drops a record to save
+space.
+
+**What to check and do.** As for [VtopMetaStateGrowing](#vtopmetastategrowing):
+find what adds records, and stop it. Nothing removes a consumer group, because a
+consumer that came back would start at the wrong place and could skip records. So
+the snapshot does not shrink when the cause is gone. Give every metadata node
+[enough memory](#memory-for-a-large-metadata-state), and finish an upgrade that left a
+voter on a release before v0.12.17.
+
+### Memory for a large metadata state
+
+| Newest snapshot | Memory limit of a metadata node |
+|---|---|
+| 64 MiB | 1 GiB |
+| 128 MiB | 2 GiB |
+| 256 MiB | 4 GiB |
+| 512 MiB | 8 GiB |
+
+**This is an estimate.** By the code a node can hold at one moment
+two states and six copies of the file, when it is sent a snapshot while it builds its own.
+The table takes the state to need five times the memory of its file, which is not known
+either, and gives 16 times the file. In one run of v0.12.17 with three nodes on one machine, the
+node that used the most had a peak of 3.1 GiB, 12 times its snapshot. A node with the data role in the same process needs
+that role's share on top.
+
+**The Helm chart's default limit is 2 GiB,** so it is used up at about 128 MiB. In the
+separated mode set `deployment.meta.resources`, otherwise `resources`. Copy the whole block
+there, not only the memory: it takes the place of `resources`, and nothing is merged
+([an example](../install/helm.md#memory-for-a-large-metadata-state)).
+
+**What too little looks like.** The pod ends with `OOMKilled` and restarts while it
+catches up, again and again. Raise the limit. Nothing in its directory needs to be deleted.
+
+### What the limits do not cover
+
+`AssignMemberRanges`, which only an admin command
+sends, can lengthen a member that exists, by 512 bytes at most. The room below
+256 MiB, which only a voter of a release before v0.12.17 needs, is reckoned for
+the default of `max_admin_connections` (1,024). Until every voter runs v0.12.17,
+do not set it above 10,000.
+
+**A node answers nothing while it encodes or installs a snapshot.** It writes one
+every 5,000 entries. Encoding took about half a second for 255 MiB
+([the figures](#vtopmetastategrowing)); the file is written and checked beside it. An
+install stops everything else for as long as it takes, and that was not measured. If
+the leader is silent for longer than about a second, another node takes over, and that
+repeats. If the leader changes that often, raise `election_timeout_min_ms` and
+`election_timeout_max_ms` under `timers` on every metadata node.
+
+**If the voters have stopped because the snapshot passed 256 MiB,** put v0.12.17
+or later on all of them and start them. Each reads its last snapshot and its log,
+writes the snapshot it could not write before, and goes on. **There is no way
+back to an earlier release while the snapshot is over 256 MiB:** it refuses the
+file.
+
+**When it is safe to ignore.** Never. If a cluster needs a state this large, raise
+the number in the rule.
+
+## VtopMetaGroupsRefused
+
+**What it means.** The metadata leader refused a new consumer group
+(`what="group"`) because its newest snapshot is over 192 MiB, or a new partition
+of a known group (`what="position"`) because it is over 224 MiB.
+
+**What the node already did.** It wrote nothing, and answered the gateway, which
+answered the client INVALID_GROUP_ID. Clients do not retry that. Groups that exist
+go on committing on the partitions they have. A leader that has just been elected and
+has not applied the log of the one before it answers that the client is to try again.
+So does one that does not reach a majority of the voters.
+
+**Take care with consumers.** A consumer whose commits are refused has no position.
+One that ignores the error and is started again begins at its `auto.offset.reset`:
+with `earliest` it reads records twice, and with `latest` it skips what came
+between. Stop such a consumer until its group can be stored.
+
+On a topic that was moved here from another Kafka cluster (a cutover), the gateway keeps the
+refused position in its own file, and tries to store it each time the group asks for its
+offsets. Until there is room, that question gets INVALID_GROUP_ID as well, also after a
+restart of the gateway, and the consumer does not start. It skips nothing.
+
+**What to check.** The gateway's WARN line `kafka OffsetCommit refused` names a
+group. Many names that nobody knows mean a client that makes a new one each time,
+as console tools do. The leader's own line begins with
+`refused before it was proposed`.
+
+**What to do.** Stop that client. That ends the growth and not the refusals, because
+the state does not shrink. Until there is room, a new consumer can take the name of a group that exists and is not used any more: seek to
+where it should start, and commit that first. If the records are mostly epochs of leases,
+[VtopMetaStateGrowing](#vtopmetastategrowing) says how to fold them.
+
+**When it is safe to ignore.** Never while a consumer that you need is refused.
 
 ## VtopAuditRecordsMissing
 

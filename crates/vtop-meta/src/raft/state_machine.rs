@@ -77,6 +77,7 @@ fn build_snapshot(
         .storage
         .publish_snapshot(written)
         .map_err(sto_err_snapshot)?;
+    store.note_newest_snapshot(&guard.storage);
     // The audit frontier is saved at every snapshot build (#706), so it
     // never falls further behind the log the snapshot lets be purged
     // than one interval. Read without the delivery lock: it only rises,
@@ -286,6 +287,7 @@ impl RaftStateMachine<MetaRaftTypeConfig> for MetaRaftStateMachine {
         // to the sidecar) inside install_snapshot_bytes — no post-publish
         // sidecar-only window.
         install_snapshot_bytes(&mut guard, &bytes, membership_meta)?;
+        self.store.note_newest_snapshot(&guard.storage);
         // Align adapter bookkeeping with the installed snapshot. The VTOP
         // file carries its own last_index/term/membership; openraft's meta is
         // the authority for the StoredMembership log_id.
@@ -426,6 +428,27 @@ mod feature_level_refusal_tests {
             assert_eq!(storage.last_applied(), 0);
             assert_eq!(storage.state().feature_level(), BASELINE_FEATURE_LEVEL);
         });
+    }
+
+    /// The marks for consumer groups are compared with this size, also on a node
+    /// that has not written a snapshot itself.
+    #[tokio::test]
+    async fn the_size_of_the_newest_snapshot_is_known_after_an_install_and_a_start() {
+        let (_sim, env, mut machine) = follower();
+        assert_eq!(machine.store().newest_snapshot_bytes(), 0);
+        let (meta, bytes) = snapshot_at(SUPPORTED_FEATURE_LEVEL);
+        machine
+            .install_snapshot(&meta, Box::new(Cursor::new(bytes)))
+            .await
+            .unwrap();
+        let on_disk = machine
+            .store()
+            .with_storage(|storage| storage.snapshots().newest().unwrap().bytes);
+        assert!(on_disk > 0);
+        assert_eq!(machine.store().newest_snapshot_bytes(), on_disk);
+
+        let reopened = MetaRaftStore::open_in(&env, "/follower", cluster()).unwrap();
+        assert_eq!(reopened.newest_snapshot_bytes(), on_disk);
     }
 
     /// openraft purges the log up to a snapshot while the snapshot is being
@@ -867,6 +890,40 @@ mod snapshot_beside_the_store_tests {
                 assert_eq!(storage.last_applied(), newest_after, "{sent}");
             });
         }
+    }
+
+    /// A build that ends after an install of a newer snapshot does not tell its
+    /// own size: consumer groups are judged by the newest one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_build_that_ends_late_does_not_tell_its_size() {
+        let (mut leader, _, _) = member();
+        write(&mut leader, 0, members(&[1, 2])).await;
+        for index in 1..=5 {
+            write(&mut leader, index, topic(index)).await;
+        }
+        let from_leader = leader.build_snapshot().await.unwrap();
+        let newer = from_leader.snapshot.get_ref().len() as u64;
+
+        let (mut machine, disk, _env) = member();
+        write(&mut machine, 0, members(&[1, 2])).await;
+        write(&mut machine, 1, topic(1)).await;
+        let (begun, go) = disk.once.hold(Op::Read, ".snapshot-");
+        let mut builder = machine.clone();
+        let build = tokio::spawn(async move { builder.build_snapshot().await });
+        comes_to_it(&begun).await;
+        let mut follower = machine.clone();
+        let installed = in_time(async move {
+            follower
+                .install_snapshot(&from_leader.meta, from_leader.snapshot)
+                .await
+        })
+        .await;
+        go.send(()).unwrap();
+        let built = build.await.unwrap().unwrap();
+        installed.expect("the install waited").unwrap();
+        let own = built.snapshot.get_ref().len() as u64;
+        assert!(own < newer, "precondition: {own} and {newer}");
+        assert_eq!(machine.store.newest_snapshot_bytes(), newer);
     }
 
     /// A build that fails leaves the member as it was: the snapshot before is

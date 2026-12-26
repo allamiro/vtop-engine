@@ -559,14 +559,17 @@ impl MetaStateSizeSource for OpenraftConsensus {
 /// into each snapshot, and in the seven-day soak it grew by one record per
 /// refused promotion for six days with no metric that showed it. Every node
 /// reports its own copy; two series, no labels, whatever the state holds.
+///
+/// With them, what the node refused as leader because the state is large.
 pub struct MetaStateCollector {
     source: Arc<dyn MetaStateSizeSource>,
     records: IntGauge,
     snapshot_bytes: IntGauge,
-    /// Whether a size has ever been read. Until then nothing is exported: a
-    /// zero would read as an empty state. Held across refresh and read-out,
-    /// as every collector here does.
-    read: std::sync::Mutex<bool>,
+    group_refusals: CounterFamily,
+    /// The refusals as last read, `None` until a size has been read. Until then
+    /// nothing is exported: a zero would read as an empty state. Held across
+    /// refresh and read-out, as every collector here does.
+    read: std::sync::Mutex<Option<(u64, u64)>>,
 }
 
 impl MetaStateCollector {
@@ -582,14 +585,22 @@ impl MetaStateCollector {
                 "meta_snapshot_bytes",
                 "Size of the newest metadata snapshot file on this node; 0 before the first",
             )?,
-            read: std::sync::Mutex::new(false),
+            group_refusals: CounterFamily::new(
+                "meta_group_refusals_total",
+                "New consumer groups (what=group), and new members or positions of known ones \
+                 (what=position), this node refused as leader because the metadata state is large",
+                &["what"],
+            )?,
+            read: std::sync::Mutex::new(None),
         })
     }
 }
 
 impl Collector for MetaStateCollector {
     fn desc(&self) -> Vec<&Desc> {
-        descs_of(&[&self.records, &self.snapshot_bytes])
+        let mut descs = descs_of(&[&self.records, &self.snapshot_bytes]);
+        descs.push(&self.group_refusals.desc);
+        descs
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
@@ -602,13 +613,17 @@ impl Collector for MetaStateCollector {
             self.records.set(size.records as i64);
             self.snapshot_bytes
                 .set(size.newest_snapshot_bytes.unwrap_or(0) as i64);
-            *read = true;
+            *read = Some((size.groups_refused, size.positions_refused));
         }
-        if *read {
-            collect_all(&[&self.records, &self.snapshot_bytes])
-        } else {
-            Vec::new()
-        }
+        let Some((groups, positions)) = *read else {
+            return Vec::new();
+        };
+        let mut families = collect_all(&[&self.records, &self.snapshot_bytes]);
+        families.push(
+            self.group_refusals
+                .family([(vec!["group"], groups), (vec!["position"], positions)]),
+        );
+        families
     }
 }
 
@@ -3708,12 +3723,16 @@ mod tests {
         *source.0.lock().unwrap() = Some(MetaStateSize {
             records: 87_021,
             newest_snapshot_bytes: Some(13_700_000),
+            groups_refused: 7,
+            positions_refused: 0,
         });
         let read = vec![
+            r#"vtop_meta_group_refusals_total{what="group"} 7"#.to_owned(),
+            r#"vtop_meta_group_refusals_total{what="position"} 0"#.to_owned(),
             "vtop_meta_snapshot_bytes 13700000".to_owned(),
             "vtop_meta_state_records 87021".to_owned(),
         ];
-        assert_eq!(samples(), read, "two series, however large the state");
+        assert_eq!(samples(), read, "four series, however large the state");
 
         *source.0.lock().unwrap() = None;
         assert_eq!(samples(), read, "busy: the last values stand");
@@ -3721,10 +3740,14 @@ mod tests {
         *source.0.lock().unwrap() = Some(MetaStateSize {
             records: 3,
             newest_snapshot_bytes: None,
+            groups_refused: 0,
+            positions_refused: 0,
         });
         assert_eq!(
             samples(),
             vec![
+                r#"vtop_meta_group_refusals_total{what="group"} 0"#.to_owned(),
+                r#"vtop_meta_group_refusals_total{what="position"} 0"#.to_owned(),
                 "vtop_meta_snapshot_bytes 0".to_owned(),
                 "vtop_meta_state_records 3".to_owned(),
             ],

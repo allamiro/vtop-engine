@@ -93,8 +93,11 @@
 #   meta_records_window          6h       VtopMetaStateGrowing
 #   meta_records_growth          1000     VtopMetaStateGrowing (more than this many new records in it...)
 #   meta_records_recent          100/1h   VtopMetaStateGrowing (...and still growing: this many in the last hour)
-#   meta_snapshot_bytes          64 MiB   VtopMetaStateGrowing (a quarter of the 256 MiB a snapshot may hold)
+#   meta_snapshot_bytes          64 MiB   VtopMetaStateGrowing (an eighth of the 512 MiB a snapshot may hold)
 #   meta_growth_hold             2h       VtopMetaStateGrowing
+#   meta_snapshot_large          128 MiB  VtopMetaSnapshotLarge (no new consumer group is taken above 192 MiB)
+#   meta_snapshot_large_hold     10m      VtopMetaSnapshotLarge
+#   meta_group_refusals_window   1h       VtopMetaGroupsRefused
 #   audit_gap_window             1h       VtopAuditRecordsMissing
 #   write_without_lease_window   15m      VtopWriteWithoutLease
 #   lease_unread_window          5m       VtopReplicaLeaseUnread (a refusal in this window...)
@@ -1114,8 +1117,37 @@ groups:
           severity: ticket
         annotations:
           summary: "The metadata state on {{ $labels.instance }} keeps growing, or its snapshot is over 64 MiB"
-          description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+          description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB. Above 192 MiB no new consumer group is taken, and a node that has to write one above 512 MiB ends its process. Every metadata node keeps the whole state in memory, and several times while it takes a snapshot: check its memory limit, by an estimate 1 GiB for a snapshot of 64 MiB. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
+
+      # Half of what a voter older than v0.12.17 can write, and 64 MiB before
+      # the leader takes no new consumer group. A snapshot does not get smaller
+      # by itself, so nothing is gained by waiting longer than for a scrape or
+      # two that met a restart.
+      - alert: VtopMetaSnapshotLarge
+        expr: vtop_meta_snapshot_bytes > 134217728
+        for: 10m
+        labels:
+          severity: page
+        annotations:
+          summary: "The metadata snapshot on {{ $labels.instance }} is over 128 MiB"
+          description: "The replicated metadata state is large and does not shrink by itself. Above 192 MiB no new consumer group is taken. A metadata node of a release before v0.12.17 stops for good when its snapshot passes 256 MiB, and a newer one at 512 MiB; every voter holds the same state, so they get there together. Find what adds records now, and check the memory limit of the metadata nodes: by an estimate 2 GiB for a snapshot of 128 MiB, 4 GiB for 256 MiB, 8 GiB for 512 MiB. A pod with less ends with OOMKilled again and again while it catches up: raise the limit, and delete nothing."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetasnapshotlarge"
+
+      # The leader refused a consumer group, or a new partition of one. The
+      # series is there from the first scrape; the second branch is for a
+      # refusal before it.
+      - alert: VtopMetaGroupsRefused
+        expr: |
+          increase(vtop_meta_group_refusals_total[1h]) > 0
+          or
+          (vtop_meta_group_refusals_total > 0 unless vtop_meta_group_refusals_total offset 1h)
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Consumer groups are refused on {{ $labels.instance }}: the metadata state is too large"
+          description: "The metadata leader refused a new consumer group (what=group) or a new partition of a known one (what=position), because the metadata snapshot is over 192 or 224 MiB. The client was answered INVALID_GROUP_ID and nothing of it was stored: a consumer that ignores that starts at its auto.offset.reset next time, and with latest it skips records. Groups that exist go on committing. Find what makes new groups; the state does not shrink by itself."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetagroupsrefused"
 
       # Applied audit records a metadata node can no longer produce: its sink
       # failed for so long that the log was purged past them (#706). The other
