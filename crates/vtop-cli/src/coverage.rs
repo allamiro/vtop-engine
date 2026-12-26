@@ -829,6 +829,14 @@ struct DigestHeader {
     rows: usize,
 }
 
+/// The header's version alone, read before the rest of the header: a later
+/// version may change every other field, and its digest is then newer than this
+/// build, not malformed (#743).
+#[derive(Deserialize)]
+struct DigestVersion {
+    vtop_ledger_digest: u64,
+}
+
 /// The last line: the SHA-256 of every line before it, newline included. It
 /// catches a truncated or edited file; it is not a signature - whoever can
 /// rewrite the file can rewrite the hash.
@@ -1046,18 +1054,28 @@ fn read_digest(path: &Path) -> Result<Vec<BatchRecord>, VtopError> {
 pub fn parse_digest(text: &str, name: &str) -> Result<Vec<BatchRecord>, VtopError> {
     let bad = |why: String| VtopError::Other(format!("ledger digest {name}: {why}"));
     let lines: Vec<&str> = text.lines().collect();
-    if lines.len() < 2 {
-        return Err(bad("no header and trailer (truncated?)".into()));
-    }
-    let (first, last) = (lines[0], lines[lines.len() - 1]);
-    let header: DigestHeader =
-        serde_json::from_str(first).map_err(|e| bad(format!("header: {e}")))?;
-    if header.vtop_ledger_digest != DIGEST_VERSION {
+    let truncated = || bad("no header and trailer (truncated?)".into());
+    let first = lines.first().copied().ok_or_else(truncated)?;
+    let malformed = |e: serde_json::Error| bad(format!("header: {e}"));
+    let DigestVersion {
+        vtop_ledger_digest: version,
+    } = serde_json::from_str(first).map_err(malformed)?;
+    if version > u64::from(DIGEST_VERSION) {
         return Err(bad(format!(
-            "version {} is not supported (this build reads {DIGEST_VERSION})",
-            header.vtop_ledger_digest
+            "version {version} is not supported: it is newer than this build reads \
+             ({DIGEST_VERSION}); read it with the release that wrote it, or a later one"
         )));
     }
+    if version != u64::from(DIGEST_VERSION) {
+        return Err(bad(format!(
+            "version {version} is not supported (this build reads {DIGEST_VERSION})"
+        )));
+    }
+    if lines.len() < 2 {
+        return Err(truncated());
+    }
+    let last = lines[lines.len() - 1];
+    let header: DigestHeader = serde_json::from_str(first).map_err(malformed)?;
     let trailer: DigestTrailer =
         serde_json::from_str(last).map_err(|e| bad(format!("no trailer (truncated?): {e}")))?;
     let hashed_len = text.len() - last.len() - 1;
@@ -3176,9 +3194,36 @@ mod tests {
         .unwrap();
         let error = read_digests(dir.path()).unwrap_err().to_string();
         assert!(error.contains("version 2 is not supported"), "{error}");
+        assert!(error.contains("newer than this build reads"), "{error}");
 
         // No directory: nothing pruned yet, not an error.
         assert_eq!(read_digests(&dir.path().join("absent")).unwrap().1, 0);
+    }
+
+    /// #743: the version is read before anything else, so a later version is
+    /// called newer whatever it changed: other header fields, no trailer, a
+    /// row with a state this build does not know. A damaged header is not.
+    #[test]
+    fn a_newer_digest_is_newer_whatever_else_it_changed() {
+        for text in [
+            "{\"vtop_ledger_digest\":2,\"written\":7}\n",
+            "{\"rows\":\"many\",\"vtop_ledger_digest\":2}\n{\"state\":\"archived\"}\n{\"blake3\":\"x\"}\n",
+            "{\"vtop_ledger_digest\":4294967296}\n{}\n",
+        ] {
+            let error = parse_digest(text, "d").unwrap_err().to_string();
+            assert!(error.contains("newer than this build reads"), "{error}");
+        }
+        for text in [
+            "",
+            "{\"vtop_ledger_digest\":0}\n{}\n",
+            "{\"vtop_ledger_digest\":1}\n{}\n",
+            "{\"vtop_ledger_digest\":\"2\"}\n{}\n",
+            "{\"rows\":0}\n{}\n",
+            "{\"vtop_ledger_digest\":2\n",
+        ] {
+            let error = parse_digest(text, "d").unwrap_err().to_string();
+            assert!(!error.contains("newer"), "{text:?}: {error}");
+        }
     }
 
     /// The point of the digest: pruning deletes the archived range that covers
