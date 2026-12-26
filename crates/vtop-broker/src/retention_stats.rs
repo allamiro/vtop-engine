@@ -135,7 +135,7 @@ impl RetentionStats {
                 self.failures.fetch_add(1, Ordering::Relaxed);
                 self.last_pass_failed.store(true, Ordering::Relaxed);
                 if self.failure_worth_a_line(Instant::now()) {
-                    eprintln!(
+                    vtop_log::stderr_line!(
                         "retention on {what} failed: {problem}. It is tried again after the next \
                          write, and every 10 seconds while the producer epoch journal is nearly \
                          full; if it goes on failing, this is said again in {} minutes",
@@ -169,7 +169,7 @@ impl RetentionStats {
         self.measured.store(true, Ordering::Release);
         if self.worth_a_line(before, now) {
             match outcome.blocked {
-                Some(reason) => eprintln!(
+                Some(reason) => vtop_log::stderr_line!(
                     "retention on {what} cannot reach its bound ({bound_bytes} bytes; {} in \
                      records and {} in producer state retained): blocked by {}",
                     outcome.retained_bytes,
@@ -190,7 +190,7 @@ impl RetentionStats {
                              has the current state",
                     }
                 ),
-                None => eprintln!(
+                None => vtop_log::stderr_line!(
                     "retention on {what} is back under its bound ({} of {bound_bytes} bytes)",
                     outcome.retained_bytes + outcome.producer_state_bytes
                 ),
@@ -388,6 +388,20 @@ mod tests {
         assert!(stats.snapshot().unwrap().last_pass_failed);
         stats.record("t", 100, &Ok(outcome(0, 70, None)));
         assert!(!stats.snapshot().unwrap().last_pass_failed);
+    }
+
+    /// A pass can fail because the disk is full, and stderr can be a file on
+    /// the same disk.
+    #[test]
+    fn a_failed_pass_is_counted_when_its_line_cannot_be_written() {
+        let test =
+            "retention_stats::tests::a_failed_pass_is_counted_when_its_line_cannot_be_written";
+        if crate::without_stderr::child(test, "".as_ref()).is_some() {
+            let stats = RetentionStats::default();
+            stats.record("range r", 100, &Err(LogError::AlreadySealed));
+            stats.record("range r", 100, &Err(LogError::AlreadySealed));
+            assert_eq!(stats.failures(), 2);
+        }
     }
 
     #[test]

@@ -552,7 +552,7 @@ impl LocalBroker {
         };
         let mark = cluster.get().min(committed);
         if let Err(problem) = file.save(mark) {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "range {}: this leader could not store its committed mark {mark}: {problem}. It \
                  does not try again before the node starts again. No record is lost. If this node \
                  leads next, reads may stop at an older mark until a new record is written",

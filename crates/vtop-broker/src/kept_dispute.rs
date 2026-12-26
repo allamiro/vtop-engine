@@ -200,7 +200,7 @@ impl KeptDisputeFile {
             }
         }
         if this.newest.is_none() && !bytes.is_empty() {
-            eprintln!(
+            vtop_log::stderr_line!(
                 "kept-dispute record {} is torn ({len} bytes, no valid frame); a record is \
                  announced only after its fsync, so this one never was, and it reads as no \
                  dispute (#635)",

@@ -600,7 +600,7 @@ pub(crate) fn shorten<K: KeepsJournal>(replica: &Weak<K>) -> u64 {
     match ran {
         Ok(went) => {
             if went > 0 {
-                eprintln!(
+                vtop_log::stderr_line!(
                     "producer epoch journal {} was shortened: {went} entries that protect \
                      nothing any more are gone, {} are left (#727)",
                     pass.path.display(),
@@ -634,7 +634,7 @@ fn begin<K: KeepsJournal>(replica: &K) -> BrokerResult<Option<Pass>> {
 }
 
 fn say_it_failed(path: &Path, problem: &BrokerError) {
-    eprintln!(
+    vtop_log::stderr_line!(
         "warning: producer epoch journal {} could not be shortened ({problem}). No entry that is \
          needed is lost, and producers go on. This is tried again in {} minutes, or when the \
          replica starts. It needs room for a second copy of the file, 64 MiB at most (#727)",

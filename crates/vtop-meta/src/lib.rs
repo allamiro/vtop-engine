@@ -36,7 +36,6 @@ pub mod audit;
 pub mod command;
 pub mod keys;
 pub mod placement;
-pub mod print;
 pub mod raft;
 pub mod state;
 pub mod storage;
@@ -102,4 +101,5 @@ pub use versions::{
     MemberBlocker, MemberVersion, NodeVersionEntry, NodeVersionRecord,
     FIRST_MEMBER_CHECKED_FEATURE_LEVEL,
 };
+pub use vtop_log::{print, stderr_line, stdout_line};
 pub use wire::CodecError;
