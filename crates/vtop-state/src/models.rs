@@ -370,6 +370,10 @@ pub struct CommittedOver {
     pub newest: Vec<BatchRecord>,
     /// The committed rows whose range overlaps the one asked about.
     pub over: Vec<BatchRecord>,
+    /// More rows were written at the path since than are read, so that one over
+    /// the range can be missing: that none is here does not show that none is
+    /// in the ledger.
+    pub is_part: bool,
 }
 
 impl CommittedCursor {

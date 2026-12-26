@@ -434,7 +434,8 @@ and is then silent. It cannot tell for a file that was shorter than 4,096 bytes 
 the batch failed and whose range was archived in other parts than it was read in (in
 whole-file mode the usual case when the file has grown since), nor
 for a syslog spool that was that short and has grown before its range was archived, nor
-in releases before v0.13.0, which never look. Nor can it tell, since v0.13.0, for a file
+in releases before v0.13.0, which never look, nor, with a WARN line `is archived is not
+known` for the range, among more than 10,000 later batches of its path. Nor can it tell, since v0.13.0, for a file
 that seems to be made after the range was read, because its clock was set back or on
 overlayfs ([known limitations](../reference/limitations.md)). Every start then repeats the
 line. Its `start` field has the path and the inode. Look for the line of `vtopctl

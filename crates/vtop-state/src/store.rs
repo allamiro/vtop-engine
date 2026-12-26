@@ -136,6 +136,20 @@ pub(crate) fn canonical_created_at(s: &str) -> String {
         .unwrap_or_else(|_| s.to_owned())
 }
 
+/// `created_at` cut to its second, to compare the column with: nothing that was
+/// written later sorts below it, in any of the forms that releases wrote, and
+/// under a collation that leaves out the signs between the digits.
+/// [`is_after`] then decides about the rows of that second.
+pub(crate) fn to_the_second(created_at: &str) -> &str {
+    const SECOND: usize = "2026-01-01T00:00:00".len();
+    created_at.get(..SECOND).unwrap_or(created_at)
+}
+
+/// Whether `row` comes after the row with this `created_at` and `batch_id`.
+pub(crate) fn is_after(row: &BatchRecord, after: (&str, &str)) -> bool {
+    (row.created_at.as_str(), row.batch_id.as_str()) > after
+}
+
 /// [`StateStore::newest_created_at`] from the text a store answered.
 pub(crate) fn parse_newest_created_at(
     newest: Option<String>,
@@ -216,6 +230,53 @@ pub type FileRangeVisitor<'a> = dyn FnMut(FileRange) -> Result<(), VtopError> + 
 /// byte. A path of `logrotate` has a new inode at each rotation, and the rows of
 /// all of them lie among those of the file asked about.
 pub const NEAREST_ROWS: i64 = 1_000;
+
+/// How many rows a SQL store reads to answer [`StateStore::committed_over`]. A
+/// path can have millions, and the question is asked for each open row at a
+/// start, and again and again while a range is owed.
+#[derive(Debug, Clone, Copy)]
+pub struct CommittedLimits {
+    /// All that were written at the path since the range failed, up to so many.
+    pub since: i64,
+    /// Where there are more, so many of the first and of the last of them, of
+    /// those that end in the range from its end down, and of those that end next
+    /// above it.
+    pub nearest: i64,
+    /// So many of the last rows of the path are looked through for the newest of
+    /// the file.
+    pub newest: i64,
+}
+
+impl CommittedLimits {
+    pub const OF_A_QUESTION: Self = Self {
+        since: 10_000,
+        nearest: NEAREST_ROWS,
+        newest: 10_000,
+    };
+}
+
+/// The answer from the parts that a SQL store read, whose rows are over the
+/// range: those after `after`, each once, oldest first. A file whose newest row
+/// lies too far back gets the newest of these for it.
+pub(crate) fn committed_over_of(
+    newest: Vec<BatchRecord>,
+    mut over: Vec<BatchRecord>,
+    after: (&str, &str),
+    is_part: bool,
+) -> CommittedOver {
+    over.retain(|row| is_after(row, after));
+    over.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+    over.dedup_by(|a, b| a.batch_id == b.batch_id);
+    let mut answer = CommittedOver {
+        newest,
+        over,
+        is_part,
+    };
+    if answer.newest.is_empty() {
+        answer.newest.extend(answer.over.last().cloned());
+    }
+    answer
+}
 
 /// A durable, replay-safe ledger of batch state transitions.
 ///
@@ -460,18 +521,27 @@ pub trait StateStore: Send + Sync {
     }
 
     /// Of the committed rows of one file, the source `path` and `inode`: the
-    /// newest, and those that overlap `range` (bytes). Recovery asks it before
-    /// it retires a range that failed: only rows that hold the range show that
-    /// it was archived since, not a position above it.
+    /// newest, and those that overlap `range` (bytes) and come after `after`,
+    /// the `created_at` and `batch_id` of the row of a range that failed.
+    /// Recovery asks it before it retires that range: only rows that hold the
+    /// range show that it was archived since, not a position above it, and none
+    /// from before it failed.
     ///
-    /// The default reads the whole ledger; the SQL stores ask for the path's
-    /// rows, and a store that wraps another forwards it.
+    /// It is asked again and again while a range is owed, and a path can have
+    /// millions of rows. The SQL stores read no more than [`CommittedLimits`]
+    /// says, and [`CommittedOver::is_part`] is set where there are more: a row
+    /// over the range can then be missing, and the newest one can be an older
+    /// one of the file. No row is there that the whole path would not give. And
+    /// where the rows that end at the end of the range are too many, none is:
+    /// each can show that the file was written again. The default reads the
+    /// whole ledger; a store that wraps another forwards it.
     async fn committed_over(
         &self,
         source_type: SourceType,
         path: &str,
         inode: u64,
         range: std::ops::Range<u64>,
+        after: (&str, &str),
     ) -> Result<CommittedOver, VtopError> {
         let span = |marker: &ProgressMarker| match marker {
             ProgressMarker::File {
@@ -501,9 +571,15 @@ pub trait StateStore: Send + Sync {
         rows.retain(|row| {
             let from = span(&row.progress_start).map(|(_, _, start, _)| start);
             let to = span(&row.progress_end).map(|(_, _, _, end)| end);
-            from.is_some_and(|from| from < range.end) && to.is_some_and(|to| to > range.start)
+            from.is_some_and(|from| from < range.end)
+                && to.is_some_and(|to| to > range.start)
+                && is_after(row, after)
         });
-        Ok(CommittedOver { newest, over: rows })
+        Ok(CommittedOver {
+            newest,
+            over: rows,
+            is_part: false,
+        })
     }
 
     /// Whether a committed row of one file, the source `path` and `inode`,

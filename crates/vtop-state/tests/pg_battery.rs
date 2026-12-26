@@ -785,4 +785,78 @@ $fn$ LANGUAGE plpgsql;",
         let most = 2.0 * vtop_state::store::NEAREST_ROWS as f64;
         assert!(read.sum::<f64>() <= most, "{of:?}: {plan:#?}");
     }
+
+    // ---- 7. What is committed over a range ----
+    // Many histories: the answer is that of the query that read every row of
+    // the path.
+    test_battery::write_the_histories(&store).await;
+    let commit = test_battery::COMMIT_THE_HISTORIES;
+    admin.execute_raw(commit).await.unwrap();
+    let mut seen = test_battery::AnswersSeen::default();
+    let mut parts = test_battery::PartsSeen::default();
+    for ask in test_battery::questions_of_the_histories() {
+        let whole = store.committed_over_from_the_whole_path(
+            &ask.source_type,
+            &ask.path,
+            ask.inode,
+            ask.range.clone(),
+        );
+        let whole = whole.await.unwrap();
+        let answer = store.committed_over_within(
+            ask.source_type.clone(),
+            &ask.path,
+            ask.inode,
+            ask.range.clone(),
+            (&ask.after.0, &ask.after.1),
+            test_battery::LOW_LIMITS,
+        );
+        parts.compare(&ask, &answer.await.unwrap(), &whole);
+        seen.compare(&store, &ask, whole).await;
+    }
+    seen.check(false);
+    parts.check();
+
+    // A path with more rows than are read: each part gives the rows that only it
+    // has.
+    test_battery::write_the_rows_of_each_part(&store).await;
+    for ask in test_battery::OF_EACH_PART {
+        let (path, limits) = (test_battery::PARTS_PATH, test_battery::ONE_OF_EACH_PART);
+        let (inode, range) = (ask.0, ask.1.clone());
+        let of = vtop_core::types::SourceType::File;
+        let answer = store.committed_over_within(of, path, inode, range, ("", ""), limits);
+        test_battery::has_the_row_of_each_part(&ask, &answer.await.unwrap());
+    }
+
+    // A long history: the rows are read by the two indexes that have them in an
+    // order, and no more than the limit of each question, also where nearly all
+    // of them were written since the range failed.
+    test_battery::what_is_committed_over_a_range_of_a_long_history(&store).await;
+    for (inode, range, ..) in test_battery::OVER_A_LONG_HISTORY {
+        let path = test_battery::LONG_PATH;
+        let late = test_battery::LATE_IN_A_LONG_HISTORY;
+        for after in [late, "2020-01-01T00:00:10.000000000+00:00"] {
+            let work = admin.work_of_committed_over(path, inode, range.clone(), after);
+            for (most, plan) in work.await.unwrap() {
+                let scans = plan.iter().filter(|line| line.contains(" on batches"));
+                let scans: Vec<&String> = scans.collect();
+                let by_index = |line: &&String| line.contains("idx_batches_commit_");
+                assert!(!scans.is_empty() && scans.iter().all(by_index), "{plan:#?}");
+                // The rows that a scan passed on, and those it read and left out.
+                let (mut read, mut of_scan) = (0.0, false);
+                for line in &plan {
+                    let passed = line.split_once("actual rows=");
+                    if passed.is_some() || line.contains("(never executed)") {
+                        of_scan = line.contains(" on batches");
+                    }
+                    let left_out = line.split_once("Rows Removed by ");
+                    let left_out = left_out.and_then(|(_, by)| by.split_once(": "));
+                    if let (true, Some((_, rows))) = (of_scan, passed.or(left_out)) {
+                        let rows = rows.split(' ').next().unwrap_or_default();
+                        read += rows.parse::<f64>().expect("a number of rows");
+                    }
+                }
+                assert!(read <= most as f64, "{read} rows, not {most}: {plan:#?}");
+            }
+        }
+    }
 }

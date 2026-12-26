@@ -13,9 +13,10 @@
 //! [`run_all`] assumes it is handed a FRESH, empty store; each check uses
 //! uniquely-prefixed `batch_id`s so they remain independent on a shared store.
 
+use crate::store::CommittedLimits;
 use crate::{
-    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, StateStore,
-    VerificationClass,
+    BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, CommittedOver,
+    StateStore, VerificationClass,
 };
 use vtop_core::errors::VtopError;
 use vtop_core::state_machine::BatchState;
@@ -2553,7 +2554,8 @@ async fn a_row_below_the_position_carries_where_its_file_resumes(store: &dyn Sta
 
 /// `committed_over`: the newest committed row of the file asked about and the
 /// ones that overlap the range, oldest first; no row of another file, another
-/// inode, another source or another state, and none that only touches it.
+/// inode, another source or another state, none that only touches it, and none
+/// that does not come after the one named.
 pub async fn committed_over_answers_the_newest_and_the_overlapping_rows_of_one_file(
     store: &dyn StateStore,
 ) {
@@ -2579,7 +2581,7 @@ pub async fn committed_over_answers_the_newest_and_the_overlapping_rows_of_one_f
     let ids = |rows: &[BatchRecord]| -> Vec<String> {
         rows.iter().map(|row| row.batch_id.clone()).collect()
     };
-    let ask = |inode, range| store.committed_over(SourceType::File, path, inode, range);
+    let ask = |inode, range| store.committed_over(SourceType::File, path, inode, range, ("", ""));
     let answer = ask(3, 10..40).await.unwrap();
     assert_eq!(ids(&answer.newest), ["ov-above"]);
     assert_eq!(ids(&answer.over), ["ov-in", "ov-across"]);
@@ -2588,6 +2590,405 @@ pub async fn committed_over_answers_the_newest_and_the_overlapping_rows_of_one_f
     assert!(answer.over.is_empty());
     let answer = ask(5, 0..50).await.unwrap();
     assert!(answer.newest.is_empty() && answer.over.is_empty());
+    // By the time first and then by the id, as the rows are ordered.
+    let first = store.get_batch("ov-in").await.unwrap().unwrap().created_at;
+    for (id, over) in [
+        ("ov-im", vec!["ov-in", "ov-across"]),
+        ("ov-in", vec!["ov-across"]),
+        ("ov-io", vec!["ov-across"]),
+    ] {
+        let after = (first.as_str(), id);
+        let answer = store.committed_over(SourceType::File, path, 3, 10..40, after);
+        let answer = answer.await.unwrap();
+        assert_eq!(ids(&answer.newest), ["ov-above"], "after {id}");
+        assert_eq!(ids(&answer.over), over, "after {id}");
+    }
+}
+
+/// The rows of many files as they can come to be in a ledger: ranges in a line,
+/// with gaps, over one another and from the first byte again; files that were
+/// renamed, inodes that were used again, windows that failed, rows created in
+/// one second or at one instant, and clocks that were set back. In the order
+/// they are written. The same ones at each call.
+fn histories() -> Vec<Vec<BatchRecord>> {
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut below = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % limit
+    };
+    let day = chrono::DateTime::parse_from_rfc3339("2026-01-01T12:00:00Z").unwrap();
+    let mut all = Vec::new();
+    for history in 0..60 {
+        let spool = history % 4 == 3;
+        let (mut inode, mut at, mut clock) = (7, 0_u64, 0_i64);
+        let mut rows = Vec::new();
+        for _ in 0..24 {
+            match below(12) {
+                0 | 1 => (inode, at) = (7 + below(3), 0),
+                2 => at += below(30),
+                3 | 4 => at = at.saturating_sub(below(60)),
+                _ => {}
+            }
+            // In milliseconds: most rows are near one another.
+            clock += match below(10) {
+                0 => -(below(20_000) as i64),
+                1..=3 => 0,
+                4..=7 => below(400) as i64,
+                _ => below(5_000) as i64,
+            };
+            let name = if below(6) == 0 { ".1" } else { "" };
+            let path = format!("/gen-{history}.log{name}");
+            let kind = if below(6) == 0 { "failed" } else { "kept" };
+            let id = format!("gen-{kind}-{:05}-{}", below(100_000), rows.len());
+            let end = at + 1 + below(40);
+            let mut row = range_row(&format!("{id}-{history}"), spool, &path, inode, at, end);
+            row.created_at = (day + chrono::Duration::milliseconds(clock)).to_rfc3339();
+            row.created_at = crate::store::canonical_created_at(&row.created_at);
+            rows.push(row);
+            at = end;
+        }
+        all.push(rows);
+    }
+    all
+}
+
+/// Write the rows of the histories; the store's test then runs
+/// [`COMMIT_THE_HISTORIES`].
+pub async fn write_the_histories(store: &dyn StateStore) {
+    for row in histories().iter().flatten() {
+        store.save_batch_state(row).await.unwrap();
+    }
+}
+
+/// All rows of the histories are committed, but for the windows that failed.
+pub const COMMIT_THE_HISTORIES: &str = "\
+    UPDATE batches SET state = 'failed' WHERE batch_id LIKE 'gen-failed-%'; \
+    UPDATE batches SET state = 'verified' WHERE batch_id LIKE 'gen-kept-%'; \
+    UPDATE batches SET state = 'source_committed' WHERE batch_id LIKE 'gen-kept-%';";
+
+/// One question for `committed_over`.
+#[derive(Debug)]
+pub struct CommittedQuestion {
+    pub source_type: SourceType,
+    pub path: String,
+    pub inode: u64,
+    pub range: std::ops::Range<u64>,
+    pub after: (String, String),
+}
+
+/// For each row of the histories: what is committed over its range since it was
+/// written, of its file and of another inode at its path, and what is over a
+/// wider range at all.
+pub fn questions_of_the_histories() -> Vec<CommittedQuestion> {
+    let mut questions = Vec::new();
+    for row in histories().iter().flatten() {
+        let (ProgressMarker::File {
+            path,
+            inode: Some(inode),
+            start_byte,
+            end_byte,
+            ..
+        }
+        | ProgressMarker::SyslogSpool {
+            path,
+            inode: Some(inode),
+            start_byte,
+            end_byte,
+            ..
+        }) = &row.progress_end
+        else {
+            unreachable!("a row of a file or a spool");
+        };
+        let (from, to) = (*start_byte, *end_byte);
+        let written = (row.created_at.clone(), row.batch_id.clone());
+        for (inode, range, after) in [
+            (*inode, from..to, written.clone()),
+            (7 + (*inode - 6) % 4, from..to, written),
+            (*inode, from / 2..to + 20, Default::default()),
+        ] {
+            questions.push(CommittedQuestion {
+                source_type: row.source_type.clone(),
+                path: path.clone(),
+                inode,
+                range,
+                after,
+            });
+        }
+    }
+    questions
+}
+
+/// How many of the answers show something, so that a comparison of empty
+/// answers does not count for one.
+#[derive(Debug, Default)]
+pub struct AnswersSeen {
+    none: u32,
+    two_newest: u32,
+    over: u32,
+    before: u32,
+}
+
+impl AnswersSeen {
+    /// The answer of `store` is `whole`, which was found by reading every row
+    /// of the path, less the rows that do not come after the one named.
+    pub async fn compare(
+        &mut self,
+        store: &dyn StateStore,
+        ask: &CommittedQuestion,
+        whole: CommittedOver,
+    ) {
+        let after = (ask.after.0.as_str(), ask.after.1.as_str());
+        let of = (ask.source_type.clone(), ask.range.clone());
+        let answer = store.committed_over(of.0, &ask.path, ask.inode, of.1, after);
+        let answer = answer.await.unwrap();
+        assert!(!answer.is_part, "a short history, {ask:?}");
+        let (over, before): (Vec<_>, Vec<_>) = whole
+            .over
+            .into_iter()
+            .partition(|row| (row.created_at.as_str(), row.batch_id.as_str()) > after);
+        self.none += u32::from(whole.newest.is_empty());
+        self.two_newest += u32::from(whole.newest.len() == 2);
+        self.over += u32::from(!over.is_empty());
+        self.before += u32::from(!before.is_empty());
+        let all = |rows: &[BatchRecord]| format!("{rows:#?}");
+        assert_eq!(all(&answer.newest), all(&whole.newest), "newest, {ask:?}");
+        assert_eq!(all(&answer.over), all(&over), "over, {ask:?}");
+    }
+
+    /// The histories had cases of each kind. `by_writing`: the store knows the
+    /// order in which its rows were written, as SQLite does.
+    pub fn check(&self, by_writing: bool) {
+        let kinds = [self.none, self.over, self.before];
+        assert!(kinds.iter().all(|seen| *seen >= 100), "{self:?}");
+        assert_eq!(self.two_newest >= 100, by_writing, "{self:?}");
+    }
+}
+
+/// The answers with low limits, as a path with a long history has them, held
+/// against the ones of the whole path.
+#[derive(Debug, Default)]
+pub struct PartsSeen {
+    whole: u32,
+    part: u32,
+    archived: u32,
+    not_known: u32,
+}
+
+impl PartsSeen {
+    /// `answer` has no row that `whole` does not have, and has all of them
+    /// unless it says that it is a part. So a range that it shows archived is.
+    pub fn compare(
+        &mut self,
+        ask: &CommittedQuestion,
+        answer: &CommittedOver,
+        whole: &CommittedOver,
+    ) {
+        let after = (ask.after.0.as_str(), ask.after.1.as_str());
+        let of = |rows: &[BatchRecord]| -> Vec<(String, u64, u64)> {
+            let rows = rows
+                .iter()
+                .filter(|row| (row.created_at.as_str(), row.batch_id.as_str()) > after);
+            rows.map(|row| {
+                let (ProgressMarker::File {
+                    start_byte,
+                    end_byte,
+                    ..
+                }
+                | ProgressMarker::SyslogSpool {
+                    start_byte,
+                    end_byte,
+                    ..
+                }) = &row.progress_end
+                else {
+                    unreachable!("a row of a file or a spool");
+                };
+                (row.batch_id.clone(), *start_byte, *end_byte)
+            })
+            .collect()
+        };
+        let (found, all) = (of(&answer.over), of(&whole.over));
+        assert_eq!(found.len(), answer.over.len(), "not after it, {ask:?}");
+        let extra = found.iter().find(|row| !all.contains(row));
+        assert_eq!(extra, None, "not on the whole path, {ask:?}");
+        if !answer.is_part {
+            assert_eq!(found.len(), all.len(), "missing, {ask:?}");
+        }
+        // Rows that end where the range does can show that it was written again.
+        let at_end = |rows: &[(String, u64, u64)]| {
+            rows.iter()
+                .filter(|(_, _, to)| *to == ask.range.end)
+                .count()
+        };
+        assert!(
+            found.is_empty() || at_end(&found) == at_end(&all),
+            "a row that ends with the range is missing, {ask:?}"
+        );
+        let holds = |rows: &[(String, u64, u64)]| {
+            let mut range = ask.range.clone();
+            range.all(|at| rows.iter().any(|(_, from, to)| (*from..*to).contains(&at)))
+        };
+        self.whole += u32::from(!answer.is_part);
+        self.part += u32::from(answer.is_part);
+        if holds(&all) {
+            self.archived += 1;
+            self.not_known += u32::from(!holds(&found));
+        }
+    }
+
+    /// There were answers of each kind. Prints how many ranges that are
+    /// archived the parts do not show.
+    pub fn check(&self) {
+        println!("committed_over with low limits: {self:?}");
+        let kinds = [self.whole, self.part, self.archived];
+        assert!(kinds.iter().all(|seen| *seen >= 100), "{self:?}");
+        assert!((1..self.archived).contains(&self.not_known), "{self:?}");
+    }
+}
+
+/// So low that most questions of the histories are answered from parts.
+pub const LOW_LIMITS: CommittedLimits = CommittedLimits {
+    since: 4,
+    nearest: 2,
+    newest: 3,
+};
+
+/// A path on which each part that is read has a row over the range 100..200 of
+/// the file 3 that no other part has, one row is in none, and two rows of the
+/// file 4 end at the same byte: `(id, inode, from, to)`, in the order they are
+/// written.
+const ROWS_OF_EACH_PART: [(&str, u64, u64, u64); 9] = [
+    ("part-first", 3, 90, 250),
+    ("part-in", 3, 100, 150),
+    ("part-above", 3, 150, 205),
+    ("part-none", 3, 90, 400),
+    ("part-other", 4, 400, 500),
+    ("part-twice", 4, 450, 500),
+    ("part-five", 5, 600, 700),
+    ("part-next", 3, 700, 710),
+    ("part-last", 3, 90, 300),
+];
+
+pub const PARTS_PATH: &str = "/parts.log";
+
+/// One row of each part, and one row fewer than the path has.
+pub const ONE_OF_EACH_PART: CommittedLimits = CommittedLimits {
+    since: 8,
+    nearest: 1,
+    newest: 1,
+};
+
+/// What is asked of that path: the file and the range, the newest row, and the
+/// ones over the range.
+pub const OF_EACH_PART: [(u64, std::ops::Range<u64>, &[&str], &[&str]); 3] = [
+    (
+        3,
+        100..200,
+        &["part-last"],
+        &["part-first", "part-in", "part-above", "part-last"],
+    ),
+    // One of the rows that end where the range ends would not be read: it can
+    // show that the file was written again, so none is given.
+    (4, 400..500, &[], &[]),
+    // Not among the newest rows of the path.
+    (5, 600..700, &["part-five"], &["part-five"]),
+];
+
+pub async fn write_the_rows_of_each_part(store: &dyn StateStore) {
+    for (id, inode, from, to) in ROWS_OF_EACH_PART {
+        walk_to_committed(store, &range_row(id, false, PARTS_PATH, inode, from, to)).await;
+    }
+}
+
+/// The answer to one question of [`OF_EACH_PART`].
+pub fn has_the_row_of_each_part(
+    (inode, range, newest, over): &(u64, std::ops::Range<u64>, &[&str], &[&str]),
+    answer: &CommittedOver,
+) {
+    let ids = |rows: &[BatchRecord]| -> Vec<String> {
+        rows.iter().map(|row| row.batch_id.clone()).collect()
+    };
+    assert!(answer.is_part, "inode {inode}, {range:?}");
+    assert_eq!(ids(&answer.newest), *newest, "newest of {inode}, {range:?}");
+    assert_eq!(ids(&answer.over), *over, "over {range:?} of {inode}");
+}
+
+/// The path of a file with a long history.
+pub const LONG_PATH: &str = "/long.log";
+
+/// 20,000 committed rows of ten bytes each for the file 1 at [`LONG_PATH`],
+/// from its first byte on, and then one of the file 2, which was there too:
+/// 100,005..100,015. One each second.
+pub const A_LONG_HISTORY_SQLITE: &str = "\
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20001), \
+         r AS (SELECT i, CASE WHEN i > 20000 THEN 2 ELSE 1 END AS inode, \
+                      CASE WHEN i > 20000 THEN 100005 ELSE (i - 1) * 10 END AS began, \
+                      strftime('%Y-%m-%dT%H:%M:%S', '2020-01-01', i || ' seconds') \
+                        || '.000000000+00:00' AS written FROM n) \
+    INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+                         progress_start_json, progress_end_json, created_at, updated_at) \
+    SELECT 'long-' || i, 'default', 'file', '/long.log', 'raw', 'batching', \
+           json_object('source_type', 'file', 'path', '/long.log', 'inode', inode, \
+                       'start_byte', began, 'end_byte', began + 10, \
+                       'file_size', began + 10, 'mtime', ''), \
+           json_object('source_type', 'file', 'path', '/long.log', 'inode', inode, \
+                       'start_byte', began, 'end_byte', began + 10, \
+                       'file_size', began + 10, 'mtime', ''), \
+           written, written FROM r; \
+    UPDATE batches SET state = 'verified' WHERE source_name = '/long.log'; \
+    UPDATE batches SET state = 'source_committed' WHERE source_name = '/long.log';";
+
+/// The same for PostgreSQL. `ANALYZE`, as autovacuum does it.
+pub const A_LONG_HISTORY_POSTGRES: &str = "\
+    WITH r AS (SELECT i, CASE WHEN i > 20000 THEN 2 ELSE 1 END AS inode, \
+                      CASE WHEN i > 20000 THEN 100005 ELSE (i - 1) * 10 END AS began, \
+                      to_char(timestamp '2020-01-01' + i * interval '1 second', \
+                              'YYYY-MM-DD\"T\"HH24:MI:SS') \
+                        || '.000000000+00:00' AS written \
+                 FROM generate_series(1, 20001) AS i) \
+    INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+                         progress_start_json, progress_end_json, created_at, updated_at) \
+    SELECT 'long-' || i, 'default', 'file', '/long.log', 'raw', 'batching', \
+           json_build_object('source_type', 'file', 'path', '/long.log', \
+                             'inode', inode, \
+                             'start_byte', began, 'end_byte', began + 10, \
+                             'file_size', began + 10, 'mtime', '')::text, \
+           json_build_object('source_type', 'file', 'path', '/long.log', \
+                             'inode', inode, \
+                             'start_byte', began, 'end_byte', began + 10, \
+                             'file_size', began + 10, 'mtime', '')::text, \
+           written, written FROM r; \
+    UPDATE batches SET state = 'verified' WHERE source_name = '/long.log'; \
+    UPDATE batches SET state = 'source_committed' WHERE source_name = '/long.log'; \
+    ANALYZE batches;";
+
+/// When the row before the ones that are asked for was written, a hundred
+/// seconds before the last one of the file 1.
+pub const LATE_IN_A_LONG_HISTORY: &str = "2020-01-01T05:31:40.000000000+00:00";
+
+/// What is asked of the long history after that time: the file and the range,
+/// the newest row, and the ones over the range.
+pub const OVER_A_LONG_HISTORY: [(u64, std::ops::Range<u64>, &str, &[&str]); 3] = [
+    (1, 199_000..199_010, "long-20000", &["long-19901"]),
+    (1, 100_000..100_010, "long-20000", &[]),
+    (2, 100_000..100_010, "long-20001", &["long-20001"]),
+];
+
+/// `committed_over` on a file with a long history, and on one that was at its
+/// path later.
+pub async fn what_is_committed_over_a_range_of_a_long_history(store: &dyn StateStore) {
+    let after = (LATE_IN_A_LONG_HISTORY, "long-19900");
+    for (inode, range, newest, over) in OVER_A_LONG_HISTORY {
+        let asked = range.clone();
+        let answer = store.committed_over(SourceType::File, LONG_PATH, inode, asked, after);
+        let answer = answer.await.unwrap();
+        let ids = |rows: &[BatchRecord]| -> Vec<String> {
+            rows.iter().map(|row| row.batch_id.clone()).collect()
+        };
+        assert_eq!(ids(&answer.newest), [newest], "inode {inode}, {range:?}");
+        assert_eq!(ids(&answer.over), over, "inode {inode}, {range:?}");
+    }
 }
 
 /// `is_committed_from`: whether a committed row of the file asked about begins
@@ -2626,44 +3027,6 @@ pub async fn a_file_is_committed_from_where_its_first_row_begins(store: &dyn Sta
         assert_eq!(answer.await.unwrap(), want, "inode {inode}, byte {at}");
     }
 }
-
-/// The path of a file with a long history.
-pub const LONG_PATH: &str = "/long.log";
-
-/// 20,000 committed rows of ten bytes each for the file 1 at [`LONG_PATH`],
-/// from its first byte on, and one of the file 2, which was there too:
-/// 100,005..100,015.
-pub const A_LONG_HISTORY_SQLITE: &str = "\
-    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20001), \
-         r AS (SELECT i, CASE WHEN i > 20000 THEN 2 ELSE 1 END AS inode, \
-                      CASE WHEN i > 20000 THEN 100005 ELSE (i - 1) * 10 END AS began FROM n) \
-    INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
-                         progress_start_json, progress_end_json, created_at, updated_at) \
-    SELECT 'long-' || i, 'default', 'file', '/long.log', 'raw', 'batching', \
-           json_object('path', '/long.log', 'inode', inode, 'start_byte', began, \
-                       'end_byte', began + 10), \
-           json_object('path', '/long.log', 'inode', inode, 'start_byte', began, \
-                       'end_byte', began + 10), \
-           '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM r; \
-    UPDATE batches SET state = 'verified' WHERE source_name = '/long.log'; \
-    UPDATE batches SET state = 'source_committed' WHERE source_name = '/long.log';";
-
-/// The same for PostgreSQL. `ANALYZE`, as autovacuum does it.
-pub const A_LONG_HISTORY_POSTGRES: &str = "\
-    WITH r AS (SELECT i, CASE WHEN i > 20000 THEN 2 ELSE 1 END AS inode, \
-                      CASE WHEN i > 20000 THEN 100005 ELSE (i - 1) * 10 END AS began \
-                 FROM generate_series(1, 20001) AS i) \
-    INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
-                         progress_start_json, progress_end_json, created_at, updated_at) \
-    SELECT 'long-' || i, 'default', 'file', '/long.log', 'raw', 'batching', \
-           json_build_object('path', '/long.log', 'inode', inode, 'start_byte', began, \
-                             'end_byte', began + 10)::text, \
-           json_build_object('path', '/long.log', 'inode', inode, 'start_byte', began, \
-                             'end_byte', began + 10)::text, \
-           '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM r; \
-    UPDATE batches SET state = 'verified' WHERE source_name = '/long.log'; \
-    UPDATE batches SET state = 'source_committed' WHERE source_name = '/long.log'; \
-    ANALYZE batches;";
 
 /// What is asked of the long history: the file, the byte, and the answer. The
 /// row of the last but one lies further away than the store looks.
