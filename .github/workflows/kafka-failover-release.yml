@@ -165,25 +165,26 @@ jobs:
               keys = times.get(kind, ())
               print("### %s" % kind)
               print()
-              print("| Scenario | Run | Client | Strategy | Shape | Killed metadata leader | " + " | ".join(keys) + " |")
-              print("|---|---:|---|---|---|---|" + "---:|" * len(keys))
+              print("| Scenario | Run | Client | Strategy | Shape | Killed metadata leader | Hand-ons | " + " | ".join(keys) + " |")
+              print("|---|---:|---|---|---|---|---:|" + "---:|" * len(keys))
               groups = {}
               for f in entries:
-                  label = (f.get("scenario", "?"), f.get("client", "?"), f.get("strategy", "-"), f.get("shape", "?"))
+                  label = (f.get("scenario", "?"), f.get("client", "?"), f.get("strategy", "-"), f.get("shape", "?"),
+                           f.get("hand_ons", "?"))
                   groups.setdefault(label, []).append(f)
-                  print("| %s | %s | %s | %s | %s | %s | %s |" % (
+                  print("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
                       label[0], f.get("run", "?"), label[1], label[2], label[3],
-                      f.get("killed_meta_leader", "n/a"),
+                      f.get("killed_meta_leader", "n/a"), label[4],
                       " | ".join(f.get(k, "") for k in keys)))
               print()
-              print("| Scenario | Client | Strategy | Shape | Runs | " + " | ".join("%s min / median / max" % k for k in keys) + " |")
-              print("|---|---|---|---|---:|" + "---|" * len(keys))
+              print("| Scenario | Client | Strategy | Shape | Hand-ons | Runs | " + " | ".join("%s min / median / max" % k for k in keys) + " |")
+              print("|---|---|---|---|---:|---:|" + "---|" * len(keys))
               for label, fs in sorted(groups.items()):
                   cells = []
                   for k in keys:
                       vals = [int(f[k]) for f in fs if f.get(k, "").lstrip("-").isdigit()]
                       cells.append("%d / %d / %d" % (min(vals), statistics.median_low(vals), max(vals)) if vals else "")
-                  print("| %s | %s | %s | %s | %d | %s |" % (label + (len(fs), " | ".join(cells))))
+                  print("| %s | %s | %s | %s | %s | %d | %s |" % (label + (len(fs), " | ".join(cells))))
               print()
           EOF
 

@@ -1986,21 +1986,158 @@ lease_readers_without() {
   echo "${readers[*]}"
 }
 
+# await_failover_leader <old-candidate> <old-epoch> <meta-id[,meta-id...]> —
+# the leader after candidate <old-candidate>, which led at <old-epoch>, was
+# killed or paused. Follows the LEASE, not the first node that takes it: a
+# node learns only by asking the others that it holds fewer records than they
+# do. It refuses then, and lets the lease run out for the one that holds more.
+#
+# Sets, for the caller:
+#   NEW_LEADER, NEW_EPOCH  the candidate that says it leads, and at which epoch
+#   NEW_HELD_MS            monotonic_ms when its lease was first seen
+#   HAND_ONS               how many holders refused before it
+#
+# Fails, and does not wait on, when
+#   * a holder could lead and did not, or gave the range up for a reason that
+#     no failover explains (hand_on_of);
+#   * an epoch passed whose holder no lease read and no log shows;
+#   * more holders handed on than there are other candidates;
+#   * nobody leads in time: with who held what, and when. The time is what it
+#     takes a lease to run out and a survivor to take it, then
+#     PROGRESS_TIMEOUT_SECONDS, and one lease more for each hand-on.
+# shellcheck disable=SC2034  # NEW_HELD_MS is read by scenario 14
+await_failover_leader() {
+  local old="$1" judged="$2" ids="$3" started=$SECONDS lease holder epoch n
+  local since=0 now held="" others=2 e who when
+  local deadline=$((SECONDS + LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS))
+  NEW_LEADER="" NEW_EPOCH="" NEW_HELD_MS="" HAND_ONS=0
+  while :; do
+    if [[ -n "$NEW_LEADER" ]]; then
+      if grep -qE "$(leads_at "$NEW_EPOCH")" "$(candidate_log "$NEW_LEADER")"; then return 0; fi
+      if grep -qE "$(build_failed_at "$NEW_EPOCH")" "$(candidate_log "$NEW_LEADER")"; then
+        hand_on_of "$NEW_LEADER" "$NEW_EPOCH"
+      fi
+    fi
+    # One read for both fields: two could pair one lease's holder with the
+    # next one's epoch.
+    lease="$(lease_field "$ids" "f\"{d['lease']['holder_node_uuid']} {d['lease']['fencing_epoch']}\" if d.get('lease') else ''")" \
+      || lease=""
+    read -r holder epoch <<<"$lease"
+    now=$((SECONDS - started))
+    if [[ -n "$epoch" && "$epoch" -gt "${NEW_EPOCH:-$judged}" ]]; then
+      n="$(candidate_by_uuid "$holder")"
+      if [[ "$n" == "$old" && -z "$NEW_LEADER" ]]; then
+        judged="$epoch" # its last lease before it was gone
+      else
+        [[ "$n" != "$old" ]] || fail "candidate $old, which was gone, holds the range again, at epoch $epoch"
+        [[ -n "$NEW_LEADER" ]] || deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS))
+        # Each grant raises the epoch by one, so each epoch below this one had a
+        # holder, and a lease read can be too slow to see it.
+        for ((e = judged + 1; e < epoch; e++)); do
+          who="$NEW_LEADER" when="from $since s to $now s"
+          if [[ "$e" != "$NEW_EPOCH" ]]; then
+            who="$(holder_in_logs "$e")" when="unseen by any lease read"
+            [[ -n "$who" ]] || fail "epoch $e had a holder nobody saw: metadata is at epoch $epoch, and no candidate's log names epoch $e"
+            if [[ "$who" == "$old" ]]; then
+              [[ -z "$NEW_LEADER" ]] || fail "candidate $old, which was gone, held the range again, at epoch $e"
+              continue # before it was gone
+            fi
+          fi
+          hand_on_of "$who" "$e"
+          held+="candidate $who held epoch $e, $when: $HAND_ON_REASON"$'\n'
+          HAND_ONS=$((HAND_ONS + 1))
+          log "hand-on $HAND_ONS: candidate $who refused epoch $e, $when ($HAND_ON_REASON)"
+          [[ $HAND_ONS -le $others ]] \
+            || fail "$HAND_ONS holders handed the range on, with $others candidates that could take it:"$'\n'"$held"
+          deadline=$((deadline + (LEASE_DURATION_MS + 999) / 1000))
+        done
+        log "candidate $n holds the range at epoch $epoch, seen $now s after candidate $old was gone"
+        judged=$((epoch - 1))
+        NEW_LEADER="$n" NEW_EPOCH="$epoch" NEW_HELD_MS="$(monotonic_ms)" since=$now
+        continue
+      fi
+    fi
+    if [[ $SECONDS -ge $deadline ]]; then
+      [[ -n "$NEW_LEADER" ]] \
+        || fail "no survivor took the range from candidate $old within $now s (last lease read: ${lease:-none})"
+      n="$(refusals_of "$NEW_LEADER" "$NEW_EPOCH" | tail -1)"
+      fail "nobody led $now s after candidate $old was gone:"$'\n'"${held}candidate $NEW_LEADER held epoch $NEW_EPOCH from $since s on: ${n:-it said nothing}"$'\n'"$(last_lines_of "$NEW_LEADER")"
+    fi
+    sleep 0.2
+  done
+}
+
+# hand_on_of <candidate> <epoch> — judge a holder that did not keep the range.
+# Right is only one that holds fewer records than another replica, and says so;
+# HAND_ON_REASON is its line. A missed quorum is what it says while it waits for
+# an answer, and no reason to give the range up: the other survivor is there.
+# Everything else fails the scenario.
+HAND_ON_REASONS='fewer than a majority of the fenced replicas are at or below this node'
+HAND_ON_REASONS+='|does not reach the quorum-proven boundary|sits below a watermark'
+MOMENTARY_REASONS='too few replicas could confirm|refusing (promotion|to expose the boundary) this round'
+hand_on_of() {
+  local could said other
+  could="$(grep -E "$(could_lead_at "$2")" "$(candidate_log "$1")" | tail -1)" || true
+  [[ -z "$could" ]] \
+    || fail "candidate $1 could lead at epoch $2 and did not keep the range: $could"$'\n'"$(last_lines_of "$1")"
+  said="$(refusals_of "$1" "$2")"
+  [[ -n "$said" ]] \
+    || fail "candidate $1 held the range at epoch $2 and neither led nor said why not: $(last_lines_of "$1")"
+  other="$(grep -vE "$HAND_ON_REASONS|$MOMENTARY_REASONS" <<<"$said" | tail -1)" || true
+  HAND_ON_REASON="$(grep -E "$HAND_ON_REASONS" <<<"$said" | tail -1)" || true
+  [[ -z "$other" && -n "$HAND_ON_REASON" ]] \
+    || fail "candidate $1 gave the range up at epoch $2 for a reason a failover does not explain: ${other:-$(tail -1 <<<"$said")}"
+}
+
+# What a candidate's log says about one epoch, as patterns.
+leads_at() { printf 'data_node_role_changed role=leader .*epoch=%s( |$)' "$1"; }
+build_failed_at() { printf 'leader build failed at epoch %s;' "$1"; }
+could_lead_at() {
+  printf 'range lease held.* fencing_epoch=%s( |$)|%s|%s' "$1" "$(build_failed_at "$1")" "$(leads_at "$1")"
+}
+
+# refusals_of <candidate> <epoch> — each line in which it said why it does not
+# lead at that epoch.
+refusals_of() {
+  { grep -E "refusing (promotion|to expose the boundary).* fencing_epoch=$2( |\$)" "$(candidate_log "$1")" || true; } \
+    | sed 's/^.*vtop_node::lease_agent: //'
+}
+
+# holder_in_logs <epoch> — the candidate whose log says that it held the epoch.
+holder_in_logs() {
+  local n
+  for n in 1 2 3; do
+    if [[ -n "$(refusals_of "$n" "$1")" ]] || grep -qE "$(could_lead_at "$1")" "$(candidate_log "$n")"; then
+      printf '%s' "$n"
+      return
+    fi
+  done
+}
+
+# last_lines_of <candidate> — the end of its log, without the Raft library's
+# lines, which are all there is there while a co-located voter is down.
+last_lines_of() {
+  printf 'the last lines of candidate %s:\n' "$1"
+  grep -v openraft "$(candidate_log "$1")" | tail -8 | cut -c1-400
+}
+
 # kafka_failover_conditions <killed-candidate> — the conditions a KAFKA_FAILOVER
 # result line carries beside its numbers (#751), as key=value words: the
 # shape, the binaries' profile, the lease (duration, renew, poll) and, in the
 # co-located shape, whether the killed process hosted the metadata leader
 # the cluster started with (the compound fault: a Raft election before the
-# lease can move). A number without its conditions is not comparable.
+# lease can move); and how many holders handed the range on before one led
+# (HAND_ONS, from await_failover_leader), each of which costs about a lease.
+# A number without its conditions is not comparable.
 kafka_failover_conditions() { # <killed-candidate>
   local killed_meta_leader="n/a"
   if [[ "$KAFKA_SHAPE" == "colocated" ]]; then
     killed_meta_leader=no
     [[ "$1" == "$META_LEADER_ID" ]] && killed_meta_leader=yes
   fi
-  printf 'shape=%s profile=%s lease_ms=%s renew_ms=%s poll_ms=%s killed_meta_leader=%s\n' \
+  printf 'shape=%s profile=%s lease_ms=%s renew_ms=%s poll_ms=%s killed_meta_leader=%s hand_ons=%s\n' \
     "$KAFKA_SHAPE" "$CHAOS_PROFILE" "$LEASE_DURATION_MS" "$LEASE_RENEW_MS" "$LEASE_POLL_MS" \
-    "$killed_meta_leader"
+    "$killed_meta_leader" "$HAND_ONS"
 }
 
 # emit_colocated_candidate_config <n: 1|2|3> — one `vtop-node node` process
@@ -2120,6 +2257,12 @@ bring_up_kafka_candidates() {
 # shares, so a kill and an acknowledgement a client printed can be subtracted.
 wall_ms() {
   python3 -c 'import time; print(time.time_ns() // 1000000)'
+}
+
+# monotonic_ms — for a length of time within one scenario: no clock step moves
+# it, and SECONDS is too coarse to tell 3 s from 10 s with a margin.
+monotonic_ms() {
+  python3 -c 'import time; print(int(time.monotonic() * 1000))'
 }
 
 # stamp_stdin_ms — copy stdin to stdout with each line prefixed by the wall

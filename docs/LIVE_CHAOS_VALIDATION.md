@@ -215,6 +215,15 @@ up still believing it leads, and must acknowledge nothing and refuse by name.
 Scenario 33 kills the leader under a stock consumer group, whose coordinator
 it also is.
 
+The first node that takes the lease is not always the one that can lead. A
+candidate learns only by asking the others that one of them holds more records.
+It refuses then and lets the lease run out, and the other one leads at the next
+epoch. The scenarios follow the lease (`await_failover_leader` in `lib.sh`) and
+print one line for each such hand-on. Each costs about one lease, so every result
+line says how many there were (`hand_ons`); compare times only between runs with
+the same number. Any other way to lose the range fails the scenario: a holder
+that could lead and did not, that missed its quorum, or that did not say why.
+
 **What is measured.** Two times, from the kill, both in milliseconds, taken from
 the clock the client's acknowledgements are stamped with:
 
