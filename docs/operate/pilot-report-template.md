@@ -170,8 +170,9 @@ What it judges, and what it cannot, is on
 |---|---|---|
 | Command, as run | | The command line. |
 | Exit status | | The shell (`0`: no lost data found). |
-| Audit passed | | `vtop_coverage_audit_passed`. `1` means no hole or gap and, with `--check-storage`, no storage finding either. |
+| Audit passed | | `vtop_coverage_audit_passed`. `1` means no hole or gap, no undecided range (unless `--allow-undecided` was given) and, with `--check-storage`, no storage finding either. |
 | Ranges that failed and nothing later covers, by `source_type` | | `vtop_coverage_audit_failed_holes{source_type}`. Zero holes means `0` for every `source_type`. |
+| Failed ranges that later rows may cover, by `source_type` | | `vtop_coverage_audit_undecided_ranges{source_type}`. Not known to be lost; say for each what was found in the archive. |
 | Stretches nothing archived, by `source_type` | | `vtop_coverage_audit_unexplained_gaps{source_type}`. Zero holes means `0` for every `source_type`. |
 | Committed objects or manifests missing or of the wrong size | | `vtop_coverage_audit_storage_findings` (`-1`: not checked; run with `--check-storage`). |
 | Ranges still pending | | `vtop_coverage_audit_pending_ranges{source_type}`. Not holes: above the last commit, to be read again. |

@@ -440,10 +440,12 @@ several for that inode, treat the range as lost. `vtopctl list-batches` does not
 decide it. `vtopctl --json list-batches --source <path>` has the `range` of each
 batch, with the inode, but only the audit puts the ranges together.
 
-The audit takes a file that was deleted and made again with the same inode number and
-the same first bytes (it compares up to 4,096) for one file, unless the new one was seen
-shorter than what had been read of the old one. If that can have happened, treat the range
-as lost, unless you find its lines in the archive: the rows of the new file can cover it.
+In releases before v0.13.0 the audit takes a file that was deleted and made again with the
+same inode number and the same first bytes (it compares up to 4,096) for one file, unless
+the new one was seen shorter than what had been read of the old one. The rows of the new file
+can cover the range then: treat it as lost, unless you find its lines in the archive. From
+v0.13.0 on the audit lists such a range as a `hole` or as `undecided`
+([next section](#a-range-the-coverage-audit-lists-as-undecided)).
 
 What the audit reports for a range that is lost:
 
@@ -489,6 +491,54 @@ the log has no `the brokers do not agree` line for that topic. For a file,
 whole-file or syslog spool range named at a start, only if the audit shows it as
 archived, as described above.
 Otherwise never: a range is missing from the archive.
+
+## A range the coverage audit lists as undecided
+
+**What it means.** The last line of `vtopctl audit-coverage` is `coverage audit UNDECIDED`, and a
+file or spool has a line like this one:
+
+```text
+part file /var/log/app/app.log (inode 1573012): ...
+     undecided [14000, 28000): failed (b-01…); later rows cover it, but the ledger cannot show that they are of the same file
+```
+
+A batch of the bytes 14,000 to 28,000 failed. Later batches of the same path and inode number
+hold these bytes. But a filesystem gives the inode number of a deleted file to the next one, and
+the two can begin alike. If the file was replaced between the two batches, the bytes of the
+first one are not in the archive. The rows do not say whether it was. No alert is raised: the audit runs
+when you run it. The gauge is `vtop_coverage_audit_undecided_ranges` in its metrics file.
+
+A WARN of a start, `is taken as archived, without proof`, names the same range once.
+
+**When it happens.** After an upgrade from v0.12 or earlier, for ranges that failed before it.
+Later on a filesystem that does not say when a file was made (NFS, some FUSE mounts). And
+anywhere for a file that was replaced, or written over from its start, between the two batches:
+then the range is probably lost.
+
+**What to check.** Look at the lines that the archive has for the range:
+
+1. Find the batches. The one in the brackets is the one that failed. The later ones have the same
+   path, a range that covers it, and the state `source_committed`:
+
+    ```bash
+    vtopctl --json list-batches --config /etc/vtop/config.yaml --source /var/log/app/app.log
+    ```
+
+2. Download the object of the later one (`object_uri`) and look at the times in its lines. Lines
+   that were written before the failed batch was begun (its `created_at`) were in the file that
+   failed: the range is archived. If all of them are later than that, the file is another one, and
+   the range is lost.
+3. For lines without a time, compare with another copy of the file, or ask what writes it whether
+   and when it deleted the file or made it again.
+
+**What to do.** If the lines are there, nothing is wrong, and the audit cannot be told so for one
+range: it lists the range until the row of the failed batch is pruned and its digest file is
+removed. Run the audit with `--allow-undecided`. It lists such ranges and passes, and still fails for
+a loss. Compare the number in its last line with the one you looked at: a higher one is a new range.
+If the lines are not there, go on as for a lost range:
+[VtopSourceReplayRefused](#vtopsourcereplayrefused).
+
+**When it is safe to ignore.** Only once you have looked at it.
 
 ## VtopRecoveryLedgerWriteFailed
 

@@ -456,7 +456,12 @@ produces.
 `source_type` and never by path or key. Besides the hole and gap gauges
 (`vtop_coverage_audit_failed_holes`, `..._unexplained_gaps`, `..._pending_ranges`,
 `..._duplicated`, `..._units`, `..._unproven_ranges`, `..._storage_findings`
-and `vtop_coverage_audit_passed`), it carries two for objects a failed attempt
+and `vtop_coverage_audit_passed`), it has `vtop_coverage_audit_undecided_ranges`: failed
+ranges of files and spools that later rows cover, when the ledger cannot show that those
+rows are of the same file. Such a range makes `passed` 0, unless the audit runs with
+`--allow-undecided`; alert on a rise of the gauge then. What to do is in the
+[runbook](../docs/operate/runbooks.md#a-range-the-coverage-audit-lists-as-undecided). It
+also carries two for objects a failed attempt
 left that no committed row names (#774). They are storage cost, never loss, and
 are not part of `passed`. Alert on the age of
 `vtop_coverage_audit_last_run_timestamp_seconds` too: an audit that could not

@@ -687,13 +687,28 @@ length (#578), starts a new generation, judged on its own, with its start
 below its first read unproven. The fingerprint is what catches a replacement
 that reuses the inode and was already as large as the old read position when
 first read - path, inode and size agree - so the old file's commits no longer
-cover its unread start. Two limits remain: the fingerprint covers the first
-4 KiB only, so a replacement whose first 4 KiB are byte for byte the old
-file's still looks like the same file; and fingerprints of different lengths
-(a file under 4 KiB fingerprints all of itself, so the length grows with it)
-cannot be compared, so a replacement of a small file is caught here only
-where two reads covered the same length (the adapter, which has the bytes,
-checks the shorter one at read time). Rows written before #578 carry no fingerprint (and,
+cover its unread start. A failed range of an earlier generation is a hole, never
+pending: nothing can read it again.
+
+The first page does not tell two files that begin alike. So a file or spool that a
+range failed from, and whose rows can be of two files, is looked at more closely
+(from v0.13.0): it was read from byte 0 more than once, its rows give two times at
+which the file was made, or two rows that end at one byte have different digests.
+For these the audit compares all that the rows record: the page below the end, the
+digest of all bytes below it, the digest of the whole blocks, the object's checksum
+and the birth time. Rows that contradict each other are of two generations. A failed
+range is archived if rows that are shown to be of the same bytes cover it, or rows of
+a file made at the same time, unless committed bytes of it were read again: the file
+was written over then. A failed range that only other rows cover is
+**undecided**: it is listed, and fails the audit unless `--allow-undecided` is given
+([runbook](operate/runbooks.md#a-range-the-coverage-audit-lists-as-undecided)). So is
+a range whose row the engine closed without proof.
+
+Two limits remain. A new file that has every byte of the old one up to the committed
+point is read on from there. If the rows do not say when the files were made (a row of
+an earlier release, NFS), and none of them ends where the failed one does, nothing shows
+that there were two. And a spool has no digest: there only the first page, the
+object's checksum and the birth time tell. Rows written before #578 carry no fingerprint (and,
 for spools, no size): they are judged as before - files by size, spools per
 inode only - and a fingerprint is compared only with one of the same length,
 so they never split a unit. See the ledger format note in

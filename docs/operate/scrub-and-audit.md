@@ -44,6 +44,7 @@ vtopctl audit-coverage --config /etc/vtop/config.yaml --check-storage \
 | `--config` | The engine's config. Required. |
 | `--digest-dir` | Where prune digests are read from. Default: `engine.ledger_digest_dir`, else `<database file>.ledger-digests` beside a SQLite file, else `<engine.work_dir>/ledger-digests`. |
 | `--check-storage` | Also check that every committed object and manifest is present, and every object at its recorded size. |
+| `--allow-undecided` | Pass although ranges are `undecided`. They are listed and counted as without it. |
 | `--metrics-file` | Also write the result as a Prometheus text file. |
 | `--orphans-limit` | List at most this many unreferenced objects (default 200; 0 lists none). The counts and the gauge always cover all of them. |
 | `--orphans-after` | List unreferenced objects after this key: the value the previous page printed. |
@@ -53,7 +54,20 @@ spool file at one inode), committed ranges must tile. A range that failed and wa
 archived again, or a gap in a file's bytes, is lost data. Ranges above the last commit
 are pending, not holes, and overlaps are counted as duplicates. A failed range at the
 end of a file or spool is pending also when the file is gone, so the audit can pass over
-a loss ([VtopSourceReplayRefused](runbooks.md#vtopsourcereplayrefused)). A Kafka topic
+a loss ([VtopSourceReplayRefused](runbooks.md#vtopsourcereplayrefused)). Once a new file has
+the path and the inode number, it is a hole.
+
+A failed range of a file or spool is `undecided` when later rows cover it, but can be of another
+file: one that got the inode number of the deleted one and begins with the same bytes. The audit
+compares what the rows record: the first page, the page below the end, the digest of all bytes, and
+when the file was made. If they show one file, the range is archived; if they show two, it is
+judged by the rows of its own file; if they show neither, it is undecided. The unit is `part` then, and the audit
+exits non-zero with the last line `coverage audit UNDECIDED`.
+[What to do](runbooks.md#a-range-the-coverage-audit-lists-as-undecided). With
+`--allow-undecided` it passes, and says `coverage audit PASSED, 1 range undecided`. With `--json` the
+ranges are the `undecided` of a unit, which is absent when it has none.
+
+A Kafka topic
 that was deleted and recreated is a unit of its own, named with its topic id (as is any
 Kafka unit with a failed range in a hole): ranges of the old topic do not cover a gap in
 the new one, and a failed range of the old topic is a hole, also above its last commit,
@@ -83,7 +97,8 @@ lists the ids of the batches it has to ask about. In the project's test that
 took about 600 bytes a batch without `--check-storage` and about 500 with it.
 The ids in that test are 12 characters. Real ones are longer, up to 200 bytes,
 and with `--check-storage` add that length for each batch; longer file names add
-theirs.
+theirs. If some files have to be compared as above, the audit reads the ledger a second time
+and keeps about 150 bytes more for each batch of those files.
 
 `--check-storage` comes after the verdict and can take hours. It reads the
 ledger again, 500 rows at a time, and holds no statement open while it asks

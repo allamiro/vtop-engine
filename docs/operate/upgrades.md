@@ -138,6 +138,42 @@ it, and is not in the archive. [What to do](troubleshooting.md).
 - Files that an earlier release deleted this way cannot be found by the engine. Records that hold
   long runs of NUL bytes in the archive are the sign of it.
 
+### `vtopctl audit-coverage` can fail on a ledger that passed before
+
+A filesystem gives the inode number of a deleted file to the next new one, and many files
+begin with the same bytes. The audit used to take two such files for one. So it could pass
+although a range of the first file failed and was lost with it, because the rows of the
+second one covered the range. It now compares what the rows record of the bytes. That
+concerns file, whole-file and syslog spool sources, not Kafka.
+
+- **A range is `undecided`** if later batches cover it and the rows do not show that they are
+  of the same file. The unit is `part`, the last line says `coverage audit UNDECIDED`, and
+  **the command exits non-zero**. The audit does not say that such a range is lost: mostly it is
+  not. [Look for its lines in the archive](runbooks.md#a-range-the-coverage-audit-lists-as-undecided).
+- **`--allow-undecided`** makes the audit pass when nothing else is wrong. The ranges are still
+  listed, in the text, with `--json` and in the new gauge
+  `vtop_coverage_audit_undecided_ranges`, and the last line counts them: `coverage audit PASSED,
+  2 ranges undecided`. A range that is known to be lost still fails the audit.
+- **More ranges are a `hole`.** A failed range at the end of a file that was replaced or cut short
+  since is one now. It was `pending`, although nothing could read it again. The audit then fails.
+- **Expect undecided ranges once after the upgrade**, if the ledger still has failed batches of
+  files. The rows of earlier releases do not say when a file was made, and a range that was read
+  again while the engine ran has no digest in its row. The first start of v0.13.0 closes such
+  rows as before, when later batches have the range and the same pages. It now says so with a WARN for
+  each, `is taken as archived, without proof`, and the audit lists the range from then on, until
+  the row is pruned and its digest file is removed.
+
+  **Before the upgrade**, restart the old release once while its store is reachable, and let it
+  read its sources to the end. That closes the rows of what failed before, without the mark. Run
+  `vtopctl audit-coverage` of the old release and keep its output. If you check the archive with a
+  scheduled audit, add `--allow-undecided` to it after the upgrade only when you have looked at what
+  it lists.
+
+New rows have what is needed to tell: on the usual local filesystems (ext4, XFS, Btrfs) the
+ledger records when each file was made (`born` in the row's marker). It is not in a manifest or a
+log line. An older release ignores it, so a downgrade needs no step. NFS and some FUSE
+mounts give no such time. There the digests alone decide, and more ranges can stay undecided.
+
 ### Check the S3 permissions before you stop the old release
 
 This is not a change of v0.13.0. The documentation of earlier releases left

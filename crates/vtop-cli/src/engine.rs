@@ -100,6 +100,11 @@ const MAX_PARTITION_SEARCHES: u32 = 5;
 /// at INFO (`file_pass_bounded`) so the next scale run can. A constant for
 /// now, with no config key; the pass also stops at the in-flight byte budget
 /// (review of #1046, S4).
+///
+/// It bounds the digests of these files as well. The file source keeps one, of
+/// 72 bytes, for each read of a file that is not committed yet, 256 at most: at
+/// this many files with as many reads under way each that is 72 MiB, and twice
+/// that with the room a growing list has. A file has one or two in practice.
 const MAX_FILE_SOURCES_PER_PASS: usize = 4_096;
 
 /// How many sources that cannot be read one pass names at WARN; one line more

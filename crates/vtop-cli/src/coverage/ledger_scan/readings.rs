@@ -235,10 +235,10 @@ pub(super) fn tell_apart(rows: &[RowRange], evidence: Option<&HashMap<u64, Evide
                 // An earlier reading of this file, too short to show that it is
                 // not of the content before, was taken for it.
                 if born.is_some() && differs.born != born {
-                    for before in 0..at {
+                    for (before, earlier) in rows[..at].iter().enumerate() {
                         let evidence = evidence_of(before);
                         if placed[before].0 == newest && evidence.and_then(Evidence::born) == born {
-                            contents[content].take(&rows[before], evidence);
+                            contents[content].take(earlier, evidence);
                             let next = parts.len();
                             let part = parts.entry((reading_of[before], content));
                             placed[before] = (content, *part.or_insert(next));
