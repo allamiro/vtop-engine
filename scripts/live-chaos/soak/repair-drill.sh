@@ -102,11 +102,11 @@ start_meta_node 2 1 3 > /dev/null
 start_meta_node 3 1 2 > /dev/null
 meta_admin 1 init --members 1,2,3 > /dev/null
 META_LEADER="$(wait_meta_leader 1 2 3)"
-meta_admin "$META_LEADER" create-topic \
+meta_admin_leader "$META_LEADER" create-topic \
   --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null \
   || fail "could not create the topic in metadata"
 for node in "$LEADER_UUID" "$FOLLOWER1_UUID" "$FOLLOWER2_UUID"; do
-  meta_admin "$META_LEADER" register-node \
+  meta_admin_leader "$META_LEADER" register-node \
     --node-uuid "$node" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null \
     || fail "could not register data node $node"
 done
@@ -205,7 +205,7 @@ repair_from() {
     --from "$1" \
     --into "$NEW_DIR" \
     --fencing-epoch "$2" --seal-tail \
-    --meta-config "$(emit_admin_config "$META_LEADER")" --topic "$TOPIC_UUID" > "$WORKDIR/logs/$3" 2>&1
+    --meta-config "$(emit_leader_admin_config "$META_LEADER")" --topic "$TOPIC_UUID" > "$WORKDIR/logs/$3" 2>&1
 }
 # What an operator can get wrong: a follower, and the leader's epoch before
 # this one. Metadata says so before the leader is asked for anything.

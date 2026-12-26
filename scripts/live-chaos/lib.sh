@@ -452,8 +452,21 @@ emit_meta_config() {
 }
 
 # emit_admin_config <node-id> — client config for vtopctl meta, operator cert
+# that asks this node and no other. For what one node says of itself, and for a
+# scenario that wants a certain node to refuse.
 emit_admin_config() {
   emit_admin_config_as "$1" admin
+}
+
+# emit_leader_admin_config <node-id> — the same, asking <node-id> first and
+# following the metadata leader to any of the voters 1 to 3.
+emit_leader_admin_config() {
+  local id="$1" cfg="$WORKDIR/admin-leader-from-$1.yaml"
+  {
+    cat "$(emit_admin_config "$id")"
+    emit_voter_list "peers"
+  } | install_config "$cfg"
+  echo "$cfg"
 }
 
 # emit_admin_config_as <node-id> <cert-basename> — speak to the admin endpoint
@@ -594,17 +607,20 @@ emit_lease_yaml() {
   echo "  lease_duration_ms: $LEASE_DURATION_MS"
   echo "  renew_interval_ms: $LEASE_RENEW_MS"
   echo "  poll_interval_ms: $LEASE_POLL_MS"
-  # CHAOS_LEASE_ADMIN_PEERS=1 names all three metadata nodes, so the lease
-  # agent follows a redirect when the one it asks first is not the leader
-  # (#292). A run that kills or partitions the metadata leader needs it (the
-  # cluster soak, #727); scenario 23 spells the same list itself.
-  if [[ "${CHAOS_LEASE_ADMIN_PEERS:-0}" == "1" ]]; then
-    local m
-    echo "  admin_peers:"
-    for m in 1 2 3; do
-      echo "    - { node_id: $m, endpoint: \"$(meta_host "$m"):$(meta_admin_port "$m")\" }"
-    done
-  fi
+  # All three voters, in every scenario: a metadata election can come at any
+  # time on a loaded host, also where nothing touches the metadata plane, and a
+  # node that knows one voter only is without metadata once another one leads.
+  emit_voter_list "  admin_peers"
+}
+
+# emit_voter_list <key> — the metadata voters 1 to 3 under <key>, which is what
+# a client follows a redirect with (#292).
+emit_voter_list() {
+  local m
+  echo "$1:"
+  for m in 1 2 3; do
+    echo "    - { node_id: $m, endpoint: \"$(meta_host "$m"):$(meta_admin_port "$m")\" }"
+  done
 }
 
 # emit_follower_config <n: 0|1|2|3> [data_dir] [fencing_epoch] [watch-meta-id]
@@ -958,7 +974,9 @@ print(','.join(str(r['lag_records']) for r in d['replicas']))
 # the range lease through the linearizable read.
 #
 # More than one id, comma separated, asks each in turn and takes the first
-# answer (#751). Only the metadata leader answers the linearizable read, and in
+# answer (#751), and after them the voters 1 to 3 that were not named: the
+# leader can be another one by now. Only the metadata leader answers the
+# linearizable read, and in
 # the co-located shape the process a scenario kills may BE the metadata leader:
 # a reader pinned to its id would ask a corpse until the deadline. The callers
 # that kill a co-located node pass the survivors (lease_readers_without).
@@ -966,6 +984,9 @@ lease_field() { # <meta-id[,meta-id...]> <python expression over `d`>
   local ids="$1" expr="$2" id value
   local -a readers
   IFS=',' read -ra readers <<< "$ids"
+  for id in 1 2 3; do
+    [[ ",$ids," == *",$id,"* ]] || readers+=("$id")
+  done
   for id in "${readers[@]}"; do
     if value="$(lease_field_from "$id" "$expr")"; then
       printf '%s\n' "$value"
@@ -977,7 +998,7 @@ lease_field() { # <meta-id[,meta-id...]> <python expression over `d`>
 
 lease_field_from() { # <meta-id> <python expression over `d`>
   local id="$1" expr="$2"
-  "$VTOPCTL" --json meta range-lease --config "$(emit_admin_config "$id")" \
+  timeout --kill-after=1 10 "$VTOPCTL" --json meta range-lease --config "$(emit_admin_config "$id")" \
     --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" 2>/dev/null \
     | python3 -c "
 import json,sys
@@ -2094,6 +2115,7 @@ kafka_distribution() { # <copy-dir> <tool...>
 # Kafka high watermark; -1 while the plane knows no such group. One attempt per
 # id, each bounded (the admin transport has no deadline of its own), the first
 # that answers taken; non-zero when none did, so the caller polls.
+# Each attempt goes on to the voter that leads, like the set-up commands.
 group_cursor_offset() { # <group> <meta-id[,meta-id...]>
   local group="$1" ids="$2" id out="$WORKDIR/group-cursor-$1.$BASHPID.json"
   local -a readers
@@ -2101,7 +2123,7 @@ group_cursor_offset() { # <group> <meta-id[,meta-id...]>
   for id in "${readers[@]}"; do
     timeout --kill-after=1 10 "$VTOPCTL" --json meta group-cursor --group-name "$group" \
       --cluster-id "$CLUSTER_ID" --topic-uuid "$TOPIC_UUID" --range-uuid "$RANGE_ID" \
-      --config "$(emit_admin_config "$id")" > "$out" 2> /dev/null || continue
+      --config "$(emit_leader_admin_config "$id")" > "$out" 2> /dev/null || continue
     python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -2134,7 +2156,7 @@ candidate_log() {
 # lease_readers_without <n: 1|2|3> — the metadata ids to read the lease from
 # once candidate <n>'s process is gone, comma separated for lease_field. In
 # the split shape the metadata plane is untouched by a candidate's death, so
-# it is the metadata leader; co-located, the dead process took its voter with
+# the first one asked is the metadata leader; co-located, the dead process took its voter with
 # it, perhaps the leader, so it is the two survivors (the leader among them
 # answers, after an election if it was the one killed).
 lease_readers_without() {
@@ -2183,7 +2205,7 @@ emit_colocated_candidate_config() {
     [[ "$m" == "$n" ]] || peers+=("$m")
   done
   emit_meta_config "$n" "${peers[@]}" > /dev/null
-  data_cfg="$(CHAOS_LEASE_ADMIN_PEERS=1 emit_candidate_config "$n" "$n")"
+  data_cfg="$(emit_candidate_config "$n" "$n")"
   {
     echo "meta:"
     sed -e '/^observability:/d' -e 's/^/  /' "$WORKDIR/meta-$n.yaml"
@@ -2249,12 +2271,12 @@ bring_up_kafka_candidates() {
   meta_admin 1 init --members 1,2,3 > /dev/null
   META_LEADER_ID="$(wait_meta_leader 1 2 3)"
   log "meta leader elected: node $META_LEADER_ID"
-  meta_admin "$META_LEADER_ID" create-topic \
+  meta_admin_leader "$META_LEADER_ID" create-topic \
     --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null \
     || fail "could not create the topic in metadata"
   # The lease is granted only to a REGISTERED node (scenario 14's lesson).
   for node in "$LEADER_UUID" "$FOLLOWER1_UUID" "$FOLLOWER2_UUID"; do
-    meta_admin "$META_LEADER_ID" register-node \
+    meta_admin_leader "$META_LEADER_ID" register-node \
       --node-uuid "$node" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null \
       || fail "could not register data node $node"
   done
@@ -2577,6 +2599,15 @@ meta_admin() { # <node-id> <subcommand + args...>
   "$VTOPCTL" --json meta "$@" --config "$(emit_admin_config "$id")"
 }
 
+# meta_admin_leader <node-id> <subcommand + args...> — the same for a step that
+# any metadata leader may serve: <node-id> is asked first, and the command goes
+# on to the node that leads by then. `vtopctl` may send a proposal to a second
+# voter; the state machine applies it once.
+meta_admin_leader() {
+  local id="$1"; shift
+  "$VTOPCTL" --json meta "$@" --config "$(emit_leader_admin_config "$id")"
+}
+
 # meta_admin_as <node-id> <cert-basename> <subcommand + args...>
 #
 # Same call, different certificate. Used to prove #238 refuses a data-node
@@ -2646,7 +2677,7 @@ meta_admin_membership() { # <node-id> <subcommand + args...>
 # endpoint that accepts the connection and then stalls would hold a one-shot
 # attempt — and with it this whole read — past the deadline the helper
 # advertises. `timeout` cannot spawn a shell function, so the bound wraps
-# meta_admin's body inlined, kept identical deliberately.
+# meta_admin_leader's body inlined, kept identical deliberately.
 meta_admin_read() {
   local out="$1" id="$2"; shift 2
   local deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS)) attempts=0 remaining code
@@ -2660,7 +2691,7 @@ meta_admin_read() {
     # would still be waited on indefinitely — the exact stall this bound
     # exists to rule out.
     timeout --kill-after=1 "$remaining" \
-      "$VTOPCTL" --json meta "$@" --config "$(emit_admin_config "$id")" \
+      "$VTOPCTL" --json meta "$@" --config "$(emit_leader_admin_config "$id")" \
       > "$out" 2> "$out.stderr" || code=$?
     [[ $code -eq 0 ]] && return 0
     if [[ $SECONDS -ge $deadline ]]; then

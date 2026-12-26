@@ -49,11 +49,11 @@ log "3-node group up under admin authorization, leader=$LEADER_ID"
 # The wrapper retries exactly that refusal and nothing else (#404).
 meta_admin_membership "$LEADER_ID" add-learner --node-id 4 > /dev/null \
   || fail "the operator certificate must retain membership changes"
-meta_admin "$LEADER_ID" create-topic \
+meta_admin_leader "$LEADER_ID" create-topic \
   --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null \
   || fail "the operator certificate must retain topic creation"
 for node in "$LEADER_UUID" "$FOLLOWER1_UUID" "$FOLLOWER2_UUID"; do
-  meta_admin "$LEADER_ID" register-node \
+  meta_admin_leader "$LEADER_ID" register-node \
     --node-uuid "$node" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null \
     || fail "the operator certificate must retain node registration ($node)"
 done

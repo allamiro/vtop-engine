@@ -358,7 +358,6 @@ PROFILE_ARG="${1:-}"
 RUN_DIR="${2:-}"
 [[ -n "$PROFILE_ARG" && -n "$RUN_DIR" ]] || { echo "usage: $0 PROFILE RUN_DIR" >&2; exit 2; }
 export CHAOS_WORKDIR="$RUN_DIR/work"
-export CHAOS_LEASE_ADMIN_PEERS=1
 export CHAOS_SEGMENT_FORMAT=v2
 # A restart recovers a log that has run for days, and a debug build is slow at
 # it: the ready marker gets longer than a scenario's 20 s.
@@ -982,13 +981,13 @@ META_LEADER="$(wait_meta_leader 1 2 3 2>> "$ADMIN_LOG")"
 # release's tag, or this checkout) and recorded it in binaries.json.
 FEATURE_LEVEL="${CHAOS_SOAK_FEATURE_LEVEL:-$(feature_level_of "")}"
 [[ -n "$FEATURE_LEVEL" ]] || fail "could not read this build's SUPPORTED_FEATURE_LEVEL"
-meta_admin "$META_LEADER" enable-features --level "$FEATURE_LEVEL" > /dev/null 2>> "$ADMIN_LOG" \
+meta_admin_leader "$META_LEADER" enable-features --level "$FEATURE_LEVEL" > /dev/null 2>> "$ADMIN_LOG" \
   || fail "could not raise the metadata feature level to $FEATURE_LEVEL (see $ADMIN_LOG)"
-meta_admin "$META_LEADER" create-topic \
+meta_admin_leader "$META_LEADER" create-topic \
   --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null 2>> "$ADMIN_LOG" \
   || fail "could not create the topic in metadata (see $ADMIN_LOG)"
 for node in "$LEADER_UUID" "$FOLLOWER1_UUID" "$FOLLOWER2_UUID"; do
-  meta_admin "$META_LEADER" register-node \
+  meta_admin_leader "$META_LEADER" register-node \
     --node-uuid "$node" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null 2>> "$ADMIN_LOG" \
     || fail "could not register data node $node (see $ADMIN_LOG)"
 done

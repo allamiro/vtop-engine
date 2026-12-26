@@ -48,8 +48,6 @@
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
 export CHAOS_SEGMENT_FORMAT=v1
-# The candidates follow a metadata election instead of losing sight of it.
-export CHAOS_LEASE_ADMIN_PEERS=1
 
 require_binaries
 init_workdir
@@ -151,11 +149,11 @@ M3=$(start_meta_node 3 1 2)
 log "meta nodes up: $M1 $M2 $M3"
 meta_admin 1 init --members 1,2,3 > /dev/null
 LEADER_ID="$(wait_meta_leader 1 2 3)"
-meta_admin "$LEADER_ID" create-topic \
+meta_admin_leader "$LEADER_ID" create-topic \
   --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null \
   || fail "could not create the topic in metadata"
 for node in "$LEADER_UUID" "$FOLLOWER1_UUID" "$FOLLOWER2_UUID"; do
-  meta_admin "$LEADER_ID" register-node \
+  meta_admin_leader "$LEADER_ID" register-node \
     --node-uuid "$node" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null \
     || fail "could not register data node $node"
 done

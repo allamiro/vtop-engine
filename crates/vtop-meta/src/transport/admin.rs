@@ -1208,6 +1208,10 @@ pub struct AdminClient {
     /// Whether the first candidate, the configured endpoint, itself said that
     /// it does not lead.
     first_redirected: std::sync::atomic::AtomicBool,
+    /// The metadata leader as the last request was told of it, when no
+    /// candidate is that node: then no request is served before another voter
+    /// leads or the entry is added.
+    leader_without_address: Mutex<Option<MetaNodeId>>,
     /// Where each candidate is now, and whether that is still believed.
     ///
     /// Index-aligned with `candidates`, and it is where a refreshed address
@@ -1605,6 +1609,7 @@ impl AdminClient {
             candidates,
             redirects: std::sync::atomic::AtomicUsize::new(0),
             first_redirected: std::sync::atomic::AtomicBool::new(false),
+            leader_without_address: Mutex::new(None),
             resolutions: Mutex::new(resolutions),
             #[cfg(test)]
             answers: None,
@@ -2338,6 +2343,9 @@ impl AdminClient {
         let mut walk = Walk::over(self.candidates.len());
         let mut asked: Vec<Asked<'_>> = Vec::new();
         let mut failure = Failure::default();
+        self.note_leader_without_address(None);
+        // Who named which leader in this request.
+        let mut named_leaders = Vec::new();
         let mut next = Some(current);
         // Who refused a proposal: then no further voter gets it, and only
         // those that already have it are waited for.
@@ -2464,6 +2472,7 @@ impl AdminClient {
                 // may be asked; otherwise go on to the next one that may, so a
                 // bouncing pair cannot trap the walk.
                 let named = hint.leader.and_then(|leader| self.index_of(leader));
+                named_leaders.extend(hint.leader.map(|leader| (index, leader)));
                 walk.note_redirect(index, named, &asked);
                 next = self.next_to_ask(&walk, &asked, current, named);
                 if index == 0 {
@@ -2566,14 +2575,18 @@ impl AdminClient {
                 voters::random(),
             );
         }
-        failure.0.map_or_else(
+        let result = failure.0.map_or_else(
             || {
                 Err(TransportError::Protocol(
                     "no metadata endpoint could be reached".to_owned(),
                 ))
             },
             |(_, result)| result,
-        )
+        );
+        if matches!(result, Err(TransportError::NotLeader { .. })) {
+            self.note_leader_without_address(self.without_address(&named_leaders));
+        }
+        result
     }
 
     /// Wait until a request may go out: at once, unless no candidate could
@@ -2735,6 +2748,54 @@ impl AdminClient {
     pub fn configured_endpoint_redirected(&self) -> bool {
         self.first_redirected
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The leader the last request was pointed to, if nobody served it and no
+    /// candidate is that node.
+    pub fn leader_without_address(&self) -> Option<MetaNodeId> {
+        *self
+            .leader_without_address
+            .lock()
+            .expect("leader without address")
+    }
+
+    fn note_leader_without_address(&self, leader: Option<MetaNodeId>) {
+        *self
+            .leader_without_address
+            .lock()
+            .expect("leader without address") = leader;
+    }
+
+    /// The leader that has no address here, after the redirects in `named`: who
+    /// named which node, in their order.
+    ///
+    /// The last one named counts. If the configured endpoint can be that node,
+    /// the one named before it does: it may be the endpoint itself that named
+    /// another leader.
+    fn without_address(&self, named: &[(usize, MetaNodeId)]) -> Option<MetaNodeId> {
+        for (_, leader) in named.iter().rev() {
+            if self.index_of(*leader).is_some() {
+                return None;
+            }
+            if self.is_no_candidate(*leader, named) {
+                return Some(*leader);
+            }
+        }
+        None
+    }
+
+    /// Whether no candidate can be `leader`, which none has as its id.
+    ///
+    /// The configured endpoint has no node id, so it can be the one that was
+    /// named. It is not if it named that leader itself in this request, or if
+    /// it is listed a second time with its id.
+    fn is_no_candidate(&self, leader: MetaNodeId, named: &[(usize, MetaNodeId)]) -> bool {
+        (0..self.candidates.len()).all(|entry| {
+            let same = |other: usize| entry == other || self.seems_the_same_voter(entry, other);
+            let named_it = named.iter().any(|(by, node)| *node == leader && same(*by));
+            let has_an_id = |other: usize| self.candidates[other].node_id.is_some() && same(other);
+            named_it || (0..self.candidates.len()).any(has_an_id)
+        })
     }
 
     fn index_of(&self, leader: MetaNodeId) -> Option<usize> {
@@ -4570,6 +4631,76 @@ mod tests {
 
         follower_task.abort();
         leader_task.abort();
+    }
+
+    /// A leader that no candidate is gets reported, and one that the configured
+    /// endpoint can be is not: that entry has no node id.
+    #[tokio::test]
+    async fn a_leader_that_no_candidate_is_gets_reported() {
+        let pki = SharedPki::new();
+        let names = |leader| {
+            Arc::new(NotLeaderHandler {
+                leader: Some(MetaNodeId(leader)),
+                asked: AtomicUsize::new(0),
+            })
+        };
+        let (names_3, names_3_task) = live_handler(&pki, names(3)).await;
+        let (also_names_3, also_names_3_task) = live_handler(&pki, names(3)).await;
+        let (names_1, names_1_task) = live_handler(&pki, names(1)).await;
+        let closed = {
+            let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            taken.local_addr().unwrap()
+        };
+        let entry = |node_id: Option<u64>, endpoint| AdminCandidate {
+            node_id: node_id.map(MetaNodeId),
+            endpoint,
+            host: None,
+            server_name: "localhost".to_owned(),
+            plaintext: false,
+        };
+        let client =
+            |entries| AdminClient::with_candidates(pki.client_material(), entries).unwrap();
+        let reported = |entries| {
+            let client = client(entries);
+            async move {
+                assert_eq!(client.leader_without_address(), None);
+                client.status().await.expect_err("nobody leads");
+                client.leader_without_address()
+            }
+        };
+
+        let only = vec![entry(None, names_3)];
+        assert_eq!(reported(only).await, Some(MetaNodeId(3)));
+        let listed = vec![entry(None, names_3), entry(Some(3), closed)];
+        assert_eq!(reported(listed).await, None, "it has an address");
+        let may_be_the_first = vec![entry(None, closed), entry(Some(2), names_1)];
+        assert_eq!(reported(may_be_the_first).await, None);
+        let first_is_known = vec![
+            entry(None, closed),
+            entry(Some(1), closed),
+            entry(Some(2), names_3),
+        ];
+        assert_eq!(reported(first_is_known).await, Some(MetaNodeId(3)));
+        // The first one said itself that node 3 leads, so it is not node 3.
+        let both_name_it = vec![entry(None, names_3), entry(Some(2), also_names_3)];
+        assert_eq!(reported(both_name_it).await, Some(MetaNodeId(3)));
+        // The first one can be node 1, and then it is node 3 that leads.
+        let two_leaders = vec![entry(None, names_3), entry(Some(2), names_1)];
+        assert_eq!(reported(two_leaders).await, Some(MetaNodeId(3)));
+        // The request ends in "not the leader", also with a voter that is down.
+        let one_is_down = vec![entry(None, names_3), entry(Some(2), closed)];
+        assert_eq!(reported(one_is_down).await, Some(MetaNodeId(3)));
+
+        // Only what the last request was told counts.
+        let client = client(vec![entry(None, names_3)]);
+        client.status().await.expect_err("it does not lead");
+        assert_eq!(client.leader_without_address(), Some(MetaNodeId(3)));
+        names_3_task.abort();
+        let _ = names_3_task.await;
+        client.status().await.expect_err("nobody is there");
+        assert_eq!(client.leader_without_address(), None);
+        names_1_task.abort();
+        also_names_3_task.abort();
     }
 
     /// Two followers naming each other must not trap the walk before the real
