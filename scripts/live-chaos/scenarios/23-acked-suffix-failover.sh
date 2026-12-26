@@ -59,43 +59,6 @@
 # [BATCH, SUFFIX_MAX].
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
-# METADATA LEADERSHIP MAY MOVE, so everything here follows it. This scenario
-# keeps a loaded host busy (three data nodes, a producer, two kills and a
-# freeze), and two early runs (seeds 604 and 609) saw the metadata leader
-# change mid-scenario. With the library's single `admin_endpoint`, every lease
-# agent then asked the former leader forever ("not the metadata leader; it
-# named node 2") and no candidate could take the range: a harness limit, not
-# the protocol under test. Scenario-local overrides, so the other scenarios'
-# configs stay exactly as they are:
-#   * candidates get `lease.admin_peers` for all three metadata nodes, which
-#     is how a lease agent follows a redirect (#292);
-#   * lease reads try the named node first, then the other two.
-emit_lease_yaml() {
-  local id="$1" cert="${2:-data-1}" m
-  echo "lease:"
-  echo "  admin_endpoint: \"$(meta_host "$id"):$(meta_admin_port "$id")\""
-  echo "  server_name: \"localhost\""
-  echo "  topic_uuid: $TOPIC_UUID"
-  echo "  tls: { ca: $CERTS/ca.pem, cert: $CERTS/$cert.pem, key: $CERTS/$cert-key.pem }"
-  echo "  lease_duration_ms: $LEASE_DURATION_MS"
-  echo "  renew_interval_ms: $LEASE_RENEW_MS"
-  echo "  poll_interval_ms: $LEASE_POLL_MS"
-  echo "  admin_peers:"
-  for m in 1 2 3; do
-    echo "    - { node_id: $m, endpoint: \"$(meta_host "$m"):$(meta_admin_port "$m")\" }"
-  done
-}
-eval "lib_$(declare -f lease_field)"
-lease_field() { # <meta-id> <python expression over `d`>
-  local id="$1" expr="$2" m tried=" "
-  for m in "$id" 1 2 3; do
-    [[ "$tried" == *" $m "* ]] && continue
-    tried+="$m "
-    lib_lease_field "$m" "$expr" && return 0
-  done
-  return 1
-}
-
 # v2: every promotion appends a boundary marker, as in scenario 14.
 export CHAOS_SEGMENT_FORMAT=v2
 
@@ -123,11 +86,11 @@ M3=$(start_meta_node 3 1 2)
 log "meta nodes up: $M1 $M2 $M3"
 meta_admin 1 init --members 1,2,3 > /dev/null
 LEADER_ID="$(wait_meta_leader 1 2 3)"
-meta_admin "$LEADER_ID" create-topic \
+meta_admin_leader "$LEADER_ID" create-topic \
   --name "$TOPIC" --topic-uuid "$TOPIC_UUID" --root-range-uuid "$RANGE_ID" > /dev/null \
   || fail "could not create the topic in metadata"
 for node in "$LEADER_UUID" "$FOLLOWER1_UUID" "$FOLLOWER2_UUID"; do
-  meta_admin "$LEADER_ID" register-node \
+  meta_admin_leader "$LEADER_ID" register-node \
     --node-uuid "$node" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null \
     || fail "could not register data node $node"
 done

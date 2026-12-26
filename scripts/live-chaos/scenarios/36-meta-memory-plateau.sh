@@ -83,7 +83,7 @@ emit_leased_standalone_config() { # <n> <meta-id>
     fi
     echo "principal_id: $PRINCIPAL_ID"
     echo "observability: { listen: \"$(data_metrics_addr "$n")\" }"
-    CHAOS_LEASE_ADMIN_PEERS=1 TOPIC_UUID="$topic_uuid" emit_lease_yaml "$id" "$cert"
+    TOPIC_UUID="$topic_uuid" emit_lease_yaml "$id" "$cert"
   } | install_config "$cfg"
   echo "$cfg"
 }
@@ -96,10 +96,10 @@ meta_admin 1 init --members 1,2,3 > /dev/null
 LEADER_ID="$(wait_meta_leader 1 2 3)"
 for n in 0 1 2 3; do
   read -r uuid _ topic_uuid range_id _ _ <<<"$(range_field "$n")"
-  meta_admin "$LEADER_ID" create-topic --name "$TOPIC-$n" \
+  meta_admin_leader "$LEADER_ID" create-topic --name "$TOPIC-$n" \
     --topic-uuid "$topic_uuid" --root-range-uuid "$range_id" > /dev/null \
     || fail "could not create topic $n in metadata"
-  meta_admin "$LEADER_ID" register-node \
+  meta_admin_leader "$LEADER_ID" register-node \
     --node-uuid "$uuid" --addr "$REGISTER_HOST_PREFIX.1:$REGISTER_PORT" > /dev/null \
     || fail "could not register data node $n"
 done
