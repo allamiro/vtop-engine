@@ -1,0 +1,233 @@
+[
+{
+  "what": "file source, a range of a growing file",
+  "engine": "edge-1",
+  "tenant": "acme",
+  "source_name": "/var/log/app/app.log",
+  "format": "jsonl",
+  "compression": "zstd",
+  "partition_time": "2026-12-10T09:46:08Z",
+  "bucket": "telemetry-data",
+  "prefix": "archive",
+  "path_template": "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/",
+  "marker": {
+    "source_type": "file",
+    "path": "/var/log/app/app.log",
+    "inode": 4242,
+    "start_byte": 100,
+    "end_byte": 4196,
+    "file_size": 4196,
+    "mtime": "2026-12-10T09:46:08+00:00"
+  },
+  "object_sha256": "3b9c358f36f0a31b6ad3e14f309c7cf198ac9246e8316f9ce543d5b19ac02b80",
+  "batch_id": "vtop-20261210T094608Z-_var_log_app_app_log-b100-4196-d70931e7",
+  "keys": {
+    "resolved_prefix": "tenant=acme/source=_var_log_app_app.log/format=jsonl/year=2026/month=12/day=10/hour=09",
+    "object": "s3://telemetry-data/archive/tenant=acme/source=_var_log_app_app.log/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-edge-1-_var_log_app_app_log-b100-4196-i4242-3b9c358f36f0a31b6ad3e14f309c7cf1.jsonl.zst",
+    "manifest": "s3://telemetry-data/archive/tenant=acme/source=_var_log_app_app.log/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-_var_log_app_app_log-b100-4196-d70931e7.manifest.json",
+    "receipt": "s3://telemetry-data/archive/tenant=acme/source=_var_log_app_app.log/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-_var_log_app_app_log-b100-4196-d70931e7.receipt.json"
+  }
+},
+{
+  "what": "file source, a whole file",
+  "engine": "edge-1",
+  "tenant": "acme",
+  "source_name": "/var/spool/export/daily.json",
+  "format": "json",
+  "compression": "gzip",
+  "partition_time": "2026-12-10T09:46:08Z",
+  "bucket": "telemetry-data",
+  "prefix": "archive",
+  "path_template": "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/",
+  "marker": {
+    "source_type": "file",
+    "path": "/var/spool/export/daily.json",
+    "inode": 77,
+    "start_byte": 0,
+    "end_byte": 2048,
+    "file_size": 2048,
+    "mtime": "2026-12-10T09:46:08+00:00"
+  },
+  "object_sha256": "5d5766cf2d78701614200418ee1450690d9af12c84d52545e4802f001ad53099",
+  "batch_id": "vtop-20261210T094608Z-_var_spool_export_daily_json-b0-2048-0a1b2c3d",
+  "keys": {
+    "resolved_prefix": "tenant=acme/source=_var_spool_export_daily.json/format=json/year=2026/month=12/day=10/hour=09",
+    "object": "s3://telemetry-data/archive/tenant=acme/source=_var_spool_export_daily.json/format=json/year=2026/month=12/day=10/hour=09/vtop-edge-1-_var_spool_export_daily_json-b0-2048-i77-5d5766cf2d78701614200418ee145069.json.gz",
+    "manifest": "s3://telemetry-data/archive/tenant=acme/source=_var_spool_export_daily.json/format=json/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-_var_spool_export_daily_json-b0-2048-0a1b2c3d.manifest.json",
+    "receipt": "s3://telemetry-data/archive/tenant=acme/source=_var_spool_export_daily.json/format=json/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-_var_spool_export_daily_json-b0-2048-0a1b2c3d.receipt.json"
+  }
+},
+{
+  "what": "file source, no inode known",
+  "engine": "edge-1",
+  "tenant": "a/../b",
+  "source_name": "C:\\logs\\app..log",
+  "format": "raw",
+  "compression": "none",
+  "partition_time": "2026-12-10T09:46:08Z",
+  "bucket": "telemetry-data",
+  "prefix": "",
+  "path_template": "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/",
+  "marker": {
+    "source_type": "file",
+    "path": "C:\\logs\\app..log",
+    "inode": null,
+    "start_byte": 0,
+    "end_byte": 39,
+    "file_size": 39,
+    "mtime": "2026-12-10T09:46:08+00:00"
+  },
+  "object_sha256": "03479e02c2817fd5a48dbbf35c57332b4c2cb046397c1202ca039bb851818d97",
+  "batch_id": "vtop-20261210T094608Z-C__logs_app__log-b0-39-11223344",
+  "keys": {
+    "resolved_prefix": "tenant=a___b/source=C__logs_app_log/format=raw/year=2026/month=12/day=10/hour=09",
+    "object": "s3://telemetry-data/tenant=a___b/source=C__logs_app_log/format=raw/year=2026/month=12/day=10/hour=09/vtop-edge-1-C__logs_app__log-b0-39-03479e02c2817fd5a48dbbf35c57332b.raw",
+    "manifest": "s3://telemetry-data/tenant=a___b/source=C__logs_app_log/format=raw/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-C__logs_app__log-b0-39-11223344.manifest.json",
+    "receipt": "s3://telemetry-data/tenant=a___b/source=C__logs_app_log/format=raw/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-C__logs_app__log-b0-39-11223344.receipt.json"
+  }
+},
+{
+  "what": "syslog_spool source",
+  "engine": "edge-1",
+  "tenant": "acme",
+  "source_name": "edge-1.spool",
+  "format": "syslog",
+  "compression": "zstd",
+  "partition_time": "2026-12-10T09:46:08Z",
+  "bucket": "telemetry-data",
+  "prefix": "archive",
+  "path_template": "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/",
+  "marker": {
+    "source_type": "syslog_spool",
+    "spool_id": "edge-1",
+    "path": "/var/spool/vtop/edge-1.spool",
+    "inode": 5151,
+    "start_byte": 0,
+    "end_byte": 2048,
+    "received_time_start": "2026-12-10T09:00:00+00:00",
+    "received_time_end": "2026-12-10T09:46:00+00:00"
+  },
+  "object_sha256": "627c012b20c46af50a2a1164318d3eff7582317b0eb842ec8f7896796147db80",
+  "batch_id": "vtop-20261210T094608Z-edge-1_spool-b0-2048-55667788",
+  "keys": {
+    "resolved_prefix": "tenant=acme/source=edge-1.spool/format=syslog/year=2026/month=12/day=10/hour=09",
+    "object": "s3://telemetry-data/archive/tenant=acme/source=edge-1.spool/format=syslog/year=2026/month=12/day=10/hour=09/vtop-edge-1-edge-1_spool-b0-2048-i5151-627c012b20c46af50a2a1164318d3eff.syslog.zst",
+    "manifest": "s3://telemetry-data/archive/tenant=acme/source=edge-1.spool/format=syslog/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-edge-1_spool-b0-2048-55667788.manifest.json",
+    "receipt": "s3://telemetry-data/archive/tenant=acme/source=edge-1.spool/format=syslog/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-edge-1_spool-b0-2048-55667788.receipt.json"
+  }
+},
+{
+  "what": "kafka source: the name carries no engine",
+  "engine": "edge-1",
+  "tenant": "acme",
+  "source_name": "app.events",
+  "format": "cef",
+  "compression": "gzip",
+  "partition_time": "2026-12-10T09:46:08Z",
+  "bucket": "telemetry-data",
+  "prefix": "archive",
+  "path_template": "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/",
+  "marker": {
+    "source_type": "kafka",
+    "topic": "app.events",
+    "partition": 3,
+    "start_offset": 1000,
+    "end_offset": 1999,
+    "consumer_group": "vtop-archive"
+  },
+  "object_sha256": "cbbf241eebedba6fd5e657b3c560fc9dd63c0d3e0de6f816be60e86157ec872c",
+  "batch_id": "vtop-20261210T094608Z-app_events-p3-1000-1999-99aabbcc",
+  "keys": {
+    "resolved_prefix": "tenant=acme/source=app.events/format=cef/year=2026/month=12/day=10/hour=09",
+    "object": "s3://telemetry-data/archive/tenant=acme/source=app.events/format=cef/year=2026/month=12/day=10/hour=09/vtop-app_events-p3-1000-1999-cbbf241eebedba6fd5e657b3c560fc9d.cef.gz",
+    "manifest": "s3://telemetry-data/archive/tenant=acme/source=app.events/format=cef/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-app_events-p3-1000-1999-99aabbcc.manifest.json",
+    "receipt": "s3://telemetry-data/archive/tenant=acme/source=app.events/format=cef/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-app_events-p3-1000-1999-99aabbcc.receipt.json"
+  }
+},
+{
+  "what": "a source path too long for a file name: its token and its partition component are shortened",
+  "engine": "edge-1",
+  "tenant": "acme",
+  "source_name": "/data/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/app.log",
+  "format": "jsonl",
+  "compression": "zstd",
+  "partition_time": "2026-12-10T09:46:08Z",
+  "bucket": "telemetry-data",
+  "prefix": "archive",
+  "path_template": "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/",
+  "marker": {
+    "source_type": "file",
+    "path": "/data/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/app.log",
+    "inode": 4242,
+    "start_byte": 0,
+    "end_byte": 10,
+    "file_size": 10,
+    "mtime": "2026-12-10T09:46:08+00:00"
+  },
+  "object_sha256": "fc66f021c67d064c1490a12b5a4d4d2f5167ca692a16ca12f1f3a4cda29a6fa9",
+  "batch_id": "vtop-20261210T094608Z-x-b0-10-deadbeef",
+  "keys": {
+    "resolved_prefix": "tenant=acme/source=_data_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-re-febf438cb0950508/format=jsonl/year=2026/month=12/day=10/hour=09",
+    "object": "s3://telemetry-data/archive/tenant=acme/source=_data_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-re-febf438cb0950508/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-edge-1--region-eu-west_collector-region-eu-west_app_log-93088625c22b63a4-b0-10-i4242-fc66f021c67d064c1490a12b5a4d4d2f.jsonl.zst",
+    "manifest": "s3://telemetry-data/archive/tenant=acme/source=_data_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-re-febf438cb0950508/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-x-b0-10-deadbeef.manifest.json",
+    "receipt": "s3://telemetry-data/archive/tenant=acme/source=_data_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-re-febf438cb0950508/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-x-b0-10-deadbeef.receipt.json"
+  }
+},
+{
+  "what": "a long source and a long engine name",
+  "engine": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "tenant": "acme",
+  "source_name": "/data/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/app.log",
+  "format": "jsonl",
+  "compression": "zstd",
+  "partition_time": "2026-12-10T09:46:08Z",
+  "bucket": "telemetry-data",
+  "prefix": "archive",
+  "path_template": "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/",
+  "marker": {
+    "source_type": "file",
+    "path": "/data/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/collector-region-eu-west/app.log",
+    "inode": 18446744073709551615,
+    "start_byte": 0,
+    "end_byte": 9223372036854775807,
+    "file_size": 9223372036854775807,
+    "mtime": "2026-12-10T09:46:08+00:00"
+  },
+  "object_sha256": "73834addcec75fafd7d73717ca1614a1324652ffa70b4b6c44fa359ae5a69dab",
+  "batch_id": "vtop-20261210T094608Z-x-b0-9-deadbeef",
+  "keys": {
+    "resolved_prefix": "tenant=acme/source=_data_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-re-febf438cb0950508/format=jsonl/year=2026/month=12/day=10/hour=09",
+    "object": "s3://telemetry-data/archive/tenant=acme/source=_data_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-re-febf438cb0950508/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-eeeeeeeeeeeeeeeeeeeeeeee-6e18f27b6e91c5b1-r-region-eu-west_app_log-93088625c22b63a4-b0-9223372036854775807-i18446744073709551615-73834addcec75fafd7d73717ca1614a1.jsonl.zst",
+    "manifest": "s3://telemetry-data/archive/tenant=acme/source=_data_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-re-febf438cb0950508/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-x-b0-9-deadbeef.manifest.json",
+    "receipt": "s3://telemetry-data/archive/tenant=acme/source=_data_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-region-eu-west_collector-re-febf438cb0950508/format=jsonl/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-x-b0-9-deadbeef.receipt.json"
+  }
+},
+{
+  "what": "a template of the operator's own",
+  "engine": "edge-1",
+  "tenant": "acme",
+  "source_name": "app.events",
+  "format": "cef",
+  "compression": "none",
+  "partition_time": "2026-12-10T09:46:08Z",
+  "bucket": "telemetry-data",
+  "prefix": "/a//b/",
+  "path_template": "{format}//{tenant}/{yyyy}-{mm}-{dd}/",
+  "marker": {
+    "source_type": "kafka",
+    "topic": "app.events",
+    "partition": 0,
+    "start_offset": 0,
+    "end_offset": 0,
+    "consumer_group": "g"
+  },
+  "object_sha256": "5b3975651c3cab92d044c096dc30a1c2d9525497457472de48c51ecb363d1f4a",
+  "batch_id": "vtop-20261210T094608Z-app_events-p0-0-0-01020304",
+  "keys": {
+    "resolved_prefix": "cef/acme/2026-12-10",
+    "object": "s3://telemetry-data/a/b/cef/acme/2026-12-10/vtop-app_events-p0-0-0-5b3975651c3cab92d044c096dc30a1c2.cef",
+    "manifest": "s3://telemetry-data/a/b/cef/acme/2026-12-10/vtop-20261210T094608Z-app_events-p0-0-0-01020304.manifest.json",
+    "receipt": "s3://telemetry-data/a/b/cef/acme/2026-12-10/vtop-20261210T094608Z-app_events-p0-0-0-01020304.receipt.json"
+  }
+}
+]

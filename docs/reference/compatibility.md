@@ -402,11 +402,11 @@ What an older binary does with newer data, by case:
   `config.yaml` sections ignore a key they do not know, while the cluster
   role configs and some nested sections refuse one: `manifest.mac` and its
   `keys`, `upload.object_lock`, `upload.transports.<name>`, the state-store
-  `env`/`file` references, and a stream's `checksum` in `streams.yaml`. A
-  `config_version` key and a `vtopctl validate --strict` that refuses
-  unknown keys are planned.
-  Until then, each release's notes list the new keys an older engine
-  silently ignores.
+  `env`/`file` references, and a stream's `checksum` in `streams.yaml`. The
+  file may carry `config_version` (absent reads as 1), and a newer one is
+  refused before any other key is parsed. `vtopctl validate --strict` fails
+  on every key loading ignores. Each release's notes list the new keys an
+  older engine silently ignores.
 - **JSON output.** Every `vtopctl --json` report that is a JSON object
   carries `report_version`, currently `1`: an additive field, added in
   v0.11.0, so a script can tell which shape of a report it reads. A report

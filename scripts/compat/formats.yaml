@@ -86,6 +86,22 @@ formats:
     golden: ['crates/vtop-core/tests/snapshots/snapshot_manifest__*.snap']
     fuzz: [manifest_parse]
     cells: [manifest]
+    marker_tests: ['crates/vtop-core/tests/manifest_evolution.rs::newer_version_is_distinct_before_decoding_or_authentication']
+    enums:
+      - file: crates/vtop-core/src/types.rs
+        name: SourceType
+        values: [Kafka, File, SyslogSpool]
+        unknown: &manifest_value >-
+          malformed, unless the version is newer, which is read first and
+          reported as newer: a new value needs a new `version`
+      - {file: crates/vtop-core/src/types.rs, name: TelemetryFormat, values: [Cef, Leef, Json, Jsonl, Syslog, Raw], unknown: *manifest_value}
+      - {file: crates/vtop-core/src/types.rs, name: CompressionType, values: [Gzip, Zstd, None], unknown: *manifest_value}
+      - {file: crates/vtop-core/src/types.rs, name: ProgressMarker, values: [Kafka, File, SyslogSpool], unknown: *manifest_value}
+      - file: crates/vtop-core/src/state_machine.rs
+        name: BatchState
+        values: [Discovered, Batching, Sealed, Compressed, Checksummed, ObjectUploaded, ManifestUploaded, Verified, SourceCommitted, Failed, ReplayRequired, Superseded]
+        unknown: *manifest_value
+      - {file: crates/vtop-core/src/manifest.rs, name: VerificationStatus, values: [NotVerified, Passed, Failed, BackendLimited], unknown: *manifest_value}
     one_way:
       - "manifest.write_version: \"0.4\" (operator setting from v0.10.0; the default from v0.12.0, which an operator keeps out of by setting \"0.3\" before upgrading): readers before v0.8.0 report a 0.4 manifest as tampered. Every release a supported upgrade or downgrade can reach (v0.8.0 and later) reads it"
 
@@ -101,7 +117,15 @@ formats:
     fixtures:
       - crates/vtop-core/tests/fixtures/manifests/release-b-receipt-signed.json
       - crates/vtop-core/tests/fixtures/manifests/release-b-receipt-unsigned.json
+      - crates/vtop-core/tests/fixtures/manifests/v0.11.2
     fuzz: [manifest_parse]
+    # The manifest cell's archives carry receipts, which `scrub
+    # --require-receipts` reads.
+    cells: [manifest]
+    marker_tests: ['crates/vtop-core/tests/verification_receipt.rs::a_receipt_refuses_duplicate_keys_fractions_oversize_and_says_when_it_is_newer']
+    # `class`, `method` and `origin` are strings, and one a reader does not
+    # know is kept.
+    enums: []
 
   - id: 3
     name: Object key layout
@@ -110,6 +134,15 @@ formats:
     status: partition path stable, file-name scheme evolving
     at_1_0: stable
     state: unfrozen
+    # The keys a release derived are in the manifests it wrote. No reader
+    # parses a key, so there is no marker to read and nothing to fuzz.
+    fixtures:
+      - crates/vtop-core/tests/fixtures/object-keys/keys.json
+      - crates/vtop-core/tests/fixtures/manifests/v0.11.2
+    enums:
+      - {file: crates/vtop-core/src/types.rs, name: SourceType, values: [Kafka, File, SyslogSpool], unknown: &key_part "never read back: a key is found, not parsed"}
+      - {file: crates/vtop-core/src/types.rs, name: TelemetryFormat, values: [Cef, Leef, Json, Jsonl, Syslog, Raw], unknown: *key_part}
+      - {file: crates/vtop-core/src/types.rs, name: CompressionType, values: [Gzip, Zstd, None], unknown: *key_part}
 
   - id: 4
     name: Ledger digest (`ledger-digest-*.jsonl`)
@@ -123,6 +156,16 @@ formats:
     fixtures: [crates/vtop-cli/tests/fixtures/ledger-sqlite]
     cells: [digests-audit]
     fuzz: [ledger_rows]
+    marker_tests: ['crates/vtop-cli/src/coverage.rs::a_newer_digest_is_newer_whatever_else_it_changed']
+    enums:
+      - {file: crates/vtop-core/src/types.rs, name: SourceType, values: [Kafka, File, SyslogSpool], unknown: &digest_row "the digest is refused as damaged, unless its version is newer, which is read first: a new value needs a new version"}
+      - {file: crates/vtop-core/src/types.rs, name: TelemetryFormat, values: [Cef, Leef, Json, Jsonl, Syslog, Raw], unknown: *digest_row}
+      - file: crates/vtop-core/src/state_machine.rs
+        name: BatchState
+        values: [Discovered, Batching, Sealed, Compressed, Checksummed, ObjectUploaded, ManifestUploaded, Verified, SourceCommitted, Failed, ReplayRequired, Superseded]
+        unknown: *digest_row
+      - {file: crates/vtop-core/src/types.rs, name: ProgressMarker, values: [Kafka, File, SyslogSpool], unknown: *digest_row}
+      - {file: crates/vtop-state/src/models.rs, name: VerificationClass, values: [Strong, SizeOnly], unknown: reads as no class}
 
   # The file-header vacuum mode is not a marker of this format (#726): from
   # v0.12.0 a new ledger is created in auto_vacuum = INCREMENTAL, which every
@@ -142,6 +185,18 @@ formats:
       - {file: crates/vtop-state/src/sqlite_store.rs, name: SQLITE_OPEN_VERSION, value: '1'}
     fixtures: [crates/vtop-cli/tests/fixtures/ledger-sqlite, crates/vtop-cli/tests/fixtures/ledger-v0.9.0]
     cells: [ledger-sqlite]
+    # The rows' text and JSON columns. SQLite itself reads the file.
+    fuzz: [ledger_rows]
+    marker_tests: ['crates/vtop-state/src/sqlite_store.rs::sqlite_refuses_a_file_a_newer_release_opened']
+    enums:
+      - {file: crates/vtop-core/src/types.rs, name: SourceType, values: [Kafka, File, SyslogSpool], unknown: &ledger_row "the read fails and names the row, unless the schema version is newer, which is checked at open: a new value is a one-way step"}
+      - {file: crates/vtop-core/src/types.rs, name: TelemetryFormat, values: [Cef, Leef, Json, Jsonl, Syslog, Raw], unknown: *ledger_row}
+      - file: crates/vtop-core/src/state_machine.rs
+        name: BatchState
+        values: [Discovered, Batching, Sealed, Compressed, Checksummed, ObjectUploaded, ManifestUploaded, Verified, SourceCommitted, Failed, ReplayRequired, Superseded]
+        unknown: *ledger_row
+      - {file: crates/vtop-core/src/types.rs, name: ProgressMarker, values: [Kafka, File, SyslogSpool], unknown: *ledger_row}
+      - {file: crates/vtop-state/src/models.rs, name: VerificationClass, values: [Strong, SizeOnly], unknown: reads as no class}
 
   - id: 6
     name: State ledger, PostgreSQL
@@ -156,6 +211,17 @@ formats:
       - {file: crates/vtop-state/src/pg_store.rs, name: SCHEMA_MARKER_PREFIX, value: '"-- vtop-state-schema "'}
       - {file: crates/vtop-state/src/pg_store.rs, name: STATE_ADDED_SINCE_FIRST_SCHEMA, value: '"superseded"'}
     cells: [ledger-postgres]
+    fuzz: [ledger_rows]
+    marker_tests: ['crates/vtop-state/src/pg_store.rs::only_a_current_schema_marker_passes_startup']
+    enums:
+      - {file: crates/vtop-core/src/types.rs, name: SourceType, values: [Kafka, File, SyslogSpool], unknown: *ledger_row}
+      - {file: crates/vtop-core/src/types.rs, name: TelemetryFormat, values: [Cef, Leef, Json, Jsonl, Syslog, Raw], unknown: *ledger_row}
+      - file: crates/vtop-core/src/state_machine.rs
+        name: BatchState
+        values: [Discovered, Batching, Sealed, Compressed, Checksummed, ObjectUploaded, ManifestUploaded, Verified, SourceCommitted, Failed, ReplayRequired, Superseded]
+        unknown: *ledger_row
+      - {file: crates/vtop-core/src/types.rs, name: ProgressMarker, values: [Kafka, File, SyslogSpool], unknown: *ledger_row}
+      - {file: crates/vtop-state/src/models.rs, name: VerificationClass, values: [Strong, SizeOnly], unknown: reads as no class}
     one_way:
       - "schema marker 3 (vtopctl migrate, v0.8.0, #567): v0.7.0 refuses the database once a SUPERSEDED row exists"
 
@@ -167,7 +233,13 @@ formats:
     at_1_0: stable
     state: unfrozen
     fuzz: [ledger_rows]
-    fixtures: [crates/vtop-core/tests/fixtures/markers]
+    # The released ledgers hold a file source's markers. No Kafka or spool
+    # marker of a released binary is committed: the markers directory has
+    # those by hand.
+    fixtures: [crates/vtop-core/tests/fixtures/markers, crates/vtop-cli/tests/fixtures/ledger-sqlite]
+    cells: [ledger-sqlite, digests-audit]
+    enums:
+      - {file: crates/vtop-core/src/types.rs, name: ProgressMarker, values: [Kafka, File, SyslogSpool], unknown: behind the version of the document that holds it}
 
   - id: 8
     name: "`audit_events` table and hash chain"
@@ -176,8 +248,21 @@ formats:
     status: evolving
     at_1_0: stable
     state: unfrozen
-    fixtures: [crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1]
+    fixtures:
+      - crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.10.1
+      - crates/vtop-cli/tests/fixtures/ledger-sqlite/v0.11.2
     cells: [digests-audit]
+    # `audit list` reads each row's record with the reader of format 9.
+    fuzz: [audit_record]
+    marker_tests: ['crates/vtop-observe/src/audit.rs::a_newer_or_unknown_record_is_kept_raw_with_a_reason']
+    enums:
+      - file: crates/vtop-observe/src/audit.rs
+        name: Action
+        values: [LedgerReplay, LedgerPrune, LedgerMigrate, ScrubCursor, ClusterInit, ClusterMembership, ClusterEnableFeatures, ClusterCreateTopic, ClusterPropose, NodeRepair, NodeReconfigureRange, PromotionAttest, AuditGap, SecurityOverride, NativeSession]
+        unknown: &audit_value "the record is kept as it was written and shown as unknown"
+      - {file: crates/vtop-observe/src/audit.rs, name: Outcome, values: [Attempt, Success, Failure, Refused], unknown: *audit_value}
+      - {file: crates/vtop-observe/src/audit.rs, name: Stage, values: [Local, Client, Edge, Applied], unknown: *audit_value}
+      - {file: crates/vtop-observe/src/audit.rs, name: ActorKind, values: [Os, Certificate, Node, Anonymous], unknown: *audit_value}
 
   - id: 9
     name: Audit record (JSONL)
@@ -192,6 +277,15 @@ formats:
       - crates/vtop-cli/tests/fixtures/audit/audit-v1.jsonl
       - crates/vtop-cli/tests/fixtures/audit/audit-v1-attributed.jsonl
     fuzz: [audit_record]
+    marker_tests: ['crates/vtop-observe/src/audit.rs::a_newer_or_unknown_record_is_kept_raw_with_a_reason']
+    enums:
+      - file: crates/vtop-observe/src/audit.rs
+        name: Action
+        values: [LedgerReplay, LedgerPrune, LedgerMigrate, ScrubCursor, ClusterInit, ClusterMembership, ClusterEnableFeatures, ClusterCreateTopic, ClusterPropose, NodeRepair, NodeReconfigureRange, PromotionAttest, AuditGap, SecurityOverride, NativeSession]
+        unknown: *audit_value
+      - {file: crates/vtop-observe/src/audit.rs, name: Outcome, values: [Attempt, Success, Failure, Refused], unknown: *audit_value}
+      - {file: crates/vtop-observe/src/audit.rs, name: Stage, values: [Local, Client, Edge, Applied], unknown: *audit_value}
+      - {file: crates/vtop-observe/src/audit.rs, name: ActorKind, values: [Os, Certificate, Node, Anonymous], unknown: *audit_value}
 
   - id: 10
     name: Segment log v1 and v2, index, chunk sidecar, commit marker
@@ -277,6 +371,10 @@ formats:
       - {file: crates/vtop-upload/src/multipart.rs, name: SESSION_SCHEMA, value: '1'}
     fixtures: [crates/vtop-upload/tests/fixtures/multipart-session-v0.8.0.json]
     fuzz: [session_files]
+    marker_tests: ['crates/vtop-upload/src/multipart.rs::a_newer_session_is_newer_whatever_else_it_changed']
+    enums:
+      - {file: crates/vtop-upload/src/multipart.rs, name: MultipartSessionPhase, values: [InProgress, Completed], unknown: &session_value "the session is not resumed and a new upload takes its place"}
+      - {file: crates/vtop-core/src/config.rs, name: ObjectLockMode, values: [Governance, Compliance], unknown: *session_value}
 
   - id: 14
     name: Scrub cursor
@@ -288,6 +386,8 @@ formats:
     constants:
       - {file: crates/vtop-cli/src/scrub.rs, name: CURSOR_VERSION, value: '1'}
     fuzz: [session_files]
+    marker_tests: ['crates/vtop-cli/src/scrub.rs::a_newer_cursor_is_newer_whatever_else_it_changed']
+    enums: []
 
   - id: 15
     name: Metadata log chunk and entry frames
@@ -560,6 +660,7 @@ formats:
     state: unfrozen
     constants:
       - {file: crates/vtop-core/src/config_strict.rs, name: CONFIG_VERSION, value: '1'}
+    marker_tests: ['crates/vtop-core/tests/config_strict.rs::a_newer_config_version_wins_over_a_key_this_build_cannot_parse']
 
   - id: 24
     name: "`vtopctl validate --print-effective`"
