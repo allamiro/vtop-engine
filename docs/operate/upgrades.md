@@ -23,11 +23,11 @@ fixes is in [Versioning and support](../SUPPORT.md).
 ## Upgrading from v0.12.15 to v0.12.16
 
 > **On a cluster:** upgrade every node (`vtop-node`), metadata nodes and data nodes. The release has a
-> security fix, and a node that runs an older release still has the fault. The details are published
-> with the release, in the [security advisories](https://github.com/allamiro/vtop-engine/security/advisories).
+> security fix, and a node that runs an older release still has the fault. The details follow in a
+> [security advisory](https://github.com/allamiro/vtop-engine/security/advisories).
 > Upgrade `vtopctl` last. If the `fencing_epoch` of a replicated range was ever raised in the
-> configuration, its followers have to be rebuilt as well
-> ([below](#a-range-whose-epoch-was-raised-in-the-configuration)).
+> configuration, upgrading is not enough. Read
+> [these steps](#a-range-whose-epoch-was-raised-in-the-configuration) before you rebuild anything.
 >
 > **An archive engine without a cluster** gains little from this release.
 
@@ -45,8 +45,9 @@ change. The image's `latest` tag moves to 0.12.16. The Helm chart is 0.7.23: not
    While a range's leader runs an older release, its followers go on filing records as that leader does,
    so the fix for a raised epoch does nothing before the leader has it.
 2. **If a data node does not start,** go on [below](#a-data-node-that-does-not-start).
-3. **If a range's epoch was ever raised in the configuration,** rebuild its followers as
-   [below](#a-range-whose-epoch-was-raised-in-the-configuration).
+3. **If a range's epoch was ever raised in the configuration,** read
+   [below](#a-range-whose-epoch-was-raised-in-the-configuration) before you rebuild its followers: today's
+   leader can be the one that lacks acknowledged records.
 4. **If you alert on metrics,** watch the new `vtop_broker_sessions_failed_total` of the data nodes. It
    is expected to stay 0; if it rises, the node's log names the peer.
 
@@ -74,7 +75,7 @@ A running candidate reads these files at each change of role too, and can stop w
 
 Up to v0.12.15 a node that started at a raised `fencing_epoch` did not write that epoch into its
 history, so the records that followed were filed under the older one. The upgrade does not put that
-right, and nothing on the disk shows it. If you cannot rule it out for a range, rebuild its followers.
+right, and nothing on the disk shows it. If you cannot rule it out for a range, take the steps below.
 
 **Which ranges**
 
@@ -89,7 +90,24 @@ A range that had a lease from its first record on is not affected otherwise. Tha
 `replicated` range that the Helm chart created since v0.4.0: the chart requires the lease and
 `data.fencingEpoch: 0` for it.
 
-**When to rebuild**
+**First find out which nodes have led the range.** Before the range had a lease, only your own record of
+the configurations shows it. From the lease on, `vtopctl meta transitions` lists the holder of each
+epoch. Do not rebuild yet if you cannot tell, or if another node led the range before the node that leads
+now, at an epoch from the configuration (raised or not, or granted and the same as the configured one).
+Today's leader can then be the one that lacks acknowledged records, and the followers can hold the only
+copies.
+
+1. Stop the producers and every node of the range, and copy the data directory of every replica. A
+   directory in use changes: a follower can cut records there.
+2. Do not give the range a lease if it has none.
+3. Once every directory is copied, you can start the nodes and the producers again as they were. Start no
+   node on a copy, and rebuild nothing until your report is answered.
+4. Keep the copies, and [report it](https://github.com/allamiro/vtop-engine/issues/new?template=data_safety.yml).
+   Do not attach records or keys: the report is public. v0.12.16 has no command that shows which records
+   one replica has and another lacks. Equal offsets in `vtopctl node status` do not rule it out, and
+   `vtopctl segment verify` does not read the newest segment of a range.
+
+**When to rebuild.** Only if no other node led before, as above, or once your report is answered:
 
 - **The range has no lease yet:** after the leader has started with v0.12.16, and before the range
   gets the lease. A copy made before the leader's first start with v0.12.16 does not help.
@@ -109,6 +127,11 @@ vtopctl node repair --config node-client.yaml \
 Without a lease, the current epoch is the `fencing_epoch` in the leader's configuration. The other
 arguments are explained [in the runbooks](runbooks.md#vtopepochhistorybroken).
 
+**Keep the old directory of every follower, also after it has caught up.** The repair does not change it
+and does not compare it with the leader's records. It ends with `remaining gap: 0` also if only the old
+directory has a record. Remove it only when you know that no record is missing. If you have already
+rebuilt a follower and still have its old directory, keep it, and do not start a node on it.
+
 **Still not covered.** A leader whose own history is empty, because it is broken or was never known
 for the records it holds, names no epoch, and its followers go on filing new records under the older
 one. The [known limitations](../reference/limitations.md#known-limitations) have the details.
@@ -116,8 +139,12 @@ one. The [known limitations](../reference/limitations.md#known-limitations) have
 **Going back.** v0.12.15 reads everything this release leaves behind. The faults are then back.
 
 **Known open in v0.12.16.** What [v0.12.15](#upgrading-from-v01214-to-v01215) lists as open is still
-open. Two more faults of data nodes and metadata nodes after a failed sync are known and not fixed here: the
-[roadmap](../ROADMAP.md) describes them under v0.12.16.
+open. Three more faults are known and not fixed here, and the
+[roadmap](../ROADMAP.md#v01216--a-security-fix-a-file-a-data-node-cannot-read-and-an-epoch-raised-in-the-configuration)
+describes them under v0.12.16. Two are faults of data nodes and metadata nodes after a failed sync. The
+third can lose an acknowledged record of a replicated range without a `lease` block, after its leader lost
+the last records it wrote. **If the disk of such a leader failed, was replaced or was put back from a copy,
+or if its log names a failed sync, read the roadmap's steps before you start it again.**
 
 ## Upgrading from v0.12.14 to v0.12.15
 
