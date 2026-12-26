@@ -1271,22 +1271,64 @@ pub fn read_record(line: &str) -> ReadRecord {
 /// A value fit for an audit record: [`crate::otel::redact`] (URLs cut to
 /// their host, long hex runs, access key ids), and the value of every
 /// `name=value` pair whose name says it is a secret (a libpq keyword
-/// connection string's `password=`, a `token=`).
+/// connection string's `password=`, a `token=`). Spaces may stand around the
+/// `=`, the value may be quoted, and the pair may follow another one without
+/// a space (`a=b&token=...`).
 pub fn redact(value: &str) -> String {
     let value = crate::otel::redact(value);
-    value
-        .split_inclusive(char::is_whitespace)
-        .map(|token| {
-            let (word, space) = match token.find(char::is_whitespace) {
-                Some(at) => token.split_at(at),
-                None => (token, ""),
-            };
-            match word.split_once('=') {
-                Some((name, _)) if secret_name(name) => format!("{name}=<redacted>{space}"),
-                _ => token.to_owned(),
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value.as_str();
+    // Whether `rest` starts behind a `=` whose value was kept.
+    let mut inside_value = false;
+    while let Some((before, after)) = rest.split_once('=') {
+        out.push_str(before);
+        out.push('=');
+        rest = after;
+        let before = before.trim_end();
+        let mut name = before.rsplit(char::is_whitespace).next().unwrap_or("");
+        if inside_value && name.len() == before.len() {
+            // `b&token` of `a=b&token=`: the value of `a` is no name.
+            name = name.rsplit(['&', ';', ',', '?']).next().unwrap_or("");
+        }
+        inside_value = !secret_name(name);
+        if !inside_value {
+            out.push_str("<redacted>");
+            rest = behind_value(after);
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// What follows the value that `text` starts with. A value ends at a space
+/// without a backslash before it, and a quoted one behind its closing quote;
+/// without one it is all of `text`. A quote inside is doubled or has a
+/// backslash.
+fn behind_value(text: &str) -> &str {
+    // `=` and `>` for a name with `==` or `=>` behind it.
+    let mut rest = text.trim_start_matches(|c: char| c.is_whitespace() || c == '=' || c == '>');
+    let quoted = rest.trim_start_matches('\\');
+    if let Some(quote) = quoted.chars().next().filter(|c| matches!(c, '\'' | '"')) {
+        rest = "";
+        let mut chars = quoted[1..].chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' || (c == quote && chars.as_str().starts_with(quote)) {
+                chars.next();
+            } else if c == quote {
+                rest = chars.as_str();
+                break;
             }
-        })
-        .collect()
+        }
+    }
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c.is_whitespace() {
+            return &rest[rest.len() - chars.as_str().len() - c.len_utf8()..];
+        }
+    }
+    ""
 }
 
 fn secret_name(name: &str) -> bool {
@@ -1907,6 +1949,49 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Every way a pair can be written, and what is kept beside it.
+    #[test]
+    fn the_value_of_a_secret_name_is_removed_however_it_is_written() {
+        for (value, redacted) in [
+            ("password=SECRET x=1", "password=<redacted> x=1"),
+            ("password = SECRET x=1", "password =<redacted> x=1"),
+            ("password= SECRET x=1", "password=<redacted> x=1"),
+            ("password =SECRET x=1", "password =<redacted> x=1"),
+            ("password => SECRET x=1", "password =<redacted> x=1"),
+            ("password='a SECRET' x=1", "password=<redacted> x=1"),
+            ("password = 'a SECRET' x=1", "password =<redacted> x=1"),
+            (r"password='a\' SECRET' x=1", "password=<redacted> x=1"),
+            ("password='a'' SECRET' x=1", "password=<redacted> x=1"),
+            (r#"password="a SECRET" x=1"#, "password=<redacted> x=1"),
+            (r"password=a\ SECRET x=1", "password=<redacted> x=1"),
+            (
+                "password=SECRET\u{3000}x=1",
+                "password=<redacted>\u{3000}x=1",
+            ),
+            // The end is missing.
+            ("password='a SECRET", "password=<redacted>"),
+            ("password=", "password=<redacted>"),
+            // Behind another pair.
+            ("host=h;password=SECRET x", "host=h;password=<redacted> x"),
+            ("a=b&token=SECRET x", "a=b&token=<redacted> x"),
+            (
+                "conninfo=password=SECRET x",
+                "conninfo=password=<redacted> x",
+            ),
+            (
+                "password='' token=SECRET\nx=1",
+                "password=<redacted> token=<redacted>\nx=1",
+            ),
+            // No secret: a value that holds such a word, and a comparison.
+            (
+                "path=/tokens/b,size=5 a == b",
+                "path=/tokens/b,size=5 a == b",
+            ),
+        ] {
+            assert_eq!(redact(value), redacted, "{value:?}");
         }
     }
 

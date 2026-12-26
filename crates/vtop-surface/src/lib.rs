@@ -13,9 +13,14 @@
 //! family has no series until something is counted, so a scrape of an idle
 //! process leaves it out. [`Registry`] keeps every collector registered in it
 //! and describes each family from its descriptor instead.
+//!
+//! What a message says to an operator is part of that surface too:
+//! [`TextUrl`] reads a URL inside one, for the functions that take its
+//! secrets out.
 
 mod registry;
 mod snapshot;
+mod urls;
 
 #[cfg(feature = "clap")]
 mod commands;
@@ -24,3 +29,4 @@ mod commands;
 pub use commands::command_lines;
 pub use registry::{Family, Registry};
 pub use snapshot::{check, UPDATE_ENV};
+pub use urls::TextUrl;

@@ -27,6 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use vtop_core::config::MAX_SEMAPHORE_PERMITS;
 use vtop_core::errors::VtopError;
+use vtop_surface::TextUrl;
 
 /// Tunables for one resumable upload run.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1129,7 +1130,8 @@ fn mix_seed(nanos: u64, part: u32, attempt: u32) -> u64 {
 /// Remove what a URL in an error must not carry (#668, vtop-observability):
 /// the user info and the query string, where a presigned request keeps its
 /// signature and credential scope. The scheme, host and path stay, so the
-/// message still says where the request went. Every scheme counts, in either
+/// message still says where the request went. A path that holds another URL is
+/// left out, as that URL can have user info too. Every scheme counts, in either
 /// case. `s3://` object paths are not URLs of this kind and are left alone.
 pub fn redact_urls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -1145,25 +1147,16 @@ pub fn redact_urls(text: &str) -> String {
         if is_object {
             continue;
         }
-        let end = after
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}')
-            })
-            .unwrap_or(after.len());
-        let url = &after[..end];
-        let authority_end = url.find(['/', '?', '#']).unwrap_or(url.len());
-        let authority = &url[..authority_end];
-        let host = authority
-            .rsplit_once('@')
-            .map_or(authority, |(_, host)| host);
-        let tail = &url[authority_end..];
-        let path_end = tail.find(['?', '#']).unwrap_or(tail.len());
-        out.push_str(host);
-        out.push_str(&tail[..path_end]);
-        if path_end < tail.len() {
+        let url = TextUrl::read(after);
+        out.push_str(url.host);
+        if url.cut_short {
+            out.push_str(":[redacted]");
+        }
+        out.push_str(url.path.unwrap_or("/[redacted]"));
+        if url.has_query {
             out.push_str("?[redacted]");
         }
-        rest = &after[end..];
+        rest = url.rest;
     }
     out.push_str(rest);
     out
@@ -2909,6 +2902,43 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_urls(text), redacted);
+        }
+    }
+
+    /// A password, a path or a query can hold what usually ends a URL in a
+    /// message, and an IPv6 host has a `]`.
+    #[test]
+    fn nothing_behind_a_bracket_or_a_quote_is_left() {
+        for (url, redacted) in [
+            (
+                "https://[::1]:9000/b/k?sig=SECRET",
+                "https://[::1]:9000/b/k?[redacted]",
+            ),
+            ("https://h/b/(k)?sig=SECRET", "https://h/b/(k)?[redacted]"),
+            ("https://h/b/k'?sig=SECRET", "https://h/b/k'?[redacted]"),
+            (
+                "https://h/b/{k}/x}?sig=SECRET",
+                "https://h/b/{k}/x}?[redacted]",
+            ),
+            ("https://h/p?a=\"b\"&sig=SECRET", "https://h/p?[redacted]"),
+            ("https://u:SEC/RET@h/p", "https://h/p"),
+            ("https://u:SEC)RET@h/p", "https://h/p"),
+            ("https://u:SEC RET@h/p", "https://h/p"),
+            (
+                "https://proxy/https://u:SECRET@h/p",
+                "https://proxy/[redacted]",
+            ),
+            // The end of the message is missing.
+            ("https://u:SECRET", "https://u:[redacted]"),
+            // An `@` in a key is no user info.
+            ("https://h:9000/@scope/k@1", "https://h:9000/@scope/k@1"),
+        ] {
+            for (before, after) in [("", ""), ("'", "' failed"), ("GET (", "), once")] {
+                assert_eq!(
+                    redact_urls(&format!("{before}{url}{after}")),
+                    format!("{before}{redacted}{after}"),
+                );
+            }
         }
     }
 

@@ -4307,6 +4307,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "vtop-core",
+ "vtop-surface",
  "vtop-tls",
 ]
 
@@ -4361,6 +4362,7 @@ dependencies = [
  "tracing",
  "vtop-core",
  "vtop-s3-testkit",
+ "vtop-surface",
 ]
 
 [[package]]
