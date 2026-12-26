@@ -456,6 +456,12 @@ pub struct Metrics {
     /// beside it.
     pub kafka_partition_events_total: IntCounterVec,
 
+    /// How long the Kafka partition that waits longest has held records of
+    /// which none was read; 0 when none waits. Without a label: the topic and
+    /// the partition are in the log line, and there can be thousands. As of
+    /// the last look at the brokers, once a minute while passes are made.
+    pub kafka_longest_wait_seconds: IntGauge,
+
     /// Audit records written (#694), by `action` (the closed set
     /// [`AUDIT_ACTIONS`]) and `outcome` (`attempt`, `success`, `failure`,
     /// `refused`). Never the actor, the target or a path: those are in the
@@ -721,6 +727,11 @@ impl Metrics {
             "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, pinned_before_renewal, not_listed, recreated_or_truncated; and, once per topic, what its records have that the archive does not keep: not_kept_null, not_kept_newline, not_kept_key, not_kept_headers",
             vec!["event"],
         )?;
+        let kafka_longest_wait_seconds = IntGauge::with_opts(Opts::new(
+            "kafka_longest_wait_seconds",
+            "How long the Kafka partition that waits longest has held records of which the engine read none; 0 when none waits (see logs for topic/partition)",
+        ))?;
+        registry.register(Box::new(kafka_longest_wait_seconds.clone()))?;
         let audit_events_total = cv(
             "audit_events_total",
             "Audit records written, by action (the closed set in docs/operate/auditing.md) and outcome (attempt, success, failure, refused)",
@@ -874,6 +885,7 @@ impl Metrics {
             object_key_decisions_total,
             replay_rebuilds_total,
             kafka_partition_events_total,
+            kafka_longest_wait_seconds,
             audit_events_total,
             audit_write_failures_total,
             multipart_parts_total,

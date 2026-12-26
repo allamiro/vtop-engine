@@ -52,6 +52,8 @@
 #   pattern_empty_hold           30m      VtopSourcePatternEmpty (a rotation or a short unmount fits in it)
 #   partition_unreadable_window  3m       VtopKafkaPartitionUnreadable (a failed try in this window, one a minute...)
 #   partition_unreadable_hold    5m       VtopKafkaPartitionUnreadable (...at every check for this long)
+#   partition_waiting            30m      VtopKafkaPartitionWaiting (the engine names it in its log from 10m on)
+#   partition_waiting_hold       2m       VtopKafkaPartitionWaiting (the first look after a pause does not count)
 #   transaction_open_window      15m      VtopKafkaTransactionOpen (seen open for over 20m; looked at every 5m)
 #   transaction_open_hold        5m       VtopKafkaTransactionOpen (found so at every check for this long)
 #   topic_recreated_window       15m      VtopKafkaTopicRecreated
@@ -492,6 +494,22 @@ groups:
           summary: "A Kafka partition {{ $labels.instance }} reads cannot be read"
           description: "The next batch of the partition is damaged, cannot be decompressed, or its leader refuses the fetch. The engine left the partition out, reads every other one, and tries again every minute. Nothing in it is skipped, so nothing behind that offset is archived, and the topic's retention goes on. The ERROR line \"a kafka partition cannot be read from this offset on\" names the topic, the partition, the offset and the error. The runbook says how to repair it, or how to go on behind the batch."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkapartitionunreadable"
+
+      # Nothing fails when a partition only waits for its turn, and a lag that
+      # is steady does not rise. The gauge is the longest wait of all partitions,
+      # looked at once a minute. While the object store takes nothing no look is
+      # made, and the first one after that shows the whole pause, although the
+      # partitions are read again by then: the hold keeps that one out.
+      - alert: VtopKafkaPartitionWaiting
+        expr: |
+          vtop_kafka_longest_wait_seconds > 1800
+        for: 2m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "A Kafka partition {{ $labels.instance }} reads has waited for {{ $value | humanizeDuration }}"
+          description: "The partition holds records, and the engine has read none of them for over half an hour. With a backlog in many partitions, some wait until others are done; a store that takes less than arrives makes all of them slow. Nothing fails, so no error is counted, and the topic's retention goes on: records it removes before they are read are lost. The WARN line \"kafka partitions are still waiting\" names the partitions and their lag. Raise the topic's retention first, then look for the cause: the runbook says how."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkapartitionwaiting"
 
       # A transaction that nobody ends. The engine looks every 5 minutes and
       # counts one that it has seen open for 20. The broker ends most by itself
