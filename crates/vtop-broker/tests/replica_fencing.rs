@@ -220,6 +220,35 @@ fn a_fence_above_the_granted_epoch_is_refused() {
         .expect("a refused fence must not have disturbed the replica");
 }
 
+/// A replica whose epoch comes from its config reads no grant, so it works with
+/// a leader that has a lease only until that leader's epoch changes. After that it
+/// refuses the leader's fence and its writes for good, and the refusal of the
+/// fence, which the leader logs, says why. One that reads the lease is asked to be
+/// tried again.
+#[test]
+fn a_replica_without_a_lease_block_follows_only_the_epoch_of_its_config() {
+    let h = follower();
+    h.node.fence(OLD_EPOCH, &[]).expect("its own epoch");
+    append_at(&h, OLD_EPOCH, OLD_LEADER, 0).expect("its own epoch");
+
+    for _ in 0..2 {
+        let (code, reason) = h.node.fence(NEW_EPOCH, &[]).expect_err("the next grant");
+        assert_eq!(code, ErrorCode::Fenced);
+        assert!(reason.contains("has no `lease` block"), "{reason}");
+        assert_eq!(
+            append_at(&h, NEW_EPOCH, OLD_LEADER, 1),
+            Err(ErrorCode::Fenced)
+        );
+    }
+    assert_eq!(h.node.held_fencing_epoch(), OLD_EPOCH);
+    assert_eq!(h.node.next_offset(), 1, "nothing was written");
+
+    let reads = follower_over(MetaFencingEpoch::new_inactive(OLD_EPOCH));
+    let (_, reason) = reads.node.fence(NEW_EPOCH, &[]).expect_err("not read yet");
+    assert!(reason.contains("Retry once it catches up"), "{reason}");
+    assert!(!reason.contains("`lease` block"), "{reason}");
+}
+
 /// The same request succeeds once this replica has seen the grant. This is the
 /// retry a legitimately promoted leader makes while the follower's lease
 /// watcher catches up, and it must not need anything else to change.

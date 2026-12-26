@@ -1567,6 +1567,20 @@ pub async fn serve(
     served
 }
 
+/// What a follower without a `lease` block says at its start. It cannot know
+/// whether the leader has one, and a range where nobody has is allowed.
+fn keeps_to_its_configured_epoch(config: &DataNodeConfig) -> Option<String> {
+    config.lease.is_none().then(|| {
+        format!(
+            "this follower has no `lease` block, so it accepts only the `fencing_epoch` of its \
+             config, {}. That is right if the range's leader has no `lease` block either. If the \
+             leader has one, each of its leases has a new epoch and this node refuses it: add a \
+             `lease` block here too, with `fencing_epoch: 0`, and restart this node",
+            config.fencing_epoch
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_follower(
     config: DataNodeConfig,
@@ -1645,6 +1659,9 @@ async fn run_follower(
     // instead of from its config file (#239). Without one it keeps asserting
     // the configured epoch, which is what every pre-#239 config still gets.
     let mut watcher_task = None;
+    if let Some(line) = keeps_to_its_configured_epoch(&config) {
+        tracing::info!("{line}");
+    }
     if let Some(lease) = config.lease.as_ref() {
         // Readiness becomes a conjunction: the replica listener is bound AND
         // the watcher has read metadata once. A follower that does not yet
@@ -4948,6 +4965,17 @@ impl crate::lease_agent::CandidateLocalView for SwitchingLocalView {
             .and_then(|view| view.highest_epoch())
     }
 
+    fn drop_refused_lineage(&self, fencing_epoch: u64) -> Result<bool, String> {
+        self.delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(
+                Err("no role is installed that could write to the epoch history".to_owned()),
+                |view| view.drop_refused_lineage(fencing_epoch),
+            )
+    }
+
     fn sealed_prefix_end(&self) -> Option<u64> {
         self.delegate
             .read()
@@ -5451,6 +5479,39 @@ mod tests {
         assert!(open.authorize_writer(Some(outsider)).is_ok());
     }
 
+    /// A follower without a `lease` block is told at its start what it lacks if
+    /// its leader has one. With the block there is nothing to say.
+    #[test]
+    fn a_follower_without_a_lease_block_says_so_at_its_start() {
+        let config = |lease: &str| -> DataNodeConfig {
+            serde_yaml::from_str(&format!(
+                "role: follower\n\
+                 node_uuid: aaaaaaaa-0000-0000-0000-0000000000f1\n\
+                 cluster_id: aaaaaaaa-0000-0000-0000-0000000000c0\n\
+                 data_dir: /data/r\n\
+                 fencing_epoch: 1\n\
+                 range: {{ topic: events.v1, topic_epoch: 1, range_id: {}, range_generation: 0 }}\n\
+                 segment_id: aaaaaaaa-0000-0000-0000-0000000000e0\n\
+                 replica_transport: plaintext\n\
+                 native_transport: plaintext\n\
+                 {lease}",
+                Uuid::from_u128(0xC1),
+            ))
+            .unwrap()
+        };
+        let line = keeps_to_its_configured_epoch(&config("")).expect("it says so");
+        for part in [
+            "this follower has no `lease` block",
+            "the `fencing_epoch` of its config, 1.",
+            "add a `lease` block here too, with `fencing_epoch: 0`",
+        ] {
+            assert!(line.contains(part), "{part:?} is missing: {line}");
+        }
+        let lease = "lease: { admin_endpoint: \"127.0.0.1:1\", server_name: localhost, \
+                     transport: plaintext, topic_uuid: aaaaaaaa-0000-0000-0000-0000000000a0 }";
+        assert_eq!(keeps_to_its_configured_epoch(&config(lease)), None);
+    }
+
     /// R8 through a following candidate, end to end below the socket: the
     /// lease agent's publisher hands the holder it read to the installed
     /// follower before the rival's grant, and the switching handler carries
@@ -5789,6 +5850,9 @@ mod tests {
             }
             fn highest_epoch(&self) -> Option<u64> {
                 Some(5)
+            }
+            fn drop_refused_lineage(&self, _: u64) -> Result<bool, String> {
+                Ok(false)
             }
         }
         impl crate::observe::ReplicaObservation for Leading {
@@ -6722,8 +6786,9 @@ pub(crate) mod stream_wait_tests {
         (addr, stop)
     }
 
-    /// The follower [`live_follower`] serves.
-    pub(super) fn follower_of_the_live_peer(dir: &Path) -> Arc<InProcessFollower> {
+    /// The follower [`live_follower`] serves, which took the epoch `held` from
+    /// its last leader.
+    pub(super) fn follower_of_the_live_peer(dir: &Path, held: u64) -> Arc<InProcessFollower> {
         let (set, _) = open_range(
             dir,
             Uuid::from_u128(0xE1),
@@ -6739,7 +6804,7 @@ pub(crate) mod stream_wait_tests {
                 set,
                 epochs,
                 range(),
-                EPOCH,
+                held,
                 MetaFencingEpoch::new(EPOCH),
                 ClusterCommittedOffset::new(0),
             )
@@ -6756,7 +6821,7 @@ pub(crate) mod stream_wait_tests {
         tokio::sync::oneshot::Sender<()>,
         Arc<InProcessFollower>,
     ) {
-        let follower = follower_of_the_live_peer(dir);
+        let follower = follower_of_the_live_peer(dir, EPOCH);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -6992,7 +7057,7 @@ pub(crate) mod stream_wait_tests {
             }
             assert_eq!(
                 log_failing(&text),
-                ["append", "producer_epoch", "read"],
+                ["append", "leader_history", "producer_epoch", "read"],
                 "{tenure}: a leading candidate says whether its log works:\n{text}"
             );
 
@@ -7011,7 +7076,7 @@ pub(crate) mod stream_wait_tests {
             );
             assert_eq!(
                 log_failing(&scrape()),
-                ["append", "producer_epoch"],
+                ["append", "leader_history", "producer_epoch"],
                 "{tenure}, then lost: a following candidate serves no reads"
             );
             view.clear();

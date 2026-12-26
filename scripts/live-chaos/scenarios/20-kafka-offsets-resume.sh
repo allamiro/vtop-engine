@@ -43,12 +43,13 @@ for node in "$LEADER_UUID" "$FOLLOWER1_UUID" "$FOLLOWER2_UUID"; do
     || fail "could not register data node $node"
 done
 
-# The data plane: two followers at the first grant's epoch, and a leader that
-# holds the range under a lease AND serves Kafka — the lease is what gives the
-# gateway a metadata plane to commit cursors to.
+# The data plane: two followers that watch metadata for their epoch (as in
+# scenario 09), and a leader that holds the range under a lease AND serves
+# Kafka — the lease is what gives the gateway a metadata plane to commit
+# cursors to.
 EXPECTED_FIRST_EPOCH=1
-F1_PID=$(start_follower 1 "" "$EXPECTED_FIRST_EPOCH")
-F2_PID=$(start_follower 2 "" "$EXPECTED_FIRST_EPOCH")
+F1_PID=$(start_follower 1 "" "" "$LEADER_ID")
+F2_PID=$(start_follower 2 "" "" "$LEADER_ID")
 CFG="$WORKDIR/data-leader-kafka.yaml"
 {
   cat "$(emit_leader_config_with_lease "$LEADER_ID" lease)"

@@ -132,6 +132,10 @@ impl CandidateLocalView for Appending {
         let _lock = self.0.hold_for_test();
         Ok(true)
     }
+    fn drop_refused_lineage(&self, _: u64) -> Result<bool, String> {
+        let _lock = self.0.hold_for_test();
+        Ok(true)
+    }
 }
 
 /// What the agent asks the replica of its own node, a look at the replicas
@@ -139,7 +143,7 @@ impl CandidateLocalView for Appending {
 #[test]
 fn an_agent_that_waits_for_its_own_replica_leaves_the_threads_to_other_work() {
     type Question = fn(&dyn CandidateLocalView);
-    const QUESTIONS: [(&str, Question); 8] = [
+    const QUESTIONS: [(&str, Question); 9] = [
         ("local_committed_offset", |view| {
             view.local_committed_offset();
         }),
@@ -163,6 +167,9 @@ fn an_agent_that_waits_for_its_own_replica_leaves_the_threads_to_other_work() {
         }),
         ("adopt_attested_history", |view| {
             view.adopt_attested_history(FENCING_EPOCH).unwrap();
+        }),
+        ("drop_refused_lineage", |view| {
+            view.drop_refused_lineage(FENCING_EPOCH).unwrap();
         }),
     ];
     let runtime = one_worker();
@@ -188,6 +195,10 @@ fn an_agent_that_waits_for_its_own_replica_leaves_the_threads_to_other_work() {
     let peeks = Arc::clone(&probe);
     leaves_the_threads_to_other_work(&runtime, &append, "a peek", async move {
         assert_eq!(peeks.peek(None, None).await.len(), 1);
+    });
+    let asks = Arc::clone(&probe);
+    leaves_the_threads_to_other_work(&runtime, &append, "the known epochs", async move {
+        assert_eq!(asks.known_epochs(None, &|_| false).await.len(), 1);
     });
     leaves_the_threads_to_other_work(&runtime, &append, "the probe", async move {
         assert_eq!(probe.probe(FENCING_EPOCH).await.len(), 1);

@@ -1,4 +1,5 @@
-//! A fence against a high-water mark that lands while it runs.
+//! A fence against a high-water mark that lands while it runs, and what a refused
+//! fence or write says in the log.
 
 use super::*;
 use crate::fencing_epochs::{EpochStart, FencingEpochJournal};
@@ -204,4 +205,33 @@ fn a_test_hook_may_clear_its_own_slot() {
         .recv_timeout(Duration::from_secs(10))
         .expect("a hook that cleared its own slot deadlocked");
     assert!(slot.lock().unwrap().is_none());
+}
+
+/// Both ways a leader with a newer epoch reaches a replica without a `lease`
+/// block put the line in its log. A replica that reads the lease says nothing: its
+/// next read brings the grant.
+#[test]
+fn a_refused_leader_is_named_in_the_log_of_a_replica_without_a_lease_block() {
+    let said = |meta: MetaFencingEpoch, fence: bool, epoch: u64| {
+        let dir = tempfile::tempdir().unwrap();
+        let node = follower(&dir, &meta);
+        if fence {
+            node.fence(epoch, &[]).expect_err("another epoch");
+        } else {
+            node.apply_append(&append(epoch, 0))
+                .expect_err("another epoch");
+        }
+        // Nothing more to say within the minute only if it was said just now.
+        let now = std::time::Instant::now();
+        let again = node.fixed_epoch.refused("", 0, 1, "", now);
+        again.is_none()
+    };
+    for fence in [true, false] {
+        let fixed = MetaFencingEpoch::new(OLD_EPOCH);
+        assert!(said(fixed, fence, NEW_EPOCH), "fence: {fence}");
+        let fixed = MetaFencingEpoch::new(OLD_EPOCH);
+        assert!(!said(fixed, fence, OLD_EPOCH - 1), "an older leader's");
+        let reads = MetaFencingEpoch::new_inactive(OLD_EPOCH);
+        assert!(!said(reads, fence, NEW_EPOCH), "it reads the lease");
+    }
 }

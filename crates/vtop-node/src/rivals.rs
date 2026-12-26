@@ -10,17 +10,40 @@
 //! | Replica set | `t` cannot have written a record unknown to this leader if |
 //! |---|---|
 //! | Any | this leader held `t`, and its own log still has records of `t`: it wrote each of them there first |
-//! | Up to [`HISTORY_DECIDES_UP_TO`] members, `t` granted under the set recorded now | the node that held `t` answered the fence, and its history owns no record of `t` |
-//! | Larger, or `t` is from before the set recorded now | `t` never became an established leader, and the node that held it answered the fence before the chain was read |
+//! | Up to [`HISTORY_DECIDES_UP_TO`] members, `t` granted under the set recorded now | the node that held `t` gave its verdict on `t`, it answered the fence, and its history owns no record of `t` |
+//! | Larger, or `t` is from before the set recorded now | the node that held `t` refused to lead under it, it answered the fence before the chain was read, and this leader's log has no records of its own from an epoch between `t` and `e` |
 //!
 //! Everything else counts as a rival: an epoch the chain does not name or
 //! only as part of a folded run, a holder that did not answer or has no
 //! usable history.
+//!
+//! # The holder may not be the one that led
+//!
+//! Metadata that was restored from an older copy grants an epoch a second time.
+//! The node that gets it passes it over, since the replicas know it already
+//! (`lease_agent/used_epochs.rs`), but the chain names that node now, and not
+//! the one that led under `t` and may still have records of it. The verdict
+//! tells the two apart: a node gives one on an epoch that was new when it asked
+//! for it, and none on an epoch that it passed over. So where the chain has no
+//! verdict, no history of the holder and no answer of it counts. A node that
+//! has no epoch history asks nobody, and its refusal, `lineage_unproven`, says
+//! nothing either.
+//!
+//! What that costs: a node that died between its grant and its verdict looks the
+//! same. Its return ends no wait then, and only a new record does.
+//!
+//! The copy may also have been made between a refusal and a later promotion of the
+//! same node at the same epoch. In a small set its history shows what it wrote. In
+//! a larger one its answer does: records in place of this leader's make its lineage
+//! unprovable, and then it is not among those that answered. Only a leader of a
+//! newer epoch can have cut them. If another node led under that one, the walk ends
+//! there. If this leader did, the walk goes on, and so no refusal below it counts.
 
 use std::collections::VecDeque;
 use uuid::Uuid;
 use vtop_broker::inherited::{FencedHistory, Rival};
 use vtop_meta::transport::{AdminRangeReplicaSetView, AdminTransitionView};
+use vtop_meta::{PromotionOutcome, PromotionRefusal, TransitionOutcome};
 
 /// The largest replica set in which the history of the node that held an epoch
 /// is enough to rule that epoch out.
@@ -43,7 +66,33 @@ const TRANSITIONS_KEPT: usize = 64;
 struct Grant {
     epoch: u64,
     holder: Uuid,
-    established: bool,
+    verdict: Verdict,
+}
+
+/// What the holder of an epoch reported about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    /// It led under it.
+    Led,
+    /// It was new, and the holder did not lead under it.
+    DidNotLead,
+    /// Nothing that says that nobody else led under it before.
+    Nothing,
+}
+
+impl From<&TransitionOutcome> for Verdict {
+    fn from(outcome: &TransitionOutcome) -> Self {
+        let TransitionOutcome::Reported { outcome, .. } = outcome else {
+            return Self::Nothing;
+        };
+        match outcome {
+            PromotionOutcome::Established { .. } => Self::Led,
+            PromotionOutcome::Refused {
+                reason: PromotionRefusal::LineageUnproven,
+            } => Self::Nothing,
+            PromotionOutcome::Refused { .. } => Self::DidNotLead,
+        }
+    }
 }
 
 /// What one scan of the transition chain says about the epochs before the one
@@ -78,13 +127,7 @@ impl GrantHistory {
         self.grants.push_back(Grant {
             epoch: view.epoch_to,
             holder: view.holder_to,
-            established: matches!(
-                &view.outcome,
-                vtop_meta::TransitionOutcome::Reported {
-                    outcome: vtop_meta::PromotionOutcome::Established { .. },
-                    ..
-                }
-            ),
+            verdict: Verdict::from(&view.outcome),
         });
     }
 
@@ -137,6 +180,9 @@ pub(crate) fn rivals(
             .find(|history| history.node_id == node && history.fencing_epoch == fencing_epoch)
     };
     let mut found = Vec::new();
+    // Whether this leader wrote under an epoch above the one that is looked at. It
+    // may have cut what the holder of that one wrote.
+    let mut led_since = false;
     for epoch in (1..fencing_epoch).rev() {
         let Some((chain, grant)) = chain.and_then(|chain| Some((chain, chain.grant_of(epoch)?)))
         else {
@@ -148,14 +194,19 @@ pub(crate) fn rivals(
             break;
         };
         let history = history_of(grant.holder);
+        // If metadata granted it twice, another node may have written them. That
+        // one's log begins with the same records then, so it cuts none of them.
         if grant.holder == leader && history.is_some_and(|own| own.owns_a_record_of(epoch)) {
+            led_since = true;
             continue;
         }
-        let history_decides = set.history_decides(epoch);
+        let history_decides = set.history_decides(epoch) && grant.verdict != Verdict::Nothing;
         let ruled_out = if history_decides {
             history.is_some_and(|history| history.owns_no_record_of(epoch))
         } else {
-            !grant.established && chain.answered.contains(&grant.holder)
+            grant.verdict == Verdict::DidNotLead
+                && !led_since
+                && chain.answered.contains(&grant.holder)
         };
         if ruled_out {
             continue;
@@ -213,15 +264,30 @@ mod tests {
             grant: vtop_meta::GrantKind::Election,
             granted_at_ms: 0,
             granted_apply_index: epoch_to,
-            outcome: vtop_meta::TransitionOutcome::Pending,
+            outcome: TransitionOutcome::Pending,
             mac: None,
         }
     }
 
+    fn refused_for(epoch: u64, holder: Uuid, reason: PromotionRefusal) -> AdminTransitionView {
+        AdminTransitionView {
+            outcome: TransitionOutcome::Reported {
+                outcome: PromotionOutcome::Refused { reason },
+                reported_at_ms: 0,
+                reported_apply_index: epoch,
+            },
+            ..grant(epoch, holder)
+        }
+    }
+
+    fn refused(epoch: u64, holder: Uuid) -> AdminTransitionView {
+        refused_for(epoch, holder, PromotionRefusal::CandidateBehindVoters)
+    }
+
     fn established(epoch: u64, holder: Uuid) -> AdminTransitionView {
         AdminTransitionView {
-            outcome: vtop_meta::TransitionOutcome::Reported {
-                outcome: vtop_meta::PromotionOutcome::Established {
+            outcome: TransitionOutcome::Reported {
+                outcome: PromotionOutcome::Established {
                     boundary_offset: Some(0),
                     sealed_prefix_end: None,
                     quorum: Vec::new(),
@@ -339,19 +405,19 @@ mod tests {
             ("metadata was not asked", None, vec![for_good(4, None)]),
             (
                 "3 is missing",
-                Some(chain(&all, &[grant(1, A), grant(2, B), grant(4, B)])),
+                Some(chain(&all, &[refused(1, A), refused(2, B), refused(4, B)])),
                 vec![for_good(3, None)],
             ),
             (
                 "2 and 3 are one folded run",
-                Some(chain(&all, &[grant(1, A), run(1, 3, B), grant(4, B)])),
+                Some(chain(&all, &[refused(1, A), run(1, 3, B), refused(4, B)])),
                 vec![for_good(3, None)],
             ),
             (
                 "every grant named, every holder answered",
                 Some(chain(
                     &all,
-                    &[grant(1, A), grant(2, B), grant(3, C), grant(4, B)],
+                    &[refused(1, A), refused(2, B), refused(3, C), refused(4, B)],
                 )),
                 vec![],
             ),
@@ -366,7 +432,7 @@ mod tests {
     #[test]
     fn an_epoch_before_the_kept_grants_is_a_rival_for_good() {
         let epochs = TRANSITIONS_KEPT as u64 + 10;
-        let grants: Vec<_> = (1..=epochs).map(|epoch| grant(epoch, B)).collect();
+        let grants: Vec<_> = (1..=epochs).map(|epoch| refused(epoch, B)).collect();
         let read = chain(&[A, B], &grants);
         let leads_at = epochs + 1;
         let histories = [
@@ -400,7 +466,7 @@ mod tests {
                 (
                     "2 never served, B is fenced",
                     vec![A, B, C],
-                    grant(2, B),
+                    refused(2, B),
                     vec![],
                 ),
                 (
@@ -410,8 +476,102 @@ mod tests {
                     vec![for_good(2, Some(B))],
                 ),
             ] {
-                let read = chain(&answered, &[grant(1, A), second, grant(3, C)]);
+                let read = chain(&answered, &[refused(1, A), second, refused(3, C)]);
                 let found = rivals(A, 4, configured(size), Some(&read), &histories);
+                assert_eq!(found, expected, "{case}, {size} members");
+            }
+        }
+    }
+
+    /// Safety: the copy that metadata was restored from has a refusal of B at 2, and
+    /// B led under 2 after all. A led at 3 and may have cut what B wrote. B's log
+    /// shows nothing of 2 then, and another replica of five may still hold it. If A
+    /// wrote nothing since, B's answer is enough.
+    #[test]
+    fn a_refusal_from_before_the_leaders_own_records_rules_nothing_out() {
+        let nothing_of_2 = |node| answer(node, 4, &[(1, 0), (4, 5)], 5);
+        let of_3 = answer(A, 4, &[(1, 0), (3, 5), (4, 6)], 6);
+        let set = recorded(2, 3, &[A, B, C]);
+        let changed = CountedSet {
+            configured_size: 3,
+            recorded: Some(&set),
+        };
+        for (case, counted, third, own, expected) in [
+            (
+                "five members, A wrote under 3",
+                configured(5),
+                established(3, A),
+                of_3.clone(),
+                vec![for_good(2, Some(B))],
+            ),
+            (
+                "a set that was changed since, A wrote under 3",
+                changed,
+                established(3, A),
+                of_3.clone(),
+                vec![for_good(2, Some(B))],
+            ),
+            (
+                "five members, nobody wrote since",
+                configured(5),
+                refused(3, C),
+                nothing_of_2(A),
+                vec![],
+            ),
+            (
+                "three members, B's history decides",
+                configured(3),
+                established(3, A),
+                of_3,
+                vec![],
+            ),
+        ] {
+            let read = chain(&[A, B, C], &[established(1, A), refused(2, B), third]);
+            let histories = [own, nothing_of_2(B), nothing_of_2(C)];
+            let found = rivals(A, 4, counted, Some(&read), &histories);
+            assert_eq!(found, expected, "{case}");
+        }
+    }
+
+    /// Safety: metadata was restored from a copy that ends at 1, so it granted 2
+    /// a second time, and B passed it over. Another node led under 2, and the
+    /// chain does not name it, so nothing that B answers speaks for that node.
+    /// What does is B's verdict, which it gives only on an epoch that was new.
+    #[test]
+    fn an_epoch_without_a_verdict_is_a_rival_for_good() {
+        let nothing_of_2 = |node| answer(node, 4, &[(1, 0), (4, 6)], 6);
+        let of_2 = answer(A, 4, &[(1, 0), (2, 5), (4, 6)], 6);
+        let without_a_history = PromotionRefusal::LineageUnproven;
+        for size in [3, 5] {
+            for (case, second, own, expected) in [
+                ("no verdict", grant(2, B), nothing_of_2(A), Some(B)),
+                (
+                    "B had no history to ask with",
+                    refused_for(2, B, without_a_history),
+                    nothing_of_2(A),
+                    Some(B),
+                ),
+                ("B's verdict", refused(2, B), nothing_of_2(A), None),
+                (
+                    "it is the leader's own, which passed it over",
+                    grant(2, A),
+                    nothing_of_2(A),
+                    Some(A),
+                ),
+                (
+                    "and the leader's log has records of it",
+                    grant(2, A),
+                    of_2.clone(),
+                    None,
+                ),
+            ] {
+                let read = chain(&[A, B, C], &[established(1, A), second, refused(3, C)]);
+                let histories = [own, nothing_of_2(B), nothing_of_2(C)];
+                let found = rivals(A, 4, configured(size), Some(&read), &histories);
+                let expected: Vec<_> = expected
+                    .map(|holder| for_good(2, Some(holder)))
+                    .into_iter()
+                    .collect();
                 assert_eq!(found, expected, "{case}, {size} members");
             }
         }
@@ -468,7 +628,7 @@ mod tests {
         let gone = answer(A, 4, &[(1, 0), (3, 5), (4, 5)], 5);
         let read = chain(
             &[A, B, C],
-            &[established(1, A), grant(2, C), established(3, A)],
+            &[established(1, A), refused(2, C), established(3, A)],
         );
         let c = answer(C, 4, &[(1, 0), (4, 5)], 5);
         for (case, size, own, expected) in [
@@ -480,10 +640,10 @@ mod tests {
             ),
             ("three members, it owns none of 3", 3, &gone, vec![]),
             (
-                "five members, its record of 3 is there",
+                "five members, its record of 3 is there, and 2 is from before it",
                 5,
                 &still_there,
-                vec![],
+                vec![for_good(2, Some(C))],
             ),
             (
                 "five members, it owns none of 3",
@@ -514,8 +674,8 @@ mod tests {
             &[
                 established(1, A),
                 established(2, B),
-                grant(3, C),
-                grant(4, C),
+                refused(3, C),
+                refused(4, C),
                 established(5, A),
             ],
         );

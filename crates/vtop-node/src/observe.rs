@@ -360,7 +360,9 @@ fn log_failing_gauge() -> Result<IntGaugeVec, String> {
         "1 while this replica's storage refuses the operation: \"append\" is a write to the \
          log, back to 0 with the next record written; \"read\" is a read of the log, on a leader \
          only; \"producer_epoch\" is the record of a new producer epoch, without which new \
-         producers are refused. A leader keeps its lease meanwhile (#727)",
+         producers are refused; \"leader_history\" is a read of the damaged file \
+         fencing-epochs.leader, back to 0 when a leader has written it anew. A leader keeps its \
+         lease meanwhile (#727)",
         &["topic", "range", "operation"],
     )
 }
@@ -370,6 +372,7 @@ fn set_log_failing(gauge: &IntGaugeVec, range: &[&str; 2], failing: LogFailing) 
         ("append", Some(failing.append)),
         ("read", failing.read),
         ("producer_epoch", Some(failing.producer_epoch)),
+        ("leader_history", Some(failing.leader_history)),
     ] {
         let labels = [range[0], range[1], operation];
         match now {
@@ -2778,6 +2781,7 @@ pub struct PromotionRefusalCollector {
     range_labels: [String; 2],
     refusals: CounterFamily,
     attested: CounterFamily,
+    epochs_not_used: CounterFamily,
     campaign_withheld: IntGaugeVec,
 }
 
@@ -2802,10 +2806,18 @@ impl PromotionRefusalCollector {
                  of unproven lineage (vtopctl node promote-unproven); each may have lost records",
                 &["topic", "range"],
             )?,
+            epochs_not_used: CounterFamily::new(
+                "broker_epochs_not_used_total",
+                "Epochs of this range that metadata granted this node and it did not lead under, \
+                 because replicas knew them already; most likely metadata was restored from an \
+                 older copy",
+                &["topic", "range"],
+            )?,
             campaign_withheld: gauge_vec(
                 "broker_campaign_withheld",
                 "1 while this range's lease is free and this node is not campaigning for it, \
-                 because its last attempt to lead was refused or failed",
+                 because its last attempt to lead was refused or failed, or too few replicas say \
+                 which epochs were used",
                 &["topic", "range"],
             )?,
         })
@@ -2814,7 +2826,11 @@ impl PromotionRefusalCollector {
 
 impl Collector for PromotionRefusalCollector {
     fn desc(&self) -> Vec<&Desc> {
-        let mut descs = vec![&self.refusals.desc, &self.attested.desc];
+        let mut descs = vec![
+            &self.refusals.desc,
+            &self.attested.desc,
+            &self.epochs_not_used.desc,
+        ];
         descs.extend(self.campaign_withheld.desc());
         descs
     }
@@ -2835,6 +2851,10 @@ impl Collector for PromotionRefusalCollector {
                 })),
             self.attested
                 .family([(vec![topic.as_str(), range.as_str()], self.counts.attested())]),
+            self.epochs_not_used.family([(
+                vec![topic.as_str(), range.as_str()],
+                self.counts.unused_epochs(),
+            )]),
         ];
         families.extend(self.campaign_withheld.collect());
         families
@@ -4129,7 +4149,14 @@ mod tests {
         counts.record(vtop_meta::PromotionRefusal::LineageUnproven);
         counts.record(vtop_meta::PromotionRefusal::QuorumUnavailable);
         counts.record_attested();
+        let not_used = format!(
+            "vtop_broker_epochs_not_used_total{{topic=\"events\",range=\"{}\"}}",
+            range.range_id
+        );
+        assert!(waiting.contains(&format!("{not_used} 0")), "{waiting}");
+        counts.record_unused_epoch();
         let text = scrape(&registry);
+        assert!(text.contains(&format!("{not_used} 1")), "{text}");
         assert!(
             text.contains(&format!("{} 2", series("lineage_unproven"))),
             "{text}"
@@ -4496,7 +4523,7 @@ mod tests {
             ))
             .unwrap();
         assert!(takes_a_record(&broker, 1, 0));
-        for operation in ["append", "read", "producer_epoch"] {
+        for operation in ["append", "read", "producer_epoch", "leader_history"] {
             assert_eq!(log_failing_of(&registry, operation), Some(0), "{operation}");
         }
 
@@ -4695,6 +4722,7 @@ mod tests {
             append: true,
             read: Some(true),
             producer_epoch: false,
+            leader_history: true,
         }))));
         let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
         let view = Arc::clone(&role) as Arc<dyn ReplicaObservation>;
@@ -4704,18 +4732,19 @@ mod tests {
             ))
             .unwrap();
         let exported = || {
-            ["append", "read", "producer_epoch"]
+            ["append", "read", "producer_epoch", "leader_history"]
                 .map(|operation| log_failing_of(&registry, operation))
         };
-        assert_eq!(exported(), [Some(1), Some(1), Some(0)]);
+        assert_eq!(exported(), [Some(1), Some(1), Some(0), Some(1)]);
         *role.0.lock().unwrap() = None;
-        assert_eq!(exported(), [Some(1), Some(1), Some(0)]);
+        assert_eq!(exported(), [Some(1), Some(1), Some(0), Some(1)]);
         *role.0.lock().unwrap() = Some(LogFailing {
             append: false,
             read: None,
             producer_epoch: false,
+            leader_history: false,
         });
-        assert_eq!(exported(), [Some(0), None, Some(0)]);
+        assert_eq!(exported(), [Some(0), None, Some(0), Some(0)]);
     }
 
     /// The one that matters most: after a steal, metadata's lease is live for

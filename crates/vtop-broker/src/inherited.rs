@@ -32,7 +32,8 @@
 //! What makes an epoch a rival is decided where the promotion is
 //! (`vtop-node`, `rivals.rs`). In a replica set of up to three that has not
 //! changed since the epoch, one can be ruled out later, when its holder opens a
-//! session and its history owns no record of that epoch.
+//! session and its history owns no record of that epoch. Not if metadata has no
+//! verdict of the holder on it: then another node may have led under it.
 //!
 //! # What waits
 //!
@@ -64,7 +65,8 @@ pub struct Rival {
     /// Whether the holder's history alone can rule the epoch out: in a small
     /// replica set a leader's record on a second disk is on a majority. In a
     /// larger one it is not, and the history of one replica proves nothing
-    /// about the others.
+    /// about the others. Nor does it if the holder never gave its verdict on the
+    /// epoch, since it may not be the node that led under it.
     pub history_rules_out: bool,
 }
 

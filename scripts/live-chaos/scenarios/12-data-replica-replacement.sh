@@ -169,11 +169,10 @@ log "metadata knows the topic and $RF data nodes, each in its own failure domain
 
 # --- data plane -------------------------------------------------------------
 EXPECTED_FIRST_EPOCH=1
-F1=$(start_follower 1 "" "$EXPECTED_FIRST_EPOCH")
-# F2 WATCHES METADATA. It has to survive the replacement, and the epoch moves
-# several times on the way through — a follower pinned to the epoch it was born
-# at refuses every append once metadata mints a newer one, so the restarted
-# leader could never form a quorum with it.
+# BOTH WATCH METADATA. The epoch moves several times on the way through, and a
+# follower pinned to the epoch it was born at refuses every append once metadata
+# mints a newer one, so the restarted leader could never form a quorum with it.
+F1=$(start_follower 1 "" "" "$LEADER_ID")
 F2=$(start_follower 2 "" "" "$LEADER_ID")
 LEADER=$(start_leader_with_lease "$LEADER_ID" replacement)
 log "data plane up: leader plus two followers"
