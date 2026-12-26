@@ -972,6 +972,15 @@ impl ActiveSegment {
             .contains_key(&(producer_id, producer_epoch))
     }
 
+    /// The only sequence at which this segment takes a new record of
+    /// `producer_id` at `producer_epoch`: the one after the newest it holds, or
+    /// zero.
+    pub fn next_sequence(&self, producer_id: Uuid, producer_epoch: u64) -> u64 {
+        self.producer_states
+            .get(&(producer_id, producer_epoch))
+            .map_or(0, |state| state.latest_sequence.saturating_add(1))
+    }
+
     /// The offsets of the first and the last record of `producer_id` at
     /// `producer_epoch` that this segment remembers for its retries. `None` if
     /// it remembers none, which does not say that it holds none
