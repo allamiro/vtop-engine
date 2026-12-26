@@ -81,12 +81,28 @@ run_files() { # KIND ID: what is kept of a run, relative to the directory above 
     find "$2" -type f -not -path '*/snap-*'
   fi
 }
-clean() { # DIR
+# clean KIND DIR: the lab goes, and of the store snapshots those that are counted: a row's evidence is all that is left
+# of its bucket then, so it has to be whole and in the results bucket first. Any other snapshot stays, with a line.
+clean() {
+  local kind dir gone kept
   if command -v docker > /dev/null; then
     docker ps -aq | xargs docker rm -f > /dev/null 2>&1
     docker volume prune -af > /dev/null 2>&1
   fi
-  find "$1" -type d -name 'snap-*' -prune -exec rm -rf {} + 2> /dev/null
+  [ -n "$(find "$2" -type d -name 'snap-*' -prune 2> /dev/null)" ] || return 0
+  if ! sync_up 900 all; then
+    say "WARNING: the evidence is not uploaded, so the store snapshots of ${2##*/} stay"
+    return 0
+  fi
+  # Of every run so far: an upload that failed after an earlier stage may have worked now.
+  while IFS='|' read -r kind dir; do
+    [ "$kind" != soak ] || continue
+    gone="$(python3 "$KIT/kit.py" counted "$dir/$kind.csv" 2> "$ROOT/kept")"
+    [ -z "$gone" ] || tr '\n' '\0' <<< "$gone" | xargs -0 rm -rf --
+    while read -r kept; do
+      [ -z "$kept" ] || say "WARNING: ${dir##*/}: $kept"
+    done < "$ROOT/kept"
+  done < "$ROOT/runs"
 }
 
 # run_one KIND PLAN HOST_CLASS TOOLS ID MINUTES: one run, new or resumed. Every argument is repeated on a resume:
@@ -119,19 +135,26 @@ usable() { # KIND DIR: at least one row is ok. A soak's verdict is a result eith
 }
 
 gate() {
-  local name kind plan minutes class tools must assert id left
+  local name kind plan minutes class tools must assert id left try
   while IFS='|' read -r name kind plan minutes class tools must assert <&3; do
     id="$kind-$VERSION-gate"
     [ ! -f "$DONE/$id" ] || continue
-    left=$((GATE_MINUTES - $(since_boot)))
-    [ "$left" -ge 1 ] || finish 1 "GATE FAILED: over $GATE_MINUTES minutes since the first boot, before $id"
-    rm -rf "$(run_dir "$kind" "$id")"
-    register "$kind" "$(run_dir "$kind" "$id")"
-    if ! run_one "$kind" "$plan" "$class" "${tools:-$([ "$kind" = soak ] || echo vtop)}" "$id" "$left"; then
-      finish 1 "GATE FAILED: $id did not end well"
-    fi
+    for try in 1 2; do
+      left=$((GATE_MINUTES - $(since_boot)))
+      [ "$left" -ge 1 ] || finish 1 "GATE FAILED: over $GATE_MINUTES minutes since the first boot, before $id"
+      rm -rf "$(run_dir "$kind" "$id")"
+      register "$kind" "$(run_dir "$kind" "$id")"
+      ! run_one "$kind" "$plan" "$class" "${tools:-$([ "$kind" = soak ] || echo vtop)}" "$id" "$left" || break
+      # Without a row it was the set-up that failed, and that may have been one download. A row is an answer.
+      if [ "$try" = 2 ] || [ "$kind" = soak ] || [ "$(rows "$kind" "$(run_dir "$kind" "$id")")" -gt 0 ]; then
+        finish 1 "GATE FAILED: $id did not end well"
+      fi
+      say "GATE $id ended before its first row: once more"
+      clean "$kind" "$(run_dir "$kind" "$id")"
+      sleep "$TICK"
+    done
     passed "$kind" "$(run_dir "$kind" "$id")" || finish 1 "GATE FAILED: $id has a row that is not ok"
-    clean "$(run_dir "$kind" "$id")"
+    clean "$kind" "$(run_dir "$kind" "$id")"
     pack "$kind" "$id"
     touch "$DONE/$id"
     say "GATE $id ok"
@@ -239,7 +262,7 @@ stage() { # NUMBER NAME KIND PLAN MINUTES HOST_CLASS TOOLS MUST_PASS ASSERT
     say "START $id try=$try left=${left}min"
     run_one "$kind" "$plan" "$class" "$tools" "$id" "$limit"
     status=$?
-    clean "$dir"
+    clean "$kind" "$dir"
     say "END $id status=$status rows=$(rows "$kind" "$dir")"
     if [ "$status" -eq 0 ]; then ok=1; break; fi
     [ "$kind" != soak ] || break

@@ -95,6 +95,17 @@ def engine_commit(repo: str = REPO, ref: str | None = None) -> str:
     return sha
 
 
+RELEASE_TAG = re.compile(r"^v\d+\.\d+\.\d+(-rc\.\d+)?$")
+UNRELEASED = "unreleased"
+
+
+def engine_release(ref: str | None = None) -> str:
+    """The release recorded as `vtop_release` beside `vtop_commit`: the tag that VTOP_ENGINE_REF names, or `unreleased`
+    for an engine built from a commit. `engine_commit` has checked that the tag is what the checkout builds."""
+    ref = os.environ.get("VTOP_ENGINE_REF", "") if ref is None else ref
+    return ref if RELEASE_TAG.match(ref) else UNRELEASED
+
+
 def engine_ref_refusal(repo: str = REPO) -> str | None:
     """Why VTOP_ENGINE_REF is refused (`engine_commit`), for a runner to print and exit 2 on before any Docker work,
     or None when it is unset or names this checkout's engine."""

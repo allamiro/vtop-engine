@@ -1153,7 +1153,7 @@ def test_the_outage_cell_counts_a_loss_and_what_of_it_lies_in_the_bucket(tmp_pat
 
 @pytest.mark.parametrize("tool", [{"refused": 0}, {"log": _back(11, 0, 1000)}])
 @pytest.mark.parametrize("harm, column", [
-    ("lost", "gaps"), ("torn", "torn_objects"), ("foreign", "unexpected")])
+    ("lost", "gaps"), ("torn", "torn_objects"), ("foreign", "unexpected"), ("changed", "altered_lines")])
 def test_harm_to_vtops_records_is_never_refused_with_the_row(tmp_path, monkeypatch, tool, harm, column):
     """Such a row was refused for its outages, and the refusal said that no record is missing."""
     real = _OutageTool.snapshot
@@ -1167,6 +1167,8 @@ def test_harm_to_vtops_records_is_never_refused_with_the_row(tmp_path, monkeypat
             snap.objects["vtop/o1.manifest.json"] = _manifest("vtop/o1.jsonl.gz")
         elif harm == "foreign":
             snap.objects[key] = gzip.compress(body + producer.record(746, self.tag, 500, 100) + b"\n", mtime=0)
+        elif harm == "changed":
+            snap.objects[key] = gzip.compress(body[:-9] + bytes([body[-9] ^ 1]) + body[-8:], mtime=0)
         return snap
 
     monkeypatch.setattr(_OutageTool, "snapshot", spoiled)
@@ -1511,6 +1513,27 @@ def test_assert_no_loss_fails_on_vtops_loss_and_on_no_result_and_prints_another_
     fixture.update_rows(run_dir, "vtop", "store-outage", gaps="1")
     assert assert_no_loss.main([run_dir]) == 1  # a loss wins over a row with no result
     assert "FAIL: vtop/strong-small/store-outage/2/1024: LOSS: 1 of" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("column", ["altered_lines", "torn_objects", "unexpected"])
+def test_assert_no_loss_never_calls_a_spoilt_record_no_loss(tmp_path, capsys, column):
+    run_dir = _loss_run(tmp_path, "hosted-store-outage", "r1")
+    fixture.update_rows(run_dir, "vector", "store-outage", **{column: "7"})
+    assert assert_no_loss.main([run_dir]) == 0
+    out = capsys.readouterr().out
+    assert "vector/acks-small/store-outage/1/1024: NOT WHOLE (measured): 0 of" in out
+    fixture.update_rows(run_dir, "vtop", "store-outage", **{column: "3"})
+    assert assert_no_loss.main([run_dir]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL: vtop/strong-small/store-outage/1/1024: NOT WHOLE: 0 of" in out
+    assert not [line for line in out.splitlines() if ": no loss:" in line and "/vtop" in line]
+
+
+def test_a_vtop_row_whose_lines_were_not_compared_has_no_result(tmp_path, capsys):
+    run_dir = _loss_run(tmp_path, "hosted-store-outage", "r1")
+    fixture.update_rows(run_dir, "vtop", "store-outage", altered_lines="")
+    assert assert_no_loss.main([run_dir]) == 3
+    assert "NO RESULT: 0 of" in (said := capsys.readouterr().out) and "not counted how many altered" in said
 
 
 @pytest.mark.parametrize("status, note", [("failed", "the tool died"), ("refused", "did not pass its smoke")])

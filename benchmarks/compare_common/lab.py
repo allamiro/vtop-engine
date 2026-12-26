@@ -16,8 +16,11 @@ import json
 import os
 import re
 import subprocess
+import time
 from collections.abc import Sequence
 from typing import Any
+
+from compare_common import docker_api, runner
 
 BENCH = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPO = os.path.dirname(BENCH)
@@ -132,6 +135,40 @@ def container_exit(name: str) -> dict[str, Any]:
         raise RuntimeError("missing container state")
     return {"running": state.get("Running"), "exit_code": state.get("ExitCode"), "error": state.get("Error", ""),
             "oom_killed": state.get("OOMKilled")}
+
+
+class ToolLives:
+    """Counts the lives of a run's tool that the kernel ended for memory. For a `Lab` with a `container()`."""
+
+    memory_kills = 0  # as far as they were looked at
+
+    def end_of_life(self) -> dict[str, Any]:
+        """How the tool's present life stands or ended. A restart forgets it, so a cell asks before each."""
+        state = container_exit(self.container())
+        if not isinstance(state.get("oom_killed"), bool):
+            raise RuntimeError("missing container OOMKilled status")
+        self.memory_kills += state["oom_killed"]
+        return state
+
+    def kill(self) -> float:
+        """Kill the tool; when that was. A tool that is gone by itself by then has failed: that is its own result, and
+        the run goes on with the next row. Docker's other answers are the harness's own fault."""
+        name = self.container()
+        try:
+            docker_api.kill(name)
+        except docker_api.DockerError as exc:
+            if container_exit(name)["running"]:
+                raise
+            raise runner.ToolFailed("the tool had exited by itself when the harness came to kill it") from exc
+        return time.time()
+
+    def exit_note(self) -> str:
+        """The tool's state at the end of the run, for the row's note; '' when there is no container to ask."""
+        if not self.container():
+            return ""
+        state = self.end_of_life()
+        memory = f"killed for memory {self.memory_kills}x" if self.memory_kills else "never killed for memory"
+        return f"tool at the end: {'running' if state['running'] else 'exit code ' + str(state['exit_code'])}, {memory}"
 
 
 def exit_note(name: str) -> str:

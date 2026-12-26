@@ -99,6 +99,9 @@ workload offers (aws-cli's `max_concurrent_requests` is one pool shared by files
 split a file under `--s3-upload-cutoff`, 200 MiB by default; s5cmd splits above `--part-size`, 50 MiB by default;
 VTOP's 20 MiB object has 3 parts of 8 MiB). A setting that misses the cell's target is refused.
 
+Every row keeps what it counted in `logs/<key>/stored.jsonl.gz`: every object's key, size and SHA-256, and what a manifest
+names ([how it is used](../archive_compare/README.md#what-is-kept-of-the-bucket)).
+
 ## Known gaps and deviations
 
 - The issue's `calibrate` cell is not a row of its own: every run carries its two bracketing calibrations.

@@ -1,6 +1,6 @@
 """The benchmark host's uploader: the queue's notes and this round's runs, to the launch's bucket.
 
-    python3 sync.py light      the small files (up to 2 MB): after every finished row
+    python3 sync.py light      the small files (up to 2 MB) and every row's evidence: after every finished row
     python3 sync.py all        everything: at the end of a stage, of the queue, and at the deadline
     python3 sync.py get KEY    print an object. Exit 3 when it is not there, 1 when that could not be found out
 
@@ -20,6 +20,7 @@ import tempfile
 
 ROOT = os.environ.get("VTOP_KIT_ROOT", "/opt/vtop")
 LIGHT_BYTES = 2_000_000
+EVIDENCE = ("stored.jsonl.gz", "missing-repeated.json.gz")  # compare_common/row_evidence.py
 GZIP_BYTES = 20_000_000
 
 
@@ -110,7 +111,8 @@ def upload(mode):
         try:
             facts = os.stat(path)
             mark = [facts.st_size, facts.st_mtime]
-            if (mode == "light" and facts.st_size > LIGHT_BYTES) or seen.get(key) == mark:
+            large = facts.st_size > LIGHT_BYTES and os.path.basename(path) not in EVIDENCE
+            if (mode == "light" and large) or seen.get(key) == mark:
                 continue
             if facts.st_size > GZIP_BYTES and not path.endswith(".tgz"):
                 with tempfile.NamedTemporaryFile(dir=os.environ.get("VTOP_KIT_TMP", "/data/tmp")) as packed:

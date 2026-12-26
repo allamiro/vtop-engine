@@ -9,7 +9,8 @@ name: spool comparison (VTOP, Vector, Fluent Bit)
 # generator's rotations, the checker and one rotation kill end to end),
 # `hosted-crash` (crash-K1..K3, 9 kills per kind per tool), `hosted-rotation`
 # (crash-K4-rotation and down-while-rotating in both rotation styles),
-# `hosted-spool` (both of these on VTOP's Syslog-spool source, VTOP alone) or
+# `hosted-spool` (both of these on VTOP's Syslog-spool source, VTOP alone; the job
+# fails when no kill came between the first archived line and the last) or
 # `hosted-live` (live-check on both sources: the generator beside each tool at a
 # small fixed rate, and at a rate no generator can write; the job fails unless
 # `compare_common.assert_live` finds the first `ok` and the second refused). Each
@@ -85,6 +86,15 @@ jobs:
         working-directory: benchmarks
         run: |
           python3 -m compare_common.assert_live \
+            "spool_compare/results/spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+      # VTOP lost and spoilt no line, and K1, K2 and K3 each had a kill between its first and its last archived line. One
+      # before the first says nothing about lines that the engine holds for done, one after the last nothing at all.
+      - name: No line was lost, and each kind of kill came when some were archived
+        if: env.PLAN == 'hosted-spool'
+        working-directory: benchmarks
+        run: |
+          python3 -m spool_compare.assert_kill_points \
             "spool_compare/results/spool-${PLAN}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
       - name: Upload the run directory

@@ -57,6 +57,43 @@ tools read both with the same input) and `rotation` (`rename`, `copytruncate`). 
 `full` run on both sources for every tool. The crash and rotation cells of `hosted-crash`, `hosted-rotation` and
 `full` run on `file`; `hosted-spool` and `full-spool` run them on `syslog-spool`, for VTOP alone.
 
+**Where the kills of a spool run fall.** A kill before the first archived line says nothing about lines that the engine
+holds for done. The hosted run of v0.11.1 had only such kills: K1 and K2 came at the 1st to 3rd PUT, and K3 and K4 before
+the first batch was old enough. VTOP has 8 batches on the wire, and each sends its object, then its manifest, and keeps
+its place until both are verified. So the first 8 PUTs can all be objects, and by the 17th at least one batch is
+archived. `full-spool` and `jan-spool-correct` draw N from 6 to 20, `hosted-spool`, with fewer files, from 3 to 12.
+
+K3 goes by time after each start. By default that is 5 to 40 seconds, and a VTOP that has all lines archived by then is
+killed with nothing to do. A hosted run had its 1,600,000 lines of the spool archived 1.3 to 6.6 s after the start, and
+its first K3 kills came at 22.6 to 31.4 s. `hosted-spool` now draws from 2 to 3.5 s. `full-spool` and
+`jan-spool-correct` have 6,000,000 lines and draw from 4 to 7 s: their batches are twice as large, 8 of them are
+compressed at once on two CPUs, and on the dedicated host the first of such batches was committed 3.3 to 3.4 s after the
+start (v0.12.7, on files).
+
+No such time is known for the spool on that host. In the December round all three of VTOP's spool drains (v0.12.7, 21
+million lines, 2 GiB of memory) were killed for memory before the first commit. Since v0.12.10 one read pass of the
+spool source is bounded ([#1169](https://github.com/allamiro/vtop-engine/pull/1169)): on a hosted runner 65 spools of 64
+MiB were archived under 2 GiB with a peak of 550 MB. That has not been run on the dedicated host, so its first K3 run
+shows whether these seconds fit.
+
+Work that is archived is not done again, so the three kills of a run add up. At the speeds measured they still leave
+lines to archive after the third.
+
+`python3 -m spool_compare.assert_kill_points <run>` (from `benchmarks/`) judges all this. It exits 1 when a VTOP row
+lost or spoilt a line. It exits 3 when such a row has no result or fewer kills than planned, when
+`kills.csv` lists other kills than the row counts, or when one of K1, K2 and K3 has no kill with some of
+the lines archived and some not. In the last case the rows stay valid.
+
+These keep their kill points:
+
+- **The plans that compare tools** (`hosted-crash`, `full`, `jan-files-correct-*`), since every tool gets the same
+  schedule. Fluent Bit and Vector write no manifests, and three kills at the 20th PUT would not be reached. K3 has its
+  default of 5 to 40 s there, which falls into the drain of the slower tools and, for VTOP, after its last line at these
+  sizes. So the check says `NOT SHOWN` for K3 of `jan-files-correct-vtop`.
+- **K4**, everywhere. In the hosted run VTOP had archived every line written so far at each K4 kill. So the cell tested
+  the rotation and the lines written while the tool was down, not a rotation with unread lines. The check prints K4 and
+  does not judge it.
+
 **A live cell is refused when its generator cannot write the rate.** Before the tool starts, the runner runs the
 generator flat out for five seconds (the same writer, line size, rotation and volume, in a directory no tool reads)
 and measures the last four. A rate above 0.8 of that is a `refused` row that names both figures; an accepted row
@@ -73,16 +110,27 @@ plan sleeps between runs (its `cooldown_seconds`; `--cooldown-seconds` overrides
 | plan | what | rows | projected |
 |---|---|---|---|
 | `jan-drain-spool` | the 4 GiB drain on both sources, the three tools, Vector in both profiles | 32 | 4.5 hours |
+| `jan-drain-spool-vtop` | the same drain on the syslog spool alone, VTOP | 4 | 0.6 hours |
 | `jan-live` | the live cell on both sources, the three tools (Vector `acks`), at half the slowest tool's December drain rate for the source | 24 | 5.8 hours |
 | `jan-spool-correct` | the full-size kill and rotation cells on the syslog spool, VTOP | 22 | 3.2 hours |
 | `jan-files-correct-vtop` | the same on files, VTOP | 22 | 3.2 hours |
 | `jan-files-correct-others` | the same on files, Fluent Bit and Vector in both profiles | 66 | 9.7 hours |
 
+**No drain of a syslog spool by VTOP has passed on the dedicated host yet.** All three of the December round (v0.12.7)
+were killed for memory. `jan-drain-spool-vtop` repeats them on a later release at the same size and limits: 21,474,836
+lines in files of 64 MiB, 2 CPUs, 2 GiB and no swap. It is a stage of `january-a1`; `jan-drain-spool` keeps the
+comparison of the tools. `python3 -m spool_compare.assert_drained <run>` (from `benchmarks/`) judges it. It exits 1 when
+VTOP lost or spoilt a line, was killed for memory, ended by itself, or had stored nothing after the plan's 12 minutes. It
+exits 3 when a row is missing, not `ok` for another reason or does not say, when
+VTOP was not running at the end of a drain, and when a drain had other lines than the plan or a tool more than those
+limits. It prints the limits and each drain's sampled peak memory. A drain that fails has no peak: its row says how the
+tool ended. Lines are counted by id, not compared byte for byte.
+
 | VTOP source | covered by | not covered in this round |
 |---|---|---|
 | `file` | `jan-drain-spool`, `jan-live`, `jan-files-correct-vtop` | live with `copytruncate` |
 | `file` in whole-file mode | no plan here or in `archive_compare` | everything: [`link_compare`](../link_compare/) is its harness |
-| `syslog_spool` | `jan-drain-spool`, `jan-live`, `jan-spool-correct` | live with `copytruncate`; Vector and Fluent Bit under kills (they read both directories with one input, so `jan-files-correct-others` is their result) |
+| `syslog_spool` | `jan-drain-spool-vtop`, `jan-drain-spool`, `jan-live`, `jan-spool-correct` | live with `copytruncate`; Vector and Fluent Bit under kills (they read both directories with one input, so `jan-files-correct-others` is their result) |
 | `kafka` | `jan-kafka-correct` in [`archive_compare`](../archive_compare/README.md) | drain and live (December's `dec-drain` and `dec-live`, on v0.12.7, are the latest) |
 
 `dec-drain` is the December 2026 run `spool-v0127-drain` as it was run; a test compares it with the plan that run
@@ -158,15 +206,25 @@ on to its next stage only after a 0 stops at a live round that measured nothing.
 `results/<run-id>/spool.csv` (one row per system, profile, cell, variant and repetition; the columns are
 `compare_common.schema`'s plus [`kind.py`](kind.py)'s), `kills.csv` (one row per kill: kind, trigger, the
 Nth PUT or the seeded time, kill and restart times, the seconds from that restart to the first object the
-tool wrote before the next kill, or that there was none, and the tool's last log line; the CSV's
+tool wrote before the next kill, or that there was none, the tool's last log line, the row's `source` and
+`rotation`, and `records_archived_before`: how many lines were archived when the kill came, 0 included; the CSV's
 `seconds_to_first_object_after_restart` is the median over the run's restarts, one with no object counted as
 the longest), `environment.json` (host,
 Docker VM, limits, image digests, every configuration verbatim with its sha256, the telemetry statement
 and the durability settings of each tool (`durability`, e.g. Fluent Bit's `storage.type` and `db.sync`),
 the plan, the command that started the run and one more per resume (`commands`; a path outside the repository keeps
 only its last part), the deviations), and `logs/<key>/` (the tool's log, the tap trace in K1 and K2, the
-generator's state, the bucket snapshot the checker read; the hosted workflow uploads the snapshots on their own, and
+generator's state, the bucket snapshot the checker read,
+[what is kept of it](../archive_compare/README.md#what-is-kept-of-the-bucket) and the list of missing and repeated
+lines; the hosted workflow uploads the snapshots on their own, and
 only when the job failed).
+
+Every row's `note` ends with how the tool's container was at the end, and says whether the kernel killed it for memory;
+`memory_kills` holds how often. A tool killed for memory did not get a fair run at that limit, and the row says so.
+`unnamed_only` counts VTOP's lines whose only copies lie in objects that no manifest names. VTOP does not hold those for
+archived, so more than 0 is a loss even where `gaps` is 0. `gaps` and `duplicates` take every object, as for the other
+tools and as in every table before. `altered_lines` counts VTOP's stored lines that are not byte for byte what the
+generator wrote for the id in them; it is blank for the other tools, which wrap a line, and in timed cells.
 
 ## Deviations (rule 15), recorded in every run's `environment.json`
 
