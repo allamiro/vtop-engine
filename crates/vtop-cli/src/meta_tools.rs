@@ -21,8 +21,30 @@ use vtop_meta::{
 use vtop_meta::{AdminTransitionView, GrantKind, PromotionOutcome, TransitionOutcome};
 use vtop_protocol::ReplicaEpochStart;
 
+// In groups because of the stack of a debug build. clap defines all arguments of
+// an enum in one function, which takes about 8 KiB of stack for each of them. As
+// one enum these took 1.3 MiB of the 2 MiB of a test thread, and that in every
+// command of vtopctl: each defines them all before it parses its own.
+//
+// The groups change nothing for who calls it. They have no doc comment: clap
+// would take it for the text of `meta`.
 #[derive(Subcommand, Debug)]
 pub enum MetaCommand {
+    #[command(flatten)]
+    Cluster(MetaClusterCommand),
+    #[command(flatten)]
+    Segment(MetaSegmentCommand),
+    #[command(flatten)]
+    Placement(MetaPlacementCommand),
+    #[command(flatten)]
+    Replacement(MetaReplacementCommand),
+    #[command(flatten)]
+    Retention(MetaRetentionCommand),
+}
+
+// The metadata group, its topics and leases, and the nodes and replica sets.
+#[derive(Subcommand, Debug)]
+pub enum MetaClusterCommand {
     /// Show Raft status and membership from the admin endpoint.
     Status {
         #[command(flatten)]
@@ -278,6 +300,11 @@ pub enum MetaCommand {
         #[arg(long)]
         request_id: Option<Uuid>,
     },
+}
+
+// Sealed segments, and the proof that they are archived.
+#[derive(Subcommand, Debug)]
+pub enum MetaSegmentCommand {
     /// Propose raw `CommitTierEvidence` (escape hatch for evidence produced
     /// by tooling other than `vtopctl tier copy`).
     CommitTierEvidence {
@@ -393,6 +420,11 @@ pub enum MetaCommand {
         #[arg(long)]
         request_id: Option<Uuid>,
     },
+}
+
+// Where the replicas of a segment are.
+#[derive(Subcommand, Debug)]
+pub enum MetaPlacementCommand {
     /// Read a segment's placement, generation, and any open rebalance (#308).
     ///
     /// THE READ EVERY OTHER COMMAND IN THIS FLOW DEPENDS ON. They all take
@@ -588,6 +620,11 @@ pub enum MetaCommand {
         #[arg(long)]
         request_id: Option<Uuid>,
     },
+}
+
+// A replica that takes the place of another.
+#[derive(Subcommand, Debug)]
+pub enum MetaReplacementCommand {
     /// Commit evidence that a replacement replica really holds the segment
     /// (#181).
     ///
@@ -679,6 +716,11 @@ pub enum MetaCommand {
         #[arg(long)]
         request_id: Option<Uuid>,
     },
+}
+
+// What may be deleted, and when.
+#[derive(Subcommand, Debug)]
+pub enum MetaRetentionCommand {
     /// Propose `SetTopicRetentionPolicy` (create with no
     /// --expected-generation; CAS-update with one).
     SetRetentionPolicy {
@@ -1062,7 +1104,7 @@ fn check_replacement_proof(
 
 async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
     match command {
-        MetaCommand::Status { common } => {
+        MetaCommand::Cluster(MetaClusterCommand::Status { common }) => {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
             let status = client.status().await.map_err(|error| error.to_string())?;
@@ -1078,7 +1120,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             }
             Ok(())
         }
-        MetaCommand::Init { common, members } => {
+        MetaCommand::Cluster(MetaClusterCommand::Init { common, members }) => {
             let response = audited_membership(
                 &common.config,
                 vtop_observe::audit::Action::ClusterInit,
@@ -1088,7 +1130,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             .await?;
             print_membership_change(&response.membership, "initialized", json)
         }
-        MetaCommand::AddLearner { common, node_id } => {
+        MetaCommand::Cluster(MetaClusterCommand::AddLearner { common, node_id }) => {
             let response = audited_membership(
                 &common.config,
                 vtop_observe::audit::Action::ClusterMembership,
@@ -1101,11 +1143,11 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             .await?;
             print_membership_change(&response.membership, "learner added", json)
         }
-        MetaCommand::ChangeMembership {
+        MetaCommand::Cluster(MetaClusterCommand::ChangeMembership {
             common,
             voters,
             retain_removed_as_learners,
-        } => {
+        }) => {
             let response = audited_membership(
                 &common.config,
                 vtop_observe::audit::Action::ClusterMembership,
@@ -1125,10 +1167,10 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             .await?;
             print_membership_change(&response.membership, "membership changed", json)
         }
-        MetaCommand::AuditTail {
+        MetaCommand::Cluster(MetaClusterCommand::AuditTail {
             common,
             after_index,
-        } => {
+        }) => {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
             let client_ref = &client;
@@ -1142,7 +1184,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             print_audit_tail(&tail, json, &mut std::io::stdout().lock())
                 .map_err(|error| format!("the audit tail could not be written out: {error}"))
         }
-        MetaCommand::Membership { common } => {
+        MetaCommand::Cluster(MetaClusterCommand::Membership { common }) => {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
             let status = client.status().await.map_err(|error| error.to_string())?;
@@ -1173,14 +1215,14 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             }
             Ok(())
         }
-        MetaCommand::CreateTopic {
+        MetaCommand::Cluster(MetaClusterCommand::CreateTopic {
             common,
             name,
             topic_uuid,
             root_range_uuid,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::CreateTopic {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -1192,11 +1234,11 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::RangeLease {
+        MetaCommand::Cluster(MetaClusterCommand::RangeLease {
             common,
             topic_uuid,
             range_uuid,
-        } => {
+        }) => {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
             let view = client
@@ -1243,14 +1285,14 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             }
             Ok(())
         }
-        MetaCommand::GroupCursor {
+        MetaCommand::Cluster(MetaClusterCommand::GroupCursor {
             common,
             topic_uuid,
             range_uuid,
             group_uuid,
             group_name,
             cluster_id,
-        } => {
+        }) => {
             let group_uuid = match (group_uuid, group_name, cluster_id) {
                 (Some(uuid), _, _) => uuid,
                 (None, Some(name), Some(cluster_id)) => {
@@ -1331,7 +1373,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             }
             Ok(())
         }
-        MetaCommand::Transitions {
+        MetaCommand::Cluster(MetaClusterCommand::Transitions {
             common,
             topic_uuid,
             range_uuid,
@@ -1340,7 +1382,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             mac_key_env,
             replicas,
             replica_timeout_ms,
-        } => {
+        }) => {
             let key = match mac_key_env.as_deref() {
                 Some(name) => Some(mac_key_from_env(name)?),
                 None => None,
@@ -1514,11 +1556,11 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             }
             verdict
         }
-        MetaCommand::EnableFeatures {
+        MetaCommand::Cluster(MetaClusterCommand::EnableFeatures {
             common,
             level,
             request_id,
-        } => {
+        }) => {
             if level > vtop_meta::SUPPORTED_FEATURE_LEVEL {
                 return Err(format!(
                     "this vtopctl knows feature levels up to {}; level {level} needs a newer release",
@@ -1575,7 +1617,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             }
             propose_and_print_noting(&common.config, command, json, before).await
         }
-        MetaCommand::NodeVersions { common, level } => {
+        MetaCommand::Cluster(MetaClusterCommand::NodeVersions { common, level }) => {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
             let read = client
@@ -1651,11 +1693,11 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
                 None => Ok(()),
             }
         }
-        MetaCommand::ReplicaSet {
+        MetaCommand::Cluster(MetaClusterCommand::ReplicaSet {
             common,
             topic_uuid,
             range_uuid,
-        } => {
+        }) => {
             let config = load_admin_config(&common.config)?;
             let client = connect(&config)?;
             let view = client
@@ -1713,14 +1755,14 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
                 Err(format!("range {range_uuid} not found"))
             }
         }
-        MetaCommand::SetReplicaSet {
+        MetaCommand::Cluster(MetaClusterCommand::SetReplicaSet {
             common,
             topic_uuid,
             range_uuid,
             members,
             expected_generation,
             request_id,
-        } => {
+        }) => {
             if members.is_empty() || members.len() > vtop_meta::MAX_REPLICAS {
                 return Err(format!(
                     "a replica set names 1..={} nodes",
@@ -1739,14 +1781,14 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::RegisterNode {
+        MetaCommand::Cluster(MetaClusterCommand::RegisterNode {
             common,
             node_uuid,
             addr,
             expected_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             if addr.is_empty() || addr.len() > MAX_NODE_ADDR_BYTES {
                 return Err(format!("addr must be 1..={MAX_NODE_ADDR_BYTES} bytes"));
             }
@@ -1761,14 +1803,14 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::SetNodeState {
+        MetaCommand::Cluster(MetaClusterCommand::SetNodeState {
             common,
             node_uuid,
             state,
             expected_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::SetNodeState {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -1780,7 +1822,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::RegisterSealedSegment {
+        MetaCommand::Segment(MetaSegmentCommand::RegisterSealedSegment {
             common,
             topic_uuid,
             range_uuid,
@@ -1793,7 +1835,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_range_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             // `<`, matching the state machine — NOT `<=`. An empty sealed
             // segment is legal: `ActiveSegment::seal` produces one, so sealing
             // an untouched tail is a real artifact an operator can hold, and
@@ -1823,7 +1865,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::MarkSegmentVerified {
+        MetaCommand::Segment(MetaSegmentCommand::MarkSegmentVerified {
             common,
             topic_uuid,
             range_uuid,
@@ -1832,7 +1874,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::MarkSegmentVerified {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -1846,13 +1888,13 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::GetPlacement {
+        MetaCommand::Placement(MetaPlacementCommand::GetPlacement {
             common,
             topic_uuid,
             range_uuid,
             segment_uuid,
             for_replication_factor,
-        } => {
+        }) => {
             if for_replication_factor == Some(0) {
                 return Err(
                     "--for-replication-factor is 0; zero replicas is not a placement, and the \
@@ -1883,7 +1925,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             }
             Ok(())
         }
-        MetaCommand::SetNodePlacementAttrs {
+        MetaCommand::Placement(MetaPlacementCommand::SetNodePlacementAttrs {
             common,
             node_uuid,
             failure_domain,
@@ -1891,7 +1933,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             check_failure_domain(&failure_domain)?;
             let command = MetadataCommand::SetNodePlacementAttrs {
                 env: CommandEnvelope {
@@ -1905,7 +1947,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::ProposeRebalance {
+        MetaCommand::Placement(MetaPlacementCommand::ProposeRebalance {
             common,
             topic_uuid,
             range_uuid,
@@ -1915,7 +1957,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_placement_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             check_rebalance_endpoints(from_node_uuid, to_node_uuid)?;
             let command = MetadataCommand::ProposeRebalance {
                 env: CommandEnvelope {
@@ -1931,7 +1973,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::CancelRebalance {
+        MetaCommand::Placement(MetaPlacementCommand::CancelRebalance {
             common,
             topic_uuid,
             range_uuid,
@@ -1939,7 +1981,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_placement_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::CancelRebalance {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -1952,7 +1994,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::CommitSegmentPlacement {
+        MetaCommand::Placement(MetaPlacementCommand::CommitSegmentPlacement {
             common,
             topic_uuid,
             range_uuid,
@@ -1963,7 +2005,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_placement_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             check_replica_set(replication_factor, &replica_nodes)?;
             let command = MetadataCommand::CommitSegmentPlacement {
                 env: CommandEnvelope {
@@ -1980,7 +2022,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::CommitReplacementProof {
+        MetaCommand::Replacement(MetaReplacementCommand::CommitReplacementProof {
             common,
             topic_uuid,
             range_uuid,
@@ -1995,7 +2037,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             verified_term,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             check_replacement_proof(
                 expected_length_bytes,
                 source_node_uuid,
@@ -2023,7 +2065,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::PlanReplicaRetirement {
+        MetaCommand::Replacement(MetaReplacementCommand::PlanReplicaRetirement {
             common,
             topic_uuid,
             range_uuid,
@@ -2033,7 +2075,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             fencing_epoch,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::PlanReplicaRetirement {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -2048,7 +2090,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::ConfirmReplicaRetired {
+        MetaCommand::Replacement(MetaReplacementCommand::ConfirmReplicaRetired {
             common,
             topic_uuid,
             range_uuid,
@@ -2057,7 +2099,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_segment_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::ConfirmReplicaRetired {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -2071,7 +2113,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::CommitTierEvidence {
+        MetaCommand::Segment(MetaSegmentCommand::CommitTierEvidence {
             common,
             topic_uuid,
             range_uuid,
@@ -2089,7 +2131,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             verified_term,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::CommitTierEvidence {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -2113,14 +2155,14 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::SetRetentionPolicy {
+        MetaCommand::Retention(MetaRetentionCommand::SetRetentionPolicy {
             common,
             topic_uuid,
             allow_unarchived_deletion,
             expected_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::SetTopicRetentionPolicy {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -2132,7 +2174,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::PlanRetention {
+        MetaCommand::Retention(MetaRetentionCommand::PlanRetention {
             common,
             topic_uuid,
             range_uuid,
@@ -2141,7 +2183,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             fencing_epoch,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::PlanRetention {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -2155,7 +2197,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::ConfirmRetentionExpired {
+        MetaCommand::Retention(MetaRetentionCommand::ConfirmRetentionExpired {
             common,
             topic_uuid,
             range_uuid,
@@ -2163,7 +2205,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::ConfirmRetentionExpired {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -2176,7 +2218,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             };
             propose_and_print(&common.config, command, json).await
         }
-        MetaCommand::CancelRetention {
+        MetaCommand::Retention(MetaRetentionCommand::CancelRetention {
             common,
             topic_uuid,
             range_uuid,
@@ -2184,7 +2226,7 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             expected_generation,
             issued_at_ms,
             request_id,
-        } => {
+        }) => {
             let command = MetadataCommand::CancelRetention {
                 env: CommandEnvelope {
                     request_id: request_id.unwrap_or_else(Uuid::new_v4),
@@ -4747,11 +4789,11 @@ transport: plaintext
         match parse(&["--members", &members, "--expected-generation", "0"]) {
             Ok(Harness {
                 command:
-                    MetaCommand::SetReplicaSet {
+                    MetaCommand::Cluster(MetaClusterCommand::SetReplicaSet {
                         members,
                         expected_generation: 0,
                         ..
-                    },
+                    }),
             }) => assert_eq!(members, vec![node(3), node(4), node(5)]),
             _ => panic!("members and generation should parse"),
         }
