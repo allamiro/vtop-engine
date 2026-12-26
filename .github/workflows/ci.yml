@@ -101,6 +101,10 @@ jobs:
               - '.cargo/**'
               - 'rust-toolchain*'
               - '.github/workflows/ci.yml'
+              # The build caches of these jobs. Other jobs with a cache do not
+              # start on a change to them alone.
+              - '.github/actions/build-cache-*/**'
+              - 'scripts/build-cache.sh'
               # Read by build-and-test's history steps (#728): the checker
               # that judges the sweep's histories, and the patches that must
               # still apply to the tree.
@@ -430,7 +434,9 @@ jobs:
               # (#599): it runs as root against a device-mapper device, so a
               # slip in it is not a test failure but a damaged filesystem.
               - 'benchmarks/kafka_compare/crash/*.sh'
+              - 'scripts/build-cache.sh'
               - '.github/workflows/**'
+              - '.github/actions/**'
 
             # `scripts/live-chaos/run-all.sh`. The harness drives real
             # processes over real TLS: metadata Raft, replication, fencing,
@@ -539,8 +545,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    # Without a cached target directory the job takes 21 to 28 minutes, and the
-    # repository's 10 GB of caches often have no room for this one.
+    # Without a cached target directory the longest good run took 34 minutes.
+    # This line saves no cache; it can only find one that main saved.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -560,15 +566,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - name: Restore the build cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-cargo-
+          name: cargo
 
       # The patches that put back #611, #641, #261, #640 and the loss after two
       # failovers (#727) for reintroduce/run.sh (#728) are applied by context to files that keep
@@ -643,12 +644,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      # THE ONLY JOB THAT WRITES THE CACHE. Three jobs build this image and they
-      # run in parallel, so having each export would mean three concurrent
-      # writers to one scope for identical layers. This one exports; the Helm
-      # and compose jobs import. They therefore warm from the PREVIOUS run
-      # rather than from this one, which is what makes the saving repeatable
-      # instead of dependent on job ordering.
+      # Three jobs build this image. All of them read the layers that main
+      # saved, and none saves.
       - name: Build engine image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -657,7 +654,6 @@ jobs:
           tags: vtop-engine:ci
           load: true
           cache-from: type=gha,scope=ci-image
-          cache-to: type=gha,scope=ci-image,mode=max
 
       # The build succeeding says nothing about what is INSIDE. The image
       # shipped for two releases containing only vtopctl, so the Helm chart —
@@ -1669,7 +1665,7 @@ jobs:
             scripts/restore-drill.sh \
             scripts/traffic-snapshot.sh scripts/test-progress.sh \
             scripts/check-naming.sh scripts/check-egress-claims.sh \
-            scripts/check-failpoints-absent.sh scripts/kafka-broker.sh \
+            scripts/check-failpoints-absent.sh scripts/kafka-broker.sh scripts/build-cache.sh \
             scripts/gen-kafka-fixtures.sh scripts/kafka-cluster.sh \
             scripts/update-surface-snapshots.sh \
             scripts/s3-lab.sh docker/s3-servers/init/bootstrap.sh \
@@ -1754,6 +1750,10 @@ jobs:
       # un-frozen by editing the registry alone.
       - name: format registry (every magic and version constant has an entry; golden files locked; frozen formats unchanged)
         run: python scripts/check-format-registry.py --base HEAD^1
+      # GitHub keeps 10 GB of caches for the repository, and main's builds need
+      # them. What a run of this line saves, no other pull request can read.
+      - name: nothing on this line saves a cache
+        run: python -m unittest discover -s scripts/tests -p 'test_no_cache_saves.py' -v
       # cosign comes from GitHub's downloads, and a short outage there failed
       # whole runs. The action tries again; no job goes around it.
       - name: every job installs cosign through the action that tries again
@@ -1859,13 +1859,9 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-kafka-it-${{ hashFiles('**/Cargo.lock') }}
+          name: kafka-it
 
       - name: Install librdkafka build dependencies
         run: |
@@ -1995,13 +1991,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-chaos-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
 
       # Fault injection needs unprivileged user and mount namespaces (05, 05b,
       # 06). Ubuntu 24.04 — the image these jobs are pinned to — ships an AppArmor
@@ -2123,13 +2115,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-upgrade-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
 
       - name: Build HEAD vtop-node
         run: cargo build -p vtop-node --bin vtop-node
@@ -2210,15 +2198,10 @@ jobs:
           toolchain: stable
           components: clippy
 
-      - name: Cache cargo registry and target
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore the build cache
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-file-source-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-file-source-
+          name: file-source
 
       - name: Clippy (deny warnings)
         run: cargo clippy -p vtop-adapters --all-targets --locked -- -D warnings
@@ -2248,13 +2231,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-msrv-${{ steps.msrv.outputs.version }}-${{ hashFiles('**/Cargo.lock') }}
+          name: msrv
       - name: Install librdkafka build dependencies
         run: |
           sudo apt-get update
@@ -2280,13 +2259,6 @@ jobs:
       - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-llvm-cov
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-coverage-${{ hashFiles('**/Cargo.lock') }}
       - name: Install librdkafka build dependencies
         run: |
           sudo apt-get update
@@ -2444,13 +2416,10 @@ jobs:
       - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2
         with:
           tool: cargo-fuzz
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ hashFiles('**/Cargo.lock', 'fuzz/Cargo.toml') }}
+          name: fuzz
+          target: fuzz/target
       # The fuzz crate is its own workspace with no committed lockfile.
       # Starting it from the workspace's lockfile builds the same, audited
       # versions the engine ships, rather than whatever resolves today.
@@ -2518,13 +2487,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-loom-${{ hashFiles('**/Cargo.lock') }}
+          name: loom
       - name: Explore the coordinator's interleavings
         env:
           RUSTFLAGS: --cfg vtop_loom
@@ -2866,15 +2831,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      # The upgrade-compat job's key: the same `vtopctl` build, so a hit costs a
-      # relink and this job adds no cache entry of its own.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The upgrade-compat job's cache: it builds the same `vtopctl`.
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-upgrade-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
       - name: Build vtopctl
         run: cargo build -p vtop-cli --no-default-features --bin vtopctl
       - name: Back up, destroy, restore and resume
@@ -2913,15 +2873,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: stable
-      # The upgrade-compat job's key, as the restore drill uses: the same
-      # `vtopctl` build, so a hit costs a relink and adds no cache entry.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # The upgrade-compat job's cache: it builds the same `vtopctl`.
+      - uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-upgrade-${{ hashFiles('**/Cargo.lock') }}
+          name: debug-binaries
       - name: Build vtopctl
         run: cargo build -p vtop-cli --no-default-features --bin vtopctl
       - name: Run the smoke profile
@@ -3013,13 +2968,9 @@ jobs:
         with:
           toolchain: stable
       - if: steps.gate.outputs.enabled == 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: ./.github/actions/build-cache-restore
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-pg-${{ hashFiles('**/Cargo.lock') }}
+          name: pg
       # A private CA (RDS, Cloud SQL) for `sslmode=verify-full`: the URLs
       # name this path in `sslrootcert`, and the client container sees the
       # file at the same path.
