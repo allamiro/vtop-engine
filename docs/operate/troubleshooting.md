@@ -96,8 +96,9 @@ vtopctl list-batches --state failed,replay_required --config /etc/vtop/config.ya
   start can also leave a row `failed`, with the WARN
   `recovered: FAILED (its first bytes, or all of them, are archived`: under the name that
   its file had before. The running engine sets that one to `superseded` itself, once the
-  whole range is archived. If the engine stops before that, the next start can archive
-  those bytes a second time, which can be all of the range; nothing is lost. So ask for
+  whole range is archived. If the engine stops before that, the next start compares the
+  file again and closes the row. If the state store cannot prove those bytes any more, it
+  archives them a second time, which can be all of the range; nothing is lost. So ask for
   both.
 - `RANGE` is `b<first>-<end>` in bytes for a file or spool, with the end not
   included, and `p<partition>-<first>-<last>` in offsets for Kafka.

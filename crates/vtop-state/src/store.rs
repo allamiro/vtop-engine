@@ -212,6 +212,11 @@ pub type ReplacedContentVisitor<'a> =
 /// What [`StateStore::for_each_file_range`] gives each row to.
 pub type FileRangeVisitor<'a> = dyn FnMut(FileRange) -> Result<(), VtopError> + Send + 'a;
 
+/// How many rows [`StateStore::is_committed_from`] looks at on each side of the
+/// byte. A path of `logrotate` has a new inode at each rotation, and the rows of
+/// all of them lie among those of the file asked about.
+pub const NEAREST_ROWS: i64 = 1_000;
+
 /// A durable, replay-safe ledger of batch state transitions.
 ///
 /// The method set is deliberately small and matches exactly what the engine
@@ -499,6 +504,27 @@ pub trait StateStore: Send + Sync {
             from.is_some_and(|from| from < range.end) && to.is_some_and(|to| to > range.start)
         });
         Ok(CommittedOver { newest, over: rows })
+    }
+
+    /// Whether a committed row of one file, the source `path` and `inode`,
+    /// begins at byte `at` or below it. A start asks it for each file with an
+    /// open row, and a file can have some hundred thousand committed ones: the
+    /// answer is one word, and the SQL stores read no more than the
+    /// [`NEAREST_ROWS`] of the path that end next below `at`, and as many
+    /// above. So "no" can be wrong for a file whose rows lie further away.
+    ///
+    /// The default asks for the rows themselves; a store that wraps another
+    /// forwards it.
+    async fn is_committed_from(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        at: u64,
+    ) -> Result<bool, VtopError> {
+        let below = 0..at.saturating_add(1);
+        let rows = self.committed_over(source_type, path, inode, below).await?;
+        Ok(!rows.over.is_empty())
     }
 
     /// All batches, newest first.
@@ -1050,6 +1076,13 @@ mod tests {
             &store,
         )
         .await;
+    }
+
+    /// As above, for `is_committed_from`.
+    #[tokio::test]
+    async fn the_default_is_committed_from_answers_like_the_sql_stores() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        crate::test_battery::a_file_is_committed_from_where_its_first_row_begins(&store).await;
     }
 
     /// A store with no audit table refuses an audit read by name instead of

@@ -33,7 +33,7 @@ use crate::models::{
 };
 use crate::store::{
     BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
-    ABOVE_EVERY_TIME,
+    ABOVE_EVERY_TIME, NEAREST_ROWS,
 };
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -581,6 +581,28 @@ impl PgStateStore {
         Ok(())
     }
 
+    /// What PostgreSQL did to answer [`StateStore::is_committed_from`] for a
+    /// file: its plan, with the rows that each step read. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn work_of_is_committed_from(
+        &self,
+        path: &str,
+        inode: u64,
+        at: u64,
+    ) -> Result<Vec<String>, VtopError> {
+        let sql = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {IS_COMMITTED_FROM_SQL}");
+        let lines = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(SourceType::File.as_str())
+            .bind(path)
+            .bind(inode.to_string())
+            .bind(i64::try_from(at).unwrap_or(i64::MAX))
+            .bind(NEAREST_ROWS)
+            .fetch_all(&self.pool)
+            .await;
+        lines.map_err(map_sqlx)
+    }
+
     async fn check_schema(&self) -> Result<(), VtopError> {
         // First, the schema marker. The trigger must be enabled and call a
         // function whose body carries a current schema marker, not merely
@@ -712,6 +734,27 @@ const FILE_RANGES_SQL: &str = "SELECT batch_id, source_name, state, \
      FROM batches WHERE source_type = $1 AND source_name = ANY($2) \
        AND progress_end_json::jsonb ->> 'resume' IS NULL \
      ORDER BY created_at DESC, batch_id DESC";
+
+/// See the SQLite store: the same question, by the same index.
+const IS_COMMITTED_FROM_SQL: &str = "SELECT EXISTS ( \
+        SELECT 1 FROM ( \
+            SELECT progress_end_json::jsonb ->> 'inode' AS inode FROM batches \
+             WHERE state = $1 AND source_type = $2 \
+               AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
+               AND COALESCE((progress_end_json::jsonb ->> 'end_byte')::bigint, -1) > 0 AND COALESCE((progress_end_json::jsonb ->> 'end_byte')::bigint, -1) <= $5 \
+             ORDER BY COALESCE((progress_end_json::jsonb ->> 'end_byte')::bigint, -1) DESC LIMIT $6 \
+        ) AS below WHERE inode = $4 \
+     ) OR EXISTS ( \
+        SELECT 1 FROM ( \
+            SELECT progress_end_json::jsonb ->> 'inode' AS inode, \
+                   (progress_start_json::jsonb ->> 'start_byte')::bigint AS began \
+              FROM batches \
+             WHERE state = $1 AND source_type = $2 \
+               AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
+               AND COALESCE((progress_end_json::jsonb ->> 'end_byte')::bigint, -1) > $5 \
+             ORDER BY COALESCE((progress_end_json::jsonb ->> 'end_byte')::bigint, -1) LIMIT $6 \
+        ) AS above WHERE inode = $4 AND began <= $5 \
+     )";
 
 #[async_trait]
 impl StateStore for PgStateStore {
@@ -1349,6 +1392,25 @@ impl StateStore for PgStateStore {
             }
         }
         Ok(answer)
+    }
+
+    async fn is_committed_from(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        at: u64,
+    ) -> Result<bool, VtopError> {
+        sqlx::query_scalar(IS_COMMITTED_FROM_SQL)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .bind(path)
+            .bind(inode.to_string())
+            .bind(i64::try_from(at).unwrap_or(i64::MAX))
+            .bind(NEAREST_ROWS)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(map_sqlx)
     }
 
     async fn committed_kafka_offsets(&self) -> Result<Vec<CommittedKafkaOffset>, VtopError> {

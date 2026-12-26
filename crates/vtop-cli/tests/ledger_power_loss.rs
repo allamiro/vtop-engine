@@ -205,6 +205,17 @@ impl StateStore for Recorder {
             .committed_over(source_type, path, inode, range)
             .await
     }
+    async fn is_committed_from(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        at: u64,
+    ) -> Result<bool, VtopError> {
+        self.inner
+            .is_committed_from(source_type, path, inode, at)
+            .await
+    }
     async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.inner.list_batches().await
     }

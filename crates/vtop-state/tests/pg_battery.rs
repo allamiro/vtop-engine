@@ -760,4 +760,29 @@ $fn$ LANGUAGE plpgsql;",
         err.to_string().contains("must be inserted as batching"),
         "expected the trigger to reject a born-verified insert, got: {err}"
     );
+
+    // ---- 6. What a start asks about a file with a long history ----
+    // The answer comes from the rows next to the byte, by the index that has
+    // the ends of a path in their order.
+    let long = test_battery::A_LONG_HISTORY_POSTGRES;
+    admin.execute_raw(long).await.unwrap();
+    test_battery::a_long_history_is_not_read_to_its_end(&store).await;
+    for (inode, at, _) in test_battery::OF_A_LONG_HISTORY {
+        let of = (test_battery::LONG_PATH, inode, at);
+        let plan = admin.work_of_is_committed_from(of.0, of.1, of.2);
+        let plan = plan.await.unwrap();
+        let scans: Vec<&String> = plan.iter().filter(|l| l.contains(" on batches")).collect();
+        let by_index = |line: &&String| line.contains("idx_batches_commit_cursor");
+        assert!(
+            !scans.is_empty() && scans.iter().all(by_index),
+            "{of:?}: {plan:#?}"
+        );
+        let read = scans.iter().filter_map(|line| {
+            let (_, rows) = line.split_once("actual rows=")?;
+            let rows = rows.split(' ').next()?;
+            Some(rows.parse::<f64>().expect("a number of rows"))
+        });
+        let most = 2.0 * vtop_state::store::NEAREST_ROWS as f64;
+        assert!(read.sum::<f64>() <= most, "{of:?}: {plan:#?}");
+    }
 }
