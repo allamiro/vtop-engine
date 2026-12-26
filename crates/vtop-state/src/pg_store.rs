@@ -29,11 +29,13 @@
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     unreadable_row, BatchFilter, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
-    CommittedOver, FileRange, FileRangeColumns, HeldByAnother, ReplacedContent, VerificationClass,
+    CommittedOver, FileRange, FileRangeColumns, HeldByAnother, Newest, PathPage, ReplacedContent,
+    RowKey, VerificationClass,
 };
 use crate::store::{
-    BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
-    ABOVE_EVERY_TIME, NEAREST_ROWS,
+    committed_over_of, page_of_a_path, to_the_second, BatchVisitor, CommittedLimits,
+    CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore, ABOVE_EVERY_ROW,
+    ABOVE_EVERY_TIME, BELOW_EVERY_ROW, NEAREST_ROWS,
 };
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -586,16 +588,99 @@ impl PgStateStore {
         lines.map_err(map_sqlx)
     }
 
+    /// Begins a read of the first rows in the order of an index. It is one
+    /// snapshot, writes nothing, and ends with a rollback, also where it fails or
+    /// is dropped: the settings are gone with it.
+    async fn read_in_the_order_of_an_index(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, VtopError> {
+        let read = self.pool.begin_with(READ_IN_THE_ORDER_OF_AN_INDEX);
+        read.await.map_err(map_sqlx)
+    }
+
+    /// A store with one connection, so that each query has the one that the query
+    /// before it had. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn connect_once(conn_str: &str) -> Result<Self, VtopError> {
+        Ok(Self {
+            pool: connect_pool(conn_str, 1).await?,
+            fence: Default::default(),
+        })
+    }
+
+    /// The server process of a connection, and the settings that a query on it
+    /// finds. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn settings_of_a_connection(&self) -> Result<(i32, String), VtopError> {
+        let row = sqlx::query(
+            "SELECT pg_backend_pid(), concat_ws(' ', current_setting('enable_sort'), \
+             current_setting('transaction_read_only'), \
+             current_setting('transaction_isolation'))",
+        );
+        let row = row.fetch_one(&self.pool).await.map_err(map_sqlx)?;
+        Ok((row.get(0), row.get(1)))
+    }
+
+    /// [`StateStore::committed_over`], and no more rows read than `limits` says.
+    /// Its own function so that a test can set them low, public only for that.
+    #[doc(hidden)]
+    pub async fn committed_over_within(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+        after: (&str, &str),
+        limits: CommittedLimits,
+    ) -> Result<CommittedOver, VtopError> {
+        let of_path = |sql: &'static str| {
+            sqlx::query(sql)
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(source_type.as_str())
+                .bind(path)
+        };
+        let clamp = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
+        let (from, to) = (clamp(range.start), clamp(range.end));
+        let since = to_the_second(after.0);
+        let mut read = self.read_in_the_order_of_an_index().await?;
+        let is_part = of_path(MORE_SINCE_SQL).bind(since).bind(limits.since);
+        let is_part = is_part.fetch_one(&mut *read).await.map_err(map_sqlx)?;
+        let is_part: bool = is_part.get(0);
+        let parts = if !is_part {
+            vec![(OVER_FIRST_SQL, limits.since)]
+        } else {
+            let ends = of_path(MORE_AT_THE_END_SQL).bind(to).bind(limits.nearest);
+            let ends = ends.fetch_one(&mut *read).await.map_err(map_sqlx)?;
+            if ends.get(0) {
+                Vec::new()
+            } else {
+                OVER_PARTS.map(|sql| (sql, limits.nearest)).to_vec()
+            }
+        };
+        let mut over = Vec::new();
+        for (sql, most) in parts {
+            let rows = of_path(sql)
+                .bind(inode.to_string())
+                .bind(from)
+                .bind(to)
+                .bind(since)
+                .bind(most);
+            for row in rows.fetch_all(&mut *read).await.map_err(map_sqlx)? {
+                over.push(row_to_record(row)?);
+            }
+        }
+        read.rollback().await.map_err(map_sqlx)?;
+        Ok(committed_over_of(over, after, is_part))
+    }
+
     /// Execute a raw SQL string against the pool. TEST-ONLY: the battery uses it
     /// to reset the table and to exercise the invariant trigger by writing an
     /// illegal transition straight to the DB (bypassing `update_batch_state`).
     /// Gated so it never exists in a production build, and so the Postgres
     /// driver stays out of the default SQLite-only test build.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn execute_raw(&self, sql: &'static str) -> Result<(), VtopError> {
-        // `&'static str` both satisfies sqlx 0.9's SqlSafeStr and avoids the
-        // borrowed-data-escapes error; test callers pass string literals.
-        sqlx::raw_sql(sql)
+    pub async fn execute_raw(&self, sql: &str) -> Result<(), VtopError> {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
             .execute(&self.pool)
             .await
             .map_err(map_sqlx)?;
@@ -622,6 +707,131 @@ impl PgStateStore {
             .fetch_all(&self.pool)
             .await;
         lines.map_err(map_sqlx)
+    }
+
+    /// What PostgreSQL did for each question that [`StateStore::committed_over`]
+    /// can ask about a file: the most rows it may read for it, and its plan, with
+    /// the rows that each step read. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn work_of_committed_over(
+        &self,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+        after: &str,
+    ) -> Result<Vec<(i64, Vec<String>)>, VtopError> {
+        let limits = CommittedLimits::OF_A_QUESTION;
+        let since = to_the_second(after).to_owned();
+        let at = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
+        let of_path = |sql: &str| {
+            let sql = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {sql}");
+            sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(SourceType::File.as_str())
+                .bind(path.to_owned())
+        };
+        let inode = inode.to_string();
+        let page = i64::from(crate::path_walk::ROWS_OF_A_PAGE);
+        let mut asked = vec![
+            (
+                page,
+                of_path(NEWEST_OF_FILE_SQL)
+                    .bind(inode.clone())
+                    .bind(page)
+                    .bind(ABOVE_EVERY_ROW.0)
+                    .bind(ABOVE_EVERY_ROW.1),
+            ),
+            (page + 1, of_path(MORE_OF_PATH_SQL).bind(page)),
+            (
+                page,
+                of_path(FILES_OF_A_PATH_SQL)
+                    .bind(since.clone())
+                    .bind("")
+                    .bind(BELOW_EVERY_ROW.0)
+                    .bind(BELOW_EVERY_ROW.1)
+                    .bind(page),
+            ),
+            (
+                limits.since + 1,
+                of_path(MORE_SINCE_SQL)
+                    .bind(since.clone())
+                    .bind(limits.since),
+            ),
+            (
+                limits.nearest + 1,
+                of_path(MORE_AT_THE_END_SQL)
+                    .bind(at(range.end))
+                    .bind(limits.nearest),
+            ),
+        ];
+        let all = [(OVER_FIRST_SQL, limits.since)];
+        let parts = OVER_PARTS.map(|sql| (sql, limits.nearest));
+        for (sql, most) in all.into_iter().chain(parts) {
+            let query = of_path(sql)
+                .bind(inode.clone())
+                .bind(at(range.start))
+                .bind(at(range.end))
+                .bind(since.clone())
+                .bind(most);
+            asked.push((most, query));
+        }
+        let mut read = self.read_in_the_order_of_an_index().await?;
+        let mut work = Vec::new();
+        for (most, query) in asked {
+            work.push((most, query.fetch_all(&mut *read).await.map_err(map_sqlx)?));
+        }
+        read.rollback().await.map_err(map_sqlx)?;
+        Ok(work)
+    }
+
+    /// The answer of the query that read every row of the path, before it was
+    /// cut down to a part of it. TEST-ONLY: the new one is compared with it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn committed_over_from_the_whole_path(
+        &self,
+        source_type: &SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+    ) -> Result<(Vec<BatchRecord>, Vec<BatchRecord>), VtopError> {
+        let rows = sqlx::query(concat!(
+            "WITH of_file AS ( \
+                 SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC, batch_id DESC) AS rn \
+                 FROM batches WHERE state = $1 AND source_type = $2 \
+                   AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
+                   AND progress_end_json::jsonb ->> 'inode' = $4 \
+             ) SELECT rn, \
+                 ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
+                   AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) AS is_over, ",
+            batch_columns!(),
+            " FROM of_file \
+             WHERE rn = 1 \
+                OR ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
+                    AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) \
+             ORDER BY rn DESC"
+        ))
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(source_type.as_str())
+        .bind(path)
+        .bind(inode.to_string())
+        .bind(i64::try_from(range.start).unwrap_or(i64::MAX))
+        .bind(i64::try_from(range.end).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx)?;
+        let (mut newest, mut over) = (Vec::new(), Vec::new());
+        for row in rows {
+            let is_newest = row.get::<i64, _>("rn") == 1;
+            let is_over = row.get::<Option<bool>, _>("is_over") == Some(true);
+            let row = row_to_record(row)?;
+            if is_newest {
+                newest.push(row.clone());
+            }
+            if is_over {
+                over.push(row);
+            }
+        }
+        Ok((newest, over))
     }
 
     async fn check_schema(&self) -> Result<(), VtopError> {
@@ -776,6 +986,126 @@ const IS_COMMITTED_FROM_SQL: &str = "SELECT EXISTS ( \
              ORDER BY COALESCE((progress_end_json::jsonb ->> 'end_byte')::bigint, -1) LIMIT $6 \
         ) AS above WHERE inode = $4 AND began <= $5 \
      )";
+
+/// The committed rows of one path, in the words of the two indexes that have
+/// them in an order.
+macro_rules! committed_of_path {
+    () => {
+        "state = $1 AND source_type = $2 \
+         AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3"
+    };
+}
+
+/// The end of a row, in the words of idx_batches_commit_cursor.
+macro_rules! end_of_row {
+    () => {
+        "COALESCE((progress_end_json::jsonb ->> 'end_byte')::bigint, -1)"
+    };
+}
+
+/// Begins the reads of [`StateStore::committed_over`]. One snapshot: a row must
+/// not be missing from every part because it was written between two of them.
+///
+/// Each part is the first rows in an order that one index has. Without
+/// statistics of the path, PostgreSQL 15 and 18 took another index, read every
+/// row and sorted them: 300,000 for an answer from 10,000. So it is for a path
+/// that was just written, and for a ledger that was just restored. With them,
+/// one plan for a path of 20,000 rows read the whole table and sorted it. Without
+/// the sort only the index with the order is left, and no other setting is
+/// needed. It ends with the transaction. Every statement here must ask for an
+/// order: one that does not is free to take any index.
+const READ_IN_THE_ORDER_OF_AN_INDEX: &str = "\
+    BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL enable_sort = off";
+
+/// [`StateStore::newest_of_file`]: see the SQLite store, which asks the same
+/// questions. Here the time alone orders the rows, so one row is the newest.
+const NEWEST_OF_FILE_SQL: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    " FROM (SELECT * FROM batches WHERE ",
+    committed_of_path!(),
+    " AND (created_at, batch_id) <= ($6, $7) \
+       ORDER BY created_at DESC, batch_id DESC LIMIT $5) AS of_path \
+     WHERE progress_end_json::jsonb ->> 'inode' = $4 LIMIT 1"
+);
+
+const MORE_OF_PATH_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM batches WHERE ",
+    committed_of_path!(),
+    " ORDER BY created_at DESC, batch_id DESC LIMIT 1 OFFSET $4)"
+);
+
+const FILES_OF_A_PATH_SQL: &str = concat!(
+    "SELECT progress_end_json::jsonb ->> 'inode' AS inode, created_at, batch_id \
+     FROM batches WHERE ",
+    committed_of_path!(),
+    " AND (created_at, batch_id) < ($4, $5) AND (created_at, batch_id) > ($6, $7) \
+     ORDER BY created_at DESC, batch_id DESC LIMIT $8"
+);
+
+/// [`StateStore::committed_over`]: see the SQLite store.
+const MORE_SINCE_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM batches WHERE ",
+    committed_of_path!(),
+    " AND created_at >= $4 ORDER BY created_at, batch_id LIMIT 1 OFFSET $5)"
+);
+
+/// Asked as a range, so that the order is not one of equal values, which any
+/// index would have. Without an order PostgreSQL took the index on the state, and
+/// read every committed row of the ledger.
+const MORE_AT_THE_END_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM batches WHERE ",
+    committed_of_path!(),
+    " AND ",
+    end_of_row!(),
+    " >= $4 AND ",
+    end_of_row!(),
+    " <= $4 ORDER BY ",
+    end_of_row!(),
+    " LIMIT 1 OFFSET $5)"
+);
+
+macro_rules! over_of_the_first {
+    ($which:expr) => {
+        concat!(
+            "SELECT ",
+            batch_columns!(),
+            " FROM (SELECT * FROM batches WHERE ",
+            committed_of_path!(),
+            " AND ",
+            $which,
+            " LIMIT $8) AS of_path \
+             WHERE progress_end_json::jsonb ->> 'inode' = $4 AND created_at >= $7 \
+               AND (progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
+               AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6"
+        )
+    };
+}
+
+const OVER_FIRST_SQL: &str = over_of_the_first!("created_at >= $7 ORDER BY created_at, batch_id");
+
+const OVER_LAST_SQL: &str =
+    over_of_the_first!("created_at >= $7 ORDER BY created_at DESC, batch_id DESC");
+
+const OVER_ENDING_IN_SQL: &str = over_of_the_first!(concat!(
+    end_of_row!(),
+    " > $5 AND ",
+    end_of_row!(),
+    " <= $6 ORDER BY ",
+    end_of_row!(),
+    " DESC"
+));
+
+const OVER_ENDING_ABOVE_SQL: &str =
+    over_of_the_first!(concat!(end_of_row!(), " > $6 ORDER BY ", end_of_row!()));
+
+/// The parts that are read where not all rows since the range failed are.
+const OVER_PARTS: [&str; 4] = [
+    OVER_FIRST_SQL,
+    OVER_LAST_SQL,
+    OVER_ENDING_IN_SQL,
+    OVER_ENDING_ABOVE_SQL,
+];
 
 #[async_trait]
 impl StateStore for PgStateStore {
@@ -1374,47 +1704,74 @@ impl StateStore for PgStateStore {
         path: &str,
         inode: u64,
         range: std::ops::Range<u64>,
+        after: (&str, &str),
     ) -> Result<CommittedOver, VtopError> {
-        // The path's rows by idx_batches_commit_newest. One statement, so one
-        // snapshot: the first row of the file is its newest.
-        let rows = sqlx::query(concat!(
-            "WITH of_file AS ( \
-                 SELECT *, ROW_NUMBER() OVER (ORDER BY created_at DESC, batch_id DESC) AS rn \
-                 FROM batches WHERE state = $1 AND source_type = $2 \
-                   AND COALESCE(progress_end_json::jsonb ->> 'path', source_name) = $3 \
-                   AND progress_end_json::jsonb ->> 'inode' = $4 \
-             ) SELECT rn, \
-                 ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
-                   AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) AS is_over, ",
-            batch_columns!(),
-            " FROM of_file \
-             WHERE rn = 1 \
-                OR ((progress_end_json::jsonb ->> 'end_byte')::bigint > $5 \
-                    AND (progress_start_json::jsonb ->> 'start_byte')::bigint < $6) \
-             ORDER BY rn DESC"
-        ))
-        .bind(BatchState::SourceCommitted.as_str())
-        .bind(source_type.as_str())
-        .bind(path)
-        .bind(inode.to_string())
-        .bind(i64::try_from(range.start).unwrap_or(i64::MAX))
-        .bind(i64::try_from(range.end).unwrap_or(i64::MAX))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(map_sqlx)?;
-        let mut answer = CommittedOver::default();
-        for row in rows {
-            let newest = row.get::<i64, _>("rn") == 1;
-            let over = row.get::<Option<bool>, _>("is_over") == Some(true);
-            let row = row_to_record(row)?;
-            if newest {
-                answer.newest.push(row.clone());
+        let limits = CommittedLimits::OF_A_QUESTION;
+        self.committed_over_within(source_type, path, inode, range, after, limits)
+            .await
+    }
+
+    async fn newest_of_file(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        from: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Newest, VtopError> {
+        let of_path = |sql: &'static str| {
+            sqlx::query(sql)
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(source_type.as_str())
+                .bind(path)
+        };
+        let first = from.unwrap_or(ABOVE_EVERY_ROW);
+        let mut read = self.read_in_the_order_of_an_index().await?;
+        let row = of_path(NEWEST_OF_FILE_SQL)
+            .bind(inode.to_string())
+            .bind(i64::from(limit))
+            .bind(first.0)
+            .bind(first.1);
+        let row = row.fetch_optional(&mut *read).await.map_err(map_sqlx)?;
+        let newest = if let Some(row) = row {
+            Newest::Is(vec![row_to_record(row)?])
+        } else {
+            let more = of_path(MORE_OF_PATH_SQL).bind(i64::from(limit));
+            let more = more.fetch_one(&mut *read).await.map_err(map_sqlx)?;
+            match from.is_some() || more.get(0) {
+                true => Newest::NotKnown,
+                false => Newest::Absent,
             }
-            if over {
-                answer.over.push(row);
-            }
-        }
-        Ok(answer)
+        };
+        read.rollback().await.map_err(map_sqlx)?;
+        Ok(newest)
+    }
+
+    async fn files_of_a_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        (below, above): (Option<&RowKey>, Option<&RowKey>),
+        limit: u32,
+    ) -> Result<PathPage, VtopError> {
+        let below = below.map_or(ABOVE_EVERY_ROW, |(at, id)| (at.as_str(), id.as_str()));
+        let above = above.map_or(BELOW_EVERY_ROW, |(at, id)| (at.as_str(), id.as_str()));
+        let mut read = self.read_in_the_order_of_an_index().await?;
+        let rows = sqlx::query_as::<_, (Option<String>, String, String)>(FILES_OF_A_PATH_SQL)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .bind(path)
+            .bind(below.0)
+            .bind(below.1)
+            .bind(above.0)
+            .bind(above.1)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *read)
+            .await
+            .map_err(map_sqlx)?;
+        read.rollback().await.map_err(map_sqlx)?;
+        let rows = rows.into_iter().map(|(inode, at, id)| (inode, (at, id)));
+        Ok(page_of_a_path(rows, limit))
     }
 
     async fn is_committed_from(
