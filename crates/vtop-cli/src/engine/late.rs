@@ -1327,6 +1327,7 @@ impl Engine {
             );
         } else {
             self.report_not_read_again(&rec.source_type, &window.start, &window, why);
+            self.count_given_up(&rec.source_type);
         }
     }
 

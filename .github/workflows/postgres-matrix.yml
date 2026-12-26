@@ -239,7 +239,7 @@ jobs:
           set -o pipefail
           cargo test -p vtop-cli --no-default-features --features postgres,failpoints \
             --test renamed_unlisted 2>&1 | tee renamed.log
-          grep -q 'test result: ok. 16 passed' renamed.log
+          grep -q 'test result: ok. 20 passed' renamed.log
           ! grep -q 'not set; skipping' renamed.log
       # Before a file is deleted, the ledger is asked for the batches it had
       # under other names. The same generated histories as on SQLite.

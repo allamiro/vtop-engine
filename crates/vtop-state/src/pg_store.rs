@@ -316,8 +316,8 @@ fn is_not(json: &str, field: &str, holds: Holds) -> String {
     }
 }
 
-/// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix)` row of a cursor
-/// query. The inode is read as text and parsed here so a u64 above i64::MAX
+/// A `(path, inode, end_byte, file_size, content, tail, mtime, ctime, born, prefix)` row of a
+/// cursor query. The inode is read as text and parsed here so a u64 above i64::MAX
 /// stays exact; a malformed stored fingerprint reads as unknown (#620). A row
 /// without a path or an end is an error, as in the SQLite implementation.
 fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Result<CommittedCursor, VtopError> {
@@ -329,6 +329,7 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Result<CommittedCursor, Vto
     let mtime: Option<String> = r.get("mtime")?;
     let tail: Option<String> = r.get("tail")?;
     let ctime: Option<String> = r.get("ctime")?;
+    let born: Option<String> = r.get("born")?;
     let prefix: Option<String> = r.get("prefix")?;
     let records: Option<i64> = r.get("records")?;
     let read_from: Option<i64> = r.get("read_from")?;
@@ -347,6 +348,7 @@ fn committed_cursor_of(r: &sqlx::postgres::PgRow) -> Result<CommittedCursor, Vto
             .as_deref()
             .and_then(crate::models::parse_content_fingerprint),
         observed_ctime: ctime.filter(|c| vtop_core::types::plausible_timestamp(c)),
+        observed_born: born.filter(|at| vtop_core::types::plausible_timestamp(at)),
         prefix_digest: prefix
             .as_deref()
             .and_then(crate::models::parse_prefix_digest),
@@ -1788,6 +1790,7 @@ impl StateStore for PgStateStore {
                         progress_end_json::jsonb ->> 'tail_fingerprint' AS tail, \
                         progress_end_json::jsonb ->> 'mtime' AS mtime, \
                         progress_end_json::jsonb ->> 'ctime' AS ctime, \
+                        progress_end_json::jsonb ->> 'born' AS born, \
                         progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
                         progress_end_json::jsonb ->> 'resume' AS resume, \
                         record_count AS records, \
@@ -1795,7 +1798,7 @@ impl StateStore for PgStateStore {
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, read_from, ROW_NUMBER() OVER ( \
+                 SELECT batch_id, path, inode, end_byte, file_size, content, tail, mtime, ctime, born, prefix, resume, records, read_from, ROW_NUMBER() OVER ( \
                             PARTITION BY path ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
              ), newest AS ( \
@@ -1806,7 +1809,7 @@ impl StateStore for PgStateStore {
                         (progress_end_json::jsonb ->> 'end_byte')::bigint AS end_byte \
                  FROM batches WHERE state IN ($3, $4, $5) AND source_type = $2 \
              ) \
-             SELECT n.batch_id, n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.prefix, \
+             SELECT n.batch_id, n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.born, n.prefix, \
                     n.resume, n.records, n.read_from, \
                     (a.path IS NOT NULL OR b.path IS NOT NULL) AS beside_failed \
              FROM newest n \
@@ -1858,6 +1861,7 @@ impl StateStore for PgStateStore {
                         progress_end_json::jsonb ->> 'tail_fingerprint' AS tail, \
                         progress_end_json::jsonb ->> 'mtime' AS mtime, \
                         progress_end_json::jsonb ->> 'ctime' AS ctime, \
+                        progress_end_json::jsonb ->> 'born' AS born, \
                         progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
                         progress_end_json::jsonb ->> 'resume' AS resume, \
                         record_count AS records, \
@@ -1865,7 +1869,7 @@ impl StateStore for PgStateStore {
                         created_at, batch_id \
                  FROM batches WHERE state = $1 AND source_type = $2 \
              ), latest AS ( \
-                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, prefix, resume, records, read_from, \
+                 SELECT path, inode, end_byte, file_size, content, tail, mtime, ctime, born, prefix, resume, records, read_from, \
                         created_at, batch_id, ROW_NUMBER() OVER ( \
                             PARTITION BY path, inode ORDER BY created_at DESC, batch_id DESC) AS rn \
                  FROM committed \
@@ -1877,7 +1881,7 @@ impl StateStore for PgStateStore {
                         (progress_end_json::jsonb ->> 'end_byte')::bigint AS end_byte \
                  FROM batches WHERE state IN ($3, $4, $5) AND source_type = $2 \
              ) \
-             SELECT n.batch_id, n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.prefix, \
+             SELECT n.batch_id, n.path, n.inode, n.end_byte, n.file_size, n.content, n.tail, n.mtime, n.ctime, n.born, n.prefix, \
                     n.resume, n.records, n.read_from, \
                     (a.path IS NOT NULL OR b.path IS NOT NULL) AS beside_failed \
              FROM newest n \
@@ -1939,7 +1943,7 @@ impl StateStore for PgStateStore {
                     b.progress_end_json::jsonb ->> 'tail_fingerprint' AS tail, \
                     b.progress_end_json::jsonb ->> 'prefix_digest' AS prefix, \
                     NULL::text AS resume, \
-                    NULL::text AS mtime, NULL::text AS ctime, NULL::bigint AS records, \
+                    NULL::text AS mtime, NULL::text AS ctime, NULL::text AS born, NULL::bigint AS records, \
                     NULL::bigint AS read_from, NULL::boolean AS beside_failed, \
                     f.replaced_at AS replaced_at \
              FROM followed f JOIN batches b ON b.batch_id = f.batch_id \

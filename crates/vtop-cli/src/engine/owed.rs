@@ -31,6 +31,7 @@ use super::shown::{is_held_by, Shown};
 use super::*;
 use crate::failed_ranges::without;
 use crate::same_bytes::Evidence;
+use std::io::ErrorKind;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vtop_adapters::lost_range::{RangeFile, Reached};
 use vtop_core::checksum::PrefixChain;
@@ -190,7 +191,7 @@ struct LastRead {
 /// anew. Such ranges are owed each for itself, until a try finds both in the file
 /// ([`OwedRanges::join`]).
 fn is_same_end(a: &ProgressMarker, b: &ProgressMarker) -> bool {
-    if has_other_bytes(a, b) {
+    if has_other_bytes(a, b) || is_of_another_spool(a, b) {
         return false;
     }
     match a.tail_fingerprint().zip(b.tail_fingerprint()) {
@@ -201,6 +202,18 @@ fn is_same_end(a: &ProgressMarker, b: &ProgressMarker) -> bool {
                     && a.content_fingerprint() == b.content_fingerprint())
         }
     }
+}
+
+/// Whether two windows are one range of one content.
+fn is_same_range(a: &RecordedWindow, b: &RecordedWindow) -> bool {
+    ByRange::<()>::place(a) == ByRange::<()>::place(b) && is_same_end(&a.end, &b.end)
+}
+
+/// Whether two ranges are of spools that were made at different times. A spool has
+/// no digest that would say it. Of files that alone is no proof, and they have one.
+fn is_of_another_spool(a: &ProgressMarker, b: &ProgressMarker) -> bool {
+    a.source_type() == SourceType::SyslogSpool
+        && matches!((a.born(), b.born()), (Some(a), Some(b)) if a != b)
 }
 
 fn add_rows(rows: &mut Vec<String>, more: Vec<String>) {
@@ -541,12 +554,8 @@ impl OwedRanges {
             file,
             found_other,
         } = owed;
-        let place = ByRange::<()>::place(&window);
-        let known = self.ranges.iter_mut().find(|known| {
-            ByRange::<()>::place(&known.window) == place
-                && is_same_end(&known.window.end, &window.end)
-        });
-        if let Some(known) = known {
+        let mut known = self.ranges.iter_mut();
+        if let Some(known) = known.find(|known| is_same_range(&known.window, &window)) {
             known.above.append(&mut above);
             known.since = known.since.min(since);
             known.next = known.next.max(next);
@@ -625,6 +634,9 @@ impl OwedRanges {
     ) {
         if let Some(known) = self.rows.get_mut(&window) {
             add_rows(known, rows);
+            if reported {
+                self.mark_reported(&window);
+            }
             return;
         }
         let mut owed = Owed::new(window, rows, above, reported);
@@ -637,6 +649,25 @@ impl OwedRanges {
             owed.pause = (earlier.pause * 2).min(LONGEST_PAUSE);
         }
         self.put_back(owed);
+    }
+
+    /// The caller names and counts `window`, which is owed: a try does not do it
+    /// again.
+    fn mark_reported(&mut self, window: &RecordedWindow) {
+        let known = self.ranges.iter_mut();
+        for known in known.filter(|known| is_same_range(&known.window, window)) {
+            known.reported = true;
+        }
+    }
+
+    /// The caller names and counts `window`, whose file holds other bytes by now. A
+    /// start owes such a range before it asks the source to take it back
+    /// ([`Engine::owe_missing_below`]), and the first try would name it once more.
+    fn forget_outdated(&mut self, window: &RecordedWindow) {
+        if self.is_outdated(&window.end) && self.rows.remove(window).is_some() {
+            self.ranges
+                .retain(|known| !is_same_range(&known.window, window));
+        }
     }
 
     /// The source took `window` back. Remembered until a commit covers it.
@@ -1220,7 +1251,7 @@ pub(super) async fn reach(
     window: &RecordedWindow,
     was_gone: bool,
 ) -> Option<Reached> {
-    let reached = adapter.reach_range(&window.start, &window.end).await;
+    let reached = look(adapter, window).await;
     let is_final = match &reached {
         Some(Reached::Gone) => !was_gone,
         Some(Reached::Other { .. }) => true,
@@ -1230,14 +1261,30 @@ pub(super) async fn reach(
     if !is_final || !files.is_some_and(FileSource::list_names_again) {
         return reached;
     }
+    look(adapter, window).await
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a file was looked for.
+    pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+async fn look(adapter: &dyn SourceAdapter, window: &RecordedWindow) -> Option<Reached> {
+    #[cfg(test)]
+    LOOKS.set(LOOKS.get() + 1);
     adapter.reach_range(&window.start, &window.end).await
 }
 
-pub(super) fn list_names_once(adapter: &mut dyn SourceAdapter, once: bool) {
-    if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
-        files.list_names_once(once);
-    }
+/// Whether it was so before.
+pub(super) fn list_names_once(adapter: &mut dyn SourceAdapter, once: bool) -> bool {
+    let files = adapter.as_any_mut().downcast_mut::<FileSource>();
+    files.is_some_and(|files| files.list_names_once(once))
 }
+
+/// The kind of the error that says that the file of a range is another one by now, or
+/// was written over ([`Engine::judge_window`]).
+const IS_REPLACED: ErrorKind = ErrorKind::InvalidData;
 
 /// Why a row is closed whose range is archived.
 const HELD_BY_LATER: &str = "later batches hold its range";
@@ -1279,16 +1326,11 @@ impl Engine {
                 return true;
             }
             Some(Reached::Gone) => {
-                // Reported, and looked for all the same: the mount it is on
-                // may be away.
-                keep_file(adapter, window, false);
-                let rows = self.rows_of(window).await.unwrap_or_default();
-                self.owed.push(window.clone(), rows, above, true);
+                self.not_found(adapter, window, above, true).await;
                 return false;
             }
             Some(Reached::Other { .. }) | None => {
-                // The file at the path can still hold some of it.
-                keep_file(adapter, window, true);
+                self.not_found(adapter, window, above, false).await;
                 return false;
             }
         };
@@ -1701,6 +1743,8 @@ impl Engine {
             // It is not read again. The first try names it.
             Ok(judged) if judged.is_rewritten => {}
             Ok(judged) => self.say_missing(&window, &judged),
+            // Nor is it tried again for as long as that is there.
+            Err(e) if e.kind() == IS_REPLACED => {}
             Err(e) => tracing::warn!(
                 source = window.source(),
                 range = %window.range(),
@@ -1802,13 +1846,17 @@ impl Engine {
         let Some(adapter) = self.adapters.get(&window.start.source_type()) else {
             return Ok(None);
         };
+        let because = |kind, why: &'static str| Ok(Some(Err(std::io::Error::new(kind, why))));
         let file = match adapter.reach_range(&window.start, &window.end).await {
             None => return Ok(None),
             Some(Reached::Same(file)) => file,
             Some(Reached::Unopenable(e)) => return Ok(Some(Err(e))),
-            Some(Reached::Gone | Reached::Other { .. }) => {
-                let changed = std::io::Error::other("the file at its path is changing");
-                return Ok(Some(Err(changed)));
+            Some(Reached::Gone) => return because(ErrorKind::Other, "nothing is at its path"),
+            Some(Reached::Other { .. }) => {
+                return because(
+                    IS_REPLACED,
+                    "another file, or other content, is at its path",
+                )
             }
         };
         let row = match &window.batch_id {
@@ -2005,6 +2053,7 @@ impl Engine {
                 }
                 _ => {
                     keep_file(adapter, &window, true);
+                    self.count_given_up(&source_type);
                     let earlier = self.owed.handed_back.remove(&window);
                     if earlier.is_some_and(|earlier| earlier.reported) {
                         let why = "its file is gone, or is another one, or nothing shows that it \
@@ -2756,6 +2805,7 @@ impl Engine {
                     return Ok(Tried::Failed);
                 }
                 say_given_up(&window, &"nothing is at its path");
+                self.count_given_up(&window.start.source_type());
                 keep_file(adapter, &window, true);
                 return Ok(Tried::Done);
             }
@@ -3239,6 +3289,7 @@ impl Engine {
             say_given_up(&owed.window, &why);
         }
         self.report_owed(owed, &why);
+        self.count_given_up(&owed.window.start.source_type());
         keep_file(adapter, &owed.window, true);
         Tried::Done
     }
@@ -3311,6 +3362,161 @@ fn say_given_up(window: &RecordedWindow, why: &dyn std::fmt::Display) {
         window.range(),
         window.source()
     );
+}
+
+/// A failed range that no file has any more.
+pub(super) struct Lost {
+    pub(super) window: RecordedWindow,
+    /// Nothing is at its path. Else another file is, or other content.
+    is_gone: bool,
+}
+
+/// Of `windows`, failed ranges of one path, those that are neither in the file
+/// that is there now nor in another one that is found: it was replaced or cut.
+///
+/// COST. No query of the ledger. The highest range is looked for first, and if
+/// its file is there, nothing else is done. Else each is looked for once, and the
+/// highest again at the end: an open and a few reads of a page. The names of files
+/// are listed twice for all of them. A file is hashed for all of them together,
+/// twice at most, because what was hashed is remembered.
+async fn not_there(adapter: &mut dyn SourceAdapter, windows: Vec<RecordedWindow>) -> Vec<Lost> {
+    let highest = windows.iter().max_by_key(|w| end_position(&w.end)).cloned();
+    let Some(highest) = highest else {
+        return Vec::new();
+    };
+    let is_gone = |reached: Option<Reached>| match reached {
+        Some(Reached::Gone) => Some(true),
+        Some(Reached::Other { .. }) => Some(false),
+        Some(Reached::Same(_) | Reached::Unopenable(_)) | None => None,
+    };
+    let before = list_names_once(adapter, true);
+    let mut lost = Vec::new();
+    if is_gone(look(adapter, &highest).await).is_some() {
+        for window in windows {
+            if let Some(is_gone) = is_gone(look(adapter, &window).await) {
+                lost.push(Lost { window, is_gone });
+            }
+        }
+        // It can have been renamed since the names were listed.
+        list_names_once(adapter, true);
+        if is_gone(look(adapter, &highest).await).is_none() {
+            lost.clear();
+        }
+    }
+    list_names_once(adapter, before);
+    lost
+}
+
+/// Of `windows`, failed ranges of one path that were handed back with one rewind,
+/// those that are not of the file it was accepted for. A new file can have the
+/// inode number and the first bytes of the one before, and only the lowest range
+/// was held against it. They are looked for if the rows say that they were read
+/// from files made at different times, and not otherwise: every range of an
+/// outage would be.
+pub(super) async fn of_another_file(
+    adapter: &mut dyn SourceAdapter,
+    windows: Vec<RecordedWindow>,
+) -> Vec<Lost> {
+    let mut by_birth: std::collections::BTreeMap<Option<String>, Vec<RecordedWindow>> =
+        std::collections::BTreeMap::new();
+    for window in windows {
+        let born = window.end.born().map(str::to_owned);
+        by_birth.entry(born).or_default().push(window);
+    }
+    let mut lost = Vec::new();
+    if by_birth.len() > 1 {
+        for windows in by_birth.into_values() {
+            lost.extend(not_there(adapter, windows).await);
+        }
+    }
+    lost
+}
+
+/// Why a range is given up that was handed back.
+pub(super) const REPLACED: &str =
+    "its file was replaced or cut before all of the range was read again";
+
+impl Engine {
+    /// `lost` was handed back, and nothing can read it again. For the caller to
+    /// report and count.
+    pub(super) async fn let_go_of(&mut self, adapter: &mut dyn SourceAdapter, lost: &Lost) {
+        self.recorded.forget_only(&lost.window);
+        self.owed.handed_back.remove(&lost.window);
+        self.not_found(adapter, &lost.window, Vec::new(), lost.is_gone)
+            .await;
+    }
+
+    /// The file of `window` is not there. If nothing is at its path, it is looked
+    /// for all the same: the mount it is on may be away. Else the file at the path
+    /// can still hold some of the range.
+    async fn not_found(
+        &mut self,
+        adapter: &mut dyn SourceAdapter,
+        window: &RecordedWindow,
+        above: Vec<RecordedWindow>,
+        is_gone: bool,
+    ) {
+        keep_file(adapter, window, !is_gone);
+        if is_gone {
+            let rows = self.rows_of(window).await.unwrap_or_default();
+            self.owed.push(window.clone(), rows, above, true);
+        } else {
+            self.owed.forget_outdated(window);
+        }
+    }
+
+    /// The failed ranges that were read again and wait in a buffer. Asked before a
+    /// pass reads: one that finds the file written over fills the buffer with what
+    /// it holds now, and its first page can be the same.
+    pub(super) fn ranges_in_buffers(&self, source_type: &SourceType) -> Vec<RecordedWindow> {
+        if !is_judged(source_type) || self.pending.is_empty() {
+            return Vec::new();
+        }
+        let is_in_a_buffer = |window: &&RecordedWindow| {
+            let key = (source_type.clone(), window.source().to_owned());
+            let buffer = self.pending.get(&key);
+            buffer.is_some_and(|buffer| buffer.has_all_of(window))
+        };
+        let failed = self.recorded.failed();
+        failed.filter(is_in_a_buffer).cloned().collect()
+    }
+
+    /// The last pass found another file, or other content, at each of `paths`. A
+    /// failed range that was handed back before that is gone, unless its file is
+    /// found: name it now and not at the next start. Not those that were
+    /// `read_again` before the pass ([`Self::ranges_in_buffers`]), or in it: `sealed`
+    /// are the buffers that it ended where it found the other content.
+    pub(super) async fn name_ranges_of_replaced(
+        &mut self,
+        adapter: &mut dyn SourceAdapter,
+        paths: std::collections::HashSet<String>,
+        read_again: &[RecordedWindow],
+        sealed: &[PendingBuffer],
+    ) {
+        let source_type = adapter.source_type();
+        for path in paths {
+            let mut failed = self.recorded.failed_of(&path);
+            let is_it =
+                |w: &RecordedWindow, of: &RecordedWindow| w.start == of.start && w.end == of.end;
+            failed.retain(|window| {
+                !read_again.iter().any(|known| is_it(known, window))
+                    && !sealed.iter().any(|buffer| buffer.has_all_of(window))
+            });
+            for lost in not_there(adapter, failed).await {
+                self.let_go_of(adapter, &lost).await;
+                let window = &lost.window;
+                self.report_not_read_again(&source_type, &window.start, window, &REPLACED);
+                // One with nothing at its path is owed, and counted as that.
+                if !lost.is_gone {
+                    self.count_given_up(&source_type);
+                }
+                if window.bounded {
+                    let (tenant, format) = self.replay_labels(&source_type, &path);
+                    crate::rebuild::count_refused([tenant.as_str(), source_type.as_str(), format]);
+                }
+            }
+        }
+    }
 }
 
 /// Keep `delete_after_commit` from deleting the file of `window`.

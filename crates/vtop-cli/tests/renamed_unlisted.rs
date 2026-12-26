@@ -21,6 +21,8 @@
 //!   and a file whose times say that it was made after that;
 //! - a range failed, its file was replaced by one with the same inode number and
 //!   the same pages, and the range of that one is archived: the first stays named;
+//! - the same for a syslog spool, and with failed ranges of both files, whichever
+//!   of the two begins lower;
 //! - with `--features failpoints`, the engine is killed while it archives the
 //!   rest of the renamed file, before and after the ledger has a row for it.
 #![cfg(unix)]
@@ -29,7 +31,7 @@
 mod tested_binary;
 use tested_binary::tested_binary;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -198,6 +200,16 @@ upload:
         std::fs::write(&self.config, now).unwrap();
     }
 
+    /// The path is a syslog spool's.
+    fn is_a_spool(&self) {
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        let now = config
+            .replace("  file:\n", "  syslog_spool:\n")
+            .replace("    whole_file: false\n", "");
+        assert_ne!(now, config);
+        std::fs::write(&self.config, now).unwrap();
+    }
+
     fn vtopctl(&self) -> Command {
         let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
         command
@@ -234,8 +246,11 @@ upload:
     }
 
     fn process_once_or_fail(&self) -> Output {
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        let is_spool = config.contains("  syslog_spool:\n");
+        let source = if is_spool { "syslog" } else { "file" };
         self.vtopctl()
-            .args(["process-once", "--source", "file", "--config"])
+            .args(["process-once", "--source", source, "--config"])
             .arg(&self.config)
             .output()
             .unwrap()
@@ -328,6 +343,22 @@ upload:
         self.change_markers(
             |column| format!("json_set({column}, '$.inode', {inode})"),
             |column| format!("jsonb_set({column}::jsonb, '{{inode}}', '{inode}')::text"),
+            "",
+        );
+    }
+
+    /// The same, and only of the rows of `path`.
+    fn inode_of_rows_of(&self, path: &str, inode: u64) {
+        let is_it = |column: &str| format!("CASE WHEN source_name = '{path}' THEN {column}");
+        self.change_markers(
+            |column| {
+                let of_it = is_it(&format!("json_set({column}, '$.inode', {inode})"));
+                format!("{of_it} ELSE {column} END")
+            },
+            |column| {
+                let new = format!("jsonb_set({column}::jsonb, '{{inode}}', '{inode}')::text");
+                format!("{} ELSE {column} END", is_it(&new))
+            },
             "",
         );
     }
@@ -857,9 +888,8 @@ fn a_file_of_an_older_ledger_is_told_by_its_page(kind: LedgerKind) {
 /// runs: the new one has the old one's inode number, its first page and its page
 /// below the end of the range, and other lines in between. It fails too, and is
 /// archived once the store is back. That does not archive the range of the old
-/// file: its row stays open, the later starts name it, and the audit fails from
-/// then on. The start that archives the new file may not name it: it hands back
-/// what failed of the path from the lowest byte on, for both files at once.
+/// file: its row stays open, every start names it, and the audit fails from then
+/// on.
 ///
 /// The digests of the two rows tell, or else that the files were made at two
 /// times. Where the rows have neither, the engine closes the row and says so once,
@@ -957,10 +987,7 @@ fn a_range_that_was_lost_with_its_file_stays_named(kind: LedgerKind) {
             let is_told = has_digest || says_when;
             for (nth, start) in starts.iter().enumerate() {
                 let is_named = start.contains("will not be re-read");
-                // Not asked of the start that archived the new file: see above.
-                if nth != 1 {
-                    assert_eq!(is_named, is_told || nth == 0, "start {nth}, {all}");
-                }
+                assert_eq!(is_named, is_told || nth <= 1, "start {nth}, {all}");
                 let closes = start.contains("is taken as archived, without proof");
                 assert_eq!(closes, !is_told && nth == 2, "start {nth}, {all}");
             }
@@ -1112,6 +1139,232 @@ fn killed_once_the_rest_has_a_row_the_next_start_archives_it(kind: LedgerKind) {
     }
 }
 
+/// A syslog spool of which a range has failed is replaced while no engine runs:
+/// the new one has its inode number, its first page and its length, and other
+/// lines from there on. A spool's rows have no digest, so that it was made at
+/// another time is all that tells. It is archived from its start, and the failed
+/// range is named, and the audit cannot decide on it and fails. Where the ledger
+/// does not say when it was made, the new one is read on at the old position, and
+/// lines of it are never archived: that is the limit.
+fn a_new_spool_with_the_inode_of_the_old_one_is_archived_from_its_start(kind: LedgerKind) {
+    for says_when in [true, false] {
+        let name = format!("spool_again_{says_when}");
+        let Some(lab) = Lab::new(kind, &name, false) else {
+            return;
+        };
+        lab.is_a_spool();
+        write_lines(&lab.input, 0, READ);
+        lab.process_once();
+        let start = std::fs::metadata(&lab.input).unwrap().len();
+        write_lines(&lab.input, READ, 2 * READ);
+        let end = std::fs::metadata(&lab.input).unwrap().len();
+        lab.store_is_away(true);
+        lab.process_once_or_fail();
+        assert!(lab.open_rows() > 0, "the control");
+        lab.store_is_away(false);
+
+        let mut text = std::fs::read_to_string(&lab.input).unwrap();
+        for line in (500..700).chain(READ + 100..READ + 300) {
+            let other = format!("line-{:08}", line + 50_000);
+            text = text.replace(&format!("line-{line:08}"), &other);
+        }
+        std::fs::remove_file(&lab.input).unwrap();
+        // In another tick of the file system's clock.
+        std::thread::sleep(Duration::from_millis(50));
+        std::fs::write(&lab.input, text).unwrap();
+        let new = std::fs::metadata(&lab.input).unwrap();
+        assert_eq!(new.len(), end, "the control");
+        lab.archived_with_inode(new.ino());
+        if !says_when {
+            lab.forget("born");
+        }
+
+        let starts = [(); 2].map(|()| said(&lab.process_once()));
+        let case = format!("{name}:\n{}", starts.concat());
+        let archived = lab.archived();
+        let has = |mut lines: std::ops::Range<usize>| lines.all(|n| archived.contains_key(&n));
+        assert_eq!(has(50_500..50_700), says_when, "{case}");
+        assert!(has(READ + 50_100..READ + 50_300), "{case}");
+        let replaced = "file replaced at the same inode (this one was made at";
+        assert_eq!(starts[0].contains(replaced), says_when, "{case}");
+        assert!(!starts[1].contains(replaced), "{case}");
+        assert_eq!(
+            starts[0].contains("will not be re-read"),
+            says_when,
+            "{case}"
+        );
+        if says_when {
+            let audit = lab.audit(&[]);
+            let printed = said(&audit);
+            assert!(!audit.status.success(), "{case}\n{printed}");
+            let undecided = format!("undecided [{start}, {end})");
+            assert!(printed.contains(&undecided), "{case}\n{printed}");
+        }
+    }
+}
+
+/// A range of a file failed, the file is replaced, and a range of the new one
+/// failed as well: a start hands both back, and the source takes one position for
+/// a path. The new file has the inode number and the first page of the old one.
+/// Whichever of the two ranges begins lower, and if they begin at one byte, the
+/// new one is archived, and every start names the old one, which stays open. It
+/// was read from the new file before, so that the row of the old one was closed
+/// for bytes that were never in it, and no line said so.
+fn a_lost_range_is_not_read_from_the_new_file(kind: LedgerKind) {
+    #[derive(Clone, Copy, Debug)]
+    enum Source {
+        Lines,
+        WholeFile,
+        Spool,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Lower {
+        Old,
+        New,
+        Neither,
+    }
+    // Batches of so many lines, and all lines are of one length.
+    let end_of = |lines: usize| (lines * "line-00000000\n".len()) as u64;
+    for source in [Source::Lines, Source::WholeFile, Source::Spool] {
+        for lower in [Lower::Old, Lower::New, Lower::Neither] {
+            let name = format!("both_failed_{source:?}_{lower:?}").to_lowercase();
+            let whole_file = matches!(source, Source::WholeFile);
+            let Some(lab) = Lab::new(kind, &name, whole_file) else {
+                return;
+            };
+            if matches!(source, Source::Spool) {
+                lab.is_a_spool();
+            }
+            let config = std::fs::read_to_string(&lab.config).unwrap();
+            let max = format!("max_records: {READ}\n");
+            std::fs::write(&lab.config, config.replace("max_records: 10000\n", &max)).unwrap();
+            // So that there is a store that can be away.
+            write_lines(&lab.listed, 90_000, 90_003);
+            lab.process_once();
+
+            let (archived, failed) = match lower {
+                Lower::New => (READ, 2 * READ),
+                Lower::Old | Lower::Neither => (0, READ),
+            };
+            write_lines(&lab.input, 0, archived);
+            lab.process_once();
+            write_lines(&lab.input, archived, failed);
+            lab.store_is_away(true);
+            lab.process_once_or_fail();
+            let mut old_rows = lab.batches();
+            old_rows.retain(|row| row.state != BatchState::SourceCommitted);
+            let old_range = format!("b{}-{}", end_of(archived), end_of(failed));
+            let range_of = |row: &vtop_state::BatchRecord| row.progress_end.range_token();
+            // It can have failed more than once.
+            let ranges: BTreeSet<_> = old_rows.iter().map(range_of).collect();
+            let only = BTreeSet::from([old_range.clone()]);
+            assert_eq!(ranges, only, "{name}: the control");
+
+            // The new one: the same first page, and other lines after it.
+            let mut text = std::fs::read_to_string(&lab.input).unwrap();
+            for line in (500..700).chain(READ + 100..READ + 300) {
+                let other = format!("line-{:08}", line + 50_000);
+                text = text.replace(&format!("line-{line:08}"), &other);
+            }
+            std::fs::remove_file(&lab.input).unwrap();
+            // In another tick of the file system's clock.
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(&lab.input, text).unwrap();
+            let new = std::fs::metadata(&lab.input).unwrap();
+            let of_path = lab.input.display().to_string();
+            lab.inode_of_rows_of(&of_path, new.ino());
+
+            let mut starts = Vec::new();
+            if lower == Lower::Old {
+                // All of the new file is archived, and more of it fails.
+                lab.store_is_away(false);
+                starts.push(said(&lab.process_once()));
+                write_lines(&lab.input, READ, 2 * READ);
+                lab.store_is_away(true);
+            }
+            starts.push(said(&lab.process_once_or_fail()));
+            let new_rows = lab.batches().into_iter().filter(|row| {
+                let is_old = old_rows.iter().any(|old| old.batch_id == row.batch_id);
+                row.state != BatchState::SourceCommitted && !is_old
+            });
+            let new_rows: Vec<_> = new_rows.collect();
+            let from: BTreeSet<_> = new_rows.iter().map(range_of).collect();
+            let first = if lower == Lower::Old { end_of(READ) } else { 0 };
+            let first = format!("b{first}-");
+            let is_there = from.iter().any(|range| range.starts_with(&first));
+            assert!(is_there, "{name}: the control: {from:?}");
+            lab.store_is_away(false);
+            for _ in 0..3 {
+                starts.push(said(&lab.process_once()));
+            }
+
+            let case = format!("{name}:\n{}", starts.join("\n== the next start\n"));
+            for (nth, start) in starts.iter().enumerate() {
+                let is_error = |line: &&str| line.contains("it will not be re-read");
+                let named: Vec<_> = start.lines().filter(is_error).collect();
+                assert_eq!(named.len(), 1, "start {nth}: {named:#?}\n{case}");
+                assert!(named[0].contains(&old_range), "start {nth}, {case}");
+                // And `process-once` says so itself.
+                let is_told = start.contains("1 range(s) that failed earlier could not be read");
+                assert!(is_told, "start {nth}, {case}");
+                // Nor does another line promise that it is tried again. The source can have
+                // refused the position for both ranges: then the one of the new file is
+                // promised, and it is archived in the same start, the first with the store.
+                let promises: Vec<_> = start
+                    .lines()
+                    .filter(|line| line.contains("is not given up"))
+                    .collect();
+                let is_of_the_new = |line: &&str| {
+                    let mut ranges = from.iter();
+                    ranges.any(|range| line.contains(&format!("range {range} of ")))
+                };
+                assert!(promises.iter().all(is_of_the_new), "start {nth}, {case}");
+                let is_first = nth + 3 == starts.len();
+                assert!(
+                    promises.len() <= usize::from(is_first),
+                    "start {nth}, {case}"
+                );
+                if lower == Lower::Old {
+                    let of_the_old = |line: &&str| line.contains(&old_range);
+                    assert!(!promises.iter().any(of_the_old), "start {nth}, {case}");
+                }
+                if !promises.is_empty() || lower == Lower::Neither && is_first {
+                    let is_archived = start.contains("state=source_committed");
+                    assert!(is_archived, "start {nth}, {case}");
+                }
+            }
+            let archived = lab.archived();
+            let mut lost = 0;
+            for line in 0..failed.max(if lower == Lower::Old { 2 * READ } else { 0 }) {
+                let is_other = (500..700).contains(&line)
+                    || line < failed && (READ + 100..READ + 300).contains(&line);
+                let now = if is_other { line + 50_000 } else { line };
+                assert!(archived.contains_key(&now), "line {now}, {case}");
+                lost += usize::from(!archived.contains_key(&line));
+            }
+            // Of the old file, what was in the failed range and is in no other.
+            assert_eq!(lost, 200, "{case}");
+            let mut open = lab.batches();
+            open.retain(|row| matches!(row.state, BatchState::Failed | BatchState::ReplayRequired));
+            let ids = |rows: &[vtop_state::BatchRecord]| -> BTreeSet<String> {
+                rows.iter().map(|row| row.batch_id.clone()).collect()
+            };
+            let mut expected = ids(&old_rows);
+            if !matches!(source, Source::Spool) {
+                // The row of a later read of a file up to the same byte stays open
+                // beside it: it shows each start that these are not the old bytes.
+                let old_end = format!("-{}", end_of(failed));
+                let mut shows = new_rows;
+                shows.retain(|row| range_of(row).ends_with(&old_end));
+                expected.extend(ids(&shows));
+            }
+            assert_eq!(ids(&open), expected, "{case}");
+            let audit = lab.audit(&[]);
+            assert!(!audit.status.success(), "{case}\n{}", said(&audit));
+        }
+    }
+}
+
 /// Each case on both ledgers, as tests of their own. Without the `postgres`
 /// feature there are no PostgreSQL ones, rather than some that pass untested.
 macro_rules! on_each_ledger {
@@ -1133,6 +1386,8 @@ on_each_ledger!(
     a_new_file_with_the_inode_of_a_deleted_one_is_archived_from_its_start,
     a_file_of_an_older_ledger_is_told_by_its_page,
     a_range_that_was_lost_with_its_file_stays_named,
+    a_new_spool_with_the_inode_of_the_old_one_is_archived_from_its_start,
+    a_lost_range_is_not_read_from_the_new_file,
     #[cfg(feature = "failpoints")]
     killed_before_the_rest_has_a_row_the_next_start_names_the_file,
     #[cfg(feature = "failpoints")]
