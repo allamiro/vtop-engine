@@ -2731,6 +2731,12 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   - **Nothing to configure.** With more than 64 new files, or one that changes
     during the start, every row is held as before. The engine says so at INFO
     (`recognition_reads_every_row`).
+- **A metadata node that is told to stop answers the admin requests it has
+  begun first.** So the endpoint's audit record of them is written.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **A stop can take up to 5 seconds longer.** The chart gives a pod 60
+    seconds.
 - **A bucket name is no longer rewritten without a word.** The engine writes
   only to names of lower case letters, digits and single dashes, and archived
   `logs.example.com` to `logs-example-com`.

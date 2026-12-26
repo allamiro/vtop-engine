@@ -243,7 +243,7 @@ fn tracing_peer_error(peer: SocketAddr, error: TransportError) {
 /// frame of a kind or tag this build does not know, or a higher frame
 /// version. Only a higher version qualifies - a lower or garbage one is not
 /// something an upgrade fixes (review).
-fn from_newer_release(error: &TransportError) -> bool {
+pub(super) fn from_newer_release(error: &TransportError) -> bool {
     match error {
         TransportError::Codec(codec) => crate::storage::is_newer_format(codec),
         TransportError::BadVersion(version) => *version > super::wire::VTPM_VERSION,
