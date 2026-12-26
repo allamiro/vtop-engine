@@ -33,15 +33,7 @@ done
 [[ "$EXPECT" != refuse || -n "$MESSAGE" ]] || fail "a refuse expectation needs the message to find"
 
 case "$CELL:$DIRECTION" in
-  manifest:forward)
-    case "$EXPECT" in
-      pass | hash-failure) ;;
-      *) fail "the manifest cell expects pass or hash-failure, not $EXPECT" ;;
-    esac
-    MANIFEST_COMPAT_KEEP=1 MANIFEST_COMPAT_WORKDIR="$WORKDIR" \
-      exec "$here/../manifest-compat.sh" "$HEAD/vtopctl" "$TAG" "$RELEASED/vtopctl" "$EXPECT"
-    ;;
-  ledger-sqlite:* | digests-audit:* | ledger-postgres:* | segments:* | wire:* | meta:*)
+  manifest:* | ledger-sqlite:* | digests-audit:* | ledger-postgres:* | segments:* | wire:* | meta:*)
     # Each cell script takes the directories, and keeps its own logs.
     exec "$here/cells/$CELL.sh" "$TAG" "$DIRECTION" "$EXPECT" "$RELEASED" "$HEAD" \
       "$WORKDIR/$CELL-$DIRECTION" "$MESSAGE"

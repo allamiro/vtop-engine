@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Helpers the ledger cells of the compatibility matrix share (#743). Sourced.
-# The caller sets CELL, DIRECTION and TAG (for messages) and WORKDIR.
+# The caller sets CELL, DIRECTION, TAG and WORKDIR.
 
 log() { echo "[compat/$CELL/$DIRECTION/$TAG] $*" >&2; }
 fail() { echo "[compat/$CELL/$DIRECTION/$TAG] FAIL: $*" >&2; exit 1; }
@@ -24,6 +24,11 @@ must_pass() {
     sed 's/^/    /' "$WORKDIR/logs/$1.log" >&2
     fail "$1 exited $RC, expected 0"
   fi
+}
+
+# at_least <vX.Y.Z>: the release is that one or a later one.
+at_least() {
+  [[ "$(printf '%s\n%s\n' "$1" "$TAG" | sort -V | sed -n 1p)" == "$1" ]]
 }
 
 # has_command <vtopctl> <subcommand>: whether that release has the command.
