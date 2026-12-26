@@ -1253,6 +1253,50 @@ async fn a_file_cut_while_its_batches_wait(by_hand: bool) {
     }
 }
 
+/// A new file is put at the path when the re-reads of what the batches hold have failed
+/// and are handed back. The batches have those ranges: none is named or counted as lost.
+#[tokio::test]
+async fn a_file_is_replaced_while_its_batches_wait() {
+    for source in FILES {
+        let at = format!("{source:?}");
+        let mut rig = Rig::new(source, "late-replaced", &[APP], in_pairs(source)).await;
+        // Over the page a fingerprint covers.
+        rig.end_before_the_commit_of(&["first", "second"], None, 2_100)
+            .await;
+        rig.store.shut(Silence::Forbidden);
+        rig.start().await;
+        rig.hold_no_file();
+        Box::pin(rig.re_reads_fail()).await;
+        let path = rig.path(APP).to_string_lossy().into_owned();
+        let until = Instant::now() + Duration::from_secs(60);
+        while rig.engine().recorded.failed_of(&path).is_empty() {
+            assert!(Instant::now() < until, "{at}: nothing is handed back");
+            let _ = Box::pin(rig.pass(false)).await;
+        }
+        rig.take_away(APP).await;
+        rig.write_lines(APP, "fresh", 2, 2_100).await;
+        for _ in 0..3 {
+            let _ = rig.pass(true).await;
+        }
+        let logged = rig.logs.lines().join("\n");
+        let given_up = |rig: &mut Rig| rig.engine().ranges_given_up(&source.source_type());
+        assert_eq!(
+            (rig.refused(), given_up(&mut rig)),
+            (0, 0),
+            "{at}: {logged}"
+        );
+        rig.store.speak();
+        Box::pin(rig.ask_until_archived()).await;
+        Box::pin(rig.ask_until_none_waits()).await;
+        let counted = (rig.refused(), given_up(&mut rig));
+        assert_eq!(counted, (0, 0), "{at}, once the store answers");
+        rig.stop();
+        rig.start().await;
+        rig.settle().await;
+        assert_eq!(rig.refused(), 0, "{at}, after a restart");
+    }
+}
+
 /// The store is back at the next start, and the file is gone. The start commits
 /// the batches, and the rows of the re-reads that failed are no losses.
 #[tokio::test]

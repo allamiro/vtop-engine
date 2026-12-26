@@ -281,6 +281,24 @@ impl RecordedWindows {
         }
     }
 
+    /// Forget this window and no other one that starts there.
+    pub(crate) fn forget_only(&mut self, window: &RecordedWindow) {
+        let is_it = |w: &RecordedWindow| w.start == window.start && w.end == window.end;
+        self.take_where(is_it);
+    }
+
+    /// The windows that failed and were not read again yet.
+    pub(crate) fn failed(&self) -> impl Iterator<Item = &RecordedWindow> {
+        let windows = self.by_unit.values().flatten().map(|(_, window)| window);
+        windows.filter(|window| !window.above_replay)
+    }
+
+    /// Those of `source`.
+    pub(crate) fn failed_of(&self, source: &str) -> Vec<RecordedWindow> {
+        let failed = self.failed().filter(|window| window.source() == source);
+        failed.cloned().collect()
+    }
+
     /// Take out the windows `gone` picks: no re-read will rebuild them.
     pub(crate) fn take_where(
         &mut self,
@@ -304,7 +322,8 @@ impl RecordedWindows {
     /// The recorded window a drained window from `start` to `end` rebuilds,
     /// if any. Every window of the unit that starts at or below `start` is
     /// forgotten: the read has reached it, so it is either this one or one a
-    /// rewind could not land on.
+    /// rewind could not land on. So is one that ends at or below `end`: it was
+    /// read again under another cut.
     pub(crate) fn take(
         &mut self,
         start: &ProgressMarker,
@@ -312,12 +331,12 @@ impl RecordedWindows {
     ) -> Option<RecordedWindow> {
         let key = unit_key(start);
         let unit = self.by_unit.get_mut(&key)?;
-        let position = start_position(start);
+        let (position, through) = (start_position(start), end_position(end));
         let mut found = None;
         let before = unit.len();
         unit.retain(|(_, w)| {
             if start_position(&w.start) > position {
-                return true;
+                return end_position(&w.end) > through;
             }
             if found.is_none() && w.is(start, end) {
                 found = Some(w.clone());
@@ -568,6 +587,12 @@ fn count(result: &'static str, labels: [&str; 3]) {
     }
 }
 
+/// Count a window whose re-read was to stop at its recorded end, and that is
+/// reported as a lost range instead.
+pub(crate) fn count_refused(labels: [&str; 3]) {
+    count("refused", labels);
+}
+
 /// The window's re-read could not stop at its recorded end (`refused`), and
 /// why. `gone`: the source no longer has the range, or a part of it.
 /// Rate-limited by the caller: `suppressed` is how many were not logged since
@@ -800,6 +825,47 @@ mod tests {
         w.end = tail(b"0123456789");
         windows.remember(w);
         assert!(windows.take(&file(0, 0, 7), &tail(b"abcdefghij")).is_none());
+    }
+
+    /// A window that lies in what was read again under another cut is archived
+    /// with it. One that goes on above that is not, and is still waited for.
+    #[test]
+    fn a_window_read_again_under_another_cut_is_forgotten() {
+        let mut windows = RecordedWindows::default();
+        for (start, end) in [(10, 20), (20, 30), (30, 40)] {
+            windows.remember(window(start, end));
+        }
+        assert!(windows.take(&file(0, 0, 7), &file(0, 30, 7)).is_none());
+        let left = windows.failed_of("/var/log/a.log");
+        let left: Vec<_> = left.iter().map(|w| w.batch_id.as_deref()).collect();
+        assert_eq!(left, [Some("b30")]);
+        assert_eq!(windows.len(), 1);
+    }
+
+    /// The failed windows of one path, whatever file they are of. One that is
+    /// only read again above a failed one is archived already.
+    #[test]
+    fn the_failed_windows_of_a_path_are_found_and_forgotten_one_by_one() {
+        let mut windows = RecordedWindows::default();
+        windows.remember(window(0, 10));
+        let mut above = window(10, 20);
+        above.above_replay = true;
+        windows.remember(above);
+        let mut other_file = window(0, 10);
+        (other_file.start, other_file.end) = (file(0, 0, 8), file(0, 10, 8));
+        windows.remember(other_file.clone());
+        assert_eq!(windows.failed_of("/var/log/a.log").len(), 2);
+        assert!(windows.failed_of("/var/log/b.log").is_empty());
+
+        let mut longer = window(0, 10);
+        longer.end = file(0, 15, 7);
+        windows.forget_only(&longer);
+        assert_eq!(windows.len(), 3, "another window starts there");
+        windows.forget_only(&window(0, 10));
+        let left = windows.failed_of("/var/log/a.log");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].start, other_file.start);
+        assert_eq!(windows.len(), 2);
     }
 
     /// Review of #755: forgetting a window whose rewind was refused, and the
