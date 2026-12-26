@@ -24,7 +24,7 @@ use vtop_core::types::{
 use crate::base::{DiscoveredSource, ReadResult};
 use crate::continuity::{self, Identity, Tail};
 use crate::file_source::{recorded_ctime, FileSource};
-use crate::new_file::{NewFiles, ReadOf};
+use crate::new_file::{self, NewFiles, ReadOf};
 use crate::syslog_spool_source::SyslogSpoolSource;
 
 /// What became of the file a range was read from.
@@ -180,11 +180,12 @@ impl Evidence {
 
     /// Look for the file: among the descriptors `held`, each with whether it was
     /// when the range was read, at its path, and where a rotation leaves it, if
-    /// the source looks there: `named` lists the names an inode has now.
+    /// the source looks there: `named` lists the names an inode has now, and says
+    /// if it could not look everywhere.
     pub(crate) fn reach<'a>(
         self,
         held: impl Iterator<Item = (&'a File, bool)>,
-        named: Option<impl FnOnce(&str, u64) -> io::Result<Vec<PathBuf>>>,
+        named: Option<impl FnOnce(&str, u64) -> (Vec<PathBuf>, Option<io::Error>)>,
         kind: Kind,
         format: &TelemetryFormat,
         new_files: &Arc<NewFiles>,
@@ -234,23 +235,19 @@ impl Evidence {
             Err(error) => errors.push(error),
         }
         if let Some(named) = named {
-            match named(&self.path, self.inode) {
-                Ok(names) => {
-                    for name in names {
-                        match continuity::open_regular(&name) {
-                            Ok(file) => {
-                                if let Some(file) = same(file, false) {
-                                    return here(file);
-                                }
-                            }
-                            Err(error) if continuity::settles(&error) => {}
-                            Err(error) => errors.push(error),
+            let (names, unlisted) = named(&self.path, self.inode);
+            for name in names {
+                match continuity::open_regular(&name) {
+                    Ok(file) => {
+                        if let Some(file) = same(file, false) {
+                            return here(file);
                         }
                     }
+                    Err(error) if continuity::settles(&error) => {}
+                    Err(error) => errors.push(error),
                 }
-                Err(error) if continuity::settles(&error) => {}
-                Err(error) => errors.push(error),
             }
+            errors.extend(unlisted.filter(|error| !continuity::settles(error)));
         }
         match (unknown.or_else(|| errors.into_iter().next()), other) {
             (Some(error), _) => Reached::Unopenable(error),
@@ -298,6 +295,20 @@ impl RangeFile {
                 evidence.proves(&self.file, false, &self.new_files)
             }
             _ => Ok(false),
+        }
+    }
+
+    /// Whether this file holds every byte below the range's `end` as it was read,
+    /// by the digest that `end` has of them. Yes where it has none: nothing more is
+    /// known than what the file was found by. All of them are read for it.
+    pub fn has_bytes_below(&self, end: &ProgressMarker) -> io::Result<bool> {
+        match end {
+            ProgressMarker::File {
+                end_byte,
+                prefix_digest: Some(digest),
+                ..
+            } => new_file::has_bytes(&self.file, &self.path, *end_byte, digest),
+            _ => Ok(true),
         }
     }
 

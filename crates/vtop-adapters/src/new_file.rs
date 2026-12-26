@@ -179,18 +179,45 @@ impl Known {
             .max_by_key(|chain| chain.pos())
             .cloned()
             .unwrap_or_default();
-        while chain.pos() < to {
-            match continuity::read_at_most(file, chain.pos(), BLOCK.min(to - chain.pos())) {
-                Ok(block) if block.is_empty() => break,
-                Ok(block) => chain.update(&block),
-                Err(error) => {
-                    self.stopped = Some((of, chain));
-                    return Err(error);
-                }
-            }
+        if let Err(error) = hash_on(file, &mut chain, to) {
+            self.stopped = Some((of, chain));
+            return Err(error);
         }
         Ok(chain)
     }
+}
+
+/// Carry `chain` on to the byte `to` of `file`, or to its end if that is lower.
+fn hash_on(file: &File, chain: &mut PrefixChain, to: u64) -> io::Result<()> {
+    while chain.pos() < to {
+        let block = continuity::read_at_most(file, chain.pos(), BLOCK.min(to - chain.pos()))?;
+        if block.is_empty() {
+            break;
+        }
+        chain.update(&block);
+    }
+    Ok(())
+}
+
+/// Whether the first `to` bytes of `file` have `digest`. They are read each time,
+/// from byte 0: a file that was written again in place keeps its birth time, so
+/// what was hashed of it before says nothing.
+pub(crate) fn has_bytes(
+    file: &File,
+    path: &str,
+    to: u64,
+    digest: &PrefixDigest,
+) -> io::Result<bool> {
+    tracing::info!(
+        path,
+        bytes = to,
+        "{path} held other bytes at one place at two times, with the same ones at its begin and \
+         before the end of the range. Its first {to} bytes are compared with a failed range, and \
+         its source reads on after that"
+    );
+    let mut chain = PrefixChain::default();
+    beside_the_runtime(|| hash_on(file, &mut chain, to))?;
+    Ok(chain.digest() == *digest)
 }
 
 /// Run `work`, which reads a file that can be long, so that the runtime's other

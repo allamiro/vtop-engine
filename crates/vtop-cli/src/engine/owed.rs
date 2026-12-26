@@ -36,15 +36,16 @@ const LONGEST_PAUSE: Duration = Duration::from_secs(60);
 /// How long a file may refuse before its range is reported as not archived.
 const REPORT_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// How long a file that is gone from its path is waited for. A mount that is
-/// away can show an empty directory.
+/// How long a file that is gone from its path is waited for, for a range that
+/// is owed and for a row that is to be closed. A mount that is away can show an
+/// empty directory.
 const GONE_FOR: Duration = Duration::from_secs(60 * 60);
 
 /// How many ranges one pass that is not forced tries.
 const TRIES_PER_PASS: usize = 64;
 
 /// How long one pass goes on with owed ranges, the batches under way of their
-/// own files included.
+/// own files included, and how long with rows that are to be closed.
 const PATIENCE: Duration = Duration::from_secs(5);
 
 /// How long a forced pass, the first one of `process-once`, goes on without
@@ -87,6 +88,15 @@ impl<T> ByRange<T> {
         self.get(window).is_some()
     }
 
+    /// Whether a range of the same bytes of that file had other content.
+    fn holds_other(&self, window: &RecordedWindow) -> bool {
+        let known = self.0.get(&Self::place(window));
+        known.is_some_and(|known| {
+            let mut ends = known.iter().map(|(end, _)| end);
+            ends.any(|end| has_other_bytes(end, &window.end))
+        })
+    }
+
     fn remove(&mut self, window: &RecordedWindow) -> Option<T> {
         let place = Self::place(window);
         let known = self.0.get_mut(&place)?;
@@ -122,11 +132,35 @@ impl<T> ByRange<T> {
     }
 }
 
-/// Whether two ranges of one file that end at the same byte are of the same
-/// content, as far as their ends tell.
+/// Whether what a file held below two ends at the same byte is known to differ:
+/// both have the digest of every byte below them, and it is not the same one.
+/// The first page and the page below the end can be equal all the same, in a file
+/// that was written again in place, and in a new one with the inode of a deleted
+/// one. Not known where an end has no digest, as a spool's never has.
+pub(super) fn has_other_bytes(a: &ProgressMarker, b: &ProgressMarker) -> bool {
+    matches!((a.prefix_digest(), b.prefix_digest()), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether two ranges of one file that end at the same byte are shown to be of
+/// the same content. Not when the digests of all bytes below it differ. Else by
+/// the page below their end, or by the first one where an end does not record
+/// that page, as a spool's never does. A first page is a sign and no proof: what
+/// a longer spool holds behind it can differ. Not shown when the file was shorter
+/// than a page and of another length: it may have grown, or have been written
+/// anew. Such ranges are owed each for itself, until a try finds both in the file
+/// ([`OwedRanges::join`]).
 fn is_same_end(a: &ProgressMarker, b: &ProgressMarker) -> bool {
-    let tails = a.tail_fingerprint().zip(b.tail_fingerprint());
-    same_content(a, b) && tails.is_none_or(|(a, b)| a == b)
+    if has_other_bytes(a, b) {
+        return false;
+    }
+    match a.tail_fingerprint().zip(b.tail_fingerprint()) {
+        Some((tail_a, tail_b)) => same_content(a, b) && tail_a == tail_b,
+        None => {
+            a == b
+                || (a.content_fingerprint().is_some()
+                    && a.content_fingerprint() == b.content_fingerprint())
+        }
+    }
 }
 
 fn add_rows(rows: &mut Vec<String>, more: Vec<String>) {
@@ -152,9 +186,9 @@ pub(super) struct Owed {
     reported: bool,
     /// It was handed back, and the read of it failed.
     came_back: bool,
-    /// Its rows are closed by this engine, as soon as it is archived
-    /// ([`OwedRanges::close_when_archived`]).
-    closes: bool,
+    /// Another range of the same bytes of that file had other content, so the
+    /// file does not hold both.
+    is_disputed: bool,
 }
 
 impl Owed {
@@ -174,9 +208,22 @@ impl Owed {
             pause: FIRST_PAUSE,
             reported,
             came_back: false,
-            closes: false,
+            is_disputed: false,
         }
     }
+}
+
+/// A range whose rows this engine closes ([`OwedRanges::close_when_archived`]).
+#[derive(Debug, Clone)]
+struct Closing {
+    window: RecordedWindow,
+    rows: Vec<String>,
+    /// When it is looked at next. A commit of its file makes that now.
+    next: Instant,
+    /// Since when nothing is at the path of its file.
+    gone_since: Option<Instant>,
+    /// That the ledger did not take it was said.
+    said: bool,
 }
 
 /// What the engine owes, and when it says so.
@@ -189,8 +236,17 @@ pub(super) struct OwedRanges {
     /// that were owed, those whose read fails, and those without a row, which
     /// nothing else names.
     handed_back: ByRange<Owed>,
+    /// Apart from the others: whether a range is owed or handed back changes
+    /// with every try, and its rows are to be closed all the same.
+    closing: ByRange<Closing>,
+    /// The ranges that this pass found in their files, by [`ByRange::place`].
+    found: HashMap<String, RecordedWindow>,
     pub(super) report_after: Duration,
     pub(super) last_patience: Duration,
+    pub(super) gone_for: Duration,
+    pub(super) closing_patience: Duration,
+    /// What this pass has left for `closing`.
+    pub(super) closing_left: Duration,
 }
 
 impl Default for OwedRanges {
@@ -199,8 +255,13 @@ impl Default for OwedRanges {
             ranges: Vec::new(),
             rows: ByRange::default(),
             handed_back: ByRange::default(),
+            closing: ByRange::default(),
+            found: HashMap::new(),
             report_after: REPORT_AFTER,
             last_patience: LAST_PATIENCE,
+            gone_for: GONE_FOR,
+            closing_patience: PATIENCE,
+            closing_left: PATIENCE,
         }
     }
 }
@@ -224,6 +285,29 @@ impl OwedRanges {
         let rows = std::mem::take(&mut owed.rows);
         self.rows.insert(&owed.window, rows);
         self.ranges.push(owed);
+    }
+
+    /// The file at the path of `owed` was just found to have its content. If this
+    /// pass found that of another range with the same bytes of that file, the two
+    /// are one, whatever their rows say: `owed` becomes a part of the other. A
+    /// range of a short file that grew between two attempts would else be tried
+    /// once for each of them.
+    fn join(&mut self, owed: &mut Owed) -> bool {
+        let place = ByRange::<()>::place(&owed.window);
+        let Some(first) = self.found.get(&place) else {
+            self.found.insert(place, owed.window.clone());
+            return false;
+        };
+        let known = self.ranges.iter_mut().find(|known| {
+            known.window.start == first.start && is_same_end(&known.window.end, &first.end)
+        });
+        let (Some(known), Some(rows)) = (known, self.rows.get_mut(first)) else {
+            return false;
+        };
+        known.reported |= owed.reported;
+        known.above.append(&mut owed.above);
+        add_rows(rows, std::mem::take(&mut owed.rows));
+        true
     }
 
     /// Owe `window`, whose attempts left `rows`.
@@ -261,44 +345,103 @@ impl OwedRanges {
         if let Some(owed) = self.handed_back.get_mut(window) {
             add_rows(&mut owed.rows, vec![id.to_owned()]);
         }
+        if let Some(closing) = self.closing.get_mut(window) {
+            add_rows(&mut closing.rows, vec![id.to_owned()]);
+        }
     }
 
-    /// The source reads `window`, a range with a row, from a byte within it on.
-    /// This start recognised its file, and what is below that byte is archived
-    /// under another name. The next start cannot know that once the file has a
-    /// committed row under this one, and would archive those bytes again.
-    fn close_when_archived(&mut self, window: &RecordedWindow, rows: Vec<String>) {
-        if let Some(owed) = self.handed_back.get_mut(window) {
-            add_rows(&mut owed.rows, rows);
-            owed.closes = true;
+    /// `window`, a range with a row, begins below the byte that this start
+    /// resumed its file at. It recognised the file, and what is below that byte
+    /// is archived under another name: the first part of the range, or all of it.
+    /// The next start cannot know that once the file has a committed row under
+    /// this one, and would archive those bytes again. Whether the file can be
+    /// opened just now does not matter: the row stays open either way.
+    pub(super) fn close_when_archived(&mut self, window: &RecordedWindow, rows: Vec<String>) {
+        if let Some(closing) = self.closing.get_mut(window) {
+            add_rows(&mut closing.rows, rows);
             return;
         }
-        let mut owed = Owed::new(window.clone(), rows, Vec::new(), false);
-        owed.closes = true;
-        self.handed_back.insert(window, owed);
+        let closing = Closing {
+            window: window.clone(),
+            rows,
+            next: Instant::now(),
+            gone_since: None,
+            said: false,
+        };
+        self.closing.insert(window, closing);
+    }
+
+    /// A pass begins. The other files of the source wait for the rows that are
+    /// to be closed too.
+    pub(super) fn begin_pass(&mut self, force: bool) {
+        self.closing_left = if force {
+            self.last_patience
+        } else {
+            self.closing_patience
+        };
     }
 
     /// Whether the rows of `window` are still to be closed by this engine.
     pub(super) fn closes(&self, window: &RecordedWindow) -> bool {
-        let known = self.handed_back.get(window);
-        known.is_some_and(|owed| owed.closes)
+        self.closing.holds(window)
     }
 
     /// A batch that ends at `end` was committed: what of its file ends there or
-    /// below was read again. Returns the ranges whose rows can be closed now.
-    pub(super) fn committed(&mut self, end: &ProgressMarker) -> Vec<(RecordedWindow, Vec<String>)> {
+    /// below was read again. But for a range that had other bytes: its file was
+    /// written again since, and the next try says so.
+    pub(super) fn committed(&mut self, end: &ProgressMarker) {
         let through = end_position(end);
-        let mut to_close = Vec::new();
-        self.handed_back.retain(|owed| {
-            if end_position(&owed.window.end) > through || !same_content(&owed.window.end, end) {
-                return true;
-            }
-            if owed.closes {
-                to_close.push((owed.window.clone(), owed.rows.clone()));
-            }
-            false
+        let others = self.handed_back.values().map(|owed| &owed.window);
+        let others = others.filter(|window| {
+            same_content(&window.end, end)
+                && end_position(&window.end) == through
+                && has_other_bytes(&window.end, end)
         });
-        to_close
+        for window in others.cloned().collect::<Vec<_>>() {
+            if let Some(owed) = self.handed_back.remove(&window) {
+                self.put_back(owed);
+            }
+        }
+        self.handed_back.retain(|owed| {
+            end_position(&owed.window.end) > through || !same_content(&owed.window.end, end)
+        });
+        self.look_at_closing(end);
+    }
+
+    /// More of the file of `of` is archived: maybe all of a range whose rows
+    /// are to be closed.
+    pub(super) fn look_at_closing(&mut self, of: &ProgressMarker) {
+        for closing in self.closing.values_mut() {
+            if same_content(&closing.window.end, of) {
+                closing.next = Instant::now();
+            }
+        }
+    }
+
+    /// The ranges of `source_type` whose rows may be closed now, the one that
+    /// waits longest first: a pass may not get to them all.
+    fn closing_due(&self, source_type: &SourceType, force: bool) -> Vec<Closing> {
+        let now = Instant::now();
+        let due = self.closing.values().filter(|closing| {
+            closing.window.start.source_type() == *source_type && (force || closing.next <= now)
+        });
+        let mut due: Vec<Closing> = due.cloned().collect();
+        due.sort_by_key(|closing| closing.next);
+        due
+    }
+
+    /// How many ranges have rows that this engine is still to close.
+    #[cfg(test)]
+    pub(super) fn to_close(&self) -> usize {
+        self.closing.values().count()
+    }
+
+    /// As if a minute had passed for the rows that are to be closed.
+    #[cfg(test)]
+    pub(super) fn a_minute_later(&mut self) {
+        for closing in self.closing.values_mut() {
+            closing.next = closing.next.checked_sub(LONGEST_PAUSE).unwrap();
+        }
     }
 
     /// Let no pass that is not forced try what is owed so far.
@@ -314,6 +457,11 @@ impl OwedRanges {
         let now = Instant::now();
         let mut due = Vec::new();
         let mut left = Vec::new();
+        for owed in &mut self.ranges {
+            let window = &owed.window;
+            owed.is_disputed =
+                self.rows.holds_other(window) || self.handed_back.holds_other(window);
+        }
         for mut owed in self.ranges.drain(..) {
             let of_type = owed.window.start.source_type() == *source_type;
             let is_due = force || (owed.next <= now && due.len() < TRIES_PER_PASS);
@@ -344,8 +492,9 @@ struct Judged {
     resume: Option<ProgressMarker>,
     /// Some of it is archived by a VERIFIED row that is not committed yet.
     by_verified: bool,
-    /// Some of it is archived under the name its file had before this start.
-    by_another_name: bool,
+    /// The file was read again since, up to the same byte, and what it held below
+    /// was not the same: the bytes of the range may be gone.
+    is_disputed: bool,
 }
 
 impl Judged {
@@ -607,11 +756,10 @@ impl Engine {
             .await?;
         let same_end = |row: &BatchRecord| {
             let tail = end.tail_fingerprint();
-            let below = (end.prefix_digest(), row.progress_end.prefix_digest());
             end_position(&row.progress_end) == range.1
                 && tail.is_some()
                 && row.progress_end.tail_fingerprint() == tail
-                && !matches!(below, (Some(then), Some(now)) if then != now)
+                && !has_other_bytes(end, &row.progress_end)
         };
         let mut missing = vec![range];
         let mut is_same_end = end.tail_fingerprint().is_none();
@@ -666,9 +814,13 @@ impl Engine {
             return Ok(());
         };
         // The decision first, as for any range to be read again.
+        let is_closed_here = self.closes_when_archived(rec);
         let write = async {
             let id = &rec.batch_id;
             self.store.mark_failed(id, reason_to_replay(rec)).await?;
+            if is_closed_here {
+                return Ok(());
+            }
             let patch = BatchPatch::default();
             self.store
                 .update_batch_state(id, BatchState::ReplayRequired, &patch)
@@ -692,7 +844,11 @@ impl Engine {
             let (tenant, format) = (rec.tenant.as_str(), rec.format.extension());
             let labels = [tenant, rec.source_type.as_str(), format];
             mx.replay_required_total.with_label_values(&labels).inc();
-            let state = BatchState::ReplayRequired.as_str();
+            let state = if is_closed_here {
+                BatchState::Failed.as_str()
+            } else {
+                BatchState::ReplayRequired.as_str()
+            };
             mx.batches_total
                 .with_label_values(&[labels[0], labels[1], labels[2], state])
                 .inc();
@@ -702,6 +858,8 @@ impl Engine {
         match judged {
             // For another attempt at it.
             _ if self.owed.holds(&window) => {}
+            // The first try finds out whether its bytes are still there.
+            Ok(judged) if judged.is_disputed => {}
             Ok(judged) => self.say_missing(&window, &judged),
             Err(e) => tracing::warn!(
                 source = window.source(),
@@ -732,14 +890,11 @@ impl Engine {
         // One that cannot be judged now is refused by the hand-back too, or
         // handed back whole.
         if let Some(Ok(judged)) = self.judge_window(window, verified).await? {
-            let rows: Vec<String> = window.batch_id.iter().cloned().collect();
-            if judged.by_another_name && !window.above_replay {
-                self.owed.close_when_archived(window, rows.clone());
-            }
             if !judged.below.is_empty() {
                 if !self.owed.holds(window) {
                     self.say_missing(window, &judged);
                 }
+                let rows = window.batch_id.iter().cloned().collect();
                 self.owed.push(window.clone(), rows, Vec::new(), false);
             }
         }
@@ -775,12 +930,26 @@ impl Engine {
         Ok(Some(judged.await?))
     }
 
-    /// Whether this engine closes the row `rec`
-    /// ([`OwedRanges::close_when_archived`]).
-    pub(super) fn resumes_within(&mut self, rec: &BatchRecord) -> bool {
+    /// Recovery: whether this engine closes the row `rec` itself once its range
+    /// is archived. It is on the list for that from here on
+    /// ([`OwedRanges::close_when_archived`]), whatever the ledger answers next: a
+    /// row that is left open costs a duplicate at the next start.
+    pub(super) fn closes_when_archived(&mut self, rec: &BatchRecord) -> bool {
+        let closes = self.resumes_above(rec);
+        if closes {
+            let rows = vec![rec.batch_id.clone()];
+            let window = RecordedWindow::from_row(rec);
+            self.owed.close_when_archived(&window, rows);
+        }
+        closes
+    }
+
+    /// Whether this start resumed the file of `rec` above the first byte of its
+    /// range ([`FileSource::resumed_above`]).
+    pub(super) fn resumes_above(&mut self, rec: &BatchRecord) -> bool {
         let adapter = self.adapters.get_mut(&rec.source_type);
         let files = adapter.and_then(|a| a.as_any_mut().downcast_mut::<FileSource>());
-        files.is_some_and(|files| files.resumed_within(&rec.progress_start, &rec.progress_end))
+        files.is_some_and(|files| files.resumed_above(&rec.progress_start))
     }
 
     /// Keep `delete_after_commit` from the file of `window` until its row is
@@ -1090,7 +1259,6 @@ impl Engine {
         let mut missing = vec![range];
         // What a start recognised is archived under the path it had before.
         if let Some(at) = resumed {
-            judged.by_another_name = range.0 < end_position(at);
             missing = without(&missing, (0, end_position(at)));
             if judged.resume.is_none() {
                 judged.through = end_position(at);
@@ -1104,6 +1272,10 @@ impl Engine {
                     continue;
                 }
                 let of = (&row.progress_start, &row.progress_end);
+                if end_position(of.1) == range.1 && has_other_bytes(of.1, end) {
+                    judged.is_disputed = true;
+                    continue;
+                }
                 let left = without(&missing, (start_position(of.0), end_position(of.1)));
                 if left == missing {
                     continue;
@@ -1147,8 +1319,14 @@ impl Engine {
             return outcomes;
         }
         self.report_failing_rereads(adapter);
+        // For the rows to be closed as well: many of them can be of files that
+        // are not at their paths. No file is taken for gone, or for another one,
+        // by names that were listed before ([`reach`]).
+        list_names_once(adapter, true);
+        Box::pin(self.close_archived_again(adapter, source_type, force)).await;
         let due = self.owed.take_due(source_type, force);
         if due.is_empty() {
+            list_names_once(adapter, false);
             return outcomes;
         }
         // The other files of the source wait for this, so a pass gives it only
@@ -1160,7 +1338,7 @@ impl Engine {
         };
         let mut until = Instant::now() + patience;
         let (mut tried_one, mut not_tried) = (false, 0);
-        list_names_once(adapter, true);
+        self.owed.found.clear();
         for mut owed in due {
             if std::mem::replace(&mut tried_one, true) && Instant::now() >= until {
                 self.owed.put_back(owed);
@@ -1199,6 +1377,7 @@ impl Engine {
             }
         }
         list_names_once(adapter, false);
+        Box::pin(self.close_archived_again(adapter, source_type, false)).await;
         if force && not_tried > 0 {
             tracing::warn!(
                 source_type = %source_type,
@@ -1223,51 +1402,156 @@ impl Engine {
         Ok(rows)
     }
 
-    /// `window`, of [`OwedRanges::close_when_archived`], was read again up to
-    /// its end: close its `rows`, if all of it is archived now. A row that stays
-    /// open costs a duplicate at the next start.
+    /// Close the rows of the ranges of [`OwedRanges::close_when_archived`] that
+    /// are archived by now. One that is not, or whose file cannot be read, is
+    /// looked at again after the next commit of its file, or a minute later. A
+    /// row that stays open costs a duplicate at the next start.
+    ///
+    /// The pass waits for this, so it ends when the time of the pass for it is
+    /// over, or when the ledger does not answer. In a forced pass, after which
+    /// none may follow, that time starts again with each range that is done.
     pub(super) async fn close_archived_again(
+        &mut self,
+        adapter: &mut dyn SourceAdapter,
+        source_type: &SourceType,
+        force: bool,
+    ) {
+        let mut due = self.owed.closing_due(source_type, force).into_iter();
+        while !self.owed.closing_left.is_zero() {
+            let Some(mut closing) = due.next() else {
+                return;
+            };
+            let began = Instant::now();
+            let looked = self.close_if_archived(adapter, &mut closing).await;
+            let left = &mut self.owed.closing_left;
+            *left = left.saturating_sub(began.elapsed());
+            let window = closing.window.clone();
+            let later = Instant::now() + LONGEST_PAUSE;
+            match looked {
+                Ok(true) => {
+                    self.owed.closing.remove(&window);
+                    if force {
+                        self.owed.begin_pass(force);
+                    }
+                }
+                Ok(false) => {
+                    closing.next = later;
+                    self.owed.closing.insert(&window, closing);
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        source = window.source(),
+                        range = %window.range(),
+                        error = %e,
+                        "the state store does not answer for the row of a failed range; the rows \
+                         still to be closed are looked at again in a minute"
+                    );
+                    // It comes after those that were not asked for.
+                    for mut closing in due.by_ref() {
+                        closing.next = later;
+                        let window = closing.window.clone();
+                        self.owed.closing.insert(&window, closing);
+                    }
+                    closing.next = later + FIRST_PAUSE;
+                    self.owed.closing.insert(&window, closing);
+                }
+            }
+        }
+    }
+
+    /// Whether nothing is left to do for the rows of `closing`: they are closed
+    /// now, or are not this engine's any more, or their file is gone for good.
+    /// The error is the ledger's.
+    async fn close_if_archived(
         &self,
         adapter: &mut dyn SourceAdapter,
-        window: &RecordedWindow,
-        rows: &[String],
-    ) {
-        let closing = async {
-            let Some(Reached::Same(file)) = reach(adapter, window, false).await else {
-                return Ok(());
-            };
-            let rows = self.attempts(rows).await?;
-            let failed = failed_at(window, rows.last());
-            let range = (&window.start, &window.end);
-            let judged = self.judge(&file, range, (&failed.0, &failed.1), &[]);
-            if !judged.await??.is_archived() {
-                return Ok(());
+        closing: &mut Closing,
+    ) -> Result<bool, VtopError> {
+        let window = closing.window.clone();
+        let gone_for = closing.gone_since.map(|since| since.elapsed());
+        let was_gone = gone_for.is_some_and(|gone_for| gone_for < self.owed.gone_for);
+        let file = match reach(adapter, &window, was_gone).await {
+            Some(Reached::Same(file)) => file,
+            Some(Reached::Unopenable(_)) => {
+                closing.gone_since = None;
+                return Ok(false);
             }
-            for row in rows.iter().filter(|row| !row.state.is_terminal()) {
-                self.retire_superseded(row).await?;
-                count_superseded(row);
-                tracing::info!(
+            Some(Reached::Gone) => {
+                let since = *closing.gone_since.get_or_insert_with(Instant::now);
+                return Ok(since.elapsed() >= self.owed.gone_for);
+            }
+            Some(Reached::Other { .. }) | None => return Ok(true),
+        };
+        closing.gone_since = None;
+        let rows = self.attempts(&closing.rows).await?;
+        let failed = failed_at(&window, rows.last());
+        let range = (&window.start, &window.end);
+        let judged = self.judge(&file, range, (&failed.0, &failed.1), &[]);
+        match judged.await? {
+            Ok(judged) if judged.is_archived() => {}
+            // Not when its bytes are gone: the next start says so.
+            Ok(judged) => {
+                let is_there = || file.has_bytes_below(&window.end).unwrap_or(true);
+                return Ok(judged.is_disputed && !is_there());
+            }
+            Err(e) => {
+                tracing::debug!(
+                    source = window.source(),
+                    range = %window.range(),
+                    error = %e,
+                    "whether a failed range is archived could not be read from its file yet"
+                );
+                return Ok(false);
+            }
+        }
+        for row in rows.iter().filter(|row| !row.state.is_terminal()) {
+            match self.retire_superseded(row).await {
+                Ok(()) => {
+                    count_superseded(row);
+                    tracing::info!(
+                        batch_id = %row.batch_id,
+                        source = window.source(),
+                        range = %window.range(),
+                        "a failed range is archived, its first bytes or all of it under the name \
+                         its file had before; its row is SUPERSEDED"
+                    );
+                }
+                Err(e) if is_lost_claim(&e) => tracing::warn!(
                     batch_id = %row.batch_id,
                     source = window.source(),
                     range = %window.range(),
-                    "a failed range is archived, its first bytes under the name its file had \
-                     before; its row is SUPERSEDED"
-                );
+                    error = %e,
+                    "row {} of failed range {} of {} is left open: {e}. All of the range is \
+                     archived. The engine that holds the row, or the next start, can archive the \
+                     first bytes of the range a second time; nothing to do",
+                    row.batch_id,
+                    window.range(),
+                    window.source()
+                ),
+                Err(e) => {
+                    if !std::mem::replace(&mut closing.said, true) {
+                        tracing::warn!(
+                            batch_id = %row.batch_id,
+                            source = window.source(),
+                            range = %window.range(),
+                            error = %e,
+                            "the row of failed range {} of {} could not be closed: {e}. All of \
+                             the range is archived. The engine tries again while it runs. Stopped \
+                             before that, the next start archives the first bytes of the range a \
+                             second time; nothing to do",
+                            window.range(),
+                            window.source()
+                        );
+                    }
+                    return Err(e);
+                }
             }
-            Ok::<(), VtopError>(())
-        };
-        if let Err(e) = closing.await {
-            tracing::warn!(
-                source = window.source(),
-                range = %window.range(),
-                error = %e,
-                "the row of failed range {} of {} could not be closed: {e}. All of the range is \
-                 archived. The next start can archive its first bytes a second time; nothing to do",
-                window.range(),
-                window.source()
-            );
         }
-        release_file(adapter, window);
+        // `delete_after_commit` recognises no file under a new name, so it has
+        // no part in this. What says that the file is still needed is taken back
+        // only here, where all of the range is archived.
+        release_file(adapter, &window);
+        Ok(true)
     }
 
     async fn try_owed(
@@ -1285,7 +1569,7 @@ impl Engine {
             release_file(adapter, &window);
             return Ok(Tried::Done);
         }
-        let was_gone = owed.reported && owed.since.elapsed() < GONE_FOR;
+        let was_gone = owed.reported && owed.since.elapsed() < self.owed.gone_for;
         let file = match reach(adapter, &window, was_gone).await {
             Some(Reached::Same(file)) => file,
             Some(Reached::Unopenable(e)) => {
@@ -1294,23 +1578,23 @@ impl Engine {
             }
             Some(Reached::Gone) => {
                 self.report_owed(owed, &"nothing is at its path");
-                if owed.since.elapsed() < GONE_FOR {
+                if owed.since.elapsed() < self.owed.gone_for {
                     return Ok(Tried::Failed);
                 }
                 say_given_up(&window, &"nothing is at its path");
                 keep_file(adapter, &window, true);
                 return Ok(Tried::Done);
             }
-            Some(Reached::Other { .. }) | None => {
-                let why = "another file, or other content, is at its path";
-                if owed.reported {
-                    say_given_up(&window, &why);
-                }
-                self.report_owed(owed, &why);
-                keep_file(adapter, &window, true);
-                return Ok(Tried::Done);
-            }
+            Some(Reached::Other { .. }) | None => return Ok(self.give_up_changed(adapter, owed)),
         };
+        if owed.is_disputed {
+            if let Some(tried) = self.settle_dispute(adapter, &file, owed) {
+                return Ok(tried);
+            }
+        }
+        if self.owed.join(owed) {
+            return Ok(Tried::Done);
+        }
         // The range is in a buffer: it is being read again already.
         if self.pending_over(&window) {
             return Ok(Tried::Waits);
@@ -1354,6 +1638,11 @@ impl Engine {
             }
             say_archived(adapter, &window);
             return Ok(Tried::Done);
+        }
+        if judged.is_disputed {
+            if let Some(tried) = self.settle_dispute(adapter, &file, owed) {
+                return Ok(tried);
+            }
         }
         // A commit that is still to be recorded would leave its row older than
         // the one written here, and a start would resume from this one's.
@@ -1538,6 +1827,7 @@ impl Engine {
                 Ok(outcome) => {
                     self.cycle_had_commit = true;
                     self.cycle_had_data = true;
+                    self.owed.look_at_closing(resume);
                     outcomes.push(outcome);
                 }
                 Err(e) => {
@@ -1622,6 +1912,36 @@ impl Engine {
             error = %error,
             "a failed range could not be read again yet"
         );
+    }
+
+    /// The bytes of `owed` were not all that its file held at that place, so it
+    /// may not hold them any more though it has both its pages. `None` when it
+    /// does; else what the try of `owed` came to.
+    fn settle_dispute(
+        &self,
+        adapter: &mut dyn SourceAdapter,
+        file: &RangeFile,
+        owed: &mut Owed,
+    ) -> Option<Tried> {
+        match file.has_bytes_below(&owed.window.end) {
+            Ok(true) => None,
+            Ok(false) => Some(self.give_up_changed(adapter, owed)),
+            Err(e) => {
+                self.still_owed(owed, &e);
+                Some(Tried::Failed)
+            }
+        }
+    }
+
+    /// What `owed` was read from is another file by now, or has other content.
+    fn give_up_changed(&self, adapter: &mut dyn SourceAdapter, owed: &mut Owed) -> Tried {
+        let why = "another file, or other content, is at its path";
+        if owed.reported {
+            say_given_up(&owed.window, &why);
+        }
+        self.report_owed(owed, &why);
+        keep_file(adapter, &owed.window, true);
+        Tried::Done
     }
 
     /// An owed range turned out to be gone: counted and named once.
