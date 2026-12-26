@@ -50,6 +50,8 @@
 #   read_errors_window           5m       VtopSourceReadErrors (an error in this window...)
 #   read_errors_hold             20m      VtopSourceReadErrors (...at every check for this long: 15 min from first to last)
 #   pattern_empty_hold           30m      VtopSourcePatternEmpty (a rotation or a short unmount fits in it)
+#   partition_unreadable_window  3m       VtopKafkaPartitionUnreadable (a failed try in this window, one a minute...)
+#   partition_unreadable_hold    5m       VtopKafkaPartitionUnreadable (...at every check for this long)
 #   topic_recreated_window       15m      VtopKafkaTopicRecreated
 #   topic_not_listed_window      1h       VtopKafkaTopicNotListed
 #   object_rejected_window       1h       VtopRecordedObjectRejected
@@ -464,6 +466,24 @@ groups:
           summary: "{{ $value }} pattern(s) of the {{ $labels.source_type }} source on {{ $labels.instance }} have matched nothing for 30 minutes"
           description: "No file or topic matches them, so nothing is archived for them, and no read fails: there is nothing to read. A log disk that is not mounted looks like this, and so do a renamed directory, a misspelled path and an application that has not written yet. The WARN line \"source pattern matches no file\" or \"source pattern no longer matches any file\" names each pattern and says whether its directory exists. For kafka, the brokers list no topic that the two topic patterns allow. Bring the files back or correct the pattern. The engine looks again on every pass and needs no restart when files appear."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopsourcepatternempty"
+
+      # One partition whose next batch cannot be read. Every other partition is
+      # read, so no read error is counted. The engine counts each try, one a
+      # minute, so the alert ends some minutes after the partition can be read.
+      # The window is shorter than the hold: one try that failed does not page.
+      # Not primed: the second branch catches the first event.
+      - alert: VtopKafkaPartitionUnreadable
+        expr: |
+          increase(vtop_kafka_partition_events_total{event="unreadable"}[3m]) > 0
+          or
+          (vtop_kafka_partition_events_total{event="unreadable"} > 0 unless vtop_kafka_partition_events_total{event="unreadable"} offset 3m)
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "A Kafka partition {{ $labels.instance }} reads cannot be read"
+          description: "The next batch of the partition is damaged, cannot be decompressed, or its leader refuses the fetch. The engine left the partition out, reads every other one, and tries again every minute. Nothing in it is skipped, so nothing behind that offset is archived, and the topic's retention goes on. The ERROR line \"a kafka partition cannot be read from this offset on\" names the topic, the partition, the offset and the error. The runbook says how to repair it, or how to go on behind the batch."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkapartitionunreadable"
 
       # A Kafka topic deleted and recreated, or a log cut short, under a
       # running engine (#675). Kafka only. A topic whose id changed is read
