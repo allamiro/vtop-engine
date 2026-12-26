@@ -1,0 +1,16 @@
+H=a_leader_whose_fsync_hangs_hands_the_range_back_and_acknowledges_nothing_after_it
+C=the_last_commit_comes_before_the_lease_goes_back
+judge 3:order vtop-node $C "the lease went back before the commit"
+judge 3:flag vtop-node $H "acknowledged after the lease went back"
+judge 3:flag vtop-node $C "ProduceResponse"
+judge 3:limit vtop-node $H "the lease waits for the disk"
+judge 3:sessions vtop-node a_follower_whose_fsync_hangs_ends_without_the_session "the follower waits for the disk"
+judge 3:shared vtop-node calls_that_hang_and_the_last_commit_share_one_limit "it waits for the calls without a limit"
+judge 3:total vtop-node a_stop_leaves_time_to_hand_the_lease_back "a change of role has taken 15 s of it"
+judge 3:since vtop-node only_work_that_still_gets_time_goes_on_after_a_stop "the stop began with the first word"
+judge 2:drain vtop-node the_server_of_a_leader_or_a_follower_drains_before_the_node_goes_on "told"
+judge 3:fsync vtop-broker an_append_whose_fsync_outlives_the_lease_is_not_acknowledged "staged.rounds.calls\(\).is_empty\(\)"
+judge 3:fsync vtop-broker a_local_append_whose_fsync_outlives_the_lease_is_not_acknowledged "acknowledged after the lease went back"
+judge 3:quorum vtop-broker an_append_whose_quorum_outlives_the_lease_is_not_acknowledged "acknowledged after the lease went back"
+judge 3:drain vtop-node servers_that_never_end_leave_time_for_the_rest_of_the_stop "the drain, "
+judge 3:step vtop-node a_long_renew_interval_does_not_prolong_a_change_of_role "the step held up the stop"

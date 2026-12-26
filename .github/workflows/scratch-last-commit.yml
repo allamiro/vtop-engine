@@ -1,0 +1,38 @@
+name: scratch last commit
+on:
+  push:
+    branches: [scratch/last-commit]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  proof:
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: fmt, clippy, tests
+            run: |
+              set -o pipefail
+              cargo fmt --all --check
+              cargo clippy -p vtop-broker -p vtop-node -p vtop-kafka --all-targets --locked -- -D warnings
+              timeout 2700 cargo test -p vtop-broker -p vtop-node -p vtop-kafka --locked --no-fail-fast 2>&1 | tee out.txt | grep -E '^test result|FAILED|panicked|^error|Running|has been running|disk_hangs|ended|sweep|outlives|last_commit' || { tail -n 80 out.txt; exit 1; }
+              for i in $(seq 12); do
+                timeout 600 cargo test -p vtop-node --locked --bin vtop-node -- candidate_drain leader_waits 2>&1 | tee out.txt | grep -E '^test |panicked'
+                grep -q '^test result: ok. [1-9]' out.txt
+              done
+          - name: without parts of the take-over reads and of the ended task
+            run: bash .github/without.sh d
+          - name: without parts of the last commit
+            run: bash .github/without.sh c
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
