@@ -1336,6 +1336,65 @@ fn sim_a_roll_that_hits_a_full_disk_fails_closed_and_recovers_once_space_is_free
     sweep_roll_under_full_disk(&build_rolled_range);
 }
 
+/// A follower writes a whole group and commits it once. If that commit fails,
+/// the log holds records it can never commit. An append on top of them stays
+/// refused: rebuilt from disk the log ends lower, and the append would land
+/// below the offset its caller checked. A cut to the committed offset gives
+/// them up, and the log goes on without a reopen.
+#[test]
+fn sim_a_cut_gives_up_what_a_failed_commit_left() {
+    let builds: [fn(&Env) -> SegmentSet; 2] = [build_rolled_range, build_rolled_range_v2];
+    for build in builds {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new(ROOT));
+        let env = sim.env(SEED);
+        let mut set = build(&env);
+        let append = |set: &mut SegmentSet, durability| {
+            let sequence = set.next_offset();
+            let successor = Uuid::from_u128(50_000 + u128::from(sequence));
+            set.append_group(&[range_record(sequence)], durability, successor)
+        };
+        append(&mut set, Durability::Fsync).unwrap();
+        // The second only if the first one rolled, which commits.
+        while set.next_offset() == set.committed_offset() {
+            append(&mut set, Durability::Buffered).unwrap();
+        }
+        let (committed, next) = (set.committed_offset(), set.next_offset());
+        sim.set_fault(FaultPlan::FailOpsFrom {
+            op: sim.op_count(),
+            kind: std::io::ErrorKind::StorageFull,
+        });
+        set.commit().unwrap_err();
+        assert!(
+            set.truncate_to(committed).is_err(),
+            "the disk is still full"
+        );
+        assert_eq!(
+            (set.committed_offset(), set.next_offset()),
+            (committed, next)
+        );
+
+        sim.set_fault(FaultPlan::None);
+        append(&mut set, Durability::Fsync).unwrap_err();
+        assert_eq!(
+            (set.committed_offset(), set.next_offset()),
+            (committed, next)
+        );
+        set.truncate_to(committed).unwrap();
+        assert_eq!(set.next_offset(), committed);
+        for _ in 0..3 {
+            append(&mut set, Durability::Fsync).unwrap();
+        }
+        let end = committed + 3;
+        let held = set.fetch_through(0, usize::MAX, usize::MAX, end).unwrap();
+        let sequences: Vec<_> = held.records.iter().map(|held| held.offset).collect();
+        assert_eq!(sequences, (0..end).collect::<Vec<_>>());
+        drop(set);
+        let reopened = SegmentSet::open_in(&env, Path::new(ROOT)).unwrap().unwrap();
+        assert_eq!(reopened.next_offset(), end);
+    }
+}
+
 /// The same sweep over a v2 range: its seal publishes a chunk sidecar and a
 /// richer manifest, so it has more steps a full disk can land on.
 #[test]
