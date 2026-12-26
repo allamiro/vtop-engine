@@ -1,0 +1,443 @@
+//! What the rows of the ledger show of the bytes of a range, when the file it
+//! was read from may be gone: whether other batches hold the range of one.
+//!
+//! WHICH ROW COUNTS. One that was created after the row in question read the
+//! source after it, so the pages of both are compared. One that is older counts
+//! only while it is VERIFIED: a batch that waits for the object store, while
+//! later tries at its range fail ([`super::late`]). It can be of what the file
+//! held before it was written again, and the later try of the new bytes. So it
+//! needs a proof that both had the same bytes ([`Shown::is_proven_by`]). Without
+//! one the range stays open and is named, though the archive may have it: a
+//! report too many, rather than a loss that nobody hears of.
+//!
+//! An older row that is committed shows nothing, even with a proof: a file can be
+//! written anew with the lines it had, and then they are to be archived again.
+//! When it was committed does not help. That is the time of the clock, and the
+//! rows are in the order of [`crate::row_stamps`], which a clock that was set
+//! back does not change. So the later tries that a waiting batch holds are closed
+//! before it is committed ([`Engine::close_tries_held_by`]).
+
+use super::owed::has_other_bytes;
+use super::*;
+use crate::failed_ranges::without;
+
+/// Newer than any row.
+const NEWEST: (&str, &str) = ("~", "~");
+
+/// A range and what was recorded of its bytes, by a row or by a read.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Shown<'a> {
+    pub(super) start: &'a ProgressMarker,
+    pub(super) end: &'a ProgressMarker,
+    /// The digest of its object, uploaded or not.
+    pub(super) digest: Option<&'a str>,
+    /// When its row was created, and under which id.
+    pub(super) at: (&'a str, &'a str),
+}
+
+impl<'a> Shown<'a> {
+    pub(super) fn of(row: &'a BatchRecord) -> Self {
+        Self {
+            start: &row.progress_start,
+            end: &row.progress_end,
+            digest: row.object_sha256.as_deref(),
+            at: (&row.created_at, &row.batch_id),
+        }
+    }
+
+    /// A range that this process has just read. Every row of an earlier one is
+    /// older.
+    pub(super) fn read_now(start: &'a ProgressMarker, end: &'a ProgressMarker) -> Self {
+        Self {
+            start,
+            end,
+            digest: None,
+            at: NEWEST,
+        }
+    }
+
+    fn span(&self) -> (i128, i128) {
+        (start_position(self.start), end_position(self.end))
+    }
+
+    fn ends_with(&self, other: &Self) -> bool {
+        end_position(self.end) == end_position(other.end)
+    }
+
+    /// Whether both were read from one content: the same topic id, or the same
+    /// first page. `None` when that is not known: a file was shorter than a page.
+    fn same_start(&self, other: &Self) -> Option<bool> {
+        match (self.start, other.start) {
+            (
+                ProgressMarker::Kafka { topic_id: a, .. },
+                ProgressMarker::Kafka { topic_id: b, .. },
+            ) => a.as_ref().zip(b.as_ref()).map(|(a, b)| a == b),
+            _ => {
+                let pages = self.end.content_fingerprint();
+                let pages = pages.zip(other.end.content_fingerprint());
+                pages.and_then(|(a, b)| a.same_content(b))
+            }
+        }
+    }
+
+    /// Both objects have the same bytes, of the same range.
+    pub(super) fn is_same_object(&self, other: &Self) -> bool {
+        self.span() == other.span()
+            && self.digest.is_some_and(|digest| !digest.is_empty())
+            && self.digest == other.digest
+            && self.same_start(other) != Some(false)
+    }
+
+    /// Both have the digest of every byte below their end, which is one byte of
+    /// the file, and it is the same.
+    fn is_same_prefix(&self, other: &Self) -> bool {
+        let digests = self.end.prefix_digest().zip(other.end.prefix_digest());
+        self.ends_with(other) && digests.is_some_and(|(a, b)| a == b)
+    }
+
+    /// Whether what `by` holds is proven to be what the source of `self` had at
+    /// that place, whichever of the two was read first. By one of these:
+    /// - Kafka: the topic id. An offset of a topic never holds another record.
+    /// - The digests of both objects, for the same range.
+    /// - The digests of every byte below the end of both.
+    /// - The first pages, if `by` ends within the page: they are all it has.
+    fn is_proven_by(&self, by: &Self) -> bool {
+        if self.is_same_object(by) || self.is_same_prefix(by) {
+            return true;
+        }
+        if self.same_start(by) != Some(true) {
+            return false;
+        }
+        let page = by.end.content_fingerprint().map(|page| page.len);
+        matches!(by.start, ProgressMarker::Kafka { .. })
+            || page.is_some_and(|len| end_position(by.end) <= i128::from(len))
+    }
+
+    /// Whether `row` can be what archived this range: it was created after it,
+    /// or it is VERIFIED and proven to have the same bytes.
+    pub(super) fn is_followed_by(&self, row: &BatchRecord) -> bool {
+        let by = Shown::of(row);
+        by.at > self.at || (row.state == BatchState::Verified && self.is_proven_by(&by))
+    }
+}
+
+/// Whether the ranges `by`, all of one source, hold all of the range `of`. Those
+/// that are newer show it when
+/// - one has the same range, and the same page below its end or the same
+///   object, and not another first page, or
+/// - together they hold all of the range, each with the same first page, and one
+///   with the same page below the same end. A spool's rows do not record that
+///   page.
+///
+/// Those that are older count with a proof only ([`Shown::is_proven_by`]). None
+/// but the same object counts where the digests of all bytes below that end
+/// differ: a new file with the inode of a deleted one can have its two pages, and
+/// other bytes in between. A range that is read again without the bytes below it
+/// has no such digest, and is told by the pages. The ctime does not help there: it
+/// is as much later in a file that was only appended to. So once a later read, of
+/// a batch that was archived or failed, had another digest (`is_rewritten`), the
+/// pages are not enough for any row: each needs the proof.
+pub(super) fn is_held_by(of: Shown<'_>, by: &[Shown<'_>], is_rewritten: bool) -> bool {
+    let range = of.span();
+    let tail = of.end.tail_fingerprint();
+    let counts = |by: &&Shown<'_>| !(of.ends_with(by) && has_other_bytes(of.end, by.end));
+    if by.iter().any(|by| of.is_same_object(by)) {
+        return true;
+    }
+    let mut missing = vec![range];
+    let mut is_same_end = tail.is_none();
+    for by in by.iter().filter(counts) {
+        let is_later = by.at > of.at && !is_rewritten;
+        let is_proven = of.is_proven_by(by);
+        // Two versions of a file can end in the same page and not be the same:
+        // padding, or a footer. Not known when one was shorter than a page.
+        let same_start = of.same_start(by);
+        let same_end =
+            of.ends_with(by) && tail.is_some() && by.end.tail_fingerprint() == tail && is_later;
+        if by.span() == range && same_end && same_start != Some(false) {
+            return true;
+        }
+        if is_proven || (is_later && same_start == Some(true)) {
+            missing = without(&missing, by.span());
+            is_same_end |= same_end || (is_proven && of.ends_with(by));
+        }
+    }
+    // A digest of every byte goes on from the bytes that were read below: an
+    // engine that did not read them, or read others since, has none to record.
+    // So the row that has the one of `of` proves the older rows that lead up to
+    // it, too: a whole file is read again in one piece.
+    let of_the_end = by.iter().filter(|by| of.is_same_prefix(by));
+    let mut above = of_the_end
+        .min_by_key(|by| by.span().0)
+        .filter(|_| !is_rewritten);
+    while let Some(upper) = above {
+        above = by.iter().filter(counts).find(|by| {
+            let (from, to) = by.span();
+            from < to && to == upper.span().0 && by.at < upper.at && of.same_start(by) == Some(true)
+        });
+        if let Some(lower) = above {
+            missing = without(&missing, lower.span());
+        }
+    }
+    missing.is_empty() && is_same_end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vtop_core::types::PrefixDigest;
+
+    const EARLY: (&str, &str) = ("2026-01-01T00:00:00Z", "a");
+    const LATER: (&str, &str) = ("2026-01-02T00:00:00Z", "b");
+    const LATEST: (&str, &str) = ("2026-01-03T00:00:00Z", "c");
+
+    /// A range as its row shows it.
+    #[derive(Clone)]
+    struct Range {
+        marker: ProgressMarker,
+        digest: Option<&'static str>,
+        at: (&'static str, &'static str),
+    }
+
+    impl Range {
+        fn at(mut self, at: (&'static str, &'static str)) -> Self {
+            self.at = at;
+            self
+        }
+
+        fn object(mut self, digest: &'static str) -> Self {
+            self.digest = Some(digest);
+            self
+        }
+
+        fn below(mut self, sha: &str) -> Self {
+            if let ProgressMarker::File { prefix_digest, .. } = &mut self.marker {
+                *prefix_digest = Some(PrefixDigest {
+                    block: 1,
+                    chain: String::new(),
+                    sha256: sha.to_owned(),
+                });
+            }
+            self
+        }
+
+        fn shown(&self) -> Shown<'_> {
+            Shown {
+                start: &self.marker,
+                end: &self.marker,
+                digest: self.digest,
+                at: self.at,
+            }
+        }
+    }
+
+    fn page(sha: &str, len: u64) -> ContentFingerprint {
+        ContentFingerprint {
+            len,
+            sha256: sha.to_owned(),
+        }
+    }
+
+    /// The bytes `from`..`to` of a file of which `len` bytes are the first page.
+    fn file_of(from: u64, to: u64, first: (&str, u64), tail: Option<&str>) -> Range {
+        let marker = ProgressMarker::File {
+            path: "/a".into(),
+            inode: Some(7),
+            start_byte: from,
+            end_byte: to,
+            file_size: to,
+            mtime: String::new(),
+            content_fingerprint: Some(page(first.0, first.1)),
+            tail_fingerprint: tail.map(|sha| page(sha, 4_096)),
+            ctime: None,
+            prefix_digest: None,
+        };
+        Range {
+            marker,
+            digest: None,
+            at: LATER,
+        }
+    }
+
+    fn file(from: u64, to: u64, first: &str, tail: Option<&str>) -> Range {
+        file_of(from, to, (first, 4_096), tail)
+    }
+
+    fn held(of: &Range, by: &[Range]) -> bool {
+        let by: Vec<Shown<'_>> = by.iter().map(Range::shown).collect();
+        is_held_by(of.shown(), &by, false)
+    }
+
+    /// The pages, for rows that were created after the one in question.
+    #[test]
+    fn a_range_is_held_only_by_rows_of_the_same_bytes() {
+        let file = |from, to, first, tail| file(from, to, first, tail).at(LATEST);
+        let of = file(10_010, 10_030, "a", Some("t30")).at(LATER);
+        let whole = file(10_010, 10_030, "a", Some("t30"));
+        let low = file(0, 10_020, "a", Some("t20"));
+        let high = file(10_020, 10_030, "a", Some("t30"));
+        assert!(held(&of, std::slice::from_ref(&whole)));
+        assert!(held(&of, &[low.clone(), high.clone()]));
+        assert!(!held(&of, &[]));
+        assert!(!held(&of, std::slice::from_ref(&low)));
+        assert!(!held(&of, std::slice::from_ref(&high)));
+        // The file was written again and kept its first page.
+        assert!(!held(&of, &[file(10_010, 10_030, "a", Some("other"))]));
+        assert!(!held(&of, &[low, file(10_020, 10_030, "a", Some("other"))]));
+        // Another file.
+        assert!(!held(&of, &[file(10_010, 10_030, "b", Some("t30"))]));
+        // A spool records no page below its end.
+        let of = file(10_010, 10_030, "a", None).at(LATER);
+        assert!(held(&of, &[file(10_010, 10_040, "a", None)]));
+        assert!(!held(&of, &[file(10_010, 10_040, "b", None)]));
+    }
+
+    /// Both pages of a file can survive its being written again: a header and
+    /// a footer. The digest of all its bytes does not.
+    #[test]
+    fn a_range_is_not_held_by_other_bytes_between_the_same_pages() {
+        let range = |from| file(from, 10_030, "a", Some("t30"));
+        for at in [EARLY, LATEST] {
+            let of = range(10_010).below("one");
+            assert!(held(&of, &[range(10_010).below("one").at(at)]));
+            assert!(held(&of, &[range(0).below("one").at(at)]));
+            assert!(!held(&of, &[range(10_010).below("two").at(at)]));
+            assert!(!held(&of, &[range(0).below("two").at(at)]));
+            // Not known: only a later row counts by its pages.
+            let unknown = held(&of, &[range(10_010).at(at)]);
+            assert_eq!(unknown, at == LATEST);
+        }
+    }
+
+    /// A later read found other bytes: the pages show nothing any more, of rows
+    /// that are newer either. A proof still does.
+    #[test]
+    fn a_file_that_was_written_again_is_not_told_by_its_pages() {
+        let held = |of: &Range, by: &[Range]| {
+            let by: Vec<Shown<'_>> = by.iter().map(Range::shown).collect();
+            is_held_by(of.shown(), &by, true)
+        };
+        let of = file(10_010, 10_030, "a", Some("t30")).below("one");
+        let whole = file(10_010, 10_030, "a", Some("t30")).at(LATEST);
+        assert!(!held(&of, std::slice::from_ref(&whole)));
+        assert!(held(&of, &[whole.below("one")]));
+        let low = file(0, 10_020, "a", Some("t20")).at(LATEST);
+        let high = file(10_020, 10_030, "a", Some("t30")).at(LATEST);
+        assert!(!held(&of, &[low, high.below("one")]));
+        let of = file(10_010, 10_030, "a", Some("t30")).object("one");
+        let same = file(10_010, 10_030, "a", Some("t30")).object("one");
+        assert!(held(&of, &[same.at(EARLY)]));
+    }
+
+    /// An older row can be of what the file held before.
+    #[test]
+    fn an_older_row_holds_a_range_only_with_a_proof() {
+        for tail in [Some("t30"), None] {
+            let of = file(10_010, 10_030, "a", tail);
+            let older = file(10_010, 10_030, "a", tail).at(EARLY);
+            assert!(!held(&of, std::slice::from_ref(&older)), "the pages");
+            assert!(!held(&of, &[file(0, 10_030, "a", tail).at(EARLY)]));
+            let of = of.object("one");
+            assert!(held(&of, &[older.clone().object("one")]), "the object");
+            assert!(!held(&of, &[older.clone().object("two")]));
+            assert!(!held(&of, &[older.clone().object("")]));
+            assert!(!held(&of, &[older]));
+            // Of another range, or of another file.
+            let other = file(10_000, 10_030, "a", tail).object("one").at(EARLY);
+            assert!(!held(&of, &[other]));
+            let other = file(10_010, 10_030, "b", tail).object("one").at(EARLY);
+            assert!(!held(&of, &[other]));
+        }
+        let none = file(10_010, 10_030, "a", None).object("");
+        assert!(!held(&none, &[none.clone().at(EARLY)]), "no digest is none");
+    }
+
+    /// A page that has all of the range proves it. One that was taken when the
+    /// file was shorter cannot be compared.
+    #[test]
+    fn a_range_within_the_first_page_is_proven_by_it() {
+        for tail in [Some("t"), None] {
+            let of = file_of(40, 80, ("a", 80), tail);
+            let older = |first, len| file_of(40, 80, (first, len), tail).at(EARLY);
+            assert!(held(&of, &[older("a", 80)]));
+            assert!(!held(&of, &[older("b", 80)]));
+            assert!(!held(&of, &[older("a", 40)]));
+            let beyond = file_of(4_090, 4_100, ("a", 4_096), tail);
+            assert!(!held(&beyond, &[beyond.clone().at(EARLY)]));
+            let within = file_of(4_090, 4_096, ("a", 4_096), tail);
+            assert!(held(&within, &[within.clone().at(EARLY)]));
+        }
+    }
+
+    /// The digest of the upper row goes on from the lower one.
+    #[test]
+    fn a_whole_file_is_held_by_the_rows_its_digest_goes_on_from() {
+        let of = file(0, 10_030, "a", Some("t30")).below("all").at(LATEST);
+        let low = file(0, 10_010, "a", Some("t10")).below("low").at(EARLY);
+        let high = file(10_010, 10_030, "a", Some("t30"))
+            .below("all")
+            .at(LATER);
+        assert!(held(&of, &[low.clone(), high.clone()]));
+        assert!(held(&of, &[high.clone(), low.clone()]));
+        assert!(!held(&of, std::slice::from_ref(&high)));
+        assert!(!held(&of, std::slice::from_ref(&low)));
+        let other = high.clone().below("other");
+        assert!(!held(&of, &[low.clone(), other]));
+        // Read after the upper one, of another file, or with a gap.
+        assert!(!held(
+            &of,
+            &[low.clone().at(("2026-01-02T01:00:00Z", "b")), high.clone()]
+        ));
+        let other = file(0, 10_010, "b", Some("t10")).at(EARLY);
+        assert!(!held(&of, &[other, high.clone()]));
+        let gap = file(0, 10_000, "a", Some("t10")).at(EARLY);
+        assert!(!held(&of, &[gap, high]));
+    }
+
+    #[test]
+    fn a_kafka_range_is_held_only_by_rows_of_the_same_topic() {
+        let kafka = |from, to, id: Option<&str>| Range {
+            marker: ProgressMarker::Kafka {
+                topic: "t".into(),
+                partition: 0,
+                start_offset: from,
+                end_offset: to,
+                consumer_group: "g".into(),
+                topic_id: id.map(str::to_owned),
+            },
+            digest: None,
+            at: EARLY,
+        };
+        let of = kafka(5, 9, Some("one")).at(LATER);
+        assert!(held(&of, &[kafka(5, 9, Some("one"))]));
+        assert!(held(
+            &of,
+            &[kafka(0, 6, Some("one")), kafka(7, 9, Some("one"))]
+        ));
+        assert!(!held(&of, &[kafka(5, 8, Some("one"))]));
+        assert!(!held(&of, &[kafka(5, 9, Some("two"))]));
+        assert!(!held(&of, &[kafka(5, 9, None)]));
+    }
+
+    /// A committed row that is older can be of a file that was written with the
+    /// same lines before, whatever the time of its commit says.
+    #[test]
+    fn an_older_row_counts_only_while_it_is_verified() {
+        let mut row = vtop_state::test_battery::sample_record("a");
+        let marker = file_of(0, 40, ("a", 40), None).marker;
+        (row.progress_start, row.progress_end) = (marker.clone(), marker);
+        row.created_at = EARLY.0.to_owned();
+        let of = file_of(0, 40, ("a", 40), None).at(LATER);
+        for (state, committed_at, counts) in [
+            (BatchState::Verified, EARLY.0, true),
+            (BatchState::SourceCommitted, LATEST.0, false),
+            (BatchState::SourceCommitted, LATER.0, false),
+            (BatchState::SourceCommitted, EARLY.0, false),
+            (BatchState::Failed, LATEST.0, false),
+        ] {
+            (row.state, row.updated_at) = (state, committed_at.to_owned());
+            let is = of.shown().is_followed_by(&row);
+            assert_eq!(is, counts, "{state}, {committed_at}");
+        }
+    }
+}

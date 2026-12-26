@@ -47,7 +47,7 @@ These carry the commit rule:
 | `vtop_object_key_decisions_total{decision}` | With `upload.object_lock`: `fallback_unlocked`, `fallback_lock_mode`, `fallback_hold_missing` and `lock_withheld` mean an object that should be locked is not, or the store is not keeping locks (#709). `fallback_lock_elapsed` is storage cost only. |
 | `vtop_retention_lost_records_total` | Kafka records deleted by broker retention before the engine read them. Never archived; any increase is an incident. |
 | `vtop_source_replay_refused_total` | A failed range its source could not hand back, so it is missing from the archive. For a file that cannot be opened it is counted after five minutes, and the engine still tries. |
-| `vtop_recovery_held_total{reason}` | A range recovery held instead of rewinding (#782). `reason="ledger_write_failed"`: the state store refused the replay decision; check its disk, permissions and connectivity. The range is read again with the ranges above it, so nothing is lost. |
+| `vtop_recovery_held_total{reason}` | A range recovery held instead of rewinding (#782). `reason="ledger_write_failed"`: the state store refused the replay decision; check its disk, permissions and connectivity. The range is read again with the ranges above it, so nothing is lost. `reason="store_unreadable"`: a batch was stored and verified by an earlier run, and its object could not be read back at this start. It waits and is checked again; see that the engine may read from the store. |
 | `vtop_source_read_errors_total` | A source that cannot be read. |
 | `vtop_last_cycle_timestamp_seconds` | When the engine last finished a pass over its sources. It stands still while one source blocks it. |
 | `vtop_replay_required_total`, `vtop_failed_total` | Work repeated, batches failed. |
@@ -132,7 +132,9 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 Left out on purpose, because they would mostly be noise: read errors that end
 within 15 minutes (the next pass reads the source again),
 `vtop_recovery_held_total{reason="newer_manifest"}` (an engine that is older than
-the one that wrote the batch: an upgrade question), a re-check that `failed` at
+the one that wrote the batch: an upgrade question),
+`vtop_recovery_held_total{reason="store_unreadable"}` (the batch waits for the
+store, and a store that is away stops commits, which `VtopNoCommits` sees), a re-check that `failed` at
 startup (the batch is replayed), and `vtop_audit_delivery_lag_entries` (the write
 that fails behind it is counted by `VtopAuditWriteFailed`).
 

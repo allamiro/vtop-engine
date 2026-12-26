@@ -609,6 +609,10 @@ impl UploadBackend for LocalFsBackend {
         true
     }
 
+    fn shows_progress(&self) -> bool {
+        true
+    }
+
     fn reports_absent_objects(&self) -> bool {
         // read_error: NotFound only for an absent file (#626 relies on it).
         true

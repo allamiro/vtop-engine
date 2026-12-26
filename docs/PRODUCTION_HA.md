@@ -1366,7 +1366,7 @@ Invariant preserved: source progress is NEVER advanced for unverified data.
 
 | Failure | Behavior | Why it's safe |
 |---|---|---|
-| Engine crash mid-batch | `recover()`: pre-VERIFIED → replay from last committed source position; VERIFIED-but-not-committed → retry commit | Progress never advanced for unverified data |
+| Engine crash mid-batch | `recover()`: pre-VERIFIED → replay from last committed source position; VERIFIED-but-not-committed → read the object back, then retry the commit; if the store cannot be read, the row stays VERIFIED and is checked again | Progress never advanced for unverified data |
 | Replay after crash | **Today (#626):** same bytes → same key, existing verified object = success; replays rebuilt as first cut and sealed at the recorded instant (v0.10.0); a bound refused or too large, or a row from before v0.10.0 → second object (no loss) | At-least-once; idempotent for a replay of the same bytes |
 | State store unavailable | Cannot transition → stops committing (fails safe) | No commit-before-verify possible |
 | Kafka rebalance (fleet) | Revoked partitions: finish/abandon in-flight, no commit; reassigned replica resumes from committed offset | Offsets commit only post-verify |

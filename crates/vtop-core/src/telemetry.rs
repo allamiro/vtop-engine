@@ -149,7 +149,9 @@ pub const RECEIPT_WRITE_RESULTS: [&str; 3] = ["written", "failed", "repaired"];
 /// held a range instead of rewinding it. `ledger_write_failed`: the state
 /// store refused the write of its replay decision (#639). `newer_manifest`:
 /// a VERIFIED batch whose manifest a newer release wrote (#671).
-pub const RECOVERY_HOLD_REASONS: [&str; 2] = ["ledger_write_failed", "newer_manifest"];
+/// `store_unreadable`: a VERIFIED batch whose object could not be read back.
+pub const RECOVERY_HOLD_REASONS: [&str; 3] =
+    ["ledger_write_failed", "newer_manifest", "store_unreadable"];
 
 /// The values of `mode` on `vtop_object_lock_mode` (#684).
 pub const OBJECT_LOCK_MODES: [&str; 3] = ["off", "governance", "compliance"];
@@ -261,7 +263,8 @@ pub struct Metrics {
     /// every VERIFIED range above it in its source unit, and lowers every
     /// rewind above it to its start.
     /// `ledger_write_failed` above zero means the state store is refusing
-    /// writes.
+    /// writes. `store_unreadable` is no hold of the source: it is read again,
+    /// and the batch waits for the object store.
     pub recovery_held_total: IntCounterVec,
     /// Rewinds recovery applied at a held start below them instead of their
     /// own (#782): applied at their own, they moved the read head past the
@@ -594,7 +597,7 @@ impl Metrics {
         )?;
         let recovery_held_total = cv(
             "recovery_held_total",
-            "Ranges recovery held instead of rewinding, by reason (ledger_write_failed: the state store refused the replay decision; newer_manifest: a newer release wrote the batch); a held range holds back every VERIFIED range above it in its source unit, and a rewind above it starts at it instead (#782)",
+            "Ranges recovery held instead of rewinding, by reason (ledger_write_failed: the state store refused the replay decision; newer_manifest: a newer release wrote the batch; store_unreadable: the object of a VERIFIED batch could not be read back, so it waits for the store and its source is read again); a held range holds back every VERIFIED range above it in its source unit, and a rewind above it starts at it instead (#782)",
             vec!["tenant", "source_type", "reason"],
         )?;
         let recovery_rewinds_lowered_total = cv(
@@ -604,7 +607,7 @@ impl Metrics {
         )?;
         let recovery_rechecks_total = cv(
             "recovery_rechecks_total",
-            "VERIFIED batches recovery re-checked against storage, by the class they were verified with (strong, size_only; unknown for a row from before #664 or with a newer release's class) and the re-check's result (strong, size_only, failed, unsupported_version). verification_class=strong with result=size_only: the store can no longer confirm content verified strongly; restore checksum support on the backend, then run vtopctl scrub",
+            "VERIFIED batches recovery re-checked against storage, by the class they were verified with (strong, size_only; unknown for a row from before #664 or with a newer release's class) and the re-check's result (strong, size_only, failed, unsupported_version, unreadable: the store said nothing about the object). verification_class=strong with result=size_only: the store can no longer confirm content verified strongly; restore checksum support on the backend, then run vtopctl scrub",
             vec!["tenant", "source_type", "format", "verification_class", "result"],
         )?;
         let manifests_written_total = cv(

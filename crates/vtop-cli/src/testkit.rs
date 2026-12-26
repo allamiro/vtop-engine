@@ -180,5 +180,6 @@ pub fn pipeline<'a>(
         locked_buckets: std::sync::Arc::default(),
         lock_fallbacks: std::sync::Arc::default(),
         active_multipart: std::sync::Arc::default(),
+        is_covered: false,
     }
 }

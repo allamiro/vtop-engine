@@ -338,7 +338,7 @@ replayable.**
 |---|---|
 | before object upload | replay from source |
 | after object upload but before verification | replay from source |
-| after verification but before source commit | retry source commit |
+| after verification but before source commit | read the object back, then retry the source commit; if the object store cannot be read, keep the batch and check it again |
 | after source commit | batch is complete |
 
 If verification fails, the batch goes to `FAILED` and source progress is not

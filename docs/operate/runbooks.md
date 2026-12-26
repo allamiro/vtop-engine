@@ -96,8 +96,11 @@ throttles, failed batches) and logged.
 
 **What to do.** Fix the stage that is failing: the object store, its
 credentials, the state store, or the network between them. Restarting the
-engine does not lose data (recovery re-checks what was in flight) but does
-not fix a broken dependency either.
+engine does not fix a broken dependency. From v0.13.0 it does not lose data
+either: recovery re-checks what was in flight, and waits when the object store
+cannot be read. In earlier releases, do not restart the engine while the object
+store is away or cannot be read, if files may be rotated away or Kafka retention
+is short: see [Limitations](../reference/limitations.md).
 
 **When it is safe to ignore.** When the engine is deliberately paused against
 a store you have taken down for maintenance, and the alert is silenced for
@@ -444,6 +447,11 @@ The audit takes a file that was deleted and made again with the same inode numbe
 the same first bytes (it compares up to 4,096) for one file, unless the new one was seen
 shorter than what had been read of the old one. If that can have happened, treat the range
 as lost, unless you find its lines in the archive: the rows of the new file can cover it.
+
+From v0.13.0, a batch that was `VERIFIED` when the engine stopped is named here only
+once the object store has shown that its object is missing or damaged. Before v0.13.0
+it was also named when the store could not be read at the start. Then the object can be
+there: `vtopctl list-batches --json` has its `object_uri`.
 
 What the audit reports for a range that is lost:
 

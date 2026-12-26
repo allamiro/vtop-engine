@@ -5,6 +5,7 @@
 //! Kafka has no such range: a hand-back asks the broker nothing.
 
 use super::*;
+use crate::engine::late::LateRows;
 use crate::engine::owed::{reach, OwedRanges, Settled};
 use vtop_adapters::lost_range::Reached;
 use vtop_core::types::PrefixDigest;
@@ -19,7 +20,7 @@ async fn rig(source: Source, tag: &str, lines: usize) -> Rig {
     Rig::new(source, tag, &[APP], |cfg| cfg.batching.max_records = lines).await
 }
 
-fn deleting(cfg: &mut VtopConfig) {
+pub(super) fn deleting(cfg: &mut VtopConfig) {
     cfg.batching.max_records = 2;
     if let Some(file) = cfg.sources.file.as_mut() {
         file.delete_after_commit = true;
@@ -146,7 +147,7 @@ impl Rig {
         self.start().await;
     }
 
-    async fn assert_once(&self, at: &str) {
+    pub(super) async fn assert_once(&self, at: &str) {
         let none = Vec::<String>::new();
         assert_eq!(self.lines_lost().await, none, "{at}: lost");
         let twice = self.groups(|copies| copies > 1).await;
@@ -172,7 +173,7 @@ impl Rig {
         assert_eq!(self.rows().await.len(), rows + 1, "{at}: only what is new");
     }
 
-    async fn pass(&mut self, force: bool) -> Result<Vec<BatchOutcome>, VtopError> {
+    pub(super) async fn pass(&mut self, force: bool) -> Result<Vec<BatchOutcome>, VtopError> {
         let source_type = self.source.source_type();
         Box::pin(self.engine().run_source(source_type, force)).await
     }
@@ -249,7 +250,7 @@ impl Rig {
             .collect()
     }
 
-    async fn row_of(&self, start: i128, state: BatchState) -> BatchRecord {
+    pub(super) async fn row_of(&self, start: i128, state: BatchState) -> BatchRecord {
         let rows = self.rows().await;
         let row = rows
             .iter()
@@ -1843,7 +1844,8 @@ fn a_batch_that_fails_late_is_not_the_last_read() {
             owed.await_reread(window, Vec::new());
         }
         owed.committed(&first.clone().with_prefix_digest(None));
-        assert_eq!(owed.count(&SourceType::File), 1, "late: {late}: the first");
+        let count = owed.count(&SourceType::File, &LateRows::default());
+        assert_eq!(count, 1, "late: {late}: the first");
     }
 }
 

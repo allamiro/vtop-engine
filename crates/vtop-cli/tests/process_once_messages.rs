@@ -7,6 +7,9 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+#[cfg(unix)]
+use vtop_state::StateStore;
+
 const DRAINED: &str = "no records available";
 const NOT_READ: &str = "1 source(s) could not be read";
 
@@ -162,4 +165,74 @@ fn a_range_its_source_no_longer_has_is_named_and_is_not_nothing_left() {
             "the line the message names is in the log: {log}"
         );
     }
+}
+
+/// A run ended after a batch was VERIFIED and before it was committed, its file
+/// is gone, and the store refuses to be read when the next run starts. The run
+/// says that the batch waits, not that it is lost nor that nothing is left; the
+/// run after the store is back commits it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_batch_whose_object_cannot_be_read_is_named_and_is_not_nothing_left() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = tree(dir.path());
+    std::fs::remove_file(dir.path().join("src/b.log")).unwrap();
+    let (stdout, _) = process_once(&config, &[]);
+    assert_eq!(stdout.matches("committed=true").count(), 1, "{stdout}");
+    let url = format!("sqlite://{}", dir.path().join("state.db").display());
+    let ledger = vtop_state::SqliteStateStore::connect(&url).await.unwrap();
+    ledger
+        .execute_raw("UPDATE batches SET state = 'verified'")
+        .await
+        .unwrap();
+    std::fs::remove_file(dir.path().join("src/a.log")).unwrap();
+    let manifests = manifests(&dir.path().join("store"));
+    assert_eq!(manifests.len(), 1);
+    let mode = |mode| {
+        for path in &manifests {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    mode(0o000);
+    if std::fs::File::open(&manifests[0]).is_ok() {
+        return; // This user reads a file whatever its mode.
+    }
+
+    let waits = "1 batch(es) of an earlier run are not committed yet";
+    let (stdout, log) = process_once(&config, &[]);
+    assert!(stdout.starts_with(waits), "{stdout}\n{log}");
+    assert!(!stdout.contains(DRAINED), "{stdout}");
+    assert!(!log.contains("ERROR"), "nothing is lost: {log}");
+    let said = "so the batch stays VERIFIED and is not given up";
+    assert!(log.contains(said), "{log}");
+    let (stdout, log) = process_once(&config, &["--json"]);
+    assert_eq!(stdout.trim(), "[]", "{stdout}");
+    assert!(log.contains(waits), "{log}");
+    assert!(log.contains("\"batches_waiting_for_the_store\":1"), "{log}");
+
+    mode(0o644);
+    let (stdout, log) = process_once(&config, &[]);
+    assert!(stdout.starts_with(DRAINED), "{stdout}\n{log}");
+    let rows = ledger.list_batches().await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].state,
+        vtop_core::state_machine::BatchState::SourceCommitted
+    );
+}
+
+/// The manifests under `dir`.
+#[cfg(unix)]
+fn manifests(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            found.extend(manifests(&path));
+        } else if path.to_string_lossy().ends_with(".manifest.json") {
+            found.push(path);
+        }
+    }
+    found
 }

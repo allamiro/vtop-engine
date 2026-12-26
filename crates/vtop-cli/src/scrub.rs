@@ -158,6 +158,11 @@ impl BatchCheck {
         }
     }
 
+    /// The store did not answer in time, or was not asked.
+    pub(crate) fn unreadable(detail: impl Into<String>) -> Self {
+        Self::new(ScrubResult::Unreadable, detail)
+    }
+
     /// A check whose object was verified, recording how and what.
     fn verified(
         result: ScrubResult,

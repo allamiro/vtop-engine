@@ -40,6 +40,8 @@ use vtop_core::effective_config::VerificationMethod;
 use vtop_core::errors::VtopError;
 use vtop_core::types::ChecksumAlgorithm;
 
+use crate::progress::Noted;
+
 // The egress transport seam (#479) lives at `src/transport.rs` and is declared
 // HERE, as a submodule of the seam file, rather than in `lib.rs`: the issue
 // requires `lib.rs` (and `build_backend`) to stay byte-for-byte unmodified, and
@@ -1017,7 +1019,7 @@ impl S3NativeBackend {
             "get_object",
             object_uri,
             started,
-            digest_reader(algo, out.body.into_async_read().take(max_bytes)),
+            digest_reader(algo, Noted(out.body.into_async_read()).take(max_bytes)),
         )
         .await?
         .ok_or_else(|| VtopError::Upload("cannot hash with disabled checksum mode".into()))
@@ -1656,6 +1658,10 @@ impl UploadBackend for S3NativeBackend {
         "s3_native"
     }
     fn supports_checksum_verification(&self) -> bool {
+        true
+    }
+
+    fn shows_progress(&self) -> bool {
         true
     }
 

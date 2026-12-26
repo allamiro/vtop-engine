@@ -46,6 +46,7 @@
 use super::*;
 
 mod deleted;
+mod late;
 mod owed;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -233,6 +234,16 @@ scenarios! {
     /// The same while the engine is stopped. For a topic: the broker removes
     /// the records, as retention does.
     RemovedWhileStopped => lines_removed_while_stopped_before_they_were_read,
+    /// Two batches of a source are VERIFIED and not committed when the engine
+    /// ends, and it starts twice while the store refuses every read.
+    StoreUnreadableAtStart => verified_batches_and_a_store_that_cannot_be_read_at_a_start,
+    /// The same, and the source no longer has the two ranges.
+    StoreUnreadableAndSourceGone => verified_batches_whose_source_is_gone_and_a_store_that_cannot_be_read,
+    /// The same, and the store then turns out to have lost the upper object.
+    ObjectMissingAfterTheStart => a_verified_batch_whose_object_turns_out_to_be_missing,
+    /// The store takes no write either: every re-read fails at its upload. Then
+    /// the source loses the two ranges, and then the store is back.
+    StoreAwayThenSourceGone => verified_batches_whose_re_reads_fail_at_the_upload,
     /// One unit cannot be positioned; the others have data.
     SeekFails => a_unit_that_cannot_be_positioned,
 }
@@ -273,8 +284,19 @@ enum Told {
     TwoNames,
     /// A topic was made again. Nothing about records that are missing.
     TopicMadeAgain,
-    /// Every file of a pattern was renamed away, and none has come after it.
+    /// Every file of a pattern was renamed away or deleted, and none has come
+    /// after it.
     NoFile,
+    /// VERIFIED batches wait until the store can be read. The line says that
+    /// nothing is lost by that.
+    WaitsForTheStore,
+    /// The object of a VERIFIED batch is missing or wrong. What becomes of its
+    /// range is another line.
+    BadObject,
+    /// What is at the key of a range could not be read or is not good, so a
+    /// re-read is stored under a key of its own. The line says that nothing is
+    /// lost.
+    KeyOfItsOwn,
 }
 
 impl Told {
@@ -289,6 +311,9 @@ impl Told {
         Told::TwoNames,
         Told::TopicMadeAgain,
         Told::NoFile,
+        Told::WaitsForTheStore,
+        Told::BadObject,
+        Told::KeyOfItsOwn,
     ];
 
     /// Words its lines have and no others.
@@ -322,6 +347,12 @@ impl Told {
                 "was deleted and recreated since the engine last committed",
             ],
             Told::NoFile => &["source pattern matches no file"],
+            Told::WaitsForTheStore => &[
+                "so the batch stays VERIFIED and is not given up",
+                "wait for the object store, and their source cannot be read again now",
+            ],
+            Told::BadObject => &["recovery re-check: the stored batch does not check out"],
+            Told::KeyOfItsOwn => &["instead of overwriting it; nothing is lost"],
         }
     }
 
@@ -335,7 +366,10 @@ impl Told {
             | Told::LetGo
             | Told::TwoNames
             | Told::TopicMadeAgain
-            | Told::NoFile => false,
+            | Told::NoFile
+            | Told::WaitsForTheStore
+            | Told::BadObject
+            | Told::KeyOfItsOwn => false,
         }
     }
 }
@@ -344,6 +378,8 @@ impl Told {
 /// file is by then.
 const ROUTINE: &[&str] = &[
     "batch failed",
+    // The same of one whose object could not be read back.
+    "batch ended in an error before it was VERIFIED",
     "its range was handed back to the source and will be re-read",
     "recovered: REPLAY_REQUIRED",
     "recovered: FAILED (its first bytes, or all of them, are archived",
@@ -353,6 +389,7 @@ const ROUTINE: &[&str] = &[
     "committed batch belongs to a",
     "is VERIFIED, but an earlier range of the same source failed",
     "is waiting for the source to commit past it",
+    "not committing a VERIFIED range above a range of the same source",
     "read does not continue the buffered window",
     // Of a range whose file cannot be opened now, or was committed past.
     "not given up: the engine tries again, at least once a minute",
@@ -361,6 +398,9 @@ const ROUTINE: &[&str] = &[
     // Of a file that was renamed away and does not answer.
     "could not re-read a failed range from the file it was rotated to",
     "source read failed; skipping this cycle",
+    // Of a store that is busy. Neither line names a range that is missing.
+    "upload_throttled",
+    "the store throttled the check of",
 ];
 
 /// Whether `line` says that a write waited over two seconds, and under ten, for
@@ -839,6 +879,84 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                     .told(Told::Removed),
             ),
         },
+        StoreUnreadableAtStart => match source {
+            File | SyslogSpool | Kafka => Runs(
+                Outcome::once()
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::KeyOfItsOwn),
+            ),
+            WholeFile => Repeats(
+                "a whole file is read again in one piece, which nothing proves to start with the \
+                 bytes of the lower batch: both are committed",
+                Outcome::once()
+                    .twice(&["first"])
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::KeyOfItsOwn),
+            ),
+        },
+        StoreUnreadableAndSourceGone => match source {
+            File | WholeFile | SyslogSpool => Runs(
+                Outcome::once()
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::NoFile)
+                    .then_told(Told::NoFile),
+            ),
+            Kafka => gap(
+                "records that a VERIFIED batch holds are called removed before they were read",
+                Outcome::once()
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::KeyOfItsOwn)
+                    .told(Told::Removed),
+            ),
+        },
+        ObjectMissingAfterTheStart => match source {
+            File | WholeFile | SyslogSpool => AcceptedLoss(
+                "neither the store nor the source has the range",
+                Outcome::once()
+                    .lost_for_good(&["second"])
+                    .refused(1)
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::BadObject)
+                    .told(Told::NoFile)
+                    .then_refused(1)
+                    .then_told(Told::NoFile),
+            ),
+            Kafka => AcceptedLoss(
+                "neither the store nor the broker has the range",
+                Outcome::once()
+                    .lost_for_good(&["second"])
+                    .refused(1)
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::BadObject)
+                    .told(Told::KeyOfItsOwn)
+                    .told(Told::Removed),
+            ),
+        },
+        StoreAwayThenSourceGone => match source {
+            File | SyslogSpool => Runs(
+                Outcome::once()
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::KeyOfItsOwn)
+                    .then_told(Told::NoFile),
+            ),
+            WholeFile => Repeats(
+                "the engine still has the deleted file open and reads it again in one piece, \
+                 which nothing proves to start with the bytes of the lower batch: both are \
+                 committed",
+                Outcome::once()
+                    .twice(&["first", "second"])
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::KeyOfItsOwn)
+                    .then_told(Told::NoFile),
+            ),
+            Kafka => gap(
+                "records that a VERIFIED batch holds are called removed before they were read",
+                Outcome::once()
+                    .told(Told::WaitsForTheStore)
+                    .told(Told::KeyOfItsOwn)
+                    .told(Told::Removed),
+            ),
+        },
         SeekFails => match source {
             File | WholeFile | SyslogSpool => {
                 NotApplicable("each file is opened and positioned by its own read")
@@ -923,6 +1041,9 @@ struct Rig {
     /// How much of `logs`, and of the count of refused ranges, a look has
     /// already told of.
     seen: (usize, u64),
+    /// How long an engine waits for a store that does not answer, if not as long
+    /// as it does.
+    patience: Option<Duration>,
     _capturing: tracing::subscriber::DefaultGuard,
     #[cfg(feature = "kafka")]
     topics: live::Topics,
@@ -992,6 +1113,7 @@ impl Rig {
             written: Vec::new(),
             logs,
             seen: (0, 0),
+            patience: None,
             _capturing,
             #[cfg(feature = "kafka")]
             topics,
@@ -1018,6 +1140,17 @@ impl Rig {
 
     async fn new_engine(&self) -> Box<Engine> {
         assert!(self.engine.is_none(), "one engine at a time");
+        self.make_engine().await
+    }
+
+    /// A second process of the engine, started while the first runs.
+    async fn another(&self) -> Box<Engine> {
+        let mut engine = self.make_engine().await;
+        Box::pin(engine.recover()).await.unwrap();
+        engine
+    }
+
+    async fn make_engine(&self) -> Box<Engine> {
         let made = Box::pin(Engine::new(
             self.cfg.clone(),
             StreamsConfig { streams: vec![] },
@@ -1025,6 +1158,9 @@ impl Rig {
         .await;
         let mut engine = Box::new(made.unwrap());
         engine.backend = self.store.clone();
+        if let Some(patience) = self.patience {
+            engine.late.wait_only(patience);
+        }
         engine
     }
 
@@ -1170,7 +1306,7 @@ impl Rig {
         }
         let mut lines = BTreeMap::new();
         for uri in objects {
-            let body = self.store.get_object(&uri).await.unwrap();
+            let body = self.store.inner.get_object(&uri).await.unwrap();
             for line in String::from_utf8(body).unwrap().lines() {
                 *lines.entry(line.to_owned()).or_insert(0) += 1;
             }
@@ -1255,6 +1391,10 @@ impl Rig {
 
     /// Let the engine settle, look; restart it, let it settle, look again.
     async fn outcome(mut self) -> Outcome {
+        self.over_a_restart().await
+    }
+
+    async fn over_a_restart(&mut self) -> Outcome {
         self.settle().await;
         let first = self.look().await;
         self.stop();
@@ -1913,6 +2053,12 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             rig.write(APP, "new", 2).await;
             rig.outcome().await
         }
+        Scenario::StoreUnreadableAtStart
+        | Scenario::StoreUnreadableAndSourceGone
+        | Scenario::ObjectMissingAfterTheStart => {
+            Box::pin(late::observe(source, scenario, &tag, fault)).await
+        }
+        Scenario::StoreAwayThenSourceGone => Box::pin(late::store_away(source, &tag, fault)).await,
         Scenario::SeekFails => unreachable!("no cell of it runs"),
     }
 }
@@ -2392,6 +2538,21 @@ mod live {
             removed.elements()[0]
                 .error()
                 .expect("the records are removed");
+        }
+
+        /// The offset the group has committed of `name`; `None` before the first.
+        pub(super) fn committed(&self, name: &str) -> Option<i64> {
+            let consumer: BaseConsumer = build_client_config(&self.source_config())
+                .unwrap()
+                .create()
+                .unwrap();
+            let mut of = TopicPartitionList::new();
+            of.add_partition(&format!("{}{name}", self.prefix), 0);
+            let committed = consumer.committed_offsets(of, TIMEOUT).unwrap();
+            match committed.elements()[0].offset() {
+                Offset::Offset(at) => Some(at),
+                _ => None,
+            }
         }
 
         pub(super) async fn delete(&mut self, name: &str) {
