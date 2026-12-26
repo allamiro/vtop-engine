@@ -2493,7 +2493,8 @@ impl Collector for ServerCollector {
 ///
 /// `reason` is `capacity` (closed at accept, the cap was reached) or
 /// `handshake_timeout` (no first request within the handshake deadline, so
-/// a silent socket cannot keep its slot). `plane` is a closed set: `meta_peer` and `meta_admin` on a metadata node,
+/// a silent socket cannot keep its slot) or `idle_timeout` (no further request
+/// on a metadata plane within the idle limit). `plane` is a closed set: `meta_peer` and `meta_admin` on a metadata node,
 /// `replica` on a data node. Any increase means a peer opened more
 /// connections than the node's `max_*_connections` allows: legitimate load
 /// that needs a higher cap, or a flood.
@@ -2509,8 +2510,10 @@ impl ConnectionLimitCollector {
             refused: CounterFamily::new(
                 "listener_connections_refused_total",
                 "Connections a capped listener closed, by listener and why: capacity (closed at \
-                 accept, the listener already held its max_*_connections) or handshake_timeout \
-                 (no first request within the handshake deadline)",
+                 accept, the listener already held its max_*_connections), handshake_timeout \
+                 (no first request within the handshake deadline) or idle_timeout (no further \
+                 request, or an answer not taken, within the idle limit; the replica plane has \
+                 no idle limit)",
                 &["plane", "reason"],
             )?,
         })
@@ -2533,6 +2536,10 @@ impl Collector for ConnectionLimitCollector {
                 (
                     vec![limit.label(), "handshake_timeout"],
                     limit.handshake_timeouts_total(),
+                ),
+                (
+                    vec![limit.label(), "idle_timeout"],
+                    limit.idle_timeouts_total(),
                 ),
             ]
         }))]
@@ -4930,6 +4937,7 @@ mod tests {
         let _held = peer.admit(from).unwrap();
         assert!(peer.admit(from).is_none());
         assert!(peer.admit(from).is_none());
+        admin.idle_expired(from);
         // One NodeObservability, as a co-located process shares between its
         // metadata and data roles: each role adds its listeners, and nothing
         // registers a second collector (review: that refused the process).
@@ -4941,6 +4949,12 @@ mod tests {
         assert!(
             text.contains(
                 r#"vtop_listener_connections_refused_total{plane="meta_peer",reason="handshake_timeout"} 0"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"vtop_listener_connections_refused_total{plane="meta_admin",reason="idle_timeout"} 1"#
             ),
             "{text}"
         );

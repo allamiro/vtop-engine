@@ -30,7 +30,10 @@
 //! management network), never a public one. The server enforces a concurrent
 //! connection cap and a per-connection deadline so an unauthenticated client
 //! that CAN reach the port can tie up at most [`MAX_CONNECTIONS`] tasks for
-//! [`CONNECTION_DEADLINE`] rather than spawning unbounded work.
+//! [`CONNECTION_DEADLINE`] rather than spawning unbounded work. It serves 16
+//! connections, at most 8 from one address ([`MAX_CONNECTIONS_PER_PEER`]).
+//! Everything behind one proxy, NAT or port mapping shares 8 connections, and
+//! no key changes that.
 
 use crate::certificates::Plane;
 use crate::readiness::{Readiness, ReadinessGate};
@@ -43,14 +46,15 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use prometheus::{Encoder, Registry, TextEncoder};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::RootCertStore;
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsAcceptor;
 use vtop_tls::shown::shown;
 
@@ -71,6 +75,10 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// far beyond that is either a misconfiguration or an exhaustion attempt, and
 /// both are better served by refusing than by queueing unbounded tasks.
 pub const MAX_CONNECTIONS: usize = 16;
+
+/// The most of them one address holds at once. A scraper and the probes of
+/// one host need a few for milliseconds.
+pub const MAX_CONNECTIONS_PER_PEER: usize = MAX_CONNECTIONS / 2;
 
 /// Hard per-connection deadline. Serving the registry takes milliseconds, so
 /// anything alive this long is a stuck or hostile peer holding a permit.
@@ -445,12 +453,91 @@ pub async fn start_lenient(
     }
 }
 
+/// The places of a listener's connections.
+struct Slots {
+    all: Arc<Semaphore>,
+    peers: PeerSlots,
+}
+
+/// The place of one connection, until it is dropped.
+struct Slot {
+    _permit: OwnedSemaphorePermit,
+    _peer: PeerSlot,
+}
+
+impl Slots {
+    fn new() -> Self {
+        Self {
+            all: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            peers: PeerSlots::default(),
+        }
+    }
+
+    /// `Err` is which bound is reached, for the warning.
+    fn admit(&self, peer: IpAddr) -> Result<Slot, String> {
+        let permit = Arc::clone(&self.all).try_acquire_owned();
+        let permit = permit.map_err(|_| format!("{MAX_CONNECTIONS} are open"))?;
+        let peer = self.peers.admit(peer);
+        let peer = peer.ok_or_else(|| {
+            format!("{MAX_CONNECTIONS_PER_PEER} are open from this address, and others are served")
+        })?;
+        Ok(Slot {
+            _permit: permit,
+            _peer: peer,
+        })
+    }
+}
+
+/// How many connections each address holds.
+#[derive(Clone, Default)]
+struct PeerSlots(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// One connection of `peer`, until it is dropped.
+struct PeerSlot {
+    peer: IpAddr,
+    slots: PeerSlots,
+}
+
+impl PeerSlots {
+    /// `None` when `peer` holds [`MAX_CONNECTIONS_PER_PEER`] already.
+    fn admit(&self, peer: IpAddr) -> Option<PeerSlot> {
+        // `::ffff:192.0.2.1` on a dual-stack listener is 192.0.2.1.
+        let peer = peer.to_canonical();
+        let mut held = self.held();
+        let count = held.entry(peer).or_insert(0);
+        if *count >= MAX_CONNECTIONS_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        Some(PeerSlot {
+            peer,
+            slots: self.clone(),
+        })
+    }
+
+    fn held(&self) -> MutexGuard<'_, HashMap<IpAddr, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        let mut held = self.slots.held();
+        if let Some(count) = held.get_mut(&self.peer) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.peer);
+            }
+        }
+    }
+}
+
 async fn accept_loop(
     listener: TcpListener,
     source: Arc<dyn MetricsSource>,
     acceptor: Option<TlsAcceptor>,
 ) {
-    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let slots = Slots::new();
     // Rejection logging is rate-limited: at capacity, a flooding client
     // triggers one rejection per accepted connection, and a synchronous
     // WARN per rejection would turn the cap into a log-flood/CPU path —
@@ -463,23 +550,26 @@ async fn accept_loop(
         match listener.accept().await {
             Ok((stream, peer)) => {
                 // At capacity: close immediately rather than queue. The
-                // permit is taken BEFORE spawning, so an attacker can hold
+                // slot is taken BEFORE spawning, so an attacker can hold
                 // at most MAX_CONNECTIONS tasks, not one per SYN.
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    rejected_since_warn += 1;
-                    if last_warn.elapsed() >= REJECTION_WARN_EVERY {
-                        tracing::warn!(
-                            %peer,
-                            rejected = rejected_since_warn,
-                            "metrics connections rejected: at capacity \
-                             (count since last report; further rejections \
-                             are aggregated)"
-                        );
-                        rejected_since_warn = 0;
-                        last_warn = std::time::Instant::now();
+                let slot = match slots.admit(peer.ip()) {
+                    Ok(slot) => slot,
+                    Err(bound) => {
+                        rejected_since_warn += 1;
+                        if last_warn.elapsed() >= REJECTION_WARN_EVERY {
+                            tracing::warn!(
+                                %peer,
+                                rejected = rejected_since_warn,
+                                "metrics connections rejected, this one because {bound} \
+                                 (count since last report; further rejections are \
+                                 aggregated)"
+                            );
+                            rejected_since_warn = 0;
+                            last_warn = std::time::Instant::now();
+                        }
+                        drop(stream);
+                        continue;
                     }
-                    drop(stream);
-                    continue;
                 };
                 let source = Arc::clone(&source);
                 let acceptor = acceptor.clone();
@@ -515,7 +605,7 @@ async fn accept_loop(
                         }
                         None => serve_io(stream, source, peer, deadline).await,
                     }
-                    drop(permit);
+                    drop(slot);
                 });
             }
             Err(e) => {
@@ -666,6 +756,82 @@ mod tests {
         assert_eq!(get(addr, "/readyz").await.0, StatusCode::OK);
 
         assert_eq!(get(addr, "/nope").await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn one_address_holds_half_of_the_connections_at_most() {
+        let slots = PeerSlots::default();
+        let one: IpAddr = "192.0.2.1".parse().unwrap();
+        let mut held: Vec<_> = (0..MAX_CONNECTIONS_PER_PEER)
+            .map(|_| slots.admit(one).expect("a slot under the bound"))
+            .collect();
+        assert!(slots.admit(one).is_none());
+        // The same address, as a dual-stack listener shows it.
+        assert!(slots.admit("::ffff:192.0.2.1".parse().unwrap()).is_none());
+        let other = slots.admit("192.0.2.2".parse().unwrap());
+        assert!(other.is_some(), "another address is served");
+        held.pop();
+        held.push(slots.admit(one).expect("a slot given back"));
+        drop((held, other));
+        assert!(slots.held().is_empty(), "no address is kept");
+    }
+
+    /// Both bounds together: two addresses fill the listener, and then a third
+    /// is closed for the first bound, not for its own.
+    #[test]
+    fn a_full_listener_closes_every_address() {
+        let slots = Slots::new();
+        let address = |last: u8| IpAddr::from([192, 0, 2, last]);
+        let mut held = Vec::new();
+        for connection in 0..MAX_CONNECTIONS {
+            let peer = address((connection / MAX_CONNECTIONS_PER_PEER) as u8);
+            held.push(slots.admit(peer).expect("a slot under both bounds"));
+            if connection + 1 == MAX_CONNECTIONS_PER_PEER {
+                let bound = slots.admit(peer).err().expect("its own bound");
+                assert!(bound.contains("from this address"), "{bound}");
+            }
+        }
+        let bound = slots.admit(address(9)).err().expect("the listener is full");
+        assert_eq!(bound, "16 are open");
+        held.pop();
+        assert!(slots.admit(address(9)).is_ok(), "a slot given back");
+        drop(held);
+        assert_eq!(slots.all.available_permits(), MAX_CONNECTIONS);
+    }
+
+    /// Silent sockets of one address: the one over the bound is closed at
+    /// once, while half of the listener's slots are free, and the address is
+    /// served again when they are gone.
+    #[tokio::test]
+    async fn an_address_over_its_bound_is_closed_and_served_again_later() {
+        use tokio::io::AsyncReadExt;
+        let source = RegistrySource::new(registry_with_a_counter(), ReadinessGate::ready());
+        let addr = start("127.0.0.1:0".parse().unwrap(), Arc::new(source))
+            .await
+            .unwrap();
+        let mut silent = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_PEER {
+            silent.push(tokio::net::TcpStream::connect(addr).await.unwrap());
+        }
+        let mut over = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), over.read(&mut [0; 1])).await;
+        assert!(
+            matches!(answer, Ok(Ok(0)) | Ok(Err(_))),
+            "the connection over the bound was not closed: {answer:?}"
+        );
+        drop(silent);
+        for _ in 0..100 {
+            let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut byte = [0; 1];
+            let answer = tokio::time::timeout(Duration::from_millis(100), probe.read(&mut byte));
+            if answer.await.is_err() {
+                drop(probe);
+                assert_eq!(get(addr, "/healthz").await.0, StatusCode::OK);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the address was not served again");
     }
 
     /// The endpoint is unauthenticated (#78), so it must not answer verbs it

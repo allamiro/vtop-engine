@@ -19,6 +19,10 @@
 //! deadline from accept across the dialect check, the TLS handshake and its
 //! first frame ([`DEFAULT_HANDSHAKE_DEADLINE`]); one that misses it is closed
 //! and counted the same way.
+//!
+//! The metadata planes also bound what comes after the first request
+//! ([`DEFAULT_IDLE_LIMIT`]): a client that keeps its connection open without a
+//! further request, or that does not take its answer, gives its slot back.
 
 use super::maybe_tls::warn_rate_limited;
 use std::net::SocketAddr;
@@ -32,6 +36,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 /// A healthy peer takes milliseconds; the bound only has to be short enough
 /// that silent sockets cannot keep every slot.
 pub const DEFAULT_HANDSHAKE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a connection of a metadata plane may keep its slot between an
+/// answer and the next request, and how long it may take to accept an answer.
+/// The clients of both planes open a connection for one request and close it
+/// after the answer, so none of them reaches it.
+pub const DEFAULT_IDLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// Default for the metadata peer plane (`max_peer_connections`). Raft opens
 /// one short-lived connection per RPC, so a healthy group of a few voters
@@ -58,6 +68,8 @@ pub struct ConnectionLimit {
     refused: AtomicU64,
     handshake_deadline: Duration,
     handshake_timeouts: AtomicU64,
+    idle_limit: Duration,
+    idle_timeouts: AtomicU64,
 }
 
 impl ConnectionLimit {
@@ -81,6 +93,8 @@ impl ConnectionLimit {
             refused: AtomicU64::new(0),
             handshake_deadline: DEFAULT_HANDSHAKE_DEADLINE,
             handshake_timeouts: AtomicU64::new(0),
+            idle_limit: DEFAULT_IDLE_LIMIT,
+            idle_timeouts: AtomicU64::new(0),
         }
     }
 
@@ -126,6 +140,51 @@ impl ConnectionLimit {
     /// Connections closed for missing the handshake deadline.
     pub fn handshake_timeouts_total(&self) -> u64 {
         self.handshake_timeouts.load(Ordering::Relaxed)
+    }
+
+    /// Close a served connection after `limit` without a request, instead of
+    /// [`DEFAULT_IDLE_LIMIT`].
+    pub fn with_idle_limit(mut self, limit: Duration) -> Self {
+        self.idle_limit = limit;
+        self
+    }
+
+    /// How long a served connection may stay without a request.
+    pub fn idle_limit(&self) -> Duration {
+        self.idle_limit
+    }
+
+    /// Count and say (rate-limited) that the connection from `peer` sent no
+    /// further request, or did not take its answer, within the idle limit. The
+    /// caller closes it, which frees its slot.
+    pub fn idle_expired(&self, peer: SocketAddr) {
+        self.idle_timeouts.fetch_add(1, Ordering::Relaxed);
+        warn_rate_limited(
+            &format!("connection-idle:{}", self.label),
+            &self.idle_message(peer),
+        );
+    }
+
+    /// What a connection closed for the idle limit says.
+    pub fn idle_message(&self, peer: SocketAddr) -> String {
+        format!(
+            "{plane} endpoint closed a connection from {peer}: after its last request it sent \
+             no other one, or did not take its answer, within {limit:?}, and it was holding one \
+             of the `{setting}` slots. The slot is free again; other connections are \
+             unaffected. vtopctl and the nodes close a connection after each answer: if this \
+             repeats, find what at {peer} keeps connections open. \
+             vtop_listener_connections_refused_total{{plane=\"{label}\",reason=\"idle_timeout\"}} \
+             counts every one",
+            plane = self.plane,
+            limit = self.idle_limit,
+            setting = self.setting,
+            label = self.label,
+        )
+    }
+
+    /// Connections closed for the idle limit.
+    pub fn idle_timeouts_total(&self) -> u64 {
+        self.idle_timeouts.load(Ordering::Relaxed)
     }
 
     /// The metadata peer plane's limit.
@@ -203,10 +262,11 @@ impl ConnectionLimit {
 #[cfg(test)]
 pub(crate) mod probe {
     use super::ConnectionLimit;
+    use crate::transport::wire::{read_frame, write_frame, VtpmFrame};
     use std::net::SocketAddr;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
-    use tokio::net::TcpStream;
+    use tokio::net::{TcpListener, TcpSocket, TcpStream};
 
     /// Wait (bounded) until `done` holds.
     pub async fn eventually(what: &str, done: impl Fn() -> bool) {
@@ -250,6 +310,58 @@ pub(crate) mod probe {
         })
         .await;
         assert_eq!(limit.refused_total(), 0, "nothing was refused for the cap");
+    }
+
+    /// A cap of one and a short idle limit: a connection that sends `request`,
+    /// takes its answer and then nothing more is closed and counted, and its
+    /// slot is free.
+    pub async fn an_idle_connection_loses_its_slot(
+        addr: SocketAddr,
+        limit: &ConnectionLimit,
+        request: &VtpmFrame,
+    ) {
+        let mut idle = TcpStream::connect(addr).await.unwrap();
+        write_frame(&mut idle, request).await.unwrap();
+        read_frame(&mut idle).await.unwrap();
+        // A second request in time is served on the same connection.
+        write_frame(&mut idle, request).await.unwrap();
+        read_frame(&mut idle).await.unwrap();
+        assert_eq!(limit.open(), 1);
+        assert!(
+            closed_by_server(&mut idle).await,
+            "the idle connection was not closed"
+        );
+        assert_eq!(limit.idle_timeouts_total(), 1);
+        assert_eq!(limit.handshake_timeouts_total(), 0);
+        eventually("the slot is freed", || limit.open() == 0).await;
+    }
+
+    /// A listener whose connections have a small send buffer, so that answers
+    /// nobody reads soon fill it.
+    pub fn small_buffer_listener() -> TcpListener {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(4096).unwrap();
+        socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+        socket.listen(16).unwrap()
+    }
+
+    /// A cap of one, a short idle limit and [`small_buffer_listener`]: a client
+    /// that goes on sending `request` and reads no answer is closed and
+    /// counted, and its slot is free.
+    pub async fn a_client_that_takes_no_answer_loses_its_slot(
+        addr: SocketAddr,
+        limit: &ConnectionLimit,
+        request: &VtpmFrame,
+    ) {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(4096).unwrap();
+        let mut client = socket.connect(addr).await.unwrap();
+        let asking = async { while write_frame(&mut client, request).await.is_ok() {} };
+        tokio::time::timeout(Duration::from_secs(30), asking)
+            .await
+            .expect("the connection was not closed");
+        assert_eq!(limit.idle_timeouts_total(), 1);
+        eventually("the slot is freed", || limit.open() == 0).await;
     }
 
     /// The cap of one, end to end: the first connection is served and held,
@@ -310,6 +422,25 @@ mod tests {
             "`max_replica_connections`",
             "open connections are unaffected",
             "vtop_listener_connections_refused_total{plane=\"replica\",reason=\"capacity\"}",
+        ] {
+            assert!(
+                message.contains(needed),
+                "{needed:?} missing from {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_idle_connection_is_counted_and_named() {
+        let limit = ConnectionLimit::meta_admin(3).with_idle_limit(Duration::from_secs(7));
+        limit.idle_expired(peer());
+        assert_eq!(limit.idle_timeouts_total(), 1);
+        let message = limit.idle_message(peer());
+        for needed in [
+            "admin endpoint closed a connection from 192.0.2.7:4100",
+            "within 7s",
+            "`max_admin_connections`",
+            "vtop_listener_connections_refused_total{plane=\"meta_admin\",reason=\"idle_timeout\"}",
         ] {
             assert!(
                 message.contains(needed),
