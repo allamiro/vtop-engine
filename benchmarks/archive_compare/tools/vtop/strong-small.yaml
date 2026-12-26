@@ -1,0 +1,82 @@
+# VTOP, profile `strong-small` (non-default, labelled), for the archive comparison's `store-outage` cell (#746).
+# The same configuration as `strong` except for two settings, both checked by a test:
+#
+# - `batching.max_records: 1000`, not unbounded: an object is 1,000 records (about 1 MiB of 1 KiB records). A range is
+#   lost by the fault this cell looks for (#1175) only when two batches of one partition fail in one outage, one after
+#   the other. With `strong`'s 32 MiB objects a partition rarely has two on their way: one stop of 60 s at the default
+#   batching reached that in one run of four, five stops of 20 s with 1,000 records a batch in 24 of 24.
+# - `batching.idle_poll_interval_ms: 100`, not 2000: it is also the first wait after a failed batch, so a batch is
+#   tried several times in one outage.
+#
+# Commit rule, verification, compression and concurrency are `strong`'s. No drain or live figure is taken with it.
+#
+# Every setting names the page it comes from: docs/configure/reference.md (the
+# reference for every config.yaml key), docs/install/kafka.md and examples/config.yaml
+# at the commit under test.
+#
+# telemetry: VTOP has no usage reporting; OpenTelemetry export runs only when an
+# OTEL_EXPORTER_OTLP_*ENDPOINT is set, and the compose file sets
+# OTEL_SDK_DISABLED=true (crates/vtop-observe/src/otel/settings.rs).
+#
+# commit rule: the Kafka offset is committed only after the batch is VERIFIED
+# (docs/install/kafka.md, `enable_auto_commit` must be false).
+
+engine:
+  name: archive-bench
+  tenant: bench
+  # docs/configure/reference.md "engine.state_store": SQLite on the tool's own data volume,
+  # the same volume class as every other tool's state.
+  state_store: "sqlite:///data/state/vtop-state.db"
+  work_dir: /data/work
+  work_retention_seconds: 86400
+  work_max_bytes: 10737418240
+  log_level: INFO
+
+batching:
+  # The deviations from `strong` stated in the header; bytes and age are `strong`'s (#744 rule 15).
+  # docs/configure/reference.md "batching.max_records", "batching.idle_poll_interval_ms".
+  max_records: 1000
+  idle_poll_interval_ms: 100
+  max_bytes: 33554432
+  max_batch_age_seconds: 60
+  # The shipped default (examples/config.yaml "max_concurrent_batches").
+  max_concurrent_batches: 8
+
+compression:
+  # #744 rule 15: gzip at the tool's documented default level (examples/config.yaml
+  # "compression": the code default is gzip level 6).
+  type: gzip
+  level: 6
+
+sources:
+  kafka:
+    # docs/configure/reference.md "sources.kafka": one topic, a group of its own, from the start.
+    enabled: true
+    bootstrap_servers:
+      - kafka:9092
+    consumer_group: vtop-bench
+    topic_include_regex: "^bench$"
+    auto_offset_reset: earliest
+    # Must be false: offsets commit only after VERIFIED (the commit rule).
+    enable_auto_commit: false
+
+upload:
+  # docs/configure/reference.md "upload": the native S3 backend against the lab MinIO.
+  # In crash and fault cells `minio` resolves to the S3 tap, which forwards to the store.
+  backend: s3_native
+  bucket: bench
+  prefix: "vtop/"
+  endpoint_url: http://minio:9000
+  region: us-east-1
+  force_path_style: true
+  # The lab store is plaintext (examples/config.yaml "verify_tls": the explicit lab opt-out).
+  verify_tls: false
+  # The lab creates the bucket before any tool starts (the harness's `mc mb`), so the tool need not create it.
+  # See docs/configure/reference.md "upload.create_bucket" (default false). The S3 tap counts object PUTs only,
+  # so a bucket PUT would not move a K1 or K2 trigger either (#748).
+  create_bucket: false
+  # The default: VERIFIED needs a digest derived from stored content.
+  require_strong_verification: true
+
+partitioning:
+  template: "source={source}/format={format}/"

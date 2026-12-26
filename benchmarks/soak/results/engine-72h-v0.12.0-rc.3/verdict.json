@@ -1,0 +1,196 @@
+{
+  "evaluator_version": 2,
+  "profile": "72h",
+  "passed": true,
+  "criteria": [
+    {
+      "id": "run_completed",
+      "title": "the run completed",
+      "passed": true,
+      "observed": "sampled to 259263 s",
+      "expected": "run_end recorded, not aborted, and sampled to at least 259200 s",
+      "detail": ""
+    },
+    {
+      "id": "samples",
+      "title": "the run was sampled throughout",
+      "passed": true,
+      "observed": "resource samples 8616 (of at least 7776), largest gap 60 s; lag samples 4295 (of at least 3888), largest gap 120 s",
+      "expected": "each kind at least 90% of its interval's worth over 259200 s, no gap over 300 s",
+      "detail": ""
+    },
+    {
+      "id": "faults_executed",
+      "title": "every planned fault landed and the engine recovered",
+      "passed": true,
+      "observed": "142 of 142 planned faults (broker_restart 24, clock_step 23, enospc 23, kill9 24, partition 24, store_outage 24)",
+      "expected": "all 142, one every 1800 s",
+      "detail": ""
+    },
+    {
+      "id": "recovery_time",
+      "title": "recovery after each fault is within the timeout",
+      "passed": true,
+      "observed": "slowest 40 s, median 15 s",
+      "expected": "at most 900 s",
+      "detail": ""
+    },
+    {
+      "id": "enospc_recovered",
+      "title": "every disk-full fault was felt by the engine, which committed nothing unverified and left no hole",
+      "passed": true,
+      "observed": "23 of 23 disk-full faults clean",
+      "expected": "each: a write failed with ENOSPC, the engine logged it, writes resumed, no commit beyond a verification, no hole in the audit after it",
+      "detail": ""
+    },
+    {
+      "id": "no_unplanned_exit",
+      "title": "the engine never exits except when a fault stops it",
+      "passed": true,
+      "observed": "0 unplanned exit(s)",
+      "expected": "0",
+      "detail": ""
+    },
+    {
+      "id": "commit_rule",
+      "title": "commits never pass verifications, and no verification failed",
+      "passed": true,
+      "observed": "0 breach(es), 0 verification failure(s), over 8457 scraped samples",
+      "expected": "0 breaches, 0 failures, counters scraped",
+      "detail": ""
+    },
+    {
+      "id": "trend_rss_bytes",
+      "title": "engine resident memory shows no growth trend",
+      "passed": true,
+      "observed": "10.6 MiB over the window (+4.6%) from a level of 230.0 MiB (median per-lifetime peak); 38 of 57 lifetimes compared, 703 pairs",
+      "expected": "growth over the last 80% of the run at most 5% or 32.0 MiB",
+      "detail": ""
+    },
+    {
+      "id": "trend_open_fds",
+      "title": "engine open files shows no growth trend",
+      "passed": true,
+      "observed": "0 over the window (+0.0%) from a level of 44 (median per-lifetime peak); 38 of 57 lifetimes compared, 703 pairs",
+      "expected": "growth over the last 80% of the run at most 5% or 16",
+      "detail": ""
+    },
+    {
+      "id": "trend_ledger_bytes",
+      "title": "ledger size (state database and its log) shows no growth trend",
+      "passed": true,
+      "observed": "195.2 KiB over the window (+3.4%) from a level of 5.6 MiB; fitted across the run, restarts included; 6893 samples, 28299 pairs",
+      "expected": "growth over the last 80% of the run at most 5% or 8.0 MiB",
+      "detail": ""
+    },
+    {
+      "id": "trend_work_dir_bytes",
+      "title": "work directory size shows no growth trend",
+      "passed": true,
+      "observed": "0 B over the window (+0.0%) from a level of 4.0 KiB; fitted across the run, restarts included; 5696 samples, 28309 pairs",
+      "expected": "growth over the last 80% of the run at most 10% or 128.0 MiB",
+      "detail": ""
+    },
+    {
+      "id": "trend_batch_seconds",
+      "title": "mean batch duration shows no growth trend",
+      "passed": true,
+      "observed": "-0.0 s over the window (-0.4%) from a level of 0.4 s; fitted across the run, restarts included; 5685 samples, 28308 pairs",
+      "expected": "growth over the last 80% of the run at most 25% or 0.5 s",
+      "detail": ""
+    },
+    {
+      "id": "trend_lag_seconds",
+      "title": "archive lag shows no growth trend",
+      "passed": true,
+      "observed": "0.1 s over the window (+0.9%) from a level of 15.9 s; fitted across the run, restarts included; 2810 samples, 28336 pairs",
+      "expected": "growth over the last 80% of the run at most 10% or 10.0 s",
+      "detail": ""
+    },
+    {
+      "id": "lag_steady",
+      "title": "archive lag stays bounded between faults",
+      "passed": true,
+      "observed": "p95 27.2 s, maximum 30.8 s over 3517 samples",
+      "expected": "p95 at most 180 s",
+      "detail": ""
+    },
+    {
+      "id": "rate",
+      "title": "the stated rate was produced",
+      "passed": true,
+      "observed": "1000 records/s (259079556 records in 259080 s)",
+      "expected": "at least 90% of 1000 records/s while the load ran",
+      "detail": ""
+    },
+    {
+      "id": "ledger_prune",
+      "title": "prune-ledger ran on its schedule and succeeded",
+      "passed": true,
+      "observed": "71 succeeded, 0 failed, 49586 ledger rows deleted",
+      "expected": "at least 65 runs, none failed, and the last one drained what was eligible (its final pass deleted fewer rows than its limit)",
+      "detail": ""
+    },
+    {
+      "id": "zero_coverage_holes",
+      "title": "audit-coverage finds no hole, after every fault and at the end",
+      "passed": true,
+      "observed": "143 of 143 audits clean; final clean",
+      "expected": "every audit clean, at least one run, final audit-coverage --check-storage clean",
+      "detail": ""
+    },
+    {
+      "id": "scrub_clean",
+      "title": "scrub is clean: every sampled pass and the final full pass",
+      "passed": true,
+      "observed": "12 of 12 sampled passes clean; final scrub checked 24547 batches, clean",
+      "expected": "all clean; the final pass reads at least 1000 batches",
+      "detail": ""
+    },
+    {
+      "id": "tail_drained",
+      "title": "after the load stopped, the group committed every record",
+      "passed": true,
+      "observed": "3 partition(s) read, each committed to its end",
+      "expected": "committed offset equals the end offset on every partition",
+      "detail": ""
+    },
+    {
+      "id": "clean_shutdown",
+      "title": "the drained engine stops cleanly on SIGTERM",
+      "passed": true,
+      "observed": "exit status 0",
+      "expected": "exit status 0",
+      "detail": ""
+    },
+    {
+      "id": "disk_headroom",
+      "title": "the host never ran short of disk",
+      "passed": true,
+      "observed": "lowest 161.0 GiB free",
+      "expected": "at least 5 GiB free throughout",
+      "detail": ""
+    }
+  ],
+  "inputs": {
+    "samples.jsonl": "fa831afc12b9de052f57ebf2f2615547fdfe814ab22acc90f4202d01dea66abe",
+    "events.jsonl": "a2d2c99b171b85592f3d51ed4eef6be9cb841bb9f9d8fc880a432c6054012ce2",
+    "finals.json": "f9b521a404a6451c22eca42a7d91069a392323b3dcb0cd9320276b945596a54e",
+    "host.json": "b6dff1d3c78aa2111ec1f1529ee305288ea72383cf8d99f763a208040598d213"
+  },
+  "engine": {
+    "source": "release",
+    "tag": "v0.12.0-rc.3",
+    "image": "ghcr.io/allamiro/vtop-engine:0.12.0-rc.3",
+    "digest": "sha256:6e194d483a0ed8b75a30db2fc043c7f55c6679704a035f296e0083eca486ee1a",
+    "pinned": "ghcr.io/allamiro/vtop-engine@sha256:6e194d483a0ed8b75a30db2fc043c7f55c6679704a035f296e0083eca486ee1a",
+    "version_label": "v0.12.0-rc.3",
+    "binary_version": "vtopctl 0.12.0-rc.3",
+    "revision": "fc3543d7bf44a367f68cde70dd3949fc41a9d64f",
+    "signature": "verified: https://github.com/allamiro/vtop-engine/.github/workflows/release.yml@refs/tags/v0.12.0-rc.3"
+  },
+  "harness": {
+    "commit": "fc3543d7bf44a367f68cde70dd3949fc41a9d64f",
+    "dirty": false
+  }
+}

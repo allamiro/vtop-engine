@@ -23,7 +23,12 @@ and the rotation cells as runs of their own) is drawn from all of them. Each
 chart takes its rows from every run that measured one of its cells, names each
 of those runs as a source, and refuses (exit 2) two runs that both measured
 the same cell, since their repetitions are not one sample. One run committed
-under two directories (the same run id) is one run, drawn once.
+under two directories (the same run id) is one run, drawn once. A run that a
+newer one supersedes (`regenerate.py`) is not drawn.
+
+A chart holds one profile per product, the first the kind lists. A run whose
+plan puts another one first (VTOP `verify-readback`) is not drawn here: the page
+names it, with that reason and the link to its own page.
 
 It works with nothing measured, with some kinds measured and with all of them:
 a kind with no committed run is "not measured yet" in every one of its cells,
@@ -52,7 +57,7 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from compare_common import registry, schema  # noqa: E402
+from compare_common import corrections, registry, schema  # noqa: E402
 from compare_common import report as creport  # noqa: E402
 from kafka_compare import reply_note  # noqa: E402
 
@@ -87,14 +92,20 @@ USE_CASES: tuple[UseCase, ...] = (
     UseCase(
         "a", "Kafka topic to object storage",
         "How fast, and at what cost in CPU and store requests, does each tool move one pre-loaded Kafka topic into "
-        "the same bucket? Each tool's \"committed\" means something different, so only the work done is compared.",
+        "the same bucket, and how soon does a new record arrive there? Each tool's \"committed\" means something "
+        "different, so it is shown beside the time to the store, never as one figure.",
         (SummaryChart("summary-a-throughput", "(a) Drain throughput",
                       "Records and bytes of the source that are in the store when the backlog is drained.",
                       "archive", ("records", "mib")),
          SummaryChart("summary-a-cost", "(a) CPU and store requests per GiB archived",
                       "CPU-seconds from the tool container's cgroup counters; PUT and GET from the store's own "
-                      "request counters. VTOP reads objects back by design.",
-                      "archive", ("cpu", "put", "get")))),
+                      "request counters. VTOP reads objects back by design. PUT per GiB is not on an equal footing: "
+                      "each tool closes an object at 32 MiB, and each counts other bytes (the drain's page has them).",
+                      "archive", ("cpu", "put", "get")),
+         SummaryChart("summary-a-latency", "(a) Time until a record is in the store",
+                      "A producer at half the slowest tool's median drain rate; p99 per record, two clocks: visible "
+                      "in the store, and committed at the source.",
+                      "archive", ("visible", "committed")))),
     UseCase(
         "b", "Files and a syslog spool to object storage",
         "How fast, and at what cost, does each tool drain a backlog of rotated, seeded RFC 5424 files into the "
@@ -134,8 +145,8 @@ USE_CASES: tuple[UseCase, ...] = (
         "speed: a tool that never reads back cannot notice a read-path corruption, and no ranking of speed is "
         "drawn from it.",
         (SummaryChart("summary-e-fault", "(e) A corrupted read-back",
-                      "The tap flips one bit in one read-back in ten. Corrupt objects the source cursor moved "
-                      "past; zero means every one was noticed first.", "archive", ("past",)),
+                      "The tap flips one bit in one read-back in {fault_one_in}. Corrupt objects the source cursor "
+                      "moved past; zero means every one was noticed first.", "archive", ("past",)),
          SummaryChart("summary-e-readback-cost", "(e) What reading back costs",
                       "GET requests per GiB archived: the extra requests of a tool that reads objects back.",
                       "archive", ("get",)))),
@@ -335,8 +346,10 @@ def source_line(m: Measured, doc_dir: str) -> str:
             f"VTOP `{str(c.get('vtop_commit'))[:12]}`{creport.harness_note(m.env)}.")
 
 
-def chart_spec(chart: SummaryChart, m: Measured) -> creport.Chart:
-    return creport.Chart(chart.name, chart.title, chart.subtitle,
+def chart_spec(chart: SummaryChart, m: Measured, parts: Sequence[Measured]) -> creport.Chart:
+    """The chart to draw from `m`; its subtitle takes the numbers the plans of the runs behind it (`parts`) say."""
+    return creport.Chart(chart.name, chart.title,
+                         creport.fill_params(chart.subtitle, [part.env["plan"] for part in parts]),
                          tuple(metric_of(m.spec, metric_id) for metric_id in chart.metrics))
 
 
@@ -394,6 +407,11 @@ def distinct_runs(kind: str, loaded: Sequence[Measured]) -> list[Measured]:
     return out
 
 
+def other_profiles(m: Measured) -> list[tuple[str, str]]:
+    """(system, primary profile) where the run's is not the first the kind lists for the system."""
+    return [(s, m.profiles[s]) for s in m.systems if m.profiles[s] != m.spec.kind.profiles[s][0]]
+
+
 def kind_page(kind: str, run_dir: str | None = None) -> str:
     """The page that holds a run's full report, relative to the summary: the kind's default page, or the page the
     run's `report.json` names (a split plan's runs each write their own, see run_outputs.py)."""
@@ -429,8 +447,11 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
     img_dir = img_dir or os.path.join(repo, IMG_REL)
     doc_dir = os.path.dirname(doc_path)
     dirs = {kind: [runs[kind]] if isinstance(runs[kind], str) else list(runs[kind]) for kind in runs}
-    measured = {kind: distinct_runs(kind, [load(kind, run_dir, reg) for run_dir in dirs[kind]])
-                for kind in KIND_ORDER if dirs.get(kind)}
+    committed = {kind: distinct_runs(kind, [load(kind, run_dir, reg) for run_dir in dirs[kind]])
+                 for kind in KIND_ORDER if dirs.get(kind)}
+    aside = [m for kind_runs in committed.values() for m in kind_runs if other_profiles(m)]
+    measured = {kind: drawn for kind, kind_runs in committed.items()
+                if (drawn := [m for m in kind_runs if not other_profiles(m)])}
     sources = {chart.name: chart_runs(chart, measured[chart.kind])
                for case in USE_CASES for chart in case.charts if chart.kind in measured}
     drawn_from = {chart.name: combine(chart, sources[chart.name])
@@ -449,18 +470,20 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
         for chart in case.charts:
             m = drawn_from.get(chart.name)
             if m is None:
-                parts += [f"### {chart.title}", "", chart.subtitle, "",
+                parts += [f"### {chart.title}", "", creport.fill_params(chart.subtitle, []), "",
                           f"{NOT_MEASURED.capitalize()}: no committed `{chart.kind}` run yet. Every cell below is "
                           "empty until one is committed; nothing is drawn and no number is implied.", "",
                           unmeasured_table(chart.kind, chart.metrics, reg), ""]
                 continue
-            drawn = chart_spec(chart, m)
+            drawn = chart_spec(chart, m, sources[chart.name])
             written += creport.draw_chart(plt, drawn, m.rows, m.spec.kind, m.systems, m.profiles, m.names,
                                           m.spec.group_label, m.footer, img_dir)
             image = os.path.relpath(os.path.join(img_dir, f"{chart.name}.png"), doc_dir)
-            parts += [f"### {chart.title}", "", chart.subtitle, "", f"![{chart.title}]({image})", ""]
+            parts += [f"### {chart.title}", "", drawn.subtitle, "", f"![{chart.title}]({image})", ""]
             for part in sources[chart.name]:
                 parts += [source_line(part, doc_dir), ""]
+                if corrections.note(part.env["run_id"]):
+                    parts += [corrections.note(part.env["run_id"]), ""]
             for metric in drawn.metrics:
                 parts += [metric_table(m, metric), ""]
             scores = creport.scoreboard(m.rows, m.spec.kind, list(drawn.metrics), m.systems, m.profiles,
@@ -493,6 +516,7 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
         "",
         _status_table(measured, doc_dir, reg),
         "",
+        *_aside_lines(aside),
         "## Where VTOP is behind, level and ahead",
         "",
         *_standing_section(scores_by_case, measured),
@@ -546,6 +570,16 @@ def _status_table(measured: Mapping[str, Sequence[Measured]], doc_dir: str, reg:
                          str(m.env["plan"].get("name")), m.env["started_at"][:10],
                          f"[full report]({kind_page(kind, m.run_dir)})"])
     return link_table(["comparison", "use cases", "run", "host class", "plan", "date", "page"], body)
+
+
+def _aside_lines(aside: Sequence[Measured]) -> list[str]:
+    if not aside:
+        return []
+    lines = ["Committed and not drawn on this page, because a chart here holds one profile per product:", ""]
+    for m in aside:
+        ran = ", ".join(f"{m.names[s]} in `{profile}`" for s, profile in other_profiles(m))
+        lines.append(f"- `{m.env['run_id']}` ran {ran}: [full report]({kind_page(m.name, m.run_dir)}).")
+    return [*lines, ""]
 
 
 def _standing_section(scores_by_case: Mapping[str, Mapping[str, list[creport.Score]]],
@@ -613,13 +647,16 @@ def _run_limits(measured: Mapping[str, Sequence[Measured]]) -> list[str]:
 
 
 def committed_runs_by_kind(repo: str = REPO) -> dict[str, list[str]]:
-    """{kind: its committed runs, sorted}: a plan split over several runs is drawn from all of them (each run
+    """{kind: its current committed runs, sorted}: a plan split over several runs is drawn from all of them (each run
     writes its own page, see run_outputs.py)."""
     from compare_common import regenerate
 
     out = {}
     for kind in KIND_ORDER:
-        found = regenerate.committed_runs(kind, repo)
+        try:
+            found = regenerate.current_runs(kind, repo)
+        except regenerate.kr.Refused as exc:
+            raise schema.RunRefused(str(exc)) from exc
         if found:
             out[kind] = list(found)
     return out

@@ -43,6 +43,9 @@ STATUSES = ("ok", "failed", "refused")
 METRIC_CLASSES = ("correctness", "performance")
 RUN_CONSTANT = ("run_id", "env_fingerprint", "vtop_commit", "host_class")
 BASE_KEY = ("system", "profile", "cell", "repetition")
+# Columns that came after results were published. A table without them is still read, with "" for each: never written to
+# again. A new column goes here, or into its kind's `added_columns`.
+ADDED = ("vtop_release", "evidence_sha256")
 BOOKKEEPING = ("system_version", "image_digest", "config_sha256", "metric_class", "status", "note", "started_at",
                "wall_seconds")
 
@@ -69,6 +72,10 @@ class Kind(NamedTuple):
     # the CSV with its observed counts; a report leaves it out of comparative totals and says so.
     unusable: Callable[[dict[str, str]], str | None] | None = None
     rotate_systems: bool = False
+    # Systems that are not products: each is built to fail a cell, to show that the cell sees the failure. They are in
+    # `profiles` so that a run and its check know them; no run that holds one is loaded for a chart (`load_run`).
+    controls: tuple[str, ...] = ()
+    added_columns: tuple[str, ...] = ()  # metric columns that this kind's published tables may lack (`ADDED`)
 
     @property
     def key(self) -> tuple[str, ...]:
@@ -76,13 +83,26 @@ class Kind(NamedTuple):
 
     @property
     def columns(self) -> tuple[str, ...]:
-        return RUN_CONSTANT + self.key + BOOKKEEPING + self.metric_columns
+        return RUN_CONSTANT + self.key + BOOKKEEPING + self.metric_columns + self.added_columns + ADDED
+
+    def reads(self, header: Sequence[str]) -> bool:
+        """Whether a table with this header is the kind's: its columns in order, or without some of the added ones."""
+        lacks = set(self.columns) - set(header)
+        return lacks <= {*ADDED, *self.added_columns} and tuple(header) == tuple(
+            column for column in self.columns if column not in lacks)
 
 
 def fingerprint(comparable: dict[str, Any]) -> str:
     """The hash that ties every row to one environment (rule 9)."""
     text = json.dumps(comparable, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def recorded_config(configs: dict[str, Any], system: str, profile: str, cell: str) -> dict[str, Any]:
+    """The configuration a run recorded for a row: the profile's file for this cell when it has one (its record's
+    `cells`), else the profile's own. Empty when none is recorded."""
+    recorded = (configs.get(system) or {}).get(profile) or {}
+    return (recorded.get("cells") or {}).get(cell) or recorded
 
 
 def sha256_text(text: str) -> str:
@@ -126,13 +146,14 @@ def read_rows(path: str, kind: Kind) -> list[dict[str, str]]:
         raise RunRefused(f"{path} is missing")
     with open(path, newline="", encoding="utf-8") as handle:
         reader = csv.DictReader(handle)
-        if tuple(reader.fieldnames or ()) != kind.columns:
+        if not kind.reads(reader.fieldnames or ()):
             raise RunRefused(f"{path}: the header is not the {kind.name} kind's columns")
+        older = dict.fromkeys((column for column in kind.columns if column not in reader.fieldnames), "")
         rows = []
         for number, row in enumerate(reader, 2):
             if None in row or any(value is None for value in row.values()):
                 raise RunRefused(f"{path}:{number}: the row has the wrong number of fields (truncated?)")
-            rows.append(row)
+            rows.append({**row, **older})
     return rows
 
 
@@ -165,6 +186,7 @@ def check_rows(rows: Sequence[dict[str, str]], kind: Kind, env: dict[str, Any],
         "env_fingerprint": fingerprint(comparable),
         "vtop_commit": comparable.get("vtop_commit"),
         "host_class": comparable.get("host_class"),
+        "vtop_release": comparable.get("vtop_release", ""),
     }
     configs = env.get("configs") or {}
     for number, row in enumerate(rows, 2):
@@ -187,25 +209,28 @@ def check_rows(rows: Sequence[dict[str, str]], kind: Kind, env: dict[str, Any],
             problems.append(f"{where}: status {row['status']!r} is not one of {STATUSES}")
         elif row["status"] != "ok" and not row["note"].strip():
             problems.append(f"{where}: a {row['status']} row must say why in `note`")
+        if env.get("stored_records") and row["status"] == "ok" and not row["evidence_sha256"]:
+            problems.append(f"{where}: an ok row without the evidence it was counted from (evidence_sha256)")
         if row["host_class"] == "hosted" and row["metric_class"] == "performance":
             problems.append(f"{where}: a performance row from a hosted runner; only correctness metrics are valid "
                             "there (#744 section 4.4)")
-        try:
-            reg.require_chartable(registry, system)
-        except reg.RegistryError as exc:
-            problems.append(f"{where}: {exc}")
+        if system not in kind.controls:
+            try:
+                reg.require_chartable(registry, system)
+            except reg.RegistryError as exc:
+                problems.append(f"{where}: {exc}")
         if kind.forbidden:
             reason = kind.forbidden(system, profile, cell)
             if reason:
                 problems.append(f"{where}: {reason}")
-        recorded = (configs.get(system) or {}).get(profile)
+        recorded = recorded_config(configs, system, profile, cell)
         if row["status"] != "refused" or row["config_sha256"]:
             if not recorded:
                 problems.append(f"{where}: environment.json records no configuration for {system} {profile}")
             elif row["config_sha256"] != recorded.get("sha256") or sha256_text(recorded.get("text", "")) != \
                     recorded.get("sha256"):
                 problems.append(f"{where}: config_sha256 {row['config_sha256'][:12]}... is not the hash of the "
-                                f"configuration the run recorded for {system} {profile}")
+                                f"configuration the run recorded for {system} {profile} in {cell}")
         if kind.check_row:
             problems.extend(f"{where}: {problem}" for problem in kind.check_row(row))
     return problems
@@ -239,6 +264,9 @@ def load_run(run_dir: str, kind: Kind, *, require_complete: bool = True,
         raise RunRefused(f"{run_dir}: a --private run is never charted")
     rows = read_rows(os.path.join(run_dir, f"{kind.name}.csv"), kind)
     problems = check_rows(rows, kind, env, registry)
+    controls = sorted({row["system"] for row in rows} & set(kind.controls))
+    if controls:
+        problems.append(f"it holds rows of {', '.join(controls)}, built to fail: a proof of a cell, never charted")
     plan = env.get("plan")
     if not isinstance(plan, dict):
         raise RunRefused(f"{run_dir}: environment.json records no plan")

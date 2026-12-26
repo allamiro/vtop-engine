@@ -1,0 +1,24 @@
+{
+ "cpu": "Intel(R) Xeon(R) 6975P-C",
+ "cpus": 4,
+ "kernel": "7.0.0-1018-aws",
+ "counted_calls": [
+  "openat",
+  "statx",
+  "newfstatat",
+  "read",
+  "pread64",
+  "getdents64",
+  "fsync",
+  "fdatasync"
+ ],
+ "open_files": 1048576,
+ "order": [
+  "v0.12.5",
+  "v0.12.7",
+  "v0.12.7",
+  "v0.12.5",
+  "v0.12.5",
+  "v0.12.7"
+ ]
+}

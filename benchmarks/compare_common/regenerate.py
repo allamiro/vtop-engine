@@ -14,12 +14,19 @@ output under a kind's image directory, or a page carrying the generated mark,
 that no run writes is refused as stale; and a PNG whose pixels did not change
 keeps its committed bytes.
 
+A run whose `report.json` says `"supersedes": "<run-id>"` replaces that earlier
+run of its kind, under the Kafka comparison's rules and one more: it must have
+measured everything the earlier run did (every system, profile, cell and
+variant), or a result would leave the pages unnoticed. The superseded run stays
+committed and is checked against HEAD, but neither its page nor the summary is
+drawn from it.
+
 A kind with no committed run yet (the measured runs need the maintainer's
 hardware) is reported and skipped, and its output directory must then hold
 nothing: output with no run behind it is stale.
 
 The cross-product summary (`summary.py`, docs/benchmarks/comparison-summary.md
-and its charts) is written last, from the same committed runs (every run of a
+and its charts) is written last, from the same current runs (every one of a
 kind, so a plan split over several runs is drawn whole), and is checked
 like any kind's output. Unlike a kind's page it exists with no run at all (every
 cell "not measured yet"), so a missing or hand-edited page is drift.
@@ -62,6 +69,33 @@ def committed_runs(kind: str, repo: str = REPO) -> list[str]:
         if len(parts) > 1:
             runs.add(os.path.join(repo, prefix, parts[0]))
     return sorted(runs)
+
+
+def measured(kind: str, run_dir: str) -> set[tuple[str, ...]]:
+    """What a run has rows for: (system, profile, cell, the kind's variant columns)."""
+    spec = report_spec(kind).kind
+    try:
+        rows = schema.read_rows(os.path.join(run_dir, f"{spec.name}.csv"), spec)
+    except schema.RunRefused as exc:
+        raise kr.Refused(str(exc)) from exc
+    return {tuple(row[column] for column in ("system", "profile", "cell", *spec.variant_columns)) for row in rows}
+
+
+def current_runs(kind: str, repo: str = REPO) -> list[str]:
+    """The committed runs of a kind that no other one supersedes. Refused for a `supersedes` the Kafka comparison
+    would refuse, and for one by a run that did not measure everything the earlier run did."""
+    runs = committed_runs(kind, repo)
+    results = f"benchmarks/{kind}_compare/results"
+    names = kr.superseded(runs, repo, results=results, images=f"{OUTPUT}/{report_spec(kind).img_dir}",
+                          allow_latency_run=False)
+    by_id = {os.path.basename(run): run for run in runs}
+    for run_id, earlier in names.items():
+        lost = sorted(measured(kind, by_id[earlier]) - measured(kind, by_id[run_id]))
+        if lost:
+            raise kr.Refused(f"{results}/{run_id} supersedes {earlier!r} but did not measure all of it, so these "
+                             "results would no longer be drawn: " + "; ".join(" ".join(filter(None, part))
+                                                                               for part in lost))
+    return [run for run in runs if os.path.basename(run) not in set(names.values())]
 
 
 def report_spec(kind: str):
@@ -116,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
             kr.check_font()
         for runs in all_runs.values():
             kr.check_runs_unchanged(runs)
+        # A superseded run's data is checked like any other's, and nothing is drawn from it.
+        all_runs = {kind: current_runs(kind) for kind in all_runs}
         owner: dict[str, str] = {}
         clashes = []
         for kind, runs in all_runs.items():

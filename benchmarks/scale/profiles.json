@@ -33,6 +33,47 @@
         {"files": 16, "file_bytes": 16777216},
         {"files": 16, "file_bytes": 268435456}
       ]
+    },
+    "hosted-files": {
+      "_comment": "The files profile's first three points with limits that fit a GitHub-hosted job (scale-hosted.yml): if every step of every point ran to its limit, the profile would still end inside the job's 6 hours, so a slow run is a failed row and not a lost job. The archive's limit needs 22 files a second at 100,000 files.",
+      "files_per_dir": 1000,
+      "archive_timeout_seconds": 4500,
+      "step_timeout_seconds": 300,
+      "points": [
+        {"files": 1000, "file_bytes": 4096},
+        {"files": 10000, "file_bytes": 4096},
+        {"files": 100000, "file_bytes": 4096}
+      ]
+    },
+    "hosted-300k": {
+      "_comment": "Whether the archive's peak memory levels off as the backlog grows: 100,000 and 300,000 files. The limit needs 36 files a second at 300,000.",
+      "files_per_dir": 1000,
+      "archive_timeout_seconds": 8400,
+      "step_timeout_seconds": 300,
+      "points": [
+        {"files": 100000, "file_bytes": 4096},
+        {"files": 300000, "file_bytes": 4096}
+      ]
+    },
+    "hosted-million": {
+      "_comment": "The 1,000,000-file point alone, one job's worth. The archive's limit needs 79 files a second; a hosted run on SQLite and localfs did 131, so its 7,661 s have 1.66 times the room, and a run that ends as a timeout still states the peak memory and how many files were committed. The other steps get 1,200 s because of the scrub, which took 581 s in that run: 9 to 11 times what the committed hosted runs took for 300,000 files, not 3.3 times. The scrub on MinIO is not measured at this count: at 100,000 files it took 122 s, so 1,200 s may be too short for it. The limits add up to 28 minutes less than the job's 6 hours, because the harness's own time is in none of them: 23 minutes in that run.",
+      "files_per_dir": 1000,
+      "archive_timeout_seconds": 12700,
+      "step_timeout_seconds": 1200,
+      "points": [
+        {"files": 1000000, "file_bytes": 4096}
+      ]
+    },
+    "hosted-volume": {
+      "_comment": "The volume profile with limits that fit a GitHub-hosted job.",
+      "files_per_dir": 1000,
+      "archive_timeout_seconds": 2400,
+      "step_timeout_seconds": 300,
+      "points": [
+        {"files": 16, "file_bytes": 1048576},
+        {"files": 16, "file_bytes": 16777216},
+        {"files": 16, "file_bytes": 268435456}
+      ]
     }
   }
 }

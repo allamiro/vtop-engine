@@ -8,6 +8,9 @@ Cells (#748 "Cells"):
   to quiescence; lines/s, MiB/s, CPU, RSS, requests per GiB;
 - `live` (performance): the generator at a fixed fraction of the slowest
   tool's drain rate; time from a line's write to its object being visible;
+- `live-check` (correctness): the same load at a small fixed rate on any host,
+  for its counts and for the refusal of a rate the generator cannot write
+  (`compare_common.capacity`); it reports no latency;
 - `crash-K1..K3` (correctness): three `kill -9` per run, at the start of the
   Nth PUT (K1, through the S3 tap), right after the store answered it (K2),
   or at a seeded time (K3);
@@ -36,6 +39,7 @@ from compare_common import schema
 SOURCES = ("file", "syslog-spool")
 ROTATIONS = ("rename", "copytruncate")
 CRASH_CELLS = ("crash-K1", "crash-K2", "crash-K3", "crash-K4-rotation")
+LIVE_CELLS = ("live", "live-check")  # the generator writes beside the tool
 CELLS = {
     "smoke": "correctness",
     "drain": "performance",
@@ -45,6 +49,7 @@ CELLS = {
     "crash-K3": "correctness",
     "crash-K4-rotation": "correctness",
     "down-while-rotating": "correctness",
+    "live-check": "correctness",
 }
 PROFILES = {
     "fluent-bit": ("durable",),
@@ -60,6 +65,7 @@ PERF_COLUMNS = ("window_seconds", "lines_per_sec", "mib_per_sec", "source_bytes"
                 "list_per_gib", "other_per_gib", "objects", "object_size_p50_bytes", "object_size_p99_bytes")
 LIVE_COLUMNS = ("offered_rate", "achieved_rate", "sustained", "visible_p50_ms", "visible_p99_ms")
 CRASH_COLUMNS = ("kills_planned", "kills", "rotations", "seconds_to_first_object_after_restart")
+ADDED_COLUMNS = ("memory_kills", "unnamed_only", "altered_lines")  # not in the tables published before January 2027
 METRIC_COLUMNS = CHECK_COLUMNS + PERF_COLUMNS + LIVE_COLUMNS + CRASH_COLUMNS
 
 # The metric columns an `ok` row of each cell must carry.
@@ -72,6 +78,7 @@ REQUIRED = {
     "crash-K3": CHECK_COLUMNS + ("kills_planned", "kills"),
     "crash-K4-rotation": CHECK_COLUMNS + ("kills_planned", "kills", "rotations"),
     "down-while-rotating": CHECK_COLUMNS + ("rotations",),
+    "live-check": CHECK_COLUMNS + LIVE_COLUMNS[:3],
 }
 
 
@@ -88,11 +95,13 @@ def check_row(row: dict[str, str]) -> list[str]:
         problems.append(f"an ok {row['cell']} row lacks {', '.join(missing)}")
         return problems
     if row["cell"] == "smoke":
-        bad = {c: row[c] for c in ("gaps", "duplicates", "torn_objects", "unexpected") if row[c] not in ("0", "0.0")}
+        bad = {c: row[c] for c in ("gaps", "duplicates", "torn_objects", "unexpected", "unnamed_only",
+                                     "altered_lines")
+               if row.get(c, "") not in ("", "0", "0.0")}
         if bad:
             problems.append(f"a smoke row with {bad} is not ok: a smoke where a line is not present exactly once "
                             "refuses the tool")
-    if row["cell"] == "live" and row.get("sustained") not in ("true", "false"):
+    if row["cell"] in LIVE_CELLS and row.get("sustained") not in ("true", "false"):
         problems.append(f"sustained is {row.get('sustained')!r}, not true or false")
     if row["cell"] in CRASH_CELLS and int(float(row["kills"])) < 1:
         problems.append("a crash row with no kill")
@@ -119,6 +128,7 @@ KIND = schema.Kind(
     use_cases=("b", "d"),
     variant_columns=("source", "rotation"),
     metric_columns=METRIC_COLUMNS,
+    added_columns=ADDED_COLUMNS,
     cells=CELLS,
     profiles=PROFILES,
     forbidden=None,

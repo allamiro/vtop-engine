@@ -1,0 +1,19 @@
+point,files,file_bytes,step,outcome,wall_seconds,peak_rss_bytes,user_cpu_seconds,sys_cpu_seconds,exit_code,timeout_seconds,detail
+0,1000,4096,discover,ok,0.024,29679616,0.006,0.015,0,300,1000 of 1000 sources discovered
+0,1000,4096,archive,ok,6.019,67944448,3.008,3.062,0,4500,"all 1000 files committed to their end (poll every 0.1 s); stopped 0.0 s after SIGTERM, exit 0"
+0,1000,4096,idle_pass,ok,0.165,33345536,0.093,0.153,0,300,nothing new to archive
+0,1000,4096,audit_coverage,ok,0.052,33398784,0.031,0.024,0,300,"1000 ledger rows, 1000 of 1000 source units"
+0,1000,4096,audit_coverage_storage,ok,0.704,35995648,0.413,0.132,0,300,"1000 ledger rows, 1000 of 1000 source units; every object and manifest present"
+0,1000,4096,scrub,ok,0.928,34877440,0.479,0.179,0,300,scrubbed 1000 of 1000 committed batches
+1,10000,4096,discover,ok,0.081,33345536,0.022,0.051,0,300,10000 of 10000 sources discovered
+1,10000,4096,archive,ok,52.212,226033664,33.020,30.338,0,4500,"all 10000 files committed to their end (poll every 0.1 s); stopped 0.2 s after SIGTERM, exit 0"
+1,10000,4096,idle_pass,ok,1.435,87453696,1.020,1.556,0,300,nothing new to archive
+1,10000,4096,audit_coverage,ok,0.330,110403584,0.177,0.191,0,300,"10000 ledger rows, 10000 of 10000 source units"
+1,10000,4096,audit_coverage_storage,ok,5.668,113967104,3.941,1.086,0,300,"10000 ledger rows, 10000 of 10000 source units; every object and manifest present"
+1,10000,4096,scrub,ok,8.895,102359040,4.891,1.579,0,300,scrubbed 10000 of 10000 committed batches
+2,100000,4096,discover,ok,0.617,92524544,0.205,0.405,0,300,100000 of 100000 sources discovered
+2,100000,4096,archive,ok,541.628,1659969536,329.301,313.413,0,4500,"all 100000 files committed to their end (poll every 1 s); stopped 2.7 s after SIGTERM, exit 0"
+2,100000,4096,idle_pass,ok,14.752,586067968,10.380,16.007,0,300,nothing new to archive
+2,100000,4096,audit_coverage,ok,3.886,877518848,2.416,1.869,0,300,"100000 ledger rows, 100000 of 100000 source units"
+2,100000,4096,audit_coverage_storage,ok,84.368,894504960,43.228,13.776,0,300,"100000 ledger rows, 100000 of 100000 source units; every object and manifest present"
+2,100000,4096,scrub,ok,122.329,797495296,56.194,18.107,0,300,scrubbed 100000 of 100000 committed batches

@@ -8,7 +8,8 @@
     python3 benchmarks/scale/run.py --check benchmarks/scale/results/<run-id>          # is the run complete?
 
 Each point is a fresh work directory: `files` source files of `file_bytes` each (128-byte lines, so a size
-fixes the line count), `files_per_dir` to a directory, a new SQLite ledger and a new `localfs` store. The
+fixes the line count), `files_per_dir` to a directory, a new SQLite ledger and a new `localfs` store, or with
+`--ledger postgres` a new PostgreSQL database and with `--store s3` a new bucket (`backends.py`). The
 harness drives the released or built `vtopctl` (`--vtopctl`, else `VTOPCTL_BIN`, else
 `target/release/vtopctl`; it never builds one) and never imports engine code. For each point it measures,
 each as its own process:
@@ -28,25 +29,37 @@ archive the ledger's rows and file sizes and the store's files and bytes are rec
 the localfs backend's checksum sidecars). A step counts as `ok`
 only when it exits 0 and its output shows the step did its whole job: every source discovered, every file
 committed to its end, a pass that found nothing new, every file's source unit audited (and every object
-present), every committed batch scrubbed. Otherwise it is a `failed` row with the reason. A failed archive
-leaves nothing for the later steps to read, so they are `skipped`; any other failed step does not stop the
-point's later steps, which measure independent things. A failed point is kept, and the run still attempts
+present), every committed batch scrubbed; and when its stderr reports no source read that failed, because the
+engine goes on past a file it could not read, exits 0 and, before v0.12.6, can still print `no records
+available`. Otherwise it is a `failed` row with the reason. An archive that did not commit every file leaves
+nothing for the later steps to read, so they are `skipped`; any other failed step does not stop the point's
+later steps, which measure independent things. A failed point is kept, and the run still attempts
 the plan's later points and exits 1 at the end; the page's "tested up to" is the largest point at which a
 step passed, and a larger failed point is named beside it.
 
 The archive's end is found by polling the ledger, so its wall time is late by up to one poll interval and the
-poll's own query time; the interval is 0.1 s at 10,000 files or fewer, growing with the ledger to 10 s at a
-million (`poll_seconds`); each archive row's detail names its interval.
+poll's own query time; the interval is 0.1 s at 10,000 files or fewer (0.5 s with a PostgreSQL ledger), growing
+with the ledger to 10 s at a million (`poll_seconds`); each archive row's detail names its interval.
 
-Refused, exit 2, before any file is written: no executable `vtopctl`, or one whose `--version` fails; an
+The engine may hold a descriptor for every file of a pass, so the harness raises its own soft limit on open
+files, which the engine inherits, to 1,048,576 or as near as the hard limit allows (`set_open_files`), and
+records it. `--open-files N` sets another limit on purpose; one the engine can reach (the largest point's file
+count and 1,024 more, or less) is marked in `environment.json`, and the sizing page never shows such a run.
+
+Refused, exit 2, before any file is written: a limit on open files that cannot be raised above the largest
+point's file count; no executable `vtopctl`, or one whose `--version` fails; an
 unknown profile; a point above 1,000,000 files or 4 GiB a file, or a size that is not a whole number of lines;
 a run directory that already exists (a run is never overwritten); less free space or fewer free inodes than
-the largest point needs (`--dry-run` prints both); and a Python whose SQLite has no JSON functions (the
-completion poll reads the ledger's progress JSON).
+the largest point needs, or with `--keep-work` all of them (`--dry-run` prints both); a PostgreSQL or S3
+server that is not named, or a PostgreSQL server that does not answer; and a Python whose SQLite has no JSON
+functions (the completion poll reads the ledger's progress JSON).
 
 Results: `results/<run-id>/environment.json`, `points.csv`, `steps.csv` (schema in `schema.py`), and
-`logs/` with the tail of a failed step's output. Nothing here commits: a run is committed by hand in a data
-PR, and `report.py` draws docs/operate/sizing.md from committed runs only.
+`logs/`. In it, `point-N-STEP.stderr` is what a step wrote to stderr (the start and the end of it when it is
+long): for diagnosis, not committed (git ignores it). `point-N-STEP.txt` is the tail of a failed step's output and
+is committed with its run: read it, and the failed step's row, for bucket, host and account names first. Nothing
+here commits: a run is committed by hand in a data PR, and `report.py` draws docs/operate/sizing.md from committed
+runs only.
 """
 
 from __future__ import annotations
@@ -59,13 +72,13 @@ import json
 import os
 import platform
 import re
+import select
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from collections.abc import Callable
 from typing import Any, NamedTuple
@@ -77,6 +90,7 @@ if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
 from compare_common import hostmeta  # noqa: E402
+from scale import backends as be  # noqa: E402
 from scale import schema  # noqa: E402
 
 PROFILES = os.path.join(HERE, "profiles.json")
@@ -99,6 +113,14 @@ PARTITION_DIRS_PER_SOURCE = 6
 DIR_BLOCK_BYTES = 4096
 INODE_MARGIN = 10_000
 TAIL_LINES = 40
+# Of a step's stderr, at most this much from its start and as much from its end go into the run directory.
+STDERR_KEPT_BYTES = 256 * 1024
+# What the engine's soft limit on open files is raised to, and what it needs beside one descriptor a file: its
+# ledger, sockets, runtime and the reads in flight.
+OPEN_FILES = 1_048_576
+OPEN_FILES_SPARE = 1_024
+# Below this the engine cannot start; and to setrlimit -1 means unlimited.
+OPEN_FILES_LEAST = 64
 
 
 class Refused(Exception):
@@ -178,19 +200,23 @@ def space_needed(files: int, file_bytes: int, files_per_dir: int) -> tuple[int, 
     return needed_bytes, needed_inodes
 
 
+def plan_space(the_plan: dict[str, Any], keep_work: bool = False) -> tuple[int, int]:
+    """(bytes, inodes) the plan needs at most: its largest point, since points run one at a time and each is
+    removed after, or with `keep_work` all of them together."""
+    each = [space_needed(p["files"], p["file_bytes"], the_plan["files_per_dir"]) for p in the_plan["points"]]
+    total = sum if keep_work else max
+    return total(point[0] for point in each), total(point[1] for point in each)
+
+
 def check_space(
     work_root: str,
     the_plan: dict[str, Any],
     disk_usage: Callable[[str], Any] = shutil.disk_usage,
     statvfs: Callable[[str], Any] = os.statvfs,
+    keep_work: bool = False,
 ) -> dict[str, Any]:
-    """Refuse when the largest point does not fit; points run one at a time and each is removed after."""
-    need_bytes = max(
-        space_needed(p["files"], p["file_bytes"], the_plan["files_per_dir"])[0] for p in the_plan["points"]
-    )
-    need_inodes = max(
-        space_needed(p["files"], p["file_bytes"], the_plan["files_per_dir"])[1] for p in the_plan["points"]
-    )
+    """Refuse when the plan does not fit (`plan_space`)."""
+    need_bytes, need_inodes = plan_space(the_plan, keep_work)
     free = disk_usage(work_root).free
     vfs = statvfs(work_root)
     # A filesystem with no inode table (btrfs, some overlays) reports zero inodes in all: not a limit.
@@ -201,9 +227,10 @@ def check_space(
     if free_inodes is not None and free_inodes < need_inodes:
         problems.append(f"{free_inodes:,} inodes free, {need_inodes:,} needed")
     if problems:
+        what = "every point, kept" if keep_work else "the largest point"
         raise Refused(
-            f"{work_root} is too small for the largest point: {'; '.join(problems)}. Name a larger "
-            f"--work-root, or a smaller profile"
+            f"{work_root} is too small for {what}: {'; '.join(problems)}. Name a larger --work-root, or a "
+            f"smaller profile"
         )
     return {"free_bytes": free, "free_inodes": free_inodes, "needed_bytes": need_bytes, "needed_inodes": need_inodes}
 
@@ -216,6 +243,44 @@ def check_sqlite_json(connect: Callable[..., Any] = sqlite3.connect) -> None:
             f"this Python's SQLite has no JSON functions ({exc}); the completion poll reads the "
             f"ledger's progress JSON. Use a Python built with SQLite 3.38 or later, or with JSON1"
         ) from exc
+
+
+def open_files_needed(the_plan: dict[str, Any]) -> int:
+    return max(p["files"] for p in the_plan["points"]) + OPEN_FILES_SPARE
+
+
+def set_open_files(the_plan: dict[str, Any], wanted: int | None = None, limits: Any = None) -> int:
+    """Set this process's soft limit on open files, which every measured process inherits, and return it.
+
+    A pass can hold one descriptor for each file it reads. Past the limit the engine's opens fail, it logs a line a
+    file and goes on, so a run under a low limit measures passes that read a part of the files. `wanted` is taken as
+    given; without it the limit is OPEN_FILES, or what the hard limit allows, and never less than the largest point
+    needs."""
+    if wanted is not None and wanted < OPEN_FILES_LEAST:
+        raise Refused(f"--open-files {wanted}: at least {OPEN_FILES_LEAST}")
+    if limits is None:
+        import resource as limits
+    _, hard = limits.getrlimit(limits.RLIMIT_NOFILE)
+    most = float("inf") if hard == limits.RLIM_INFINITY else hard
+    need = open_files_needed(the_plan)
+    if wanted is not None:
+        targets = [wanted] if wanted <= most else []
+    else:
+        # The second is for a system whose own ceiling is below an unlimited hard limit (macOS).
+        targets = [t for t in (int(min(OPEN_FILES, most)), need) if need <= t <= most]
+    for target in targets:
+        try:
+            limits.setrlimit(limits.RLIMIT_NOFILE, (target, hard))
+        except (OSError, ValueError):
+            continue
+        return target
+    raise Refused(
+        f"the limit on open files cannot be set to {wanted if wanted is not None else need:,} here (the hard limit is "
+        f"{'unlimited, but the system refuses it' if most == float('inf') else f'{hard:,}'}). The engine may hold a "
+        f"descriptor for every file of a pass, and past the limit it leaves files unread. Raise this shell's limit "
+        f"and start again (on Linux: `sudo prlimit --nofile={OPEN_FILES}:{OPEN_FILES} --pid $$`), name a smaller "
+        f"profile, or measure a low limit on purpose with --open-files N"
+    )
 
 
 def resolve_vtopctl(given: str | None) -> str:
@@ -267,13 +332,16 @@ def source_glob(src: str) -> str:
     return os.path.join(src, "d*", "f*.log")
 
 
-def engine_config(work: str) -> str:
-    """The engine's config.yaml for a point under `work`. JSON strings are YAML strings, so a path is quoted."""
+def engine_config(work: str, ledger: Any = None, store: Any = None) -> str:
+    """The engine's config.yaml for a point under `work`, on a SQLite ledger and a localfs store unless others
+    are given. JSON strings are YAML strings, so a path is quoted."""
     q = json.dumps
+    ledger = ledger or be.SqliteLedger(os.path.join(work, "state.db"))
+    store = store or be.LocalStore(os.path.join(work, "store"))
     return (
         "engine:\n"
         "  name: scale\n"
-        f"  state_store: {q('sqlite://' + os.path.join(work, 'state.db'))}\n"
+        f"  state_store: {ledger.config()}\n"
         f"  work_dir: {q(os.path.join(work, 'engine'))}\n"
         f"  ledger_digest_dir: {q(os.path.join(work, 'digests'))}\n"
         "batching:\n"
@@ -286,9 +354,7 @@ def engine_config(work: str) -> str:
         "    enabled: true\n"
         f"    paths: [{q(source_glob(os.path.join(work, 'src')))}]\n"
         "upload:\n"
-        "  backend: localfs\n"
-        "  bucket: scale\n"
-        f"  local_path: {q(os.path.join(work, 'store'))}\n"
+        f"{store.config()}"
         "partitioning: {}\n"
     )
 
@@ -303,19 +369,12 @@ class Measured(NamedTuple):
     user_cpu_seconds: float
     sys_cpu_seconds: float
     timed_out: bool
+    floor_rss_bytes: int = 0
 
 
 def rss_bytes(ru_maxrss: int, system: str = sys.platform) -> int:
     """`ru_maxrss` is bytes on macOS and KiB on Linux and the BSDs."""
     return ru_maxrss if system == "darwin" else ru_maxrss * 1024
-
-
-def _kill(pid: int, fired: list[bool]) -> None:
-    fired.append(True)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
 
 
 # Removed from every measured process's environment, and recorded in the run's conditions. RUST_LOG would
@@ -331,48 +390,55 @@ def _child_env(environ: dict[str, str] | None = None) -> dict[str, str]:
     return {k: v for k, v in environ.items() if k != "RUST_LOG" and not k.startswith(("VTOP_", "OTEL_"))}
 
 
-def reap(pid: int, timeout: float) -> tuple[int, Any, bool]:
-    """wait4 the child, SIGKILLing it at the deadline: (wait status, rusage, timed out)."""
-    fired: list[bool] = []
-    timer = threading.Timer(timeout, _kill, (pid, fired))
-    timer.daemon = True
-    timer.start()
-    try:
-        _, status, usage = os.wait4(pid, 0)
-    finally:
-        timer.cancel()
-    return status, usage, bool(fired)
+class Command:
+    """A measured command, started by spawn.py so that its peak RSS does not begin at this process's."""
+
+    def __init__(self, argv: list[str], stdout_path: str, stderr_path: str):
+        helper = [sys.executable, "-I", "-S", os.path.join(os.path.dirname(os.path.abspath(__file__)), "spawn.py")]
+        # Unbuffered, so that select() sees every line that has not been read.
+        self._helper = subprocess.Popen(
+            [*helper, stdout_path, stderr_path, *argv], stdout=subprocess.PIPE, bufsize=0, env=_child_env()
+        )
+        self.pid = int(self._line()[0])
+        self.start = time.monotonic()
+
+    def _line(self) -> list[str]:
+        words = self._helper.stdout.readline().split()
+        if not words:
+            raise RuntimeError(f"spawn.py ended before its command did (exit {self._helper.wait()})")
+        return [word.decode() for word in words]
+
+    def ended(self, timeout: float) -> bool:
+        """Whether the command ends within `timeout` seconds."""
+        return bool(select.select([self._helper.stdout], [], [], max(0.0, timeout))[0])
+
+    def signal(self, number: int) -> None:
+        try:
+            os.kill(self.pid, number)
+        except ProcessLookupError:
+            pass
+
+    def measured(self, timeout: float) -> Measured:
+        """Wait for the end, with a SIGKILL after `timeout` seconds."""
+        timed_out = not self.ended(timeout)
+        if timed_out:
+            self.signal(signal.SIGKILL)
+        status, wall, peak, user, system, floor = self._line()
+        with self._helper:
+            pass  # closes the pipe and reaps the helper, which has nothing left to do
+        return Measured(
+            os.waitstatus_to_exitcode(int(status)),
+            float(wall),
+            rss_bytes(int(peak)),
+            float(user),
+            float(system),
+            timed_out,
+            rss_bytes(int(floor)),
+        )
 
 
 def measure(argv: list[str], timeout: float, stdout_path: str, stderr_path: str) -> Measured:
-    with open(stdout_path, "wb") as out, open(stderr_path, "wb") as err:
-        start = time.monotonic()
-        proc = subprocess.Popen(argv, stdout=out, stderr=err, env=_child_env())
-        status, usage, timed_out = reap(proc.pid, timeout)
-        wall = time.monotonic() - start
-    code = os.waitstatus_to_exitcode(status)
-    proc.returncode = code
-    return Measured(code, wall, rss_bytes(usage.ru_maxrss), usage.ru_utime, usage.ru_stime, timed_out)
-
-
-def covered_files(db: str, file_bytes: int) -> int:
-    """Files the ledger shows committed to their end. 0 while the ledger does not exist or is busy."""
-    if not os.path.exists(db):
-        return 0
-    try:
-        conn = sqlite3.connect(db, timeout=10)
-        try:
-            row = conn.execute(
-                "SELECT COUNT(*) FROM (SELECT source_name FROM batches "
-                "WHERE source_type = 'file' AND state = 'source_committed' GROUP BY source_name "
-                "HAVING MAX(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER)) >= ?)",
-                (file_bytes,),
-            ).fetchone()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return 0
-    return int(row[0])
+    return Command(argv, stdout_path, stderr_path).measured(timeout)
 
 
 def poll_seconds(files: int) -> float:
@@ -386,7 +452,7 @@ def poll_seconds(files: int) -> float:
 def archive(
     binary: str,
     cfg: str,
-    db: str,
+    ledger: Any,
     files: int,
     file_bytes: int,
     timeout: float,
@@ -395,51 +461,38 @@ def archive(
     stderr_path: str,
 ) -> tuple[Measured, str, bool]:
     """`vtopctl run` until every file is committed to its end, then SIGTERM. (measured, detail, ok)."""
-    interval = poll_seconds(files)
+    interval = max(ledger.min_poll_seconds, poll_seconds(files))
     covered = 0
-    with open(stdout_path, "wb") as out, open(stderr_path, "wb") as err:
-        start = time.monotonic()
-        proc = subprocess.Popen(
-            [binary, "--log-level", LOG_LEVEL, "run", "--config", cfg], stdout=out, stderr=err, env=_child_env()
-        )
-        done_at = None
-        early = None
-        while True:
-            pid, status, usage = os.wait4(proc.pid, os.WNOHANG)
-            if pid == proc.pid:
-                early = (status, usage)
-                break
-            covered = covered_files(db, file_bytes)
-            now = time.monotonic()
-            # A completion first seen after the deadline is a timeout, not a pass: the poll itself (a GROUP BY
-            # over the ledger) can run past it.
-            if covered >= files and now - start <= timeout:
-                done_at = now
-                break
-            if now - start >= timeout:
-                break
-            # Never sleep past the deadline, so the last poll is at the deadline and not up to an interval after.
-            time.sleep(min(interval, timeout - (now - start)))
-        stop_seconds = 0.0
-        if early is None:
-            stopping = time.monotonic()
-            try:
-                os.kill(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            status, usage, killed = reap(proc.pid, shutdown_timeout)
-            stop_seconds = time.monotonic() - stopping
-        else:
-            status, usage = early
-            killed = False
-        end = time.monotonic()
-    code = os.waitstatus_to_exitcode(status)
-    proc.returncode = code
-    wall = (done_at if done_at is not None else end) - start
-    measured = Measured(
-        code, wall, rss_bytes(usage.ru_maxrss), usage.ru_utime, usage.ru_stime, done_at is None and early is None
+    command = Command([binary, "--log-level", LOG_LEVEL, "run", "--config", cfg], stdout_path, stderr_path)
+    start = command.start
+    done_at = None
+    early = False
+    while True:
+        if command.ended(0):
+            early = True
+            break
+        covered = ledger.covered(file_bytes)
+        now = time.monotonic()
+        # A completion first seen after the deadline is a timeout, not a pass: the poll itself (a GROUP BY
+        # over the ledger) can run past it.
+        if covered >= files and now - start <= timeout:
+            done_at = now
+            break
+        if now - start >= timeout:
+            break
+        # Never sleep past the deadline, so the last poll is at the deadline and not up to an interval after.
+        time.sleep(min(interval, timeout - (now - start)))
+    stopping = time.monotonic()
+    if not early:
+        command.signal(signal.SIGTERM)
+    measured = command.measured(shutdown_timeout)
+    stop_seconds = time.monotonic() - stopping
+    code, killed = measured.exit_code, measured.timed_out
+    measured = measured._replace(
+        wall_seconds=done_at - start if done_at is not None else measured.wall_seconds,
+        timed_out=done_at is None and not early,
     )
-    if early is not None:
+    if early:
         return (
             measured,
             (
@@ -560,29 +613,39 @@ def judge(step: str, m: Measured, stdout_path: str, files: int, committed_rows: 
     raise ValueError(step)
 
 
-def ledger_counts(db: str) -> tuple[int, int]:
-    conn = sqlite3.connect(db, timeout=30)
-    try:
-        rows = conn.execute("SELECT COUNT(*) FROM batches").fetchone()[0]
-        committed = conn.execute("SELECT COUNT(*) FROM batches WHERE state = 'source_committed'").fetchone()[0]
-    finally:
-        conn.close()
-    return int(rows), int(committed)
+# The engine's line for a file it could not read (crates/vtop-cli/src/engine.rs); it then goes on with the others and
+# the command still exits 0. The second is the system's own text, wherever else in the engine it surfaces.
+_READ_FAILED = (b"source read failed", b"Too many open files")
 
 
-def tree_size(root: str) -> tuple[int, int]:
-    count = size = 0
-    for directory, _dirs, names in os.walk(root):
-        for name in names:
-            path = os.path.join(directory, name)
-            if os.path.isfile(path) and not os.path.islink(path):
+def failed_reads(path: str) -> str:
+    """How many lines of a step's stderr report a read that failed, with the first of them; "" when none does."""
+    count, first = 0, b""
+    with open(path, "rb") as handle:
+        for text in handle:
+            if any(mark in text for mark in _READ_FAILED):
                 count += 1
-                size += os.path.getsize(path)
-    return count, size
+                first = first or text
+    if not count:
+        return ""
+    shown = first.decode("utf-8", "replace").strip()[:300]
+    return f"{count} line(s) of its stderr report a failed read, first: {shown}"
 
 
-def _file_size(path: str) -> int:
-    return os.path.getsize(path) if os.path.exists(path) else 0
+def keep_stderr(src: str, dest: str) -> None:
+    """A step's stderr, into the run directory; of a long one the start and the end, and how much was left out."""
+    size = os.path.getsize(src)
+    if not size:
+        return
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(src, "rb") as handle, open(dest, "wb") as out:
+        if size <= 2 * STDERR_KEPT_BYTES:
+            shutil.copyfileobj(handle, out)
+            return
+        out.write(handle.read(STDERR_KEPT_BYTES))
+        out.write(f"\n--- {size - 2 * STDERR_KEPT_BYTES} bytes left out by the harness ---\n".encode())
+        handle.seek(size - STDERR_KEPT_BYTES)
+        shutil.copyfileobj(handle, out)
 
 
 def keep_tail(src: str, dest: str) -> None:
@@ -611,16 +674,39 @@ COMMANDS = {
 }
 
 
+def migrate(binary: str, cfg: str) -> None:
+    """Install the schema in a point's new PostgreSQL database: the engine never does it by itself. Not measured."""
+    argv = [binary, "--log-level", LOG_LEVEL, "migrate", "--config", cfg]
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=300, env=_child_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise be.BackendError(f"vtopctl migrate did not run ({exc})") from exc
+    if proc.returncode != 0:
+        raise be.BackendError(
+            f"vtopctl migrate exited {proc.returncode}: {proc.stderr.strip()[-400:]} (a release's archive is built "
+            "without PostgreSQL; its container image has it)"
+        )
+
+
 def measure_point(
-    index: int, point: dict[str, int], the_plan: dict[str, Any], binary: str, work: str, run_dir: str
+    index: int,
+    point: dict[str, int],
+    the_plan: dict[str, Any],
+    binary: str,
+    work: str,
+    run_dir: str,
+    backends: be.Backends,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     files, file_bytes, per_dir = point["files"], point["file_bytes"], the_plan["files_per_dir"]
     step_timeout = float(the_plan["step_timeout_seconds"])
     os.makedirs(os.path.join(work, "logs"))
+    ledger, store = backends.ledger(work, index), backends.store(work, index)
     cfg = os.path.join(work, "config.yaml")
     with open(cfg, "w", encoding="utf-8") as handle:
-        handle.write(engine_config(work))
-    db = os.path.join(work, "state.db")
+        handle.write(engine_config(work, ledger, store))
+    ledger.prepare()
+    if ledger.kind == "postgres":
+        migrate(binary, cfg)
     started = time.monotonic()
     seed(os.path.join(work, "src"), files, file_bytes, per_dir)
     seed_seconds = time.monotonic() - started
@@ -641,6 +727,7 @@ def measure_point(
                 "outcome": outcome,
                 "wall_seconds": f"{m.wall_seconds:.3f}" if m else "",
                 "peak_rss_bytes": m.peak_rss_bytes if m else "",
+                "floor_rss_bytes": m.floor_rss_bytes if m else "",
                 "user_cpu_seconds": f"{m.user_cpu_seconds:.3f}" if m else "",
                 "sys_cpu_seconds": f"{m.sys_cpu_seconds:.3f}" if m else "",
                 "exit_code": "" if m is None or m.exit_code is None else m.exit_code,
@@ -648,6 +735,11 @@ def measure_point(
                 "detail": detail,
             }
         )
+        if m:
+            keep_stderr(
+                os.path.join(work, "logs", f"{step}.stderr"),
+                os.path.join(run_dir, "logs", f"point-{index}-{step}.stderr"),
+            )
         if outcome == "failed":
             for name in (f"{step}.stdout", f"{step}.stderr"):
                 keep_tail(os.path.join(work, "logs", name), os.path.join(run_dir, "logs", f"point-{index}-{step}.txt"))
@@ -660,18 +752,21 @@ def measure_point(
             continue
         if step == "archive":
             timeout = float(the_plan["archive_timeout_seconds"])
-            m, detail, ok = archive(binary, cfg, db, files, file_bytes, timeout, step_timeout, out, err)
-            record(step, "ok" if ok else "failed", detail, m, timeout)
-            if not ok:
+            m, detail, complete = archive(binary, cfg, ledger, files, file_bytes, timeout, step_timeout, out, err)
+            unread = failed_reads(err)
+            detail = "; ".join(filter(None, (detail, unread)))
+            record(step, "ok" if complete and not unread else "failed", detail, m, timeout)
+            if not complete:
                 blocked = "skipped: the archive did not complete"
                 continue
-            rows, committed = ledger_counts(db)
-            objects, stored = tree_size(os.path.join(work, "store"))
+            rows, committed = ledger.counts()
+            db_bytes, wal_bytes = ledger.sizes()
+            objects, stored = store.size()
             sizes.update(
                 ledger_rows=rows,
                 committed_rows=committed,
-                state_db_bytes=_file_size(db),
-                state_wal_bytes=_file_size(db + "-wal"),
+                state_db_bytes=db_bytes,
+                state_wal_bytes="" if wal_bytes is None else wal_bytes,
                 store_files=objects,
                 store_bytes=stored,
             )
@@ -679,7 +774,8 @@ def measure_point(
         m = measure([binary, "--log-level", LOG_LEVEL, *COMMANDS[step], "--config", cfg], step_timeout, out, err)
         committed_rows = sizes["committed_rows"] if sizes["committed_rows"] != "" else None
         ok, detail = judge(step, m, out, files, committed_rows)
-        record(step, "ok" if ok else "failed", detail, m)
+        unread = failed_reads(err)
+        record(step, "ok" if ok and not unread else "failed", "; ".join(filter(None, (detail, unread))), m)
 
     failed = [s["step"] for s in steps if s["outcome"] != "ok"]
     row = {
@@ -716,6 +812,25 @@ def memory_bytes() -> int | None:
         return None
 
 
+def memory_limit(cgroup_file: str = "/proc/self/cgroup", root: str = "/sys/fs/cgroup") -> int | None:
+    """The smallest cgroup v2 `memory.max` over this process, or None: a run started under a limit has less than
+    the host's memory, and its engine is killed at the limit."""
+    try:
+        with open(cgroup_file, encoding="ascii") as handle:
+            path = next(text.strip()[3:] for text in handle if text.startswith("0::"))
+    except (OSError, StopIteration, ValueError):
+        return None
+    limits = []
+    parts = [part for part in path.split("/") if part]
+    for depth in range(len(parts) + 1):
+        try:
+            with open(os.path.join(root, *parts[:depth], "memory.max"), encoding="ascii") as handle:
+                limits.append(int(handle.read()))
+        except (OSError, ValueError):  # no such file at the root; "max" is no limit
+            continue
+    return min(limits, default=None)
+
+
 def filesystem(path: str) -> str:
     """The filesystem type `path` is on (Linux, from /proc/self/mounts), else `unknown`."""
     best, kind = "", "unknown"
@@ -745,14 +860,17 @@ def harness_commit() -> str:
 
 
 def environment(
-    run_id: str, the_plan: dict[str, Any], identity: dict[str, str], work_root: str, space: dict[str, Any]
+    run_id: str,
+    the_plan: dict[str, Any],
+    identity: dict[str, Any],
+    work_root: str,
+    space: dict[str, Any],
+    backends: be.Backends,
+    shared_host: str | None = None,
+    open_files: int | None = None,
 ) -> dict[str, Any]:
-    try:
-        import resource
-
-        open_files = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
-    except (ImportError, OSError, ValueError):
-        open_files = None
+    ledger, store = backends.describe()
+    limit = memory_limit()
     return {
         "schema_version": schema.SCHEMA_VERSION,
         "run_id": run_id,
@@ -772,19 +890,33 @@ def environment(
             "work_free_bytes": space["free_bytes"],
             "work_free_inodes": space["free_inodes"],
             "open_files_limit": open_files,
+            **({"memory_limit_bytes": limit} if limit else {}),
+            **({"shared": shared_host} if shared_host else {}),
         },
+        "ledger": ledger,
+        "store": store,
         "vtopctl": identity,
-        "engine_config": engine_config("<work>"),
+        "engine_config": engine_config(
+            "<work>", backends.ledger("<work>", "<point>"), backends.store("<work>", "<point>")
+        ),
         "conditions": {
-            "ledger": "SQLite, one file per point, the engine's own settings (WAL)",
-            "store": "localfs on the work filesystem (no network, no S3)",
+            **backends.conditions(),
             "line_bytes": schema.LINE_BYTES,
             "files_per_dir": the_plan["files_per_dir"],
             "log_level": LOG_LEVEL,
             "archive_timeout_seconds": the_plan["archive_timeout_seconds"],
             "step_timeout_seconds": the_plan["step_timeout_seconds"],
-            "peak_rss": "wait4 ru_maxrss: the process's own peak resident set, as the kernel counted it",
+            "peak_rss": "wait4 ru_maxrss: the process's peak resident set as the kernel counted it, never less than "
+            "that of the process that forked it (floor_rss_bytes)",
             "child_env_removed": CHILD_ENV_REMOVED,
+            **(
+                {
+                    "low_open_files": f"measured on purpose under {open_files} open files, fewer than the "
+                    f"{open_files_needed(the_plan)} the largest point may need: never for the sizing page"
+                }
+                if open_files is not None and open_files < open_files_needed(the_plan)
+                else {}
+            ),
             "wall": "the harness's monotonic clock from process start to exit (the archive: to the poll that "
             "saw every file committed)",
         },
@@ -816,24 +948,48 @@ def append_csv(path: str, columns: tuple[str, ...], rows: list[dict[str, Any]]) 
 
 
 def run(
-    the_plan: dict[str, Any], binary: str, results: str, run_id: str, work_root: str, keep_work: bool = False
+    the_plan: dict[str, Any],
+    binary: str,
+    results: str,
+    run_id: str,
+    work_root: str,
+    keep_work: bool = False,
+    backends: be.Backends | None = None,
+    build: dict[str, Any] | None = None,
+    shared_host: str | None = None,
+    open_files: int | None = None,
 ) -> int:
+    backends = backends or be.Backends()
     run_dir = os.path.join(results, run_id)
     if os.path.exists(run_dir):
         raise Refused(f"{run_dir} exists; a run is never overwritten. Name another --run-id")
     check_sqlite_json()
-    space = check_space(work_root, the_plan)
-    identity = vtopctl_identity(binary)
+    space = check_space(work_root, the_plan, keep_work=keep_work)
+    open_files = set_open_files(the_plan, open_files)
+    identity = {**vtopctl_identity(binary), **(build or {})}
+    try:
+        env = environment(run_id, the_plan, identity, work_root, space, backends, shared_host, open_files)
+    except be.BackendError as exc:
+        raise Refused(str(exc)) from exc
     work_base = tempfile.mkdtemp(prefix="vtop-scale-", dir=work_root)
     os.makedirs(run_dir)
-    env = environment(run_id, the_plan, identity, work_root, space)
     write_json(os.path.join(run_dir, schema.ENVIRONMENT), env)
     failed = 0
     try:
         for index, point in enumerate(the_plan["points"]):
             work = os.path.join(work_base, f"point-{index}")
             print(f"[scale] point {index}: {point['files']:,} files x {point['file_bytes']:,} bytes", flush=True)
-            row, steps = measure_point(index, point, the_plan, binary, work, run_dir)
+            try:
+                row, steps = measure_point(index, point, the_plan, binary, work, run_dir, backends)
+            finally:
+                # Also when the point raised: its database would otherwise stay on the caller's server, with the
+                # file that names it already gone.
+                if not keep_work:
+                    try:
+                        backends.ledger(work, index).remove()
+                    except be.BackendError as exc:
+                        print(f"[scale] the point's database was left on the server: {exc}", file=sys.stderr)
+                    shutil.rmtree(work, ignore_errors=True)
             append_csv(os.path.join(run_dir, schema.POINTS), schema.POINT_COLUMNS, [row])
             append_csv(os.path.join(run_dir, schema.STEPS), schema.STEP_COLUMNS, steps)
             for s in steps:
@@ -842,8 +998,6 @@ def run(
                     flush=True,
                 )
             failed += row["outcome"] != "ok"
-            if not keep_work:
-                shutil.rmtree(work, ignore_errors=True)
     finally:
         if not keep_work:
             shutil.rmtree(work_base, ignore_errors=True)
@@ -879,6 +1033,25 @@ def main(argv: list[str] | None = None) -> int:
         default=tempfile.gettempdir(),
         help="where each point's files, ledger and store are made (default: the temp dir)",
     )
+    parser.add_argument("--ledger", choices=be.LEDGERS, default="sqlite", help="the ledger (default: sqlite)")
+    parser.add_argument("--store", choices=be.STORES, default="localfs", help="the store (default: localfs)")
+    parser.add_argument("--s3-endpoint", metavar="URL", help="the S3 server, http(s)://host:port, for --store s3")
+    parser.add_argument("--ledger-note", metavar="TEXT", help="which PostgreSQL server, for the run's environment")
+    parser.add_argument("--store-note", metavar="TEXT", help="which S3 server, for the run's environment")
+    built = parser.add_mutually_exclusive_group()
+    built.add_argument("--release", metavar="TEXT", help="the binary is a published release's: which file or image")
+    built.add_argument(
+        "--unreleased", metavar="COMMIT", help="the binary was built from this commit: the sizing page refuses the run"
+    )
+    parser.add_argument(
+        "--shared-host", metavar="TEXT", help="the host is shared (say how): the page then states no throughput"
+    )
+    parser.add_argument(
+        "--open-files",
+        type=int,
+        metavar="N",
+        help=f"the soft limit on open files to measure under (default: {OPEN_FILES}, or the hard limit when lower)",
+    )
     parser.add_argument("--keep-work", action="store_true", help="keep each point's work directory")
     parser.add_argument("--dry-run", action="store_true", help="print the points and the space they need")
     parser.add_argument("--check", metavar="RUN_DIR", help="exit 0 when RUN_DIR is a complete run, else 2")
@@ -894,6 +1067,9 @@ def main(argv: list[str] | None = None) -> int:
                     f"{p['files']:>9,} files x {p['file_bytes']:>11,} bytes: up to {need_bytes / 1024**3:.1f} GiB "
                     f"and {need_inodes:,} inodes"
                 )
+            if args.keep_work:
+                need_bytes, need_inodes = plan_space(the_plan, keep_work=True)
+                print(f"every point, kept: up to {need_bytes / 1024**3:.1f} GiB and {need_inodes:,} inodes")
             return 0
         binary = resolve_vtopctl(args.vtopctl)
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -902,9 +1078,34 @@ def main(argv: list[str] | None = None) -> int:
             raise Refused(f"run id {run_id!r}: letters, digits, dot, dash and underscore only")
         if not os.path.isdir(args.work_root):
             raise Refused(f"--work-root {args.work_root} is not a directory")
-        return run(the_plan, binary, args.results, run_id, args.work_root, args.keep_work)
+        notes = {"ledger": args.ledger_note or "", "store": args.store_note or ""}
+        build: dict[str, Any] = {}
+        if args.release:
+            build = {"released": True, "source": args.release}
+        elif args.unreleased:
+            build = {"released": False, "source": f"built from commit {args.unreleased}, not a release"}
+        try:
+            backends = be.Backends(args.ledger, args.store, args.s3_endpoint, notes)
+        except be.BackendError as exc:
+            raise Refused(str(exc)) from exc
+        return run(
+            the_plan,
+            binary,
+            args.results,
+            run_id,
+            args.work_root,
+            args.keep_work,
+            backends,
+            build,
+            args.shared_host,
+            args.open_files,
+        )
     except Refused as exc:
         print(f"scale refused: {exc}", file=sys.stderr)
+        return 2
+    except be.BackendError as exc:
+        # A ledger or store server failed after the first point started: the run directory stays, incomplete.
+        print(f"scale stopped: {exc}", file=sys.stderr)
         return 2
 
 

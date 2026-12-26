@@ -7,6 +7,7 @@ tested"; and with no run the page says what is not measured, with no number. The
 committed page to what the committed runs produce (the drift check CI also runs) and check its wiring.
 """
 
+import json
 import os
 import re
 import subprocess
@@ -310,8 +311,8 @@ def test_refuses_an_ok_step_that_did_not_exit_0(repo, code):
     with open(path, encoding="utf-8") as handle:
         lines = handle.read().split("\n")
     cells = lines[1].split(",")
-    assert cells[3] == "discover" and cells[9] == "0"
-    cells[9] = code
+    assert cells[3] == "discover" and cells[10] == "0"
+    cells[10] = code
     lines[1] = ",".join(cells)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines))
@@ -336,6 +337,85 @@ def test_main_exits_2_on_a_refusal_and_writes_nothing(repo, capsys):
 # ------------------------------------------------------------------ the measured rows
 
 
+def edit_environment(run_dir, edit):
+    path = os.path.join(run_dir, schema.ENVIRONMENT)
+    with open(path) as handle:
+        env = json.load(handle)
+    edit(env)
+    harness.write_json(path, env)
+
+
+@pytest.mark.parametrize(
+    "binary, why",
+    [
+        ({"released": False, "source": "built from commit abc, not a release"}, "built from commit abc"),
+        ({}, "of unstated origin"),
+    ],
+)
+def test_refuses_a_committed_run_of_an_unreleased_build(repo, binary, why):
+    run_dir = write_run(repo)
+    edit_environment(run_dir, lambda env: (env.update(ledger={"kind": "sqlite"}), env["vtopctl"].update(binary)))
+    commit(repo)
+    with pytest.raises(report.Refused, match=why):
+        report.write_page(repo)
+    edit_environment(run_dir, lambda env: env["vtopctl"].update(released=True, source="release archive x"))
+    commit(repo)
+    report.write_page(repo)
+
+
+def test_git_ignores_a_steps_stderr_and_keeps_a_failed_steps_tail():
+    logs = f"{report.RESULTS}/scale-x/logs"
+    asked = [f"{logs}/point-0-archive.stderr", f"{logs}/point-0-archive.txt"]
+    out = subprocess.run(["git", "-C", report.REPO, "check-ignore", *asked], capture_output=True, text=True).stdout
+    assert out.split() == asked[:1]
+
+
+def test_refuses_a_run_whose_passes_may_have_left_files_unread(repo, capsys):
+    run_dir = write_run(repo)
+    most = max(files for files, _ in POINTS)
+    edit_environment(run_dir, lambda env: env["host"].update(open_files_limit=1024))
+    commit(repo)
+    with pytest.raises(report.Refused, match=f"limit on open files, 1,024, is not above its largest point's {most:,}"):
+        report.write_page(repo)
+    assert report.check_run(run_dir) == 0
+    assert "the page would refuse this run: its limit on open files" in capsys.readouterr().out
+    edit_environment(run_dir, lambda env: env["host"].update(open_files_limit=most + 1))
+    commit(repo)
+    report.write_page(repo)
+    assert f"at most {most + 1:,} open files" in page(repo)
+    # Marked by the harness as measured under a low limit on purpose: refused whatever the numbers say.
+    edit_environment(run_dir, lambda env: env["conditions"].update(low_open_files="measured on purpose under 9"))
+    commit(repo)
+    with pytest.raises(report.Refused, match="it was measured on purpose under 9"):
+        report.write_page(repo)
+
+
+def test_a_measured_ledger_or_store_is_no_longer_listed_as_not_measured(repo):
+    write_run(repo)
+    other = write_run(repo, run_id="scale-files-b")
+    loopback = {
+        "ledger": {"kind": "postgres", "version": "18.1", "loopback": True},
+        "store": {"kind": "s3", "loopback": True},
+    }
+    edit_environment(other, lambda env: (env.update(loopback), env["vtopctl"].update(released=True)))
+    commit(repo)
+    report.write_page(repo)
+    gap = page(repo).split("## Not measured yet")[1]
+    assert "a PostgreSQL ledger" not in gap and "S3 or other networked store" not in gap
+    # Loopback is not a network, and a server on the engine's own host is not a remote one.
+    assert "a PostgreSQL server on another host, or an S3 or other store reached over a network." in gap
+    assert "(0.5 s with a PostgreSQL ledger)" in page(repo)
+
+
+def test_a_kill_at_the_runs_memory_limit_is_out_of_memory_and_names_the_limit(repo):
+    run_dir = oom_run(repo, peak=int(11.8 * GIB))
+    edit_environment(run_dir, lambda env: env["host"].update(memory_limit_bytes=12 * GIB))
+    commit(repo)
+    report.write_page(repo)
+    assert "ran out of memory" in failures_section(page(repo))
+    assert "under a memory limit of 12.0 GiB (98%)" in failures_section(page(repo))
+
+
 def table_rows(text):
     return [
         line
@@ -356,7 +436,7 @@ def test_every_row_cites_its_committed_csv_and_states_its_range(repo):
         what, measured, conditions, tested, not_tested, source = cells
         assert tested == "100,000 files of 4.0 KiB (390.6 MiB)"
         assert not_tested.startswith("more than 100,000 files or 390.6 MiB")
-        assert report.NOT_VARIED in not_tested
+        assert not_tested.endswith("; a PostgreSQL ledger; an S3 or other networked store")
         assert re.search(
             r"\]\(\.\./\.\./benchmarks/scale/results/scale-files-a/(steps|points)\.csv\), point 2$", source
         ), source
@@ -445,11 +525,86 @@ def test_check_run_reads_an_uncommitted_run_and_writes_nothing(repo, capsys):
 # ------------------------------------------------------------------ the committed page and its wiring
 
 
+def test_the_gap_below_a_failure_starts_at_the_largest_point_any_run_finished(repo):
+    write_run(repo, "scale-files-a", fail_from=2, fail_step="archive")
+    write_run(repo, "scale-files-b", points=((1000, 4096), (30000, 4096)))
+    commit(repo)
+    gap = report.scale_gap(report.load_committed(repo))
+    assert "nothing between 30,000 and 100,000 files of 4.0 KiB is measured" in gap
+
+
+def write_pair(repo, runs, order=("v1", "v2", "v2", "v1")):
+    """A pair in pair.py's format, from (phase, version, files, step, wall seconds, outcome)."""
+    pair_dir = os.path.join(repo, report.PAIRS, "v1-v2")
+    os.makedirs(pair_dir)
+    columns = ("run", "phase", "version", "files", "step", "outcome", "wall_seconds")
+    with open(os.path.join(pair_dir, report.PAIR_RUNS), "w") as handle:
+        handle.write(",".join([*columns, "user_cpu_seconds", "sys_cpu_seconds", "peak_rss_bytes"]) + "\n")
+        for number, (phase, version, files, step, wall, outcome) in enumerate(runs, 1):
+            handle.write(f"{number},{phase},{version},{files},{step},{outcome},{wall},3.0,1.0,{2 * 1024**2}\n")
+    harness.write_json(os.path.join(pair_dir, report.PAIR_MACHINE), {"cpu": "Test CPU", "cpus": 4, "order": order})
+    return pair_dir
+
+
+PAIR = (
+    ("warm-up", "v1", 10, "archive", 999, "ok"),
+    ("pair", "v1", 1000, "archive", 100, "ok"),
+    ("pair", "v1", 1000, "idle_pass", 999, "ok"),
+    ("pair", "v2", 1000, "archive", 90, "ok"),
+    ("pair", "v2", 1000, "archive", 92, "ok"),
+    ("pair", "v1", 1000, "archive", 102, "ok"),
+    ("passes", "v2", 1000, "archive", 999, "ok"),
+    ("large", "v1", 3000, "archive", 200, "ok"),
+    ("large", "v2", 3000, "archive", 250, "ok"),
+)
+
+
+def test_a_committed_pair_states_its_archives_and_the_difference(repo):
+    write_run(repo)
+    commit(repo)
+    before = report.main(["--repo", repo]), open(os.path.join(repo, report.PAGE)).read()
+    write_pair(repo, PAIR)
+    assert report.load_pairs(repo) == []  # not committed yet
+    commit(repo)
+    assert report.main(["--repo", repo]) == 0
+    page = open(os.path.join(repo, report.PAGE)).read()
+    assert "Two releases on one machine" not in before[1]
+    assert "| 1,000 | v1 | 100.0, 102.0 s | 101.0 s | 4.0 s | 2.0 MiB |" in page
+    assert "| 1,000 | v2 | 90.0, 92.0 s | 91.0 s | 4.0 s | 2.0 MiB |" in page
+    assert "At 1,000 files v2 took 10% less time than v1, over 2 runs each." in page
+    assert "At 3,000 files v2 took 25% more time than v1, from a single run of each, which shows no spread." in page
+    assert "[`v1-v2/runs.csv`](../../benchmarks/scale/pairs/v1-v2/runs.csv)" in page
+    assert "999" not in page  # the warm-up, the idle passes and the INFO run are not part of the comparison
+
+
+def test_a_size_only_one_release_ran_at_is_not_compared(repo):
+    write_pair(repo, PAIR[:-1])
+    commit(repo)
+    text = "\n".join(report.pair_lines(report.load_pairs(repo)[0]))
+    assert "| 1,000 |" in text and "3,000" not in text
+
+
+def test_refuses_a_pair_with_a_failed_run_an_edit_or_a_missing_file(repo):
+    pair_dir = write_pair(repo, (*PAIR, ("large", "v2", 3000, "archive", 1, "failed")))
+    commit(repo)
+    with pytest.raises(report.Refused, match="run 10 failed"):
+        report.load_pairs(repo)
+    with open(os.path.join(pair_dir, report.PAIR_RUNS), "a") as handle:
+        handle.write("\n")
+    with pytest.raises(report.Refused, match=report.PAIR_RUNS):
+        report.load_pairs(repo)
+    git(repo, "checkout", "--", ".")
+    os.remove(os.path.join(pair_dir, report.PAIR_MACHINE))
+    commit(repo)
+    with pytest.raises(report.Refused, match="without machine.json"):
+        report.load_pairs(repo)
+
+
 def test_the_committed_page_is_what_the_committed_runs_produce():
     with open(os.path.join(REPO, report.PAGE), encoding="utf-8") as handle:
         committed = handle.read()
     runs = report.load_committed(REPO)
-    expected = report.render(runs, set(report.committed_names(REPO)))
+    expected = report.render(runs, set(report.committed_names(REPO)), report.load_pairs(REPO))
     assert committed == expected, "docs/operate/sizing.md is stale: run `python3 benchmarks/scale/report.py`"
 
 
@@ -517,6 +672,40 @@ def edit_step(run_dir, point, step, **fields):
     hit[0].update({key: str(value) for key, value in fields.items()})
     os.remove(path)
     harness.append_csv(path, schema.STEP_COLUMNS, rows)
+
+
+def test_a_peak_not_clearly_above_the_harness_is_given_as_at_most(repo):
+    run_dir = write_run(repo)
+    edit_step(run_dir, 0, "discover", peak_rss_bytes=30 * 1024**2, floor_rss_bytes=30 * 1024**2)
+    edit_step(run_dir, 0, "scrub", peak_rss_bytes=35 * 1024**2, floor_rss_bytes=30 * 1024**2)
+    edit_step(run_dir, 0, "idle_pass", peak_rss_bytes=444 * 1024**2, floor_rss_bytes=420 * 1024**2)
+    commit(repo)
+    text = open(report.write_page(str(repo)), encoding="utf-8").read()
+    assert "| at most 30.0 MiB |" in text and "| 35.0 MiB |" in text and "| at most 444.0 MiB |" in text
+
+
+@pytest.mark.parametrize("store, scrub", [("localfs", "at most 70.0 MiB"), ("s3", "70.0 MiB")])
+def test_a_run_from_before_the_floor_was_recorded_is_drawn_with_the_harness_as_its_floor(repo, store, scrub):
+    """The harness listed a localfs store after each archive, so `discover` at 100,000 files came before that."""
+    import csv
+
+    run_dir = write_run(repo, points=((1000, 4096), (100_000, 4096)))
+    edit_step(run_dir, 0, "discover", peak_rss_bytes=30 * 1024**2)
+    edit_step(run_dir, 1, "discover", peak_rss_bytes=60 * 1024**2)
+    edit_step(run_dir, 1, "scrub", peak_rss_bytes=70 * 1024**2)
+    path = os.path.join(run_dir, schema.STEPS)
+    with open(path, newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    os.remove(path)
+    older = [{key: value for key, value in row.items() if key != "floor_rss_bytes"} for row in rows]
+    harness.append_csv(path, schema.OLDER_STEP_COLUMNS, older)
+    env_path = os.path.join(run_dir, schema.ENVIRONMENT)
+    with open(env_path, encoding="utf-8") as handle:
+        env = json.load(handle)
+    harness.write_json(env_path, {**env, "store": {"kind": store}})
+    commit(repo)
+    text = open(report.write_page(str(repo)), encoding="utf-8").read()
+    assert "| at most 30.0 MiB |" in text and "| 60.0 MiB |" in text and f"| {scrub} |" in text
 
 
 def failures_section(text):

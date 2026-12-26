@@ -1,0 +1,19 @@
+{
+  "name": "soak-7d",
+  "issues": [727],
+  "about": "The cluster soak of a release candidate: seven days, three metadata and three data nodes, a fault every hour. The smoke has to pass first.",
+  "instance_type": "m6i.xlarge",
+  "root_gib": 30,
+  "data_gib": 60,
+  "docker": false,
+  "packages": ["gcc", "iptables", "iproute2"],
+  "kernel_modules": ["bridge", "veth", "nf_tables", "nft_compat"],
+  "release_binaries": true,
+  "hours": 176,
+  "min_hours": 176,
+  "extras_usd": 2.0,
+  "gate": {"minutes": 45, "stages": [{"kind": "soak", "plan": "smoke"}]},
+  "stages": [
+    {"name": "7d", "kind": "soak", "plan": "7d", "minutes": 10260, "sources": ["cluster"], "must_pass": true}
+  ]
+}

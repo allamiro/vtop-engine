@@ -1,0 +1,4 @@
+point,files,file_bytes,total_bytes,files_per_dir,outcome,seed_seconds,ledger_rows,committed_rows,state_db_bytes,state_wal_bytes,store_files,store_bytes,detail
+0,1000,4096,4096000,1000,ok,0.047,1000,1000,8069120,,4000,2436357,every step ok
+1,10000,4096,40960000,1000,ok,0.443,10000,10000,79765504,,40000,24370455,every step ok
+2,100000,4096,409600000,1000,ok,4.722,100000,100000,605773824,,400000,243526523,every step ok

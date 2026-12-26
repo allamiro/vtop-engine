@@ -5,9 +5,14 @@ runs in CI's `scale smoke` job. A refusal must exit 2 and leave no run directory
 and schema-valid (`schema.load_run`) whether its points passed or failed.
 """
 
+import csv
+import json
+import math
 import os
+import re
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 from types import SimpleNamespace
@@ -16,10 +21,11 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from scale import report, schema  # noqa: E402
+from scale import backends, report, schema  # noqa: E402
 from scale import run as harness  # noqa: E402
 
-STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scale_vtopctl_stub.py")
+HERE = os.path.dirname(os.path.abspath(__file__))
+STUB = os.path.join(HERE, "scale_vtopctl_stub.py")
 
 
 @pytest.fixture
@@ -155,6 +161,22 @@ def test_refuses_when_the_largest_point_does_not_fit_on_disk(tmp_path):
     assert harness.check_space(str(tmp_path), the_plan, usage, vfs)["needed_bytes"] == need
 
 
+def test_kept_points_need_room_for_all_of_them(tmp_path, capsys):
+    # --keep-work leaves every point's files in place, so the largest alone is not what the run needs.
+    the_plan = tiny_plan(points=((1000, 4096), (2000, 4096)))
+    first, last = (harness.space_needed(n, 4096, the_plan["files_per_dir"]) for n in (1000, 2000))
+    both = first[0] + last[0], first[1] + last[1]
+    usage, vfs = fake_disk(both[0] - 1, favail=both[1])
+    harness.check_space(str(tmp_path), the_plan, usage, vfs)
+    with pytest.raises(harness.Refused, match="too small for every point, kept"):
+        harness.check_space(str(tmp_path), the_plan, usage, vfs, keep_work=True)
+    usage, vfs = fake_disk(both[0], favail=both[1] - 1)
+    with pytest.raises(harness.Refused, match="inodes free"):
+        harness.check_space(str(tmp_path), the_plan, usage, vfs, keep_work=True)
+    assert harness.main(["--profile", "smoke", "--dry-run", "--keep-work"]) == 0
+    assert "every point, kept: up to " in capsys.readouterr().out
+
+
 def test_refuses_when_inodes_run_out_but_not_on_a_filesystem_without_an_inode_table(tmp_path):
     the_plan = tiny_plan(points=((1_000_000, 4096),))
     _, inodes = harness.space_needed(1_000_000, 4096, the_plan["files_per_dir"])
@@ -177,9 +199,10 @@ def test_space_needed_counts_each_sources_partition_directories():
     # block. Five files' worth of inodes (source, object, manifest, two sidecars) plus six directories.
     files = 1_000_000
     need_bytes, need_inodes = harness.space_needed(files, 4096, 1000)
-    assert "source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/" in open(
-        os.path.join(harness.REPO, "crates", "vtop-core", "src", "partitioning.rs"), encoding="utf-8"
-    ).read(), "the default template changed: recount the per-source directories"
+    assert (
+        "source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/"
+        in open(os.path.join(harness.REPO, "crates", "vtop-core", "src", "partitioning.rs"), encoding="utf-8").read()
+    ), "the default template changed: recount the per-source directories"
     assert "partitioning: {}" in harness.engine_config("/w"), "the harness no longer runs the default template"
     assert need_inodes >= files * (5 + 6)
     assert need_bytes >= 2 * files * 4096 + files * 4 * 4096 + files * 6 * 4096
@@ -228,8 +251,36 @@ def test_the_profiles_are_valid_plans_and_smoke_is_small():
         harness.plan(name, None, None, None, profiles)
     smoke = harness.plan("smoke", None, None, None, profiles)
     assert sum(p["files"] * p["file_bytes"] for p in smoke["points"]) < 1024**2
+    # scale-hosted.yml: a hosted job ends at 6 hours, so every step running to its limit (the archive, its SIGTERM
+    # and the other five steps, at every point) must leave the harness time to write the run.
+    hosted = [name for name in profiles if name.startswith("hosted-")]
+    assert hosted
+    for name in hosted:
+        spec = profiles[name]
+        worst = len(spec["points"]) * (spec["archive_timeout_seconds"] + 6 * spec["step_timeout_seconds"])
+        assert worst <= 350 * 60, name
     files = harness.plan("files", None, None, None, profiles)
     assert max(p["files"] for p in files["points"]) == schema.MAX_FILES
+
+
+def test_the_million_file_profile_leaves_a_slower_runner_room():
+    # Measured at 1,000,000 files on a hosted runner (run 51464576566, main at 2aceed01, SQLite and localfs): the
+    # archive took 7,661 s, and the scrub, the longest of the other steps, 581 s. The committed hosted runs of 100,000
+    # files on localfs differ by 1.65 times in the archive and 1.93 times in the scrub, so each limit is above its
+    # measurement by more than that. The harness took 1,365 s more, which no limit covers.
+    archive_seconds, scrub_seconds, own_seconds = 7661, 581, 1365
+    spec = harness.load_profiles()["hosted-million"]
+    assert spec["points"] == [{"files": 1_000_000, "file_bytes": 4096}]
+    assert spec["step_timeout_seconds"] >= 2 * scrub_seconds
+    assert spec["archive_timeout_seconds"] >= 1.65 * archive_seconds
+    limits = spec["archive_timeout_seconds"] + 6 * spec["step_timeout_seconds"]
+    assert 6 * 3600 - limits >= 1.2 * own_seconds
+    # The rate the archive's limit asks for is stated in two places.
+    needs = f"{math.ceil(1_000_000 / spec['archive_timeout_seconds'])} files a second"
+    assert needs in spec["_comment"]
+    with open(os.path.join(harness.REPO, ".github", "workflows", "scale-hosted.yml"), encoding="utf-8") as handle:
+        workflow = re.sub(r"\n#\s*", " ", handle.read())
+    assert f"1,000,000 files must archive at {needs}" in workflow
 
 
 def test_dry_run_needs_no_binary(capsys):
@@ -280,6 +331,51 @@ def test_engine_config_is_yaml():
 def test_peak_rss_unit_is_bytes_on_macos_and_kib_elsewhere():
     assert harness.rss_bytes(1000, "darwin") == 1000
     assert harness.rss_bytes(1000, "linux") == 1024000
+
+
+def test_a_commands_peak_does_not_begin_at_the_harness(tmp_path):
+    """In a process of its own that has held 200 MiB: a command that needs nothing still reads small."""
+    code = """if True:
+        import json, sys
+        from scale import run
+        held = bytearray(200 << 20)
+        held[::1024] = b"x" * len(held[::1024])
+        small = run.measure(["true"], 60, sys.argv[1], sys.argv[1])
+        big = run.measure([sys.executable, "-c", "b = b'x' * (100 << 20)"], 60, sys.argv[1], sys.argv[1])
+        print(json.dumps([small, big]))
+    """
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path / "out")],
+        capture_output=True,
+        text=True,
+        check=True,
+        cwd=os.path.dirname(HERE),
+    )
+    small, big = (harness.Measured(*m) for m in json.loads(done.stdout))
+    assert small.exit_code == big.exit_code == 0
+    assert 0 < small.peak_rss_bytes < 40 << 20
+    assert big.peak_rss_bytes > 100 << 20 and schema.own_peak(big._asdict(), {})
+
+
+def test_a_command_that_cannot_start_is_a_failed_step_that_says_so(tmp_path):
+    out, err = tmp_path / "out", tmp_path / "err"
+    assert harness.measure([str(tmp_path / "none")], 60, str(out), str(err)).exit_code == 127
+    assert "did not start: [Errno 2]" in err.read_text()
+
+
+def test_a_command_past_its_deadline_is_killed(tmp_path):
+    out = str(tmp_path / "out")
+    late = harness.measure(["sleep", "30"], 0.2, out, out)
+    assert late.timed_out and late.exit_code == -9 and 0.2 <= late.wall_seconds < 20
+
+
+def test_the_stores_size_is_read_without_listing_it(tmp_path):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    (tmp_path / "a" / "one").write_bytes(b"12345")
+    (tmp_path / "a" / "b" / "two").write_bytes(b"123")
+    (tmp_path / "a" / "link").symlink_to(tmp_path / "a" / "one")
+    (tmp_path / "a" / "loop").symlink_to(tmp_path / "a")
+    assert backends.tree_size(str(tmp_path)) == (2, 8)
 
 
 def test_output_parsers_read_the_engine_lines(tmp_path):
@@ -344,6 +440,7 @@ def test_a_clean_run_is_complete_and_draws_rows(tmp_path, vtopctl, monkeypatch):
         (i, step) for i in (0, 1) for step in schema.STEPS_ORDER
     }
     assert all(s["outcome"] == "ok" and s["peak_rss_bytes"] > 0 for s in loaded["steps"])
+    assert all(s["floor_rss_bytes"] > 0 for s in loaded["steps"])
     assert harness.check(run_dir) == 0
     assert not os.listdir(tmp_path / "work"), "the work directories are removed after the run"
     rows = report.rows_for(loaded)
@@ -395,6 +492,120 @@ def test_a_check_that_misses_a_file_fails_its_step(tmp_path, vtopctl, monkeypatc
     assert all(s["outcome"] != "skipped" and s["wall_seconds"] is not None for s in by_step.values())
 
 
+def test_a_step_that_left_a_file_unread_fails_though_it_exits_0(tmp_path, vtopctl, monkeypatch):
+    # Past the limit on open files the engine logs the files it could not open and goes on: every file is committed
+    # in the end, and an idle pass that read a part of them still prints `no records available`.
+    monkeypatch.setenv("SCALE_STUB_MODE", "unread")
+    code, run_dir = run_it(tmp_path, vtopctl, tiny_plan(points=((3, 256),)))
+    assert code == 1
+    loaded = schema.load_run(run_dir)
+    by_step = {s["step"]: s for s in loaded["steps"]}
+    assert {name for name, s in by_step.items() if s["outcome"] != "ok"} == {"archive", "idle_pass"}
+    assert by_step["idle_pass"]["detail"].startswith("nothing new to archive; 1 line(s) of its stderr report a failed")
+    assert "Too many open files" in by_step["archive"]["detail"]
+    # The archive did commit every file, so what follows has something to measure and the sizes are known.
+    assert loaded["points"][0]["ledger_rows"] == 3
+    with open(os.path.join(run_dir, "logs", "point-0-idle_pass.stderr"), encoding="utf-8") as handle:
+        assert "source read failed" in handle.read()
+
+
+def test_the_engine_still_says_what_the_harness_looks_for():
+    # Reworded in the engine, the line would no longer be found, and every step would pass again.
+    with open(os.path.join(harness.REPO, "crates", "vtop-cli", "src", "engine.rs"), encoding="utf-8") as handle:
+        assert f'"{harness._READ_FAILED[0].decode()}; skipping this cycle"' in handle.read()
+
+
+def test_a_long_stderr_keeps_its_start_and_its_end(tmp_path):
+    src, dest = tmp_path / "in", tmp_path / "logs" / "out"
+    kept = harness.STDERR_KEPT_BYTES
+    src.write_bytes(b"a" * kept + b"b" * 10 + b"c" * kept)
+    harness.keep_stderr(str(src), str(dest))
+    assert dest.read_bytes() == b"a" * kept + b"\n--- 10 bytes left out by the harness ---\n" + b"c" * kept
+    src.write_bytes(b"a" * 2 * kept)
+    harness.keep_stderr(str(src), str(dest))
+    assert dest.read_bytes() == b"a" * 2 * kept
+    # An empty one leaves no file: nothing was said.
+    src.write_bytes(b"")
+    harness.keep_stderr(str(src), str(tmp_path / "none"))
+    assert not (tmp_path / "none").exists()
+
+
+class FakeLimits:
+    RLIMIT_NOFILE, RLIM_INFINITY = 7, -1
+
+    def __init__(self, hard, ceiling=None):
+        self.hard, self.ceiling, self.soft = hard, ceiling, 1024
+
+    def getrlimit(self, _):
+        return self.soft, self.hard
+
+    def setrlimit(self, _, pair):
+        if self.ceiling is not None and pair[0] > self.ceiling:
+            raise ValueError("over the system's ceiling")
+        self.soft, hard = pair
+        assert hard == self.hard, "the hard limit is left as it is"
+
+
+@pytest.mark.parametrize(
+    "files, hard, ceiling, wanted, set_to",
+    [
+        (1_000_000, 1_048_576, None, None, 1_048_576),
+        (100_000, 524_288, None, None, 524_288),  # as near as the hard limit allows
+        (100_000, -1, None, None, 1_048_576),
+        (5_000, -1, 10_240, None, 6_024),  # macOS: unlimited, and yet refused
+        (100_000, 1_048_576, None, 1_024, 1_024),  # a low limit on purpose
+        (100_000, 65_536, None, None, None),  # above the soft limit's default and still below the file count
+        (100_000, 1_048_576, None, 2_000_000, None),
+        (100_000, -1, 10_240, None, None),
+    ],
+)
+def test_the_limit_on_open_files_is_above_the_file_count_or_the_run_is_refused(files, hard, ceiling, wanted, set_to):
+    limits = FakeLimits(hard, ceiling)
+    the_plan = tiny_plan(points=((10, 256), (files, 256)))
+    if set_to is None:
+        with pytest.raises(harness.Refused, match="limit on open files cannot be set to"):
+            harness.set_open_files(the_plan, wanted, limits)
+        assert limits.soft == 1024
+    else:
+        assert harness.set_open_files(the_plan, wanted, limits) == limits.soft == set_to
+
+
+@pytest.mark.parametrize("wanted", [-1, 0, 63])
+def test_a_limit_the_engine_cannot_start_under_is_refused(wanted):
+    # -1 is also setrlimit's "unlimited".
+    limits = FakeLimits(-1)
+    with pytest.raises(harness.Refused, match=f"--open-files {wanted}: at least 64"):
+        harness.set_open_files(tiny_plan(), wanted, limits)
+    assert limits.soft == 1024
+
+
+def test_the_measured_process_runs_under_the_recorded_limit(tmp_path):
+    # Read by the child itself, not by the harness that set it.
+    shim = tmp_path / "vtopctl"
+    shim.write_text(f'#!/bin/sh\nulimit -n >> "{tmp_path}/seen"\nexec "{sys.executable}" "{STUB}" "$@"\n')
+    shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+    results, work = tmp_path / "results", tmp_path / "work"
+    work.mkdir()
+    code = harness.run(tiny_plan(points=((3, 256),)), str(shim), str(results), "scale-x", str(work), open_files=2_000)
+    assert code == 0
+    assert set((tmp_path / "seen").read_text().split()) == {"2000"}
+    env = schema.load_run(str(results / "scale-x"))["environment"]
+    assert env["host"]["open_files_limit"] == 2_000 and "low_open_files" not in env["conditions"]
+    assert report.unread(env) is None
+
+
+def test_a_low_limit_on_purpose_is_marked_and_the_page_would_refuse_it(tmp_path, vtopctl):
+    # 1,000 is above the 3 files, and yet within what the engine needs beside them.
+    results, work = tmp_path / "results", tmp_path / "work"
+    work.mkdir()
+    code = harness.run(tiny_plan(points=((3, 256),)), vtopctl, str(results), "scale-x", str(work), open_files=1_000)
+    assert code == 0
+    env = schema.load_run(str(results / "scale-x"))["environment"]
+    said = "measured on purpose under 1000 open files, fewer than the 1027 the largest point may need"
+    assert env["conditions"]["low_open_files"].startswith(said)
+    assert report.unread(env).startswith(f"it was {said}")
+
+
 def stalled_archive(tmp_path, vtopctl, timeout, files=4):
     work = tmp_path / "work"
     harness.seed(str(work / "src"), files, 256, 2)
@@ -403,7 +614,7 @@ def stalled_archive(tmp_path, vtopctl, timeout, files=4):
     return harness.archive(
         vtopctl,
         str(cfg),
-        str(work / "state.db"),
+        backends.SqliteLedger(str(work / "state.db")),
         files,
         256,
         timeout,
@@ -430,7 +641,7 @@ def test_a_completion_first_seen_after_the_deadline_is_a_timeout(tmp_path, vtopc
         time.sleep(1.5)  # a GROUP BY over a large ledger that runs past the deadline
         return 4
 
-    monkeypatch.setattr(harness, "covered_files", slow_poll)
+    monkeypatch.setattr(backends, "covered_files", slow_poll)
     measured, detail, ok = stalled_archive(tmp_path, vtopctl, timeout=1)
     assert not ok and measured.timed_out
     assert "every file committed, but first seen after the deadline" in detail
@@ -445,3 +656,36 @@ def test_check_refuses_an_incomplete_run(tmp_path, vtopctl, monkeypatch, capsys)
         handle.writelines(kept)
     assert harness.check(run_dir) == 2
     assert "has no scrub row" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------ two releases on one machine (pair.py)
+
+
+def test_a_pair_runs_both_releases_in_turn_and_records_every_run(tmp_path, vtopctl):
+    (tmp_path / "work").mkdir()
+    out = tmp_path / "out"
+    argv = ["--bin", f"v1={vtopctl}", "--bin", f"v2={vtopctl}", "--work", str(tmp_path / "work"), "--out", str(out)]
+    sizes = ["--files", "4", "--large", "6", "--warm-up", "2", "--keep-cache"]
+    done = subprocess.run(
+        [sys.executable, os.path.join(os.path.dirname(HERE), "scale", "pair.py"), *argv, *sizes],
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    with open(out / "runs.csv", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert {row["outcome"] for row in rows} == {"ok"}
+    archives = [(row["phase"], row["version"], row["files"]) for row in rows if row["step"] == "archive"]
+    assert archives == [
+        ("warm-up", "v1", "2"),
+        ("warm-up", "v2", "2"),
+        *[("pair", version, "4") for version in ("v1", "v2", "v2", "v1", "v1", "v2")],
+        ("passes", "v2", "4"),
+        ("large", "v1", "6"),
+        ("large", "v2", "6"),
+    ]
+    assert len([row for row in rows if row["step"] == "idle_pass"]) == 6 * 3 + 2 * 8
+    machine = json.loads((out / "machine.json").read_text())
+    assert machine["order"][:2] == ["v1", "v2"]
+    assert len(machine["sha256"]["v1"]) == 64

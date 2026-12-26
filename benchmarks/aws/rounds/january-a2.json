@@ -1,0 +1,49 @@
+{
+  "name": "january-a2",
+  "issues": [
+    746,
+    748
+  ],
+  "about": "Files under kills and rotation at full size: Fluent Bit and Vector with the revised settings, then VTOP on the same cells.",
+  "instance_type": "c6i.4xlarge",
+  "root_gib": 30,
+  "data_gib": 200,
+  "swap_gib": 32,
+  "hours": 16,
+  "min_hours": 12,
+  "extras_usd": 1.0,
+  "gate": {
+    "minutes": 45,
+    "stages": [
+      {
+        "kind": "archive",
+        "plan": "smoke"
+      },
+      {
+        "kind": "spool",
+        "plan": "smoke"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "name": "files-correct-others",
+      "kind": "spool",
+      "plan": "jan-files-correct-others",
+      "minutes": 582,
+      "sources": [
+        "file"
+      ]
+    },
+    {
+      "name": "files-correct",
+      "kind": "spool",
+      "plan": "jan-files-correct-vtop",
+      "minutes": 192,
+      "sources": [
+        "file"
+      ],
+      "assert": "spool_compare.assert_kill_points"
+    }
+  ]
+}

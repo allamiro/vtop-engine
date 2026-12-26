@@ -172,15 +172,17 @@ def _started_at(run_dir: str) -> str:
     return started
 
 
-def current_runs(runs: list[str], repo: str = REPO) -> list[str]:
-    """The committed runs no other committed run supersedes, in their order, after checking every `supersedes`:
-    it names a committed run in the same results directory, of the same kind, that started before the run that
-    names it, and no chain of them loops."""
+def superseded(runs: list[str], repo: str = REPO, *, results: str = RESULTS, images: str = IMAGES,
+               allow_latency_run: bool = True) -> dict[str, str]:
+    """{run id: the id of the run it supersedes}, after checking every `supersedes`: it names a committed run in
+    the same results directory, of the same kind, that started before the run that names it, and no chain of them
+    loops. `results` and `images` are the kind's directories (compare_common/regenerate.py passes its own)."""
     by_id = {os.path.basename(run): run for run in runs}
     names: dict[str, str] = {}
     for run in runs:
         try:
-            own = run_outputs.resolve(run, repo, IMAGES, allow_latency_run=True, allow_supersedes=True)
+            own = run_outputs.resolve(run, repo, images, allow_latency_run=allow_latency_run,
+                                      allow_supersedes=True)
         except run_outputs.OutputsRefused as exc:
             raise Refused(str(exc)) from exc
         if own is None or own.supersedes is None:
@@ -188,7 +190,7 @@ def current_runs(runs: list[str], repo: str = REPO) -> list[str]:
         rel = os.path.relpath(run, repo)
         target = by_id.get(own.supersedes)
         if target is None:
-            raise Refused(f"{rel} supersedes {own.supersedes!r}, which is not a committed run in {RESULTS}/")
+            raise Refused(f"{rel} supersedes {own.supersedes!r}, which is not a committed run in {results}/")
         kind, target_kind = run_outputs.run_kind(run), run_outputs.run_kind(target)
         if kind != target_kind:
             raise Refused(f"{rel} supersedes {own.supersedes!r}, which is a {target_kind} run, not a {kind} run: "
@@ -203,10 +205,15 @@ def current_runs(runs: list[str], repo: str = REPO) -> list[str]:
             seen.append(at)
     for run_id, target in names.items():
         if not _started_at(by_id[target]) < _started_at(by_id[run_id]):
-            raise Refused(f"{RESULTS}/{run_id} supersedes {target!r}, which started {_started_at(by_id[target])}, "
+            raise Refused(f"{results}/{run_id} supersedes {target!r}, which started {_started_at(by_id[target])}, "
                           f"not before it ({_started_at(by_id[run_id])}): a run replaces only an earlier one")
-    superseded = set(names.values())
-    return [run for run in runs if os.path.basename(run) not in superseded]
+    return names
+
+
+def current_runs(runs: list[str], repo: str = REPO) -> list[str]:
+    """The committed runs no other committed run supersedes, in their order (`superseded` checks each claim)."""
+    replaced = set(superseded(runs, repo).values())
+    return [run for run in runs if os.path.basename(run) not in replaced]
 
 
 def current_run(kind: str, repo: str = REPO) -> str:

@@ -194,3 +194,124 @@ def test_a_refused_verify_fault_row_is_drawn_as_a_refusal_not_a_score(tmp_path):
     line = next(row for row in scoreboard.splitlines() if row.startswith("| corrupt objects committed past"))
     assert "| refused |" in line and line.rstrip().endswith("| no comparison |"), line
     assert "behind on: corrupt objects committed past" not in page
+
+
+@pytest.mark.parametrize("kind", ["archive", "spool"])
+def test_a_page_says_how_its_run_measured_the_first_object_after_a_restart(kind, tmp_path):
+    from compare_common import kills
+
+    fixture = importlib.import_module(f"{kind}_compare.fixture")
+    spec = importlib.import_module(f"{kind}_compare.report").REPORT
+    run = fixture.write_run(str(tmp_path / "runs"))
+    path = os.path.join(run, "environment.json")
+    with open(path) as handle:
+        env = json.load(handle)
+    pages = {}
+    for name, marks in (("old", {}), ("new", kills.RECORDED)):
+        with open(path, "w") as handle:
+            json.dump({**{k: v for k, v in env.items() if k not in kills.RECORDED}, **marks}, handle)
+        creport.build(run, spec, str(tmp_path), doc_path=str(tmp_path / f"{name}.md"),
+                      img_dir=str(tmp_path / "img"))
+        pages[name] = (tmp_path / f"{name}.md").read_text()
+    assert kills.OLD_MEASURE in pages["old"] and kills.NEW_MEASURE not in pages["old"]
+    assert kills.NEW_MEASURE in pages["new"] and kills.OLD_MEASURE not in pages["new"]
+    # Nothing else on the page depends on it.
+    assert pages["old"].replace(kills.OLD_MEASURE, "") == pages["new"].replace(kills.NEW_MEASURE, "")
+
+
+@pytest.mark.parametrize("plan, share", [("full", "ten"), ("verify-readback", "five")])
+def test_the_fault_chart_names_the_share_of_objects_its_own_plan_corrupted(plan, share, tmp_path, monkeypatch):
+    # `verify-readback` corrupts one object in five (#746), the other plans one in ten.
+    from archive_compare import fixture
+    from archive_compare.report import REPORT
+
+    drawn, draw = {}, creport.draw_chart
+    monkeypatch.setattr(creport, "draw_chart", lambda plt, chart, *rest: (
+        drawn.update({chart.name: chart.subtitle}), draw(plt, chart, *rest))[1])
+    run = fixture.write_run(str(tmp_path), plan_name=plan)
+    creport.build(run, REPORT, str(tmp_path), doc_path=str(tmp_path / "page.md"), img_dir=str(tmp_path / "img"))
+    assert f"a read-back of one object in {share}." in (tmp_path / "page.md").read_text()
+    assert f"a read-back of one object in {share}." in drawn["archive-verify-fault"]
+
+
+def test_the_axis_label_stays_inside_the_chart_beside_six_digit_ticks(tmp_path):
+    # The fixture's Fluent Bit drains 180,000 lines/s: the ticks pushed "lines/s" off the left edge.
+    from spool_compare import fixture
+    from spool_compare.report import REPORT
+
+    run = fixture.write_run(str(tmp_path), plan_name="full")
+    rows, env = schema.load_run(run, REPORT.kind)
+    systems = env["plan"]["systems"]
+    plt = creport.setup_matplotlib("test")
+    kept = []
+
+    class Keep:
+        """pyplot, except that a chart stays open to be measured."""
+        close = staticmethod(kept.append)
+
+        def __getattr__(self, name):
+            return getattr(plt, name)
+
+    chart = next(c for c in REPORT.charts if c.name == "spool-drain-throughput")
+    creport.draw_chart(Keep(), chart, rows, REPORT.kind, systems,
+                       {s: creport.primary_profile(env["plan"], s) for s in systems}, {s: s for s in systems},
+                       REPORT.group_label, "footer", str(tmp_path))
+    (fig,) = kept
+    try:
+        assert max(fig.axes[0].get_yticks()) >= 100_000
+        assert all(ax.yaxis.label.get_window_extent().x0 >= 0 for ax in fig.axes)
+    finally:
+        plt.close(fig)
+
+
+def test_every_committed_crash_run_carries_the_note_of_the_old_measure():
+    from compare_common import kills
+
+    for kind in ("archive", "spool"):
+        for run in regenerate.current_runs(kind):
+            with open(os.path.join(run, "environment.json")) as handle:
+                env = json.load(handle)
+            with open(os.path.join(run, "report.json")) as handle:
+                page = os.path.join(regenerate.REPO, json.load(handle)["doc"])
+            with open(page) as handle:
+                assert kills.measure_note(env) in handle.read(), page
+
+
+def test_a_corrected_run_says_so_on_its_page_and_on_the_summary():
+    """A correction names a committed run, and stands above the first figure of every page that draws it."""
+    from compare_common import corrections
+
+    pages = {}
+    for kind in ("archive", "spool"):
+        for run in regenerate.current_runs(kind):
+            with open(os.path.join(run, "report.json")) as handle:
+                pages[os.path.basename(run)] = os.path.join(regenerate.REPO, json.load(handle)["doc"])
+    assert set(corrections.CORRECTIONS) == {"spool-v0127-rotation", "spool-v0127-crash", "spool-v0127-drain"}
+    summary = os.path.join(regenerate.REPO, "docs", "benchmarks", "comparison-summary.md")
+    with open(summary) as handle:
+        summary_text = handle.read()
+    for run_id in corrections.CORRECTIONS:
+        assert run_id in pages, f"{run_id} is not a current run: remove its correction, or commit the run"
+        with open(pages[run_id]) as handle:
+            page = handle.read()
+        assert corrections.note(run_id) in page
+        assert page.index(corrections.note(run_id)) < page.index("## Scoreboard") < page.index("![")
+        assert corrections.note(run_id) in summary_text
+    assert corrections.note("a-run-without-one") == ""
+
+
+def test_a_chart_of_a_column_that_older_live_runs_did_not_fill_is_left_out_and_named(tmp_path):
+    from archive_compare import fixture
+    from archive_compare.report import REPORT
+
+    title = "Objects written at a steady rate"
+    for name, blank in (("new", False), ("old", True)):
+        run = fixture.write_run(str(tmp_path / name), plan_name="dec-live")
+        if blank:
+            for system in ("connect-lenses", "vtop", "vector"):
+                fixture.update_rows(run, system, "live", objects="", object_size_p50_bytes="")
+        page = tmp_path / name / "page.md"
+        creport.build(run, REPORT, str(tmp_path), doc_path=str(page), img_dir=str(tmp_path / name / "img"))
+        text = page.read_text()
+        assert (f"## {title}" in text) is not blank and ("| object size p50, bytes |" in text) is not blank
+        assert (title in text.split("Not run in this plan, so not drawn: ")[1].split("\n")[0]) is blank

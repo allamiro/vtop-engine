@@ -43,9 +43,8 @@ REPORT = creport.Report(
            "copytruncate; rotated files are kept); each tool reads the same directory read-only in 2 CPUs and "
            "2 GiB and writes to the same lab MinIO, one object per about 32 MiB or 60 s, gzip (#748). Every gap "
            "and duplicate is counted by an independent checker against the seeded ids after the tool has run to "
-           "quiescence with no further fault. Fluent Bit's tail offsets may trail or lead delivery by its own "
-           "documentation: a gap there is a measured consequence of its documented cursor, shown beside the "
-           "settings that decide it (`storage.type`, `db.sync`), not a statement about speed."),
+           "quiescence with no further fault. Fluent Bit's documentation says that after an unexpected "
+           "stop its tail offset may trail what it processed. The settings it ran with are in `environment.json`."),
     charts=(
         creport.Chart("spool-drain-throughput", "Drain throughput",
                       "A pre-written backlog across rotated files, drained to quiescence; source bytes in the store.",
@@ -59,7 +58,9 @@ REPORT = creport.Report(
                       "The generator at half the slowest tool's median drain rate, 10 minutes after a 2 minute "
                       "warm-up; per line.",
                       (M("p50", "write-to-visible p50, ms", "visible_p50_ms", "lower", ("live",), digits=0),
-                       M("p99", "write-to-visible p99, ms", "visible_p99_ms", "lower", ("live",), digits=0))),
+                       M("p99", "write-to-visible p99, ms", "visible_p99_ms", "lower", ("live",), digits=0),
+                       M("twice", "lines archived twice, % of the lines written", "duplicates", "lower", ("live",),
+                         share_of="records_expected", unsustained=True))),
         creport.Chart("spool-crash", "What a kill -9 and a rotation cost",
                       "Summed over the runs, three kills planned per run; a run whose later triggers never fired is "
                       "left out of the totals and named. K1: at the start of the Nth PUT; K2: right after "

@@ -913,6 +913,77 @@ def test_the_tap_is_refused_in_a_drain_or_live_cell():
     tap.refuse_in_cell("verify-fault")
 
 
+async def _dial(port):
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    return reader, writer
+
+
+async def _reset(reader):
+    try:
+        return await asyncio.wait_for(reader.read(1), 5) == b""
+    except ConnectionError:
+        return True
+
+
+def test_an_outage_resets_what_is_open_counts_what_is_dialled_and_ends_by_itself(tmp_path):
+    trace = str(tmp_path / "tap.csv")
+
+    async def test(t, port, events):
+        await _client(port, [("PUT", "/b/before", b"abc")])
+        before = t.state()["last_put_ok_at"]
+        idle, _w1 = await _dial(port)
+        busy, busy_writer = await _dial(port)
+        busy_writer.write(b"PUT /b/cut HTTP/1.1\r\nHost: minio:9000\r\nContent-Length: 3\r\n\r\nabc")
+        await asyncio.sleep(0.1)  # the store answers after 0.5 s
+        t.outage(0.6)
+        assert await _reset(idle) and await _reset(busy)
+        for _ in range(3):
+            reader, _writer = await _dial(port)
+            assert await _reset(reader)
+        entry = t.state()["outages"][0]
+        assert (entry["refused"], entry["cut"]) == (3, 1)
+        assert entry["ends_at"] - entry["started_at"] == pytest.approx(0.6)
+        with pytest.raises(tap.TapRefused, match="an outage is running"):
+            t.outage(1)
+        assert t.state()["last_put_ok_at"] == before > 0  # the request that was cut off was not answered
+        await asyncio.sleep(0.6)
+        assert await _client(port, [("PUT", "/b/after", b"abc")]) == [b"hello world"]
+        assert t.state()["last_put_ok_at"] > entry["ends_at"] and t.state()["outages"] == [entry]
+        t.close()
+
+    asyncio.run(_with_tap(test, trace_path=trace, delay=lambda line: 0.5 if "/b/cut" in line else 0.0))
+    rows = _trace_rows(trace)
+    assert [r["path"] for r in rows if r["method"]] == ["/b/before", "/b/after"]
+    assert [r["killed"] for r in rows if not r["method"]] == ["outage"] * 3
+
+
+def test_an_outage_of_no_time_cuts_and_refuses_nothing():
+    async def test(t, port, events):
+        reader, writer = await _dial(port)
+        t.outage(0)
+        writer.write(b"GET /b/k HTTP/1.1\r\nHost: minio:9000\r\n\r\n")
+        assert (await reader.readuntil(b"\r\n\r\n")).startswith(b"HTTP/1.1 200")
+        assert [(o["refused"], o["cut"]) for o in t.outages] == [(0, 0)]
+        with pytest.raises(tap.TapRefused):
+            t.outage(-1)
+        writer.close()
+
+    asyncio.run(_with_tap(test))
+
+
+def test_the_taps_control_port_starts_an_outage():
+    async def test(t, port, events):
+        control = await asyncio.start_server(lambda r, w: tap._control(t, r, w), "127.0.0.1", 0)
+        body = b'{"seconds": 0}'
+        reader, writer = await _dial(control.sockets[0].getsockname()[1])
+        writer.write(b"POST /outage HTTP/1.1\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        answer = await reader.read()
+        assert answer.startswith(b"HTTP/1.1 200") and len(json.loads(answer.split(b"\r\n\r\n", 1)[1])["outages"]) == 1
+        control.close()
+
+    asyncio.run(_with_tap(test))
+
+
 def test_the_tap_traces_every_request(tmp_path):
     trace = str(tmp_path / "tap.csv")
 
@@ -1078,3 +1149,71 @@ def test_the_runners_record_the_engine_commit_as_vtop_commit(kind, monkeypatch):
     args = argparse.Namespace(no_disk_probe=True, tool_cpus="2", tool_memory="2g")
     comparable = module.comparable_block(args, plan, "vtop-compare:x", {})
     assert comparable["vtop_commit"] == "e" * 40 and "harness_commit" not in comparable
+
+
+# ------------------------------------------- the first object after a restart
+
+
+def _at(*seconds):
+    return [{"lastModified": f"2026-11-22T00:{int(s) // 60:02d}:{s % 60:06.3f}Z"} for s in seconds]
+
+
+def _lives(*lives):
+    """(killed, restart asked for, restarted) from seconds after the listing's midnight."""
+    base = checker.parse_time("2026-11-22T00:00:00Z")
+    return [kills.Life(*(base + s for s in life)) for life in lives]
+
+
+def test_a_restart_never_borrows_an_object_of_a_later_life():
+    lives = _lives((10, 11, 11.5), (20, 21, 21.5), (30, 31, 31.5))
+    none = kills.NONE_BEFORE_NEXT_KILL
+    # The v0.11.1 rotation runs: nothing until 60 s after the last restart. They recorded 70.2 for this.
+    assert kills.first_objects(_at(5, 91.7), lives) == [none, none, "60.2"]
+    # An object in the second life belongs to the second restart alone.
+    assert kills.first_objects(_at(21.9, 91.7), lives) == [none, "0.4", "60.2"]
+    assert kills.first_objects(_at(12, 22, 32), lives) == ["0.5", "0.5", "0.5"]
+
+
+def test_an_object_between_a_kill_and_the_restart_belongs_to_no_restart():
+    # A PUT the killed process had sent, finished by the store after the kill, is not the next life's work.
+    lives = _lives((10, 11, 11.5), (20, 21, 21.5))
+    assert kills.first_objects(_at(10.2, 20.3, 25), lives) == [kills.NONE_BEFORE_NEXT_KILL, "3.5"]
+
+
+def test_an_object_written_while_the_start_command_returns_counts_as_at_once():
+    assert kills.first_objects(_at(11.2), _lives((10, 11, 11.5))) == ["0.0"]
+
+
+def test_a_last_life_that_writes_nothing_says_so():
+    assert kills.first_objects(_at(5), _lives((10, 11, 11.5))) == [kills.NONE_IN_THE_RUN]
+    assert kills.first_objects([], _lives((10, 11, 11.5))) == [kills.NONE_IN_THE_RUN]
+
+
+@pytest.mark.parametrize("gaps, middle", [
+    (["1.0", "9.0", "3.0"], "3.0"),
+    (["1.0", "2.0"], "1.5"),
+    (["0.4", kills.NONE_BEFORE_NEXT_KILL, "60.2"], "60.2"),  # none is longer than any gap, not left out
+    ([kills.NONE_BEFORE_NEXT_KILL, kills.NONE_BEFORE_NEXT_KILL, "60.2"], kills.NONE_BEFORE_NEXT_KILL),
+    (["0.4", kills.NONE_BEFORE_NEXT_KILL], kills.NONE_BEFORE_NEXT_KILL),
+    ([kills.NONE_IN_THE_RUN], kills.NONE_IN_THE_RUN),
+])
+def test_the_run_s_median_counts_a_restart_with_no_object_as_the_longest(gaps, middle):
+    assert kills.median_gap(gaps) == middle
+
+
+def test_a_failed_run_s_kills_are_kept_with_the_gap_left_empty(tmp_path):
+    log = kills.KillLog(str(tmp_path / "kills.csv"), "r")
+    item = plans.Planned("vector", "acks", "crash-K3", 1, {}, {}, "correctness")
+    log.add(item, kills.schedule(1, "K3", 1, 1)[0], "K3", 10.0, "", 11.0, 11.5, "x")
+    log.write()
+    with open(tmp_path / "kills.csv", newline="") as handle:
+        (row,) = csv.DictReader(handle)
+    assert row["killed_at"] == "10.000" and row["seconds_to_first_object_after_restart"] == ""
+
+
+def test_a_crash_run_started_with_the_old_measure_is_not_resumed_with_the_new_one():
+    crash, drain = {"cells": [{"cell": "smoke"}, {"cell": "crash-K1"}]}, {"cells": [{"cell": "drain"}]}
+    with pytest.raises(schema.RunRefused, match="first object after a restart"):
+        kills.check_resume({"plan": crash})
+    kills.check_resume({"plan": drain})
+    kills.check_resume({"plan": crash, **kills.RECORDED})

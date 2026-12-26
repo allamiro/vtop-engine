@@ -1,0 +1,43 @@
+{
+  "name": "link-four-tools",
+  "issues": [
+    747
+  ],
+  "about": "Files over a shaped link to the lab store with four tools. The projection is 41.9 hours, mostly waiting on a 10 Mbit/s link, so the small host is enough.",
+  "instance_type": "m6i.xlarge",
+  "root_gib": 30,
+  "data_gib": 100,
+  "swap_gib": 8,
+  "hours": 48,
+  "min_hours": 45,
+  "extras_usd": 0.6,
+  "kernel_modules": [
+    "ifb",
+    "sch_netem",
+    "sch_tbf",
+    "sch_ingress",
+    "cls_u32",
+    "act_mirred",
+    "act_police"
+  ],
+  "gate": {
+    "minutes": 45,
+    "stages": [
+      {
+        "kind": "link",
+        "plan": "smoke"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "name": "full",
+      "kind": "link",
+      "plan": "full",
+      "minutes": 2530,
+      "sources": [
+        "whole-file"
+      ]
+    }
+  ]
+}

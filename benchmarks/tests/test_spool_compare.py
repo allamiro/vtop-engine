@@ -3,6 +3,7 @@ kill and rotation drivers, the configuration rules, and the shared tests of #744
 `spool` kind. No Docker: the drivers take their actions as callables."""
 from __future__ import annotations
 
+import csv
 import gzip
 import json
 import os
@@ -10,14 +11,15 @@ import re
 
 import pytest
 
-from compare_common import checker, kills, lab, registry, runner, schema
+from compare_common import checker, environment, kills, lab, registry, runner, schema
 from compare_common import plan as plans
-from spool_compare import fixture, generator, run
+from spool_compare import assert_drained, assert_kill_points, fixture, generator, run
 from spool_compare.kind import KIND
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPOOL = os.path.join(os.path.dirname(HERE), "spool_compare")
 TAG = "abcd1234"
+PLANS = sorted(plans.load_plans(os.path.join(SPOOL, "plans.json"))["plans"])
 
 
 def _spool(tmp_path, rotation, rotate_bytes=10_000, name="s"):
@@ -231,7 +233,7 @@ def test_a_tool_whose_documented_best_config_cannot_be_written_is_a_refused_row_
 # ----------------------------------------------- shared #744 tests, spool kind
 
 
-@pytest.mark.parametrize("name", ["smoke", "hosted-crash", "hosted-rotation", "full"])
+@pytest.mark.parametrize("name", PLANS)
 def test_every_shipped_plan_is_one_the_kind_can_run(name):
     plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), name)
     plans.check_plan(plan, KIND)
@@ -242,10 +244,24 @@ def test_every_shipped_plan_is_one_the_kind_can_run(name):
 
 
 def test_hosted_plans_hold_correctness_cells_only():
-    for name in ("hosted-crash", "hosted-rotation"):
+    for name in ("hosted-crash", "hosted-rotation", "hosted-spool", "hosted-live"):
         plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), name)
         assert plan["host_class"] == "hosted"
         assert {KIND.cells[c["cell"]] for c in plan["cells"]} == {"correctness"}
+
+
+def test_every_cell_run_on_the_file_source_is_run_on_the_syslog_spool_source():
+    # A cell on one of VTOP's two sources says nothing about the other: they are read by different code.
+    loaded = plans.load_plans(os.path.join(SPOOL, "plans.json"))
+
+    def held(names, source):
+        return {(cell["cell"], variant["rotation"]) for name in names for cell in loaded["plans"][name]["cells"]
+                for variant in cell["variants"] if variant["source"] == source}
+
+    for names in (
+            ("hosted-crash", "hosted-rotation", "hosted-spool"), ("hosted-live",), ("full", "full-spool"),
+            ("jan-drain-spool", "jan-live", "jan-spool-correct", "jan-files-correct-vtop")):
+        assert held(names, "file") <= held(names, "syslog-spool"), names
 
 
 def test_compose_limits_are_identical_within_a_limit_class():
@@ -358,23 +374,287 @@ def test_live_rate_counts_only_the_profiles_that_run_the_live_cell(tmp_path):
     assert run.live_rate(run_dir, item, 0.5, None, run.live_participants(plan)) == 50.0
 
 
-def test_first_object_after_each_restart():
-    listing = [{"lastModified": "2026-11-22T00:00:10Z"}, {"lastModified": "2026-11-22T00:00:30Z"}]
+def test_the_kills_of_a_run_are_recorded_with_the_gap_of_each_restart(tmp_path):
+    # Through the runner's own bookkeeping: three lives, one object, written in the last of them.
+    env = fixture.environment("r")
+    driver = run.Runner(None, env, str(tmp_path), "")
+    item = plans.Planned("vtop", "strong", "crash-K4-rotation", 1, {"source": "file", "rotation": "rename"}, {},
+                         "correctness")
     base = checker.parse_time("2026-11-22T00:00:00Z")
-    assert run.first_object_after(listing, [base + 5, base + 20]) == "7.5"
-    assert run.first_object_after(listing, [base + 40]) == ""
+    points = kills.schedule(748, "K4", 1, 3)
+    for point, at in zip(points, (10, 20, 30)):
+        driver.kill_log.add(item, point, "K4", base + at, "", base + at + 1, base + at + 1.5, "last line")
+    listing = [{"lastModified": "2026-11-22T00:01:31.700Z"}]
+    assert driver.kill_log.first_object(listing) == kills.NONE_BEFORE_NEXT_KILL
+    driver.kill_log.write()
+    driver.kill_log.write()  # written once
+    with open(tmp_path / "kills.csv", newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert tuple(rows[0]) == kills.KILLS_COLUMNS
+    assert [row["seconds_to_first_object_after_restart"] for row in rows] == [
+        kills.NONE_BEFORE_NEXT_KILL, kills.NONE_BEFORE_NEXT_KILL, "60.2"]
+    assert [row["index"] for row in rows] == ["0", "1", "2"]
 
 
-@pytest.mark.parametrize("name", ["smoke", "hosted-crash", "full"])
+@pytest.mark.parametrize("name", PLANS)
 def test_every_put_trigger_is_reachable_with_whole_32_mib_objects(name):
     # Fluent Bit and Vector upload one object per 32 MiB: the backlog must hold at least
     # kills x the largest Nth PUT of them, or a trigger can never fire (review of #908).
+    # VTOP writes a manifest beside each object, and no object of it holds lines of two files.
     plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), name)
+    alone = plan["systems"] == ["vtop"]
     for cell in plan["cells"]:
         if cell["cell"] in ("crash-K1", "crash-K2"):
             params = cell["params"]
-            need = params["kills_per_run"] * params.get("n_range", (2, 12))[1] * 32 * 2**20
-            assert params["records"] * 201 >= need, (cell["cell"], params)
+            puts = params["kills_per_run"] * params.get("n_range", (2, 12))[1]
+            size = min(32 * 2**20, params["rotate_bytes"]) if alone else 32 * 2**20
+            assert params["records"] * 201 >= puts / (2 if alone else 1) * size, (cell["cell"], params)
+
+
+WIDTH = 8  # max_concurrent_batches in tools/vtop/strong.yaml: a batch keeps its place until its manifest is stored
+
+
+@pytest.mark.parametrize("name, sure", [("hosted-spool", False), ("full-spool", True), ("jan-spool-correct", True)])
+def test_the_spool_kills_fall_on_both_sides_of_the_first_archived_batch(name, sure):
+    """The first 8 PUTs can all be objects without a manifest: with every kill at one of them, as [2, 8] had it, no kill
+    came after an archived line. The 17th PUT comes when at least one batch is archived, whatever the order."""
+    with open(os.path.join(SPOOL, "tools", "vtop", "strong.yaml"), encoding="utf-8") as handle:
+        assert f"max_concurrent_batches: {WIDTH}\n" in handle.read()
+    plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), name)
+    for kind in ("K1", "K2"):
+        cell, = [one for one in plan["cells"] if one["cell"] == f"crash-{kind}"]
+        params = cell["params"]
+        drawn = [point.n for run_of in range(1, cell["repetitions"] + 1)
+                 for point in kills.schedule(params["kill_seed"], kind, run_of, params["kills_per_run"],
+                                             n_range=tuple(params["n_range"]))]
+        assert min(drawn) <= WIDTH, drawn
+        assert max(drawn) >= (2 * WIDTH + 1 if sure else WIDTH + 2), drawn
+
+
+# Seconds from a start to VTOP's first archived batch, the soonest and the latest seen, and lines a second from then on.
+# Hosted: the syslog spool in batches of 16 MiB, December 2026. Dedicated: files in batches of 32 MiB, v0.12.7.
+HOSTED, DEDICATED = (1.3, 2.0, 320_000), (2.3, 3.5, 360_000)
+
+
+@pytest.mark.parametrize("name, measured", [
+    ("hosted-spool", HOSTED), ("full-spool", DEDICATED), ("jan-spool-correct", DEDICATED)])
+def test_the_timed_spool_kills_come_after_the_first_archived_line_and_before_the_last(name, measured):
+    """At 5 to 40 s, the default, VTOP had archived every line before the first kill of each run."""
+    soonest, latest, speed = measured
+    plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), name)
+    cell, = [one for one in plan["cells"] if one["cell"] == "crash-K3"]
+    params = cell["params"]
+    assert "seconds_range" in params
+    for run_of in range(1, cell["repetitions"] + 1):
+        at = [point.at_seconds for point in kills.schedule(params["kill_seed"], "K3", run_of, params["kills_per_run"],
+                                                           seconds_range=tuple(params["seconds_range"]))]
+        assert at[0] > latest + 0.5, at
+        # What is archived is not done again, so the lives of a run add up.
+        assert sum(max(one - soonest, 0) for one in at) * speed < params["records"], at
+
+
+def _kill_run(tmp_path, before, *, log="", source="syslog-spool", **changes):
+    """A run of one K1 row with a kill at each of `before` (lines archived by then), 100 seconds apart. `changes` are
+    made to the row."""
+    env = fixture.environment("r")
+    plan = plans.select(plans.load_plans(os.path.join(SPOOL, "plans.json")), "hosted-spool")
+    cell, = [one for one in plan["cells"] if one["cell"] == "crash-K1"]
+    env["plan"] = {**plan, "cells": [{**cell, "repetitions": 1}]}
+    environment.save(str(tmp_path), env)
+    driver = run.Runner(None, env, str(tmp_path), "")
+    item = plans.Planned("vtop", "strong", "crash-K1", 1, {"source": source, "rotation": "rename"}, {}, "correctness")
+    row = runner.base_row(env, item, system_version="x", image_digest="x", config_sha256="x")
+    row.update({"status": "ok", "started_at": "t", "wall_seconds": "1", "records_expected": "1000", "gaps": "0",
+                "torn_objects": "0", "unexpected": "0", "unnamed_only": "0", "kills": str(len(before)),
+                "kills_planned": str(len(before)), "altered_lines": "0", **changes})
+    schema.append_row(os.path.join(str(tmp_path), "spool.csv"), KIND, row)
+    base = checker.parse_time("2026-12-25T12:00:00Z")
+    for index, point in enumerate(kills.schedule(748, "K1", 1, len(before))):
+        at = base + 100 * index
+        driver.kill_log.add(item, point, "K1", at, "", at + 1, at + 2, "last line")
+    driver.kill_log.before("records_archived_before", before)
+    driver.kill_log.write()
+    logs = tmp_path / "logs" / f"vtop-strong-crash-K1-1-{source}-rename"
+    logs.mkdir(parents=True)
+    (logs / "vtop.log").write_text(log)
+    return str(tmp_path)
+
+
+@pytest.mark.parametrize("before, code, says", [
+    ([0, 500, 1000], 0, "kill points: 1 kills of K1 "), ([1, 0, 0], 0, "kill points: 1 kills"),
+    ([999, 0, 0], 0, "kill points: 1 kills"),
+    ([0, 0, 0], 3, "NOT SHOWN"), ([1000, 1000, 0], 3, "NOT SHOWN"), (["", "", ""], 3, "3 not measured")])
+def test_a_run_says_whether_a_kill_came_when_some_of_the_lines_were_archived(tmp_path, capsys, before, code, says):
+    assert assert_kill_points.main([_kill_run(tmp_path, before)]) == code
+    assert says in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("archived, gaps, code, shown", [
+    ({"K1": 500, "K2": 500, "K3": 500}, "0", 0, []), ({"K1": 500, "K2": 500, "K3": 1000}, "0", 3, ["K3"]),
+    ({"K1": 0, "K2": 500, "K3": 1000}, "0", 3, ["K1", "K3"]), ({"K1": 500, "K3": 500}, "0", 0, []),
+    ({"K1": 500, "K2": 500, "K3": 1000}, "1", 1, ["K3"])])
+def test_one_kind_of_kill_does_not_answer_for_another(tmp_path, capsys, archived, gaps, code, shown):
+    """In a hosted run every K3 kill came after the last line, and the kills of K1 and K2 made the check pass."""
+    count = str(3 * len(archived))
+    run_dir = _kill_run(tmp_path, [500, 500, 500], gaps=gaps, kills=count, kills_planned=count)
+    path = tmp_path / "kills.csv"
+    with open(path, newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    with open(path, "w", newline="") as handle:
+        table = csv.DictWriter(handle, kills.KILLS_COLUMNS)
+        table.writeheader()
+        table.writerows({**row, "kind": kind, "records_archived_before": count}
+                        for kind, count in archived.items() for row in rows)
+    assert assert_kill_points.main([run_dir]) == code
+    said = [line for line in capsys.readouterr().out.splitlines() if "NOT SHOWN" in line]
+    assert [line.split("no kill of ")[1].split()[0] for line in said] == shown
+
+
+@pytest.mark.parametrize("changes, code, says", [
+    ({}, 0, "the lines: 1 VTOP rows lost and spoilt nothing, 0 did"),
+    ({"gaps": "2"}, 1, "LOSS: vtop/strong/crash-K1/1/syslog-spool/rename: gaps 2 of 1000 lines"),
+    ({"torn_objects": "1"}, 1, "torn_objects 1 of"), ({"unexpected": "7"}, 1, "unexpected 7 of"),
+    ({"unnamed_only": "3"}, 1, "unnamed_only 3 of"),                     # `gaps` is 0, and the lines are not archived
+    ({"altered_lines": "4"}, 1, "altered_lines 4 of"),
+    ({"unnamed_only": ""}, 3, "unnamed_only was not counted"),           # a table from before the column
+    ({"altered_lines": ""}, 3, "altered_lines was not counted"),
+    ({"status": "failed", "note": "it exited"}, 3, "failed: it exited"), ({"duplicates": "9"}, 0, "0 did")])
+def test_good_kill_points_do_not_read_like_a_pass_on_loss(tmp_path, capsys, changes, code, says):
+    assert assert_kill_points.main([_kill_run(tmp_path, [0, 500, 600], **changes)]) == code
+    out = capsys.readouterr().out
+    assert says in out and "This says nothing of loss" in out
+
+
+@pytest.mark.parametrize("changes, says", [
+    ({"kills": "2", "kills_planned": "3"}, "2 of 3 planned kills"),
+    ({"kills_planned": ""}, "how many kills it had, or was to have, was not counted"),
+    ({"kills": "4", "kills_planned": "4"}, "4 kills, and kills.csv lists 3")])
+def test_a_row_with_fewer_kills_than_planned_or_listed_is_no_full_trial(tmp_path, capsys, changes, says):
+    assert assert_kill_points.main([_kill_run(tmp_path, [0, 500, 600], **changes)]) == 3
+    assert says in capsys.readouterr().out
+
+
+def test_a_loss_is_said_whatever_can_be_said_of_the_kills(tmp_path, capsys):
+    run_dir = _kill_run(tmp_path, [0, 0, 0], gaps="2")
+    assert assert_kill_points.main([run_dir]) == 1 and "NOT SHOWN" in capsys.readouterr().out
+    os.remove(tmp_path / "kills.csv")
+    assert assert_kill_points.main([run_dir]) == 1
+    assert "the kills cannot be judged" in capsys.readouterr().out
+
+
+def test_a_planned_vtop_row_that_is_not_there_is_no_pass_and_another_tools_loss_is_a_measurement(tmp_path, capsys):
+    run_dir = _kill_run(tmp_path, [0, 500, 600])
+    env = schema.read_environment(run_dir)
+    env["plan"]["cells"][0]["repetitions"] = 2
+    environment.save(run_dir, env)
+    assert assert_kill_points.main([run_dir]) == 3
+    assert "NO RESULT: vtop/strong/crash-K1/2/syslog-spool/rename: the run holds no such row" in capsys.readouterr().out
+    (tmp_path / "other").mkdir()
+    run_dir = _kill_run(tmp_path / "other", [0, 500, 600])
+    path = os.path.join(run_dir, "spool.csv")
+    row, = schema.read_rows(path, KIND)
+    schema.append_row(path, KIND, {**row, "system": "vector", "profile": "acks", "gaps": "40", "kills": ""})
+    assert assert_kill_points.main([run_dir]) == 0
+    assert "measured: vector/acks/crash-K1/1/syslog-spool/rename: gaps 40 of 1000" in capsys.readouterr().out
+
+
+GONE = "the tool exited before the run reached quiescence (its container exited 137, OOMKilled {})"
+
+
+NO_END = "no quiescence within 12 minutes ({} objects) (its container is still running)"
+
+
+def test_the_words_of_a_drain_that_did_not_finish_are_those_of_the_runner():
+    now = iter(range(0, 10_000, 100))
+    for running, says in ((False, GONE), (True, NO_END.format(0))):
+        with pytest.raises(runner.ToolFailed) as raised:
+            run.quiesce(lambda: [], lambda: running, quiet=60, timeout=720, clock=lambda: next(now),
+                        sleep=lambda seconds: None)
+        assert says.startswith(str(raised.value))
+        assert any(words in str(raised.value) for words in assert_drained.UNFINISHED)
+
+
+def _drain_run(tmp_path, cell="drain", tool_limits="2 CPUs, 2g, no swap", **changes):
+    """A run of jan-drain-spool-vtop, with `changes` made to the last row of `cell`; None takes that row away."""
+    run_dir = fixture.write_run(str(tmp_path), plan_name="jan-drain-spool-vtop")
+    path = os.path.join(run_dir, "spool.csv")
+    note = "tool at the end: running, never killed for memory"
+    rows = [{**row, "memory_kills": "0", "unnamed_only": "0", "note": note,
+             "altered_lines": "0" if row["cell"] == "smoke" else ""}
+            for row in schema.read_rows(path, KIND)]
+    env = schema.read_environment(run_dir)
+    env["comparable"]["tool_limits"] = tool_limits
+    with open(os.path.join(run_dir, "environment.json"), "w", encoding="utf-8") as handle:
+        json.dump(env, handle)
+    last = max(index for index, row in enumerate(rows) if row["cell"] == cell)
+    rows[last].update(changes)
+    os.remove(path)
+    for row in rows:
+        if None not in row.values():
+            schema.append_row(path, KIND, row)
+    return run_dir
+
+
+@pytest.mark.parametrize("changes, code, says", [
+    ({}, 0, "drain/3/syslog-spool/rename: at most 143 MiB sampled, never killed for memory"),
+    ({"status": None}, 3, "drain/3/syslog-spool/rename: the run holds no such row"),
+    ({"status": "failed", "note": GONE.format("false")}, 1, "DID NOT FINISH: vtop/strong/drain/3/"),
+    ({"status": "failed", "note": NO_END.format(0)}, 1, "DID NOT FINISH: vtop/strong/drain/3/"),
+    ({"status": "failed", "note": NO_END.format(120)}, 3, "failed: no quiescence within 12 minutes (120 objects)"),
+    ({"status": "failed", "note": "no evidence: no file"}, 3, "failed: no evidence"),
+    ({"status": "refused", "note": "its smoke did not pass"}, 3, "refused: its smoke did not pass"),
+    ({"status": "failed", "note": GONE.format("true")}, 1, "KILLED FOR MEMORY: vtop/strong/drain/3/"),
+    ({"memory_kills": "1"}, 1, "KILLED FOR MEMORY: vtop/strong/drain/3/syslog-spool/rename: 1x"),
+    ({"gaps": "2"}, 1, "LOSS: vtop/strong/drain/3/syslog-spool/rename: gaps 2 of 21474836"),
+    ({"unnamed_only": "3"}, 1, "unnamed_only 3 of"), ({"torn_objects": "1"}, 1, "torn_objects 1 of"),
+    ({"unexpected": "7"}, 1, "unexpected 7 of"), ({"unnamed_only": ""}, 3, "unnamed_only was not counted"),
+    ({"cell": "smoke", "altered_lines": "1"}, 1, "altered_lines 1 of"),
+    ({"memory_kills": ""}, 3, "does not say what memory"),
+    ({"peak_rss_sampled_bytes": ""}, 3, "does not say what memory"),
+    ({"note": "tool at the end: exit code 137, never killed for memory"}, 3, "running at the end: tool at the end: ex"),
+    ({"note": ""}, 3, "running at the end: no note"), ({}, 0, "each tool had 2 CPUs, 2g, no swap"),
+    ({"records_expected": "1000000"}, 3, "a drain of 1000000 lines, planned 21474836"),
+    ({"records_expected": ""}, 3, "a drain of an unknown number of lines"),
+    ({"tool_limits": "2 CPUs, 4g, no swap"}, 3, "had 2 CPUs, 4g, no swap, and the question is about 2 CPUs, 2g, no"),
+    ({"tool_limits": "2.0 CPUs, 2049m, no swap"}, 3, "2049m"), ({"tool_limits": "4 CPUs, 2g, no swap"}, 3, "4 CPUs"),
+    ({"tool_limits": "2 CPUs, 2g"}, 3, "NO RESULT: each tool had 2 CPUs, 2g, and"),
+    ({"tool_limits": None}, 3, "limits that were not recorded"),
+    ({"tool_limits": "2 CPUs, 2048m, no swap"}, 0, "2048m"), ({"tool_limits": "1.5 CPUs, 1G, no swap"}, 0, "1.5 CPUs"),
+    ({"cell": "smoke", "status": "failed", "note": "smoke: 1 gaps"}, 3, "smoke/1/syslog-spool/copytruncate: failed"),
+    ({"duplicates": "9"}, 0, "4 VTOP rows lost and spoilt nothing")])
+def test_a_drain_passes_when_vtop_archived_every_line_within_its_memory(tmp_path, capsys, changes, code, says):
+    changes = dict(changes)
+    assert assert_drained.main([_drain_run(tmp_path, changes.pop("cell", "drain"), **changes)]) == code
+    assert says in capsys.readouterr().out
+
+
+def test_the_drain_is_not_judged_from_a_run_without_one_or_without_its_table(tmp_path, capsys):
+    assert assert_drained.main([_kill_run(tmp_path, [0, 500, 600], memory_kills="0")]) == 3
+    assert "the plan has no drain of VTOP" in capsys.readouterr().out
+    os.remove(tmp_path / "spool.csv")
+    assert assert_drained.main([str(tmp_path)]) == 2
+
+
+def test_the_kills_after_the_engines_first_commit_are_counted_from_its_own_log(tmp_path, capsys):
+    log = ("vtop-engine: starting\n2026-12-25T12:01:39.9Z  INFO vtop_cli::engine: object_uploaded batch_id=\"b\"\n"
+           "2026-12-25T12:01:40.5Z  INFO vtop_cli::engine: source_committed batch_id=\"b\"\n")
+    run_dir = _kill_run(tmp_path, [0, 500, 600], log=log)  # the kills come at 12:00:00, 12:01:40 and 12:03:20
+    assert assert_kill_points.main([run_dir]) == 0
+    assert "1 of 3 kills came after the engine had logged its first source commit" in capsys.readouterr().out
+
+
+def test_the_kill_points_of_an_older_or_an_empty_run_are_not_taken_for_an_answer(tmp_path, capsys):
+    run_dir = _kill_run(tmp_path, [5, 5, 5])
+    path = tmp_path / "kills.csv"
+    with open(path, newline="") as handle:
+        rows = list(csv.reader(handle))
+    with open(path, "w", newline="") as handle:
+        csv.writer(handle).writerows(row[:-5] for row in rows)
+    assert assert_kill_points.main([run_dir]) == 2
+    assert "from before a kill was recorded with its source" in capsys.readouterr().out
+    path.write_text(",".join(kills.KILLS_COLUMNS) + "\n")
+    assert assert_kill_points.main([run_dir]) == 3
+    assert assert_kill_points.main([str(tmp_path / "missing")]) == 2
 
 
 def test_nothing_is_timed_or_crashed_for_a_system_whose_smoke_did_not_pass(tmp_path):

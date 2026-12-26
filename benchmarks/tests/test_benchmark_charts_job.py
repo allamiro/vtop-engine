@@ -2,7 +2,7 @@
 
 The drift check and the chart tests are only worth something if CI runs them.
 Each test here reads `.github/workflows/ci.yml` as text (PyYAML is optional
-in the harness, and the benchmarks job also runs without it) and fails on one
+in the harness, and `benchmarks-no-yaml` runs without it) and fails on one
 way the job could stop covering the charts while staying green:
 
 - a test file that needs matplotlib or Pillow skips in the generic
@@ -43,6 +43,13 @@ def filter_block(name):
     match = re.search(rf"^( +){re.escape(name)}:\n((?:\1  (?:- .*|#.*)\n)+)", text, re.M)
     assert match, f"ci.yml has no paths filter {name!r}"
     return re.findall(r"- '([^']+)'", match.group(2))
+
+
+def test_the_whole_suite_runs_once_with_pyyaml_and_once_without():
+    for name, yaml in (("benchmarks", True), ("benchmarks-no-yaml", False)):
+        block = job_block(name)
+        assert re.findall(r"python -m pytest.*", block) == ["python -m pytest"], name    # no file and no filter
+        assert ("pyyaml" in re.search(r"pip install (.*)", block).group(1)) is yaml, name
 
 
 def needs_plotting_stack(path):

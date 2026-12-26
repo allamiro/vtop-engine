@@ -7,7 +7,8 @@ the harness needs no 100 ms polling loop and misses no commit between two sample
 - `parse` turns it into `Commit`s (the formatter writes JSON objects with no separator between them);
 - `Timeline` answers, for one group, the latest committed offset of a partition at a time, and when the group
   first committed past a given record (its source offset was committed);
-- `lag` is the records the group has not yet committed past, against the partition end offsets the producer wrote.
+- `lag` is the records the group has not yet committed past, against the partition end offsets the producer wrote;
+  `lag_since` is that for a topic that was deleted and made again.
 
 The producer is the topic's only writer, in order, so a record's partition and offset are known without asking the
 broker (`producer.partition_of` and the per-partition count); `run.py` checks the end offsets before a tool starts.
@@ -17,7 +18,7 @@ an offset greater than `o`.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import NamedTuple
 
 
@@ -93,6 +94,24 @@ class Timeline:
     def lag(self, ends: list[int], at: float | None = None) -> int:
         """Records not yet committed past, summed over the partitions, against their end offsets."""
         return sum(max(end - self.committed(partition, at), 0) for partition, end in enumerate(ends))
+
+    def _since(self, partition: int, end: int, since: float) -> list[int]:
+        """The offsets committed for the partition since its topic was made again, inside the new log."""
+        return [c.offset for c in self.by_partition.get(partition, ()) if c.at >= since and c.offset <= end]
+
+    def lag_since(self, ends: list[int], since: float, without: Collection[int] = ()) -> int:
+        """`lag` for a topic that was made again at `since`: the group's LAST commit counts, not its highest, and only
+        one made after that and inside the new log. An offset of the old topic says nothing about this one. The
+        partitions in `without` are left out."""
+        out = 0
+        for partition, end in enumerate(ends):
+            new = self._since(partition, end, since)
+            out += 0 if partition in without else end - (new[-1] if new else 0)
+        return out
+
+    def silent_since(self, ends: list[int], since: float) -> list[int]:
+        """The partitions with records for which the group has committed nothing inside the new log since `since`."""
+        return [partition for partition, end in enumerate(ends) if end and not self._since(partition, end, since)]
 
     def last_commit_at(self) -> float | None:
         stamps = [series[-1].at for series in self.by_partition.values() if series]

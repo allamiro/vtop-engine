@@ -1186,6 +1186,11 @@ committed than files were seeded (#663).
 | Lossy / policed / queued link | ✅ the netem middlebox on the `netem` profile | loss, a policer and a real bottleneck queue, which a TCP-terminating proxy cannot produce — scenarios `14-lossy-wan`, `15-policed-uplink`, `16-contended-bottleneck` (#477) |
 | What the upload costs a neighbour | ✅ `shaping_competitor`, netem only | one plain-TCP bulk flow in the same queue, measured alone / with VTOP / alone again — scenario `18-competing-flow` (#478). The competitor's goodput, not VTOP's, is what authorises a concurrency or rate knob |
 
+## Running a round on AWS
+
+[`aws/`](aws/README.md) holds everything a round on AWS needs: round files, a launch with a money guard and two
+failsafes, the host's queue, and the scripts that watch, stop, collect and tear down. A round runs a published release.
+
 ## Ingesting a results directory (the v0.11.0 AWS round)
 
 The round's results arrive as one tarball per benchmark (`SHA256SUMS` beside them). Everything below runs on a
@@ -1222,12 +1227,25 @@ regenerate scripts read `HEAD`, so a run that is not committed is not regenerate
 | #748 spool, crash | `spool-hosted-crash-v0110` to `benchmarks/spool_compare/results/` | `spool-comparison-crash.md` / `spool/img/crash` | the same, plus `spool/img/crash/*` |
 | #748 spool, rotation | `spool-hosted-rotation-v0110` to `benchmarks/spool_compare/results/` | `spool-comparison-rotation.md` / `spool/img/rotation` | the same, plus `spool/img/rotation/*` |
 
-(The run ids are the command sheet's; use the ids the runs were given.) The cross-product summary (`compare_common/summary.py`) draws every committed run of a kind: each of its charts takes its rows from the runs that measured one of its cells and names each as a source, and two runs of a kind that measured the same cell are refused, since their repetitions are not one sample. The reason for the `report.json` column:
+(The run ids are the command sheet's; use the ids the runs were given.) The cross-product summary (`compare_common/summary.py`) draws every committed run of a kind: each of its charts takes its rows from the runs that measured one of its cells and names each as a source, and two current runs of a kind that measured the same cell are refused, since their repetitions are not one sample (a newer run can replace an older one, below). A run whose plan puts another profile first (VTOP `verify-readback`) is named there with a link to its own page, and not drawn. The reason for the `report.json` column:
 the generators write fixed paths, so two committed runs of one kind write the same page and `regenerate.py` refuses
 them ("two runs write the same file"). The laptop's two committed Kafka runs keep the default paths and stay what the
 README quotes; the AWS runs sit beside them. A `report.json` is
 `{"doc": "docs/benchmarks/<page>.md", "img_dir": "docs/benchmarks/<kind's image directory>/<dir>"}` and is the one
 file added to a run by hand.
+
+The December 2026 round on v0.12.7 ([results](../docs/benchmarks/aws-v0.12.7.md)) added these. A plan cut from `full`
+so that each part is a complete run (`dec-drain` and `dec-live`: its `smoke` cell with `drain` or `live`) is a run like any other: its
+`environment.json` holds the plan.
+
+| issue | run | `report.json` (`doc` / `img_dir` under `docs/benchmarks/`) | `supersedes` |
+|---|---|---|---|
+| #748 spool, rotation | `spool-v0127-rotation` | `spool-comparison-rotation.md` / `spool/img/rotation` | `spool-hosted-rotation-v0111` |
+| #748 spool, crash | `spool-v0127-crash` | `spool-comparison-crash.md` / `spool/img/crash` | `spool-hosted-crash-v0111` |
+| #748 spool, drain | `spool-v0127-drain` | `spool-comparison-drain.md` / `spool/img/drain` | none: no earlier run measured `drain` |
+| #746 archive, read-back fault | `archive-v0127-readback` | `archive-comparison-readback.md` / `archive/img/readback` | none: another VTOP profile, not drawn on the summary |
+| #746 archive, drain | `archive-v0127-drain` | `archive-comparison-drain.md` / `archive/img/drain` | none: no earlier run measured `drain` |
+| #746 archive, live | `archive-v0127-live` | `archive-comparison-live.md` / `archive/img/live` | none: no earlier run measured `live` |
 
 To REPLACE a committed Kafka comparison run (throughput, failover or crash) with a newer one of the same kind, the
 newer run's `report.json` says so instead: `{"supersedes": "<the earlier run's id>"}`, with no `doc` or `img_dir`, so
@@ -1239,6 +1257,11 @@ refused. The README's evidence charts and prose (`readme_charts.py`, `tests/test
 current run of each kind they chart (throughput, failover) through the same rule, `regenerate.current_run`, and
 refuse when there is not exactly one, so a superseding run moves the README's figures with it: run
 `readme_charts.py` and commit what it writes, and the README test names any sentence whose figure moved.
+
+A newer archive, link or spool run replaces an earlier one the same way, on its page and in the cross-product
+summary. It must have measured everything the earlier run did (each system, profile, cell and variant), or
+`compare_common/regenerate.py` refuses it and names what would be lost. Unless it takes the kind's default page, give
+it the earlier run's `doc` and `img_dir` beside `supersedes`, so that the page keeps its address.
 
 ```bash
 # What goes in git: the CSVs and environment.json are what the reports read; logs/ is provenance. Keep a run
@@ -1257,8 +1280,8 @@ git status --porcelain -- docs/benchmarks/           # must print nothing: that 
 ```
 
 Then add each new page under Benchmarks in `mkdocs.yml` (a page missing from the nav fails `mkdocs build
---strict`), write the round's results page with links to the new pages (as `docs/benchmarks/aws-v0.11.1.md` does
-for the v0.11.1 round; `docs/benchmarks/aws-v0.11.0.md` is the plan and stays one), and run `mkdocs build --strict`.
+--strict`), write the round's results page with links to the new pages (as `docs/benchmarks/aws-v0.12.7.md` does
+for the December round; `docs/benchmarks/aws-v0.11.0.md` is the plan and stays one), and run `mkdocs build --strict`.
 
 What a refusal means on the day:
 

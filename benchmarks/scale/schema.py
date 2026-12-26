@@ -68,12 +68,23 @@ STEP_COLUMNS = (
     "outcome",
     "wall_seconds",
     "peak_rss_bytes",
+    "floor_rss_bytes",
     "user_cpu_seconds",
     "sys_cpu_seconds",
     "exit_code",
     "timeout_seconds",
     "detail",
 )
+# A run from before `floor_rss_bytes` was recorded.
+OLDER_STEP_COLUMNS = tuple(name for name in STEP_COLUMNS if name != "floor_rss_bytes")
+
+# floor_rss_bytes is the least a step's peak_rss_bytes can read: the peak of the process that forked it (spawn.py).
+# In an older run that was the harness, at 27 to 34 MB. With a localfs store it grew at the end of each archive, when
+# it listed the store: to 65 MB at 100,000 files (SQLite; PostgreSQL 62) and 135 MB at 300,000 (PostgreSQL). Runs
+# https://github.com/allamiro/vtop-engine/actions/runs/51165160754 and 51149321190; S3, no such growth: 51149093974.
+# With these two and own_peak()'s tenth, a figure at any of those is given as "at most".
+OLDER_FLOOR_BYTES = 32 * 1024**2
+OLDER_FLOOR_BYTES_A_LOCALFS_FILE = 400
 
 _POINT_INTS = ("point", "files", "file_bytes", "total_bytes", "files_per_dir")
 _POINT_FLOATS = ("seed_seconds",)
@@ -88,7 +99,7 @@ _POINT_OPTIONAL_INTS = (
 )
 _STEP_FLOATS = ("timeout_seconds",)
 _STEP_OPTIONAL_FLOATS = ("wall_seconds", "user_cpu_seconds", "sys_cpu_seconds")
-_STEP_OPTIONAL_INTS = ("peak_rss_bytes", "exit_code")
+_STEP_OPTIONAL_INTS = ("peak_rss_bytes", "floor_rss_bytes", "exit_code")
 
 ENVIRONMENT_KEYS = (
     "schema_version",
@@ -103,6 +114,41 @@ ENVIRONMENT_KEYS = (
     "engine_config",
     "conditions",
 )
+
+
+# Optional: a run from before each existed has none of them, and means a SQLite ledger and a localfs store.
+#   ledger, store              {"kind": ..., "version", "settings", "loopback", "note"} (backends.describe)
+#   vtopctl.released, .source  whether the binary is a published release's, and which file, image or commit
+#   host.shared                how the host is shared with others: no throughput is stated for such a run
+#   host.memory_limit_bytes    the cgroup limit the run was under
+#   conditions.low_open_files  the run was measured on purpose under a limit on open files the engine can reach
+LEDGER_KINDS = ("sqlite", "postgres")
+STORE_KINDS = ("localfs", "s3")
+
+
+def ledger_kind(env: dict[str, Any]) -> str:
+    return (env.get("ledger") or {}).get("kind", "sqlite")
+
+
+def store_kind(env: dict[str, Any]) -> str:
+    return (env.get("store") or {}).get("kind", "localfs")
+
+
+def floor_rss(step: dict[str, Any], env: dict[str, Any]) -> int:
+    """The least the step's peak RSS could read, as recorded, or as assumed for an older run."""
+    if step["floor_rss_bytes"]:
+        return step["floor_rss_bytes"]
+    if store_kind(env) != "localfs":
+        return OLDER_FLOOR_BYTES
+    # The points whose store the harness had listed by then: this one's after its archive.
+    listed = step["point"] + (STEPS_ORDER.index(step["step"]) > STEPS_ORDER.index("archive"))
+    files = max((point["files"] for point in env["points"][:listed]), default=0)
+    return OLDER_FLOOR_BYTES + OLDER_FLOOR_BYTES_A_LOCALFS_FILE * files
+
+
+def own_peak(step: dict[str, Any], env: dict[str, Any]) -> bool:
+    """Whether the step's peak RSS is clearly the command's own: over the floor by a tenth."""
+    return step["peak_rss_bytes"] > 1.1 * floor_rss(step, env)
 
 
 class RunRefused(Exception):
@@ -168,7 +214,9 @@ def _parse(
     return out
 
 
-def _read_csv(path: str, columns: tuple[str, ...], problems: list[str]) -> list[dict[str, str]]:
+def _read_csv(
+    path: str, columns: tuple[str, ...], problems: list[str], older: tuple[str, ...] = ()
+) -> list[dict[str, str]]:
     name = os.path.basename(path)
     try:
         with open(path, newline="", encoding="utf-8") as handle:
@@ -176,7 +224,7 @@ def _read_csv(path: str, columns: tuple[str, ...], problems: list[str]) -> list[
             # rather than a field that silently swallows the rest of the file.
             reader = csv.DictReader(handle, strict=True)
             header = tuple(reader.fieldnames or ())
-            if header != columns:
+            if header not in (columns, older or columns):
                 problems.append(f"{name}: the header is {list(header)}, not this schema's {list(columns)}")
                 return []
             rows = list(reader)
@@ -218,6 +266,11 @@ def load_run(run_dir: str) -> dict[str, Any]:
     if env.get("run_id") != os.path.basename(os.path.normpath(run_dir)):
         problems.append(f"{ENVIRONMENT}: run_id {env.get('run_id')!r} is not the directory's name")
 
+    for name, kinds in (("ledger", LEDGER_KINDS), ("store", STORE_KINDS)):
+        record = env.get(name, {})
+        if not isinstance(record, dict) or (record and record.get("kind") not in kinds):
+            problems.append(f"{ENVIRONMENT}: {name} {record!r} is not one of {kinds}")
+
     points = [
         _parse(row, _POINT_INTS, _POINT_OPTIONAL_INTS, (), f"{POINTS} row {i + 2}", problems, _POINT_FLOATS)
         for i, row in enumerate(_read_csv(os.path.join(run_dir, POINTS), POINT_COLUMNS, problems))
@@ -232,11 +285,13 @@ def load_run(run_dir: str) -> dict[str, Any]:
             problems,
             _STEP_FLOATS,
         )
-        for i, row in enumerate(_read_csv(os.path.join(run_dir, STEPS), STEP_COLUMNS, problems))
+        for i, row in enumerate(_read_csv(os.path.join(run_dir, STEPS), STEP_COLUMNS, problems, OLDER_STEP_COLUMNS))
     ]
     if problems:
         raise RunRefused(f"{run_dir}: " + "; ".join(problems))
 
+    # A PostgreSQL server's WAL is shared and recycled, so a point on one has no WAL size of its own.
+    sized = [key for key in _POINT_OPTIONAL_INTS if key != "state_wal_bytes" or ledger_kind(env) == "sqlite"]
     planned = env.get("points")
     if not isinstance(planned, list) or not planned:
         problems.append(f"{ENVIRONMENT}: `points` names no planned point")
@@ -264,7 +319,7 @@ def load_run(run_dir: str) -> dict[str, Any]:
             problems.append(f"{POINTS}: point {p['point']} outcome {p['outcome']!r} is not one of {POINT_OUTCOMES}")
         if p["total_bytes"] != p["files"] * p["file_bytes"]:
             problems.append(f"{POINTS}: point {p['point']} total_bytes is not files x file_bytes")
-        if p["outcome"] == "ok" and any(p[key] is None for key in _POINT_OPTIONAL_INTS):
+        if p["outcome"] == "ok" and any(p[key] is None for key in sized):
             problems.append(f"{POINTS}: point {p['point']} is ok but a ledger or store size is empty")
 
     seen: dict[tuple[int, str], dict[str, Any]] = {}

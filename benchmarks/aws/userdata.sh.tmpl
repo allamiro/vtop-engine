@@ -1,0 +1,182 @@
+#!/bin/bash
+# The host's first boot (README.md). launch.py fills in the @NAMES@ and drops the comment lines: EC2 takes 16 KB.
+# It runs once, as root, from cloud-init. The queue is a service, so a reboot resumes it. A power-off terminates the
+# instance, because the launch asks for that shutdown behaviour.
+#
+# The first part is the on-host failsafe, up to its end marker. The rehearsal boots exactly that part, so the lines
+# that were rehearsed are the lines that guard the round. Nothing that can fail for another reason goes before it.
+set -Eeuo pipefail
+export HOME=/root
+mkdir -p /etc/vtop /opt/vtop/out /opt/vtop/done
+# A first boot that failed must not idle until the deadline. The console text survives when no upload is possible.
+failed() {
+  trap - ERR
+  echo "$(date -u +%FT%TZ) BOOTSTRAP FAILED at line $1" | tee -a /opt/vtop/out/status.txt > /dev/console || true
+  tail -c 20000 /var/log/cloud-init-output.log > /opt/vtop/out/bootstrap.log || true
+  tail -n 20 /opt/vtop/out/bootstrap.log > /dev/console || true
+  if [ -f /opt/vtop/sync.py ]; then
+    set -a; . /etc/vtop/env; set +a
+    timeout -k 10 120 python3 /opt/vtop/sync.py all || true
+  fi
+  systemctl poweroff
+}
+trap 'failed $LINENO' ERR
+VTOP_DEADLINE_MINUTES=@DEADLINE_MINUTES@
+VTOP_GATE_MINUTES=@GATE_MINUTES@
+[ -s /etc/vtop/deadline ] || echo $(( $(date +%s) + VTOP_DEADLINE_MINUTES * 60 )) > /etc/vtop/deadline
+[ -s /etc/vtop/gate-by ] || echo $(( $(date +%s) + VTOP_GATE_MINUTES * 60 )) > /etc/vtop/gate-by
+[ -s /etc/vtop/boot ] || date +%s > /etc/vtop/boot
+# A deadline file that is gone or unreadable ends the wait at once: the host powers off, it does not run on.
+# It also ends a host on which nothing can come of the round any more: one whose gate has not passed in time, whatever
+# hangs there, and one whose queue has not been running for 15 minutes, such as after a reboot without the data disk.
+# Without a start limit the service tries again for as long as the host is up; systemd's default gives up after five.
+cat > /usr/local/sbin/vtop-deadline.sh <<'X'
+#!/bin/bash
+D=$(cat /etc/vtop/deadline)
+G=$(cat /etc/vtop/gate-by)
+WHY="HARD DEADLINE" IDLE=0
+while [ "$(date +%s)" -lt "$D" ]; do
+  if [ ! -e /opt/vtop/done/gate ]; then
+    [ "$(date +%s)" -lt "$G" ] || { WHY="NO GATE PASS in time"; break; }
+  else
+    case "$(systemctl is-active vtop-queue.service)" in
+      active|activating|deactivating) IDLE=0 ;;
+      *) IDLE=$((IDLE + 10)); [ "$IDLE" -lt 900 ] || { WHY="THE QUEUE IS NOT RUNNING"; break; } ;;
+    esac
+  fi
+  sleep 10
+done
+WHY="$(date -u +%FT%TZ) $WHY: powering off"
+echo "$WHY" >> /opt/vtop/out/status.txt
+timeout -k 1 5 bash -c 'echo "$0" > /dev/console' "$WHY" || true
+if [ -f /opt/vtop/sync.py ]; then
+  set -a; . /etc/vtop/env; set +a
+  timeout -k 10 300 python3 /opt/vtop/sync.py all || true
+fi
+systemctl poweroff
+X
+chmod +x /usr/local/sbin/vtop-deadline.sh
+cat > /etc/systemd/system/vtop-deadline.service <<'X'
+[Unit]
+Description=vtop hard deadline
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/local/sbin/vtop-deadline.sh
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+X
+systemctl daemon-reload
+systemctl enable --now vtop-deadline.service
+# --- end of the on-host failsafe ---
+
+T=$(curl -fsS --retry 5 -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 300' http://169.254.169.254/latest/api/token)
+INSTANCE=$(curl -fsS --retry 5 -H "X-aws-ec2-metadata-token: $T" http://169.254.169.254/latest/meta-data/instance-id)
+cat > /etc/vtop/env <<X
+BUCKET=@BUCKET@
+VTOP_REGION_BUCKETS=@REGION_BUCKETS@
+REGION=@REGION@
+ROUND=@ROUND@
+TAG=@TAG@
+SHA=@SHA@
+HARNESS=@HARNESS@
+INSTANCE=$INSTANCE
+X
+set -a; . /etc/vtop/env; set +a
+
+# The data disk is the one blank disk. Swap is for the harness only: a tool's container has no swap.
+systemctl mask --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service || true
+DEV=""
+for d in $(lsblk -dpno NAME,TYPE | awk '$2=="disk"{print $1}'); do
+  if [ -z "$(lsblk -no MOUNTPOINT "$d" | tr -d '[:space:]')" ] && ! blkid "$d" > /dev/null 2>&1; then DEV=$d; fi
+done
+[ -n "$DEV" ]
+mkfs.ext4 -q -L vtopdata "$DEV"
+mkdir -p /data && echo 'LABEL=vtopdata /data ext4 defaults,nofail 0 2' >> /etc/fstab && mount /data
+mkdir -p /data/tmp /data/soak
+if [ @SWAP_GIB@ -gt 0 ]; then
+  fallocate -l @SWAP_GIB@G /data/swapfile && chmod 600 /data/swapfile && mkswap -q /data/swapfile
+  swapon /data/swapfile
+  echo '/data/swapfile none swap sw,nofail 0 0' >> /etc/fstab
+fi
+
+export DEBIAN_FRONTEND=noninteractive
+PACKAGES="git python3-boto3 @PACKAGES@"
+if [ @DOCKER@ = 1 ]; then
+  mkdir -p /data/docker /data/containerd /etc/docker
+  ln -sfn /data/containerd /var/lib/containerd
+  echo '{"data-root":"/data/docker"}' > /etc/docker/daemon.json
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL --retry 5 https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable" \
+    > /etc/apt/sources.list.d/docker.list
+  PACKAGES="$PACKAGES docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin"
+fi
+[ @RELEASE_BINARIES@ = 0 ] || PACKAGES="$PACKAGES gh"
+apt-get -o DPkg::Lock::Timeout=600 update -q
+apt-get -o DPkg::Lock::Timeout=600 install -y -q $PACKAGES
+[ @DOCKER@ = 0 ] || systemctl enable --now docker
+MODULES="@KERNEL_MODULES@"
+if [ -n "$MODULES" ] && ! modprobe -a $MODULES; then
+  apt-get -o DPkg::Lock::Timeout=600 install -y -q "linux-modules-extra-$(uname -r)"
+  modprobe -a $MODULES
+fi
+[ -z "$MODULES" ] || printf '%s\n' $MODULES > /etc/modules-load.d/vtop.conf
+echo 'kernel.apparmor_restrict_unprivileged_userns=0' > /etc/sysctl.d/60-vtop-userns.conf
+sysctl -q -p /etc/sysctl.d/60-vtop-userns.conf || true
+
+# The engine is the release's. The harness is the release's too, or a commit of main laid over it and committed, so
+# that every run records the release as the engine and the overlay as the harness.
+git clone -q https://github.com/allamiro/vtop-engine.git /data/repo
+cd /data/repo
+git checkout -q "$TAG"
+[ "$(git rev-parse HEAD)" = "$SHA" ]
+if [ "$HARNESS" != "$SHA" ]; then
+  git merge-base --is-ancestor "$HARNESS" origin/main
+  git rm -rq benchmarks scripts
+  git checkout -q "$HARNESS" -- benchmarks scripts
+  git -c user.name=vtop-bench -c user.email=bench@localhost commit -qm "the harness of $HARNESS over $TAG"
+fi
+cp benchmarks/aws/sync.py /opt/vtop/sync.py
+cp "benchmarks/aws/rounds/$ROUND.json" "/opt/vtop/$ROUND.json"
+{ echo "tag=$TAG commit=$SHA harness=$HARNESS"; uname -r; lscpu | sed -n 1,25p; free -g; df -h / /data
+  if [ @DOCKER@ = 1 ]; then docker --version; docker compose version; findmnt -no SOURCE,FSTYPE -T /data/docker; fi
+} > /opt/vtop/out/host.txt
+
+# The release's own binaries, for a round that runs them. The files are fetched here without an account, and the
+# fetcher then verifies the copy it finds: SHA256SUMS, and the signature of the release workflow at this tag.
+if [ @RELEASE_BINARIES@ = 1 ]; then
+  curl -fsSL --retry 5 -o /usr/local/bin/cosign \
+    https://github.com/sigstore/cosign/releases/download/v3.0.2/cosign-linux-amd64
+  echo '46dbdcb5467a3dfec2526923d0b3365e40c8d9dc00ec23d5aca3437449e8cbfd  /usr/local/bin/cosign' | sha256sum -c -
+  chmod +x /usr/local/bin/cosign
+  A="vtop-engine-${TAG#v}-x86_64-unknown-linux-gnu.tar.gz"
+  mkdir -p "/data/release/$TAG"
+  for f in "$A" "$A.sigstore.json" SHA256SUMS; do
+    curl -fsSL --retry 5 -o "/data/release/$TAG/$f" "https://github.com/allamiro/vtop-engine/releases/download/$TAG/$f"
+  done
+  FETCH_RELEASE_ALLOW_PRERELEASE=1 scripts/compat/fetch-release.sh "$TAG" /data/release > /opt/vtop/release-bin
+fi
+
+# FailureAction: a queue that dies without reaching its own end powers the host off too, after ExecStopPost has uploaded
+# what there is. A reboot is no failure. OOMPolicy: a tool or a node that is killed for memory is a result, and the
+# queue goes on; by default systemd would end the whole service.
+cat > /etc/systemd/system/vtop-queue.service <<'X'
+[Unit]
+Description=vtop benchmark queue
+Wants=docker.service network-online.target
+After=docker.service network-online.target vtop-deadline.service
+RequiresMountsFor=/data
+FailureAction=poweroff
+[Service]
+EnvironmentFile=/etc/vtop/env
+ExecStart=/data/repo/benchmarks/aws/queue.sh
+ExecStopPost=/data/repo/benchmarks/aws/queue.sh ended
+TimeoutStopSec=660
+OOMPolicy=continue
+[Install]
+WantedBy=multi-user.target
+X
+systemctl daemon-reload
+systemctl enable --now --no-block vtop-queue.service

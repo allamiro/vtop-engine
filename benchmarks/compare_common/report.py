@@ -27,10 +27,11 @@ timestamps in metadata).
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
-from compare_common import colours, registry, schema
+from compare_common import colours, corrections, kills, registry, schema
 from kafka_compare import footer as kfooter
 from kafka_compare import reply_note, run_outputs, stats
 
@@ -54,13 +55,19 @@ class Metric(NamedTuple):
     # False for a display-only metric (a tuned result drawn beside the defaults): charted and tabled,
     # never in the scoreboard or the ahead/level/behind sentences (#744 rule 14).
     ranked: bool = True
+    # Another column: the figure is `column` as a percentage of it, so that runs of different sizes compare.
+    share_of: str = ""
+    # True for a count that holds whether or not the tool kept up with the rate it was offered (records archived
+    # twice): a row that is not `sustained` then has a figure here, while its latency stays a stub.
+    unsustained: bool = False
 
 
 class Chart(NamedTuple):
     name: str  # file stem
     title: str
-    subtitle: str
+    subtitle: str  # `{name}` stands for the run's own plan parameter (`fill_params`)
     metrics: tuple[Metric, ...]  # one panel each
+    needs_value: bool = False  # left out when no row holds any of it (a column that older runs did not fill)
 
 
 class Report(NamedTuple):
@@ -80,6 +87,28 @@ class Value(NamedTuple):
     summary: stats.Summary | None
     stub: str | None
     reps: int
+
+
+def fill_params(text: str, plans: Sequence[dict[str, Any]]) -> str:
+    """`text` with each `{name}` as the cell parameter of that name in the plans, a small number in words; "N" when
+    no plan has it, or they differ: a chart never states a number its run did not use."""
+    words = ("two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+
+    def filled(match: re.Match[str]) -> str:
+        found = {cell["params"][match[1]] for plan in plans for cell in plan["cells"]
+                 if match[1] in (cell.get("params") or {})}
+        if len(found) != 1:
+            return "N"
+        number = found.pop()
+        return words[number - 2] if number in range(2, 11) else str(number)
+
+    return re.sub(r"\{(\w+)\}", filled, text)
+
+
+def has_value(chart: Chart, rows: Sequence[dict[str, str]]) -> bool:
+    """False for a chart that `needs_value` when no row of its cells holds one: not drawn, and not ranked."""
+    return not chart.needs_value or any(row.get(metric.column) for metric in chart.metrics for row in rows
+                                        if row["cell"] in metric.cells)
 
 
 def primary_profile(plan: dict[str, Any], system: str) -> str:
@@ -116,13 +145,15 @@ def value(rows: Sequence[dict[str, str]], kind: schema.Kind, metric: Metric, gro
     for row in selected:
         if row["status"] != "ok":
             stubs.append(row["status"])
-        elif row.get("sustained", "") == "false":
+        elif row.get("sustained", "") == "false" and not metric.unsustained:
             stubs.append("not sustained")
         elif getattr(kind, "unusable", None) and kind.unusable(row):
             stubs.append(kind.unusable(row))
             kind_reason = stubs[-1]
-        elif row.get(metric.column, "") == "":
+        elif row.get(metric.column, "") == "" or (metric.share_of and not float(row.get(metric.share_of) or 0)):
             stubs.append("not measured")
+        elif metric.share_of:
+            usable.append(100.0 * float(row[metric.column]) / float(row[metric.share_of]))
         else:
             usable.append(float(row[metric.column]))
     if not usable:
@@ -367,6 +398,9 @@ def draw_chart(plt, chart: Chart, rows, kind, systems, profiles, names, group_la
         else:
             ax.set_xticklabels(labels, fontsize=7.5)
         ax.set_ylim(0, (top or 1.0) * 1.25)
+        if 1e5 <= ax.get_ylim()[1] < 1e6:
+            # Six-digit ticks pushed the axis label off the figure; from a million on matplotlib shortens them.
+            ax.tick_params(axis="y", labelsize=7.5)
         ax.set_ylabel(metric.label, fontsize=8)
         ax.grid(axis="y", zorder=0)
         for side in ("top", "right"):
@@ -406,13 +440,13 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     names = {s: registry.product(reg, s)["name"] for s in systems}
     colours.series(order, systems)  # refuses an undrawable composition before anything is written
     try:
-        own = run_outputs.resolve(run_dir, repo, f"docs/benchmarks/{spec.img_dir}")
+        own = run_outputs.resolve(run_dir, repo, f"docs/benchmarks/{spec.img_dir}", allow_supersedes=True)
     except run_outputs.OutputsRefused as exc:
         raise schema.RunRefused(str(exc)) from exc
-    doc_path = doc_path or (own.doc if own else os.path.join(repo, "docs", "benchmarks", f"{spec.doc_name}.md"))
-    img_dir = img_dir or (own.img_dir if own else os.path.join(repo, "docs", "benchmarks", spec.img_dir))
+    doc_path = doc_path or (own and own.doc) or os.path.join(repo, "docs", "benchmarks", f"{spec.doc_name}.md")
+    img_dir = img_dir or (own and own.img_dir) or os.path.join(repo, "docs", "benchmarks", spec.img_dir)
     footer = footer_text(env, systems, reg, rows)
-    metrics = [m for chart in spec.charts for m in chart.metrics if m.ranked]
+    metrics = [m for chart in spec.charts for m in chart.metrics if m.ranked and has_value(chart, rows)]
     scores = scoreboard(rows, kind, metrics, systems, profiles, spec.group_label)
     plt = setup_matplotlib(f"vtop-{kind.name}-compare")
     os.makedirs(img_dir, exist_ok=True)
@@ -424,8 +458,10 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     header = ["cell"] + [names[s] for s in systems] + [f"{names[s]} {p} (secondary)" for s, p in extra]
     # A plan may not run every cell (the hosted plans run the correctness cells only): a chart none of whose
     # cells ran is left out and named, not drawn empty with a table that has no rows.
-    drawn = [chart for chart in spec.charts if any(groups(rows, kind, metric) for metric in chart.metrics)]
-    skipped = [chart.title for chart in spec.charts if chart not in drawn]
+    charts = [chart._replace(subtitle=fill_params(chart.subtitle, [plan])) for chart in spec.charts]
+    drawn = [chart for chart in charts if any(groups(rows, kind, metric) for metric in chart.metrics)
+             and has_value(chart, rows)]
+    skipped = [chart.title for chart in charts if chart not in drawn]
     for chart in drawn:
         written += draw_chart(plt, chart, rows, kind, systems, profiles, names, spec.group_label, footer, img_dir)
         image = os.path.relpath(os.path.join(img_dir, f"{chart.name}.png"), doc_dir)
@@ -456,6 +492,8 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
         f"Run `{env['run_id']}`, host class `{env['comparable']['host_class']}`, plan `{plan.get('name')}`. "
         f"Data: [{os.path.basename(rel_csv)}]({rel_csv}), [environment.json]({rel_env}).",
         "",
+        *([corrections.note(env["run_id"]), ""] if corrections.note(env["run_id"]) else []),
+        *([kills.measure_note(env), ""] if kills.measure_note(env) else []),
         *([f"Not run in this plan, so not drawn: {', '.join(skipped)}.", ""] if skipped else []),
         "## Where VTOP is behind, level and ahead",
         "",

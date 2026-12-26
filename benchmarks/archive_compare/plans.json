@@ -1,7 +1,7 @@
 {
   "kind": "archive",
   "plan_version": 1,
-  "_comment": "What each archive run owes (#746). `minutes_per_run` is an estimate per system run, not a measurement; `python3 -m compare_common.plan archive_compare/plans.json <name>` prints the projection. Variant keys other than record_size are per-variant parameters.",
+  "_comment": "What each archive run owes (#746). `minutes_per_run` is an estimate per system run, not a measurement; `python3 -m compare_common.plan archive_compare/plans.json <name>` prints the projection. A plan that states `expected_rows` and `projected_hours` is refused when its cells no longer add up to them. Variant keys other than record_size are per-variant parameters.",
   "plans": {
     "smoke": {
       "_comment": "Minutes on a laptop or a hosted runner: proves the stack, the checker and the tap end to end on tiny data. Correctness only.",
@@ -83,6 +83,100 @@
          "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 5}}
       ]
     },
+    "hosted-live": {
+      "_comment": "Does a live cell accept the rate its producer can write and refuse the one it cannot? `live-check` at a small fixed rate, and at a rate far above any producer's, on a hosted runner: correctness only, no latency. The second variant is seconds long, so that a refusal that did not happen ends too. `compare_common.assert_live` reads `expect`.",
+      "host_class": "hosted",
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once"], "vtop": ["strong"], "vector": ["acks"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 2000}], "params": {"partitions": 3}},
+        {"cell": "live-check", "repetitions": 1, "minutes_per_run": 5,
+         "variants": [
+           {"record_size": 1024, "rate": 1000, "warmup_seconds": 60, "measure_seconds": 120, "expect": "ok"},
+           {"record_size": 100, "rate": 200000, "warmup_seconds": 5, "measure_seconds": 10, "expect": "refused"}],
+         "params": {"partitions": 3}}
+      ]
+    },
+    "hosted-disk-buffer": {
+      "_comment": "Why did Vector's disk buffer lose 934 of 100,000 records in one of three K2 runs (archive-store-kills-v0111)? The same K2 ten times, with `acks`, which has no disk buffer, as the control. A kill run with `disk-buffer` keeps the buffer's debug log, its ledger at each kill and, when it lost records, the buffer itself (`archive_compare.evidence` prints them). The kill seed is that run's; repetitions 1 to 3 are its schedule.",
+      "host_class": "hosted",
+      "systems": ["vector"],
+      "profiles": {"vector": ["acks", "disk-buffer"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "crash-K2", "repetitions": 10, "minutes_per_run": 4,
+         "variants": [{"record_size": 1024, "records": 100000}],
+         "params": {"partitions": 3, "kills_per_run": 3, "kill_seed": 746, "n_range": [1, 1]}}
+      ]
+    },
+    "hosted-live-age": {
+      "_comment": "Does VTOP's `age5` profile (a batch age of 5 s) apply? `live-check` with `strong` and `age5` at 1,000 records/s, where every object is closed by age: correctness only, no latency. `archive_compare.assert_age` judges it.",
+      "host_class": "hosted",
+      "systems": ["vtop"],
+      "profiles": {"vtop": ["strong", "age5"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 2000}], "params": {"partitions": 3}},
+        {"cell": "live-check", "repetitions": 1, "minutes_per_run": 6,
+         "variants": [
+           {"record_size": 1024, "rate": 1000, "warmup_seconds": 60, "measure_seconds": 60}],
+         "params": {"partitions": 3}}
+      ]
+    },
+    "hosted-store-outage": {
+      "_comment": "The store goes away five times for 20 s while batches are in flight and a producer writes on: three runs per tool on a hosted runner, each tool with an object per 1,000 records and its documented safe settings. Kafka Connect is not in it: its tasks ended in a hosted run and nothing restarts them (README, \"The store goes away\"). `archive_compare.assert_no_loss` judges it.",
+      "host_class": "hosted",
+      "systems": ["vtop", "vector"],
+      "profiles": {"vtop": ["strong-small"], "vector": ["acks-small"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "store-outage", "repetitions": 3, "minutes_per_run": 10,
+         "variants": [{"record_size": 1024, "records": 30000}],
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "stops": 5, "outage_seconds": 20,
+                    "up_seconds": 15, "recover_seconds": 120}}
+      ]
+    },
+    "hosted-recreated-topic": {
+      "_comment": "The topic is deleted and made again under its name while the tool reads it, once with a new log that is longer than the old one when the tool sees it first, once with a shorter one: three runs of each per tool. The record size only keeps the two variants apart. `archive_compare.assert_no_loss` judges it, by the new topic's records.",
+      "host_class": "hosted",
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "recreated-topic", "repetitions": 3, "minutes_per_run": 6,
+         "variants": [{"record_size": 1024, "records": 150, "new_log": "longer", "new_seconds": 30},
+                      {"record_size": 512, "records": 60000, "new_log": "shorter", "new_seconds": 20}],
+         "params": {"partitions": 3, "rate": 1500}}
+      ]
+    },
+    "hosted-controls": {
+      "_comment": "Do `store-outage` and `recreated-topic` see a loss, and do they refuse to judge a run without a fault? The lossy control (it commits before it uploads, and keeps its position in a topic made again) passes its smoke and must lose records in the first variant of each; the second has no fault (outages of 0 s; a topic that is left as it is) and must be `not reached`, the third 1 s to catch up in and must be `not caught up`. No VTOP image is built. `archive_compare.assert_no_loss` reads `expect`.",
+      "host_class": "hosted",
+      "systems": ["lossy-control"],
+      "profiles": {"lossy-control": ["commit-first"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "store-outage", "repetitions": 1, "minutes_per_run": 5,
+         "variants": [
+           {"record_size": 1024, "records": 30000, "stops": 5, "outage_seconds": 20, "up_seconds": 15},
+           {"record_size": 512, "records": 30000, "stops": 2, "outage_seconds": 0, "up_seconds": 5,
+            "expect": "not reached"},
+           {"record_size": 256, "records": 30000, "stops": 1, "outage_seconds": 20, "up_seconds": 5,
+            "catch_up_seconds": 1, "expect": "not caught up"}],
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "recover_seconds": 120}},
+        {"cell": "recreated-topic", "repetitions": 1, "minutes_per_run": 4,
+         "variants": [
+           {"record_size": 1024},
+           {"record_size": 512, "recreate": false, "expect": "not reached"},
+           {"record_size": 256, "catch_up_seconds": 1, "expect": "not caught up"}],
+         "params": {"partitions": 3, "rate": 1500, "records": 150, "new_log": "longer", "new_seconds": 30}}
+      ]
+    },
     "verify-readback": {
       "_comment": "The same cell on the dedicated host, three repetitions: the run a published result comes from.",
       "host_class": "dedicated",
@@ -123,7 +217,123 @@
          "params": {"partitions": 3, "kills_per_run": 3, "kill_seed": 746}},
         {"cell": "verify-fault", "repetitions": 3, "minutes_per_run": 6,
          "variants": [{"record_size": 1024, "records": 100000}],
-         "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 10}}
+         "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 10}},
+        {"cell": "store-outage", "repetitions": 3, "minutes_per_run": 10,
+         "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+         "variants": [{"record_size": 1024, "records": 300000}],
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "stops": 5, "outage_seconds": 20,
+                    "up_seconds": 15, "recover_seconds": 120}},
+        {"cell": "recreated-topic", "repetitions": 3, "minutes_per_run": 6,
+         "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+         "variants": [{"record_size": 1024, "records": 150, "new_log": "longer", "new_seconds": 30},
+                      {"record_size": 512, "records": 60000, "new_log": "shorter", "new_seconds": 20}],
+         "params": {"partitions": 3, "rate": 1500}}
+      ]
+    },
+    "jan-kafka-correct": {
+      "_comment": "January 2027, the dedicated host: `full`'s kills at full size for the three tools, and the corrupted read-back for VTOP's `verify-readback` only. The other profiles issue no object GET, so that cell refuses each of them (archive-v0127-readback); `assert_readback` judges the run.",
+      "host_class": "dedicated",
+      "expected_rows": 44,
+      "cooldown_seconds": 60,
+      "projected_hours": 7.3,
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once"], "vtop": ["strong"], "vector": ["acks", "disk-buffer"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "profiles": {"vtop": ["strong", "verify-readback"]},
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "crash-K1", "repetitions": 3, "minutes_per_run": 10,
+         "variants": [{"record_size": 1024, "records": 300000}],
+         "params": {"partitions": 3, "kills_per_run": 3, "kill_seed": 746, "n_range": [1, 3]}},
+        {"cell": "crash-K2", "repetitions": 3, "minutes_per_run": 10,
+         "variants": [{"record_size": 1024, "records": 300000}],
+         "params": {"partitions": 3, "kills_per_run": 3, "kill_seed": 746, "n_range": [1, 3]}},
+        {"cell": "crash-K3", "repetitions": 3, "minutes_per_run": 10,
+         "variants": [{"record_size": 1024, "records": 300000}],
+         "params": {"partitions": 3, "kills_per_run": 3, "kill_seed": 746}},
+        {"cell": "verify-fault", "repetitions": 3, "minutes_per_run": 6,
+         "profiles": {"connect-lenses": [], "vtop": ["verify-readback"], "vector": []},
+         "variants": [{"record_size": 1024, "records": 100000}],
+         "params": {"partitions": 3, "fault_seed": 746, "fault_one_in": 5}}
+      ]
+    },
+    "jan-store-outage": {
+      "_comment": "January 2027, the dedicated host: `hosted-store-outage` with a backlog of 300,000 records, the size of the kill cells.",
+      "host_class": "dedicated",
+      "expected_rows": 8,
+      "cooldown_seconds": 60,
+      "projected_hours": 1.2,
+      "systems": ["vtop", "vector"],
+      "profiles": {"vtop": ["strong-small"], "vector": ["acks-small"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "store-outage", "repetitions": 3, "minutes_per_run": 10,
+         "variants": [{"record_size": 1024, "records": 300000}],
+         "params": {"partitions": 3, "rate": 1500, "after_puts": 10, "stops": 5, "outage_seconds": 20,
+                    "up_seconds": 15, "recover_seconds": 120}}
+      ]
+    },
+    "jan-recreated-topic": {
+      "_comment": "January 2027, the dedicated host: `hosted-recreated-topic` as it is. The fault does not depend on the size of the topic.",
+      "host_class": "dedicated",
+      "expected_rows": 21,
+      "cooldown_seconds": 60,
+      "projected_hours": 2.3,
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once-small"], "vtop": ["strong-small"], "vector": ["acks-small"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "recreated-topic", "repetitions": 3, "minutes_per_run": 6,
+         "variants": [{"record_size": 1024, "records": 150, "new_log": "longer", "new_seconds": 30},
+                      {"record_size": 512, "records": 60000, "new_log": "shorter", "new_seconds": 20}],
+         "params": {"partitions": 3, "rate": 1500}}
+      ]
+    },
+    "jan-live-age": {
+      "_comment": "January 2027, the dedicated host: December's live cell (`dec-live`, the same rate) for VTOP `strong` and `age5` (a batch age of 5 s) beside Vector `acks`. `rate` is fixed, so that the rows can be read beside December's. `archive_compare.assert_age` judges it.",
+      "host_class": "dedicated",
+      "expected_rows": 12,
+      "cooldown_seconds": 60,
+      "projected_hours": 2.6,
+      "systems": ["vtop", "vector"],
+      "profiles": {"vtop": ["strong", "age5"], "vector": ["acks"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "live", "repetitions": 3, "minutes_per_run": 15,
+         "variants": [{"record_size": 1024}],
+         "params": {"partitions": 3, "rate": 3851.1, "warmup_seconds": 120, "measure_seconds": 600}}
+      ]
+    },
+    "dec-drain": {
+      "_comment": "December 2026, as it was run: results/archive-v0127-drain, docs/benchmarks/archive-comparison-drain.md. A record, not a plan to change.",
+      "host_class": "dedicated",
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once"], "vtop": ["strong"], "vector": ["acks", "disk-buffer"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "drain", "repetitions": 3, "minutes_per_run": 6,
+         "profiles": {"vtop": ["strong", "verify-off"]},
+         "variants": [{"record_size": 1024, "records": 1000000}, {"record_size": 100, "records": 2000000}],
+         "params": {"partitions": 3}}
+      ]
+    },
+    "dec-live": {
+      "_comment": "December 2026, as it was run: results/archive-v0127-live, docs/benchmarks/archive-comparison-live.md. `rate` is half the slowest tool's median 1 KiB drain rate in archive-v0127-drain. A record, not a plan to change.",
+      "host_class": "dedicated",
+      "systems": ["connect-lenses", "vtop", "vector"],
+      "profiles": {"connect-lenses": ["exactly-once"], "vtop": ["strong"], "vector": ["acks", "disk-buffer"]},
+      "cells": [
+        {"cell": "smoke", "repetitions": 1, "minutes_per_run": 3,
+         "variants": [{"record_size": 1024, "records": 10000}], "params": {"partitions": 3}},
+        {"cell": "live", "repetitions": 3, "minutes_per_run": 14,
+         "profiles": {"vtop": ["strong", "verify-off"], "vector": ["acks"]},
+         "variants": [{"record_size": 1024}],
+         "params": {"partitions": 3, "live_fraction": 0.5, "rate": 3851.1, "warmup_seconds": 120,
+                    "measure_seconds": 600}}
       ]
     }
   }

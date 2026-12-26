@@ -13,6 +13,9 @@ rotation), the tool in its limit class, and in crash cells the S3 tap under
 the store's name. The checker reads a snapshot of the tool's prefix and the
 generator's expected sequence numbers; it never reads a tool's state.
 
+Before a live cell's tool starts the generator is measured flat out, and a
+rate above 0.8 of that is a `refused` row (`compare_common.capacity`).
+
 Refused before any Docker work: a plan the kind cannot run, a projection over
 `--max-hours`, a tool configuration that differs from HEAD (the CSV records
 the hash of what ran, rule 13), a product the registry does not let run, and
@@ -28,7 +31,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-import csv
+import functools
 import json
 import os
 import re
@@ -45,10 +48,24 @@ REPO = os.path.dirname(BENCH)
 if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
-from compare_common import cgroup, checker, docker_api, environment, kills, lab, registry, runner, schema, store  # noqa: E402
+from compare_common import (  # noqa: E402
+    capacity,
+    cgroup,
+    checker,
+    docker_api,
+    environment,
+    kills,
+    lab,
+    registry,
+    row_evidence,
+    runner,
+    schema,
+    store,
+)
 from compare_common import plan as plans  # noqa: E402
 from kafka_compare import stats  # noqa: E402
-from spool_compare.kind import KIND  # noqa: E402
+from spool_compare import generator  # noqa: E402
+from spool_compare.kind import KIND, LIVE_CELLS  # noqa: E402
 
 COMPOSE = os.path.join(HERE, "compose.yml")
 RESULTS = os.path.join(HERE, "results")
@@ -59,6 +76,12 @@ CONFIGS = {
     "vtop": {"strong": f"{TOOLS}/vtop/strong.yaml"},
     "vector": {"acks": f"{TOOLS}/vector/acks.yaml", "disk-buffer": f"{TOOLS}/vector/disk-buffer.yaml"},
     "otel-collector": {"file-storage": f"{TOOLS}/otel-collector/file-storage.yaml"},
+}
+# A cell a profile runs with a file of its own: the same settings, another `path`. Fluent Bit's page rules out a
+# pattern that matches rotated files, and only these cells can follow it: they start on an empty spool, while every
+# other cell's backlog is in rotated files before the tool starts.
+CELL_CONFIGS = {
+    "fluent-bit": {"durable": {cell: f"{TOOLS}/fluent-bit/durable-live.conf" for cell in LIVE_CELLS}},
 }
 PREFIX = {"fluent-bit": "fluent-bit", "vtop": "vtop", "vector": "vector", "otel-collector": "otel"}
 TELEMETRY = {
@@ -74,7 +97,12 @@ DEVIATIONS = [
     "Fluent Bit's S3 output has no byte-and-age pair identical to the others': `total_file_size 32M` and "
     "`upload_timeout 60s` are the closest documented settings.",
     "Every tool reads the active file and its rotated names (`app.log*`): a backlog is written across rotated "
-    "files before the tool starts. Rotated names are `app.log.<k>`, k never reused, never deleted.",
+    "files before the tool starts. Rotated names are `app.log.<k>`, k never reused, never deleted. The live cells "
+    "start on an empty spool, and there Fluent Bit reads `app.log` alone: its documentation says that a pattern "
+    "matching rotated files makes it read them again, which is what it does with a copytruncate copy in the other "
+    "cells.",
+    "Fluent Bit runs with `db.sync full` and `storage.sync full`, not its defaults (`normal`): its documentation "
+    "gives `db.sync full` a high I/O performance cost, so its drain rate here is that of its safest settings.",
     "Time to store-visible uses the generator's write time and MinIO's LastModified (milliseconds), both on the "
     "Docker VM's clock.",
 ]
@@ -97,9 +125,12 @@ def durability_settings(system: str, text: str) -> dict[str, str]:
 
     if system == "fluent-bit":
         return {"storage.type": find(r"^\s*storage\.type\s+(\S+)"), "db.sync": find(r"^\s*db\.sync\s+(\S+)"),
-                "storage.sync": find(r"^\s*storage\.sync\s+(\S+)"), "db": find(r"^\s*db\s+(\S+)")}
+                "storage.sync": find(r"^\s*storage\.sync\s+(\S+)"),
+                "storage.checksum": find(r"^\s*storage\.checksum\s+(\S+)"),
+                "retry_limit": find(r"^\s*retry_limit\s+(\S+)"), "db": find(r"^\s*db\s+(\S+)")}
     if system == "vector":
-        return {"buffer.type": find(r"^\s{6}type:\s*(memory|disk)\s*$"),
+        return {"fingerprint.strategy": find(r"^\s*strategy:\s*(\S+)"),
+                "buffer.type": find(r"^\s{6}type:\s*(memory|disk)\s*$"),
                 "acknowledgements.enabled": find(r"acknowledgements:\s*\n\s*enabled:\s*(\S+)")}
     if system == "vtop":
         return {"require_strong_verification": find(r"^\s*require_strong_verification:\s*(\S+)")}
@@ -121,9 +152,25 @@ def record_durability(configs: dict[str, dict[str, dict[str, str]]]) -> dict[str
     return out
 
 
-def require_config(system: str, profile: str) -> str:
-    """The profile's committed configuration file; a missing one is a refused row, never a weaker stand-in."""
-    rel = CONFIGS.get(system, {}).get(profile)
+def config_path(system: str, profile: str, cell: str = "") -> str | None:
+    """The file (repo-relative) a profile runs with in a cell: the cell's own, else the profile's."""
+    own = CELL_CONFIGS.get(system, {}).get(profile, {})
+    return own.get(cell) or CONFIGS.get(system, {}).get(profile)
+
+
+def configs_of(plan: dict[str, Any]) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, dict[str, str]]]]:
+    """What `environment.record_configs` takes for a plan: each system's profiles, and the files of the cells it runs
+    that have their own."""
+    named = {cell["cell"] for cell in plan["cells"]}
+    cells = {system: {profile: {cell: path for cell, path in own.items() if cell in named}
+                      for profile, own in CELL_CONFIGS.get(system, {}).items()} for system in plan["systems"]}
+    return {system: dict(CONFIGS[system]) for system in plan["systems"]}, cells
+
+
+def require_config(system: str, profile: str, cell: str = "") -> str:
+    """The committed configuration file of a profile in a cell; a missing one is a refused row, never a weaker
+    stand-in."""
+    rel = config_path(system, profile, cell)
     if not rel or not os.path.isfile(os.path.join(REPO, rel)):
         raise runner.CellRefused(f"{system} profile {profile}: its documented-best configuration "
                                  f"({rel or 'none registered'}) cannot be written, so it is not run; no weaker "
@@ -134,7 +181,7 @@ def require_config(system: str, profile: str) -> str:
 # ---------------------------------------------------------------- the lab
 
 
-class Lab:
+class Lab(lab.ToolLives):
     """One Compose project: the store, the generator, one tool, and in crash cells the tap."""
 
     def __init__(self, project: str, system: str, config: str, *, vtop_image: str, tap: bool, logs: str,
@@ -230,12 +277,9 @@ class Lab:
         name = self.container()
         return bool(name) and bool(lab.container_exit(name)["running"])
 
-    def kill(self) -> float:
-        docker_api.kill(self.container())
-        return time.time()
-
     def stop_tool(self) -> None:
         self.compose("stop", "-t", "30", self.system)
+        self.end_of_life()  # a restart forgets how this life ended
 
     def restart_tool(self) -> float:
         self.compose("start", self.system)
@@ -344,48 +388,25 @@ def down_while_rotating(running: Callable[[], bool], stop: Callable[[], None], r
     return rotations
 
 
-def first_object_after(listing: list[dict[str, Any]], times: list[float]) -> str:
-    """The median seconds from each restart to the first object whose LastModified follows it."""
-    stamps = sorted(checker.parse_time(e["lastModified"]) for e in listing if e.get("lastModified"))
-    gaps = []
-    for at in times:
-        later = [s for s in stamps if s >= at]
-        if later:
-            gaps.append(later[0] - at)
-    return f"{stats.median(gaps):.1f}" if gaps else ""
-
-
 class Runner:
     def __init__(self, args: argparse.Namespace, env: dict[str, Any], run_dir: str, vtop_image: str):
         self.args, self.env, self.run_dir, self.vtop_image = args, env, run_dir, vtop_image
         self.tag = lab.run_tag(env["run_id"])
         self.index = 0
-        self.kills_path = os.path.join(run_dir, "kills.csv")
+        self.kill_log = kills.KillLog(os.path.join(run_dir, "kills.csv"), env["run_id"])
 
     def describe(self, item: plans.Planned) -> dict[str, str]:
         reg = registry.load()
         entry = registry.product(reg, item.system)
         image = self.vtop_image if item.system == "vtop" else entry.get("image", "")
-        recorded = self.env["configs"].get(item.system, {}).get(item.profile, {})
+        recorded = schema.recorded_config(self.env["configs"], item.system, item.profile, item.cell)
         version = self.env["comparable"]["vtop_commit"][:12] if item.system == "vtop" else entry["version"]
         return {"system_version": version,
                 "image_digest": self.env["comparable"]["images"].get(item.system, image),
                 "config_sha256": recorded.get("sha256", "")}
 
-    def record_kill(self, item: plans.Planned, point: kills.KillPoint, trigger: str, killed_at: float,
-                    delay_ms: Any, restarted_at: float, last_line: str) -> None:
-        new = not os.path.exists(self.kills_path)
-        with open(self.kills_path, "a", newline="", encoding="utf-8") as handle:
-            writer = csv.writer(handle)
-            if new:
-                writer.writerow(kills.KILLS_COLUMNS)
-            writer.writerow([self.env["run_id"], item.system, item.profile, item.cell, item.repetition,
-                             point.index, point.kind, trigger, point.n or "", point.at_seconds or "",
-                             point.window_ms if point.window_ms is not None else "", f"{killed_at:.3f}",
-                             delay_ms, f"{restarted_at:.3f}", "", last_line])
-
     def execute(self, item: plans.Planned) -> dict[str, Any]:
-        config = require_config(item.system, item.profile)
+        config = require_config(item.system, item.profile, item.cell)
         reason = self.smoke_failed(item)
         if reason:
             raise runner.CellRefused(reason)
@@ -405,8 +426,13 @@ class Runner:
                                 "seed": int(p.get("seed", 748)), "tag": self.tag,
                                 "line_bytes": int(p.get("line_bytes", 200)),
                                 "rotate_bytes": int(p.get("rotate_bytes", 64 * 2**20))})
-            return self._cell(item, tool, logs)
+            out = self._cell(item, tool, logs)
+            out["note"] = "; ".join(filter(None, (out.get("note"), tool.exit_note())))
+            return {**out, "memory_kills": tool.memory_kills}
+        except runner.ToolFailed as exc:
+            raise runner.ToolFailed(f"{exc} ({lab.exit_note(tool.container())})") from exc
         finally:
+            self.kill_log.write()  # a failed run's kills too, with no gap
             try:
                 tool.save_logs(logs)
             except (OSError, RuntimeError) as exc:  # best effort: never hide the run's own error
@@ -453,9 +479,19 @@ class Runner:
         timeout = float(p.get("timeout_minutes", 30)) * 60
         prefix = PREFIX[item.system]
         out: dict[str, Any] = {}
-        restarts: list[float] = []
         rotations_by_harness = 0
-        if item.cell != "live":
+        live_cell = item.cell in LIVE_CELLS
+        if live_cell:
+            rate = live_rate(self.run_dir, item, float(p.get("live_fraction", 0.5)), p.get("rate"),
+                             live_participants(self.env.get("plan") or {}))
+            p = dict(p, rate=rate)
+            able = float(tool.gen("/probe", {})["per_second"])
+            reason = capacity.refusal(rate, able, "lines")
+            if reason:
+                raise runner.CellRefused(reason)
+            out["note"] = capacity.note(rate, able, "lines")
+            written: list[tuple[int, float]] = []
+        else:
             preload = records if item.cell != "down-while-rotating" else records // 3
             tool.gen("/backlog", {"count": preload})
         kind = item.cell.split("-")[1] if item.cell.startswith("crash-") else ""
@@ -469,18 +505,17 @@ class Runner:
             # Armed before the container's first life can send a request (review of #908).
             tool.tap_ctl("/reset", {})
             tool.tap_ctl("/arm", {"kind": kind, "n": points[0].n, "container": container})
-        before = tool.request_counts() if item.cell != "live" else None
+        before = tool.request_counts() if not live_cell else None
         # Sampled from before the start: the drain window opens at the start, and the CPU baseline must too.
         sampler = cgroup.Sampler(container, docker_api.stats)
         with sampler:
             started = tool.start_tool()
-            if item.cell == "live":
-                rate = live_rate(self.run_dir, item, float(p.get("live_fraction", 0.5)), p.get("rate"),
-                                 live_participants(self.env.get("plan") or {}))
-                p = dict(p, rate=rate)
+            if live_cell:
                 seconds = float(p.get("warmup_seconds", 120)) + float(p.get("measure_seconds", 600))
-                tool.gen("/live", {"rate": rate, "seconds": seconds})
+                tool.gen("/live", {"rate": p["rate"], "seconds": seconds})
                 _wait(lambda: not tool.gen("/state").get("live_running"), seconds + 120, "the live writer", 5)
+                written, offered = offered_load(tool, p, started)
+                out["note"] += "; " + capacity.wrote(offered, "lines")
             if kind:
                 life = started
                 fired = 0
@@ -503,14 +538,15 @@ class Runner:
                     fired += 1
                     last = lab.last_log_line(container)
                     _until(lambda: not tool.running(), 30)
+                    tool.end_of_life()
                     if kind in ("K1", "K2"):
                         # The restarted life counts its PUTs from zero, and its trigger is armed before it starts.
                         tool.tap_ctl("/reset", {})
                         if index + 1 < len(points):
                             tool.tap_ctl("/arm", {"kind": kind, "n": points[index + 1].n, "container": container})
+                    starting = time.time()
                     life = tool.restart_tool()
-                    restarts.append(life)
-                    self.record_kill(item, point, kind, killed_at, delay, life, last)
+                    self.kill_log.add(item, point, kind, killed_at, delay, starting, life, last)
                 if fired == 0:
                     raise runner.ToolFailed(f"no {kind} kill fired: the tool went idle before the first trigger")
                 out["kills"] = fired
@@ -541,24 +577,36 @@ class Runner:
         state = tool.gen("/state")
         expected = range(0, int(state["next_seq"]))
         snap = tool.snapshot(prefix, tempfile.mkdtemp(prefix="snap-", dir=logs))
-        result = checker.check(snap, expected, self.tag,
-                               is_metadata=lambda key: key.endswith((".manifest.json", ".receipt.json")))
+        result = checker.check(snap, expected, self.tag, is_metadata=is_metadata)
+        line_bytes = int(p.get("line_bytes", 200))
+        # Only VTOP stores the line as it came. The cells that are timed have too many lines to compare each.
+        as_sent = functools.partial(_written, int(p.get("seed", 748)), line_bytes) \
+            if item.system == "vtop" and item.metric_class == "correctness" else None
+        kept = row_evidence.write_ids(
+            logs, snap, result, tag=self.tag, is_metadata=is_metadata, manifests=item.system == "vtop", prefix=prefix,
+            moments=self.kill_log.moments, written=as_sent)
+        self.kill_log.before("records_archived_before", kept.archived)
+        cut = row_evidence.write_lists(logs, self.tag, result)
         out.update({"records_expected": result.expected, "records_present": result.present_unique,
                     "gaps": result.gaps, "duplicates": result.duplicates, "torn_objects": result.torn_objects,
-                    "orphan_objects": result.orphan_objects, "unexpected": result.unexpected})
+                    "orphan_objects": result.orphan_objects, "unexpected": result.unexpected, **kept.columns})
         if item.cell in ("crash-K4-rotation", "down-while-rotating"):
             out["rotations"] = len(state.get("rotations", []))
-        if restarts:
-            out["seconds_to_first_object_after_restart"] = first_object_after(entries, restarts)
-        if item.cell == "smoke" and (result.gaps or result.duplicates or result.torn_objects or result.unexpected):
+        if cut or kept.note:
+            out["note"] = "; ".join(filter(None, (out.get("note"), cut, kept.note)))
+        if self.kill_log.lives:
+            out["seconds_to_first_object_after_restart"] = self.kill_log.first_object(entries)
+        if item.cell == "smoke" and (result.gaps or result.duplicates or result.torn_objects or result.unexpected
+                                     or kept.unnamed_only or kept.altered_lines):
             raise runner.ToolFailed(f"smoke: {result.gaps} gaps, {result.duplicates} duplicates, "
-                                    f"{result.torn_objects} torn, {result.unexpected} unexpected; the tool is not "
+                                    f"{result.torn_objects} torn, {result.unexpected} unexpected, "
+                                    f"{kept.unnamed_only or 0} only in unnamed objects, "
+                                    f"{kept.altered_lines or 0} altered; the tool is not "
                                     "timed (sample gaps: " + ",".join(map(str, result.gap_sample[:5])) + ")")
-        line_bytes = int(p.get("line_bytes", 200)) + 1
         if item.cell == "drain":
             last = max(checker.parse_time(e["lastModified"]) for e in entries)
             window = max(last - started, 1e-3)
-            source_bytes = result.present_unique * line_bytes
+            source_bytes = result.present_unique * (line_bytes + 1)
             # CPU and RSS over the window throughput is reported for (to the last object's LastModified), not
             # to `ended`, which also holds the quiescence wait: a tool's idle polling after the last object
             # would otherwise be ranked as drain cost (review of #908).
@@ -577,14 +625,12 @@ class Runner:
                         "other_per_gib": f"{per['POST'] + per['DELETE'] + per['OTHER']:.2f}",
                         "objects": result.data_objects, "object_size_p50_bytes": int(stats.percentile(sizes, 50)),
                         "object_size_p99_bytes": int(stats.percentile(sizes, 99))})
-        if item.cell == "live":
-            written = [line.split(",") for line in str(tool.gen("/written")).splitlines() if line]
-            warm = started + float(p.get("warmup_seconds", 120))
-            lags = [(result.first_visible[int(seq)] - float(at)) * 1000 for seq, at in written
-                    if float(at) >= warm and int(seq) in result.first_visible]
-            measure = float(p.get("measure_seconds", 600))
-            progress = live_progress([(int(seq), float(at)) for seq, at in written], result.first_visible, started,
-                                     float(p.get("warmup_seconds", 120)), measure)
+        if live_cell:
+            warmup, measure = float(p.get("warmup_seconds", 120)), float(p.get("measure_seconds", 600))
+            warm, _end = window_bounds(started, warmup, measure)
+            lags = [(result.first_visible[seq] - at) * 1000 for seq, at in written
+                    if at >= warm and seq in result.first_visible] if item.cell == "live" else []
+            progress = live_progress(written, result.first_visible, started, warmup, measure)
             out.update({"offered_rate": p["rate"], "achieved_rate": f"{progress.visible_rate:.1f}",
                         # The rate the SINK kept up with (lines that became store-visible in the window), not what
                         # the open-loop writer logged. A tool that lost lines, or that falls behind and drains
@@ -597,6 +643,16 @@ class Runner:
             out["note"] = "; ".join(filter(None, (out.get("note"),
                 f"{len(sampler.errors)} cgroup samples failed: {sampler.errors[0][:120]}")))
         return out
+
+
+def _written(seed: int, line_bytes: int, tag: str, seq: int) -> bytes:
+    """The line that the generator wrote for this id: VTOP stores it as it read it."""
+    return generator.line(seed, tag, seq, line_bytes).encode()
+
+
+def is_metadata(key: str) -> bool:
+    """VTOP's manifest and receipt objects: written beside each batch, never lines."""
+    return key.endswith((".manifest.json", ".receipt.json"))
 
 
 def usage_end(started: float, window: float, ended: float, interval: float) -> float:
@@ -620,6 +676,21 @@ class LiveProgress(NamedTuple):
 def window_bounds(started: float, warmup: float, measure: float) -> tuple[float, float]:
     """The measured window's start and end, in epoch seconds: `warmup` after the tool's start."""
     return started + warmup, started + warmup + measure
+
+
+def offered_load(tool: Lab, p: dict[str, Any], started: float) -> tuple[list[tuple[int, float]], float]:
+    """What the live writer logged, (seq, epoch seconds), and the lines a second it wrote in the measured window.
+    Refused, right after the load, when that is short of the plan's rate: the row would name a load that was not
+    offered, and the wait for quiescence would only make the refusal later."""
+    written = [(int(seq), float(at)) for seq, at in
+               (line.split(",") for line in str(tool.gen("/written")).splitlines() if line)]
+    measure = float(p.get("measure_seconds", 600))
+    warm, end = window_bounds(started, float(p.get("warmup_seconds", 120)), measure)
+    offered = sum(1 for _seq, at in written if warm <= at < end) / measure
+    reason = capacity.short(p["rate"], offered, "lines")
+    if reason:
+        raise runner.CellRefused(reason)
+    return written, offered
 
 
 def live_progress(written: list[tuple[int, float]], first_visible: dict[int, float], started: float, warmup: float,
@@ -704,12 +775,13 @@ def comparable_block(args: argparse.Namespace, plan: dict[str, Any], vtop_image:
     facts.update({
         "host_class": plan["host_class"],
         "vtop_commit": environment.engine_commit(),
+        "vtop_release": environment.engine_release(),
         "vtop_engine_tree": lab.engine_tree(),
         "tool_limits": f"{args.tool_cpus} CPUs, {args.tool_memory}, no swap",
         "images": images,
         "minio_image": lab.MINIO_IMAGE,
         "harness_image": lab.HARNESS_IMAGE,
-        "config_sha256": {s: {p: c["sha256"] for p, c in v.items()} for s, v in configs.items()},
+        "config_sha256": environment.config_hashes(configs),
     })
     return facts
 
@@ -719,6 +791,7 @@ def check(run_dir: str) -> int:
         env = schema.read_environment(run_dir)
         rows = schema.read_rows(os.path.join(run_dir, "spool.csv"), KIND)
         problems = schema.check_rows(rows, KIND, env)
+        problems += row_evidence.problems(run_dir, rows, KIND.key, env)
         extra, missing = schema.check_completeness(rows, KIND, env["plan"])
     except schema.RunRefused as exc:
         print(f"check refused: {exc}", file=sys.stderr)
@@ -729,7 +802,9 @@ def check(run_dir: str) -> int:
         print(f"problem: {problem}")
     for key in missing:
         print(f"missing: {key}")
-    return 0 if not (problems or extra or missing) else 2
+    if problems or extra or missing:
+        return 2
+    return runner.live_verdict(rows, KIND, env["run_id"])
 
 
 def plan_for(args: argparse.Namespace, recorded: dict[str, Any] | None) -> dict[str, Any]:
@@ -750,13 +825,16 @@ def plan_for(args: argparse.Namespace, recorded: dict[str, Any] | None) -> dict[
             disagree.append(f"--tools {args.tools} (recorded: {','.join(plan.get('systems') or [])})")
         if args.host_class and args.host_class != plan.get("host_class"):
             disagree.append(f"--host-class {args.host_class} (recorded: {plan.get('host_class')})")
+        if getattr(args, "plans", None):
+            disagree += filter(None, [plans.disagreement(plan, args.plans)])
         if disagree:
             raise plans.PlanRefused("cannot resume with " + "; ".join(disagree) + ": a resume continues the plan "
                                     "the run recorded, so leave these arguments out")
         return plan
-    plan = plans.select(plans.load_plans(os.path.join(HERE, "plans.json")), wanted_name or "smoke")
+    plan = plans.select(plans.load_plans(getattr(args, "plans", None) or os.path.join(HERE, "plans.json")),
+                        wanted_name or "smoke")
     if wanted_tools is not None:
-        plan["systems"] = [s for s in plan["systems"] if s in wanted_tools]
+        plans.narrow(plan, wanted_tools)
     if args.host_class:
         plan["host_class"] = args.host_class
     return plan
@@ -764,8 +842,10 @@ def plan_for(args: argparse.Namespace, recorded: dict[str, Any] | None) -> dict[
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--plan", default=None, help="a plan in plans.json: smoke (the default), hosted, full; a "
-                        "resume reads the plan the run recorded")
+    parser.add_argument("--plan", default=None, help="a plan in plans.json: smoke (the default), hosted-*, full, "
+                        "jan-*; a resume reads the plan the run recorded")
+    parser.add_argument("--plans", default=None, metavar="FILE", help="a plans file other than plans.json, for a "
+                        "scaled-down plan of your own (a run records the plan it ran, so it is judged against it)")
     parser.add_argument("--smoke", action="store_true", help="the same as --plan smoke")
     parser.add_argument("--tools", default=None, help="comma-separated subset of the plan's systems")
     parser.add_argument("--host-class", choices=plans.HOST_CLASSES, default=None,
@@ -775,7 +855,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="continue a run from its directory; its plan, tool selection and host class are "
                         "the recorded ones, so none of them is repeated")
     parser.add_argument("--budget-minutes", type=float, default=None)
-    parser.add_argument("--cooldown-seconds", type=float, default=0.0)
+    parser.add_argument("--cooldown-seconds", type=float, default=None,
+                        help="slept between runs; default: the plan's own `cooldown_seconds`, or 0")
     parser.add_argument("--max-hours", type=float, default=30.0)
     parser.add_argument("--tool-cpus", default="2")
     parser.add_argument("--tool-memory", default="2g")
@@ -786,6 +867,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-disk-probe", action="store_true", help="hosted runners: record the disk as not probed")
     parser.add_argument("--rebuild", action="store_true")
     args = parser.parse_args(argv)
+    command = environment.command_line("benchmarks/spool_compare/run.py", argv)
     if args.check:
         return check(args.check)
     recorded = None
@@ -817,12 +899,14 @@ def main(argv: list[str] | None = None) -> int:
     registry.check(reg)
     for system in plan["systems"]:
         registry.require_runnable(reg, system, private=args.private, use_case="b")
-    paths = [CONFIGS[s][p] for s in plan["systems"] for p in KIND.profiles[s] if p in CONFIGS.get(s, {})]
+    files, cell_files = configs_of(plan)
+    paths = [path for own in files.values() for path in own.values()]
+    paths += sorted({path for own in cell_files.values() for cells in own.values() for path in cells.values()})
     drift = environment.config_drift(paths + ["benchmarks/spool_compare/compose.yml"])
     if drift:
         raise SystemExit(f"tool configuration differs from HEAD ({', '.join(drift)}): commit it, so the hash the "
                          "CSV records names a file a reader can find (rule 13)")
-    configs = environment.record_configs({s: dict(CONFIGS[s]) for s in plan["systems"]})
+    configs = environment.record_configs(files, cells=cell_files)
     durability = record_durability(configs)
     vtop_image = lab.ensure_vtop_image(args.rebuild) if "vtop" in plan["systems"] else ""
     lab.ensure_minio_image()
@@ -836,20 +920,26 @@ def main(argv: list[str] | None = None) -> int:
         env = recorded
         try:
             runner.check_resume(env, comparable)
+            kills.check_resume(env)
+            env.setdefault("commands", []).append(command)
         except schema.RunRefused as exc:
             print(f"resume refused: {exc}", file=sys.stderr)
             return 2
+        environment.save(run_dir, env)  # the command, now: a resume its budget stops saves nothing more
+        runner.drop_short(run_dir, KIND, env, log)
     else:
         run_id = lab.check_run_id(args.run_id or lab.new_run_id("spool"))
         run_dir = os.path.join(args.results, run_id)
         os.makedirs(run_dir)
         env = environment.new_environment(KIND.name, run_id, plan, comparable, configs, telemetry={
             s: TELEMETRY[s] for s in plan["systems"]}, private=args.private,
-            extra={"durability": durability, "deviations": DEVIATIONS})
+            extra={"durability": durability, "deviations": DEVIATIONS, "commands": [command], **kills.RECORDED,
+                   **row_evidence.RECORDED})
         environment.save(run_dir, env)
     driver = Runner(args, env, run_dir, vtop_image)
     outcome = runner.run_plan(run_dir, KIND, env, driver.describe, driver.execute,
-                              budget_minutes=args.budget_minutes, cooldown_seconds=args.cooldown_seconds, log=log)
+                              budget_minutes=args.budget_minutes,
+                              cooldown_seconds=plans.cooldown_of(plan, args.cooldown_seconds), log=log)
     if not outcome.stopped_by_budget:
         env["run_state"] = "complete"
         env["finished_at"] = environment.utc_now()

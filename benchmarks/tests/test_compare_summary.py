@@ -48,6 +48,23 @@ def test_the_headline_metrics_are_all_drawn():
     assert wanted <= drawn
 
 
+def test_a_subtitle_names_a_plan_s_number_and_n_where_no_run_or_two_numbers_say_it():
+    def plan(value):
+        return {"cells": [{"cell": "smoke", "params": {}}, {"cell": "verify-fault", "params": {"fault_one_in": value}}]}
+
+    text = "one in {fault_one_in}, {fault_one_in}"
+    assert creport.fill_params(text, [plan(5)]) == "one in five, five"
+    assert creport.fill_params(text, [{"cells": [{"cell": "smoke", "params": {}}]}, plan(10)]) == "one in ten, ten"
+    assert creport.fill_params(text, [plan(40)]) == "one in 40, 40"
+    assert creport.fill_params(text, []) == "one in N, N"
+    assert creport.fill_params(text, [plan(5), plan(10)]) == "one in N, N"
+
+
+def test_the_fault_chart_names_no_share_when_nothing_is_measured(tmp_path):
+    page, _ = _page(tmp_path)
+    assert "one read-back in N." in page and "{fault_one_in}" not in page
+
+
 def test_chart_names_are_unique_and_prefixed():
     names = [chart.name for case in summary.USE_CASES for chart in case.charts]
     assert len(names) == len(set(names)) and all(n.startswith("summary-") for n in names)
@@ -197,10 +214,11 @@ def test_the_committed_split_runs_are_all_on_the_summary():
     with open(os.path.join(REPO, summary.DOC_REL), encoding="utf-8") as handle:
         page = handle.read()
     for kind in summary.KIND_ORDER:
-        for run in regenerate.committed_runs(kind):
+        for run in regenerate.current_runs(kind):
             name = os.path.basename(run)
             assert f"`{name}`" in page.split("## Where VTOP is behind", 1)[0], f"{name} is not in the status table"
-            assert f"Source: `{name}`" in page, f"{name}: no chart is drawn from it"
+            drawn = not summary.other_profiles(summary.load(kind, run, registry.load()))
+            assert (f"Source: `{name}`" in page) == drawn, f"{name}: drawn on the summary or not, against its profiles"
 
 
 def test_two_runs_of_a_kind_that_measured_the_same_cell_are_refused(tmp_path):
@@ -210,6 +228,16 @@ def test_two_runs_of_a_kind_that_measured_the_same_cell_are_refused(tmp_path):
     with pytest.raises(schema.RunRefused, match="both measured"):
         summary.build({"spool": [one, two]}, str(tmp_path), doc_path=str(out / "p.md"), img_dir=str(out / "img"))
     assert not out.exists()
+
+
+def test_a_run_in_another_profile_is_not_the_kind_s_comparison(tmp_path):
+    fixture = importlib.import_module("archive_compare.fixture")
+    reg = registry.load()
+    full = summary.load("archive", fixture.write_run(str(tmp_path), "archive-full"), reg)
+    readback = summary.load("archive", fixture.write_run(str(tmp_path), "archive-readback",
+                                                         plan_name="verify-readback"), reg)
+    assert summary.other_profiles(full) == []
+    assert summary.other_profiles(readback) == [("vtop", "verify-readback")]
 
 
 def test_two_directories_with_one_run_id_and_different_results_are_refused(tmp_path):

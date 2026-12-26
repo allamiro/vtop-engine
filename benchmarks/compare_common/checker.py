@@ -30,7 +30,8 @@ import os
 import re
 import zlib
 from collections import Counter
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
+from types import MappingProxyType
 from typing import Any, NamedTuple
 
 ID_TOKEN = re.compile(rb"vtb-([0-9a-z]{4,16})-([0-9]{10})(?![0-9])")
@@ -70,6 +71,8 @@ class Result(NamedTuple):
     # seq -> the earliest LastModified of an object holding it (for time to store-visible).
     first_visible: dict[int, float]
     object_sizes: list[int]
+    missing: frozenset[int] = frozenset()  # the gaps, all of them (`gap_sample` is for a message)
+    repeated: Mapping[int, int] = MappingProxyType({})  # sequence -> copies, where there are 2 or more
 
     def counts(self) -> dict[str, int]:
         return {name: getattr(self, name) for name in
@@ -172,6 +175,8 @@ def check(snapshot: Snapshot, expected: Iterable[int], run_tag: str, *,
         orphan_keys=orphan_keys,
         first_visible=first_visible,
         object_sizes=sizes,
+        missing=frozenset(gaps),
+        repeated={seq: count for seq, count in seen.items() if count > 1},
     )
 
 
