@@ -10,6 +10,10 @@
 //! its ranges.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -59,7 +63,7 @@ fn pass(config: &Path, kind: &str) -> Output {
     } else {
         kind
     };
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command.args(["process-once", "--source", source, "--config"]);
     command.arg(config);
     for (name, _) in std::env::vars() {

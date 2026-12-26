@@ -1,0 +1,382 @@
+name: archive suite
+run-name: "archive suite: ${{ inputs.tag || format('Release run {0}', inputs.run_id) }}, ${{ inputs.only }}"
+
+# The release archives themselves under test (#741, criterion B4): not a source
+# build of the same commit, but the vtopctl and vtop-node a user downloads.
+#
+# - linux suite: the tests that start a binary, on every distribution of
+#   scripts/archive-platforms.txt, x86_64 and aarch64
+# - linux smoke: scripts/e2e-smoke.sh (Kafka, MinIO, all three source types)
+#   with the engine in each of those distributions' own image
+# - macos: both, on Apple silicon and on Intel. GitHub's macOS runners have no
+#   Docker, so there Kafka, MinIO and the engine are plain processes
+#
+# The archives are checked first. Those of a published release as the install
+# page tells a user to (SHA256SUMS, then the Sigstore signature), and the commit
+# in the signature has to be the one the tests are built from. A dry run of the
+# Release workflow signs nothing, and GitHub does not say which commit it was
+# asked to build: that is taken from whoever starts this workflow, and only the
+# archive's version and docs/ are compared with it.
+#
+# The test programs are compiled here, from the commit the archive was built
+# from, and start the archive's binaries through VTOP_TEST_BIN_DIR
+# (tests/tested_binary.rs). A test that starts the source build all the same
+# fails the job (scripts/archive-suite-run.sh). What cannot run this way, and
+# why, is in docs/install/binaries.md.
+#
+# Who runs it: a maintainer, by hand, once per release that matters: a minor
+# release and each 1.0 candidate. No event starts it. Several patch releases can
+# go out in a day, and a run of this for each would hold the macOS runners that
+# every other workflow waits for. Between those releases the suite runs on a
+# source build every night (platform-tests.yml).
+#
+#   gh workflow run archive-suite.yml -f tag=vX.Y.Z
+#
+# No build cache is restored: the archive is what is tested, and a cache of
+# this rare run would push out one that every pull request uses.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "A published release, vX.Y.Z or vX.Y.Z-rc.N. Or leave empty and give run_id and ref."
+        default: ""
+      run_id:
+        description: "A run of the Release workflow (a dry run, say) whose archives to test"
+        default: ""
+      ref:
+        description: "With run_id: the full SHA of the commit that run built"
+        default: ""
+      only:
+        description: "Which platforms"
+        type: choice
+        options: [all, linux, macos]
+        default: all
+
+concurrency:
+  group: archive-suite-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  # To download the archives of another run.
+  actions: read
+
+env:
+  # What every job checks out. Taken from the inputs, never from a job's output,
+  # as release.yml does and says why; the jobs that test compare the commit.
+  SOURCE_REF: ${{ inputs.run_id && inputs.ref || format('refs/tags/{0}', inputs.tag) }}
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # The test programs carry no debug info: a panic still names its line.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  source:
+    name: which archives
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      kind: ${{ steps.pick.outputs.kind }}
+      name: ${{ steps.pick.outputs.name }}
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - name: Read the inputs
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          RUN_ID: ${{ inputs.run_id }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RUN_ID" ]; then
+            [[ "$RUN_ID" =~ ^[0-9]+$ && "$REF" =~ ^[0-9a-f]{40}$ && -z "$TAG" ]] \
+              || { echo "::error::give run_id and ref, a full commit SHA, together, and no tag"; exit 1; }
+            read -r event head workflow < <(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+              --json event,headSha,workflowName --jq '"\(.event) \(.headSha) \(.workflowName)"')
+            [ "$workflow" = Release ] \
+              || { echo "::error::run $RUN_ID is of the workflow '$workflow', not Release"; exit 1; }
+            if [ "$event" = push ]; then
+              # A tag's own run built the commit it ran on.
+              [ "$head" = "$REF" ] || { echo "::error::run $RUN_ID built $head, not $REF"; exit 1; }
+            else
+              # A dry run's head is the branch it was started from. What it
+              # built is its input, which the API does not give.
+              echo "::notice::that run $RUN_ID built $REF is taken from the input; it is not checked"
+            fi
+            kind=run name="$RUN_ID"
+          else
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] \
+              || { echo "::error::'$TAG' is not a release tag"; exit 1; }
+            kind=release name="$TAG"
+          fi
+          printf 'kind=%s\nname=%s\n' "$kind" "$name" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - name: The commit, and whether its tests can run on an archive
+        id: commit
+        run: |
+          set -euo pipefail
+          echo "sha=$(git rev-parse HEAD)" | tee -a "$GITHUB_OUTPUT"
+          [ -f tests/tested_binary.rs ] \
+            || { echo "::error::the tests of this commit cannot start an archive's binaries (no tests/tested_binary.rs)"; exit 1; }
+
+  linux:
+    name: linux ${{ matrix.what }} (${{ matrix.arch }})
+    needs: source
+    if: inputs.only != 'macos'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        what: [suite, smoke]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: needs.source.outputs.kind == 'release'
+        with:
+          cosign-release: 'v3.0.2'
+      - name: Fetch and check the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIND: ${{ needs.source.outputs.kind }}
+          NAME: ${{ needs.source.outputs.name }}
+          SHA: ${{ needs.source.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SHA" ] \
+            || { echo "::error::the ref moved during the run: this is not $SHA; dispatch again"; exit 1; }
+          for libc in gnu musl; do
+            # A directory each: fetch-release.sh unpacks into a fixed name.
+            dir="$(scripts/archive-fetch.sh "$KIND" "$NAME" "$ARCH-unknown-linux-$libc" "$RUNNER_TEMP/archive-$libc")"
+            echo "${libc^^}=$dir" >> "$GITHUB_ENV"
+          done
+
+      - name: Install Rust toolchain
+        if: matrix.what == 'suite'
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # Static, so that one build of the test programs runs in every image, the
+      # one with glibc 2.26 and the one with none. The container, its packages
+      # and the toolchain are those of release.yml's musl build.
+      - name: Build the test programs (static, inside Alpine)
+        if: matrix.what == 'suite'
+        env:
+          BUILD_IMAGE: rust:1-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33
+        run: |
+          set -euo pipefail
+          TARGET="$ARCH-unknown-linux-musl"
+          TESTS="$(python3 scripts/archive-suite.py targets --os linux | tr '\n' ' ')"
+          RUST_VERSION="$(rustc --version | awk '{ print $2 }')"
+          export TARGET TESTS RUST_VERSION
+          docker run --rm \
+            -e TARGET -e TESTS -e RUST_VERSION -e LIBZ_SYS_STATIC=1 \
+            -e CARGO_TERM_COLOR -e CARGO_INCREMENTAL -e CARGO_PROFILE_DEV_DEBUG \
+            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/src" -w /src \
+            "$BUILD_IMAGE" sh -c '
+              set -eu
+              i=1
+              until apk add --no-cache -q build-base cmake perl linux-headers curl-dev; do
+                [ "$i" = 3 ] && { echo "apk add failed 3 times" >&2; exit 1; }
+                i=$((i + 1)); sleep 15
+              done
+              trap "chown -R \"\$HOST_UID:\$HOST_GID\" /src/target 2>/dev/null || true" EXIT
+              rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+              mkdir -p target
+              # shellcheck disable=SC2086
+              cargo +"$RUST_VERSION" test --no-run --locked --target "$TARGET" --message-format=json \
+                -p vtop-cli -p vtop-node $TESTS >target/archive-suite.json
+            '
+          python3 scripts/archive-suite.py collect --os linux --messages target/archive-suite.json \
+            --built-root /src --out target/archive-suite --trap-log /out/source-build-used
+      - name: The tests, on every distribution
+        if: matrix.what == 'suite'
+        run: scripts/archive-linux.sh suite "$GNU" "$MUSL" target/archive-suite "$RUNNER_TEMP/suite-logs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && matrix.what == 'suite'
+        with:
+          name: archive-suite-logs-${{ matrix.arch }}
+          path: ${{ runner.temp }}/suite-logs
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Build the lab's MinIO image
+        if: matrix.what == 'smoke'
+        run: docker compose build minio
+      - name: The end-to-end smoke, on every distribution
+        if: matrix.what == 'smoke'
+        env:
+          TIMEOUT: "300"
+        run: scripts/archive-linux.sh smoke "$GNU" "$MUSL"
+
+  # What the smoke needs besides the archive on a runner without Docker. Made
+  # here, once for both macOS runners, which are the scarce ones: the MinIO
+  # and mc of docker/minio/Dockerfile, from the same commits, compiled for
+  # macOS, and Kafka's own release.
+  macos-lab:
+    name: kafka and minio for macos
+    needs: source
+    if: inputs.only != 'linux'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - name: Compile MinIO and mc for macOS
+        run: |
+          set -euo pipefail
+          mkdir -p lab
+          docker build --target build -t vtop-minio-build docker/minio
+          MINIO_VERSION="$(sed -n 's/^ARG MINIO_RELEASE=//p' docker/minio/Dockerfile)"
+          MC_VERSION="$(sed -n 's/^ARG MC_RELEASE=//p' docker/minio/Dockerfile)"
+          export MINIO_VERSION MC_VERSION
+          docker run --rm -e MINIO_VERSION -e MC_VERSION -v "$PWD/lab:/lab" vtop-minio-build sh -c '
+            set -eu
+            # The version stamps are made on this machine, then the build is
+            # for the other one.
+            cd /src/minio
+            minio="$(MINIO_RELEASE=RELEASE go run buildscripts/gen-ldflags.go "$MINIO_VERSION")"
+            cd /src/mc
+            mc="$(MC_RELEASE=RELEASE go run buildscripts/gen-ldflags.go "$MC_VERSION")"
+            for arch in arm64 amd64; do
+              (cd /src/minio && GOOS=darwin GOARCH=$arch go build -tags kqueue -ldflags "$minio" -o "/lab/minio-$arch" .)
+              (cd /src/mc && GOOS=darwin GOARCH=$arch go build -tags kqueue -ldflags "$mc" -o "/lab/mc-$arch" .)
+            done
+          '
+          file lab/*
+      # The version of docker-compose.yml's broker. The digest is the one in
+      # kafka_2.13-4.3.1.tgz.sha512 on archive.apache.org.
+      - name: Download Apache Kafka
+        env:
+          KAFKA: kafka_2.13-4.3.1
+          KAFKA_SHA512: c7d7b2318cb51aa0c61d3246a51c349210073c5c9b754947ef965a439f2f939e8600f204e134a75ac31faf3829c9370960ef7c6a9886c8a1dbf0339a21f4c54c
+        run: |
+          set -euo pipefail
+          for host in https://dlcdn.apache.org https://archive.apache.org/dist; do
+            curl -fsSL --proto '=https' --retry 3 --connect-timeout 20 --max-time 600 \
+              -o lab/kafka.tgz "$host/kafka/${KAFKA##*-}/$KAFKA.tgz" && break
+          done
+          echo "$KAFKA_SHA512  lab/kafka.tgz" | sha512sum -c -
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-lab
+          path: lab/
+          retention-days: 1
+          if-no-files-found: error
+
+  macos:
+    name: macos (${{ matrix.arch }})
+    needs: [source, macos-lab]
+    if: inputs.only != 'linux'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: macos-15
+            go: arm64
+          - arch: x86_64
+            runner: macos-15-intel
+            go: amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.SOURCE_REF }}
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: needs.source.outputs.kind == 'release'
+        with:
+          cosign-release: 'v3.0.2'
+      - name: Fetch and check the archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIND: ${{ needs.source.outputs.kind }}
+          NAME: ${{ needs.source.outputs.name }}
+          SHA: ${{ needs.source.outputs.sha }}
+          TARGET: ${{ matrix.arch }}-apple-darwin
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SHA" ] \
+            || { echo "::error::the ref moved during the run: this is not $SHA; dispatch again"; exit 1; }
+          dir="$(scripts/archive-fetch.sh "$KIND" "$NAME" "$TARGET" "$RUNNER_TEMP/archive")"
+          echo "ARCHIVE=$dir" >> "$GITHUB_ENV"
+      # No hosted runner has macOS 11, so the floor itself is not run. This
+      # checks what it rests on: the binaries say they start there.
+      - name: The binaries ask for macOS 11.0
+        run: |
+          set -euo pipefail
+          sw_vers
+          for name in vtopctl vtop-node; do
+            minimum="$(otool -l "$ARCHIVE/$name" | awk '/LC_BUILD_VERSION/ { seen = 1 } seen && $1 == "minos" { print $2; exit }')"
+            echo "$name: macOS $minimum or newer"
+            [ "$minimum" = 11.0 ] || { echo "::error::$name asks for macOS '$minimum', not 11.0"; exit 1; }
+          done
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-lab
+          path: ${{ runner.temp }}/lab
+      - name: The end-to-end smoke, without Docker
+        env:
+          LAB: native
+          TIMEOUT: "300"
+          GO_ARCH: ${{ matrix.go }}
+        run: |
+          set -euo pipefail
+          lab="$RUNNER_TEMP/lab"
+          mkdir -p "$lab/kafka"
+          tar -xzf "$lab/kafka.tgz" -C "$lab/kafka" --strip-components 1
+          chmod +x "$lab/minio-$GO_ARCH" "$lab/mc-$GO_ARCH"
+          JAVA_HOME="$(/usr/libexec/java_home -v 17)"
+          export JAVA_HOME
+          "$JAVA_HOME/bin/java" -version
+          ENGINE_ARCHIVE="$ARCHIVE" KAFKA_HOME="$lab/kafka" MINIO="$lab/minio-$GO_ARCH" MC="$lab/mc-$GO_ARCH" \
+            bash scripts/e2e-smoke.sh
+
+      # Also after a smoke that failed: they are two results.
+      - name: Install Rust toolchain
+        if: ${{ !cancelled() && env.ARCHIVE != '' }}
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: The tests
+        if: ${{ !cancelled() && env.ARCHIVE != '' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/suite-logs"
+          mkdir -p "$out"
+          python3 scripts/archive-suite.py targets > "$RUNNER_TEMP/targets"
+          # shellcheck disable=SC2046
+          cargo test --no-run --locked --message-format=json -p vtop-cli -p vtop-node \
+            $(cat "$RUNNER_TEMP/targets") > "$RUNNER_TEMP/archive-suite.json"
+          python3 scripts/archive-suite.py collect --messages "$RUNNER_TEMP/archive-suite.json" \
+            --out "$RUNNER_TEMP/archive-suite" --trap-log "$out/source-build-used"
+          scripts/archive-suite-run.sh "$RUNNER_TEMP/archive-suite" "$ARCHIVE" "$out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: archive-suite-logs-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/suite-logs
+          retention-days: 14
+          if-no-files-found: ignore

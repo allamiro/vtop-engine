@@ -14,6 +14,10 @@
 //! SOURCE_COMMITTED within a bounded number of passes.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -97,7 +101,7 @@ upload:
     }
 
     fn process_once(&self, failpoint: Option<&str>) -> Output {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+        let mut cmd = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
         cmd.args(["process-once", "--source", "file", "--config"])
             .arg(&self.config)
             .env_remove(failpoints::ENV)

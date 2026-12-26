@@ -6,6 +6,10 @@
 //! the line a drain waits for before it deletes the topic.
 #![cfg(feature = "kafka")]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
@@ -113,7 +117,7 @@ async fn failed_range(root: &Path, topic_id: Option<&str>) {
 
 /// One run: it exits 0, and what it wrote to stdout and to stderr.
 fn process_once(config: &Path, global: &[&str]) -> (String, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command
         .args(global)
         .args(["process-once", "--source", "kafka", "--config"])

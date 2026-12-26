@@ -2,6 +2,10 @@
 //! processes are real: the kernel ends the lock with the one that holds it.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -51,7 +55,7 @@ impl Node {
         );
         std::fs::write(&config, text).unwrap();
         let log = dir.join(format!("{name}.log"));
-        let process = Command::new(env!("CARGO_BIN_EXE_vtop-node"))
+        let process = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtop-node")))
             .args(["meta", "--config"])
             .arg(&config)
             .env_remove("RUST_LOG")

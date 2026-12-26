@@ -5,6 +5,10 @@
 //! it, dropped the part it had at exit, and printed `no records available`;
 //! every run after it did the same, and the range was never archived (#736).
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -42,7 +46,7 @@ partitioning: {{}}
 }
 
 fn vtopctl(config: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command.args(args).arg("--config").arg(config);
     for (name, _) in std::env::vars() {
         if name.starts_with("OTEL_") || name == "RUST_LOG" || name == "VTOP_LOG_FORMAT" {

@@ -2,6 +2,10 @@
 //! what an operator and an auditor read is the binary's output, its log
 //! stream, the audit file and the state store's `audit_events` table.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -55,7 +59,7 @@ fn state_url(dir: &Path) -> String {
 /// Run vtopctl with `VTOP_AUDIT_LOG` set to `audit_log` (when given), JSON
 /// logs, and `RUST_LOG=error`: every audit record must still reach the log.
 fn vtopctl(args: &[&str], audit_log: Option<&Path>) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command
         .args(args)
         .env("VTOP_LOG_FORMAT", "json")

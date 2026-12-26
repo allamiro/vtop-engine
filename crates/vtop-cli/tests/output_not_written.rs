@@ -2,6 +2,10 @@
 //! cannot be written, for example because it is a file on a full disk or a pipe
 //! whose reader is gone. It was 101, that of a panic.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -51,7 +55,7 @@ partitioning: {{}}
 }
 
 fn vtopctl(args: &[&str], config: &Path, stdout: Stdio, stderr: Stdio) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command.args(args).arg("--config").arg(config);
     for (name, _) in std::env::vars() {
         if name.starts_with("OTEL_") || name == "RUST_LOG" || name == "VTOP_LOG_FORMAT" {

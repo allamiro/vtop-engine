@@ -15,7 +15,8 @@
 #      matches (a corrupted or swapped download);
 #   3. its Sigstore bundle verifies against the release workflow AT THAT TAG
 #      (who built it: SHA256SUMS sits beside the archive and proves nothing
-#      about its origin on its own);
+#      about its origin on its own), and, with FETCH_RELEASE_COMMIT set,
+#      from that commit: a tag can be moved after its release;
 #   4. the archive holds exactly one top-level directory, no absolute or
 #      parent paths, and an executable vtop-node and vtopctl in it;
 #   5. where the binaries run on this host, each reports the tag's version.
@@ -33,7 +34,8 @@
 # binary, which must be cosign v3 or later: releases are signed in the new
 # bundle format, which cosign v2 cannot read; FETCH_RELEASE_REPO (default
 # allamiro/vtop-engine); FETCH_RELEASE_ALLOW_PRERELEASE=1 accepts a
-# pre-release tag (see check 1).
+# pre-release tag (see check 1); FETCH_RELEASE_COMMIT, a full commit SHA, is
+# compared with the one in the signing certificate (see check 3).
 set -euo pipefail
 
 usage() { echo "usage: fetch-release.sh <tag> <cache-dir> [target]" >&2; exit 2; }
@@ -43,10 +45,13 @@ TARGET="${3:-x86_64-unknown-linux-gnu}"
 [[ -n "$TAG" && -n "$CACHE" ]] || usage
 REPO="${FETCH_RELEASE_REPO:-allamiro/vtop-engine}"
 COSIGN="${COSIGN:-cosign}"
+COMMIT="${FETCH_RELEASE_COMMIT:-}"
 
 log() { echo "[fetch-release/$TAG] $*" >&2; }
 fail() { echo "[fetch-release/$TAG] FAIL: $*" >&2; exit 1; }
 
+[[ -z "$COMMIT" || "$COMMIT" =~ ^[0-9a-f]{40}$ ]] \
+  || fail "FETCH_RELEASE_COMMIT is not a full commit SHA: '$COMMIT'"
 ALLOW_PRERELEASE="${FETCH_RELEASE_ALLOW_PRERELEASE:-0}"
 [[ "$ALLOW_PRERELEASE" == 0 || "$ALLOW_PRERELEASE" == 1 ]] \
   || fail "FETCH_RELEASE_ALLOW_PRERELEASE must be 0 or 1, not '$ALLOW_PRERELEASE'"
@@ -130,9 +135,10 @@ verify() {
     || { echo "[fetch-release/$TAG] $ASSET has sha256 $actual; SHA256SUMS says $expected" >&2; return 1; }
   log "sha256 $actual matches SHA256SUMS"
   "$COSIGN" verify-blob "$dir/$ASSET" --bundle "$dir/$BUNDLE" \
-    --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" >&2 \
-    || { echo "[fetch-release/$TAG] the Sigstore bundle does not verify against $IDENTITY" >&2; return 1; }
-  log "Sigstore bundle verified: $IDENTITY"
+    --certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER" \
+    ${COMMIT:+--certificate-github-workflow-sha "$COMMIT"} >&2 \
+    || { echo "[fetch-release/$TAG] the Sigstore bundle does not verify against $IDENTITY${COMMIT:+ at commit $COMMIT}" >&2; return 1; }
+  log "Sigstore bundle verified: $IDENTITY${COMMIT:+ at commit $COMMIT}"
 }
 
 if [[ -s "$dir/$ASSET" && -s "$dir/$BUNDLE" && -s "$dir/SHA256SUMS" ]]; then
@@ -182,7 +188,8 @@ case "$host:$TARGET" in
   x86_64-Linux:x86_64-unknown-linux-gnu | aarch64-Linux:aarch64-unknown-linux-gnu | \
   arm64-Darwin:aarch64-apple-darwin | x86_64-Darwin:x86_64-apple-darwin)
     for name in vtop-node vtopctl; do
-      reported="$("$bin/$name" --version 2>&1)" || fail "$name --version failed: $reported"
+      # Without the token: these are downloaded programs.
+      reported="$(env -u GH_TOKEN -u GITHUB_TOKEN "$bin/$name" --version 2>&1)" || fail "$name --version failed: $reported"
       [[ "$reported" == *" $VERSION" ]] \
         || fail "$name reports '$reported', not version $VERSION"
     done

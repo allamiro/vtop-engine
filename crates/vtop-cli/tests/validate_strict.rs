@@ -1,5 +1,9 @@
 //! `vtopctl validate --strict` and `config_version` (#743, decision 7).
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -14,7 +18,7 @@ fn write(dir: &Path, config: &str, streams: Option<&str>) {
 }
 
 fn validate(config: &Path, strict: bool, json: bool) -> Output {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut c = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     if json {
         c.arg("--json");
     }

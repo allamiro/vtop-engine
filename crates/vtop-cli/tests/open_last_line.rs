@@ -7,6 +7,10 @@
 //! through the real binary, because what counts is what an operator sees.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -47,7 +51,7 @@ partitioning: {{}}
 }
 
 fn vtopctl(config: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command.args(args).arg("--config").arg(config);
     for (name, _) in std::env::vars() {
         if name.starts_with("OTEL_") || name.starts_with("VTOP_") || name == "RUST_LOG" {

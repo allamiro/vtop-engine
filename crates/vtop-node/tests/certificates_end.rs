@@ -1,6 +1,10 @@
 //! What a metadata group does when its certificates end, and what brings it
 //! back (#727). The processes are real, and so is the time they are given.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
 };
@@ -112,7 +116,7 @@ impl Drop for Node {
 
 fn spawn(config: &Path, log: &Path) -> Child {
     let log = std::fs::File::create(log).unwrap();
-    Command::new(env!("CARGO_BIN_EXE_vtop-node"))
+    Command::new(tested_binary(env!("CARGO_BIN_EXE_vtop-node")))
         .args(["meta", "--config"])
         .arg(config)
         .env_remove("RUST_LOG")

@@ -402,6 +402,8 @@ jobs:
               - 'scripts/k8s-smoke.sh'
               - 'scripts/k8s-forward.sh'
               - 'scripts/e2e-smoke.sh'
+              # The release archives under test (#741).
+              - 'scripts/archive-*.sh'
               # The traffic collector, for the same reason and by the same
               # mistake: it was added to the shellcheck step without being
               # added here, so a PR touching only the collector would have
@@ -1707,6 +1709,7 @@ jobs:
             koalaman/shellcheck:v0.11.0 docker/*.sh scripts/release-notes.sh \
             scripts/k8s-smoke.sh scripts/k8s-forward.sh scripts/e2e-smoke.sh \
             scripts/upgrade-compat.sh \
+            scripts/archive-fetch.sh scripts/archive-linux.sh scripts/archive-suite-run.sh \
             scripts/manifest-compat.sh scripts/ledger-compat.sh scripts/compat/*.sh scripts/compat/cells/*.sh \
             scripts/restore-drill.sh \
             scripts/traffic-snapshot.sh scripts/test-progress.sh \
@@ -1840,6 +1843,11 @@ jobs:
       # engine's part is in crates/vtop-cli/tests/restore_from_bucket.rs.
       - name: the restore script on archives with gaps, repetitions and damage
         run: python -m unittest discover -s scripts/tests -p 'test_restore_from_bucket.py' -v
+      # The archive suite (#741) runs the tests on a release archive's binaries,
+      # and only when a maintainer starts it. A test that would start the source
+      # build there all the same fails here, on the pull request that adds it.
+      - name: every test that starts a binary can start a release archive's
+        run: python -m unittest discover -s scripts/tests -p 'test_archive_suite.py' -v
       # Every workflow action is pinned to a commit (#730): a tag or a branch
       # is a name the action's owner can move, and the next run would execute
       # whatever it points at with this repository's token. Here, not in a

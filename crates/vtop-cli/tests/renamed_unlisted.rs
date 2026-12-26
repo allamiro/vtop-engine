@@ -18,6 +18,10 @@
 //!   rest of the renamed file, before and after the ledger has a row for it.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -41,6 +45,7 @@ const UNREAD: usize = 30_000;
 #[derive(Clone, Copy, Debug)]
 enum LedgerKind {
     Sqlite,
+    #[cfg_attr(not(feature = "postgres"), allow(dead_code))]
     Postgres,
 }
 
@@ -88,8 +93,7 @@ fn postgres_ledger(name: &str) -> Option<Ledger> {
 
 #[cfg(not(feature = "postgres"))]
 fn postgres_ledger(name: &str) -> Option<Ledger> {
-    eprintln!("built without the postgres feature; skipping {name} on PostgreSQL");
-    None
+    panic!("built without the postgres feature: no PostgreSQL ledger for {name}")
 }
 
 struct Lab {
@@ -178,7 +182,7 @@ upload:
     }
 
     fn vtopctl(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+        let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
         command
             .env_remove("RUST_LOG")
             .env_remove("VTOP_LOG_FORMAT")
@@ -665,12 +669,14 @@ fn killed_once_the_rest_has_a_row_the_next_start_archives_it(kind: LedgerKind) {
     }
 }
 
-/// Each case on both ledgers, as tests of their own.
+/// Each case on both ledgers, as tests of their own. Without the `postgres`
+/// feature there are no PostgreSQL ones, rather than some that pass untested.
 macro_rules! on_each_ledger {
     ($($(#[$when:meta])* $name:ident),+ $(,)?) => {
         mod sqlite {
             $($(#[$when])* #[test] fn $name() { super::$name(super::LedgerKind::Sqlite) })+
         }
+        #[cfg(feature = "postgres")]
         mod postgres {
             $($(#[$when])* #[test] fn $name() { super::$name(super::LedgerKind::Postgres) })+
         }

@@ -17,7 +17,7 @@ Each release has six archives, named
 |---|---|
 | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | Linux with **glibc 2.17 or newer** |
 | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | Any Linux, Alpine and other musl distributions included: fully static |
-| `aarch64-apple-darwin` (Apple silicon), `x86_64-apple-darwin` (Intel) | **macOS 11 or newer** |
+| `aarch64-apple-darwin` (Apple silicon), `x86_64-apple-darwin` (Intel) | Built for **macOS 11 or newer**; [run on macOS 15 only](#macos-floor) |
 
 ### Which Linux archive to pick
 
@@ -30,8 +30,9 @@ Each release has six archives, named
 
 Where both run, prefer the `-linux-gnu` archive: CI's test suite runs on
 glibc builds, while the musl archives are checked by the release smoke run
-described below and nothing more. They use musl's own memory allocator,
-whose performance under load has not been measured here.
+described below. The [archive suite](#the-tests-on-the-archives-binaries) runs
+tests on them too, but no release has been through it yet. They use musl's own
+memory allocator, whose performance under load has not been measured here.
 
 On the musl builds, name a Kafka broker by an address it listens on, or by a
 name that resolves to one. musl resolves `localhost` to `::1` only (the glibc
@@ -52,6 +53,16 @@ Linux kernel 3.2 on x86_64 and 4.1 on aarch64.
 The `-linux-musl` binaries have no glibc floor: they are static executables
 with no program interpreter and no shared-library dependency, which the
 release workflow also checks.
+
+### macOS floor
+
+The macOS binaries are built with a deployment target of macOS 11.0, which
+they record as the oldest release they start on, and they load only libraries
+that are part of macOS. Nothing older than macOS 15 is **tested**: GitHub hosts
+no runner with macOS 11, and every macOS run named on this page is on macOS 15.
+If a binary does not start or misbehaves on an older release that it was built
+for, that is a bug:
+[report it](https://github.com/allamiro/vtop-engine/issues).
 
 ### What the release runs before publishing
 
@@ -85,7 +96,9 @@ offset must then be the end of the topic. The engine commits an offset only
 after the batch is verified, so this is the archive running the Kafka path
 end to end, the path `scripts/e2e-smoke.sh` checks in the container image;
 the coverage audit and a scrub follow. The macOS runners have no Docker, so
-the macOS archives run the file round trip only.
+the macOS archives run the file round trip only. The
+[archive suite](#the-tests-on-the-archives-binaries) is to run them against
+Kafka; it has not run on a release yet.
 
 All of this runs in the release workflow: on the tag, before anything is
 published (a failure stops the release), and in a dry run, a manual dispatch
@@ -103,7 +116,72 @@ system the archives target: macOS 15 on Apple silicon and on Intel, and Linux
 on aarch64 (Ubuntu 24.04), in the
 [platform tests](https://github.com/allamiro/vtop-engine/blob/main/.github/workflows/platform-tests.yml)
 workflow. Every other test job runs on x86_64 Linux. The live tests, against
-Kafka, MinIO and PostgreSQL, run on x86_64 Linux only.
+Kafka, MinIO and PostgreSQL, run on x86_64 Linux only. All of this is a source
+build, not a release archive.
+
+### The tests on the archives' binaries
+
+**No published release has been through this workflow yet.** This section says
+what it does, not what a release has passed.
+
+The
+[archive suite](https://github.com/allamiro/vtop-engine/blob/main/.github/workflows/archive-suite.yml)
+workflow downloads the archives of a published release, checks them as
+[Verify the download](#verify-the-download) says, and runs on the binaries
+inside them:
+
+- the tests of the workspace that start `vtopctl` or `vtop-node`;
+- `scripts/e2e-smoke.sh`: a file, a syslog spool and Kafka topics archived to
+  MinIO by one engine, with every object, manifest and consumer offset checked.
+
+Both run in each distribution of the table above, on x86_64 and on aarch64: the
+`-linux-gnu` archive on the nine with glibc, the `-linux-musl` one on Alpine.
+Both run on macOS 15, on Apple silicon and on Intel. There Kafka and MinIO are
+plain processes, because the runners have no Docker.
+
+Nothing starts it by itself. A maintainer runs it once for each minor release
+and each 1.0 candidate. A patch release does not get a run of its own: several
+can go out in a day, and each run holds macOS runners that other workflows wait
+for. It can also test the archives of a dry run of the release workflow. Those
+have no signature, so which commit they were built from is taken from the
+person who starts it; only their version and `docs/` are compared with that
+commit. A release's signature names the commit, and that is checked. A release
+whose source has no `tests/tested_binary.rs` cannot be tested this way: its
+tests can start only the binary cargo built.
+
+The tests are compiled from the release's commit. `VTOP_TEST_BIN_DIR` names the
+unpacked archive to them. The workflow fails if one of them starts the source
+build all the same, if a test program never asks for the archive's binary, or if
+a test is ignored.
+
+To run the tests by hand on a Mac or a glibc Linux, you need Python 3.11 or
+newer and a checkout of the release's tag. `DIR` is the absolute path of the
+unpacked archive:
+
+```bash
+set -- $(python3 scripts/archive-suite.py targets)
+[ $# -gt 0 ] && VTOP_TEST_BIN_DIR="$DIR" \
+  cargo test --locked -p vtop-cli -p vtop-node "$@"
+```
+
+By hand, nothing watches for a test that starts the source build: those checks
+are in the workflow only. Do not run it as root, for whom one test about
+unreadable directories passes without testing.
+
+These tests cannot run on an archive's binaries, and run on a source build only:
+
+- **Tests of the library**, which are most of them: the unit tests, and the
+  integration tests that call the engine's code directly, the live Kafka, S3 and
+  PostgreSQL suites among them. That code is compiled into the test program, so
+  there is no binary to exchange.
+- **`failpoints`**, the engine crash sweep and the crash cases of
+  `renamed_unlisted`: they need a build that can kill itself on request, and no
+  release has that code.
+- **`postgres_migrate_restore`**, and the cases of `renamed_unlisted` on a
+  PostgreSQL ledger: the archives are built without the `postgres` feature. The
+  container image has it.
+- **`ledger_read_memory`** on macOS: it is written for Linux. So is the case of
+  `output_not_written` that writes to a full disk.
 
 ### Earlier releases
 

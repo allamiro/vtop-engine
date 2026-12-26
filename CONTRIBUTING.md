@@ -102,6 +102,7 @@ docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 \
   scripts/manifest-compat.sh scripts/ledger-compat.sh scripts/compat/*.sh \
   scripts/traffic-snapshot.sh scripts/test-progress.sh scripts/check-naming.sh \
   scripts/check-egress-claims.sh scripts/kafka-broker.sh \
+  scripts/archive-fetch.sh scripts/archive-linux.sh scripts/archive-suite-run.sh \
   scripts/update-surface-snapshots.sh
 
 docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 \

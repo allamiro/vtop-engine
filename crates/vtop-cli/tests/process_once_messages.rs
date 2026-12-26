@@ -4,6 +4,10 @@
 //! used to print that line whenever a pass produced no batch, also when files
 //! could not be read, so the drain ended with those files unarchived (#736).
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -51,7 +55,7 @@ partitioning: {{}}
 
 /// One run: it exits 0, and what it wrote to stdout and to stderr.
 fn process_once(config: &Path, global: &[&str]) -> (String, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command
         .args(global)
         .args(["process-once", "--source", "file", "--config"])

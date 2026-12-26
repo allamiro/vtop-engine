@@ -11,6 +11,10 @@
 //! adapter's own tests count what a pass keeps open.
 #![cfg(unix)]
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -25,7 +29,7 @@ fn process_once(config: &Path) -> Output {
     let mut command = Command::new("sh");
     command
         .args(["-c", &format!("ulimit -n {LIMIT} && exec \"$@\""), "sh"])
-        .arg(env!("CARGO_BIN_EXE_vtopctl"))
+        .arg(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(["process-once", "--source", "file", "--config"])
         .arg(config);
     for (name, _) in std::env::vars() {

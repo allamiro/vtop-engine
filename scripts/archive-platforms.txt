@@ -1,0 +1,19 @@
+# The Linux distributions docs/install/binaries.md says the release archives
+# run on, for scripts/archive-linux.sh (#741, B4). The images are the ones the
+# release workflow's smoke uses; scripts/tests/test_archive_suite.py fails when
+# the two lists differ.
+#
+# archive: gnu or musl, the one the install page tells you to take there. The
+# musl archives are static, so they are run on Alpine, where the other cannot be.
+#
+# name            archive  image
+amazonlinux-2     gnu      amazonlinux:2@sha256:7c78b2e1be42be4552d59e4b1590cc915836748b46050aff98b7dbb04a87db59
+amazonlinux-2023  gnu      amazonlinux:2023@sha256:9cf762f5099b606bcd851391317af7cd75b11363c4816ebcb5e91292dd5736a7
+debian-12         gnu      debian:12@sha256:268fb24c39bca92d326dd83ea3abebe4a3f7751c804ffef23bb6d857dd343ff8
+debian-13         gnu      debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
+ubuntu-22.04      gnu      ubuntu:22.04@sha256:74b12b11ffa550fba1929ad4d8d16533c34f6612728469671afba1b03b66881c
+ubuntu-24.04      gnu      ubuntu:24.04@sha256:9c7f200c07e3d4a03e7249d2c16bf66a51120fb876aa2242cf31451412543289
+almalinux-8       gnu      almalinux:8@sha256:2d0f2eb2a83cc09dbc2eb92fade4dbe8f709628149e81aa00aec70630406603b
+almalinux-9       gnu      almalinux:9@sha256:02df05719ef287ebd0df0a1eedb9172a00bd70703aed7b25660e426b8e0d6047
+almalinux-10      gnu      almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
+alpine-3.24       musl     alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf

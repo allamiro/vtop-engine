@@ -5,6 +5,10 @@
 //! night, fall further behind with every larger night, and exit 0. Each test
 //! runs over files and over syslog spools.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -57,7 +61,7 @@ partitioning: {{}}
 }
 
 fn vtopctl(config: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vtopctl"));
+    let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
     command.args(args).arg("--config").arg(config);
     for (name, _) in std::env::vars() {
         if name.starts_with("OTEL_") || name == "RUST_LOG" || name == "VTOP_LOG_FORMAT" {

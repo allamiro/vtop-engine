@@ -2,6 +2,10 @@
 //! not what metadata records for the range (#727). The real binary, against a
 //! leader on the mTLS replica plane and a metadata stand-in.
 
+#[path = "../../../tests/tested_binary.rs"]
+mod tested_binary;
+use tested_binary::tested_binary;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -463,7 +467,7 @@ impl Cluster {
     /// The time is short where a check is to run out of it.
     async fn repair(&self, timeout_seconds: u64) -> Ran {
         let audit = self.dir.path().join("audit.jsonl");
-        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+        let output = tokio::process::Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
             .args(["node", "repair", "--seal-tail"])
             .arg("--config")
             .arg(self.dir.path().join("node-client.yaml"))

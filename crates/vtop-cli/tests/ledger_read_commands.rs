@@ -27,7 +27,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use support::Ledger;
+use support::{tested_binary, Ledger};
 use vtop_cli::coverage::write_digest;
 use vtop_core::state_machine::BatchState;
 use vtop_core::types::ProgressMarker;
@@ -603,7 +603,7 @@ async fn run_losing_the_ledger(ledger: &Ledger, args: &[&str], one_missing: bool
     std::fs::write(&config, with_client).unwrap();
     ledger.impatient();
 
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_vtopctl"))
+    let child = std::process::Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")))
         .args(args)
         .arg("--config")
         .arg(&config)
