@@ -24,7 +24,7 @@
 use crate::keys::MetaNodeId;
 use crate::raft::convert::{
     entry_to_meta, hard_state_to_vote, membership_to_meta, meta_to_entry, meta_to_membership,
-    to_meta_index, to_raft_index, vote_to_hard_state,
+    not_after, to_meta_index, to_raft_index, vote_to_hard_state,
 };
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
 use crate::storage::hardstate::HardState;
@@ -882,7 +882,7 @@ fn install_from_peer(
     let membership = meta_to_membership(&request.last_membership)
         .map_err(|e| TransportError::Protocol(e.to_string()))?;
     let last_log_id = raft_log_id(request.last_log_id)?;
-    let membership_log_id = raft_log_id(request.membership_log_id)?;
+    let membership_log_id = not_after(raft_log_id(request.membership_log_id)?, last_log_id);
     Ok(InstallSnapshotRequest {
         vote: vote_from_wire(request.vote)?,
         meta: SnapshotMeta {
