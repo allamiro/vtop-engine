@@ -2172,21 +2172,110 @@ lease_readers_without() {
   echo "${readers[*]}"
 }
 
+# await_failover_leader <old-candidate> <old-epoch> <meta-id[,meta-id...]> —
+# the leader after candidate <old-candidate>, which led at <old-epoch>, was
+# killed or paused. Follows the LEASE, not the first node that takes it: a
+# node learns only by asking the others that it holds fewer records than they
+# do. It refuses then, and lets the lease run out for the one that holds more.
+#
+# Sets, for the caller:
+#   NEW_LEADER, NEW_EPOCH  the candidate that says it leads, and at which epoch
+#   NEW_HELD_MS            wall_ms when its lease was first seen
+#   HAND_ONS               how many holders refused before it
+#
+# Fails, and does not wait on, when
+#   * the lease moved on from a holder that neither led nor refused, or that
+#     refused for a reason no failover explains (HAND_ON_REASONS has the
+#     others): with that holder's last lines;
+#   * more holders handed on than there are other candidates;
+#   * nobody leads in time: with who held what, and when. The time is what it
+#     takes a lease to run out and a survivor to take it, then
+#     PROGRESS_TIMEOUT_SECONDS, and one lease more for each hand-on.
+HAND_ON_REASONS='fewer than a majority of the fenced replicas are at or below this node'
+HAND_ON_REASONS+='|does not reach the quorum-proven boundary|sits below a watermark'
+HAND_ON_REASONS+='|too few replicas could confirm|refusing (promotion|to expose the boundary) this round'
+# shellcheck disable=SC2034  # NEW_HELD_MS is read by scenario 14
+await_failover_leader() {
+  local old="$1" old_epoch="$2" ids="$3" started=$SECONDS lease holder epoch n
+  local since=0 now said held="" others=2
+  local deadline=$((SECONDS + LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS))
+  NEW_LEADER="" NEW_EPOCH="" NEW_HELD_MS="" HAND_ONS=0
+  while :; do
+    if [[ -n "$NEW_LEADER" ]] && grep -qE \
+      "data_node_role_changed role=leader .*epoch=$NEW_EPOCH( |\$)" "$(candidate_log "$NEW_LEADER")"; then
+      return 0
+    fi
+    # One read for both fields: two could pair one lease's holder with the
+    # next one's epoch.
+    lease="$(lease_field "$ids" "f\"{d['lease']['holder_node_uuid']} {d['lease']['fencing_epoch']}\" if d.get('lease') else ''")" \
+      || lease=""
+    read -r holder epoch <<<"$lease"
+    now=$((SECONDS - started))
+    said=""
+    [[ -z "$NEW_LEADER" ]] || said="$(refusal_of "$NEW_LEADER" "$NEW_EPOCH")"
+    if [[ -n "$epoch" && "$epoch" -gt "${NEW_EPOCH:-$old_epoch}" ]]; then
+      n="$(candidate_by_uuid "$holder")"
+      if [[ "$n" != "$old" ]]; then
+        if [[ -z "$NEW_LEADER" ]]; then
+          deadline=$((SECONDS + PROGRESS_TIMEOUT_SECONDS))
+          log "candidate $n holds the range at epoch $epoch, seen $now s after candidate $old was gone"
+        else
+          held+="candidate $NEW_LEADER held epoch $NEW_EPOCH from $since s to $now s: ${said:-it said nothing}"$'\n'
+          [[ -n "$said" ]] \
+            || fail "candidate $NEW_LEADER held the range at epoch $NEW_EPOCH and neither led nor said why not: $(last_lines_of "$NEW_LEADER")"
+          grep -qE "$HAND_ON_REASONS" <<<"$said" \
+            || fail "candidate $NEW_LEADER gave the range up at epoch $NEW_EPOCH for a reason a failover does not explain: $said"
+          HAND_ONS=$((HAND_ONS + 1))
+          log "hand-on $HAND_ONS: candidate $NEW_LEADER refused epoch $NEW_EPOCH after $((now - since)) s ($said); candidate $n holds the range at epoch $epoch"
+          [[ $HAND_ONS -le $others ]] \
+            || fail "$HAND_ONS holders handed the range on, with $others candidates that could take it:"$'\n'"$held"
+          deadline=$((deadline + (LEASE_DURATION_MS + 999) / 1000))
+        fi
+        NEW_LEADER="$n" NEW_EPOCH="$epoch" NEW_HELD_MS="$(wall_ms)" since=$now
+        continue
+      fi
+    fi
+    if [[ $SECONDS -ge $deadline ]]; then
+      [[ -n "$NEW_LEADER" ]] \
+        || fail "no survivor took the range from candidate $old within $now s (last lease read: ${lease:-none})"
+      fail "nobody led $now s after candidate $old was gone:"$'\n'"${held}candidate $NEW_LEADER held epoch $NEW_EPOCH from $since s on: ${said:-it said nothing}"$'\n'"$(last_lines_of "$NEW_LEADER")"
+    fi
+    sleep 0.2
+  done
+}
+
+# refusal_of <candidate> <epoch> — the last line in which it said why it does
+# not lead at that epoch; empty when it did not say.
+refusal_of() {
+  local line
+  line="$(grep -E "refusing (promotion|to expose the boundary).* fencing_epoch=$2( |\$)" "$(candidate_log "$1")" | tail -1)" || true
+  printf '%s' "${line#*vtop_node::lease_agent: }"
+}
+
+# last_lines_of <candidate> — the end of its log, without the Raft library's
+# lines, which are all there is there while a co-located voter is down.
+last_lines_of() {
+  printf 'the last lines of candidate %s:\n' "$1"
+  grep -v openraft "$(candidate_log "$1")" | tail -8 | cut -c1-400
+}
+
 # kafka_failover_conditions <killed-candidate> — the conditions a KAFKA_FAILOVER
 # result line carries beside its numbers (#751), as key=value words: the
 # shape, the binaries' profile, the lease (duration, renew, poll) and, in the
 # co-located shape, whether the killed process hosted the metadata leader
 # the cluster started with (the compound fault: a Raft election before the
-# lease can move). A number without its conditions is not comparable.
+# lease can move); and how many holders handed the range on before one led
+# (HAND_ONS, from await_failover_leader), each of which costs about a lease.
+# A number without its conditions is not comparable.
 kafka_failover_conditions() { # <killed-candidate>
   local killed_meta_leader="n/a"
   if [[ "$KAFKA_SHAPE" == "colocated" ]]; then
     killed_meta_leader=no
     [[ "$1" == "$META_LEADER_ID" ]] && killed_meta_leader=yes
   fi
-  printf 'shape=%s profile=%s lease_ms=%s renew_ms=%s poll_ms=%s killed_meta_leader=%s\n' \
+  printf 'shape=%s profile=%s lease_ms=%s renew_ms=%s poll_ms=%s killed_meta_leader=%s hand_ons=%s\n' \
     "$KAFKA_SHAPE" "$CHAOS_PROFILE" "$LEASE_DURATION_MS" "$LEASE_RENEW_MS" "$LEASE_POLL_MS" \
-    "$killed_meta_leader"
+    "$killed_meta_leader" "$HAND_ONS"
 }
 
 # emit_colocated_candidate_config <n: 1|2|3> — one `vtop-node node` process

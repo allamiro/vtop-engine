@@ -45,12 +45,6 @@ require_integer_in_range CHAOS_CANDIDATE_RECORDS "$RECORDS" 1 100000000
 require_integer_in_range CHAOS_CANDIDATE_BATCH "$BATCH" 1 65536
 require_integer_in_range CHAOS_PROMOTION_SERVE_LIMIT_MS "$SERVE_LIMIT_MS" 1 600000
 
-# A monotonic millisecond clock: `date +%s%N` is GNU-only, and SECONDS is
-# too coarse to tell 3 s from 10 s with a margin.
-monotonic_ms() {
-  python3 -c 'import time; print(int(time.monotonic() * 1000))'
-}
-
 # --- metadata plane ---------------------------------------------------------
 M1=$(start_meta_node 1 2 3)
 M2=$(start_meta_node 2 1 3)
@@ -137,22 +131,11 @@ kill9_pid "$VICTIM_PID"
 log "leader (candidate $WINNER) SIGKILLed mid-hold"
 
 # The dead leader's unexpired lease is still on record — correctly — so the
-# wait is for the holder to CHANGE, with a deadline covering the lapse plus
-# an election round.
-read -r NEW_HOLDER NEW_EPOCH <<<"$(await_lease_holder_changed "$LEADER_ID" "$HOLDER" \
-  $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))"
-# The clock starts once metadata shows the new holder, which is AFTER the
-# acquire committed, so the gap measured below is at most the real one.
-HELD_MS="$(monotonic_ms)"
-[[ "$NEW_EPOCH" -gt "$EPOCH" ]] \
-  || fail "a new hold must mint a newer epoch: old $EPOCH, new $NEW_EPOCH"
-NEW_LEADER="$(candidate_by_uuid "$NEW_HOLDER")"
-log "candidate $NEW_LEADER ($NEW_HOLDER) took the range at epoch $NEW_EPOCH — no restart"
-
-await_log_line "$WORKDIR/logs/data-candidate-$NEW_LEADER.log" \
-  "data_node_role_changed role=leader" \
-  "the survivor must have BECOME the leader in place; a restart would be scenario 09"
-SERVED_MS="$(monotonic_ms)"
+# wait is for a survivor that has BECOME the leader in place, at a newer
+# epoch; a restart would be scenario 09.
+await_failover_leader "$WINNER" "$EPOCH" "$LEADER_ID"
+SERVED_MS="$(wall_ms)"
+log "candidate $NEW_LEADER took the range at epoch $NEW_EPOCH — no restart"
 
 # --- the survivor serves at a write QUORUM of streams (#750) -----------------
 # A liveness bound, not a safety one: the new leader needs one of its two
@@ -160,7 +143,10 @@ SERVED_MS="$(monotonic_ms)"
 # so this gap was the build's whole ten-second deadline in 15 of 15 measured
 # failovers (#597). The INFO line is the node saying which stream it served
 # without.
-GAP_MS=$((SERVED_MS - HELD_MS))
+# The clock starts once metadata shows ITS lease, which is AFTER the acquire
+# committed, so the gap is at most the real one; a holder before it that
+# refused and let the lease run out is not part of it.
+GAP_MS=$((SERVED_MS - NEW_HELD_MS))
 [[ "$GAP_MS" -lt "$SERVE_LIMIT_MS" ]] \
   || fail "the survivor took ${GAP_MS} ms from holding the lease to serving, over the \
 ${SERVE_LIMIT_MS} ms limit: a write quorum (itself and one live peer) was available, so it \

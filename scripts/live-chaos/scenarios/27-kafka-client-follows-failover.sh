@@ -131,14 +131,9 @@ KILL_MS="$(wall_ms)"
 kill9_pid "${CAND_PIDS[$WINNER]}"
 log "candidate $WINNER (the leader) SIGKILLed with the producer mid-stream"
 
-read -r NEW_HOLDER NEW_EPOCH <<<"$(await_lease_holder_changed "$(lease_readers_without "$WINNER")" "$HOLDER" \
-  $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))"
-NEW_LEADER="$(candidate_by_uuid "$NEW_HOLDER")"
-[[ "$NEW_EPOCH" -gt "$EPOCH" ]] || fail "a new hold must mint a newer epoch: old $EPOCH, new $NEW_EPOCH"
+# The survivor must become the leader in place, at a newer epoch.
+await_failover_leader "$WINNER" "$EPOCH" "$(lease_readers_without "$WINNER")"
 log "candidate $NEW_LEADER took the range at epoch $NEW_EPOCH, no restart"
-await_log_line "$(candidate_log "$NEW_LEADER")" \
-  "data_node_role_changed role=leader" \
-  "the survivor must become the leader in place"
 await_log_line "$(candidate_log "$NEW_LEADER")" \
   "kafka gateway for range .* is now serving at epoch $NEW_EPOCH" \
   "the promoted candidate's gateway must say it is serving, at the new epoch"

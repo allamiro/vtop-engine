@@ -132,14 +132,10 @@ run_variant() {
   kill9_pid "${CAND_PIDS[$WINNER]}"
   log "candidate $WINNER (the leader) SIGKILLed with the producer mid-stream"
 
-  local new_holder new_epoch new_leader
-  read -r new_holder new_epoch <<<"$(await_lease_holder_changed "$(lease_readers_without "$WINNER")" "$HOLDER" \
-    $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))"
-  new_leader="$(candidate_by_uuid "$new_holder")"
-  [[ "$new_epoch" -gt "$EPOCH" ]] || fail "a new hold must mint a newer epoch: old $EPOCH, new $new_epoch"
-  log "candidate $new_leader took the range at epoch $new_epoch, no restart"
-  await_log_line "$(candidate_log "$new_leader")" \
-    "kafka gateway for range .* is now serving at epoch $new_epoch" \
+  await_failover_leader "$WINNER" "$EPOCH" "$(lease_readers_without "$WINNER")"
+  log "candidate $NEW_LEADER took the range at epoch $NEW_EPOCH, no restart"
+  await_log_line "$(candidate_log "$NEW_LEADER")" \
+    "kafka gateway for range .* is now serving at epoch $NEW_EPOCH" \
     "the promoted candidate's gateway must say it is serving, at the new epoch"
 
   local finish_deadline=$((SECONDS + FAILOVER_LIMIT_SECONDS + RECORDS / RATE + PROGRESS_TIMEOUT_SECONDS))
