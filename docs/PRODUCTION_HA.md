@@ -1417,7 +1417,11 @@ Short procedures now; expand into a full ops runbook before go-live.
   ordinal at a time (`kubectl patch statefulset <meta> -p
   '{"spec":{"updateStrategy":{"rollingUpdate":{"partition":N}}}}'`), and
   before each step check with `vtopctl meta status` against the replaced
-  voter that its `last_applied` index has reached the leader's. Upgrade from
+  voter that its `last_applied` index has reached the leader's. If voters
+  end at every start with the panic that
+  [v0.12.16](operate/upgrades.md#metadata-nodes-that-do-not-start) describes,
+  follow the steps there. If they do not start for another reason, replace no
+  further voter and find the cause first. Upgrade from
   the immediately preceding release only, and never downgrade. Mixed releases are safe while they run: the leader refuses any
   command kind above the cluster's metadata feature level, so nothing an
   older voter cannot decode enters the log. Once EVERY voter runs the new

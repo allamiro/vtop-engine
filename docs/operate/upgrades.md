@@ -23,8 +23,9 @@ fixes is in [Versioning and support](../SUPPORT.md).
 ## Upgrading from v0.12.15 to v0.12.16
 
 > **On a cluster:** upgrade every node (`vtop-node`), metadata nodes and data nodes. The release has a
-> security fix, and a node that runs an older release still has the fault. The details follow in a
-> [security advisory](https://github.com/allamiro/vtop-engine/security/advisories).
+> security fix, and a node that runs an older release is still open to the fault. The security advisory
+> [GHSA-fmw7-pj9j-rmj7](https://github.com/allamiro/vtop-engine/security/advisories/GHSA-fmw7-pj9j-rmj7)
+> has the details.
 > Upgrade `vtopctl` last. If the `fencing_epoch` of a replicated range was ever raised in the
 > configuration, upgrading is not enough. Read
 > [these steps](#a-range-whose-epoch-was-raised-in-the-configuration) before you rebuild anything.
@@ -44,12 +45,68 @@ change. The image's `latest` tag moves to 0.12.16. The Helm chart is 0.7.23: not
    before the next one ([how to see it](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
    While a range's leader runs an older release, its followers go on filing records as that leader does,
    so the fix for a raised epoch does nothing before the leader has it.
-2. **If a data node does not start,** go on [below](#a-data-node-that-does-not-start).
+2. **If a node does not start,** go on with [metadata nodes](#metadata-nodes-that-do-not-start) or
+   [data nodes](#a-data-node-that-does-not-start).
 3. **If a range's epoch was ever raised in the configuration,** read
    [below](#a-range-whose-epoch-was-raised-in-the-configuration) before you rebuild its followers: today's
    leader can be the one that lacks acknowledged records.
 4. **If you alert on metrics,** watch the new `vtop_broker_sessions_failed_total` of the data nodes. It
    is expected to stay 0; if it rises, the node's log names the peer.
+
+### Metadata nodes that do not start
+
+**This part is for one fault:** stderr has a panic in `redact.rs` that says a byte index is not a char
+boundary. The node stopped at an audit record that it still has to write, so it ends again at every start
+until v0.12.16 writes it. The cause is in the security advisory
+[GHSA-fmw7-pj9j-rmj7](https://github.com/allamiro/vtop-engine/security/advisories/GHSA-fmw7-pj9j-rmj7).
+Without that panic, replace no voter, and go on with the [runbook](runbooks.md#vtopmetaraftstopped).
+
+A node of v0.11.0 to v0.12.2 stays up instead, with a green `/healthz`, and answers with errors: count it
+as down, and stop it. In v0.10.x a restart should recover the node. Treat the stderr of such a node, and
+the log store it goes to, as if it could hold a secret from a request.
+
+- **No majority of the voters works.** Do not go one node at a time and do not wait for a leader: one
+  appears once a majority runs. Install v0.12.16 on every metadata node, also on those that still run, and
+  start them all.
+- **A majority still works.** First install v0.12.16 on the nodes that are down, and start them. Then
+  upgrade the others one at a time, and soon: an older build stops when it applies such an entry. Let each
+  catch up before the next.
+
+In both cases:
+
+1. **Keep every data directory and configuration as it is.** Do not replace a voter and do not restore one
+   from a copy.
+2. **From v0.12.0 or later, go to v0.12.16 directly.** The releases in between have the fault too. For a
+   metadata node they have one step of their own: a supervisor that restarts it
+   ([v0.12.3](#upgrading-from-v0122-to-v0123)). Leave archive engines for later, because some of these
+   releases have steps for them. In the co-located mode, read the notes for data nodes too, once the group
+   has a leader: [v0.12.2](#upgrading-from-v0121-to-v0122), [v0.12.3](#upgrading-from-v0122-to-v0123) and
+   [v0.12.8](#upgrading-from-v0127-to-v0128). From an older minor release, follow the upgrade steps for
+   every release in between.
+3. **Under systemd,** a node that failed too often may need `systemctl reset-failed` before it starts.
+4. **With the Helm chart,** run `helm upgrade` without `--atomic` and without `--wait`.
+    - No majority works: set `rollingUpdate.partition` of the StatefulSet to 0 first, because a deleted
+      pod whose number is below the partition comes back with the old image. After the upgrade delete each
+      metadata pod that still runs the old image, and no other. In the co-located mode every pod is a
+      metadata pod. The volumes stay.
+    - A majority still works: hold the pods back and let them go [one by
+      one](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures). The highest number goes first.
+      In a group of three, if the pod that is down has a lower number than the ones restarted first, there
+      is no leader for as long as each of those restarts takes. That is expected: wait for each to catch
+      up. If Kubernetes does not replace the pod whose turn it is after you lowered the partition, delete
+      that pod yourself: some versions wait for the pod that is down.
+5. **Check** that there is a leader and that every voter's `last_applied` reaches the leader's. Ask each
+   voter by itself with `vtopctl meta status`: use a client configuration without `peers`, or compare the
+   `node_id`, because another voter can answer for one that is down.
+
+If a node still does not start, it has another cause: its last log lines name it, and the
+[runbook](runbooks.md#vtopmetaraftstopped) goes on from there.
+
+**What was tested:** voters of v0.12.16 that still have to write such records start, one alone and two of
+three, which then have a leader again (`crates/vtop-node/src/meta_full_disk/audit_records.rs`). The test
+runs inside one process and puts the entries into the store of a stopped node. A node that an older
+release left in this state was not tried. The steps for Kubernetes follow from its documented behaviour
+and were not run on a cluster.
 
 ### A data node that does not start
 
@@ -136,7 +193,8 @@ rebuilt a follower and still have its old directory, keep it, and do not start a
 for the records it holds, names no epoch, and its followers go on filing new records under the older
 one. The [known limitations](../reference/limitations.md#known-limitations) have the details.
 
-**Going back.** v0.12.15 reads everything this release leaves behind. The faults are then back.
+**Going back.** v0.12.15 reads everything this release leaves behind. The faults are then back. Do not go
+back with a metadata node to get past an error at the start.
 
 **Known open in v0.12.16.** What [v0.12.15](#upgrading-from-v01214-to-v01215) lists as open is still
 open. Three more faults are known and not fixed here, and the
