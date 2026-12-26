@@ -869,6 +869,45 @@ async fn a_range_that_was_read_again_is_retired_without_its_file() {
     }
 }
 
+/// More batches of the path were archived since the range failed than the ledger
+/// reads for the answer, and none that it read holds the range. The range was
+/// archived, but that is not known: it is read again where the file is there, and
+/// where it is gone the log does not call it lost without saying so.
+#[tokio::test]
+async fn a_range_among_too_many_batches_is_not_known_to_be_archived() {
+    const NOT_KNOWN: &str = "is archived is not known";
+    for source in FILES {
+        for (part, gone) in [(false, false), (false, true), (true, false), (true, true)] {
+            let at = format!("{source:?}, part: {part}, gone: {gone}");
+            let mut rig = rig(source, "owed-too-many", 2).await;
+            rig.write(APP, "failed", 2).await;
+            rig.fail_batches(1, None).await;
+            rig.settle().await;
+            rig.write(APP, "above", 2).await;
+            rig.settle().await;
+            rig.assert_once(&at).await;
+            rig.stop();
+            if gone {
+                std::fs::remove_file(rig.path(APP)).unwrap();
+            }
+            let mut engine = rig.new_engine().await;
+            let ledger = FaultyLedger::install(&mut engine, &[]).await;
+            ledger
+                .only_part
+                .store(part, std::sync::atomic::Ordering::Relaxed);
+            rig.recover(engine).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+            assert_eq!(times(&rig, NOT_KNOWN), usize::from(part), "{at}");
+            assert_eq!(rig.refused(), u64::from(part && gone), "{at}");
+            assert_eq!(times(&rig, "are not in the archive"), 0, "{at}");
+            let twice = rig.groups(|copies| copies > 1).await;
+            let again: &[&str] = if part && !gone { &["failed"] } else { &[] };
+            assert_eq!(twice, again, "{at}: archived twice");
+        }
+    }
+}
+
 /// A range that was archived late, below the position, and its file is removed or
 /// replaced before the next start.
 #[tokio::test]

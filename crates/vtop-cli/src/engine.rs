@@ -15873,6 +15873,9 @@ mod tests {
         words: std::sync::atomic::AtomicUsize,
         no_word: std::sync::atomic::AtomicBool,
         only_no: std::sync::atomic::AtomicBool,
+        /// `committed_over` finds none of the rows over a range, among too many
+        /// to read all.
+        only_part: std::sync::atomic::AtomicBool,
         /// How many rows `committed_over` handed over.
         rows_over: std::sync::atomic::AtomicUsize,
         hangs: std::sync::Mutex<Option<Duration>>,
@@ -15910,6 +15913,7 @@ mod tests {
                 words: Default::default(),
                 no_word: Default::default(),
                 only_no: Default::default(),
+                only_part: Default::default(),
                 rows_over: Default::default(),
                 hangs: Default::default(),
                 claimed: Default::default(),
@@ -16005,9 +16009,16 @@ mod tests {
             path: &str,
             inode: u64,
             range: std::ops::Range<u64>,
+            after: (&str, &str),
         ) -> Result<vtop_state::CommittedOver, VtopError> {
-            let asked = self.inner.committed_over(source_type, path, inode, range);
-            let rows = asked.await?;
+            let asked = self
+                .inner
+                .committed_over(source_type, path, inode, range, after);
+            let mut rows = asked.await?;
+            if self.only_part.load(std::sync::atomic::Ordering::Relaxed) {
+                rows.is_part = true;
+                rows.over.clear();
+            }
             self.rows_over
                 .fetch_add(rows.over.len(), std::sync::atomic::Ordering::Relaxed);
             Ok(rows)

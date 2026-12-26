@@ -17,8 +17,8 @@ use crate::models::{
     HeldByAnother, ReplacedContent, VerificationClass,
 };
 use crate::store::{
-    BatchVisitor, CommittedPathVisitor, FileRangeVisitor, ReplacedContentVisitor, StateStore,
-    ABOVE_EVERY_TIME, NEAREST_ROWS,
+    committed_over_of, to_the_second, BatchVisitor, CommittedLimits, CommittedPathVisitor,
+    FileRangeVisitor, ReplacedContentVisitor, StateStore, ABOVE_EVERY_TIME, NEAREST_ROWS,
 };
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -185,8 +185,8 @@ CREATE INDEX IF NOT EXISTS idx_batches_source ON batches(source_type, source_nam
 -- finds a newer committed row for its path by a range seek on created_at.
 -- Supersedes idx_batches_commit_cursor, which ordered by end_byte (#564).
 -- The old index is KEPT for a runtime rolled back past #564, whose prune
--- query seeks through it (review), and for is_committed_from, which needs the
--- ends of a path in their order.
+-- query seeks through it (review), and for is_committed_from and
+-- committed_over, which need the ends of a path in their order.
 CREATE INDEX IF NOT EXISTS idx_batches_commit_cursor ON batches(
     state,
     source_type,
@@ -889,6 +889,75 @@ impl SqliteStateStore {
         }
     }
 
+    /// [`StateStore::committed_over`], and no more rows read than `limits` says.
+    /// Its own function so that a test can set them low.
+    pub(crate) async fn committed_over_within(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        inode: u64,
+        range: std::ops::Range<u64>,
+        after: (&str, &str),
+        limits: CommittedLimits,
+    ) -> Result<CommittedOver, VtopError> {
+        let of_path = |sql: &'static str| {
+            sqlx::query(sql)
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(source_type.as_str())
+                .bind(path)
+        };
+        let clamp = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
+        let (from, to) = (clamp(range.start), clamp(range.end));
+        let since = to_the_second(after.0);
+        // One snapshot: a row must not be missing from every part because it was
+        // written between two of them.
+        let mut read = self.pool.begin().await.map_err(map_sqlx)?;
+        let mut newest = Vec::new();
+        let row = of_path(NEWEST_OF_FILE_SQL)
+            .bind(inode.to_string())
+            .bind(limits.newest);
+        if let Some(row) = row.fetch_optional(&mut *read).await.map_err(map_sqlx)? {
+            let written: i64 = row.get("written");
+            let created_at: String = row.get("created_at");
+            newest.push(row_to_record(row)?);
+            let last = of_path(WRITTEN_LAST_SQL)
+                .bind(inode.to_string())
+                .bind(limits.newest)
+                .bind(written)
+                .bind(created_at);
+            let last = last.fetch_optional(&mut *read).await.map_err(map_sqlx)?;
+            newest.extend(last.map(row_to_record).transpose()?);
+        }
+        let is_part = of_path(MORE_SINCE_SQL).bind(since).bind(limits.since);
+        let is_part = is_part.fetch_one(&mut *read).await.map_err(map_sqlx)?;
+        let is_part: bool = is_part.get(0);
+        let parts = if !is_part {
+            vec![(OVER_FIRST_SQL, limits.since)]
+        } else {
+            let ends = of_path(MORE_AT_THE_END_SQL).bind(to).bind(limits.nearest);
+            let ends = ends.fetch_one(&mut *read).await.map_err(map_sqlx)?;
+            if ends.get(0) {
+                Vec::new()
+            } else {
+                OVER_PARTS.map(|sql| (sql, limits.nearest)).to_vec()
+            }
+        };
+        let mut over = Vec::new();
+        for (sql, most) in parts {
+            let rows = of_path(sql)
+                .bind(inode.to_string())
+                .bind(from)
+                .bind(to)
+                .bind(since)
+                .bind(most);
+            for row in rows.fetch_all(&mut *read).await.map_err(map_sqlx)? {
+                over.push(row_to_record(row)?);
+            }
+        }
+        read.rollback().await.map_err(map_sqlx)?;
+        Ok(committed_over_of(newest, over, after, is_part))
+    }
+
     /// Shared read helper for the `list_*` queries. `sql` is `'static` because
     /// every caller passes a string literal; sqlx 0.9 ties the query lifetime to
     /// the SQL, so a borrowed `&str` here would escape the executor call.
@@ -1025,25 +1094,12 @@ const FILE_RANGES_SQL: &str = "SELECT batch_id, source_name, state, \
        AND progress_end_json -> '$.resume' IS NULL \
      ORDER BY created_at DESC, batch_id DESC";
 
-/// The rows [`StateStore::committed_over`] reads: the newest one of the file by
-/// its creation time, the last one written, and those over the range. The
-/// path's rows by idx_batches_commit_newest, its expressions as the index has
-/// them. The inode as the JSON token, as in `committed_cursors`.
-fn committed_over_where() -> [String; 3] {
-    const OF_FILE: &str = "state = ?1 AND source_type = ?2 \
-         AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3 \
-         AND CAST(progress_end_json -> '$.inode' AS TEXT) = ?4";
-    [
-        format!("{OF_FILE} AND ?5 < ?6 ORDER BY created_at DESC, batch_id DESC LIMIT 1"),
-        // The `+` keeps SQLite from reading every committed row backwards.
-        format!("{OF_FILE} AND ?5 < ?6 ORDER BY +rowid DESC LIMIT 1"),
-        format!(
-            "{OF_FILE} \
-             AND CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) > ?5 \
-             AND CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) < ?6 \
-             ORDER BY created_at, batch_id"
-        ),
-    ]
+/// The rows of one path that idx_batches_commit_newest holds, in its words.
+macro_rules! committed_of_path {
+    () => {
+        "state = ?1 AND source_type = ?2 \
+         AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3"
+    };
 }
 
 /// [`StateStore::is_committed_from`]. One row of one column, from a part of
@@ -1069,6 +1125,107 @@ const IS_COMMITTED_FROM_SQL: &str = "SELECT EXISTS ( \
              ORDER BY COALESCE(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER), -1) LIMIT ?6 \
         ) WHERE inode = ?4 AND began <= ?5 \
      )";
+
+/// The end of a row, in the words of idx_batches_commit_cursor.
+macro_rules! end_of_row {
+    () => {
+        "COALESCE(CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER), -1)"
+    };
+}
+
+/// [`StateStore::committed_over`] reads parts of the path, each by an index that
+/// has its rows in the order they are asked for in, and no more than
+/// [`CommittedLimits`] says. First, the newest row of the file by its creation
+/// time. The inode is in no index, and compared as the JSON token, as in
+/// `committed_cursors`.
+const NEWEST_OF_FILE_SQL: &str = concat!(
+    "SELECT written, ",
+    batch_columns!(),
+    " FROM (SELECT rowid AS written, * FROM batches WHERE ",
+    committed_of_path!(),
+    " ORDER BY created_at DESC, batch_id DESC LIMIT ?5) \
+     WHERE CAST(progress_end_json -> '$.inode' AS TEXT) = ?4 LIMIT 1"
+);
+
+/// The last row of the file to be written, where that is another one: it was
+/// written after the newest (`?6`, its rowid) and was not created after it
+/// (`?7`). None is, unless a clock was set back. Both are in the index, and only
+/// such rows are read.
+const WRITTEN_LAST_SQL: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    " FROM batches WHERE rowid IN (SELECT written FROM ( \
+         SELECT rowid AS written FROM batches WHERE ",
+    committed_of_path!(),
+    " AND created_at <= ?7 ORDER BY created_at DESC, batch_id DESC LIMIT ?5 \
+       ) WHERE written > ?6) \
+      AND CAST(progress_end_json -> '$.inode' AS TEXT) = ?4 \
+     ORDER BY rowid DESC LIMIT 1"
+);
+
+/// Whether more than `?5` rows of the path were created at `?4` or later.
+const MORE_SINCE_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM batches WHERE ",
+    committed_of_path!(),
+    " AND created_at >= ?4 ORDER BY created_at, batch_id LIMIT 1 OFFSET ?5)"
+);
+
+/// Whether more than `?5` rows of the path end at `?4`.
+const MORE_AT_THE_END_SQL: &str = concat!(
+    "SELECT EXISTS (SELECT 1 FROM batches WHERE ",
+    committed_of_path!(),
+    " AND ",
+    end_of_row!(),
+    " = ?4 LIMIT 1 OFFSET ?5)"
+);
+
+/// The rows of the file over the range `?5`..`?6` that were created at `?7` or
+/// later, of the `?8` rows that come first in one order of the path.
+macro_rules! over_of_the_first {
+    ($which:expr) => {
+        concat!(
+            "SELECT ",
+            batch_columns!(),
+            " FROM (SELECT * FROM batches WHERE ",
+            committed_of_path!(),
+            " AND ",
+            $which,
+            " LIMIT ?8) \
+             WHERE CAST(progress_end_json -> '$.inode' AS TEXT) = ?4 AND created_at >= ?7 \
+               AND CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) > ?5 \
+               AND CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) < ?6"
+        )
+    };
+}
+
+/// The first rows since the range failed: all of them, where they are few.
+const OVER_FIRST_SQL: &str = over_of_the_first!("created_at >= ?7 ORDER BY created_at, batch_id");
+
+/// The last rows of the path.
+const OVER_LAST_SQL: &str =
+    over_of_the_first!("created_at >= ?7 ORDER BY created_at DESC, batch_id DESC");
+
+/// Those that end in the range, from its end down.
+const OVER_ENDING_IN_SQL: &str = over_of_the_first!(concat!(
+    end_of_row!(),
+    " > ?5 AND ",
+    end_of_row!(),
+    " <= ?6 ORDER BY ",
+    end_of_row!(),
+    " DESC"
+));
+
+/// Those that end next above it.
+const OVER_ENDING_ABOVE_SQL: &str =
+    over_of_the_first!(concat!(end_of_row!(), " > ?6 ORDER BY ", end_of_row!()));
+
+/// The parts that are read where not all rows since the range failed are.
+const OVER_PARTS: [&str; 4] = [
+    OVER_FIRST_SQL,
+    OVER_LAST_SQL,
+    OVER_ENDING_IN_SQL,
+    OVER_ENDING_ABOVE_SQL,
+];
 
 #[async_trait]
 impl StateStore for SqliteStateStore {
@@ -1768,32 +1925,11 @@ impl StateStore for SqliteStateStore {
         path: &str,
         inode: u64,
         range: std::ops::Range<u64>,
+        after: (&str, &str),
     ) -> Result<CommittedOver, VtopError> {
-        let clamp = |at: u64| i64::try_from(at).unwrap_or(i64::MAX);
-        let mut answers = Vec::new();
-        // One snapshot: a row must not be newest in one answer and missing
-        // from the next.
-        let mut read = self.pool.begin().await.map_err(map_sqlx)?;
-        for only in committed_over_where() {
-            let sql = format!("SELECT {} FROM batches WHERE {only}", batch_columns!());
-            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(BatchState::SourceCommitted.as_str())
-                .bind(source_type.as_str())
-                .bind(path)
-                .bind(inode.to_string())
-                .bind(clamp(range.start))
-                .bind(clamp(range.end))
-                .fetch_all(&mut *read)
-                .await
-                .map_err(map_sqlx)?;
-            let rows: Result<Vec<_>, _> = rows.into_iter().map(row_to_record).collect();
-            answers.push(rows?);
-        }
-        read.rollback().await.map_err(map_sqlx)?;
-        let over = answers.pop().unwrap_or_default();
-        let mut newest = answers.concat();
-        newest.dedup_by(|a, b| a.batch_id == b.batch_id);
-        Ok(CommittedOver { newest, over })
+        let limits = CommittedLimits::OF_A_QUESTION;
+        self.committed_over_within(source_type, path, inode, range, after, limits)
+            .await
     }
 
     async fn is_committed_from(
@@ -3751,24 +3887,152 @@ mod tests {
         );
     }
 
-    /// Asked once for each open row of a file at a start: it must read the rows
-    /// of that path only, by one of the two indexes on it. In the order of
-    /// `rowid` alone SQLite walks the rows of every file by idx_batches_state.
+    /// Asked for each open row of a file at a start, and again and again while
+    /// a range is owed. Each question must seek in one of the two indexes that
+    /// have a path's rows in an order, in that order, and none may read a whole
+    /// path, sort it, or walk the table.
     #[tokio::test]
-    async fn sqlite_reads_what_is_committed_over_a_range_by_its_path() {
+    async fn sqlite_reads_what_is_committed_over_a_range_from_a_part_of_its_path() {
         let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
-        for only in committed_over_where() {
-            let sql = format!("EXPLAIN QUERY PLAN SELECT * FROM batches WHERE {only}");
-            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let newest = "INDEX idx_batches_commit_newest (state=? AND source_type=? AND <expr>=?";
+        let ends = "INDEX idx_batches_commit_cursor (state=? AND source_type=? AND <expr>=?";
+        for (sql, by, then) in [
+            (NEWEST_OF_FILE_SQL, newest, ")"),
+            (WRITTEN_LAST_SQL, newest, " AND created_at<?)"),
+            (MORE_SINCE_SQL, newest, " AND created_at>?)"),
+            (MORE_AT_THE_END_SQL, ends, " AND <expr>=?)"),
+            (OVER_FIRST_SQL, newest, " AND created_at>?)"),
+            (OVER_LAST_SQL, newest, " AND created_at>?)"),
+            (OVER_ENDING_IN_SQL, ends, " AND <expr>>? AND <expr><?)"),
+            (OVER_ENDING_ABOVE_SQL, ends, " AND <expr>>?)"),
+        ] {
+            let seek = format!("SEARCH batches USING {by}{then}");
+            let rows = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
                 .fetch_all(&store.pool)
                 .await
                 .unwrap();
-            let plan: Vec<String> = rows.iter().map(|row| row.get("detail")).collect();
-            let plan = plan.join("\n");
+            // Whether an index on an expression is said to be covering depends on
+            // the release of SQLite.
+            let detail = |row: &sqlx::sqlite::SqliteRow| {
+                row.get::<String, _>("detail").replace("COVERING ", "")
+            };
+            let plan: Vec<String> = rows.iter().map(detail).collect();
             assert!(
-                plan.contains("(state=? AND source_type=? AND <expr>=?"),
-                "{only}:\n{plan}"
+                plan.contains(&seek),
+                "{sql}:
+{plan:#?}"
             );
+            // Beside it, only the rows of the second question by their rowid.
+            let by_rowid = "SEARCH batches USING INTEGER PRIMARY KEY (rowid=?)";
+            let other = |line: &&String| {
+                line.contains("batches") && **line != seek && *line != by_rowid
+                    || line.contains("TEMP B-TREE")
+            };
+            assert_eq!(
+                plan.iter().find(other),
+                None,
+                "{sql}:
+{plan:#?}"
+            );
+        }
+
+        let long = test_battery::A_LONG_HISTORY_SQLITE;
+        store.execute_raw(long).await.unwrap();
+        test_battery::what_is_committed_over_a_range_of_a_long_history(&store).await;
+    }
+
+    /// The answer of the queries that read every row of the path, before they
+    /// were cut down to a part of it.
+    async fn committed_over_from_the_whole_path(
+        store: &SqliteStateStore,
+        (source_type, path, inode): (&SourceType, &str, u64),
+        range: std::ops::Range<u64>,
+    ) -> CommittedOver {
+        const OF_FILE: &str = "state = ?1 AND source_type = ?2 \
+             AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3 \
+             AND CAST(progress_end_json -> '$.inode' AS TEXT) = ?4";
+        let mut answers = Vec::new();
+        for only in [
+            format!("{OF_FILE} AND ?5 < ?6 ORDER BY created_at DESC, batch_id DESC LIMIT 1"),
+            format!("{OF_FILE} AND ?5 < ?6 ORDER BY +rowid DESC LIMIT 1"),
+            format!(
+                "{OF_FILE} \
+                 AND CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) > ?5 \
+                 AND CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) < ?6 \
+                 ORDER BY created_at, batch_id"
+            ),
+        ] {
+            let sql = format!("SELECT {} FROM batches WHERE {only}", batch_columns!());
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(source_type.as_str())
+                .bind(path)
+                .bind(inode.to_string())
+                .bind(i64::try_from(range.start).unwrap())
+                .bind(i64::try_from(range.end).unwrap())
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+            let rows = rows.into_iter().map(|row| row_to_record(row).unwrap());
+            answers.push(rows.collect::<Vec<_>>());
+        }
+        let over = answers.pop().unwrap();
+        let mut newest = answers.concat();
+        newest.dedup_by(|a, b| a.batch_id == b.batch_id);
+        CommittedOver {
+            newest,
+            over,
+            is_part: false,
+        }
+    }
+
+    /// Many histories, among them ones with gaps, overlaps, renamed files,
+    /// inodes that were used again and clocks that were set back: the answer is
+    /// that of the queries that read the whole path.
+    #[tokio::test]
+    async fn sqlite_answers_what_is_committed_over_a_range_as_the_whole_path_does() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        test_battery::write_the_histories(&store).await;
+        let commit = test_battery::COMMIT_THE_HISTORIES;
+        store.execute_raw(commit).await.unwrap();
+        let mut seen = test_battery::AnswersSeen::default();
+        let mut parts = test_battery::PartsSeen::default();
+        for ask in test_battery::questions_of_the_histories() {
+            let of = (&ask.source_type, ask.path.as_str(), ask.inode);
+            let whole = committed_over_from_the_whole_path(&store, of, ask.range.clone()).await;
+            let answer = store.committed_over_within(
+                ask.source_type.clone(),
+                &ask.path,
+                ask.inode,
+                ask.range.clone(),
+                (&ask.after.0, &ask.after.1),
+                test_battery::LOW_LIMITS,
+            );
+            parts.compare(&ask, &answer.await.unwrap(), &whole);
+            seen.compare(&store, &ask, whole).await;
+        }
+        seen.check(true);
+        parts.check();
+    }
+
+    /// A path with more rows than are read: each part gives the rows that only
+    /// it has, and the answer says that it is not the whole one.
+    #[tokio::test]
+    async fn sqlite_reads_what_is_committed_over_a_range_in_four_parts() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        test_battery::write_the_rows_of_each_part(&store).await;
+        for ask in test_battery::OF_EACH_PART {
+            let (path, limits) = (test_battery::PARTS_PATH, test_battery::ONE_OF_EACH_PART);
+            let after = ("", "");
+            let answer = store.committed_over_within(
+                SourceType::File,
+                path,
+                ask.0,
+                ask.1.clone(),
+                after,
+                limits,
+            );
+            test_battery::has_the_row_of_each_part(&ask, &answer.await.unwrap());
         }
     }
 
