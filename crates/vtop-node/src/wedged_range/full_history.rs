@@ -79,7 +79,7 @@ impl Cluster {
     }
 
     /// `vtopctl node promote-unproven --replica <node>`.
-    fn attest(&self, node: usize) {
+    pub(super) fn attest(&self, node: usize) {
         let (_, answer) = self
             .metadata
             .apply(&MetadataCommand::AttestUnprovenPromotion {
@@ -212,12 +212,7 @@ async fn the_last_established_leader_holds_what_was_acknowledged_and_the_longest
     let _clock = virtual_clock::follow();
     let lease = CONFIG.lease_duration;
     let mut cluster = Cluster::new();
-    cluster.start(LOST);
-    tokio::time::sleep(CONFIG.poll_interval / 2).await;
-    cluster.start(HEALTHY);
-    cluster.start(BROKEN);
-    let old = cluster.leader_after(0, 2 * lease).await.expect("a leader");
-    assert_eq!(old.node, LOST, "precondition");
+    let old = cluster.led_first_by(LOST).await;
     for node in 0..3 {
         cluster.send(old, node, 0..COMMON);
     }

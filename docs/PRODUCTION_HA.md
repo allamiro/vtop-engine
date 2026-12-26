@@ -1659,6 +1659,36 @@ Short procedures now; expand into a full ops runbook before go-live.
     remedies, in order: restore the range from backup; failing that, the
     last-resort override below ("Promote a range whose lineage cannot be
     proven").
+  - **A replica asks the others which epochs they know before it takes the
+    lease (from v0.13.0).** Metadata that was restored from an older copy
+    grants epochs a second time, and only the replicas still know them. The
+    replica leads only under an epoch above every one that a majority may have
+    followed, and takes the next one at once if a grant is too low, up to 256
+    of them. This has three effects:
+    - **It takes no epoch while too few replicas answer.** It needs a majority
+      that could vote for it, itself included. Among them must be enough that
+      can say which epochs they know: a majority too, or one in a range of two
+      replicas. It logs "this replica is not campaigning" with the replicas it
+      did not hear (`not_heard`) and those that cannot say it (`cannot_tell`),
+      asks again on every `lease.poll_interval_ms`, and campaigns in the round
+      that hears enough. So start the missing replica, and nothing else is
+      needed.
+    - **One that stays in `cannot_tell`** has a damaged file
+      `fencing-epochs.leader` in its data directory, or a broken epoch history.
+      The next leader puts the first right by itself, also if it is that replica.
+      The second needs `vtopctl node repair`.
+    - **A replica of an earlier release does not tell its number**, only its
+      history, which can end below the newest epoch it knows. So this protects
+      a range fully only once every replica runs v0.13.0.
+    - **A follower without a `lease` block cannot follow a leader that has
+      one.** It accepts only the `fencing_epoch` of its config, and the leader
+      leads above that number. Its log says so when it refuses the leader, at
+      most once a minute: "This node has no `lease` block". Give every replica
+      of the range one.
+
+    A range with one replica asks nobody: no other replica can hold different
+    records under the same epoch. Nor does a replica that has records and no
+    epoch history: it can lead only under the override below.
   - **A replica that was refused does not take the lease again until
     something changes, or a wait has run out (#727).** Every lease it takes
     and cannot serve adds an epoch to the live replicas' histories, which hold
@@ -1675,20 +1705,20 @@ Short procedures now; expand into a full ops runbook before go-live.
       once, then after one lease lifetime, doubling to 5 minutes.
     - That is about 24 epochs a day for each replica that is waiting: 4,096
       last 170 days with one of them, and 85 days with two.
-    - If the replicas it needs refuse it because they hold a newer epoch than
-      metadata has granted, it campaigns every 5 minutes until metadata has
-      reached that epoch, and logs both. If they are more than 256 epochs ahead
-      it does not try, and logs an error: metadata and replicas do not belong
-      together. If `fencing_epoch` in a replica's configuration is above
-      metadata's epoch for the range, lower it to that epoch and restart the
-      replica. If it is not, metadata was replaced by an older or a new copy
-      while the replicas ran. Stop the data nodes: from an older copy the same
-      epochs are granted a second time, and acknowledged records can be lost.
+    - If the replicas it needs hold a newer epoch than metadata has granted, it
+      takes the epochs in between and leads above them, with a WARN line that
+      names both. If they are more than 256 epochs ahead it takes none, and logs
+      an error: metadata and replicas do not belong together. If
+      `fencing_epoch` in a replica's configuration is above metadata's epoch for
+      the range, lower it to that epoch and restart the replica. If it is not,
+      metadata was replaced by an older or a new copy while the replicas ran.
+      Stop the data nodes: an older copy grants the same epochs a second time,
+      and has forgotten more than the epochs.
       Bring back the metadata the replicas followed, and read
       [The metadata tier](operate/backup-and-recovery.md#the-metadata-tier)
       before you start a data node again. A shorter gap has the same two
-      causes. With the second one, stop the data nodes too and do not wait for
-      the campaigns to close it.
+      causes. With the second one, stop the data nodes too: the numbers are new
+      again, and what else the copy has forgotten stays forgotten.
     - If the replicas' answers promised a majority and the campaign did not get
       it, as with a replica that keeps crashing at start, the next such answers
       must last for one lease lifetime first, doubling each time. A replica that

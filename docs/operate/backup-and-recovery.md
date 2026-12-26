@@ -444,12 +444,32 @@ An older copy has forgotten everything since it was made:
   than the copy. A group that keeps its positions in metadata reads records
   again.
 
-The data nodes do not stop this. A node that wants to lead asks for one epoch
-after the other until the replicas accept, and the first one they accept can be
-a number that was already used. From v0.12.2 on a node does this only while the
-replicas are at most 256 epochs ahead. Further ahead it does not try, and logs an
-error that begins `replicas of this range hold a much newer epoch than metadata
-has granted`.
+Up to v0.12.x the data nodes do not stop this. A node that wants to lead asks for
+one epoch after the other until the replicas accept, and the first one they
+accept can be a number that was already used. From v0.12.2 on a node does this
+only while the replicas are at most 256 epochs ahead. Further ahead it does not
+try, and logs an error that begins `replicas of this range hold a much newer epoch
+than metadata has granted`.
+
+**From v0.13.0 a node does not lead under a number that was used.** Before it
+takes the lease it asks the replicas which epochs they know, and it leads only
+above every one that a majority may have followed. It logs a warning for the
+numbers it passes over, and counts them in `vtop_broker_epochs_not_used_total`.
+That closes the first point of the list, for a gap of up to 256, and none of the
+others. **These cases stay open:**
+
+- A replica that still runs an earlier release. It does not tell its number, so
+  the node uses the last epoch of its history, which can be too low.
+- Replicas that lost their disks, or were restored from a copy themselves: what
+  they knew is gone.
+- A replica that was restarted and then followed a leader with a lower number,
+  which only an earlier release can become. It can forget the higher one.
+- A node that restarts after it was granted the lease and before it led, while that
+  lease still runs. It goes on under that lease without asking.
+- A lease that an operator's program granted. The node cannot take a new one over
+  it, so it logs a warning and goes on.
+
+So the steps below stay as they are.
 
 ### If a majority of the voters is really gone
 
@@ -485,7 +505,7 @@ do not make an old copy safe.
 
 | What you find | What it means |
 |---|---|
-| A replica's epoch is higher than metadata's | The copy is too old. The next grants repeat numbers that were used. **Do not start the data nodes.** There is no tested way to continue |
+| A replica's epoch is higher than metadata's | The copy is too old. The next grants repeat numbers that were used, and nodes from v0.13.0 on pass over them only as far as [described above](#what-an-older-copy-no-longer-knows). **Do not start the data nodes.** There is no tested way to continue |
 | They are equal | The next grant is a new number. What else changed since the copy was made is still missing, and nothing shows it. There is no tested way to continue here either |
 | Metadata's epoch is higher | The same as equal |
 | You could not read the epoch of a replica | You do not know. Treat it as higher |

@@ -419,6 +419,7 @@ impl Nodes {
             members: self.cluster.members.clone(),
             replicas: Arc::clone(&self.cluster.replicas),
             hosts_drop: Arc::clone(&self.cluster.hosts_drop),
+            says: Arc::clone(&self.cluster.says),
             histories: Mutex::default(),
         });
         let agent = LeaseAgent::over(

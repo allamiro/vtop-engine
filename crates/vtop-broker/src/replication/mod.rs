@@ -23,6 +23,7 @@
 //! [`vtop_log::sim`] and are injected independently.
 
 pub mod fault;
+mod fixed_epoch;
 pub mod network;
 pub(crate) use network::REPLICA_LIMITS;
 pub mod transfer;
@@ -552,6 +553,7 @@ pub struct InProcessFollower {
     /// Whether no fence has come since the journal was attached: see
     /// [`Self::ready_to_append`].
     unfenced: AtomicBool,
+    fixed_epoch: fixed_epoch::FixedEpoch,
     /// Runs between reading the high-water mark and installing a dispute
     /// from it, so a unit test can land a concurrent mark exactly there.
     #[cfg(test)]
@@ -734,6 +736,7 @@ impl InProcessFollower {
             last_mark: Mutex::new(None),
             lineage_following: AtomicBool::new(false),
             unfenced: AtomicBool::new(false),
+            fixed_epoch: Default::default(),
             #[cfg(test)]
             before_dispute_install: Mutex::new(None),
             #[cfg(test)]
@@ -2184,6 +2187,20 @@ impl InProcessFollower {
         )
     }
 
+    /// End a leader's history that cannot be read, now that this replica leads
+    /// at `epoch`, as [`crate::LocalBroker::drop_refused_lineage`] does. `false`
+    /// if there was nothing to end.
+    ///
+    /// PRECONDITION: see [`crate::fencing_epochs::drop_refused_lineage_in`].
+    pub fn drop_refused_lineage(&self, epoch: u64) -> crate::BrokerResult<bool> {
+        let _meta = self.meta_fencing_epoch.lock();
+        crate::fencing_epochs::drop_refused_lineage_in(
+            &self.fencing_epoch_journal,
+            &self.fencing_epoch_history_broken,
+            epoch,
+        )
+    }
+
     /// Whether this replica's epoch history is broken: the journal refused
     /// an entry no free space would let it take, so the replica answers every
     /// fence with no history and no leader gives it a session until it is
@@ -2519,7 +2536,9 @@ impl InProcessFollower {
     /// and logged (#727): the leader may be healthy and get no acknowledgement
     /// for it, and a refused high-water mark is not answered at all. A write at
     /// another epoch is neither. That is how a leadership change looks from
-    /// here, and a leader whose epoch stays refused says so in its own log.
+    /// here, and a leader whose epoch stays refused says so in its own log. A
+    /// replica that reads no epoch from metadata cannot follow such a change, so
+    /// it does say it ([`Self::newer_than_the_configured`]).
     fn check_write_fencing(
         &self,
         meta: &MetaLeaseState,
@@ -2542,7 +2561,31 @@ impl InProcessFollower {
             );
             self.meta_fencing_epoch.count_refused_view_inactive(replica);
         }
+        if let Some(line) = self.newer_than_the_configured(meta, epoch, what) {
+            vtop_log::stderr_line!("{line}");
+        }
         Err((code, message.to_owned()))
+    }
+
+    /// The line about a refused `what` at `epoch`, when it is one: this replica
+    /// has its epoch from its config, and `epoch` is newer.
+    fn newer_than_the_configured(
+        &self,
+        meta: &MetaLeaseState,
+        epoch: u64,
+        what: &str,
+    ) -> Option<String> {
+        if meta.reads_the_lease {
+            return None;
+        }
+        let (topic, range_id) = (&self.range.topic, self.range.range_id);
+        self.fixed_epoch.refused(
+            &format!("replica {} of range {topic}/{range_id}", self.node_id),
+            meta.fencing_epoch,
+            epoch,
+            what,
+            std::time::Instant::now(),
+        )
     }
 
     pub fn fence(
@@ -2584,12 +2627,26 @@ impl InProcessFollower {
         }
         let granted = meta.fencing_epoch;
         if epoch > granted {
+            // It goes into the caller's log too, and there only this text says
+            // that waiting does not help.
+            let then = if meta.reads_the_lease {
+                "Retry once it catches up — a replica must not fence itself on a caller's word \
+                 alone"
+            } else {
+                "It has no `lease` block, so it keeps to the `fencing_epoch` of its config and \
+                 observes no grant. If the caller has a `lease` block, this replica needs one too"
+            };
+            let line = self.newer_than_the_configured(&meta, epoch, "fence");
+            // Printed with the view free again: a full stderr makes it wait.
+            drop(meta);
+            if let Some(line) = line {
+                vtop_log::stderr_line!("{line}");
+            }
             return Err((
                 ErrorCode::Fenced,
                 format!(
                     "this replica has not observed a grant for epoch {epoch}; its metadata view \
-                     is at {granted}. Retry once it catches up — a replica must not fence itself \
-                     on a caller's word alone"
+                     is at {granted}. {then}"
                 ),
             ));
         }

@@ -59,13 +59,13 @@ done
 log "metadata knows the topic and all three data nodes"
 
 # --- data plane, leadership driven by the metadata lease --------------------
-# A follower refuses replica appends whose epoch differs from its configured
-# one, and followers have no lease agent — so the harness starts them at the
-# epoch metadata is ABOUT to mint. A fresh range's first acquisition always
-# mints epoch 1; the assertion below fails loudly if that assumption breaks.
+# The followers watch metadata for their epoch. One that is configured with an
+# epoch and watches nothing accepts only that one, and a lease-driven leader
+# leads above every epoch its followers know, so the two never meet. A fresh
+# range's first acquisition always mints epoch 1.
 EXPECTED_FIRST_EPOCH=1
-F1=$(start_follower 1 "" "$EXPECTED_FIRST_EPOCH")
-F2=$(start_follower 2 "" "$EXPECTED_FIRST_EPOCH")
+F1=$(start_follower 1 "" "" "$LEADER_ID")
+F2=$(start_follower 2 "" "" "$LEADER_ID")
 # Followers first: verified promotion (#223) needs a quorum of replica-status
 # answers before the leader will serve, so a leader started into an empty
 # replica set would refuse promotion and never report ready.
@@ -74,8 +74,7 @@ log "data nodes up: leader=$DL followers=$F1,$F2"
 
 EPOCH_BEFORE="$(await_lease_holder "$LEADER_ID" "$LEADER_UUID")"
 [[ "$EPOCH_BEFORE" == "$EXPECTED_FIRST_EPOCH" ]] \
-  || fail "first grant minted epoch $EPOCH_BEFORE, not $EXPECTED_FIRST_EPOCH; the followers \
-were seeded with the wrong epoch and would refuse every replica append"
+  || fail "first grant minted epoch $EPOCH_BEFORE, not $EXPECTED_FIRST_EPOCH"
 log "leader holds the range at epoch $EPOCH_BEFORE"
 
 # --- produce, and kill the leader mid-flight --------------------------------
@@ -186,14 +185,11 @@ log "follower $PROMOTE_N took the range at epoch $EPOCH_AFTER"
 [[ "$EPOCH_AFTER" -gt "$EPOCH_BEFORE" ]] \
   || fail "failover epoch $EPOCH_AFTER did not advance past $EPOCH_BEFORE; the old leader is not fenced"
 
-# The remaining follower still validates replica appends at the OLD epoch, and
-# no follower-side watcher exists yet to teach it the new one — so the harness
-# restarts it at the granted epoch, standing in for that watcher. Without this
-# the new leader could never catch it up, and the quorum boundary could sit
-# below the acknowledged floor forever.
+# The remaining follower learns the new epoch from metadata. It is restarted all
+# the same: a replica that comes back has to rejoin the new leader too.
 stop_node_now "$OTHER_PID"
-OTHER_PID=$(start_follower "$OTHER_N" "" "$EPOCH_AFTER")
-log "follower $OTHER_N restarted at epoch $EPOCH_AFTER to rejoin replication"
+OTHER_PID=$(start_follower "$OTHER_N" "" "" "$LEADER_ID")
+log "follower $OTHER_N restarted to rejoin replication at epoch $EPOCH_AFTER"
 
 # --- nothing acknowledged may be lost ---------------------------------------
 # Resume traffic on the new leader first. This is not decoration: nothing else

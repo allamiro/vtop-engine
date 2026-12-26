@@ -2253,7 +2253,8 @@ records that data may be the last copy of.
 
 **What it means.** The range went through more than 30 fencing epochs in an
 hour. Each one is a change of leader, or a replica that took the lease and then
-refused to be promoted. A healthy range changes epoch only when its leader
+refused to be promoted, or, from v0.13.0, an epoch that a node passed over because
+the replicas knew it already. A healthy range changes epoch only when its leader
 does: in the seven-day soak that was about 4 an hour with a fault injected
 every hour, and 565 an hour once no replica could lead.
 
@@ -2277,7 +2278,10 @@ churn itself.
    skew between the nodes, and at the metadata tier's commit latency
    (`vtop_meta_raft_millis_since_quorum_ack`). A lease shorter than the slowest
    renewal lapses again and again.
-3. `vtopctl meta transitions` lists each epoch, its holder and how it ended.
+3. Did `vtop_broker_epochs_not_used_total` rise? Then metadata granted epochs that
+   the replicas knew already, up to 256 in a row. The rise ends by itself. Read
+   [what an older copy no longer knows](backup-and-recovery.md#what-an-older-copy-no-longer-knows).
+4. `vtopctl meta transitions` lists each epoch, its holder and how it ended.
    From feature level 11 that is the newest 1,024 epochs and every recorded
    promotion; each run of older epochs is one line (`folded=`).
 

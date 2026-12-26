@@ -125,6 +125,31 @@ policy](../SECURITY_MODEL.md#check-a-policy-that-is-in-use), and [policies to
 copy](../SECURITY_MODEL.md#s3-policies-to-copy). If a range was given up this way, its object
 and manifest are still in the bucket, and a [restore](restore.md) finds them.
 
+### A data node asks the replicas before it takes a range's lease
+
+Metadata that was restored from an older copy grants epochs a second time. From
+v0.13.0 a data node asks the replicas which epochs they know, and leads only above
+the ones a majority may have followed. Three things change for you:
+
+- **While too few replicas answer, no epoch is taken any more.** The range has no
+  leader then, as before. The WARN line "this replica is not campaigning" names the
+  replicas that are missing, and the range has a leader again as soon as enough of
+  them are back.
+- **The first leader of a new range has epoch 2** if its replicas are configured
+  with `fencing_epoch: 1`. With 0 it stays 1.
+- **A follower without a `lease` block no longer works beside a leader with one, not
+  even in a new range.** It accepts only the `fencing_epoch` of its config. So up to
+  now it worked until the leader's epoch changed for the first time, and a restart of
+  the leader does that. From v0.13.0 the leader of a new range begins above that
+  number. Give each such follower a `lease` block and `fencing_epoch: 0`, and restart
+  it. Its log names this case: "This node has no `lease` block". The Helm chart sets
+  both already, and a range whose leader has no `lease` block is not affected.
+
+A replica of an earlier release does not tell its number, so the protection is
+complete once every replica of a range runs v0.13.0. The order of the upgrade does
+not change. See [what an older copy no longer
+knows](backup-and-recovery.md#what-an-older-copy-no-longer-knows).
+
 ## Upgrading from v0.12.14 to v0.12.15
 
 > **With `backend: localfs`:** mount the archive's disk before the first start of this release

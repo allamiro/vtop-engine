@@ -2756,6 +2756,7 @@ pub struct PromotionRefusalCollector {
     range_labels: [String; 2],
     refusals: CounterFamily,
     attested: CounterFamily,
+    epochs_not_used: CounterFamily,
     campaign_withheld: IntGaugeVec,
 }
 
@@ -2780,10 +2781,18 @@ impl PromotionRefusalCollector {
                  of unproven lineage (vtopctl node promote-unproven); each may have lost records",
                 &["topic", "range"],
             )?,
+            epochs_not_used: CounterFamily::new(
+                "broker_epochs_not_used_total",
+                "Epochs of this range that metadata granted this node and it did not lead under, \
+                 because replicas knew them already; most likely metadata was restored from an \
+                 older copy",
+                &["topic", "range"],
+            )?,
             campaign_withheld: gauge_vec(
                 "broker_campaign_withheld",
                 "1 while this range's lease is free and this node is not campaigning for it, \
-                 because its last attempt to lead was refused or failed",
+                 because its last attempt to lead was refused or failed, or too few replicas say \
+                 which epochs were used",
                 &["topic", "range"],
             )?,
         })
@@ -2792,7 +2801,11 @@ impl PromotionRefusalCollector {
 
 impl Collector for PromotionRefusalCollector {
     fn desc(&self) -> Vec<&Desc> {
-        let mut descs = vec![&self.refusals.desc, &self.attested.desc];
+        let mut descs = vec![
+            &self.refusals.desc,
+            &self.attested.desc,
+            &self.epochs_not_used.desc,
+        ];
         descs.extend(self.campaign_withheld.desc());
         descs
     }
@@ -2813,6 +2826,10 @@ impl Collector for PromotionRefusalCollector {
                 })),
             self.attested
                 .family([(vec![topic.as_str(), range.as_str()], self.counts.attested())]),
+            self.epochs_not_used.family([(
+                vec![topic.as_str(), range.as_str()],
+                self.counts.unused_epochs(),
+            )]),
         ];
         families.extend(self.campaign_withheld.collect());
         families
@@ -4090,7 +4107,14 @@ mod tests {
         counts.record(vtop_meta::PromotionRefusal::LineageUnproven);
         counts.record(vtop_meta::PromotionRefusal::QuorumUnavailable);
         counts.record_attested();
+        let not_used = format!(
+            "vtop_broker_epochs_not_used_total{{topic=\"events\",range=\"{}\"}}",
+            range.range_id
+        );
+        assert!(waiting.contains(&format!("{not_used} 0")), "{waiting}");
+        counts.record_unused_epoch();
         let text = scrape(&registry);
+        assert!(text.contains(&format!("{not_used} 1")), "{text}");
         assert!(
             text.contains(&format!("{} 2", series("lineage_unproven"))),
             "{text}"

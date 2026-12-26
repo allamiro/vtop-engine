@@ -2232,6 +2232,22 @@ impl LocalBroker {
         )
     }
 
+    /// End a leader's history that cannot be read, now that this replica leads
+    /// at `epoch`, so that it can tell its highest epoch again. `false` if there
+    /// was nothing to end.
+    ///
+    /// PRECONDITION: call it only once metadata has recorded this replica's
+    /// promotion at `epoch`, and only if `epoch` was checked against what a
+    /// majority of the replicas named while this one counted as not heard.
+    pub fn drop_refused_lineage(&self, epoch: u64) -> BrokerResult<bool> {
+        let _meta = self.meta_fencing_epoch.lock();
+        crate::fencing_epochs::drop_refused_lineage_in(
+            &self.fencing_epoch_journal,
+            &self.fencing_epoch_history_broken,
+            epoch,
+        )
+    }
+
     /// Whether this replica's epoch history is broken: the journal refused
     /// an entry no free space would let it take, so the replica answers every
     /// fence with no history and no leader gives it a session until it is

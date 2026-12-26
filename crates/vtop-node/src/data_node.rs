@@ -4942,6 +4942,17 @@ impl crate::lease_agent::CandidateLocalView for SwitchingLocalView {
             .and_then(|view| view.highest_epoch())
     }
 
+    fn drop_refused_lineage(&self, fencing_epoch: u64) -> Result<bool, String> {
+        self.delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .map_or(
+                Err("no role is installed that could write to the epoch history".to_owned()),
+                |view| view.drop_refused_lineage(fencing_epoch),
+            )
+    }
+
     fn sealed_prefix_end(&self) -> Option<u64> {
         self.delegate
             .read()
@@ -5783,6 +5794,9 @@ mod tests {
             }
             fn highest_epoch(&self) -> Option<u64> {
                 Some(5)
+            }
+            fn drop_refused_lineage(&self, _: u64) -> Result<bool, String> {
+                Ok(false)
             }
         }
         impl crate::observe::ReplicaObservation for Leading {
@@ -6715,8 +6729,9 @@ pub(crate) mod stream_wait_tests {
         (addr, stop)
     }
 
-    /// The follower [`live_follower`] serves.
-    pub(super) fn follower_of_the_live_peer(dir: &Path) -> Arc<InProcessFollower> {
+    /// The follower [`live_follower`] serves, which took the epoch `held` from
+    /// its last leader.
+    pub(super) fn follower_of_the_live_peer(dir: &Path, held: u64) -> Arc<InProcessFollower> {
         let (set, _) = open_range(
             dir,
             Uuid::from_u128(0xE1),
@@ -6732,7 +6747,7 @@ pub(crate) mod stream_wait_tests {
                 set,
                 epochs,
                 range(),
-                EPOCH,
+                held,
                 MetaFencingEpoch::new(EPOCH),
                 ClusterCommittedOffset::new(0),
             )
@@ -6749,7 +6764,7 @@ pub(crate) mod stream_wait_tests {
         tokio::sync::oneshot::Sender<()>,
         Arc<InProcessFollower>,
     ) {
-        let follower = follower_of_the_live_peer(dir);
+        let follower = follower_of_the_live_peer(dir, EPOCH);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();

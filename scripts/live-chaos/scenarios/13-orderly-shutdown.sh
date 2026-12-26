@@ -54,8 +54,9 @@ log "metadata knows the topic and all three data nodes"
 
 # --- data plane -------------------------------------------------------------
 EXPECTED_FIRST_EPOCH=1
-F1=$(start_follower 1 "" "$EXPECTED_FIRST_EPOCH")
-F2=$(start_follower 2 "" "$EXPECTED_FIRST_EPOCH")
+# The followers watch metadata for their epoch, as in scenario 09.
+F1=$(start_follower 1 "" "" "$LEADER_ID")
+F2=$(start_follower 2 "" "" "$LEADER_ID")
 DL=$(start_leader_with_lease "$LEADER_ID")
 log "data nodes up: leader=$DL followers=$F1,$F2"
 
@@ -142,15 +143,14 @@ lease deadline of ${LEASE_SECONDS}s; the release evidently did not take effect"
 log "follower $PROMOTE_N took the released range at epoch $EPOCH_AFTER in ${ACQUIRE_TOOK}s"
 
 # --- nothing acknowledged was lost ------------------------------------------
-# The same post-promotion ritual as scenario 09, for the same reasons: the
-# remaining follower still validates replica appends at the OLD epoch, so it
-# is restarted at the granted one (standing in for a configured watcher), and
-# fresh quorum traffic under a bumped producer epoch is what advances the
-# proven boundary — nothing else moves it, and without it the verify below
-# waits on a floor the new leader can never publish.
+# The same as in scenario 09, for the same reasons: the remaining follower is
+# restarted and rejoins the new leader, and fresh quorum traffic under a bumped
+# producer epoch is what advances the proven boundary — nothing else moves it,
+# and without it the verify below waits on a floor the new leader can never
+# publish.
 stop_node_now "$OTHER_PID"
-OTHER_PID=$(start_follower "$OTHER_N" "" "$EPOCH_AFTER")
-log "follower $OTHER_N restarted at epoch $EPOCH_AFTER to rejoin replication"
+OTHER_PID=$(start_follower "$OTHER_N" "" "" "$LEADER_ID")
+log "follower $OTHER_N restarted to rejoin replication at epoch $EPOCH_AFTER"
 
 VERIFY_PRODUCER_EPOCH=2
 VERIFY_CFG="$(emit_client_config_at_epoch "$EPOCH_AFTER" "$VERIFY_PRODUCER_EPOCH")"
