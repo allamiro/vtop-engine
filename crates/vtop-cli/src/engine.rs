@@ -5078,7 +5078,9 @@ impl Engine {
                 continue;
             }
             let started = Instant::now();
-            if !self.settle_one(adapter, &row).await {
+            if self.settle_one(adapter, &row).await {
+                self.owed.forget_the_walks_of(source_type, &row.source_name);
+            } else {
                 self.a_commit_failed_after(source_type, started.elapsed());
                 tried.push(row);
             }
@@ -7530,7 +7532,7 @@ impl Engine {
         // does not say they are archived: a range that could not be handed
         // back is left behind by the ones above it. Judged below, once the
         // VERIFIED rows are known.
-        let mut passed: Vec<(BatchRecord, tracing::Span)> = Vec::new();
+        let mut passed: Vec<(BatchRecord, owed::Settled, tracing::Span)> = Vec::new();
         // VERIFIED rows that the object store said nothing about: they wait for
         // it ([`late`]), and their ranges are read again meanwhile.
         let mut not_checked: Vec<(BatchRecord, Option<i128>)> = Vec::new();
@@ -7752,12 +7754,12 @@ impl Engine {
                     self.retire_replaced(&rec, &mut lost, &mut summary).await;
                     spans::decide(&row, "source_replaced");
                 }
-                _ if !matches!(settled, owed::Settled::No) => {
+                _ if !matches!(settled, owed::Settled::No | owed::Settled::NotKnown) => {
                     self.close_archived(&rec, &row, &settled, &mut summary)
                         .await;
                 }
                 _ if self.committed_past(&rec) && owed::is_judged(&rec.source_type) => {
-                    passed.push((rec, row));
+                    passed.push((rec, settled, row));
                 }
                 _ if self.committed_past(&rec) => {
                     let why = "its source has committed past it";
@@ -7816,6 +7818,9 @@ impl Engine {
                     }
                     summary.replay_required += 1;
                     spans::decide(&row, "replay_required");
+                    if matches!(settled, owed::Settled::NotKnown) {
+                        owed::say_not_known(&rec, owed::IS_READ_AGAIN);
+                    }
                     if state == BatchState::Failed {
                         tracing::warn!(batch_id = %rec.batch_id, "recovered: FAILED (its first bytes, or all of them, are archived under the name its file had before; SUPERSEDED when that is so of all)");
                     } else {
@@ -7829,14 +7834,16 @@ impl Engine {
             .chain(not_checked.iter().map(|(rec, _)| rec))
             .cloned()
             .collect();
-        for (rec, row) in passed {
-            let judging = self.recover_passed(&rec, &row, &verified_rows, &mut summary);
+        for (rec, settled, row) in passed {
+            let judging = self.recover_passed(&rec, &settled, &row, &verified_rows, &mut summary);
             Box::pin(judging).await?;
         }
         // A rewind goes only so far as what is committed: what a failed range
         // misses below that is archived on its own.
+        let mut missing_above = Vec::new();
         for window in &scanned {
-            Box::pin(self.owe_missing_below(window, &verified_rows)).await?;
+            let first = Box::pin(self.owe_missing_below(window, &verified_rows)).await?;
+            missing_above.extend(first.map(|first| (window.clone(), first)));
         }
         // A re-read of what was not checked is cut where it was, and names the
         // object that the row has: see the held rows below.
@@ -7848,6 +7855,7 @@ impl Engine {
             }
             self.hold_for_the_store(&rec, at_hold);
         }
+        self.owed.forget_the_walks();
         // Group by source type so each adapter rewinds its whole batch in one
         // call (see `SourceAdapter::replay_from_markers`).
         let mut by_source: Vec<(SourceType, Vec<ProgressMarker>)> = Vec::new();
@@ -8057,6 +8065,13 @@ impl Engine {
             }
             self.adapters.insert(source_type, adapter);
         }
+        for (window, first) in &missing_above {
+            let is_refused = |r: &(_, _)| r.0 == window.start && r.1 == window.end;
+            if !refused.iter().any(is_refused) {
+                Box::pin(self.owe_what_is_passed(window, *first, &verified_rows)).await?;
+            }
+        }
+        self.owed.forget_the_walks();
         self.list_names_once(false);
         // The others are read again before their files are read past them.
         for window in &scanned {
@@ -16790,6 +16805,8 @@ mod tests {
         Insert,
         /// A question: what is committed over a range.
         Over,
+        /// A question: a page of the rows of a path.
+        Page,
         To(BatchState),
         Order,
         Copies,
@@ -16813,8 +16830,21 @@ mod tests {
         words: std::sync::atomic::AtomicUsize,
         no_word: std::sync::atomic::AtomicBool,
         only_no: std::sync::atomic::AtomicBool,
+        /// `committed_over` finds none of the rows over a range, among too many
+        /// to read all.
+        only_part: std::sync::atomic::AtomicBool,
+        /// It says of all the rows it finds that they are a part.
+        as_part: std::sync::atomic::AtomicBool,
+        /// It hands over the rows from before the failure as well, which the real
+        /// one leaves out.
+        of_any_time: std::sync::atomic::AtomicBool,
         /// How many rows `committed_over` handed over.
         rows_over: std::sync::atomic::AtomicUsize,
+        /// Run when the newest batch of a file was asked for, before the answer
+        /// is given.
+        after_newest: tokio::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+        /// Down to which row a path was gone through, page by page.
+        paged_to: std::sync::Mutex<Option<vtop_state::RowKey>>,
         hangs: std::sync::Mutex<Option<Duration>>,
         /// Rows that another engine claimed: their writes are refused as the
         /// real store refuses them.
@@ -16853,7 +16883,12 @@ mod tests {
                 words: Default::default(),
                 no_word: Default::default(),
                 only_no: Default::default(),
+                only_part: Default::default(),
+                as_part: Default::default(),
+                of_any_time: Default::default(),
                 rows_over: Default::default(),
+                after_newest: Default::default(),
+                paged_to: Default::default(),
                 hangs: Default::default(),
                 claimed: Default::default(),
                 without_topic_id: Default::default(),
@@ -16979,14 +17014,64 @@ mod tests {
             path: &str,
             inode: u64,
             range: std::ops::Range<u64>,
+            after: (&str, &str),
         ) -> Result<vtop_state::CommittedOver, VtopError> {
+            use std::sync::atomic::Ordering::Relaxed;
             self.refuse(LedgerWrite::Over)?;
-            let asked = self.inner.committed_over(source_type, path, inode, range);
+            let after = if self.of_any_time.load(Relaxed) {
+                ("", "")
+            } else {
+                after
+            };
+            let asked = self
+                .inner
+                .committed_over(source_type, path, inode, range, after);
             let rows = asked.await?;
-            self.rows_over
-                .fetch_add(rows.over.len(), std::sync::atomic::Ordering::Relaxed);
+            if self.only_part.load(Relaxed) {
+                return Ok(vtop_state::CommittedOver::Part(Vec::new()));
+            }
+            self.rows_over.fetch_add(rows.found().len(), Relaxed);
+            if self.as_part.load(Relaxed) {
+                return Ok(vtop_state::CommittedOver::Part(rows.found().to_vec()));
+            }
             Ok(rows)
         }
+        async fn newest_of_file(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            inode: u64,
+            from: Option<(&str, &str)>,
+            limit: u32,
+        ) -> Result<vtop_state::Newest, VtopError> {
+            let newest = self
+                .inner
+                .newest_of_file(source_type, path, inode, from, limit);
+            let newest = newest.await;
+            if let Some(change) = self.after_newest.lock().await.take() {
+                change.await;
+            }
+            newest
+        }
+
+        async fn files_of_a_path(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            between: (Option<&vtop_state::RowKey>, Option<&vtop_state::RowKey>),
+            limit: u32,
+        ) -> Result<vtop_state::PathPage, VtopError> {
+            self.refuse(LedgerWrite::Page)?;
+            let page = self
+                .inner
+                .files_of_a_path(source_type, path, between, limit)
+                .await?;
+            if between.1.is_none() {
+                self.paged_to.lock().unwrap().clone_from(&page.last);
+            }
+            Ok(page)
+        }
+
         async fn is_committed_from(
             &self,
             source_type: SourceType,
