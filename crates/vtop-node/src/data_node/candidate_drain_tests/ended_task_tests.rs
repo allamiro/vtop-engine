@@ -221,11 +221,11 @@ async fn the_server_of_a_leader_or_a_follower_drains_before_the_node_goes_on() {
             &observability,
             told,
             &stop,
-            ("server", server),
+            ("server", server, || 1),
             task,
         )
         .await;
-        assert_eq!(ended.as_deref(), expected);
+        assert_eq!(ended.fatal.as_deref(), expected);
         assert!(*stopping.borrow(), "{first}: the others were never told");
         let waited = began.elapsed() >= Duration::from_secs(3);
         assert_eq!(waited, first != "server", "{first}");

@@ -1501,6 +1501,8 @@ pub struct LocalBroker {
     /// Set while the boundary a v1 promotion counted waits for that rule.
     /// Unlike `boundary_pending`, reads below the mark go on.
     inherited_unproven: AtomicBool,
+    /// See [`Self::stop_acknowledging`].
+    acknowledges_nothing: AtomicBool,
     /// Where the mark is stored when this leader stops (#727).
     committed_floor: Mutex<Option<committed_floor::CommittedFloorFile>>,
     /// Sealed-prefix retention bound in bytes; 0 = retention disabled (#290).
@@ -1688,6 +1690,7 @@ impl LocalBroker {
             boundary_pending: AtomicBool::new(false),
             inherited: Mutex::new(None),
             inherited_unproven: AtomicBool::new(false),
+            acknowledges_nothing: AtomicBool::new(false),
             committed_floor: Mutex::new(None),
             replicas,
             node_id,
@@ -2622,6 +2625,19 @@ impl LocalBroker {
         committed
     }
 
+    /// From now on this broker acknowledges no append and serves no read, for
+    /// good. For a node that hands its lease back (#727).
+    ///
+    /// An append on a disk that hangs keeps the lease view and the state
+    /// locked, so nothing that needs either lock can stop it, and it may still
+    /// return when another replica leads. This takes no lock. An append asks
+    /// for it after its fsync and again after its quorum. So one that is not
+    /// through both by now is refused, and its record is what a leader that was
+    /// killed at this point leaves behind.
+    pub fn stop_acknowledging(&self) {
+        self.acknowledges_nothing.store(true, Ordering::SeqCst);
+    }
+
     /// Seal the active tail so the sealed prefix reaches this leader's
     /// actual position (#306).
     ///
@@ -3408,6 +3424,16 @@ impl LocalBroker {
                 return self.flush_each_alone(batch, &problem, &readmit);
             }
         };
+        if let Err((code, message)) = self.may_acknowledge() {
+            return batch
+                .iter()
+                .zip(wire_by_member)
+                .map(|(item, member)| match member {
+                    Err(frame) => frame,
+                    Ok(_) => error(item.request_id, item.stream_id, code, message),
+                })
+                .collect();
+        }
         if durability == WireDurability::LocalFsync {
             return batch
                 .iter()
@@ -3669,12 +3695,23 @@ impl LocalBroker {
             .collect()
     }
 
+    fn may_acknowledge(&self) -> Result<(), (ErrorCode, &'static str)> {
+        if self.acknowledges_nothing.load(Ordering::SeqCst) {
+            return Err((
+                ErrorCode::Fenced,
+                "this broker hands its range back and acknowledges nothing more",
+            ));
+        }
+        Ok(())
+    }
+
     fn check_range(
         &self,
         meta: &MetaLeaseState,
         range: &RangeIdentity,
         fencing_epoch: u64,
     ) -> Result<(), (ErrorCode, &'static str)> {
+        self.may_acknowledge()?;
         // Every produce passes here: a break whose mark a full disk refused
         // is retried before the next record can land (#881).
         self.fencing_epoch_history_broken.persist_pending();

@@ -91,7 +91,8 @@ WantedBy=multi-user.target
 ```
 
 The unit is an example and is not in the packages. Set `TimeoutStopSec` above
-the range's lease duration. A supervisor also hides a node that restarts in a
+the range's lease duration, and not below 60: a data node plans its stop for up
+to 55 seconds, for clients with slow requests or a disk that hangs. A supervisor also hides a node that restarts in a
 loop, so alert on restarts; the runbook of
 [VtopMetaRaftStopped](../operate/runbooks.md#vtopmetaraftstopped) says what to
 look for.
