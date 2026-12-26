@@ -937,6 +937,17 @@ impl ActiveSegment {
             .map_or(0, |state| state.latest_sequence.saturating_add(1))
     }
 
+    /// The offsets of the first and the last record of `producer_id` at
+    /// `producer_epoch` that this segment remembers for its retries. `None` if
+    /// it remembers none, which does not say that it holds none
+    /// ([`Self::knows_producer`]).
+    pub fn remembered_offsets(&self, producer_id: Uuid, producer_epoch: u64) -> Option<(u64, u64)> {
+        let state = self.producer_states.get(&(producer_id, producer_epoch))?;
+        let (_, first) = state.seen.first_key_value()?;
+        let (_, last) = state.seen.last_key_value()?;
+        Some((first.offset, last.offset))
+    }
+
     /// Fetch records visible at or below `high_watermark`.
     ///
     /// The effective watermark is clamped to the local durable

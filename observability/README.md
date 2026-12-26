@@ -158,7 +158,8 @@ shows which followers are behind) or `active_segment` (the bound is smaller than
 segment). The node logs the change once, not every append. The rule **Range
 retention blocked** fires after 15 minutes, and **Range retention failing**
 when the latest pass failed and none has succeeded for 10 minutes (a pass runs
-after each append, so on an idle range one failure is enough).
+after each append, and every 10 seconds while the producer epoch journal is 70% full
+or more, so on most idle ranges one failure is enough).
 
 ### Replication health
 
