@@ -97,6 +97,13 @@ is no failure. The flags and what the audit can judge are in [Coverage audit](..
 What to do about a `hole` of a Kafka partition is in
 [Troubleshooting](../operate/troubleshooting.md#kafka-records-that-are-missing-from-the-archive).
 
+## Comparing two replicas of a range
+
+`vtopctl segment compare DIR_A DIR_B` reads the data directories of two replicas and lists
+the records that only one of them has. It changes nothing and takes no config. The exit code is 0
+if they are the same, 7 if they differ, and 3 if not everything could be read.
+[Compare two replicas](../operate/compare-replicas.md) explains the output.
+
 ## PostgreSQL migrations
 
 PostgreSQL schema changes are never run by normal engine startup. Use a

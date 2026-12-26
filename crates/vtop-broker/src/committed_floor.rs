@@ -280,7 +280,10 @@ fn encode(floor: u64) -> [u8; FRAME_BYTES] {
 /// save costs exactly that frame — the other slot still answers. Only a
 /// file in which NEITHER slot validates carries a reason back for the open
 /// to report. The outer error is a read that failed.
-fn read_floor(env: &Env, path: &Path) -> BrokerResult<Result<Option<(u64, usize)>, String>> {
+pub(crate) fn read_floor(
+    env: &Env,
+    path: &Path,
+) -> BrokerResult<Result<Option<(u64, usize)>, String>> {
     let failed = |source| CommittedFloorFile::io(path, source);
     if !env.storage.exists(path).map_err(failed)? {
         return Ok(Ok(None));

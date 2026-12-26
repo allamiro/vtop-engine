@@ -1868,10 +1868,14 @@ carried over. So before you change anything:
 
 - Stop the producers, and copy the data directory of every replica of the range,
   or keep it as it is.
-- Compare how much each side holds from the offset in the log line on.
-  `vtopctl node status --config node-client.yaml` shows how far each replica
-  is. Records written over days on the leader's side can be worth more than a few
-  that only the follower has.
+- See what each side holds that the other lacks. From v0.13.0 on, `vtopctl
+  segment compare <directory> <directory>` lists those records, from the copies
+  and for logs that any release wrote
+  ([how to read it](compare-replicas.md)). Compare every pair of replicas. An
+  earlier release has no command for it: `vtopctl node status --config
+  node-client.yaml` shows only how far each replica is.
+- Decide which side is to stay. Records written over days on the leader's side
+  can be worth more than a few that only the follower has.
 - If the leader's side is to stay, leave the leader as it is, and rebuild the
   follower from it ([VtopFollowerDisconnected](#vtopfollowerdisconnected)). The
   records that only the follower had are then in its old directory alone.
@@ -1911,7 +1915,9 @@ repair` copies only from the node that leads:
    no metadata to ask. The repair then warns that it is not checked against metadata.
 5. Keep the old directories of the old leader **and** of those followers until the
    records written on that side have been written again, or you know that nobody
-   needs them. They can be the only copy.
+   needs them. They can be the only copy. From v0.13.0 on, end with `vtopctl
+   segment compare` of each old directory and a copy of the new leader's: remove
+   an old one only if the line with `Now:` says that it is not needed.
 
 These steps come from the code. They have not been run on a cluster.
 

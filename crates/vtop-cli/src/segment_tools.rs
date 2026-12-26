@@ -1,4 +1,4 @@
-//! Config-free `vtopctl segment` tools for sealed native segments.
+//! Config-free `vtopctl segment` tools for native segments.
 //!
 //! Every other `vtopctl` subcommand loads a `--config`; these deliberately do
 //! not. A verifier that needs the operator's configuration cannot be handed
@@ -32,6 +32,8 @@ pub const EXIT_PIN_MISMATCH: i32 = 4;
 pub const EXIT_AUTH_FAILURE: i32 = 5;
 /// Everything checked out but the required level was not reached.
 pub const EXIT_BELOW_REQUIRED_LEVEL: i32 = 6;
+/// `segment compare` read both logs in full, and they differ.
+pub const EXIT_DIFFERENT: i32 = 7;
 
 #[derive(Subcommand, Debug)]
 pub enum SegmentCommand {
@@ -41,6 +43,13 @@ pub enum SegmentCommand {
     ProveChunk(ProveChunkArgs),
     /// Check a chunk file and proof file against a pinned chunk-tree root.
     VerifyChunk(VerifyChunkArgs),
+    /// Compare the logs of two replicas of a range, record by record, and say
+    /// which records only one of them has. Offline, and it changes nothing.
+    ///
+    /// Exits with 0 if both hold the same records, with 7 if they differ, with
+    /// 3 if something could not be read or a directory is in use, and with 2
+    /// if they are not two replicas of one range.
+    Compare(crate::segment_compare::CompareArgs),
 }
 
 #[derive(Args, Debug)]
@@ -167,6 +176,7 @@ pub fn run(command: &SegmentCommand, json: bool) -> i32 {
         SegmentCommand::Verify(args) => run_verify(args, json),
         SegmentCommand::ProveChunk(args) => run_prove_chunk(args, json),
         SegmentCommand::VerifyChunk(args) => run_verify_chunk(args),
+        SegmentCommand::Compare(args) => crate::segment_compare::run(args, json),
     }
 }
 

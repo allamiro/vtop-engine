@@ -74,6 +74,97 @@ impl Env {
             rng: Arc::new(RealRng),
         }
     }
+
+    /// The same files, through a storage that refuses every change to them.
+    pub fn read_only(&self) -> Self {
+        Self {
+            storage: Arc::new(ReadOnlyStorage(self.storage.clone())),
+            ..self.clone()
+        }
+    }
+}
+
+/// A storage for a tool that must not change what it looks at. Whatever would
+/// write, create, rename, remove or sync is refused before the storage behind
+/// it is asked, and a file is only ever opened for reading.
+struct ReadOnlyStorage(Arc<dyn Storage>);
+
+struct ReadOnlyFile(Box<dyn StorageFile>);
+
+fn read_only<T>() -> io::Result<T> {
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "this program only reads here",
+    ))
+}
+
+impl Storage for ReadOnlyStorage {
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn StorageFile>> {
+        match mode {
+            OpenMode::Read => Ok(Box::new(ReadOnlyFile(self.0.open(path, mode)?))),
+            OpenMode::ReadWrite | OpenMode::CreateNew | OpenMode::CreateAppend => read_only(),
+        }
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.0.read(path)
+    }
+
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        read_only()
+    }
+
+    fn remove_file(&self, _path: &Path) -> io::Result<()> {
+        read_only()
+    }
+
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        self.0.exists(path)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntryInfo>> {
+        self.0.read_dir(path)
+    }
+
+    fn sync_dir(&self, _path: &Path) -> io::Result<()> {
+        read_only()
+    }
+}
+
+impl Read for ReadOnlyFile {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buffer)
+    }
+}
+
+impl Write for ReadOnlyFile {
+    fn write(&mut self, _buffer: &[u8]) -> io::Result<usize> {
+        read_only()
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        read_only()
+    }
+}
+
+impl Seek for ReadOnlyFile {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        self.0.seek(position)
+    }
+}
+
+impl StorageFile for ReadOnlyFile {
+    fn sync_data(&mut self) -> io::Result<()> {
+        read_only()
+    }
+
+    fn set_len(&mut self, _len: u64) -> io::Result<()> {
+        read_only()
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        self.0.len()
+    }
 }
 
 pub struct RealStorage;

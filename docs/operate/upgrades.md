@@ -125,6 +125,31 @@ policy](../SECURITY_MODEL.md#check-a-policy-that-is-in-use), and [policies to
 copy](../SECURITY_MODEL.md#s3-policies-to-copy). If a range was given up this way, its object
 and manifest are still in the bucket, and a [restore](restore.md) finds them.
 
+### Old directories that you kept of a rebuilt replica
+
+This is for replicated ranges only. The notes for earlier releases say to keep the old data
+directory of a replica that was rebuilt, because it can hold the only copy of an acknowledged
+record, and no release had a command to find out. This one has: `vtopctl segment compare`.
+It reads directories that any release wrote and changes nothing in them, and it does not need
+the cluster to be upgraded: the new `vtopctl` alone is enough.
+
+1. Stop the node of the replica that leads the range, copy its data directory, and start it
+   again. Another replica takes the lease meanwhile. Without a lease, the range takes no writes
+   until the node is back.
+2. Compare each old directory with the copy:
+
+    ```bash
+    vtopctl segment compare <old directory> <copy of the leader's directory>
+    ```
+
+3. Remove an old directory only if the line that begins with `Now:` says that it is not needed.
+   If it has records that the leader lacks, or if the result is `NOT KNOWN`, keep it and start
+   no node on it.
+   [Compare two replicas](compare-replicas.md) says what to do then.
+
+Records that retention has removed from the leader since are not compared. The last lines say
+how many the old directory still has.
+
 ## Upgrading from v0.12.14 to v0.12.15
 
 > **With `backend: localfs`:** mount the archive's disk before the first start of this release

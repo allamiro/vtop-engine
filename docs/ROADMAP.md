@@ -2704,6 +2704,16 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     so far: put that name into `upload.bucket` and nothing else changes.
     `vtopctl validate` with the new release tells you before the upgrade.
   - **Upper case and `_`** still work, with a warning.
+- **Which records one replica has and another lacks (#727).** After a fault, two replicas of a
+  range can hold different records at the same offsets, while their offsets and epoch histories
+  agree. `vtopctl segment compare <directory> <directory>` reads both logs record by record,
+  changes nothing, lists the records that only one side has, and ends with what may be done now.
+  It works on directories that any release wrote. It does not bring two logs together.
+  [Compare two replicas](operate/compare-replicas.md).
+
+  **Upgrading to v0.13.0 (this change).** Nothing to do. If you kept the old directory of a
+  rebuilt replica, you can now
+  [find out whether it is still needed](operate/upgrades.md#old-directories-that-you-kept-of-a-rebuilt-replica).
 
 ---
 

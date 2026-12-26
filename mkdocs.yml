@@ -211,6 +211,7 @@ nav:
       - Disaster recovery: operate/disaster-recovery.md
       - Get the data back from the bucket: operate/restore.md
       - A replica's disk was lost: operate/lost-replica-disk.md
+      - Compare two replicas of a range: operate/compare-replicas.md
       - Verified migration of a file estate: operate/verified-migration.md
       - Science archive: operate/science-archive.md
       - S3 compatibility matrix: operate/s3-compatibility-matrix.md

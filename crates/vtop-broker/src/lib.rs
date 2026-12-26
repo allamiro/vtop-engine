@@ -32,6 +32,7 @@
 
 mod accept;
 pub mod committed_floor;
+pub mod compare_replicas;
 pub mod fencing_epochs;
 pub mod group_commit;
 pub mod inherited;
@@ -368,6 +369,40 @@ impl EpochTable {
 }
 
 impl ProducerEpochJournal {
+    /// Every producer and epoch that the journal in `file` names. Changes
+    /// nothing: an unfinished last write, which a start of the node cuts off,
+    /// is passed over.
+    pub(crate) fn known_producers(
+        file: &mut dyn StorageFile,
+        path: &Path,
+    ) -> BrokerResult<Vec<(Uuid, u64)>> {
+        let io = |source| io_error(path, source);
+        let len = file.len().map_err(io)?;
+        if len > MAX_EPOCH_JOURNAL_BYTES {
+            return Err(BrokerError::EpochJournalCorrupt(format!(
+                "journal is {len} bytes; maximum is {MAX_EPOCH_JOURNAL_BYTES}"
+            )));
+        }
+        if len < EPOCH_HEADER_BYTES {
+            return Ok(Vec::new());
+        }
+        let mut file = std::io::BufReader::new(file);
+        let mut header = [0_u8; EPOCH_HEADER_BYTES as usize];
+        file.read_exact(&mut header).map_err(io)?;
+        check_epoch_header(&header)?;
+        let mut table = EpochTable::default();
+        let mut entry = [0_u8; EPOCH_ENTRY_BYTES as usize];
+        for index in 0..(len - EPOCH_HEADER_BYTES) / EPOCH_ENTRY_BYTES {
+            file.read_exact(&mut entry).map_err(io)?;
+            table.take(index, &entry)?;
+        }
+        let superseded = table
+            .superseded
+            .into_iter()
+            .flat_map(|(producer, epochs)| epochs.into_iter().map(move |epoch| (producer, epoch)));
+        Ok(superseded.chain(table.current).collect())
+    }
+
     /// Open the journal at `path` for a replica of this process. The handle
     /// that held it before writes no more.
     pub fn open(path: impl AsRef<Path>) -> BrokerResult<Self> {

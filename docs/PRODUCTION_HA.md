@@ -1960,7 +1960,9 @@ Short procedures now; expand into a full ops runbook before go-live.
   reach at least the offset in the error. If it does not, the leader lacks acknowledged records too: stop,
   and go on with "If records were already hidden" in
   [A replica's disk was lost](operate/lost-replica-disk.md#if-records-were-already-hidden).
-  Keep the old directory until you have compared them.
+  Keep the old directory until you have compared them. From v0.13.0 on,
+  [`vtopctl segment compare`](operate/compare-replicas.md) does that, record by
+  record.
 
   With no leader, wait for one before you repair: bring the other replicas back.
   If the range has a single replica, or no replica can lead, keep every
