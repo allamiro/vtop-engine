@@ -139,7 +139,15 @@ records the engine read, and these were never read, never manifested and never
 verified.* The #98 soak saw it fire once, for 27,582,996 records, when a 120 s
 retention outran an engine reading 6k rec/s against a 200k rec/s inflow.
 
-If exactly one offset is gone when the engine starts, it can be a record or the
+A partition that nothing was archived of yet has no position to compare. With
+`auto_offset_reset: earliest` the engine compares it with the oldest offset it saw at
+its first look, so what is removed after that look is counted, once the group's
+coordinator has said that the group has no offset there. It does not keep that
+offset over a restart: what is removed between the last look before a stop and the
+first one after it is not counted for such a partition.
+
+If exactly one offset is gone before the first record of a partition, at a start
+or at any time until then, it can be a record or the
 marker at the end of a transaction. The WARN says so, and it is not counted. The
 same goes for one offset that a read stepped over, when retention has moved past
 it before the broker said where the log starts. Of more than one offset, what

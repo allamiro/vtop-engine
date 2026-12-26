@@ -111,7 +111,8 @@ unclean leader election that cut the log, this can read much of a partition agai
 archive it a second time.
 
 `vtop_retention_lost_records_total` can rise where it stayed at 0 before: records that were
-removed between two checks were not counted.
+removed between two checks were not counted, and neither were those of a partition that nothing
+was archived of yet.
 
 ### `delete_after_commit` reads a file once more before it deletes it
 

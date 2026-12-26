@@ -159,9 +159,10 @@ line `kafka partitions are still waiting`. v0.13.0 has the alert
    offset has a lag of -1 and is left out of the topic's sum, so `VtopSourceLagGrowing` does
    not see it.
 
-`vtop_retention_lost_records_total` and `VtopRetentionLoss` tell you what was lost, and only
-for partitions with an offset. A partition that nothing was archived of yet can lose records
-without either. If its oldest offset
+`vtop_retention_lost_records_total` and `VtopRetentionLoss` tell you what was lost. Before
+v0.13.0 they do so only for partitions with an offset: one that nothing was archived of yet can
+lose records without either. From v0.13.0 on that is so only for what is removed before the
+engine first looks at the log after a start. If the partition's oldest offset
 (`kafka-get-offsets.sh --bootstrap-server BROKER --topic TOPIC --time earliest`) rises before
 anything of it is archived, records are gone.
 

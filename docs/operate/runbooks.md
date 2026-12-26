@@ -391,7 +391,8 @@ retention has removed unread records* names the broker.
 **What to check.** The WARN line for the topic, partition and offsets; the
 consumer lag against the topic's `retention.ms` (`VtopSourceLagGrowing`); why
 the engine fell behind. If only some partitions of a topic lost records, others
-can have lost some without being counted: see
+can have lost some without being counted, in releases before v0.13.0 or before the
+engine first looked at the log after a start: see
 [Kafka partitions that wait behind a backlog](troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog).
 
 **What to do.** Record the loss (topic, partition, offset range, time) for
@@ -858,9 +859,11 @@ over half an hour. No read fails: the partition waits.
 
 **What the engine already did.** It reads the other partitions. Nothing is skipped: a
 partition that waits is read from where it stands once it has its turn. What retention
-removes before that is lost. **`vtop_retention_lost_records_total` does not count it for a
-partition that nothing was archived of yet**, and `VtopRetentionLoss` does not fire: the
-engine has no position there to compare with.
+removes before that is lost: `vtop_retention_lost_records_total` counts it, and
+`VtopRetentionLoss` fires. **What was removed while the engine was stopped, or before its
+first look at the log, is not counted for a partition that nothing was archived of yet**,
+since the engine keeps no position of it
+([retention loss](../../observability/README.md#retention-loss)).
 
 **What to check.** The WARN line `kafka partitions are still waiting` comes once a minute from
 ten minutes on. `partitions` is how many wait, `lag` how many offsets they are behind in all,
