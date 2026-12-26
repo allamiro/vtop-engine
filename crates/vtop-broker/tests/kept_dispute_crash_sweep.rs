@@ -130,7 +130,7 @@ fn candidate_history() -> [EpochStart; 2] {
 fn open_replica(env: &Env, meta: &MetaFencingEpoch) -> Option<Arc<InProcessFollower>> {
     let segment = SegmentSet::open_in(env, DIR).ok()??;
     let producer_epochs = ProducerEpochJournal::open_in(env, path("epochs")).ok()?;
-    let floor = CommittedFloorFile::open_in(env, path("committed-floor"));
+    let floor = CommittedFloorFile::open_in(env, path("committed-floor")).ok()?;
     let node = Arc::new(
         InProcessFollower::new(
             FOLLOWER,
@@ -175,7 +175,7 @@ fn fixture() -> SimDiskState {
     node.set_fencing_epoch_journal(
         FencingEpochJournal::open_in(&env, path("fencing-epochs")).expect("epoch journal"),
     );
-    node.set_committed_floor(CommittedFloorFile::open_in(&env, path("committed-floor")));
+    node.set_committed_floor(CommittedFloorFile::open_in(&env, path("committed-floor")).unwrap());
     for offset in 0..HELD {
         node.apply_append(&append_request(OLD_EPOCH, OLD_LEADER, offset))
             .expect("fixture append");
@@ -441,6 +441,7 @@ fn a_stale_record_whose_clear_fails_at_open_keeps_the_replica_from_acking_past_i
         assert_eq!((outcome.truncated_records, outcome.next_offset), (0, HELD));
         drop(node);
         CommittedFloorFile::open_in(&env, path("committed-floor"))
+            .unwrap()
             .save(7)
             .expect("the mark moves past the record's start");
         sim.snapshot()
@@ -601,6 +602,48 @@ fn cut_below_the_dispute(env: &Env) -> bool {
     announced
 }
 
+/// What a cut below the dispute changes on disk, in this order.
+const STEPS: [&str; 4] = [
+    "the log",
+    "the dispute's record",
+    "the journal",
+    "the history that waited",
+];
+
+/// The changes to the disk that the leader's first record makes in
+/// [`cut_below_the_dispute`]: the operation, and which of [`STEPS`] it is of.
+fn steps_of_the_cut() -> Vec<(u64, usize)> {
+    let sim = SimStorage::new();
+    sim.restore(&fixture_with_two_epochs());
+    let meta = MetaFencingEpoch::new(NEWEST_EPOCH);
+    let node = open_replica(&sim.env(SEED), &meta).expect("open the fixture");
+    assert!(fence_keeps_the_suffix(&node), "precondition");
+    let first = sim.op_count();
+    send(&node, CUT_AT).expect("the clean cut");
+    let mut steps = Vec::new();
+    for entry in sim.trace().into_iter().filter(|entry| {
+        entry.index >= first
+            && matches!(
+                entry.kind,
+                TraceKind::HandleWrite | TraceKind::HandleSetLen | TraceKind::HandleSyncData
+            )
+    }) {
+        let name = entry.path.file_name().unwrap().to_string_lossy();
+        let seen = steps.last().map_or(0, |(_, step)| *step);
+        let step = match name.trim_end_matches(".rewrite") {
+            // The leader's record, which is appended last, is no part of the cut.
+            log if log.ends_with(".active") && seen == 0 => 0,
+            "fencing-epochs.kept-dispute" => 1,
+            // Not the one byte that says whether a dispute is pending.
+            "fencing-epochs" if entry.kind == TraceKind::HandleSetLen || seen == 2 => 2,
+            "fencing-epochs.leader" if seen >= 2 => 3,
+            _ => continue,
+        };
+        steps.push((entry.index, step));
+    }
+    steps
+}
+
 /// A crash before every storage operation of the cut and inside every write of
 /// it: between the cut of the log, the dispute's record, the cut of the journal
 /// and the history that waited.
@@ -621,9 +664,13 @@ fn a_crash_anywhere_in_a_cut_below_the_dispute_files_what_follows_under_its_epoc
             );
         }
     }
-    let mut judged = 0;
+    let steps = steps_of_the_cut();
+    let mut judged = [0; 4];
     for plan in plans {
         let context = format!("{plan:?} seed={SEED:#x}");
+        let (FaultPlan::CrashBefore(at) | FaultPlan::CrashDuringWrite { op: at, .. }) = plan else {
+            unreachable!("the plans above are crashes");
+        };
         let sim = SimStorage::new();
         sim.restore(&fixture);
         let env = sim.env(SEED);
@@ -636,11 +683,16 @@ fn a_crash_anywhere_in_a_cut_below_the_dispute_files_what_follows_under_its_epoc
             .unwrap_or_else(|| panic!("the replica must reopen ({context})"));
         node.adopt_fencing_epoch(NEWEST_EPOCH);
         if announced {
-            judged += 1;
             assert_it_goes_on(&sim, &node, &context);
+            if let Some((_, step)) = steps.iter().find(|(op, _)| *op == at) {
+                judged[*step] += 1;
+            }
         }
     }
-    assert!(judged > 0, "no crash fell after the fence");
+    assert!(
+        judged.iter().all(|crashes| *crashes > 0),
+        "a step of the cut saw no crash: {STEPS:?} saw {judged:?}"
+    );
 }
 
 /// Every storage operation of the same cut is refused once, or until the disk
@@ -674,8 +726,17 @@ fn a_refused_write_in_a_cut_below_the_dispute_leaves_no_record_under_the_wrong_e
             let sim = SimStorage::new();
             let node = open(&sim);
             sim.set_fault(plan);
-            let _ = send(&node, CUT_AT);
+            let answer = send(&node, CUT_AT);
             sim.set_fault(FaultPlan::None);
+            // The leader logs this answer, so it has to name the cause.
+            let changes = matches!(
+                at.kind,
+                TraceKind::HandleWrite | TraceKind::HandleSetLen | TraceKind::HandleSyncData
+            );
+            if changes && at.path.to_string_lossy().ends_with("kept-dispute") {
+                let why = answer.expect_err("the dispute is still recorded");
+                assert!(why.contains("injected storage failure"), "{why}");
+            }
             assert_it_goes_on(&sim, &node, &context);
         }
     }

@@ -353,7 +353,9 @@ manifested and never verified, and will never be archived.
 `vtop_retention_lost_records_total`, moved to the oldest offset still on the
 broker, and logged a WARN naming the topic and partition (*retention removed
 records this source had not read*). It cannot recover them. See
-[retention loss](../../observability/README.md#retention-loss).
+[retention loss](../../observability/README.md#retention-loss). A partition whose
+leader does not answer cannot be checked: the WARN *it is not known whether
+retention has removed unread records* names the broker.
 
 **What to check.** The WARN line for the topic, partition and offsets; the
 consumer lag against the topic's `retention.ms` (`VtopSourceLagGrowing`); why
@@ -807,7 +809,8 @@ the log:
   short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
   that may not describe the topic; a WARN line `could not ask the broker for topic
   ids` says so when the request fails). The engine keeps its position. If the new log is shorter
-  than that, Kafka answers out of range and `auto_offset_reset` applies. If it is
+  than that, Kafka answers out of range, and the engine reads the log from its start
+  (releases before v0.13.0 with `latest`: from its end). If it is
   as long or longer, **the records below the position are skipped without an
   error**.
 
@@ -1079,6 +1082,75 @@ log stream. Do not leave a metadata node like this for long:
 
 **When it is safe to ignore.** Never where the audit trail is required. The alert
 stays for an hour after the last failure.
+
+## VtopCertificateEndsSoon
+
+**What it means.** A TLS certificate that a process has loaded ends in less than
+14 days. `part` says which: `cert` is the certificate the process shows to
+others, `ca` is a CA certificate it accepts others by.
+
+**Which processes it covers.** Every metadata and data node, on every plane that
+uses TLS, and the engine's metrics endpoint. Not the certificates of clients
+(`vtopctl`, producers, consumers, scrapers) or those the engine uses towards its
+object store, Kafka and PostgreSQL.
+
+**What the process already did.** It goes on working with the certificate it has.
+It logs a WARN at its start and once a day. The line names the file and the date.
+
+**What to check.** Find the file in the WARN line, or by the `plane` label of
+`vtop_tls_certificate_not_after_timestamp_seconds`. Look at the file on disk with
+`openssl x509 -enddate -noout -in <file>`. If it has a later date, it was renewed
+and the process was not restarted. Look at the other nodes too: certificates made
+on one day end on one day.
+
+**What to do.** For `cert`, replace the certificate and its key, and restart one
+node at a time. For `ca`, add the next CA to the `ca` file on every node and
+client and restart them, before any certificate comes from it. If a CA in the file
+is no longer used, remove it.
+[Renew the certificates in time](../deploy/cluster-plane.md#renew-the-certificates-in-time)
+has the steps in order.
+
+**When it is safe to ignore.** If your certificates are made for less than 14
+days and something renews them and restarts the processes. Then lower the 14 days
+in the rule. A CA's own end does not stop connections between VTOP processes, but
+other programs may refuse what it issued.
+
+## VtopCertificateEnding
+
+**What it means.** The certificate that a process shows to others ends within two
+days, or has ended. A negative time in the summary is how long ago.
+
+**What the process already did.** It goes on running. Once the certificate has
+ended, others refuse it when they connect for the first time, and their message
+has `certificate expired`. A process that was connected before can go on, and
+connect again, until one of the two is restarted. So a range can look healthy for
+a long time.
+
+**What to check.** How many processes the alert names. If a majority of the
+metadata nodes has ended, no lease can be renewed and every range stops taking
+writes. A process whose metrics endpoint has the ended certificate can no longer
+be scraped: this alert then goes silent for it and `up` is 0. Do not take that as
+the end of the problem.
+
+**What to do.** Replace the certificate and its key, and restart the process. A new
+file alone changes nothing. Do not restart anything before its new files are in
+place: the restart ends the connections that still work.
+
+If certificates have ended already, the order matters. If a majority of the
+metadata nodes has ended, restart those first. If only data nodes have ended,
+restart them first and leave the metadata nodes alone: a restarted metadata node
+refuses the data nodes that still work. In a co-located cluster each restart
+renews both roles, so there is no such choice. The data nodes of a range cannot
+wait for each other then. The steps are at the end of
+[Renew the certificates in time](../deploy/cluster-plane.md#renew-the-certificates-in-time).
+
+If the certificate is good and the alert stays, look at the rest of its file. The
+gauge has the earliest end in the file, so an ended certificate that nobody needs
+any more, such as an old intermediate, keeps it firing. Remove it from the file
+and restart the process.
+
+**When it is safe to ignore.** Never. It clears when the process has been
+restarted with a file in which every certificate lasts longer.
 
 ## VtopMetaRaftStopped
 
@@ -1362,11 +1434,11 @@ fill at about the same time.
 **What to do.**
 
 - **The disk is full.** Free space on the data directory, but do not delete files
-  of the range. No restart is needed on a leader: the next write goes through.
-  If a follower still exports `append` 1 some minutes after there is room, while
-  the leader takes writes, restart that follower. A write that failed in the middle
-  of a group leaves it refusing each append as `ahead of expected_base_offset ...
-  but not durable`, and only a restart ends that. It needs no rebuild.
+  of the range. No restart is needed: a leader goes on with the next write, a
+  follower with the next records from the leader. A follower older than v0.13.0
+  can stay out after a write that failed in the middle of a group. It then refuses
+  each append as `ahead of expected_base_offset ... but not durable`. Restart that
+  follower. It needs no rebuild.
 - **The leader's disk is failing.** Stop that node. Where the replicas elect their
   leader (candidates with a `lease` block), another one takes over. Before you
   stop it, check that the other replicas run, are connected
@@ -1590,7 +1662,13 @@ repair` copies only from the node that leads:
    enabled `group_commit`, which a follower refuses. Set the same
    `fencing_epoch` on all of them, higher than before. Then start the new leader
    and the other followers, but not the old leader. Clients need the new address,
-   and native ones the new epoch.
+   and native ones the new epoch. **On a release before v0.13.0** the higher
+   epoch is not written into the epoch history, so the nodes cannot tell the old
+   leader's records from the new leader's. There, start the new leader alone, and
+   rebuild each other replica from it, as in step 4, before that replica starts.
+   A range of three replicas takes no writes until the first rebuilt one is back.
+   Keep the old directory of every replica that you rebuild, not only of those
+   that step 5 names.
 3. Look at the other followers. One that stored the old leader's records cuts
    them where its mark does not cover them. Where it does, it refuses, and the
    new leader's log now says that the new leader is `missing acknowledged

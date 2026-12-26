@@ -45,6 +45,7 @@ vtop_source_patterns_empty gauge source_type
 vtop_source_read_errors_total counter source_type,tenant
 vtop_source_replay_refused_total counter source_type,tenant
 vtop_stage_duration_seconds histogram format,source_type,stage,tenant
+vtop_tls_certificate_not_after_timestamp_seconds gauge part,plane
 vtop_tls_handshakes_total counter group,peer,tls_version
 vtop_tls_pq_refused_total counter peer
 vtop_upload_egress_bytes_total counter

@@ -252,9 +252,10 @@ The commit rule protects records the engine **read**. It says nothing about
 records that stopped existing before the engine got to them, and for Kafka that
 is a real and silent condition.
 
-`auto.offset.reset` is passed through to `rdkafka` and defaults to `earliest`
-(`kafka_source.rs`). Where a restart resumes a partition is decided first
-(#614):
+`auto_offset_reset` defaults to `earliest` (`kafka_source.rs`). The engine itself
+finds where `latest` starts a partition, and gives `rdkafka` `earliest` in both
+cases, so a position that is gone is never read on from the end. Where a restart
+resumes a partition is decided first (#614):
 
 - **From the ledger** — when the ledger holds a committed batch for the
   partition (this topic, partition and consumer group), except in the two cases
@@ -335,7 +336,8 @@ is a real and silent condition.
   Under `latest` both would start at the end of the log and skip what was
   written while the engine was down, so the ledger is used. That holds while the
   log still reaches back to the ledger's position: if retention has removed it,
-  Kafka answers out of range, and `latest` goes on at the end of the log.
+  the engine goes on at the oldest record that is left, and counts the ones that
+  are gone.
 
   Where the ledger is used without an offset of the group to compare it with, or
   the group only has a start, the
@@ -413,7 +415,7 @@ Each of these logs what happened, what the engine did and what the operator
 should check, with the topic, partition and offsets as fields, and counts in
 `vtop_kafka_partition_events_total{event}`.
 
-When retention has already removed records past that position, `auto.offset.reset`
+When retention has already removed records past that position, the client's reset
 applies by two different routes, and both end the same way:
 
 - **After a restart** — the partition is assigned at the position above, which
@@ -425,16 +427,19 @@ applies by two different routes, and both end the same way:
   keeps fetching forward until the broker answers out-of-range, and the reset
   applies there.
 
-Either way a consumer overtaken by retention resumes at the **new** earliest offset. Nothing queries the
-watermarks, nothing compares the resumed offset against the committed one, and
-no metric fires. The gap between them is data that was never batched, never
-manifested, never verified and never missed.
+Either way a consumer overtaken by retention resumes at the **new** earliest offset.
+The gap between them is data that was never batched, never manifested and never
+verified. The engine compares its position with the start of the log once a
+minute, and again when a record that comes is not the next offset. It counts the
+gap in `vtop_retention_lost_records_total` and logs it. What it cannot count is in
+[retention loss](../observability/README.md#retention-loss).
 
 This is not a defect in the commit rule; it is the boundary of what a
 commit-after-verification design can assert. Every guarantee in this document
 about replay safety, manifests and verification applies to a record once the
 engine has seen it. **Size retention above worst-case lag, and monitor consumer
-lag independently of VTOP**, because VTOP will not tell you.
+lag independently of VTOP**: VTOP says that records were lost, not that they are
+about to be.
 
 ### 7.2 Rotation and truncation of file and spool sources
 

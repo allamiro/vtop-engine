@@ -39,6 +39,7 @@ use vtop_log::{
     ActiveSegment, KeyRange, RangeLineage, RecoveryReport, SegmentConfig, SegmentDescriptor,
     SegmentSet, UnprovenRoll,
 };
+use vtop_observe::certificates::Plane;
 use vtop_protocol::RangeIdentity;
 
 pub const MAX_FRAME_BYTES: u32 = 32 * 1024 * 1024;
@@ -263,7 +264,10 @@ fn lease_admin_client(
     // when ANY of them needs it (review) — a tier migrated one node at a time
     // is mixed for the duration, and the leader may be on either side.
     if lease.needs_tls() {
-        vtop_meta::AdminClient::with_candidates(tls::meta_material(lease.tls_paths()?)?, candidates)
+        vtop_meta::AdminClient::with_candidates(
+            tls::meta_material(Plane::LeaseAdmin, lease.tls_paths()?)?,
+            candidates,
+        )
     } else {
         vtop_meta::AdminClient::plaintext(candidates)
     }
@@ -432,14 +436,25 @@ impl RangeCreation {
 /// moves up from there. A replica that never observed a mark — freshly
 /// repaired, #402's stated residual — still starts at zero, because a floor
 /// nobody recorded cannot be invented.
-fn leader_cluster_cell(data_dir: &Path) -> ClusterCommittedOffset {
-    ClusterCommittedOffset::new(committed_floor(data_dir).floor())
+fn leader_cluster_cell(data_dir: &Path) -> Result<ClusterCommittedOffset, String> {
+    let floor = committed_floor(&Env::real(), data_dir)?.floor();
+    Ok(ClusterCommittedOffset::new(floor))
 }
 
 /// The file a replica keeps the mark in, as a follower and, when it stops, as
 /// a leader (#727).
-fn committed_floor(data_dir: &Path) -> vtop_broker::committed_floor::CommittedFloorFile {
-    vtop_broker::committed_floor::CommittedFloorFile::open(data_dir.join("committed-floor"))
+fn committed_floor(
+    env: &Env,
+    data_dir: &Path,
+) -> Result<vtop_broker::committed_floor::CommittedFloorFile, String> {
+    let path = data_dir.join("committed-floor");
+    vtop_broker::committed_floor::CommittedFloorFile::open_in(env, path).map_err(|error| {
+        format!(
+            "{error}. This file says up to which offset this replica held acknowledged records, \
+             and the range is not opened without it. Start the node again. If the file still \
+             cannot be read, look at the disk"
+        )
+    })
 }
 
 /// The broker-side name of the format a set's tail is in.
@@ -658,8 +673,7 @@ fn refuse_a_log_below_its_floor(
     data_dir: &Path,
     set: &SegmentSet,
 ) -> Result<(), String> {
-    let path = data_dir.join("committed-floor");
-    let floor = vtop_broker::committed_floor::CommittedFloorFile::open_in(env, &path).floor();
+    let floor = committed_floor(env, data_dir)?.floor();
     let end = set.next_offset();
     if floor <= end {
         return Ok(());
@@ -668,7 +682,7 @@ fn refuse_a_log_below_its_floor(
         "the log in {} ends at offset {end}, but {} shows that this replica held acknowledged \
          records up to offset {floor}, so records are missing. {REBUILD_FROM_THE_LEADER}",
         data_dir.display(),
-        path.display()
+        data_dir.join("committed-floor").display()
     ))
 }
 
@@ -1523,9 +1537,7 @@ async fn run_follower(
     // only after the lease watcher adopts the current epoch and the next HWM
     // frame lands, which is precisely the window a new leader's
     // fence-and-reconcile arrives in.
-    let committed_floor = vtop_broker::committed_floor::CommittedFloorFile::open(
-        config.data_dir.join("committed-floor"),
-    );
+    let committed_floor = committed_floor(&Env::real(), &config.data_dir)?;
     let follower = Arc::new(
         InProcessFollower::new(
             config.node_uuid,
@@ -1783,7 +1795,7 @@ async fn run_leader(
             config.fencing_epoch,
             meta,
             config.node_uuid,
-            Some(leader_cluster_cell(&config.data_dir)),
+            Some(leader_cluster_cell(&config.data_dir)?),
             Some(replica_set as Arc<dyn ReplicaSet>),
         )
         .map_err(|error| error.to_string())?
@@ -1837,7 +1849,7 @@ async fn run_leader(
         .map_err(|error| error.to_string())?,
     );
     if replicated {
-        broker.set_committed_floor(committed_floor(&config.data_dir));
+        broker.set_committed_floor(committed_floor(&Env::real(), &config.data_dir)?);
     }
     tend_configured_leader(&config, &broker);
     // Every follower session opens reconciled against this leader's history
@@ -2826,7 +2838,7 @@ async fn run_candidate(
             // was quiesced (#727), so this file is the only continuity the
             // truncation guard has across a demotion. Reopening is one read
             // of a 104-byte file.
-            let committed_floor = committed_floor(&config.data_dir);
+            let committed_floor = committed_floor(&Env::real(), &config.data_dir)?;
             let follower = Arc::new(
                 InProcessFollower::new(
                     config.node_uuid,
@@ -4035,7 +4047,7 @@ async fn build_leader_phase(
         config.fencing_epoch,
         meta.clone(),
         config.node_uuid,
-        Some(leader_cluster_cell(&config.data_dir)),
+        Some(leader_cluster_cell(&config.data_dir)?),
         Some(Arc::clone(&replicas) as Arc<dyn ReplicaSet>),
     )
     .map_err(|error| error.to_string())?;
@@ -4046,7 +4058,7 @@ async fn build_leader_phase(
         )
         .map_err(|error| error.to_string())?,
     );
-    broker.set_committed_floor(committed_floor(&config.data_dir));
+    broker.set_committed_floor(committed_floor(&Env::real(), &config.data_dir)?);
     tend_configured_leader(config, &broker);
     // As in `run_leader` (#641): sessions open reconciled against this
     // leader. Until the supervisor adopts the granted epoch the broker holds
@@ -4822,6 +4834,8 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
 }
 
 #[cfg(test)]
+mod certificate_tests;
+#[cfg(test)]
 mod inherited_report_tests;
 #[cfg(test)]
 mod lease_holder_tests;
@@ -4981,15 +4995,16 @@ mod tests {
     fn a_leader_build_starts_at_the_floor_it_observed_as_a_follower() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            leader_cluster_cell(dir.path()).get(),
+            leader_cluster_cell(dir.path()).unwrap().get(),
             0,
             "no floor on disk: nothing was ever observed, and nothing is invented"
         );
         vtop_broker::committed_floor::CommittedFloorFile::open(dir.path().join("committed-floor"))
+            .unwrap()
             .save(301)
             .unwrap();
         assert_eq!(
-            leader_cluster_cell(dir.path()).get(),
+            leader_cluster_cell(dir.path()).unwrap().get(),
             301,
             "the floor the follower persisted is where the leader starts"
         );
@@ -5570,7 +5585,7 @@ mod tests {
                 .unwrap();
             drop(set);
             let path = dir.path().join("committed-floor");
-            let mut floor = vtop_broker::committed_floor::CommittedFloorFile::open(&path);
+            let mut floor = vtop_broker::committed_floor::CommittedFloorFile::open(&path).unwrap();
             for held in [2, 3] {
                 floor.save(held).unwrap();
                 let (set, _) = start().unwrap();
@@ -6230,6 +6245,38 @@ mod stream_wait_tests {
             Some(false),
             "the dead peer cannot be connected; the build did not wait for it"
         );
+    }
+
+    /// Whether the epoch history is marked broken cannot be read: the leader
+    /// is not built, and the candidate stands down. It would have no history
+    /// to compare its followers against.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_leader_is_not_built_without_reading_the_mark_of_a_broken_history() {
+        let leader_dir = tempfile::tempdir().unwrap();
+        let follower_dir = tempfile::tempdir().unwrap();
+        let (live, _stop) = live_follower(follower_dir.path()).await;
+        let config = candidate_config(leader_dir.path());
+        let peers = vec![peer(LIVE_PEER, live)];
+        let meta = MetaFencingEpoch::new(EPOCH);
+        let range = range();
+        let build = || build_leader_phase(&config, &range, &peers, roll(), &meta, EPOCH);
+
+        // The range exists already: a directory without one is refused for that.
+        drop(build().await.expect("the first build creates the range"));
+
+        // A read of a directory fails, as one of a bad sector does.
+        let mark = leader_dir.path().join("fencing-epochs.broken");
+        std::fs::create_dir(&mark).unwrap();
+        let refused = build().await.err().expect("built with the mark unread");
+        assert!(refused.contains("fencing-epochs.broken"), "{refused}");
+        assert!(!refused.contains("holds no segment files"), "{refused}");
+
+        std::fs::remove_dir(&mark).unwrap();
+        let built = build()
+            .await
+            .expect("the mark can be read, and is not there");
+        assert!(!mark.exists(), "a failed read was kept as a reason");
+        assert!(!built.broker.epoch_history_broken());
     }
 
     /// A leading candidate reports its replica streams under the names a
@@ -7166,7 +7213,7 @@ mod group_commit_wiring_tests {
                 assert!(std::time::Instant::now() < deadline, "{answer:?}");
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let mark = || committed_floor(dir.path()).floor();
+            let mark = || leader_cluster_cell(dir.path()).unwrap().get();
             let deadline = std::time::Instant::now() + TEND_INTERVAL * 5;
             while mark() == 0 && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(50));

@@ -345,19 +345,32 @@ fn follower_on(
     range: &RangeIdentity,
     meta: &MetaFencingEpoch,
 ) -> Arc<InProcessFollower> {
-    let mark = CommittedFloorFile::open(dir.join("committed-floor"));
+    let follower = follower_at(EPOCH, dir, node, log, range, meta);
+    follower.adopt_fencing_epoch(EPOCH);
+    follower
+}
+
+/// [`follower_on`], with `epoch` in its configuration, that nothing adopts.
+fn follower_at(
+    epoch: u64,
+    dir: &Path,
+    node: Uuid,
+    log: ActiveSegment,
+    range: &RangeIdentity,
+    meta: &MetaFencingEpoch,
+) -> Arc<InProcessFollower> {
+    let mark = CommittedFloorFile::open(dir.join("committed-floor")).unwrap();
     let follower = InProcessFollower::new(
         node,
         log,
         ProducerEpochJournal::open(dir.join("epochs")).unwrap(),
         range.clone(),
-        EPOCH,
+        epoch,
         meta.clone(),
         ClusterCommittedOffset::new(mark.floor()),
     )
     .unwrap();
     follower.set_fencing_epoch_journal(history(dir));
-    follower.adopt_fencing_epoch(EPOCH);
     follower.set_committed_floor(mark);
     Arc::new(follower)
 }
@@ -427,6 +440,9 @@ struct Cluster {
     /// The followers connect before the leader is attached to its replica set,
     /// as they do in `data_node`, which waits for them first.
     connect_first: bool,
+    /// The range has no lease: the epoch of a run is in the configuration of
+    /// its nodes, which start at it and never adopt it.
+    without_a_lease: bool,
     leader_dir: TempDir,
     dirs: Vec<TempDir>,
     followers: Vec<Arc<InProcessFollower>>,
@@ -472,6 +488,7 @@ impl Cluster {
             v2,
             plaintext: false,
             connect_first: false,
+            without_a_lease: false,
             leader_dir,
             dirs,
             followers,
@@ -525,7 +542,7 @@ impl Cluster {
                 ActiveSegment::recover(dir.join("range.active")).unwrap(),
                 ProducerEpochJournal::open(dir.join("epochs")).unwrap(),
                 self.range.clone(),
-                EPOCH,
+                if self.without_a_lease { epoch } else { EPOCH },
                 MetaFencingEpoch::new(epoch),
                 LEADER,
                 Some(ClusterCommittedOffset::new(0)),
@@ -534,7 +551,9 @@ impl Cluster {
             .unwrap(),
         );
         leader.set_fencing_epoch_journal(history(dir));
-        leader.adopt_fencing_epoch(epoch);
+        if !self.without_a_lease {
+            leader.adopt_fencing_epoch(epoch);
+        }
         let unreadable = (!readable)
             .then(|| Arc::new(Unreadable(Arc::downgrade(&leader))) as Arc<dyn LeaderLineage>);
         let lineage = match &unreadable {
@@ -576,8 +595,10 @@ impl Cluster {
 
     /// Bring follower `index` up, answering as `peer` does.
     fn serve(&self, run: &mut Run, index: usize, peer: Arc<Peer>) {
-        self.followers[index].adopt_fencing_epoch(run.epoch);
-        self.metas[index].set(run.epoch);
+        if !self.without_a_lease {
+            self.followers[index].adopt_fencing_epoch(run.epoch);
+            self.metas[index].set(run.epoch);
+        }
         let tls = material(&self.certs[index + 1], &[&self.certs[0]]);
         let server = if self.plaintext {
             ReplicaPeerServer::plaintext(FOLLOWERS[index], peer)
@@ -629,6 +650,17 @@ impl Cluster {
         let log = ActiveSegment::recover(dir.join("range.active")).unwrap();
         let node = FOLLOWERS[index];
         let new = follower_on(dir, node, log, &self.range, &self.metas[index]);
+        self.followers.insert(index, new);
+    }
+
+    /// Stop follower `index`, and start it with `epoch` in its configuration.
+    fn configure(&mut self, index: usize, epoch: u64) {
+        await_unshared(self.followers.remove(index), "the follower");
+        self.metas[index] = MetaFencingEpoch::new(epoch);
+        let dir = self.dirs[index].path();
+        let log = ActiveSegment::recover(dir.join("range.active")).unwrap();
+        let (node, meta) = (FOLLOWERS[index], &self.metas[index]);
+        let new = follower_at(epoch, dir, node, log, &self.range, meta);
         self.followers.insert(index, new);
     }
 
@@ -924,6 +956,30 @@ fn a_new_epoch_at_every_start_needs_no_comparison() {
         cluster.serve(&mut third, AWAY, Peer::new(&cluster.followers[AWAY], true));
         third.write(&cluster.range, OTHER_PRODUCER, 0, "U");
         acknowledged.push("U".to_owned());
+        assert_it_holds(&cluster, &acknowledged);
+    }
+}
+
+/// The same without a lease: the operator raises the epoch in the
+/// configuration of each node before it starts again.
+#[test]
+fn an_epoch_raised_in_the_configuration_needs_no_comparison() {
+    for v2 in [false, true] {
+        let mut cluster = Cluster::new(v2);
+        cluster.without_a_lease = true;
+        first_run_and_two_lost_records(&cluster, EPOCH);
+        cluster.configure(THERE, EPOCH + 1);
+        let second = cluster.start(EPOCH + 1, &[THERE]);
+        second.write(&cluster.range, PRODUCER, SHARED, "S");
+        second.write(&cluster.range, PRODUCER, SHARED + 1, "T");
+        cluster.stop(second);
+
+        cluster.configure(AWAY, EPOCH + 2);
+        let mut third = cluster.start(EPOCH + 2, &[]);
+        cluster.serve(&mut third, AWAY, Peer::new(&cluster.followers[AWAY], true));
+        third.write(&cluster.range, OTHER_PRODUCER, 0, "U");
+        let mut acknowledged = shared();
+        acknowledged.extend(["S", "T", "U"].map(str::to_owned));
         assert_it_holds(&cluster, &acknowledged);
     }
 }

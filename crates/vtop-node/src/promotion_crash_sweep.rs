@@ -617,7 +617,8 @@ fn open_replica(
 ) -> Result<Arc<InProcessFollower>, String> {
     let first_segment = FirstSegment::V1(descriptor(), SegmentConfig::default());
     let (set, _) = open_segments(env, Path::new(DATA_DIR), first_segment, &range())?;
-    let floor = CommittedFloorFile::open_in(env, COMMITTED_FLOOR);
+    let floor =
+        CommittedFloorFile::open_in(env, COMMITTED_FLOOR).map_err(|error| error.to_string())?;
     let replica = InProcessFollower::new(
         node_id(node),
         set,

@@ -76,8 +76,8 @@ store, with a SQLite or PostgreSQL ledger. The native cluster plane
       so each manifest is pinned by version.
 - [ ] The engine's identity has `s3:GetObjectVersion` and
       `s3:GetBucketVersioning`. Without the first, a versioned bucket fails
-      every batch when a MAC key is set, and without a MAC key it fails only at
-      the next recovery or scrub
+      every batch when a MAC key or `upload.object_lock` is set, and without them
+      it fails only at the next recovery or scrub
       ([Policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy), and
       [how to check one](../SECURITY_MODEL.md#check-a-policy-that-is-in-use)).
 - [ ] Decided, and written down: `upload.object_lock`

@@ -216,7 +216,7 @@ The Kafka releases the source is tested against are listed in
 | `consumer_group` | `vtop-engine` | Kafka `group.id`. |
 | `topic_include_regex` | `.*` | Topics to read. |
 | `topic_exclude_regex` | `^__.*` | Topics to skip. |
-| `auto_offset_reset` | `earliest` | Kafka `auto.offset.reset` for a partition with no committed offset. With `latest`, a partition that the ledger has committed ranges of is read on from there instead, also after the consumer group was deleted. The engine commits the end of the log it starts at as the group's offset, so a restart begins there too. A partition without an offset in a topic that the group has read before is read from its beginning. To start at the end of the log, use a `consumer_group` that was never used. |
+| `auto_offset_reset` | `earliest` | Kafka `auto.offset.reset` for a partition with no committed offset. With `latest`, a partition that the ledger has committed ranges of is read on from there instead, also after the consumer group was deleted. The engine commits the end of the log it starts at as the group's offset, so a restart begins there too. A partition without an offset in a topic that the group has read before is read from its beginning. Where retention has removed the records at a position, the partition is read on from the oldest one that is left. To start at the end of the log, use a `consumer_group` that was never used. |
 | `enable_auto_commit` | `false` | Must be `false`; `true` is refused. Offsets are committed only after verification. |
 | `security_protocol` | - | Kafka `security.protocol`. Unset is librdkafka's `plaintext`. Unset, `plaintext` or `sasl_plaintext` with a bootstrap server that is not a loopback address is warned about on every start and by `vtopctl validate` (#732). |
 | `sasl_mechanism` | - | Kafka `sasl.mechanism`. GSSAPI needs a build with `--features kafka-gssapi`. |
@@ -346,7 +346,7 @@ archived when the disk is back. If a bucket has never had the file, the engine
 looks for the newest objects the ledger has in it, or in the other buckets if
 it has none there:
 
-- one of them is there: an archive from a release before v0.13.0, or a new
+- one of them is there: an archive from a release before v0.12.15, or a new
   bucket in it. It gets the file;
 - the ledger has no object at all: a new archive. The directory and the file
   are created;
@@ -368,7 +368,7 @@ archive.
   ledger has no committed object;
 - a mount point into which an earlier release archived: it holds objects of the
   ledger, so it is taken for the archive, and stays so. Mount the disk before
-  the first start of v0.13.0, and move such objects away from the bare mount
+  the first start of v0.12.15, and move such objects away from the bare mount
   point first;
 - a disk mounted below the bucket's directory, such as at
   `<local_path>/<bucket>/<prefix>`: the file is then on the disk above it;

@@ -519,8 +519,9 @@ pub struct InProcessFollower {
     /// Whether the log can be written.
     log_health: LogHealth,
     state: Mutex<FollowerState>,
-    /// The offset of a cut that failed and left the range closed, or
-    /// [`NO_CUT_OWED`]: see [`Self::finish_owed_cut`].
+    /// The offset of a cut that is not finished, or [`NO_CUT_OWED`]: one that
+    /// failed and left the range closed, or that of a group whose commit
+    /// failed. See [`Self::finish_owed_cut`].
     owed_cut: AtomicU64,
     online: AtomicBool,
     /// When set, appends land with [`Durability::Buffered`] and are not
@@ -544,6 +545,9 @@ pub struct InProcessFollower {
     /// caught up with (#640): the fast path that keeps a follower in steady
     /// state from taking the journal lock on every append.
     lineage_following: AtomicBool,
+    /// Whether no fence has come since the journal was attached: see
+    /// [`Self::ready_to_append`].
+    unfenced: AtomicBool,
     /// Runs between reading the high-water mark and installing a dispute
     /// from it, so a unit test can land a concurrent mark exactly there.
     #[cfg(test)]
@@ -686,6 +690,7 @@ impl InProcessFollower {
             kept_dispute: Mutex::new(None),
             last_mark: Mutex::new(None),
             lineage_following: AtomicBool::new(false),
+            unfenced: AtomicBool::new(false),
             #[cfg(test)]
             before_dispute_install: Mutex::new(None),
             #[cfg(test)]
@@ -749,12 +754,21 @@ impl InProcessFollower {
         if self.finish_owed_cut(&meta).is_err() {
             return false;
         }
-        self.adopt_fencing_epoch_locked(epoch)
+        self.adopt_fencing_epoch_locked(epoch, false)
     }
 
     /// [`Self::adopt_fencing_epoch`]'s body, for callers already inside the
     /// meta-locked critical section.
-    fn adopt_fencing_epoch_locked(&self, epoch: u64) -> bool {
+    ///
+    /// `files_the_held_one`: a replica that started at `epoch`, which it then
+    /// has from its configuration, does not advance to it, and its history may
+    /// still end before it. That is filed only where the caller knows that this
+    /// epoch's leader names it too. A follower that names an epoch its leader
+    /// does not disagrees with every other replica from then on, below its
+    /// tail, and counts in no election: the leader is of an older release, which
+    /// files no epoch that it starts at, and once it is upgraded it files the
+    /// epoch at a later offset.
+    fn adopt_fencing_epoch_locked(&self, epoch: u64, files_the_held_one: bool) -> bool {
         // Durable before the epoch is visible, for the same reason as on a
         // leader: `fetch_max` is what admits appends under the new epoch, so
         // recording after it can name a start above the first record that
@@ -769,7 +783,9 @@ impl InProcessFollower {
         // becomes visible, so an older leader stays fenced, and nothing is
         // appended under it until the journal has it. Every poll of the
         // lease watcher comes through here, so an idle replica retries too.
-        let advances = epoch > self.held_fencing_epoch.load(Ordering::SeqCst);
+        let held = self.held_fencing_epoch.load(Ordering::SeqCst);
+        let advances = epoch > held
+            || (files_the_held_one && epoch == held && self.history_ends_before(epoch));
         if advances || self.fencing_epoch_history_broken.write_pending() {
             let log = self.log_view();
             let mut guard = self
@@ -801,6 +817,31 @@ impl InProcessFollower {
             }
         }
         self.held_fencing_epoch.fetch_max(epoch, Ordering::SeqCst) < epoch
+    }
+
+    /// Whether a usable history names no epoch as new as `epoch`.
+    fn history_ends_before(&self, epoch: u64) -> bool {
+        let guard = self
+            .fencing_epoch_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !self.fencing_epoch_history_broken.is_broken()
+            && guard
+                .as_ref()
+                .is_some_and(|journal| journal.ends_before(epoch))
+    }
+
+    /// [`Self::history_ready`] for records that land under the held epoch.
+    ///
+    /// On a plane that sends no fence (plaintext) nothing says whether the
+    /// leader's history names an epoch that comes from the configuration. It is
+    /// filed at the tail then, before the first record. After a fence this does
+    /// nothing: the fence brought the leader's history.
+    fn ready_to_append(&self) -> Result<(), (ErrorCode, String)> {
+        if self.unfenced.swap(false, Ordering::SeqCst) {
+            self.adopt_fencing_epoch_locked(self.held_fencing_epoch(), true);
+        }
+        self.history_ready()
     }
 
     /// Where this replica's log stands, and whether a dispute it keeps still
@@ -1118,7 +1159,9 @@ impl InProcessFollower {
     ///
     /// Seeds the held epoch only when both the vector and the log are empty;
     /// see [`crate::LocalBroker::set_fencing_epoch_journal`] for why a replica
-    /// that already holds records must report "unknown" instead. Also completes
+    /// that already holds records must report "unknown" instead. An epoch that
+    /// was raised in the configuration is not filed here, as a leader files it,
+    /// but by its leader's fence ([`Self::adopt_fencing_epoch_locked`]). Also completes
     /// a truncation interrupted by a crash. What a full disk refuses here is
     /// owed, not fatal: the node starts and takes nothing until it is written
     /// (#727).
@@ -1148,7 +1191,9 @@ impl InProcessFollower {
             &self.replica_name(),
             log,
             (next_offset == 0 && epoch > 0).then_some(epoch),
+            None,
         );
+        self.unfenced.store(true, Ordering::SeqCst);
         // The next append finds out whether there is more to file.
         self.lineage_following.store(true, Ordering::SeqCst);
         {
@@ -1489,6 +1534,15 @@ impl InProcessFollower {
     /// See [`crate::LocalBroker::truncate_to`] for the acknowledged-records
     /// bound and why the log is truncated before the vector.
     pub fn truncate_to(&self, offset: u64) -> BrokerResult<vtop_log::TruncateOutcome> {
+        self.cut_to(offset).map(|(outcome, _)| outcome)
+    }
+
+    /// [`Self::truncate_to`], with why the record of a kept dispute whose records
+    /// it cut could not be cleared, if so. The dispute is then still held.
+    fn cut_to(
+        &self,
+        offset: u64,
+    ) -> BrokerResult<(vtop_log::TruncateOutcome, Option<BrokerError>)> {
         let high_watermark = self.cluster_committed.get();
         if offset < high_watermark {
             return Err(BrokerError::TruncationBelowAcknowledged {
@@ -1504,6 +1558,7 @@ impl InProcessFollower {
             ));
         }
 
+        let mut unretired = None;
         let outcome = {
             let mut state = self
                 .state
@@ -1536,6 +1591,7 @@ impl InProcessFollower {
                          dispute (#635): {problem}",
                         self.node_id
                     );
+                    unretired = Some(problem);
                 }
             }
             outcome
@@ -1548,12 +1604,16 @@ impl InProcessFollower {
         if let Some(journal) = guard.as_mut() {
             // With the held epoch's leader lineage (#640), the cut is filed
             // by the leader's entries, not by the held epoch at the cut.
+            // It files the held epoch again only where the history had it: a
+            // leader of an older release may not name it.
             let held = self.held_fencing_epoch.load(Ordering::SeqCst);
+            let named = !journal.ends_before(held);
             let repaired = journal.truncate_to(offset).and_then(|_| {
                 match journal.follow_leader_lineage(held, offset)? {
-                    crate::fencing_epochs::LineageFollow::NotHeld => {
+                    crate::fencing_epochs::LineageFollow::NotHeld if named => {
                         journal.record_held_epoch_at(held, offset)
                     }
+                    crate::fencing_epochs::LineageFollow::NotHeld => Ok(()),
                     crate::fencing_epochs::LineageFollow::Following { complete } => {
                         self.lineage_following.store(!complete, Ordering::SeqCst);
                         Ok(())
@@ -1569,14 +1629,14 @@ impl InProcessFollower {
                     "truncating the history with the log",
                     &error,
                     Some(crate::fencing_epochs::Owed {
-                        adopt: (held > 0).then_some(held),
+                        adopt: (named && held > 0).then_some(held),
                         ..crate::fencing_epochs::Owed::at(offset)
                     }),
                 );
             }
         }
         drop(guard);
-        Ok(outcome)
+        Ok((outcome, unretired))
     }
 
     /// Finish a cut that failed on a disk that did not answer and left the
@@ -1619,21 +1679,38 @@ impl InProcessFollower {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
         };
         let before = kept();
-        let outcome = self.truncate_to(offset)?;
-        match (before, kept()) {
-            (Some(settled), None) => self.take_waiting_leader_lineage_locked(settled.epoch),
+        let (outcome, unretired) = self.cut_to(offset)?;
+        if let Some(problem) = unretired {
             // The records are gone and the disk still names the dispute, so the
             // history still waits. The next append or mark retires it first.
-            (_, Some(held)) if held.from >= offset => {
-                return Err(BrokerError::KeptDispute(format!(
-                    "the log is cut at offset {offset}, and the dispute that epoch {} kept from \
-                     offset {} could not be cleared",
-                    held.epoch, held.from
-                )));
-            }
-            _ => {}
+            return Err(BrokerError::KeptDispute(format!(
+                "the log is cut at offset {offset}, and the dispute that a fence kept above it \
+                 could not be cleared: {problem}"
+            )));
+        }
+        if let (Some(settled), None) = (before, kept()) {
+            self.take_waiting_leader_lineage_locked(settled.epoch);
         }
         Ok(outcome)
+    }
+
+    /// Give up what a group left in the log when its commit failed. The group
+    /// was answered with an error and no fetch goes past the committed offset,
+    /// so nobody counts on these records, and the leader sends them again.
+    ///
+    /// Left there, they stranded this replica until its process restarted: the
+    /// log cannot commit them after a failed write, and every later append was
+    /// refused as "ahead but not durable". A disk that still fails leaves the
+    /// cut owed, and the next request tries it again before anything else.
+    fn give_up_uncommitted(
+        &self,
+        meta: &MutexGuard<'_, MetaLeaseState>,
+        state: MutexGuard<'_, FollowerState>,
+    ) {
+        self.owed_cut
+            .store(state.segment.committed_offset(), Ordering::SeqCst);
+        drop(state);
+        let _ = self.finish_owed_cut(meta);
     }
 
     /// [`Self::finish_owed_cut`] for a caller without the meta lock.
@@ -1703,8 +1780,8 @@ impl InProcessFollower {
         if reaches <= dispute.from {
             return Ok(());
         }
-        match self.truncate_to(dispute.from) {
-            Ok(outcome) => {
+        match self.cut_to(dispute.from) {
+            Ok((outcome, unretired)) => {
                 eprintln!(
                     "replica {}: discarded {} record(s) from offset {} that the epoch {epoch} \
                      fence kept in dispute; that epoch's leader is appending over them, so \
@@ -1712,25 +1789,11 @@ impl InProcessFollower {
                      never acknowledged (#611)",
                     self.node_id, outcome.records_removed, dispute.from
                 );
-                // `truncate_to` retires it; a dispute still held here is one
-                // whose durable clear failed. Acking over it now would leave
-                // a record a restart restores over the leader's own records.
-                let still_held = {
-                    let _state = self
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *self
-                        .kept_dispute
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        == Some(dispute)
-                };
-                if still_held {
-                    return Err(Self::unretired(
-                        dispute,
-                        &BrokerError::KeptDispute("the durable clear failed".to_owned()),
-                    ));
+                // The cut retires it, unless its durable clear failed. Acking
+                // over it now would leave a record a restart restores over the
+                // leader's own records.
+                if let Some(problem) = unretired {
+                    return Err(Self::unretired(dispute, &problem));
                 }
                 // Every record from the dispute's start on now comes from
                 // this epoch's leader, so the history its fence carried is
@@ -2199,7 +2262,7 @@ impl InProcessFollower {
     pub fn fence_locally(&self, epoch: u64) -> Result<u64, (ErrorCode, String)> {
         let meta = self.meta_fencing_epoch.lock();
         self.finish_owed_cut(&meta)?;
-        self.adopt_fencing_epoch_locked(epoch);
+        self.adopt_fencing_epoch_locked(epoch, true);
         // RE-READ AFTER ADOPTING, and DECISIVE for the whole critical
         // section (review, twice): adoption everywhere else now takes the
         // meta lock this fence already holds, so between this read and the
@@ -2453,7 +2516,11 @@ impl InProcessFollower {
         // sees an empty vector, compares as Unknown, and truncates nothing —
         // on this fence and every later one, and in the `epoch_starts` this
         // fence returns to the caller.
-        self.adopt_fencing_epoch_locked(epoch);
+        self.adopt_fencing_epoch_locked(
+            epoch,
+            crate::fencing_epochs::ends_with(leader_epoch_starts, epoch),
+        );
+        self.unfenced.store(false, Ordering::SeqCst);
         // Refused, retryably, while the journal owes a write (#727): the
         // caller fences again, with its history, and by then the disk may
         // have room. Asked again after each step below that writes it. An
@@ -3165,7 +3232,7 @@ impl InProcessFollower {
         self.settle_kept_dispute(request.fencing_epoch, batch_end)?;
         self.discard_conflicting_tail(std::slice::from_ref(request))?;
         // Asked again: either may have cut the log and its history.
-        self.history_ready()?;
+        self.ready_to_append()?;
         let mut state = self
             .state
             .lock()
@@ -3400,7 +3467,7 @@ impl InProcessFollower {
         if first.range == self.range
             && check_follower_fencing(&meta, self.held_fencing_epoch(), first.fencing_epoch).is_ok()
         {
-            self.history_ready()?;
+            self.ready_to_append()?;
         }
         let mut state = self
             .state
@@ -3530,9 +3597,11 @@ impl InProcessFollower {
                         drop(state);
                         self.follow_leader_lineage_after_append(requests[0].fencing_epoch, tail);
                     }
-                    Err(problem) => self
-                        .log_health
-                        .append_failed(&self.replica_name(), &problem),
+                    Err(problem) => {
+                        self.log_health
+                            .append_failed(&self.replica_name(), &problem);
+                        self.give_up_uncommitted(&meta, state);
+                    }
                 }
             }
             return Err(refusal);
@@ -3577,6 +3646,7 @@ impl InProcessFollower {
             Err(problem) => {
                 self.log_health
                     .append_failed(&self.replica_name(), &problem);
+                self.give_up_uncommitted(&meta, state);
                 Err((ErrorCode::Storage, problem.to_string()))
             }
         }

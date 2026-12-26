@@ -40,8 +40,8 @@ entrypoint or the chart prints. Build and library-loading errors are on
 | Signal | Meaning |
 |---|---|
 | `vtop_verification_failures_total` rising | Stored copies fail verification, so nothing commits and the data stays in the source. Check the object store and the batch's WARN lines. |
-| `batch failed` with `stored manifest download failed: get_object ... (version ...)` and `http 403`, or `vtopctl scrub` reports every batch as `unreadable` with `manifest version ... could not be read` | The bucket has versioning, and the engine's identity may not read an object by version. Grant `s3:GetObjectVersion`, before the next restart ([why, and policies to copy](../SECURITY_MODEL.md#a-policy-without-s3getobjectversion)). |
-| The log says `could not be checked: the store refused the request` (`object_key_fallback`), and nothing else fails | The identity has no `s3:ListBucket`, so S3 answers 403 for a key that holds nothing. Batches are archived, and a replay stores a second copy. Grant it on the bucket itself, not on its keys ([policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy)). |
+| `batch failed` with `http 403` and either `stored manifest download failed: get_object ... (version ...)` or, with `upload.object_lock`, `the retention of ... (version ...) could not be read`; or `vtopctl scrub` reports every batch as `unreadable` with `manifest version ... could not be read` | The bucket has versioning, and the engine's identity may not read an object by version. Grant `s3:GetObjectVersion`, before the next restart ([why, and policies to copy](../SECURITY_MODEL.md#a-policy-without-s3getobjectversion)). |
+| The log says `could not be checked: the store refused the request` (`object_key_fallback`) | If batches also end with `process cycle error` and `head_object ... (http 403)`, `s3:GetObject` is missing, and the advice in the line does not help. If nothing else fails, the identity has no `s3:ListBucket`, so S3 answers 403 for a key that holds nothing. Batches are archived, and a replay stores a second copy. Grant it on the bucket itself, not on its keys ([policies to copy](../SECURITY_MODEL.md#s3-policies-to-copy)). |
 | The log says `source commits keep failing or do not answer` | The batches are archived and verified, but the source does not take the commit. Kafka: the group coordinator is gone, or the principal may not commit for the group. They stay `VERIFIED` and are tried again after each pass. While they fail, a pass waits for one or two of them, about 45 s each, and then reads on. |
 | `vtop_source_read_errors_total` rising, or `process-once` prints `source(s) could not be read` | A source cannot be read. The WARN line `source read failed; skipping this cycle` names it and the reason. It is tried again on every pass, and the line repeats once a minute. If the line names a directory, the engine cannot list it: let the engine's user read it, or narrow the pattern. [VtopSourceReadErrors](runbooks.md#vtopsourcereaderrors) fires when it lasts 15 minutes. |
 | The log says `source pattern matches no file` or `source pattern no longer matches any file`, or `vtop_source_patterns_empty` is above zero | Nothing is archived for that pattern, and no read fails. The line names the directory: check that it is mounted and spelled right. The engine reads the files when they appear ([runbook](runbooks.md#vtopsourcepatternempty)). |
@@ -310,7 +310,7 @@ There are two ways. They set `auto_offset_reset` differently, so do not mix them
 |---|---|---|
 | Use it for | holes that `audit-coverage` names, one or many, in any number of partitions | one stretch of one partition, as the clock query names it, or when you need few duplicates and accept that it was not tested on this fault |
 | The second engine | starts at the lowest hole of each partition and reads on to the end | starts at the hole and is stopped just after it |
-| `auto_offset_reset` | `earliest`: every partition gets an offset first, so it only matters if retention removes one, and `latest` would then jump to the end | `latest`: a partition that gets no offset by mistake is not read from its start by a release before v0.13.0 |
+| `auto_offset_reset` | `earliest`: every partition gets an offset first, so it only matters if retention removes one, and `latest` would then jump to the end in releases before v0.13.0 | `latest`: a partition that gets no offset by mistake is not read from its start by a release before v0.13.0 |
 | Duplicates | everything from the lowest hole to the end of the partition | what is read after the hole until the engine is stopped |
 | Tested on | 13 runs in which v0.12.10's Kafka source had left holes | one hole of 120 offsets that was made by hand, not on this fault |
 
@@ -476,7 +476,7 @@ epoch.
 **It prints `expires_at_ms=never`.** This is an *administrative lease*: an
 operator's program gave the range to this node, with no end. `vtopctl`
 has no command for that. The node does not lead again by itself, and no other
-replica may take over. This holds up to v0.12.14 and on `main`. It was read in
+replica may take over. This holds up to v0.12.15 and on `main`. It was read in
 the code, not run.
 
 - **Cause.** The restarted node reports its promotion a second time, metadata

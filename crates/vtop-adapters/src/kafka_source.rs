@@ -8,6 +8,7 @@ use crate::base::{
     AdapterReadReport, DiscoveredSource, ReadResult, SourceAdapter, SourceReadOutcome,
     SourceRetentionLoss,
 };
+use crate::stepped_over::Counted;
 use crate::warn_limit::WarnLimiter;
 use async_trait::async_trait;
 use rdkafka::config::ClientConfig;
@@ -83,6 +84,9 @@ const CUT_CHECK_BUDGET: Duration = Duration::from_secs(WATERMARK_TIMEOUT_SECONDS
 /// How often the retention check runs. Retention moves on the scale of hours;
 /// a minute is free and keeps a broker round trip off the per-pass path.
 const RETENTION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The same when the group coordinator did not say where the group stands.
+const RETENTION_CHECK_RETRY: Duration = Duration::from_secs(10);
 
 /// Where a rewind to `start_offset` should actually land.
 ///
@@ -216,26 +220,21 @@ fn retention_gap(desired_offset: Option<i64>, low_watermark: i64) -> Option<u64>
 /// The periodic check re-observes a gap for as long as the cursor stays
 /// behind the low watermark, and a counter fed the full gap on every
 /// observation would double-count the same lost records once a minute —
-/// `reported_through` is the watermark loss has already been counted to, so
-/// only the watermark's advance beyond it (and beyond the cursor) is new.
+/// `counted` holds the offsets that were counted already, so only the others
+/// are new.
 ///
 /// The warn line deliberately still reports the FULL current gap: an
 /// operator deciding where to resume needs the whole distance, while a
 /// monotonic counter needs each record counted exactly once. Two questions,
 /// two numbers.
-fn newly_lost(
-    desired_offset: Option<i64>,
-    low_watermark: i64,
-    reported_through: Option<i64>,
-) -> u64 {
+fn newly_lost(desired_offset: Option<i64>, low_watermark: i64, counted: Option<&Counted>) -> u64 {
     // No gap at all (caught up, sentinel offset, or no cursor) counts
     // nothing, whatever was reported before.
-    if retention_gap(desired_offset, low_watermark).is_none() {
+    let (Some(desired), Some(gap)) = (desired_offset, retention_gap(desired_offset, low_watermark))
+    else {
         return 0;
-    }
-    let desired = desired_offset.expect("retention_gap returned Some only with a desired offset");
-    let counted_from = reported_through.unwrap_or(desired).max(desired);
-    low_watermark.saturating_sub(counted_from).max(0) as u64
+    };
+    counted.map_or(gap, |counted| counted.missing(desired, low_watermark))
 }
 
 /// Build the rdkafka [`ClientConfig`]. Auto-commit is forced to `false`
@@ -252,7 +251,16 @@ pub fn build_client_config(cfg: &KafkaSourceConfig) -> Result<ClientConfig, Vtop
     cc.set("group.id", &cfg.consumer_group);
     // The engine NEVER uses Kafka auto-commit.
     cc.set("enable.auto.commit", "false");
-    cc.set("auto.offset.reset", &cfg.auto_offset_reset);
+    // What the client does when an offset it was given is not in the log. Under
+    // `latest` the engine finds each partition's start itself (`start_unplaced`),
+    // so that is only a position retention has passed: at the end of the log
+    // the client would skip every record that is still there.
+    let reset = if resets_to_latest(&cfg.auto_offset_reset) {
+        "earliest"
+    } else {
+        cfg.auto_offset_reset.as_str()
+    };
+    cc.set("auto.offset.reset", reset);
 
     if let Some(sp) = &cfg.security_protocol {
         cc.set("security.protocol", sp);
@@ -628,8 +636,8 @@ struct PartitionLiveness {
     /// say, nothing is recorded and the next check asks again (a check's own
     /// high watermark is not a start: it would give up every record written
     /// between the assign and that check). A stall re-assigns such a
-    /// partition at this offset, never at `Offset::Stored`, which would
-    /// resolve to the NEW end and skip what piled up.
+    /// partition at this offset, never at `Offset::Stored`, which the client
+    /// resolves to the beginning of the log if the group has nothing.
     end_baseline: HashMap<(String, i32), i64>,
     /// Wall-clock time (ms since the epoch) of the last assign(), for finding
     /// where a partition assigned at the end of the log started.
@@ -976,6 +984,20 @@ fn list_offsets_within(
         }
     }
     answers
+}
+
+/// Where the client stands in each assigned partition: past the last offset it
+/// has handled, a marker of a transaction included. No call to a broker.
+fn positions(consumer: &BaseConsumer) -> HashMap<(String, i32), i64> {
+    let Ok(at) = consumer.position() else {
+        return HashMap::new();
+    };
+    let elements = at.elements();
+    let known = elements.iter().filter_map(|of| match of.offset() {
+        Offset::Offset(at) => Some(((of.topic().to_owned(), of.partition()), at)),
+        _ => None,
+    });
+    known.collect()
 }
 
 /// The offset at `at` for each of `partitions`, or why it is not known. One
@@ -1650,14 +1672,37 @@ pub struct KafkaSource {
     /// When retention was last checked (#361). Bounds a broker round trip on
     /// a read path to something retention's own timescale makes free.
     last_retention_check: Option<std::time::Instant>,
-    /// Low watermark per (topic, partition) up to which retention loss has
-    /// already been COUNTED (#361). Never cleared on re-assignment — it
+    /// When the look is repeated if the group coordinator does not answer. It
+    /// doubles, up to [`RETENTION_CHECK_INTERVAL`]: the wait for a coordinator
+    /// that hangs takes its time from reading.
+    position_retry: Duration,
+    /// The offsets per (topic, partition) that have already been COUNTED as
+    /// lost to retention (#361). Never cleared on re-assignment — it
     /// tracks a broker-side fact, not assignment state, and clearing it
     /// would re-count the same lost records after every rebalance — but
     /// pruned with the live topic set (`prune_partition_cache`): the
     /// bookmark lives exactly as long as the broker-side subject it
     /// describes.
-    reported_lost_through: HashMap<(String, i32), i64>,
+    counted_lost: HashMap<(String, i32), Counted>,
+    /// Offsets a read stepped over, until it is known whether retention
+    /// removed what was there.
+    stepped_over: crate::stepped_over::SteppedOver,
+    /// Where a partition was begun, if its first record came further on. What
+    /// was at that offset is not known: a record, or the marker of a
+    /// transaction behind the last one that was archived.
+    begun_over: HashMap<(String, i32), i64>,
+    /// Where the client stands when it has passed the end of a transaction
+    /// since the last record: the marker there takes an offset, and is never
+    /// handed over. By what `delivered` was then, so that it does not outlive
+    /// a seek.
+    past_markers: HashMap<(String, i32), (i64, i64)>,
+    /// The group's offset of the partitions assigned at `Offset::Stored`,
+    /// where the client begins them: they have no other position until the
+    /// first record. `delivered` counts from then on. `None`: the group has no
+    /// offset there. No entry: the coordinator has not said.
+    stored_at: HashMap<(String, i32), Option<i64>>,
+    /// The partitions a record of which has come since the start.
+    seen: HashSet<(String, i32)>,
     /// Retention loss observed but not yet delivered, per topic (#361). The
     /// bookmark above dedupes OBSERVATION; this accumulator guarantees
     /// DELIVERY: the count reaches the engine only on a pass that returns
@@ -1727,8 +1772,9 @@ pub struct KafkaSource {
     /// delivered and hold no position of their own, with the wall-clock time
     /// (ms since the epoch) of the assign that first put them there. Any later
     /// assign of one must pin it where it started, found from this time, or
-    /// `Offset::Stored` resolves at the NEW end and skips what arrived since
-    /// (#675 follow-up, `pin_latest_starts`). Kept per partition, not as the
+    /// `Offset::Stored` resolves at the beginning of the log, if the group has
+    /// nothing: `latest` is not left to the client, which would take the NEW
+    /// end and skip what arrived since (#675 follow-up, `pin_latest_starts`). Kept per partition, not as the
     /// last assign's time, because a partition whose pin is deferred misses
     /// the assigns in between.
     stored_since: HashMap<(String, i32), i64>,
@@ -1843,7 +1889,13 @@ impl KafkaSource {
             assigned: Vec::new(),
             delivered: HashMap::new(),
             last_retention_check: None,
-            reported_lost_through: HashMap::new(),
+            position_retry: RETENTION_CHECK_RETRY,
+            counted_lost: HashMap::new(),
+            stepped_over: Default::default(),
+            begun_over: HashMap::new(),
+            past_markers: HashMap::new(),
+            stored_at: HashMap::new(),
+            seen: HashSet::new(),
             pending_lost: BTreeMap::new(),
             said_not_kept: HashMap::new(),
             paused: Vec::new(),
@@ -1922,77 +1974,98 @@ impl KafkaSource {
         }
         self.last_retention_check = Some(std::time::Instant::now());
 
+        // The in-memory cursor is what this process would read next; the group
+        // commit is what a fresh one would. Whichever exists is the position
+        // retention can have moved past. ONE call for every partition that has
+        // no cursor, rather than one per partition.
+        let mut next: HashMap<(String, i32), i64> = HashMap::new();
+        let mut unread = Vec::new();
+        for key in &self.assigned {
+            match self.next_to_read(key) {
+                Some(at) => {
+                    next.insert(key.clone(), at);
+                }
+                None => unread.push(key.clone()),
+            }
+        }
+        let answers = match unread.is_empty() {
+            true => HashMap::new(),
+            false => self.group_committed_answers(&unread).unwrap_or_default(),
+        };
+        let no_position = unread.iter().filter(|key| !answers.contains_key(*key));
+        let no_position = no_position.count();
+        for (key, at) in answers {
+            self.stored_at.insert(key.clone(), at);
+            if let Some(at) = at {
+                next.insert(key, at);
+            }
+        }
         let Some(consumer) = self.consumer.as_ref() else {
             return;
         };
-        // ONE call for every partition, rather than one per partition: the
-        // group's committed offsets are what a restart would resume from.
-        let committed = consumer
-            .committed(std::time::Duration::from_secs(WATERMARK_TIMEOUT_SECONDS))
-            .ok();
-
-        let mut newly_reported: Vec<((String, i32), i64)> = Vec::new();
+        // Each leader is asked once for all of its partitions, and one that
+        // does not answer holds the pass up for its share of the time only.
+        let assigned = self.assigned.clone();
+        let mut lows = list_offsets_by_leader(consumer, &assigned, Offset::Beginning, |_| None);
+        let answered: Vec<((String, i32), i64)> = assigned
+            .iter()
+            .filter_map(|key| Some((key.clone(), *lows.get(key)?.as_ref().ok()?)))
+            .collect();
+        let there: Vec<(String, i32)> = answered.iter().map(|(key, _)| key.clone()).collect();
+        let highs = list_offsets_by_leader(consumer, &there, Offset::End, |_| None);
         let mut end_fell: Vec<((String, i32), i64, i64, i64)> = Vec::new();
-        for (topic, partition) in &self.assigned {
-            // The in-memory cursor is what this process would read next; the
-            // group commit is what a fresh one would. Whichever exists is the
-            // position retention can have moved past.
-            let next_offset = self
-                .delivered
-                .get(&(topic.clone(), *partition))
-                .copied()
-                .or_else(|| {
-                    committed
-                        .as_ref()
-                        .and_then(|tpl| tpl.find_partition(topic, *partition))
-                        .and_then(|elem| match elem.offset() {
-                            Offset::Offset(at) => Some(at),
-                            _ => None,
-                        })
-                });
-            let Ok((low_watermark, high_watermark)) = consumer.fetch_watermarks(
-                topic,
-                *partition,
-                std::time::Duration::from_secs(WATERMARK_TIMEOUT_SECONDS),
-            ) else {
-                continue;
-            };
-            if let Some(position) = end_below_position(next_offset, high_watermark) {
-                end_fell.push((
-                    (topic.clone(), *partition),
-                    position,
-                    low_watermark,
-                    high_watermark,
-                ));
-            }
-            if let Some(lost) = retention_gap(next_offset, low_watermark) {
-                let key = (topic.clone(), *partition);
-                let newly = newly_lost(
-                    next_offset,
-                    low_watermark,
-                    self.reported_lost_through.get(&key).copied(),
-                );
-                if newly > 0 {
-                    *self.pending_lost.entry(topic.clone()).or_insert(0) += newly;
+        for (key, low) in &answered {
+            let low = *low;
+            let position = next.get(key).copied();
+            if let Some(Ok(high)) = highs.get(key) {
+                if let Some(position) = end_below_position(position, *high) {
+                    end_fell.push((key.clone(), position, low, *high));
                 }
-                newly_reported.push((key, low_watermark));
+            }
+            if let Some(position) = position {
+                self.note_lost(key, position, low);
+            }
+        }
+        let now = Instant::now();
+        let not_known = assigned.len() - answered.len();
+        if no_position > 0 {
+            // Asked again soon: once a record has come, the gap below it is
+            // not seen any more.
+            let sooner = RETENTION_CHECK_INTERVAL - self.position_retry;
+            self.last_retention_check = now.checked_sub(sooner);
+            self.position_retry = (self.position_retry * 2).min(RETENTION_CHECK_INTERVAL);
+            if let Some(suppressed) = self.warnings.allow("retention-position", now) {
                 tracing::warn!(
-                    topic = %topic,
-                    partition = *partition,
-                    resuming_from = next_offset.unwrap_or_default(),
-                    oldest_available = low_watermark,
-                    records_lost = lost,
-                    "retention removed records this source had not read: the commit rule \
-                     covers records the engine read, and these were never read, never \
-                     manifested and never verified. Size retention above worst-case lag \
-                     and monitor consumer lag independently (#361)"
+                    partitions = no_position,
+                    suppressed,
+                    "it is not known whether retention has removed unread records of some kafka \
+                     partitions, because the group coordinator did not say where the group stands. \
+                     It is asked again. Check the coordinator if this repeats"
+                );
+            }
+        } else {
+            self.position_retry = RETENTION_CHECK_RETRY;
+        }
+        if not_known > 0 {
+            if let Some(suppressed) = self.warnings.allow("retention-look", now) {
+                let mut silent = assigned
+                    .iter()
+                    .filter_map(|key| Some((key, lows.remove(key)?.err()?)));
+                let (first, why) = silent.next().unzip();
+                tracing::warn!(
+                    partitions = not_known,
+                    ?first,
+                    why,
+                    suppressed,
+                    "it is not known whether retention has removed unread records of some kafka \
+                     partitions, because their leaders did not answer. They are asked again in a \
+                     minute. Check the broker named in why if this repeats"
                 );
             }
         }
         // #675 follow-up: an end offset below the position this process holds
         // cannot happen in a live log. Reported, not acted on: see
         // `end_below_position`.
-        let now = Instant::now();
         for ((topic, partition), position, low_watermark, high_watermark) in end_fell {
             count_partition_event("recreated_or_truncated");
             self.partitions.suspects.insert(topic.clone());
@@ -2004,30 +2077,205 @@ impl KafkaSource {
                     position,
                     high_watermark,
                     low_watermark,
-                    auto_offset_reset = %self.cfg.auto_offset_reset,
                     suppressed,
                     "kafka partition's end offset fell below this consumer's position: the topic \
                      was deleted and recreated, or its log was truncated (unclean leader \
                      election). The engine asks for the topic's id now. If it changed, the \
                      next line says so and the new topic is read from its beginning: nothing \
                      to do. If no such line follows, the broker answers the next fetch out of \
-                     range and auto.offset.reset applies (earliest: the log from its start; \
-                     latest: its end, skipping what it holds). If the topic was recreated and \
+                     range, and the log is read from its start. If the topic was recreated and \
                      the broker gives no topic ids, records of the new topic can be missing \
                      from the archive and a restart does not read them: see \
                      VtopKafkaTopicRecreated in the runbooks (#675)"
                 );
             }
         }
-        // Recorded with max(), never overwritten downward: a broker answer
-        // whose watermark went backwards (leader change, absurd input) must
-        // not re-open loss that was already counted once.
-        for (key, low_watermark) in newly_reported {
-            let entry = self
-                .reported_lost_through
-                .entry(key)
-                .or_insert(low_watermark);
-            *entry = (*entry).max(low_watermark);
+    }
+
+    /// Where this process has read `key` to: past the last record, and past a
+    /// marker of a transaction behind it.
+    fn read_to(&self, key: &(String, i32)) -> Option<i64> {
+        let read = self.delivered.contains_key(key);
+        self.next_to_read(key).filter(|_| read)
+    }
+
+    /// The same, and where the group stands for a partition that is assigned
+    /// there and has not delivered yet.
+    fn next_to_read(&self, key: &(String, i32)) -> Option<i64> {
+        let at = self.position_of_record(key)?;
+        let past = self.past_markers.get(key).filter(|past| past.0 == at);
+        Some(past.map_or(at, |past| past.1.max(at)))
+    }
+
+    /// [`Self::next_to_read`], without the markers behind it.
+    fn position_of_record(&self, key: &(String, i32)) -> Option<i64> {
+        let delivered = self.delivered.get(key);
+        let stored_at = || self.stored_at.get(key).copied().flatten();
+        delivered.copied().or_else(stored_at)
+    }
+
+    /// Count and say what retention removed between `position`, the next
+    /// offset to read, and `low`, the oldest one there was then.
+    fn note_lost(&mut self, key: &(String, i32), position: i64, low: i64) {
+        let Some(lost) = retention_gap(Some(position), low) else {
+            return;
+        };
+        let newly = newly_lost(Some(position), low, self.counted_lost.get(key));
+        if newly == 0 {
+            return;
+        }
+        // The ledger and the group end at the last record. What is at the next
+        // offset is known only to the process that read past it.
+        let unknown = !self.seen.contains(key) || self.begun_over.get(key) == Some(&position);
+        let maybe_a_marker = lost == 1 && unknown;
+        if !maybe_a_marker {
+            *self.pending_lost.entry(key.0.clone()).or_insert(0) += newly;
+        }
+        // Never taken back: a broker answer whose watermark went backwards
+        // (leader change, absurd input) must not re-open loss that was already
+        // counted once.
+        self.count_as_lost(key, position, low);
+        if maybe_a_marker {
+            tracing::warn!(
+                topic = %key.0,
+                partition = key.1,
+                offset = position,
+                "retention removed one offset that this source had not read since its start. If \
+                 the topic is written with transactions, it was the marker at the end of one, and \
+                 nothing is lost. Otherwise one record is. It is not counted (#361)"
+            );
+            return;
+        }
+        tracing::warn!(
+            topic = %key.0,
+            partition = key.1,
+            resuming_from = position,
+            oldest_available = low,
+            records_lost = lost,
+            "retention removed records this source had not read: the commit rule \
+             covers records the engine read, and these were never read, never \
+             manifested and never verified. Size retention above worst-case lag \
+             and monitor consumer lag independently (#361)"
+        );
+    }
+
+    fn count_as_lost(&mut self, key: &(String, i32), from: i64, to: i64) {
+        self.counted_lost
+            .entry(key.clone())
+            .or_default()
+            .add(from, to);
+    }
+
+    /// Count what retention had removed of a step from `from` to `to`, now
+    /// that the log starts at `low`.
+    fn settle_step(&mut self, key: &(String, i32), low: i64, (from, to): (i64, i64)) {
+        // The client goes on where the log starts, so a step that retention
+        // made ends there. A log that starts further on has moved since, and
+        // may have held one offset more then: the marker of a transaction.
+        if low > to && to - from == 1 {
+            if newly_lost(Some(from), to, self.counted_lost.get(key)) > 0 {
+                self.count_as_lost(key, from, to);
+                // A segment of small transactions has many of them.
+                let subject = format!("step:{}:{}", key.0, key.1);
+                let Some(suppressed) = self.warnings.allow(&subject, Instant::now()) else {
+                    return;
+                };
+                tracing::warn!(
+                    topic = %key.0,
+                    partition = key.1,
+                    offset = from,
+                    oldest_available = low,
+                    suppressed,
+                    "a read stepped over one offset, and retention has removed that part of the \
+                     log since. If the topic is written with transactions, it can be the marker \
+                     at the end of one, and nothing is lost. Otherwise it can be one record that \
+                     was lost. It is not counted (#361)"
+                );
+            }
+            return;
+        }
+        // What came at `to` was in the log, whatever has gone since.
+        self.note_lost(key, from, low.min(to));
+    }
+
+    /// Ask where the logs start that a read stepped over offsets of, and count
+    /// what retention had removed there. The look once a minute cannot see
+    /// that any more: the position is past it.
+    fn settle_steps(&mut self) {
+        let now = Instant::now();
+        let due = self.stepped_over.due(now);
+        let Some(consumer) = self.consumer.as_ref().filter(|_| !due.is_empty()) else {
+            return;
+        };
+        let lows = list_offsets_within(consumer, &due, Offset::Beginning, LEADER_SHARE);
+        // One leader that hangs fails the question for all.
+        let lows = if lows.is_empty() && due.len() > 1 {
+            let each = list_offsets_by_leader(consumer, &due, Offset::Beginning, |_| None);
+            let known = each
+                .into_iter()
+                .filter_map(|(key, at)| Some((key, at.ok()?)));
+            known.collect()
+        } else {
+            lows
+        };
+        let now = Instant::now();
+        let not_known = due.len() - lows.len();
+        if not_known > 0 {
+            if let Some(suppressed) = self.warnings.allow("retention-step", now) {
+                tracing::warn!(
+                    partitions = not_known,
+                    first = ?due.iter().find(|key| !lows.contains_key(*key)),
+                    suppressed,
+                    "a read stepped over offsets of some kafka partitions, and their leaders did \
+                     not say where the log starts, so it is not known whether retention had \
+                     removed records there. They are asked again. A stop of the engine before \
+                     they answer leaves the loss uncounted"
+                );
+            }
+        }
+        for settled in self.stepped_over.answered(&due, &lows, now) {
+            for &step in &settled.steps {
+                self.settle_step(&settled.key, settled.start, step);
+            }
+            self.say_steps_not_kept(&settled);
+        }
+    }
+
+    fn say_steps_not_kept(&mut self, settled: &crate::stepped_over::Settled) {
+        if settled.not_kept == 0 {
+            return;
+        }
+        let (topic, partition) = &settled.key;
+        let subject = format!("steps:{topic}:{partition}");
+        if let Some(suppressed) = self.warnings.allow(&subject, Instant::now()) {
+            tracing::warn!(
+                topic = %topic,
+                partition,
+                oldest_available = settled.start,
+                steps = settled.not_kept,
+                suppressed,
+                "reads stepped over offsets of this kafka partition more often than is kept, and \
+                 retention has removed that part of the log. The shortest steps were not looked \
+                 at. If records were lost there, they are not counted (#361)"
+            );
+        }
+    }
+
+    /// `first` is the first offset a pass got of `key`. Notes what it stepped
+    /// over since the one before.
+    fn note_first(&mut self, key: &(String, i32), first: i64) {
+        let Some(expected) = self.next_to_read(key).filter(|&at| at < first) else {
+            return;
+        };
+        self.note_begun_over(key, expected);
+        self.stepped_over.note(key, expected, first);
+    }
+
+    /// The process has read no record of `key` yet, so it cannot tell what was
+    /// at `at`. Kept, since the leader can answer after the first record.
+    fn note_begun_over(&mut self, key: &(String, i32), at: i64) {
+        if !self.seen.contains(key) {
+            self.begun_over.insert(key.clone(), at);
         }
     }
 
@@ -2079,6 +2327,7 @@ impl KafkaSource {
                     start: u64::try_from(start).unwrap_or_default(),
                     end: u64::try_from(end + 1).unwrap_or_default(),
                     reason: "the partition's log no longer holds the range (retention or compaction moved past it)",
+                    gone: true,
                 });
             }
             if cuts.is_empty() {
@@ -2537,7 +2786,12 @@ impl KafkaSource {
         self.group_at_first_rewind.retain(|key, _| other(key));
         self.group_at.retain(|key, _| other(key));
         self.delivered.retain(|key, _| other(key));
-        self.reported_lost_through.retain(|key, _| other(key));
+        self.counted_lost.retain(|key, _| other(key));
+        self.stepped_over.retain(other);
+        self.begun_over.retain(|key, _| other(key));
+        self.past_markers.retain(|key, _| other(key));
+        self.stored_at.retain(|key, _| other(key));
+        self.seen.retain(other);
         self.stored_since.retain(|key, _| other(key));
         self.pin_deferred.retain(|key, _| other(key));
         self.has_commit.retain(|key| other(key));
@@ -2559,6 +2813,7 @@ impl KafkaSource {
                     reason:
                         "the topic was deleted and recreated, or its log was cut short, and the \
                              range went with it",
+                    gone: true,
                 });
             }
         }
@@ -3319,7 +3574,7 @@ impl KafkaSource {
             let Some(&high) = highs.get(key) else {
                 continue;
             };
-            let delivered = self.delivered.get(key).copied();
+            let delivered = self.read_to(key);
             if delivered.is_none() && !answers.contains_key(key) {
                 // Where Stored resolved is unknown this time: no measure, no
                 // baseline, no pin. Asked again at the next check.
@@ -3340,8 +3595,8 @@ impl KafkaSource {
                 continue;
             };
             // Measured from the end-of-log baseline: re-assign at THAT offset.
-            // At Offset::Stored, latest would resolve to the new end and skip
-            // every record that piled up during the stall (review of #644).
+            // At Offset::Stored it would be read from the beginning of the log
+            // if the group has nothing (review of #644).
             // Pinned like a rewind's landing; never over a position this
             // process already holds, and never from the broker's group offset
             // (#614: the clamp must not come from the broker). Only reached
@@ -3425,8 +3680,8 @@ impl KafkaSource {
     /// Restart the fetchers of `stalled` partitions ALONE (review of #644):
     /// unassign them and assign them again at their own position. A whole
     /// re-assign would restart every fetcher, and resolve every partition
-    /// still at `Offset::Stored` again - for `latest`, at the NEW end of the
-    /// log, skipping whatever arrived since its first assign. Should the
+    /// still at `Offset::Stored` again - for `latest`, not where its first
+    /// assign put it. Should the
     /// consumer refuse the incremental calls, the whole assignment is renewed
     /// on the next pass instead, once every partition waiting at the end of
     /// the log is pinned where it started (`pin_latest_starts`, #675); when
@@ -3481,9 +3736,8 @@ impl KafkaSource {
             }
             // A whole re-assign resolves every partition still at
             // `Offset::Stored` again, so those that started at the end of the
-            // log are pinned first (#675). Without a pin it would skip what
-            // arrived since their first assign, and nothing would recover it:
-            // their new start is the new end.
+            // log are pinned first (#675). Without a pin they would be read
+            // from the beginning of the log.
             Err(e) => {
                 let assigned = self.assigned.clone();
                 if self.pin_latest_starts(&assigned).is_empty() {
@@ -3511,8 +3765,8 @@ impl KafkaSource {
     /// back, and no record has arrived since. Every position this process
     /// holds survives in its cursors. A partition still waiting on
     /// `Offset::Stored` under `latest`, with nothing committed, is first
-    /// pinned where it started, so the new consumer does not resolve it at
-    /// the new end of the log (review of #644). When that start cannot be
+    /// pinned where it started, so the new consumer does not resolve it
+    /// elsewhere (review of #644). When that start cannot be
     /// established - the group or the broker does not answer - the rebuild
     /// waits for a later check and the consumer is kept: a failed lookup is
     /// not permission to discard the assignment. Returns whether it rebuilt.
@@ -3521,8 +3775,8 @@ impl KafkaSource {
         if !self.pin_latest_starts(&assigned).is_empty() {
             tracing::warn!(
                 "kafka consumer rebuild deferred: where a partition assigned at the end of the \
-                 log started could not be established, and a new consumer would skip what \
-                 arrived since; asked again at the next check (#623)"
+                 log started could not be established, and a new consumer would read its log \
+                 from the start; asked again at the next check (#623)"
             );
             return false;
         }
@@ -3537,8 +3791,8 @@ impl KafkaSource {
     /// consumer): pin each of `candidates` that is still waiting on
     /// `Offset::Stored` under `latest` - assigned there before, nothing
     /// delivered, no position of its own - where it started. Assigned at
-    /// `Offset::Stored` again, it would resolve at the NEW end of the log and
-    /// skip what arrived since its first assign (review of #644; #675).
+    /// `Offset::Stored` again, it would not resolve there, but at the
+    /// beginning of the log (review of #644; #675).
     ///
     /// Only `candidates` are pinned: a partition leaving the assignment (its
     /// topic deleted, say) needs no start, and asking the broker about it
@@ -4326,8 +4580,17 @@ impl KafkaSource {
         // every routine leader change. `pending_lost` is deliberately NOT pruned — loss a
         // check already observed is owed to the counter even if its topic
         // died.
-        self.reported_lost_through
+        self.counted_lost
             .retain(|(topic, _), _| live.contains(topic.as_str()));
+        self.stepped_over
+            .retain(|(topic, _)| live.contains(topic.as_str()));
+        self.begun_over
+            .retain(|(topic, _), _| live.contains(topic.as_str()));
+        self.past_markers
+            .retain(|(topic, _), _| live.contains(topic.as_str()));
+        self.stored_at
+            .retain(|(topic, _), _| live.contains(topic.as_str()));
+        self.seen.retain(|(topic, _)| live.contains(topic.as_str()));
     }
 
     /// Partition ids for `topic`, served from cache when fresh.
@@ -5248,8 +5511,7 @@ impl SourceAdapter for KafkaSource {
 
         // A whole re-assign assigns every partition still at `Offset::Stored`
         // again; under `latest`, one assigned there before that has not
-        // delivered would resolve at the NEW end and skip what arrived since,
-        // and nothing would recover it: its new start is the new end (#675
+        // delivered would resolve at the beginning of the log (#675
         // follow-up). Pin those first. A partition whose start cannot be
         // established is left out of the assignment, never assigned at
         // `Offset::Stored`, and asked again shortly; every other partition is
@@ -5270,7 +5532,7 @@ impl SourceAdapter for KafkaSource {
                         "kafka partition still waiting at the end of the log is left out of \
                          the assignment: where it started could not be established (the group \
                          coordinator or the partition's leader did not answer for it), and \
-                         assigning it without that would skip what arrived since. Asked again \
+                         assigning it without that would read its log from the start. Asked again \
                          after retry_secs; nothing is skipped, and every other partition is \
                          read. Check the partition's leader and the group coordinator if this \
                          repeats (#675)"
@@ -5405,6 +5667,14 @@ impl SourceAdapter for KafkaSource {
             }
             self.assigned = assignment_set;
             self.delivered.clear();
+            // Where the client begins these is asked before the first poll:
+            // after it, a gap below the first record is not seen any more.
+            let stored = desired.iter().any(|(topic, p, off)| {
+                matches!(off, Offset::Stored) && !self.stored_at.contains_key(&(topic.clone(), *p))
+            });
+            if stored {
+                self.last_retention_check = None;
+            }
             // Seed delivered with the offsets just assigned, so idle
             // partitions (which deliver nothing) are not seek-reset on every
             // subsequent pass — that would re-create the fetcher-restart cost
@@ -5487,6 +5757,11 @@ impl SourceAdapter for KafkaSource {
             }
         }
         let mut paused = vec![false; sources.len()];
+        let stood_at = positions(consumer);
+        let mut steps: Vec<((usize, i32), i64, i64)> = Vec::new();
+        // Partitions with a record that was not taken in. The client is past
+        // it, and it is no marker.
+        let mut refused: HashSet<(String, i32)> = HashSet::new();
         // Delivery positions touched THIS pass, keyed by index (no per-message
         // allocation); merged into self.delivered after the loop.
         let mut delivered_local: HashMap<(usize, i32), i64> = HashMap::new();
@@ -5539,6 +5814,7 @@ impl SourceAdapter for KafkaSource {
                             payload.len()
                         )));
                         acc.fail_topic(idx);
+                        refused.insert((msg.topic().to_owned(), msg.partition()));
                         must_reassign = true;
                         poll_source_failed = true;
                     } else {
@@ -5546,7 +5822,11 @@ impl SourceAdapter for KafkaSource {
                         // so a concrete cursor can detect divergence. A
                         // rejected record also invalidates sticky assignment
                         // for Offset::Stored partitions below.
-                        delivered_local.insert((idx, msg.partition()), msg.offset() + 1);
+                        let at = (idx, msg.partition());
+                        let expected = delivered_local.insert(at, msg.offset() + 1);
+                        if let Some(expected) = expected.filter(|next| *next < msg.offset()) {
+                            steps.push((at, expected, msg.offset()));
+                        }
                         first_delivered
                             .entry((idx, msg.partition()))
                             .or_insert(msg.offset());
@@ -5667,6 +5947,33 @@ impl SourceAdapter for KafkaSource {
         }
         let total_records = acc.total_records;
 
+        // Against where each partition stood before this pass.
+        for ((idx, p), from, to) in steps {
+            let key = (sources[idx].source_name.clone(), p);
+            self.stepped_over.note(&key, from, to);
+        }
+        // Last, so that it is kept: the step in front of a pass is the one that
+        // retention makes.
+        for (&(idx, p), &first) in &first_delivered {
+            self.note_first(&(sources[idx].source_name.clone(), p), first);
+        }
+        let begun = first_delivered.iter().filter_map(|(&(idx, p), &first)| {
+            let key = (sources[idx].source_name.clone(), p);
+            let known = self.delivered.contains_key(&key) || self.stored_at.contains_key(&key);
+            (!known).then_some((key, first))
+        });
+        for (key, first) in begun.collect::<Vec<_>>() {
+            tracing::warn!(
+                topic = %key.0,
+                partition = key.1,
+                first_record = first,
+                "it is not known whether retention had removed unread records of this kafka \
+                 partition: it was begun at the group's offset, and the group coordinator had not \
+                 said which that is. If the offset was below first_record, compare it with the \
+                 last archived one (`vtopctl audit-coverage`) (#361)"
+            );
+        }
+
         if must_reassign {
             self.assigned.clear();
         }
@@ -5677,8 +5984,8 @@ impl SourceAdapter for KafkaSource {
         // pass was rejected (its topic filled its budget first) or discarded
         // (an oversized record failed its topic) is pinned at the first one:
         // the forced re-assign would otherwise put it back at
-        // `Offset::Stored`, which under `latest` resolves past them (review of
-        // #675). Exact, with no broker call.
+        // `Offset::Stored`, which without an offset of the group is the start
+        // of the log (review of #675). Exact, with no broker call.
         let unkept: Vec<((String, i32), i64)> = first_delivered
             .iter()
             .filter(|(key, _)| !acc.parts.contains_key(*key))
@@ -5693,8 +6000,28 @@ impl SourceAdapter for KafkaSource {
         }
         for ((idx, p), next) in delivered_local {
             let key = (sources[idx].source_name.clone(), p);
+            self.seen.insert(key.clone());
             self.delivered.insert(key, next);
         }
+        // Without a record behind it, a step shows only in where the client
+        // stands. Only a position that moved in this pass counts: after a seek
+        // back the client can still name the one before.
+        let stands_at = self.consumer.as_ref().map(positions).unwrap_or_default();
+        for (key, at) in stands_at {
+            let moved = stood_at.get(&key).is_none_or(|before| at > *before);
+            let (Some(record), Some(next)) =
+                (self.position_of_record(&key), self.next_to_read(&key))
+            else {
+                continue;
+            };
+            if moved && at > next && !refused.contains(&key) {
+                // The marker itself, at the last offset, was there.
+                self.note_begun_over(&key, next);
+                self.stepped_over.note(&key, next, at - 1);
+                self.past_markers.insert(key, (record, at));
+            }
+        }
+        self.settle_steps();
         for (idx, was_paused) in paused.iter().enumerate() {
             if *was_paused {
                 for &p in &partitions_by_source[idx] {
@@ -5737,6 +6064,7 @@ impl SourceAdapter for KafkaSource {
                     start: u64::try_from(start).unwrap_or_default(),
                     end: u64::try_from(until + 1).unwrap_or_default(),
                     reason: "the partition's log no longer holds the range (retention or compaction moved past it)",
+                    gone: true,
                 });
             }
         }
@@ -6629,10 +6957,10 @@ mod tests {
 
     /// Review of #644: a rebuild drops the consumer, and every partition
     /// still at `Offset::Stored` resolves again on the new one - under
-    /// `latest`, at the NEW end. A partition that has not delivered must be
+    /// `latest`, not where it started. One that has not delivered must be
     /// pinned where it started first; when that cannot be established (here
     /// no broker answers), the rebuild waits for a later check instead of
-    /// discarding the assignment and skipping what arrived since.
+    /// discarding the assignment.
     #[test]
     fn a_rebuild_waits_while_a_latest_start_cannot_be_established() {
         let waiting = tp("t", 0);
@@ -6657,8 +6985,8 @@ mod tests {
     /// stalled partition, the fallback renews the whole assignment. Another
     /// partition still waiting at the end of the log (`latest`, nothing
     /// delivered) must be pinned where it started first; at `Offset::Stored`
-    /// it would resolve at the new end and skip what arrived since, the same
-    /// signature as the #675 CI failure (victim 10 of 10, quiet 0 of 3).
+    /// it would resolve elsewhere. When the client took the new end, it skipped
+    /// what arrived since: the #675 CI failure (victim 10 of 10, quiet 0 of 3).
     /// A consumer with no assignment refuses the incremental unassign.
     #[test]
     fn a_whole_reassign_after_a_refused_incremental_one_pins_a_latest_partition() {
@@ -9078,6 +9406,199 @@ mod tests {
         }
     }
 
+    /// Audit K5: a step is a loss up to where the log starts, and only once.
+    /// Steps that compaction makes are none.
+    #[test]
+    fn a_step_over_offsets_is_counted_only_below_the_start_of_the_log() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let key = tp("t", 0);
+        let ((), lines) = logged(|| {
+            src.note_lost(&key, 100, 40);
+            src.note_lost(&key, 10, 50);
+            src.note_lost(&key, 10, 50);
+        });
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert_eq!(src.pending_lost, BTreeMap::from([("t".to_owned(), 40)]));
+    }
+
+    /// Two steps in one pass are not settled in the order of their offsets, and
+    /// a leader that did not answer settles one after the look has counted what
+    /// came later.
+    #[test]
+    fn a_step_that_is_settled_late_is_counted_too() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let key = tp("t", 0);
+        src.seen.insert(key.clone());
+        for _ in 0..2 {
+            src.settle_step(&key, 80, (60, 80));
+            src.settle_step(&key, 80, (10, 50));
+        }
+        assert_eq!(src.pending_lost, BTreeMap::from([("t".to_owned(), 60)]));
+        src.note_lost(&key, 90, 100);
+        src.settle_step(&key, 100, (80, 85));
+        assert_eq!(src.pending_lost, BTreeMap::from([("t".to_owned(), 75)]));
+    }
+
+    /// The marker at 10 was there when the read passed it. Retention removed it
+    /// before the leader said where the log starts.
+    #[test]
+    fn a_marker_that_retention_removed_after_the_step_is_not_a_lost_record() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let key = tp("t", 0);
+        src.seen.insert(key.clone());
+        let ((), lines) = logged(|| {
+            src.settle_step(&key, 12, (10, 11));
+            src.settle_step(&key, 12, (10, 11));
+        });
+        one_line(&lines, "it can be the marker at the end of one");
+        assert!(src.pending_lost.is_empty());
+        // Where the log starts at the record that came, retention made the step.
+        src.settle_step(&key, 21, (20, 21));
+        assert_eq!(src.pending_lost, BTreeMap::from([("t".to_owned(), 1)]));
+        // More than one offset is never a marker alone.
+        src.settle_step(&key, 90, (30, 50));
+        assert_eq!(src.pending_lost, BTreeMap::from([("t".to_owned(), 21)]));
+    }
+
+    /// The ledger ends at the last record, so after a restart the marker
+    /// behind it looks like one record that retention took. Said, not counted.
+    /// Once the process has read the partition it knows what was there.
+    #[test]
+    fn one_offset_that_is_gone_at_a_start_is_said_and_not_counted() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let ((), lines) = logged(|| src.note_lost(&tp("t", 0), 10, 11));
+        one_line(&lines, "it was the marker at the end of one");
+        assert!(src.pending_lost.is_empty());
+        src.seen.insert(tp("t", 1));
+        let ((), lines) = logged(|| src.note_lost(&tp("t", 1), 10, 11));
+        one_line(&lines, "retention removed records this source had not read");
+        assert_eq!(src.pending_lost, BTreeMap::from([("t".to_owned(), 1)]));
+    }
+
+    /// A partition can be assigned after the look, or its leader not answer it.
+    /// The first record then came past the offset that was gone, and nothing
+    /// said so.
+    #[test]
+    fn one_offset_before_the_first_record_is_said_when_no_look_saw_it() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let key = tp("t", 0);
+        src.delivered.insert(key.clone(), 10);
+        src.note_first(&key, 11);
+        let due = src.stepped_over.due(Instant::now());
+        assert_eq!(due, std::slice::from_ref(&key));
+        // The record is taken in before the leader answers.
+        src.seen.insert(key.clone());
+        src.delivered.insert(key.clone(), 12);
+        let ((), lines) = logged(|| src.settle_step(&key, 11, (10, 11)));
+        one_line(&lines, "it was the marker at the end of one");
+        assert!(src.pending_lost.is_empty());
+        // From there on the process knows what it passed.
+        src.note_first(&key, 13);
+        src.settle_step(&key, 13, (12, 13));
+        assert_eq!(src.pending_lost, BTreeMap::from([("t".to_owned(), 1)]));
+    }
+
+    /// Retention takes a segment of small transactions that was just read.
+    #[test]
+    fn many_steps_of_one_offset_are_one_line() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let key = tp("t", 0);
+        let ((), lines) = logged(|| {
+            for at in 0..100 {
+                src.settle_step(&key, 1_000, (at * 2, at * 2 + 1));
+            }
+        });
+        one_line(&lines, "it can be the marker at the end of one");
+        assert!(src.pending_lost.is_empty());
+    }
+
+    #[test]
+    fn steps_that_were_not_looked_at_are_said() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let settled = |not_kept| crate::stepped_over::Settled {
+            key: tp("t", 0),
+            start: 50,
+            steps: Vec::new(),
+            not_kept,
+        };
+        let ((), lines) = logged(|| src.say_steps_not_kept(&settled(0)));
+        assert!(lines.is_empty(), "{lines:?}");
+        let ((), lines) = logged(|| src.say_steps_not_kept(&settled(7)));
+        let line = one_line(&lines, "The shortest steps were not looked at");
+        assert!(line.contains("steps=7"), "{line}");
+    }
+
+    /// Where retention has passed a position, the client goes on at the oldest
+    /// record that is left, under `latest` too.
+    #[test]
+    fn a_position_that_is_gone_is_never_read_on_from_the_end() {
+        for (policy, client) in [
+            ("earliest", "earliest"),
+            ("latest", "earliest"),
+            ("largest", "earliest"),
+            ("end", "earliest"),
+            ("error", "error"),
+        ] {
+            let mut c = cfg();
+            c.auto_offset_reset = policy.into();
+            let cc = build_client_config(&c).unwrap();
+            assert_eq!(cc.get("auto.offset.reset"), Some(client), "{policy}");
+        }
+    }
+
+    /// Audit K12: the marker at the end of a transaction takes an offset and is
+    /// never handed over. Past it, nothing is unread; after a seek back it is
+    /// not taken for read.
+    #[test]
+    fn a_partition_is_read_to_past_the_marker_of_a_transaction() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        let key = tp("t", 0);
+        assert_eq!(src.read_to(&key), None);
+        src.delivered.insert(key.clone(), 10);
+        assert_eq!(src.read_to(&key), Some(10));
+        src.past_markers.insert(key.clone(), (10, 11));
+        assert_eq!(src.read_to(&key), Some(11));
+        src.delivered.insert(key.clone(), 5);
+        assert_eq!(src.read_to(&key), Some(5));
+        // Assigned where the group stands, and nothing has come yet.
+        src.delivered.clear();
+        src.stored_at.insert(key.clone(), Some(10));
+        assert_eq!(
+            (src.read_to(&key), src.next_to_read(&key)),
+            (None, Some(11))
+        );
+    }
+
+    /// Audit K10: the look asked for each partition in turn, for 5 s each. With
+    /// a broker that hangs and 20 partitions on it, the next look was due when
+    /// one had ended.
+    #[test]
+    fn a_leader_that_hangs_does_not_hold_the_retention_look_up() {
+        let cluster = rdkafka::mocking::MockCluster::new(2).unwrap();
+        cluster.create_topic("t", 20, 1).unwrap();
+        for partition in 0..20 {
+            cluster.partition_leader("t", partition, Some(1)).unwrap();
+        }
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        src.consumer().unwrap();
+        for partition in 0..20 {
+            src.assigned.push(tp("t", partition));
+            src.delivered.insert(tp("t", partition), 0);
+        }
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(60))
+            .unwrap();
+        let started = Instant::now();
+        let ((), lines) = logged(|| src.report_retention_gaps());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(20), "the look took {took:?}");
+        let line = one_line(&lines, "it is not known whether retention has removed");
+        assert!(line.contains("partitions=20"), "{line}");
+        cluster.broker_round_trip_time(1, Duration::ZERO).unwrap();
+    }
+
     /// Retention overtaking a cursor is measured against the broker's low
     /// watermark, and only when there is a cursor to overtake (#361).
     ///
@@ -9129,6 +9650,12 @@ mod tests {
         }
     }
 
+    fn counted_to(end: i64) -> Counted {
+        let mut counted = Counted::default();
+        counted.add(0, end);
+        counted
+    }
+
     /// The counter is fed only what previous checks have not already counted
     /// (#361): the check re-observes a persisting gap once a minute, and a
     /// counter fed the full gap every time would multiply the same lost
@@ -9141,29 +9668,29 @@ mod tests {
             "the first observation counts the whole gap"
         );
         assert_eq!(
-            newly_lost(Some(100), 350, Some(350)),
+            newly_lost(Some(100), 350, Some(&counted_to(350))),
             0,
             "the second observation of the SAME gap counts nothing — this is \
              the double-count a naive counter would add once a minute"
         );
         assert_eq!(
-            newly_lost(Some(100), 500, Some(350)),
+            newly_lost(Some(100), 500, Some(&counted_to(350))),
             150,
             "when the watermark advances further, only the advance is new loss"
         );
         assert_eq!(
-            newly_lost(Some(400), 500, Some(350)),
+            newly_lost(Some(400), 500, Some(&counted_to(350))),
             100,
             "a cursor that advanced past the counted watermark and fell behind \
              again lost only what is behind the CURSOR, not the stale bookmark"
         );
         assert_eq!(
-            newly_lost(Some(350), 350, Some(300)),
+            newly_lost(Some(350), 350, Some(&counted_to(300))),
             0,
             "no current gap means nothing new, whatever was counted before"
         );
         assert_eq!(
-            newly_lost(None, 10_000, Some(5_000)),
+            newly_lost(None, 10_000, Some(&counted_to(5_000))),
             0,
             "no cursor still means nothing missed, bookmark or not"
         );
@@ -10221,20 +10748,20 @@ mod tests {
     #[test]
     fn a_dead_topics_loss_bookmark_is_dropped_so_a_recreated_topic_counts_its_own_loss() {
         let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
-        src.reported_lost_through.insert(("live".into(), 0), 350);
-        src.reported_lost_through.insert(("dead".into(), 0), 350);
+        src.counted_lost.insert(("live".into(), 0), counted_to(350));
+        src.counted_lost.insert(("dead".into(), 0), counted_to(350));
         src.pending_lost.insert("dead".into(), 9);
 
         src.prune_partition_cache(&["live".to_string()]);
 
         assert_eq!(
-            src.reported_lost_through.get(&("live".into(), 0)),
-            Some(&350),
+            src.counted_lost.get(&("live".into(), 0)),
+            Some(&counted_to(350)),
             "a live topic's bookmark must survive the prune, or every \
              discovery cycle would re-count its whole standing gap"
         );
         assert!(
-            !src.reported_lost_through.contains_key(&("dead".into(), 0)),
+            !src.counted_lost.contains_key(&("dead".into(), 0)),
             "a topic absent from live metadata can never report that gap \
              again — keeping its bookmark would score a recreated topic's \
              real loss zero until the new watermark passed the stale one"
@@ -10259,10 +10786,10 @@ mod tests {
         // the bookmark advanced, then the pass returned Err and the report —
         // the only vehicle to the engine — was dropped.
         *src.pending_lost.entry("t".into()).or_insert(0) += 250;
-        src.reported_lost_through.insert(("t".into(), 0), 350);
+        src.counted_lost.insert(("t".into(), 0), counted_to(350));
 
         assert_eq!(
-            newly_lost(Some(100), 350, Some(350)),
+            newly_lost(Some(100), 350, Some(&counted_to(350))),
             0,
             "the next check scores the unchanged gap zero — the bookmark \
              dedupes observation, so delivery cannot rely on re-observing"

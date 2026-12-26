@@ -469,12 +469,17 @@ under [The ledger is lost](operate/disaster-recovery.md#the-ledger-is-lost-with-
 2. Run `vtopctl replay` on the old ledger. It ends with `recovery complete: ...`. With
    `replay_required` or `still_pending` above 0, some ranges are not archived: start the
    engine again, and repeat from step 1. A range whose source is gone stays in the
-   count, and the log names it.
+   count, and the log names it. Two zeros are enough only if the log has no WARN
+   `recovery left open batches to another engine name`: those batches are open and not
+   counted. They are there after a change of `engine.name`. Wait until the
+   `lease_until` in the line has passed, and run it again.
 3. Run `vtopctl audit-coverage --check-storage` on the old ledger.
 4. Keep the old ledger, its prune digests and a config that names both. With that
    config the audit and the scrub go on covering the old batches.
 5. Set `engine.state_store` to the new ledger, and `engine.ledger_digest_dir` to an
-   empty directory. Run `vtopctl migrate` for PostgreSQL. Start the engine.
+   empty directory. For PostgreSQL, run `vtopctl migrate`, and if the engine has a
+   database role of its own, give it the [grants](POSTGRES_DEPLOYMENT.md#deployment-sequence).
+   Start the engine.
 
 **To go back**, stop the engine and set both keys back. It goes on where the old ledger
 ends, so what was archived in between is archived again, as after [restoring a
@@ -1447,11 +1452,17 @@ Short procedures now; expand into a full ops runbook before go-live.
   replay`. Recovery then retires it as `SUPERSEDED` if its source has committed past
   the range, or else hands the range back once more. This holds for `FAILED` rows
   too: the state does not take a batch out of the way.
-- **A batch that fails again and again:** its ERROR line `batch failed` says why.
-  Remove that cause. There is no way to skip a batch: nothing above its range is
-  committed for the same file, spool or Kafka partition, and the source has to keep
-  the range. If the source cannot give it back, the log says `it will not be re-read`
-  and `vtopctl audit-coverage` reports the range.
+- **A batch whose check got no answer:** if the store refuses or does not answer the
+  request that verifies the object or manifest, the batch does not become `FAILED`.
+  Its row stays `MANIFEST_UPLOADED`, without an error. The ERROR line is then
+  `process cycle error`, not `batch failed`. It has the first such error of a pass and
+  does not name the batch. The range is handed back and read again all the same, and
+  the next recovery settles the row.
+- **A batch that fails again and again:** its ERROR line says why, `batch failed` or
+  `process cycle error`. Remove that cause. There is no way to skip a batch: nothing
+  above its range is committed for the same file, spool or Kafka partition, and the
+  source has to keep the range. If the source cannot give it back, the log says `it
+  will not be re-read` and `vtopctl audit-coverage` reports the range.
 - **Another ledger backend:** a new ledger is empty, and files and spools are read
   again from byte 0. What it costs and the steps are in §6.4.
 - **Prune the PostgreSQL ledger:** run `vtopctl prune-ledger --older-than-days N`
@@ -1975,6 +1986,15 @@ Short procedures now; expand into a full ops runbook before go-live.
   vtopctl node reconfigure-range --data-dir <data_dir> \
     --max-segment-records <max_segment_records>
   ```
+- **A data node refuses to start: a file in `data_dir` could not be read.** The
+  error names the file and what the disk answered, for example `Input/output
+  error`. It does not say that the file is damaged, and no acknowledged record
+  was changed. A candidate reads these files at each change of role too, so it
+  can also stop with this error while it runs. Start the node again. If the same
+  file fails again, look at the disk; if the disk is bad, rebuild the replica on
+  another one from the range's leader as above. Do not delete the file: it may
+  say where acknowledged records end, which records an unfinished cut has still
+  to remove, or that the epoch history is broken.
 - **Reconcile state store vs object storage:** list `SOURCE_COMMITTED` rows and
   confirm each object+manifest exists; flag orphan objects (no row) and missing
   objects (row but no object) for remediation.

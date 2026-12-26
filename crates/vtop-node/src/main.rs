@@ -293,6 +293,9 @@ async fn run(cli: Cli) -> Result<i32, String> {
         Command::Meta { .. } | Command::Data { .. } | Command::Node { .. }
     ) {
         vtop_observe::audit::init_file_sink_from_env().map_err(|e| e.to_string())?;
+        // For the life of the process: a certificate that is near its end is
+        // said again every day (#727).
+        tokio::spawn(vtop_observe::certificates::remind_daily());
     }
     match cli.command {
         // The handler is installed only for the SERVER roles. A client

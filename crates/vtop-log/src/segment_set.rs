@@ -61,6 +61,10 @@ use uuid::Uuid;
 /// that cannot be honoured, so it falls through to discovery, which quarantines
 /// it by name and makes the caller refuse — which is the right outcome for a
 /// range nobody can prove the shape of.
+///
+/// One that cannot be READ is an error. The next read may succeed, so going on
+/// would open the range with its cut unfinished, and the open after that would
+/// finish it over records written and acknowledged since.
 fn finish_pending_truncation(env: &Env, directory: &Path) -> VtopLogResult<()> {
     let marker = directory.join(TRUNCATE_INTENT_FILE);
     if !env
@@ -70,12 +74,11 @@ fn finish_pending_truncation(env: &Env, directory: &Path) -> VtopLogResult<()> {
     {
         return Ok(());
     }
-    let decoded = env
+    let bytes = env
         .storage
         .read(&marker)
-        .map_err(|source| io_error(&marker, source))
-        .and_then(|bytes| TruncateIntent::decode(&bytes));
-    if let Ok(intent) = decoded {
+        .map_err(|source| io_error(&marker, source))?;
+    if let Ok(intent) = TruncateIntent::decode(&bytes) {
         // The write of the marker can have failed at this very sync. Without
         // it a power loss could keep the deletions and not the marker.
         env.storage
@@ -89,10 +92,10 @@ fn finish_pending_truncation(env: &Env, directory: &Path) -> VtopLogResult<()> {
 /// Finish a sealed-prefix retention that a crash interrupted (#290).
 ///
 /// Same contract as [`finish_pending_truncation`]: a decodable marker is
-/// completed, an undecodable one is deliberately left for discovery to
-/// quarantine by name — deleting segments on the strength of bytes that were
-/// not written whole by this code is exactly what the checksum exists to
-/// prevent.
+/// completed, one that cannot be read is an error, and an undecodable one is
+/// deliberately left for discovery to quarantine by name — deleting segments
+/// on the strength of bytes that were not written whole by this code is
+/// exactly what the checksum exists to prevent.
 fn finish_pending_retention(env: &Env, directory: &Path) -> VtopLogResult<()> {
     let marker = directory.join(RETENTION_INTENT_FILE);
     if !env
@@ -102,15 +105,31 @@ fn finish_pending_retention(env: &Env, directory: &Path) -> VtopLogResult<()> {
     {
         return Ok(());
     }
-    let decoded = env
+    let bytes = env
         .storage
         .read(&marker)
-        .map_err(|source| io_error(&marker, source))
-        .and_then(|bytes| RetentionIntent::decode(&bytes));
-    if let Ok(intent) = decoded {
+        .map_err(|source| io_error(&marker, source))?;
+    if let Ok(intent) = RetentionIntent::decode(&bytes) {
         finish_retention(env, directory, &intent)?;
     }
     Ok(())
+}
+
+/// The catalog of a range that is about to be opened, its markers finished.
+///
+/// One that discovery can decode was finished and removed before, unless the
+/// disk gave other bytes for it then. The range does not open beside it;
+/// another open reads it again.
+fn discover_to_open(env: &Env, directory: &Path) -> VtopLogResult<StartupCatalog> {
+    let catalog = StartupCatalog::discover_in(env, directory)?;
+    let unfinished = catalog.truncate_intent.as_ref();
+    match unfinished.or(catalog.retention_intent.as_ref()) {
+        None => Ok(catalog),
+        Some(marker) => Err(io_error(
+            marker,
+            std::io::Error::other("two reads of this file gave different bytes"),
+        )),
+    }
 }
 
 /// The deletion half of a retention: idempotent, so it serves both the live
@@ -738,7 +757,7 @@ impl SegmentSet {
         // the marker says exactly which prefix is doomed. Finish it before
         // discovery so the catalog sees the completed range (#290).
         finish_pending_retention(env, &directory)?;
-        let mut catalog = StartupCatalog::discover_in(env, &directory)?;
+        let mut catalog = discover_to_open(env, &directory)?;
         sweep_interrupted_writes(env, &directory, &catalog);
         // The roll-window repairs, to a fixed point: discarding a torn
         // successor can expose the orphan sidecar its roll wrote first, so
@@ -754,7 +773,7 @@ impl SegmentSet {
                 // boundary, or a discarded torn create — so re-read it: the
                 // refusal below must describe what is on disk NOW, and a
                 // healed tail must open normally.
-                catalog = StartupCatalog::discover_in(env, &directory)?;
+                catalog = discover_to_open(env, &directory)?;
             } else {
                 break;
             }
@@ -881,13 +900,13 @@ impl SegmentSet {
         // the marker says exactly which prefix is doomed. Finish it before
         // discovery so the catalog sees the completed range (#290).
         finish_pending_retention(env, &directory)?;
-        let catalog = StartupCatalog::discover_in(env, &directory)?;
+        let catalog = discover_to_open(env, &directory)?;
         sweep_interrupted_writes(env, &directory, &catalog);
         // Adoption is exactly the writer the roll-window sidecar is waiting
         // for, and `open_successor_in` rewrites that sidecar from the sealed
         // predecessor — so consuming the orphan here loses nothing.
         let catalog = if sweep_roll_window_sidecar(env, &directory, &catalog)? {
-            StartupCatalog::discover_in(env, &directory)?
+            discover_to_open(env, &directory)?
         } else {
             catalog
         };
@@ -1143,8 +1162,10 @@ impl SegmentSet {
     /// histories under one epoch.
     ///
     /// That is also why a tail holding records it has not committed is not
-    /// rebuilt at all: recovery would cut them. Production appends commit
-    /// every group, so that only arises under the fault harness's fsync hold.
+    /// rebuilt here: recovery would cut them, and the append that called this
+    /// would land below the offset its caller checked. A follower gets there
+    /// when the one commit of a whole group fails. It gives those records up
+    /// with [`Self::truncate_to`], which rebuilds such a tail.
     fn heal_tail(&mut self) -> VtopLogResult<()> {
         let Some(tail) = self.active.as_ref() else {
             // A cut across segments or a header rewrite failed, and so did
@@ -1176,12 +1197,18 @@ impl SegmentSet {
         if !tail.is_poisoned() && !tail.is_sealed() {
             return Ok(());
         }
-        let stranded = tail.is_sealed();
-        let base = self.base_offset();
         let next = tail.next_offset();
         if tail.committed_offset() != next {
             return Err(LogError::WriterPoisoned);
         }
+        self.rebuild_tail(next)
+    }
+
+    /// Reopen the range from disk so that it ends at `next`, the offset its
+    /// tail is committed through. On an error the range stays as it is.
+    fn rebuild_tail(&mut self, next: u64) -> VtopLogResult<()> {
+        let stranded = self.tail().is_sealed();
+        let base = self.base_offset();
         let mut rebuilt = match Self::open_in(&self.env, &self.directory) {
             Ok(Some(rebuilt)) => rebuilt,
             Ok(None) => {
@@ -1758,8 +1785,17 @@ impl SegmentSet {
     /// below the tail deletes whole segments and replaces the tail, which is
     /// only crash-safe under a durable intent marker; see
     /// [`Self::truncate_across_segments`] for the protocol.
+    ///
+    /// A tail whose commit failed holds records it never committed, and no
+    /// write rebuilds it (see [`Self::heal_tail`]). A cut at or below the
+    /// committed offset takes those records in any case, so it does.
     pub fn truncate_to(&mut self, offset: u64) -> VtopLogResult<crate::TruncateOutcome> {
-        self.heal_tail()?;
+        match self.active.as_ref() {
+            Some(tail) if tail.is_poisoned() && offset <= tail.committed_offset() => {
+                self.rebuild_tail(tail.committed_offset())?;
+            }
+            _ => self.heal_tail()?,
+        }
         if offset > self.next_offset() {
             return Err(LogError::TruncateBeyondTail {
                 requested: offset,
