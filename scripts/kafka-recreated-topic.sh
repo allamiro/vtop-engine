@@ -369,6 +369,12 @@ scenario() {
     cat "$ROOT/audit.txt"
     [ "$code" != 0 ] || fail "audit-coverage passes"
     grep -q 'hole \[0, 200)' "$ROOT/audit.txt" || fail "audit-coverage does not name the hole"
+    # `process-once` says it too, and no run changes it: a drain ends beside it.
+    "$VTOPCTL" process-once --source kafka --config "$ROOT/config.yaml" >"$ROOT/once.txt" 2>"$ROOT/once.log" || fail "process-once failed"
+    cat "$ROOT/once.txt"
+    grep -q 'no records available' "$ROOT/once.txt" || fail "process-once does not end a drain"
+    grep -q '^records of 1 Kafka topic(s) are probably missing from the archive: ' "$ROOT/once.txt" || fail "process-once does not name the topic"
+    grep -q 'Do not delete the topics' "$ROOT/once.txt" || fail "process-once does not say to keep the topic"
     say "passed"; return
   fi
 

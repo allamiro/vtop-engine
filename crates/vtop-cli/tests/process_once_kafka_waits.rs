@@ -68,10 +68,23 @@ partitioning: {{}}
 
 /// Records 0 to 9 of `orders` failed. They were read under `topic_id`.
 async fn failed_range(root: &Path, topic_id: Option<&str>) {
+    let (store, id) = open_range(root, "orders", topic_id).await;
+    store
+        .mark_failed(&id, "the store did not answer")
+        .await
+        .unwrap();
+}
+
+/// The ledger, with a batch of records 0 to 9 of `topic` that was just begun.
+async fn open_range(
+    root: &Path,
+    topic: &str,
+    topic_id: Option<&str>,
+) -> (vtop_state::SqliteStateStore, String) {
     let url = format!("sqlite://{}", root.join("state.db").display());
     let store = vtop_state::SqliteStateStore::connect(&url).await.unwrap();
     let marker = |end_offset| ProgressMarker::Kafka {
-        topic: "orders".into(),
+        topic: topic.into(),
         partition: 0,
         start_offset: 0,
         end_offset,
@@ -80,10 +93,10 @@ async fn failed_range(root: &Path, topic_id: Option<&str>) {
     };
     let now = chrono::Utc::now().to_rfc3339();
     let row = vtop_state::BatchRecord {
-        batch_id: "failed-0-9".into(),
+        batch_id: format!("{topic}-0-9"),
         tenant: "default".into(),
         source_type: SourceType::Kafka,
-        source_name: "orders".into(),
+        source_name: topic.into(),
         format: TelemetryFormat::Raw,
         state: BatchState::Batching,
         progress_start: marker(0),
@@ -105,10 +118,7 @@ async fn failed_range(root: &Path, topic_id: Option<&str>) {
         resume: None,
     };
     store.save_batch_state(&row).await.unwrap();
-    store
-        .mark_failed(&row.batch_id, "the store did not answer")
-        .await
-        .unwrap();
+    (store, row.batch_id)
 }
 
 /// One run: it exits 0, and what it wrote to stdout and to stderr.
@@ -211,4 +221,78 @@ async fn a_drain_with_no_partition_waiting_ends() {
     }
     assert!(said.contains("committed=true"), "{said}");
     assert!(said.contains(DRAINED), "{said}");
+}
+
+/// The ledger has a topic that the brokers do not list: it was deleted, or the
+/// engine may no longer describe it. Only the log said so. A topic that was
+/// deleted on purpose stays away, so the drain ends all the same.
+#[tokio::test]
+async fn a_topic_the_brokers_do_not_list_is_named_beside_the_line_that_ends_a_drain() {
+    let cluster = broker(0);
+    let dir = tempfile::tempdir().unwrap();
+    let (store, id) = open_range(dir.path(), "payments", None).await;
+    for state in [
+        BatchState::Sealed,
+        BatchState::Compressed,
+        BatchState::Checksummed,
+        BatchState::ObjectUploaded,
+        BatchState::ManifestUploaded,
+        BatchState::Verified,
+        BatchState::SourceCommitted,
+    ] {
+        let nothing = vtop_state::BatchPatch::default();
+        store
+            .update_batch_state(&id, state, &nothing)
+            .await
+            .unwrap();
+    }
+    let config = config(dir.path(), &cluster.bootstrap_servers());
+    const NOTE: &str = "the brokers do not list 1 Kafka topic(s)";
+
+    // `payments` is not one of the topics to read.
+    let (stdout, _) = process_once(&config, &[]);
+    assert!(stdout.starts_with(DRAINED), "{stdout}");
+    assert!(!stdout.contains(NOTE), "{stdout}");
+
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("^orders$", "^(orders|payments)$")).unwrap();
+    let (stdout, log) = process_once(&config, &[]);
+    assert!(stdout.starts_with(DRAINED), "{stdout}\n{log}");
+    assert!(stdout.contains(NOTE), "{stdout}\n{log}");
+    assert!(stdout.contains(": payments. If"), "{stdout}");
+    assert!(stdout.contains("what was not archived before that is lost"));
+    let (stdout, log) = process_once(&config, &["--json"]);
+    assert_eq!(stdout, "[]\n");
+    assert!(log.contains(NOTE), "{log}");
+
+    // Listed again, there is nothing to say.
+    cluster.create_topic("payments", 1, 1).unwrap();
+    let (stdout, _) = process_once(&config, &[]);
+    assert!(!stdout.contains("do not list"), "{stdout}");
+}
+
+/// A failed range is all that the ledger has of the topic, without a topic id,
+/// as from a broker before 2.8.
+#[tokio::test]
+async fn a_topic_with_only_a_failed_range_is_named_when_the_brokers_do_not_list_it() {
+    let cluster = broker(0);
+    let dir = tempfile::tempdir().unwrap();
+    let (store, id) = open_range(dir.path(), "payments", None).await;
+    store
+        .mark_failed(&id, "the store did not answer")
+        .await
+        .unwrap();
+    let config = config(dir.path(), &cluster.bootstrap_servers());
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("^orders$", "^(orders|payments)$")).unwrap();
+    // The second run finds the range as the first one left it.
+    for _ in 0..2 {
+        let (stdout, log) = process_once(&config, &[]);
+        assert!(stdout.starts_with(DRAINED), "{stdout}\n{log}");
+        let note = "the brokers do not list 1 Kafka topic(s)";
+        assert!(stdout.contains(note), "{stdout}\n{log}");
+        assert!(stdout.contains(": payments. If"), "{stdout}");
+        let line = "the ledger has ranges of kafka topic(s) that the brokers do not list: payments";
+        assert!(log.contains(line), "{log}");
+    }
 }

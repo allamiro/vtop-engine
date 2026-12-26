@@ -2,7 +2,8 @@
 //!
 //! A drain repeats the command until it prints `no records available`. It
 //! used to print that line whenever a pass produced no batch, also when files
-//! could not be read, so the drain ended with those files unarchived (#736).
+//! could not be read, so the drain ended with those files unarchived (#736). It
+//! did so too with open batches of another engine name.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -162,4 +163,77 @@ fn a_range_its_source_no_longer_has_is_named_and_is_not_nothing_left() {
             "the line the message names is in the log: {log}"
         );
     }
+}
+
+/// `engine.name` was changed after a crash, and the lease of the old name still
+/// runs. Its open batch is left alone, which only the log said. It is said until
+/// the lease has run out and a run has taken the batch over. A batch of another
+/// source type does not concern the run.
+#[tokio::test]
+async fn an_open_batch_of_another_engine_name_is_named_and_is_not_nothing_left() {
+    use vtop_core::state_machine::BatchState;
+    use vtop_core::types::SourceType;
+    use vtop_state::StateStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = tree(dir.path());
+    std::fs::remove_file(dir.path().join("src/b.log")).unwrap();
+    process_once(&config, &[]);
+    let (stdout, _) = process_once(&config, &[]);
+    assert!(stdout.starts_with(DRAINED), "SETUP: {stdout}");
+
+    let url = format!("sqlite://{}", dir.path().join("state.db").display());
+    let ledger = vtop_state::SqliteStateStore::connect(&url).await.unwrap();
+    let archived = ledger.list_batches().await.unwrap().remove(0);
+    let held = |batch_id: &str, source_type| vtop_state::BatchRecord {
+        batch_id: batch_id.into(),
+        source_type,
+        state: BatchState::Batching,
+        owner: Some("the-old-name".into()),
+        lease_expires_at: Some("2100-01-01T00:00:00Z".into()),
+        ..archived.clone()
+    };
+    let kafka = held("of-kafka", SourceType::Kafka);
+    ledger.save_batch_state(&kafka).await.unwrap();
+    let (stdout, _) = process_once(&config, &[]);
+    assert!(stdout.starts_with(DRAINED), "of another source: {stdout}");
+
+    let file = held("of-a-file", SourceType::File);
+    ledger.save_batch_state(&file).await.unwrap();
+    const NOTE: &str = "1 batch(es) that are not committed belong to another engine name";
+    let (stdout, log) = process_once(&config, &[]);
+    assert!(stdout.starts_with(NOTE), "{stdout}\n{log}");
+    assert!(
+        stdout.contains("the-old-name (until 2100-01-01T00:00:00"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(DRAINED), "{stdout}");
+    let (stdout, log) = process_once(&config, &["--json"]);
+    assert_eq!(stdout, "[]\n");
+    assert!(log.contains(NOTE), "{log}");
+    assert!(log.contains("\"batches_of_another_engine\":1"), "{log}");
+
+    // The lease has run out: a run takes the batch over, and the drain ends.
+    let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let ends = "UPDATE batches SET lease_expires_at = '2000-01-01T00:00:00.000000Z' \
+                WHERE batch_id = 'of-a-file'";
+    assert_eq!(
+        sqlx::query(ends)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    pool.close().await;
+    let mut said = String::new();
+    for _ in 0..5 {
+        let (stdout, _) = process_once(&config, &[]);
+        assert!(!stdout.contains("another engine name"), "{stdout}");
+        said.push_str(&stdout);
+        if stdout.starts_with(DRAINED) {
+            break;
+        }
+    }
+    assert!(said.contains(DRAINED), "{said}");
 }

@@ -43,8 +43,8 @@ pub(crate) struct Topics {
 }
 
 impl Topics {
-    /// Topics the ledger has committed ranges of. Call before the first
-    /// listing.
+    /// Topics the ledger has ranges of, committed or handed back to be read
+    /// again. Call before the first listing, which is held against them.
     pub(crate) fn in_the_ledger<'a>(&mut self, topics: impl Iterator<Item = &'a String>) {
         for topic in topics {
             self.states.entry(topic.clone()).or_default();
@@ -70,8 +70,8 @@ impl Topics {
         if !changes.gone_at_start.is_empty() {
             tracing::warn!(
                 topics = changes.gone_at_start.len(),
-                "the ledger has committed ranges of kafka topic(s) that the brokers do not list: \
-                 {}. They were deleted, or this engine's principal may no longer describe them. \
+                "the ledger has ranges of kafka topic(s) that the brokers do not list: {}. \
+                 They were deleted, or this engine's principal may no longer describe them. \
                  If they were deleted on purpose there is nothing to do, and \
                  topic_exclude_regex ends this line",
                 name(&changes.gone_at_start)
@@ -101,6 +101,13 @@ impl Topics {
             empty.set(i64::from(none));
         }
         changes.gone.len()
+    }
+
+    /// The topics that the last listing did not have, [`GRACE`] or not.
+    pub(crate) fn not_listed(&self) -> Vec<String> {
+        let missing = self.states.iter();
+        let missing = missing.filter(|(_, state)| state.missing_since.is_some());
+        missing.map(|(topic, _)| topic.clone()).collect()
     }
 
     fn take_in(&mut self, live: &HashSet<&str>, now: Instant) -> Changes {
@@ -190,6 +197,9 @@ mod tests {
         let later = now + GRACE * 2;
         let changes = topics.take_in(&HashSet::from(["here", "new"]), later);
         assert_eq!(changes, Changes::default(), "once");
+        assert_eq!(topics.not_listed(), ["old"], "still");
+        topics.take_in(&HashSet::from(["here", "old"]), later);
+        assert_eq!(topics.not_listed(), ["new"], "at once");
     }
 
     #[test]

@@ -2619,6 +2619,12 @@ impl KafkaSource {
         waiting.into_iter().map(name).collect()
     }
 
+    /// The topics this engine reads or has read that the brokers did not list
+    /// when they were last asked. Nothing is read of them, and no read fails.
+    pub fn topics_not_listed(&self) -> Vec<String> {
+        self.topics.not_listed()
+    }
+
     /// In how long a pass asks which partition gave an error. `None` if there is
     /// nothing to ask.
     pub fn next_search(&self) -> Option<Duration> {
@@ -6648,6 +6654,18 @@ impl SourceAdapter for KafkaSource {
         markers: &[ProgressMarker],
     ) -> Vec<Result<(), VtopError>> {
         self.learn_incarnations(markers);
+        // The ledger can have nothing committed of the topic. If the brokers do
+        // not list it, no read fails and nothing else says that the range waits.
+        let handed_back: Vec<&String> = markers
+            .iter()
+            .filter(|m| self.foreign_group(m).is_none())
+            .filter_map(|m| match m {
+                ProgressMarker::Kafka { topic, .. } => Some(topic),
+                _ => None,
+            })
+            .filter(|topic| self.topic_allowed(topic))
+            .collect();
+        self.topics.in_the_ledger(handed_back.into_iter());
         // A recreated topic's group offset can be the old log's (see
         // `topic_recreated`), and a rewind clamped to it would skip.
         let mut partitions: Vec<(String, i32)> = markers

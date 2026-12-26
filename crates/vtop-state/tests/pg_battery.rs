@@ -695,6 +695,12 @@ $fn$ LANGUAGE plpgsql;",
         .await
         .unwrap();
 
+    // ---- 2e. An open batch of a source type that a newer release added.
+    test_battery::seed_a_held_row(&store).await;
+    let later = test_battery::A_LATER_SOURCE_TYPE;
+    store.execute_raw(later).await.unwrap();
+    test_battery::a_held_row_of_a_later_source_type_is_counted(&store).await;
+
     // ---- 3. Defense in depth: the DB trigger rejects a bypass ----
     // Write straight to the table (skipping update_batch_state's guard) to force
     // the illegal commit-before-verify the trigger exists to catch.
