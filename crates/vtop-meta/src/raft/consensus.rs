@@ -1714,9 +1714,95 @@ fn audit_log_id(log_id: openraft::LogId<NodeId>) -> WireLogId {
     }
 }
 
+/// The most metadata members (voters and learners) `add-learner` grows the
+/// group to. A membership entry holds [`MAX_MEMBERSHIP_NODES`]; one more is an
+/// encode error inside the append, which stops the leader's Raft engine
+/// (review of #1014). Half of it, because requests that arrive together are
+/// each judged on the membership before any of them commits.
+///
+/// [`MAX_MEMBERSHIP_NODES`]: crate::storage::log::MAX_MEMBERSHIP_NODES
+const MAX_METADATA_MEMBERS: usize = crate::storage::log::MAX_MEMBERSHIP_NODES / 2;
+
+/// Why learner `node_id` is not added to a group of `members`, if it is not.
+/// A node that is already a member adds nothing, so it is never refused.
+fn learner_past_the_bound(
+    node_id: NodeId,
+    members: &std::collections::BTreeSet<NodeId>,
+) -> Option<String> {
+    (members.len() >= MAX_METADATA_MEMBERS && !members.contains(&node_id)).then(|| {
+        format!(
+            "add_learner was not started: the group has {} members and takes no new one from {} \
+             on. Membership is unchanged. Make room for node {node_id}: vtopctl meta \
+             change-membership drops a voter its list leaves out; make a learner a voter first",
+            members.len(),
+            MAX_METADATA_MEMBERS
+        )
+    })
+}
+
+/// Why the voters of a group of `members` are not changed to `voters` with the
+/// removed ones kept as learners, if they are not. A membership entry holds
+/// [`MAX_MEMBERSHIP_NODES`] learners. A change adds no member, so it may use all
+/// of that.
+///
+/// [`MAX_MEMBERSHIP_NODES`]: crate::storage::log::MAX_MEMBERSHIP_NODES
+fn learners_past_the_entry(
+    voters: &std::collections::BTreeSet<NodeId>,
+    members: &std::collections::BTreeSet<NodeId>,
+) -> Option<String> {
+    let most = crate::storage::log::MAX_MEMBERSHIP_NODES;
+    let learners = members.difference(voters).count();
+    (learners > most).then(|| {
+        format!(
+            "change_membership was not started: it would leave {learners} learners, and a \
+             membership entry holds {most}. Membership is unchanged. Without \
+             --retain-removed-as-learners the removed voters leave the group"
+        )
+    })
+}
+
 impl OpenraftConsensus {
+    /// Refuse what `judge` has a reason against, with the members of the group.
+    /// Only the leader judges: a follower redirects the request.
+    fn refuse_by_the_members(
+        &self,
+        judge: impl FnOnce(&std::collections::BTreeSet<NodeId>) -> Option<String>,
+    ) -> TransportResult<()> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Ok(());
+        }
+        let membership = metrics.membership_config.membership();
+        let members = membership
+            .voter_ids()
+            .chain(membership.learner_ids())
+            .collect();
+        match judge(&members) {
+            Some(why) => Err(TransportError::Refused(why)),
+            None => Ok(()),
+        }
+    }
+
+    /// Refuse a learner the membership entry may have no room for.
+    fn refuse_learner_past_the_bound(&self, node_id: NodeId) -> TransportResult<()> {
+        self.refuse_by_the_members(|members| learner_past_the_bound(node_id, members))
+    }
+
+    /// Refuse a change that keeps more learners than the membership entry holds.
+    fn refuse_learners_past_the_entry(
+        &self,
+        voters: &std::collections::BTreeSet<NodeId>,
+        retain_removed_as_learners: bool,
+    ) -> TransportResult<()> {
+        if !retain_removed_as_learners {
+            return Ok(());
+        }
+        self.refuse_by_the_members(|members| learners_past_the_entry(voters, members))
+    }
+
     /// Add a learner, and say which membership entry did it (#706).
     async fn add_learner_logged(&self, node_id: u64) -> TransportResult<ClusterChangeDone> {
+        self.refuse_learner_past_the_bound(node_id)?;
         // A membership change is a WRITE and redirects like any other. This
         // flattened to a protocol error until now, so `vtopctl meta add-learner`
         // against a follower failed outright while `propose` against the same
@@ -1742,6 +1828,7 @@ impl OpenraftConsensus {
         retain_removed_as_learners: bool,
     ) -> TransportResult<ClusterChangeDone> {
         let voters: std::collections::BTreeSet<u64> = voters.into_iter().collect();
+        self.refuse_learners_past_the_entry(&voters, retain_removed_as_learners)?;
         // Same as `add_learner`: a write, and a redirect is the answer a
         // follower owes the caller.
         let written = self
@@ -1805,6 +1892,54 @@ const MEMBERSHIP_PUBLISH_MS: u64 = 2_000;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of #1014: a membership entry that does not encode stops the
+    /// leader's Raft engine, so `add-learner` stops well below what the entry
+    /// holds, and re-adding a member is never refused for room.
+    #[test]
+    fn a_learner_past_the_member_bound_is_refused_and_a_known_one_is_not() {
+        let members = |count: u64| (1..=count).collect::<std::collections::BTreeSet<NodeId>>();
+        let bound = MAX_METADATA_MEMBERS as u64;
+        assert_eq!(learner_past_the_bound(9_999, &members(3)), None);
+        assert_eq!(learner_past_the_bound(9_999, &members(bound - 1)), None);
+        let why = learner_past_the_bound(9_999, &members(bound)).expect("refused at the bound");
+        assert!(why.contains("Membership is unchanged"), "{why}");
+        assert!(why.contains("node 9999"), "{why}");
+        assert_eq!(learner_past_the_bound(1, &members(bound)), None);
+        // With the largest numbers it reaches the operator whole.
+        let why = learner_past_the_bound(u64::MAX, &members(9_999)).expect("far too many");
+        assert!(why.len() <= crate::command::MAX_ERROR_DETAIL_BYTES, "{why}");
+
+        let entry = |learners: usize| crate::storage::log::MetaMembership {
+            voters: vec![MetaNodeId(1)],
+            learners: (0..learners as u64)
+                .map(|id| (MetaNodeId(id + 2), String::new()))
+                .collect(),
+            joint_outgoing: None,
+        };
+        assert!(entry(MAX_METADATA_MEMBERS).encode().is_ok());
+        assert!(
+            entry(crate::storage::log::MAX_MEMBERSHIP_NODES + 1)
+                .encode()
+                .is_err(),
+            "the entry has a bound this one must stay under"
+        );
+    }
+
+    /// Removed voters that are kept become learners, and the entry holds only so
+    /// many of them.
+    #[test]
+    fn a_change_that_keeps_more_learners_than_the_entry_holds_is_refused() {
+        let most = crate::storage::log::MAX_MEMBERSHIP_NODES as u64;
+        let ids = |count: u64| (1..=count).collect::<std::collections::BTreeSet<NodeId>>();
+        assert_eq!(learners_past_the_entry(&ids(1), &ids(3)), None);
+        assert_eq!(learners_past_the_entry(&ids(2), &ids(most + 2)), None);
+        let why = learners_past_the_entry(&ids(2), &ids(most + 3)).expect("one too many");
+        assert!(why.contains("1025 learners"), "{why}");
+        assert!(why.contains("Membership is unchanged"), "{why}");
+        let why = learners_past_the_entry(&ids(1), &ids(9_999)).expect("far too many");
+        assert!(why.len() <= crate::command::MAX_ERROR_DETAIL_BYTES, "{why}");
+    }
 
     fn forward_to(node: u64) -> openraft::error::ForwardToLeader<NodeId, openraft::EmptyNode> {
         openraft::error::ForwardToLeader {

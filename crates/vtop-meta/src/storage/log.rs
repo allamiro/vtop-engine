@@ -49,7 +49,7 @@ const ENTRY_KIND_BLANK: u8 = 3;
 /// Commands are small; membership lists are bounded. Half a mebibyte leaves
 /// generous headroom while keeping a hostile frame length harmless.
 const MAX_ENTRY_PAYLOAD_BYTES: usize = 512 * 1024;
-const MAX_MEMBERSHIP_NODES: usize = 1024;
+pub(crate) const MAX_MEMBERSHIP_NODES: usize = 1024;
 const MAX_LEARNER_ADDR_BYTES: usize = 256;
 
 /// Chunk rotation threshold in production.
