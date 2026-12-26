@@ -110,6 +110,7 @@ GET /readyz    readiness
 | `vtop_tls_handshakes_total{peer,tls_version,group}` | counter | Completed TLS handshakes, by what they negotiated. `peer` is `s3`, `kafka_probe` or `postgres_probe`. `tls_version` is `tls12`, `tls13` or `other`. `group` is the key-exchange group: `x25519mlkem768`, `secp256r1mlkem768` and `secp384r1mlkem1024` (hybrid post-quantum), `mlkem768` and `mlkem1024`, `x25519`, `secp256r1`, `secp384r1`, or `other`. The host, region and endpoint are never labels. **In this release no connection records into it yet**, so the family has no series. It is registered now so the name and labels are fixed before any client records into it. |
 | `vtop_tls_certificate_not_after_timestamp_seconds{plane,part}` | gauge | When the TLS certificate this process has loaded ends, in Unix seconds (#727). The engine reports only its metrics endpoint: `plane="metrics"`, with `part="cert"` (`VTOP_METRICS_TLS_CERT`) and `part="ca"` (`VTOP_METRICS_TLS_CLIENT_CA`). There is no series without TLS there. The certificates it uses towards S3, Kafka and PostgreSQL are not in it. Nodes report every plane ([Node observability](../docs/NODE_OBSERVABILITY.md#every-node)). `VtopCertificateEndsSoon` and `VtopCertificateEnding` fire on it. |
 | `vtop_tls_certificate_reloads_total{plane,result}` | counter | What came of looking at the TLS files of the metrics endpoint, once a minute (#727); `plane` is `metrics`. Nothing is counted while they are what the engine has loaded. `result`: `renewed`, the endpoint shows a new certificate from now on; `waits_for_restart`, a change that only a start takes: a certificate of another CA, with other names, for fewer uses, with another kind of key or without its intermediate CA, one whose CA the engine cannot tell ([what the file needs](../docs/deploy/cluster-plane.md#the-certificate-of-a-metrics-endpoint)), or a changed client CA; `failed`, the files cannot be read or used. The last two count every minute that it stays so, and a WARN has the reason and what to do. A read that hangs is not counted: a WARN names the files. [Which certificates are taken over](../docs/deploy/cluster-plane.md#renew-the-certificates-in-time). |
+| `vtop_metrics_connections_failed_total` | counter | Connections of the metrics endpoint that ended on a fault of this process and got no answer. The endpoint goes on, and a WARN at powers of two names the peer. Expected to stay 0: report it if it does not. |
 | `vtop_tls_pq_refused_total{peer}` | counter | Connections refused because the peer did not negotiate the hybrid post-quantum group a setting required, by `peer` as above. No setting requires it yet, so the family has no series in this release. |
 
 ### Multipart sessions
@@ -319,6 +320,11 @@ is exported from the first scrape at zero:
 | `unserved` | `unserved_api` | A client sent a request the gateway does not serve (CreateTopics, DescribeConfigs, ...), and the connection was closed. The log line names the api key. Topics are created on the metadata plane (`vtopctl meta create-topic`), not through the Kafka API. |
 | `produce`, `fetch`, `list_offsets` | `not_leader` | The node does not hold the range and answered `NOT_LEADER_OR_FOLLOWER` (#751). Expected on a candidate that follows, and on a node whose lease moved on: a Kafka client refreshes its metadata, which names the holder, and goes there. The log line (at powers of two, with the suppressed count) names the holder the node last read. Nothing is needed unless the count keeps climbing after a failover has settled; then check the lease with `vtopctl meta`. |
 
+`vtop_kafka_sessions_failed_total` (counter, no labels) counts Kafka sessions
+that ended on a fault of this node. Only that session is closed, and a WARN
+at powers of two names its peer. It is expected to stay 0: report it if it
+does not.
+
 ### Listener connection caps
 
 The metadata node's peer and admin listeners, and a data node's replica
@@ -333,8 +339,8 @@ request. The replica listener has no idle limit. All three are counted in
 `vtop_listener_connections_refused_total{plane,reason}`, with `reason`
 `capacity`, `handshake_timeout` or `idle_timeout`. A WARN line says which
 listener closed whose connection, why, and which key raises the cap, at most
-once per 10 seconds per listener and reason, with the number suppressed since. Both
-labels are fixed sets, exported at zero from the first scrape:
+once per 10 seconds per listener and reason, with the number suppressed since.
+Both labels are fixed sets, exported at zero from the first scrape:
 
 | `plane` | Listener | Cap (default) |
 |---|---|---|
@@ -350,6 +356,11 @@ connections and sends nothing, or a peer too slow to finish a handshake in
 10 s. An increase of `reason="idle_timeout"` means a client that is neither
 `vtopctl` nor a node keeps connections open. The WARN line names the peer's
 address.
+
+`vtop_listener_connections_failed_total{plane}` (counter, the same `plane`
+values) counts connections of these listeners that ended on a fault of this
+node. Only that connection is closed, and a rate-limited WARN names its peer. It
+is expected to stay 0: report it if it does not.
 
 `vtop_kafka_gateway_serving` (gauge, no labels) is 1 while the node's gateway
 serves its range and 0 while it only redirects clients (#751). Across the

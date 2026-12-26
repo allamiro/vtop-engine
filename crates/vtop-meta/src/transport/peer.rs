@@ -816,6 +816,57 @@ mod tests {
         task.abort();
     }
 
+    /// A panic in one request closes its connection only: it is counted, and
+    /// the next connection gets the slot and its answer.
+    #[tokio::test]
+    async fn a_peer_connection_that_panics_is_counted_and_the_next_is_served() {
+        struct FailsOnce(std::sync::atomic::AtomicBool);
+        #[async_trait]
+        impl PeerRpcHandler for FailsOnce {
+            async fn handle_vote(
+                &self,
+                request: PeerVoteRequest,
+            ) -> TransportResult<PeerVoteResponse> {
+                let failed = self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(failed, "the first vote");
+                EchoHandler.handle_vote(request).await
+            }
+            async fn handle_append(
+                &self,
+                request: PeerAppendRequest,
+            ) -> TransportResult<PeerAppendResponse> {
+                EchoHandler.handle_append(request).await
+            }
+            async fn handle_install(
+                &self,
+                request: PeerInstallRequest,
+            ) -> TransportResult<PeerInstallResponse> {
+                EchoHandler.handle_install(request).await
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = PeerServer::plaintext(MetaNodeId(1), Arc::new(FailsOnce(false.into())))
+            .with_max_connections(1);
+        let limit = server.connection_limit();
+        let task = tokio::spawn(server.serve(listener));
+        let vote = PeerVoteRequest {
+            vote: HardState {
+                term: 3,
+                voted_for: Some(MetaNodeId(2)),
+                vote_committed: false,
+            },
+            last_log_id: None,
+        };
+        let client = PeerClient::plaintext("localhost", MetaNodeId(1));
+        assert!(client.vote(addr, &vote).await.is_err());
+        crate::transport::limit::probe::eventually("the slot is freed", || limit.open() == 0).await;
+        assert_eq!(limit.failed_total(), 1);
+        assert!(client.vote(addr, &vote).await.unwrap().vote_granted);
+        assert_eq!(limit.failed_total(), 1);
+        task.abort();
+    }
+
     #[async_trait]
     impl PeerRpcHandler for EchoHandler {
         async fn handle_vote(&self, request: PeerVoteRequest) -> TransportResult<PeerVoteResponse> {

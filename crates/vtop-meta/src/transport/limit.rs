@@ -23,6 +23,9 @@
 //! The metadata planes also bound what comes after the first request
 //! ([`DEFAULT_IDLE_LIMIT`]): a client that keeps its connection open without a
 //! further request, or that does not take its answer, gives its slot back.
+//!
+//! A slot also sees how its connection ends: one whose task panics is counted
+//! and said, because the listener goes on and nothing else would tell.
 
 use super::maybe_tls::warn_rate_limited;
 use std::net::SocketAddr;
@@ -70,6 +73,36 @@ pub struct ConnectionLimit {
     handshake_timeouts: AtomicU64,
     idle_limit: Duration,
     idle_timeouts: AtomicU64,
+    failed: Arc<AtomicU64>,
+}
+
+/// The place of one connection, held by the task that serves it.
+#[derive(Debug)]
+pub struct ConnectionSlot {
+    _permit: OwnedSemaphorePermit,
+    plane: &'static str,
+    label: &'static str,
+    peer: SocketAddr,
+    failed: Arc<AtomicU64>,
+}
+
+impl Drop for ConnectionSlot {
+    /// Dropped while its task unwinds: the connection ended on a panic.
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        warn_rate_limited(
+            &format!("connection-failed:{}", self.label),
+            &format!(
+                "the {} connection of {} ended on a panic. It is closed, and the node goes on \
+                 serving every other connection. This is a fault of the node, not of the client: \
+                 report it. vtop_listener_connections_failed_total{{plane=\"{}\"}} counts them",
+                self.plane, self.peer, self.label
+            ),
+        );
+    }
 }
 
 impl ConnectionLimit {
@@ -95,6 +128,7 @@ impl ConnectionLimit {
             handshake_timeouts: AtomicU64::new(0),
             idle_limit: DEFAULT_IDLE_LIMIT,
             idle_timeouts: AtomicU64::new(0),
+            failed: Arc::default(),
         }
     }
 
@@ -206,9 +240,15 @@ impl ConnectionLimit {
     /// connection's task ends; `None` when every slot is taken, after
     /// counting the refusal and saying so (rate-limited). The caller closes
     /// the socket.
-    pub fn admit(&self, peer: SocketAddr) -> Option<OwnedSemaphorePermit> {
+    pub fn admit(&self, peer: SocketAddr) -> Option<ConnectionSlot> {
         match Arc::clone(&self.slots).try_acquire_owned() {
-            Ok(slot) => Some(slot),
+            Ok(permit) => Some(ConnectionSlot {
+                _permit: permit,
+                plane: self.plane,
+                label: self.label,
+                peer,
+                failed: Arc::clone(&self.failed),
+            }),
             Err(_) => {
                 self.refused.fetch_add(1, Ordering::Relaxed);
                 warn_rate_limited(
@@ -240,6 +280,11 @@ impl ConnectionLimit {
     /// Connections refused at accept for the cap since the listener started.
     pub fn refused_total(&self) -> u64 {
         self.refused.load(Ordering::Relaxed)
+    }
+
+    /// Connections that ended on a panic of the task that served them.
+    pub fn failed_total(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
     }
 
     /// The metric label value naming this listener.
@@ -428,6 +473,34 @@ mod tests {
                 "{needed:?} missing from {message}"
             );
         }
+    }
+
+    /// A connection counts as failed when its task panics, and not when it
+    /// ends or is aborted; the slot is free after each.
+    #[tokio::test]
+    async fn only_a_connection_that_ends_on_a_panic_is_counted_as_failed() {
+        let limit = ConnectionLimit::meta_peer(1);
+        let slot = limit.admit(peer()).unwrap();
+        tokio::spawn(async move { drop(slot) }).await.unwrap();
+        let slot = limit.admit(peer()).expect("the slot is free");
+        let served = tokio::spawn(async move {
+            let _slot = slot;
+            std::future::pending::<()>().await;
+        });
+        tokio::task::yield_now().await;
+        served.abort();
+        assert!(served.await.unwrap_err().is_cancelled());
+        assert_eq!(limit.failed_total(), 0);
+
+        let slot = limit.admit(peer()).expect("the slot is free");
+        let served = tokio::spawn(async move {
+            let _slot = slot;
+            tokio::task::yield_now().await;
+            panic!("a fault of the node");
+        });
+        assert!(served.await.unwrap_err().is_panic());
+        assert_eq!(limit.failed_total(), 1);
+        assert_eq!(limit.open(), 0);
     }
 
     #[test]

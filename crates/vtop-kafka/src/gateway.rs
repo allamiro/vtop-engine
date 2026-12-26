@@ -44,7 +44,9 @@ use crate::refusals::{Refusal, Refusals};
 use crate::topics::{Resolved, TopicMap};
 use crate::turnstile::Turnstile;
 use crate::wire::{Decoder, Encoder};
+use futures::FutureExt;
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -336,6 +338,20 @@ impl Jobs {
             }
             notified.await;
         }
+    }
+}
+
+/// Say that the session of `peer` ended on a panic, at powers of two of the
+/// `failed` ones so far. Nothing the client sent is in the line.
+fn session_failed(peer: std::net::SocketAddr, failed: u64) {
+    if failed.is_power_of_two() {
+        tracing::warn!(
+            %peer,
+            failed,
+            "the kafka session of {peer} ended on a panic. The connection is closed, and the \
+             gateway goes on serving every other session. This is a fault of the node, not of the \
+             client: report it. vtop_kafka_sessions_failed_total counts them"
+        );
     }
 }
 
@@ -998,8 +1014,17 @@ impl Gateway {
                     let session_shutdown = shutdown.clone();
                     tokio::spawn(async move {
                         let _slot = permit;
-                        if let Err(error) = gateway.session(socket, session_shutdown).await {
-                            tracing::debug!(%peer, %error, "kafka session ended");
+                        let refusals = gateway.refusals();
+                        // What a session shares with others has to bear a
+                        // panic in any task, as under the runtime's own catch.
+                        let session =
+                            AssertUnwindSafe(gateway.session(socket, session_shutdown));
+                        match session.catch_unwind().await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                tracing::debug!(%peer, %error, "kafka session ended")
+                            }
+                            Err(_) => session_failed(peer, refusals.session_failed()),
                         }
                     });
                 }
@@ -3535,6 +3560,49 @@ mod tests {
             .expect("it still stops when it is told to")
             .unwrap()
             .unwrap();
+    }
+
+    /// A session that panics ends alone: it is counted, and the next one is
+    /// served.
+    #[tokio::test]
+    async fn a_session_that_panics_is_counted_and_the_next_is_served() {
+        struct FailsOnce(std::sync::atomic::AtomicBool);
+        impl LeaseView for FailsOnce {
+            fn lease(&self) -> LeaseState {
+                let failed = self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(failed, "the first session");
+                LeaseState::Held(1)
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let gateway = Gateway::new(
+            Arc::new(MemoryBridge::with_topics(["events"])),
+            GatewayConfig {
+                advertised_port: i32::from(addr.port()),
+                ..GatewayConfig::default()
+            },
+        )
+        .with_lease(Arc::new(FailsOnce(false.into())));
+        let refusals = gateway.refusals();
+        tokio::spawn(gateway.serve(listener, stopped));
+        let mut metadata = Encoder::new();
+        metadata.array_len(1);
+        metadata.string("events");
+        metadata.bool(true);
+
+        let first = call(addr, 3, 4, 1, metadata.as_slice()).await;
+        assert!(first.is_none(), "the failed session answers nothing");
+        let second = call(addr, 3, 4, 2, metadata.as_slice()).await;
+        assert!(second.is_some(), "the next session is served");
+        for _ in 0..500 {
+            if refusals.sessions_failed() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the failed session was not counted once");
     }
 
     /// Two backends, two Kafka names (#458): Metadata is the catalog, a
