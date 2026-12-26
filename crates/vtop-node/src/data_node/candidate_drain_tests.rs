@@ -18,6 +18,7 @@ use vtop_meta::{
 };
 
 mod ended_task_tests;
+mod last_commit_tests;
 
 const TOPIC: Uuid = Uuid::from_u128(0x70);
 const RIVAL: Uuid = Uuid::from_u128(0xBAD);
@@ -54,6 +55,19 @@ impl Metadata {
             silent_at_release: false,
             silent_since: None,
         })))
+    }
+    async fn served(self: &Arc<Self>) -> (std::net::SocketAddr, Aborting) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server = vtop_meta::AdminServer::plaintext(
+            Arc::clone(self) as Arc<dyn vtop_meta::AdminHandler>,
+            vtop_meta::transport::AdminAuthorizer::permissive(),
+        )
+        .unwrap();
+        let serving = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+        (endpoint, Aborting(serving))
     }
     fn lease(&self) -> Lease {
         self.0.lock().unwrap().now
@@ -222,6 +236,18 @@ impl vtop_meta::AdminHandler for Metadata {
     }
 }
 
+fn lease_block(endpoint: std::net::SocketAddr) -> String {
+    format!(
+        "lease:\n\
+         \x20 admin_endpoint: \"{endpoint}\"\n\
+         \x20 server_name: localhost\n\
+         \x20 topic_uuid: {TOPIC}\n\
+         \x20 transport: plaintext\n\
+         \x20 renew_interval_ms: 1000\n\
+         \x20 poll_interval_ms: 500\n"
+    )
+}
+
 /// A node's certificate and key: the Common Name is its uuid, as the replica
 /// plane reads identities.
 fn certificate(node: Uuid) -> (String, String) {
@@ -322,17 +348,7 @@ impl Running {
         });
 
         let metadata = Metadata::led_by_a_rival();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = listener.local_addr().unwrap();
-        let server = vtop_meta::AdminServer::plaintext(
-            Arc::clone(&metadata) as Arc<dyn vtop_meta::AdminHandler>,
-            vtop_meta::transport::AdminAuthorizer::permissive(),
-        )
-        .unwrap();
-        let serving = Aborting(tokio::spawn(async move {
-            let _ = server.serve(listener).await;
-        }));
-
+        let (endpoint, serving) = metadata.served().await;
         let mut config = stream_wait_tests::candidate_config_with(
             dir.path(),
             &format!(
@@ -342,13 +358,8 @@ impl Running {
                  peers:\n\
                  - {{ node_uuid: {SELF}, addr: \"127.0.0.1:1\", server_name: localhost }}\n\
                  - {{ node_uuid: {LIVE_PEER}, addr: \"{peer}\", server_name: localhost }}\n\
-                 lease:\n\
-                 \x20 admin_endpoint: \"{endpoint}\"\n\
-                 \x20 server_name: localhost\n\
-                 \x20 topic_uuid: {TOPIC}\n\
-                 \x20 transport: plaintext\n\
-                 \x20 renew_interval_ms: 1000\n\
-                 \x20 poll_interval_ms: 500\n"
+                 {}",
+                lease_block(endpoint)
             ),
         );
         config.replica_transport = PlaneTransport::Tls;
@@ -700,6 +711,7 @@ fn planes(
         kafka_done: false,
         replica: tokio::spawn(std::future::pending()),
         agent: tokio::spawn(std::future::pending()),
+        since: None,
     }
 }
 
@@ -754,6 +766,7 @@ async fn work_that_hangs_does_not_keep_a_candidate_that_has_to_stop() {
 async fn only_work_that_still_gets_time_goes_on_after_a_stop() {
     let (shutdown, _watched) = tokio::sync::watch::channel(true);
     let mut planes = planes(&shutdown, tokio::spawn(std::future::pending()));
+    let told = tokio::time::Instant::now();
     let mut goes_on = false;
     let step = async { goes_on = true };
     let Err(ended) = planes.unless_ended(Duration::ZERO, step).await else {
@@ -772,6 +785,11 @@ async fn only_work_that_still_gets_time_goes_on_after_a_stop() {
         };
         assert_eq!((ended.why, ended.done), (None, done), "{takes} s");
     }
+    assert_eq!(
+        planes.since,
+        Some(told),
+        "the stop began with the first word"
+    );
 }
 
 /// An agent that does not end, whatever holds it, does not keep the node up.
