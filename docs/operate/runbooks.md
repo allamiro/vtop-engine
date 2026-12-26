@@ -82,7 +82,7 @@ throttles, failed batches) and logged.
 - `vtopctl status --config <file>` and `vtopctl list-batches --config <file>`:
   where batches stop (sealed, uploaded, verified).
 - The engine's WARN and ERROR lines.
-- `vtop_failed_total`, `vtop_verification_failures_total`,
+- `vtop_failed_total`, `vtop_batch_errors_total`, `vtop_verification_failures_total`,
   `vtop_upload_throttled_total` and `vtop_stage_duration_seconds{stage}`: which
   stage is failing or slow. A slow `state_write` stage points at the state
   store.
@@ -166,9 +166,22 @@ fine, so [VtopNoCommits](#vtopnocommits) stays quiet.
 **What the engine already did.** It committed nothing for the failed batches,
 handed their ranges back to the source, and goes on trying.
 
-**What to check.** The ERROR lines `batch failed` of the stream. With a template in
-`upload.bucket` or `upload.prefix`, a bucket, key or permission that only this
-stream uses is the usual cause.
+**What to check.** The ERROR lines `batch failed` of the stream, and `batch ended in an
+error before it was VERIFIED`. The second kind is a batch that the store took and
+did not let the engine verify, for example because `s3:GetObject` is missing, one
+whose ledger write failed, one whose manifest could not be written to
+`engine.work_dir`, or one whose task crashed. Such batches count in
+`vtop_batch_errors_total` and not in `vtop_failed_total`, and `vtopctl list-batches
+--state failed` does not list them. With a template in `upload.bucket` or
+`upload.prefix`, a bucket, key or permission that only this stream uses is the usual
+cause.
+
+**When it stays quiet.** The alert needs a failure in every 10 minutes. A store that
+refuses connections or answers with an error gives that. One that takes a request and
+then stays silent does not: with the defaults, such a request ends after up to 15
+minutes (`upload.request_timeout_seconds: 300`, three attempts), so the alert can stay
+away although nothing of the stream is archived. [VtopNoCommits](#vtopnocommits) has
+that case only if the whole engine commits nothing and holds records it has read.
 
 **What to do.** Fix the cause. The engine archives what the source still holds, with
 no restart. Do it before the source's own rotation or retention removes the data.
@@ -184,9 +197,9 @@ fails every time. What follows it there is not archived.
 **What the engine already did.** As for
 [VtopStreamNotCommitting](#vtopstreamnotcommitting).
 
-**What to check.** The ERROR lines `batch failed`: do they name one source, or all of
-them? One source points at that file or partition, and all of them at the store or
-the network.
+**What to check.** The ERROR lines `batch failed` and `batch ended in an error before it
+was VERIFIED`: do they name one source, or all of them? One source points at that file
+or partition, and all of them at the store or the network.
 
 **What to do.** Fix the cause before the source removes the data.
 
