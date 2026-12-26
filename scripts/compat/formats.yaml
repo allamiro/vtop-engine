@@ -589,6 +589,7 @@ formats:
 fuzz_other:
   detect_record: source-side format detection of a log line (what a source hands the engine), not a persisted format
   detect_batch: source-side format detection of a batch, not a persisted format
+  redact: takes the secrets out of a message for a log, a span or an audit record; it decodes nothing
 
 # Constants whose names look like format markers but are not.
 not_formats:

@@ -1,0 +1,1 @@
+GET https://[::1]:9000/b/k?X-Amz-Signature=abc: refused

@@ -331,10 +331,8 @@ fn redact_postgres_urls(message: &str) -> String {
     let mut out = message.to_owned();
     for scheme in ["postgres://", "postgresql://"] {
         while let Some(start) = out.to_ascii_lowercase().find(scheme) {
-            let end = out[start..]
-                .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ']' | '}'))
-                .map(|offset| start + offset)
-                .unwrap_or(out.len());
+            let url = vtop_surface::TextUrl::read(&out[start + scheme.len()..]);
+            let end = out.len() - url.rest.len();
             out.replace_range(start..end, "[REDACTED POSTGRES URL]");
         }
     }
@@ -1895,5 +1893,16 @@ mod security_tests {
         assert!(!redacted.contains(secret));
         assert!(!redacted.contains("vtop:"));
         assert_eq!(redacted.matches("[REDACTED POSTGRES URL]").count(), 2);
+
+        // A password that holds what usually ends a URL in a message.
+        for password in ["SEC)RET", "SEC]RET", "SEC'RET", "SEC/RET", "SEC RET"] {
+            assert_eq!(
+                redact_postgres_urls(&format!(
+                    "connecting to 'postgres://vtop:{password}@[::1]:5432/vtop' failed"
+                )),
+                "connecting to '[REDACTED POSTGRES URL]' failed",
+                "{password:?}"
+            );
+        }
     }
 }

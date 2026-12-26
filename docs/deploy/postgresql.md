@@ -30,6 +30,9 @@ changes. The full rollout, grants and schema rules are in
     An inline `postgres://` URL is refused.
     `{ file: /run/secrets/vtop-state-store }` works too.
 
+    A password with an `@`, a `/`, a space or a quote has to be percent-encoded
+    in the URL (`@` is `%40`); otherwise a part of it can stay in a message.
+
 2. **Migrate, as the migration identity.** With `VTOP_STATE_STORE` holding the
    migration owner's URL:
 
