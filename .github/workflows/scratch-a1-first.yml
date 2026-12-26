@@ -1,0 +1,55 @@
+name: scratch audit (throwaway)
+on:
+  push:
+    branches: [scratch/audit-undecided]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - name: It compiles
+        run: cargo check -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked --keep-going
+      - run: cargo test -p vtop-core -p vtop-adapters --lib --locked --no-fail-fast
+      - if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast \
+            --lib -- --nocapture coverage:: same_bytes:: source_matrix::owed source_matrix::deleted 2>&1 | tee lib.log
+      - if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast \
+            --test renamed_unlisted 2>&1 | tee renamed.log
+          grep -q 'test result: ok. 16 passed' renamed.log
+          ! grep -q 'not set; skipping' renamed.log
+      - if: always()
+        run: |
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast \
+            --test clock_steps --test ledger_read_commands --test orphan_objects --test stable_object_keys \
+            --test surface_snapshot --test integration_scrub --test integration_delete_restart
+      - if: always()
+        run: cargo clippy -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked -- -D warnings
