@@ -133,6 +133,25 @@ impl Logs {
             .collect()
     }
 
+    /// The fields of every event whose message has `words`, oldest first.
+    fn with(&self, words: &str) -> Vec<Value> {
+        let bytes = self.0.lock().unwrap().clone();
+        let lines = String::from_utf8(bytes).unwrap();
+        let events = lines
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|event| {
+                let mut fields = event.get("fields").cloned()?;
+                fields["level"] = event["level"].clone();
+                Some(fields)
+            });
+        let has = |f: &Value| {
+            let message = f.get("message").and_then(Value::as_str);
+            message.is_some_and(|message| message.contains(words))
+        };
+        events.filter(has).collect()
+    }
+
     /// The one event named `event` for `batch_id`.
     fn one(&self, event: &str, batch_id: &str) -> Value {
         let found: Vec<Value> = self
@@ -1641,11 +1660,12 @@ async fn two_failed_windows_are_each_rebuilt_after_a_restart_and_reuse_their_obj
 }
 
 /// #626: the file was rewritten under the failed range at the same inode, so
-/// the re-read cannot be cut where the failed window ended. It is read as
-/// before, the bound is reported refused (three parts, counted), nothing is
-/// overwritten, and the archive has no gap.
+/// the re-read cannot be cut where the failed window ended. What the file holds
+/// now is read, the bound is counted refused, and nothing is overwritten. The
+/// failed range is gone, and one ERROR names it. No line says that nothing is
+/// lost.
 #[tokio::test]
-async fn a_range_rewritten_in_place_is_refused_as_a_bound_and_read_as_before() {
+async fn a_range_rewritten_in_place_is_refused_as_a_bound_and_named_as_lost() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("app.log");
     write_lines(&input, "app", 4);
@@ -1685,18 +1705,18 @@ async fn a_range_rewritten_in_place_is_refused_as_a_bound_and_read_as_before() {
     );
     assert_eq!(rebuilds(tenant, "refused"), refused_before + 1);
     let refused = logs.events("replay_bound_refused");
-    assert_eq!(refused.len(), 1, "{refused:?}");
-    let message = text(&refused[0], "message");
-    for part in [
-        "cannot be rebuilt as first cut",
-        "it is read from its start to the current end as before",
-        "nothing is lost",
-        "run `vtopctl audit-coverage`",
-    ] {
-        assert!(message.contains(part), "{message:?} should say {part:?}");
-    }
-    assert_eq!(text(&refused[0], "level"), "WARN");
-    assert_eq!(text(&refused[0], "earlier_batch_id"), first[0].batch_id);
+    assert!(refused.is_empty(), "it is not read again: {refused:?}");
+    let named = logs.with("it will not be re-read");
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(text(&named[0], "level"), "ERROR");
+    assert!(
+        text(&named[0], "error").contains("its file was replaced or cut"),
+        "{named:?}"
+    );
+    let failed = e.store.get_batch(&first[0].batch_id).await.unwrap();
+    let range = failed.unwrap().progress_end.range_token();
+    assert_eq!(text(&named[0], "range"), range);
+    assert!(logs.with("nothing is lost").is_empty());
 }
 
 /// #626: the limits were lowered while the engine was down, so the window

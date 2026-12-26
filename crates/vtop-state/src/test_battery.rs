@@ -90,6 +90,7 @@ pub async fn run_all(store: &dyn StateStore) {
     committed_cursors_tell_a_read_beside_a_failed_window(store).await;
     committed_cursors_carry_the_newest_rows_prefix_digest(store).await;
     a_row_below_the_position_carries_where_its_file_resumes(store).await;
+    committed_cursors_say_when_the_file_of_the_newest_row_was_made(store).await;
     committed_over_answers_the_newest_and_the_overlapping_rows_of_one_file(store).await;
     a_walk_through_a_path_holds_while_the_ledger_changes(store).await;
     a_file_is_committed_from_where_its_first_row_begins(store).await;
@@ -2612,6 +2613,42 @@ async fn a_row_below_the_position_carries_where_its_file_resumes(store: &dyn Sta
     }
 }
 
+/// The time the file was made is the one of the newest row's end marker, or of
+/// the marker its file resumes from. A row without one, or with text that is no
+/// time, does not take an older row's: that can be of another file.
+async fn committed_cursors_say_when_the_file_of_the_newest_row_was_made(store: &dyn StateStore) {
+    let at = |second: u32| Some(format!("2026-01-01T00:00:{second:02}.000000005+00:00"));
+    for (kind, spool) in [("file", false), ("spool", true)] {
+        let path = format!("/made-{kind}.log");
+        let mut resumes = range_row("made-r", spool, &path, 7, 0, 50);
+        resumes.progress_end = resumes.progress_end.with_born(at(9));
+        for (n, born, resume, want) in [
+            (0, None, None, None),
+            (1, at(1), None, at(1)),
+            (2, at(2), None, at(2)),
+            (3, Some("yesterday".to_owned()), None, None),
+            (4, at(4), Some(resumes.progress_end.clone()), at(9)),
+            (5, None, None, None),
+        ] {
+            let id = format!("made-{kind}-{n}");
+            let mut row = range_row(&id, spool, &path, 7, n * 10, n * 10 + 10);
+            // Of the end alone: the start of a file's row has none.
+            row.progress_end = row.progress_end.with_born(born);
+            row.resume = resume;
+            let source_type = row.source_type.clone();
+            walk_to_committed(store, &row).await;
+            for cursors in [
+                store.committed_cursors(source_type.clone()).await,
+                store.committed_cursors_by_file(source_type).await,
+            ] {
+                let cursors = cursors.unwrap();
+                let cursor = cursors.iter().find(|c| c.path == path).unwrap();
+                assert_eq!(cursor.observed_born, want, "{id}: {cursor:?}");
+            }
+        }
+    }
+}
+
 /// `newest_of_file` and `committed_over`: the newest committed row of the file
 /// asked about, and the ones that overlap the range, oldest first; no row of another file, another
 /// inode, another source or another state, none that only touches it, and none
@@ -3703,6 +3740,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             observed_mtime: Some("2026-01-01T00:00:00.000005000+00:00".into()),
             tail_fingerprint: tail(5000),
             observed_ctime: Some("2026-01-01T00:00:01.000005000+00:00".into()),
+            observed_born: None,
             prefix_digest: None,
             batch_records: Some(7),
             read_from: Some(4999),
@@ -3725,6 +3763,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             observed_mtime: None,
             tail_fingerprint: None,
             observed_ctime: None,
+            observed_born: None,
             prefix_digest: None,
             batch_records: None,
             read_from: Some(0),
@@ -3981,6 +4020,7 @@ pub async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(
         observed_mtime: None,
         tail_fingerprint: None,
         observed_ctime: None,
+        observed_born: None,
         prefix_digest: None,
         batch_records: None,
         read_from: Some(0),
@@ -4158,6 +4198,7 @@ async fn each_content_a_file_held_before_is_answered_by_its_last_committed_row(
                 observed_mtime: None,
                 tail_fingerprint,
                 observed_ctime: None,
+                observed_born: None,
                 prefix_digest,
                 batch_records: None,
                 read_from: None,
@@ -4449,6 +4490,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         observed_mtime: None,
         tail_fingerprint: None,
         observed_ctime: None,
+        observed_born: None,
         prefix_digest: None,
         batch_records: None,
         read_from: Some(0),
@@ -4517,6 +4559,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
             observed_mtime: None,
             tail_fingerprint: None,
             observed_ctime: None,
+            observed_born: None,
             prefix_digest: None,
             batch_records: None,
             read_from: Some(0),
@@ -4836,11 +4879,12 @@ async fn prune_preserves_cursor_seeds_and_bounds_deletion(store: &dyn StateStore
         "the batch limit bounds every pass"
     );
     // Drain in bounded passes until quiescent: incremental pruning must
-    // converge and a converged store must report zero.
+    // converge and a converged store must report zero. The bound is over what
+    // all the checks before this one left, two rows to a pass.
     let mut passes = 0;
     while store.prune_committed_history(&future, 2).await.unwrap() > 0 {
         passes += 1;
-        assert!(passes < 64, "pruning must converge");
+        assert!(passes < 512, "pruning must converge");
     }
     assert_eq!(
         store.prune_committed_history(&future, 100).await.unwrap(),
