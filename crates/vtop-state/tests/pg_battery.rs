@@ -760,4 +760,44 @@ $fn$ LANGUAGE plpgsql;",
         err.to_string().contains("must be inserted as batching"),
         "expected the trigger to reject a born-verified insert, got: {err}"
     );
+
+    // ---- 6. A page of a long path is a seek ----
+    // `delete_after_commit` reads the history of a file by it. From the middle:
+    // neither the rows above are read, nor those below the page. `ANALYZE`, as
+    // autovacuum does it.
+    admin
+        .execute_raw(
+            "INSERT INTO batches \
+             (batch_id, tenant, source_type, source_name, format, state, \
+              progress_start_json, progress_end_json, created_at, updated_at) \
+             SELECT 'long-' || i, 'default', 'file', '/long.log', 'raw', 'batching', \
+                    marker, marker, to_char(i, 'FM000000'), '' \
+               FROM generate_series(1, 20000) AS i, \
+                    (SELECT '{\"source_type\": \"file\", \"path\": \"/long.log\", \
+                              \"inode\": 7, \"start_byte\": 0, \"end_byte\": 10, \
+                              \"file_size\": 10, \"mtime\": \"\"}' AS marker) AS m; \
+             UPDATE batches SET state = 'verified' WHERE source_name = '/long.log'; \
+             UPDATE batches SET state = 'source_committed' WHERE source_name = '/long.log'; \
+             ANALYZE batches;",
+        )
+        .await
+        .unwrap();
+    let below = ("010001", "");
+    let of = vtop_core::types::SourceType::File;
+    let rows = store.committed_batches_of_path(of, "/long.log", Some(below), 500);
+    let ids: Vec<String> = rows
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row| row.batch_id)
+        .collect();
+    assert_eq!((ids.len(), &*ids[0]), (500, "long-10000"));
+    let plan = admin.work_of_a_page_of_a_path("/long.log", below, 500);
+    let plan = plan.await.unwrap();
+    let scans: Vec<&String> = plan.iter().filter(|l| l.contains(" on batches")).collect();
+    assert_eq!(scans.len(), 1, "{plan:#?}");
+    assert!(scans[0].contains("idx_batches_commit_newest"), "{plan:#?}");
+    let has = |what: &str| plan.iter().any(|line| line.contains(what));
+    assert!(!has("Sort"), "{plan:#?}");
+    assert!(!has("Rows Removed"), "{plan:#?}");
 }
