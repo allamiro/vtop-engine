@@ -283,6 +283,7 @@ pub(crate) async fn serve_on(
     )?))?;
     observability.watch_connection_limit(peer_server.connection_limit());
     observability.watch_connection_limit(admin_server.connection_limit());
+    let admin_requests = admin_server.requests();
     observability.register(Box::new(crate::observe::MetaGroupCursorCollector::new(
         Arc::clone(&node.consensus) as Arc<dyn crate::observe::GroupCursorSource>,
     )?))?;
@@ -330,14 +331,29 @@ pub(crate) async fn serve_on(
             Err(stopped)
         }
         () = wait_for_shutdown(shutdown) => {
-            // An orderly stop (#280). Raft state is durable on every apply,
-            // so there is nothing to flush: dropping the listeners is the
-            // whole drain, and the survivors elect around the departure.
+            // An orderly stop (#280). Raft state is durable on every apply, so
+            // there is nothing to flush: the listeners are closed, and the
+            // survivors elect around the departure. What is waited for are the
+            // admin requests that have begun: their entries can commit without
+            // this node, but only it can record who asked (#694).
             vtop_meta::stdout_line!("meta_node_stopping");
+            if let Err(unanswered) = admin_requests.finish(ADMIN_STOP).await {
+                vtop_meta::stderr_line!(
+                    "warning: metadata node {} stops with {unanswered} admin request(s) \
+                     unanswered after {ADMIN_STOP:?}. If one of them was a change, whether it \
+                     took effect is not known here, and this node has no audit record of who \
+                     asked; the records of vtopctl and of the other metadata nodes say more",
+                    config.node_id
+                );
+            }
             Ok(())
         }
     }
 }
+
+/// How long a metadata node that is told to stop waits for the admin requests
+/// it has begun. An entry commits in milliseconds while there is a quorum.
+const ADMIN_STOP: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// What a metadata node says when it ends because its Raft core stopped: the
 /// cause, and what to do about it.
