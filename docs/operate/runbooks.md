@@ -1409,8 +1409,8 @@ The mark is kept on disk beside the journal, as `fencing-epochs.broken` in
 the replica's data directory, so neither freeing space nor a restart clears
 it: a restarted node logs the ERROR again ("marked broken in an earlier run")
 and keeps refusing. If the disk was too full to take the mark, the node says
-so in a warning, takes no record, and writes the mark as soon as space is back.
-Do not restart it before that warning stops.
+so in that line and then in a warning, takes no record, and writes the mark as
+soon as space is back. Do not restart it before it logs that the mark is on disk.
 
 **What to check.** The ERROR line on that node (`its epoch history is broken`,
 or `was marked broken in an earlier run`), its free disk space, and

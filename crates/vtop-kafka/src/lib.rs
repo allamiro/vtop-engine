@@ -29,6 +29,9 @@
 //! reason on the log. The native backend over `LocalBroker` implements
 //! [`bridge::Bridge`] where brokers are wired.
 
+// A line that cannot be written must not panic: see `vtop_log::print`.
+#![cfg_attr(not(test), deny(clippy::print_stderr, clippy::print_stdout))]
+
 mod accept;
 pub mod api;
 pub mod api_groups;
