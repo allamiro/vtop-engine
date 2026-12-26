@@ -81,7 +81,7 @@
 //! Big-endian, like the journal beside it.
 
 use crate::{BrokerError, BrokerResult};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use vtop_log::env::{Env, OpenMode, StorageFile};
 
@@ -148,6 +148,55 @@ pub(crate) struct KeptDisputeFile {
     parent_synced: bool,
 }
 
+/// What the record's file says.
+pub(crate) struct DecodedRecord {
+    /// The length of the file. More than zero without a `newest`: it is torn.
+    pub(crate) len: u64,
+    /// The slot of the newest valid frame, and its sequence number.
+    newest: Option<(usize, u64)>,
+    /// The dispute that frame names, if it names one.
+    pub(crate) current: Option<KeptDisputeRecord>,
+}
+
+/// Read the file of a record and change nothing.
+pub(crate) fn read_record(file: &mut dyn StorageFile, path: &Path) -> BrokerResult<DecodedRecord> {
+    let io = |source| BrokerError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let len = file.len().map_err(io)?;
+    // Bounded BEFORE allocating: the length comes off disk.
+    if len > FILE_BYTES as u64 {
+        let mut prefix = [0_u8; 10];
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_exact(&mut prefix))
+            .map_err(io)?;
+        return Err(KeptDisputeFile::refuse(&prefix, len));
+    }
+    let mut bytes = vec![0_u8; len as usize];
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_exact(&mut bytes))
+        .map_err(io)?;
+    let mut read = DecodedRecord {
+        len,
+        newest: None,
+        current: None,
+    };
+    for slot in 0..2 {
+        let start = slot * FRAME_BYTES;
+        let Some(frame) = bytes.get(start..(start + FRAME_BYTES).min(bytes.len())) else {
+            continue;
+        };
+        if let Some((sequence, record)) = decode(frame)? {
+            if read.newest.is_none_or(|(_, newest)| sequence > newest) {
+                read.newest = Some((slot, sequence));
+                read.current = record;
+            }
+        }
+    }
+    Ok(read)
+}
+
 impl KeptDisputeFile {
     /// `left_whole`: an earlier handle of this process left the file whole
     /// ([`Self::is_whole`]), so what it says is on disk.
@@ -173,33 +222,12 @@ impl KeptDisputeFile {
             .storage
             .open(&this.path, OpenMode::ReadWrite)
             .map_err(|source| this.io(source))?;
-        let len = file.len().map_err(|source| this.io(source))?;
-        // Bounded BEFORE allocating: the length comes off disk.
-        if len > FILE_BYTES as u64 {
-            let mut prefix = [0_u8; 10];
-            file.seek(SeekFrom::Start(0))
-                .and_then(|_| file.read_exact(&mut prefix))
-                .map_err(|source| this.io(source))?;
-            return Err(Self::refuse(&prefix, len));
-        }
-        let mut bytes = vec![0_u8; len as usize];
-        file.seek(SeekFrom::Start(0))
-            .and_then(|_| file.read_exact(&mut bytes))
-            .map_err(|source| this.io(source))?;
+        let read = read_record(file.as_mut(), &this.path)?;
+        let len = read.len;
+        this.newest = read.newest;
+        this.current = read.current;
         this.file = Some(file);
-        for slot in 0..2 {
-            let start = slot * FRAME_BYTES;
-            let Some(frame) = bytes.get(start..(start + FRAME_BYTES).min(bytes.len())) else {
-                continue;
-            };
-            if let Some((sequence, record)) = decode(frame)? {
-                if this.newest.is_none_or(|(_, newest)| sequence > newest) {
-                    this.newest = Some((slot, sequence));
-                    this.current = record;
-                }
-            }
-        }
-        if this.newest.is_none() && !bytes.is_empty() {
+        if this.newest.is_none() && len > 0 {
             vtop_log::stderr_line!(
                 "kept-dispute record {} is torn ({len} bytes, no valid frame); a record is \
                  announced only after its fsync, so this one never was, and it reads as no \
@@ -399,6 +427,7 @@ fn decode(frame: &[u8]) -> BrokerResult<Option<(u64, Option<KeptDisputeRecord>)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use tempfile::TempDir;
 
     const RECORD: KeptDisputeRecord = KeptDisputeRecord {
