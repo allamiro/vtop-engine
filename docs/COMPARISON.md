@@ -80,6 +80,27 @@ twice that before.
 The failover times are from one host class and a different client path,
 so they are not comparable with that report's numbers.
 
+Moving data to object storage, the engine's own job, is measured against other
+tools, and each report states where VTOP is behind, level and ahead:
+
+- [the comparison summary](benchmarks/comparison-summary.md), with the fairness
+  rules and the limits, over every report below;
+- a Kafka topic to object storage, against Vector and Kafka Connect (#746):
+  [drain](benchmarks/archive-comparison-drain.md),
+  [live](benchmarks/archive-comparison-live.md),
+  [kills on the store's requests](benchmarks/archive-comparison-store-kills.md),
+  [kills at a seeded time](benchmarks/archive-comparison-time-kills-fault.md)
+  and [a corrupted read-back](benchmarks/archive-comparison-readback.md);
+- files and a syslog spool to object storage, against Vector and Fluent Bit
+  (#748): the [drain](benchmarks/spool-comparison-drain.md) of both, and, with
+  files only, [crashes](benchmarks/spool-comparison-crash.md) and
+  [rotation](benchmarks/spool-comparison-rotation.md);
+- an upload over a shaped link, against aws-cli, rclone and s5cmd (#747):
+  [the link comparison](benchmarks/link-comparison.md), one repetition of each
+  cell, host class `hosted`.
+
+None of these runs has been reviewed by the maintainers of the other tools.
+
 ## VTOP vs LinkedIn Northguard/Xinfra
 
 Northguard is LinkedIn's closed-source log storage successor to Kafka;

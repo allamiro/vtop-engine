@@ -106,8 +106,8 @@ on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
 against the register on 2026-12-26, A3's engine soak against #726 on
-2026-12-21, and what the lines say of A2, B1 and B4 against the release gate on
-2026-12-24. "Data-safety bugs" counts the rows of the
+2026-12-21, what the lines say of B1 and B4 against the release gate on
+2026-12-24, and of A2 on 2026-12-26. "Data-safety bugs" counts the rows of the
 [data-safety register](data-safety-register.md): 24 labelled issues and 18 rows
 found and fixed in pull requests, the most recent found on 2026-12-26 (#1253, in the segment log
 and the metadata log); before it, seven found on 2026-12-25 (#1197, in the
@@ -144,7 +144,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time, and shown on AWS S3 in one run only (v0.11.1); `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders; the 72-hour engine soak (`soak.yml`, `docs/SOAK_VALIDATION.md`: Kafka to the engine on a SQLite ledger to MinIO, with scheduled faults), which passed all 21 of its criteria on v0.12.0-rc.3 from 2026-12-11 to 2026-12-14 (#726).
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-26 in the segment log and the metadata log, in the register's last row; the engine's own most recent is the clock set back, found on 2026-12-22); A2 (partial in the release gate, held by #741: the crash sweep's legs at the default width of 8 are new and no nightly has run them yet; its other legs upload one batch at a time); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-26 in the segment log and the metadata log, in the register's last row; the engine's own most recent is the clock set back, found on 2026-12-22); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** seven in the engine: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests, all fixed; #1134, a clock set back, found in a pull request, fixed in part. It reaches all three sources.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -152,7 +152,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: tested nightly on every Apache Kafka line from 3.7 to 4.4 and on Redpanda, with TLS, SASL and mutual TLS listeners and on a three-broker cluster; `production` at 1.0 for the tested configurations the page names.
 - **Tests and CI:** `crates/vtop-adapters/src/kafka_source.rs`; the live-broker suite `tests/integration_kafka_to_minio.rs` including the stale-commit and stall-recovery tests; `kafka matrix` nightly on every Apache Kafka line from 3.7 to 4.4, and on pull requests that change the Kafka path; `engine crash sweep` (Kafka is its source).
-- **Open criteria:** A1 and A2, as for the engine (B2 is met: the nightly matrix has TLS and SASL listeners, mutual TLS on one `mtls` leg (PR #873) and Redpanda, and a three-broker cluster with a leader stopped mid-read); Kafka fleet mode (several engines in one group) is not built.
+- **Open criteria:** A1, as for the engine (B2 is met: the nightly matrix has TLS and SASL listeners, mutual TLS on one `mtls` leg (PR #873) and Redpanda, and a three-broker cluster with a leader stopped mid-read); Kafka fleet mode (several engines in one group) is not built.
 - **Data-safety bugs:** seven: #614 and #623 labelled, #891, #1175 and #1187 found in pull requests, all fixed; #1134 and #1197 found in pull requests, fixed in part.
 - **Docs:** `install/kafka.md` states exactly what is and is not tested.
 
@@ -160,7 +160,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: the source with the most data-safety bugs (ten register rows, four of them, #558, #578, #891 and #1134, shared with the spool source), all fixed but #1134 and #1208, which are fixed in part; the crash sweep reaches it (A2).
 - **Tests and CI:** `crates/vtop-adapters/src/file_source.rs`, `file_source/follow.rs` and `continuity.rs`; `crates/vtop-cli/tests/renamed_unlisted.rs` (a renamed file, with the engine killed at each step, on SQLite and PostgreSQL); `tests/integration_file_to_minio.rs`; the `file source (macOS)` job; the e2e smoke. `delete_after_commit` is off by default and keeps a file whenever it cannot prove nothing else holds it.
-- **Open criteria:** A1 (the quiet period, as for the engine; this source's most recent is a failed range that a `copytruncate` copy skipped, found on 2026-12-25; the source-side residuals are listed in `limitations.md`). The crash sweep's file leg, on SQLite, has no second fault and one batch in flight; two more, one of them for whole files, fail two batches in a store outage at the default width, and no nightly has run them yet (A2 is partial in the release gate, held by #741); B4 is partial there too, held by #741 (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-23, but on a source build: the release archives are smoked only).
+- **Open criteria:** A1 (the quiet period, as for the engine; this source's most recent is a failed range that a `copytruncate` copy skipped, found on 2026-12-25; the source-side residuals are listed in `limitations.md`). The crash sweep's file leg, on SQLite, has no second fault and one batch in flight; two more, one of them for whole files, fail two batches in a store outage at the default width; B4 is partial there too, held by #741 (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-23, but on a source build: the release archives are smoked only).
 - **Data-safety bugs:** ten: #65, #558, #578, #619, #620 and #621 labelled, #891 and #1030 found in pull requests, all fixed; #1134 and #1208 found in pull requests, fixed in part.
 - **Docs:** `limitations.md` and `ROADMAP.md` list the known residuals.
 
@@ -168,7 +168,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`: shares the file source's continuity code but has the thinnest evidence of the three sources.
 - **Tests and CI:** `crates/vtop-adapters/src/syslog_spool_source.rs`; the e2e smoke archives a seeded spool. No live test delivers through rsyslog or syslog-ng. The engine crash sweep's `sqlite-spool` leg kills the engine at every failpoint on a spool source.
-- **Open criteria:** a line whose time is RFC 3164 (no year or zone) gives the marker no time; A1, as for the file source. The crash sweep's spool leg, on SQLite, has no second fault and one batch in flight. Four more are new, and no nightly has run them yet: a store outage, a full disk, a PostgreSQL ledger, and two batches that fail in a store outage at the default width (A2 is partial in the release gate, held by #741).
+- **Open criteria:** a line whose time is RFC 3164 (no year or zone) gives the marker no time; A1, as for the file source. The crash sweep's spool leg, on SQLite, has no second fault and one batch in flight. Four more legs cover a store outage, a full disk, a PostgreSQL ledger, and two batches that fail in a store outage at the default width.
 - **Data-safety bugs:** four, shared with the file source: #558 and #578 labelled, #891 found in a pull request, all fixed; #1134 found in a pull request, fixed in part.
 - **Docs:** `README.md` and `when-to-use.md` describe it as reading spool files a collector has written, and say data lost before the spool is out of reach.
 
@@ -205,7 +205,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview`, `production` at 1.0: the best-matrixed backend (four majors nightly) and the container image has it from v0.11.0 (#867), but the release binaries are built without it.
 - **Tests and CI:** `crates/vtop-state/tests/pg_battery.rs`; `postgres_migrate_restore.rs`; the `postgres matrix` workflow on PostgreSQL 15 to 18 (15 and 18 on pull requests, all four nightly); the previous release's engine swapped for this build under load on a PostgreSQL ledger, nightly (`scripts/live-chaos/engine/run-upgrade.sh`); an opt-in managed-service smoke job.
-- **Open criteria:** the release binaries need a source build with `--features postgres` for it (the image has it from v0.11.0), so D6 is half met; managed services and `pg_upgrade` are outside the matrix; PostgreSQL 14 reached end of life on 2026-11-12 and is not supported from v0.12.0. E3 (a restore drill on every major, nightly) is met. A2 is partial in the release gate (held by #741): the crash sweep's two PostgreSQL legs run a Kafka source only, one batch in flight.
+- **Open criteria:** the release binaries need a source build with `--features postgres` for it (the image has it from v0.11.0), so D6 is half met; managed services and `pg_upgrade` are outside the matrix; PostgreSQL 14 reached end of life on 2026-11-12 and is not supported from v0.12.0. E3 (a restore drill on every major, nightly) is met. The crash sweep's three PostgreSQL legs run a Kafka or a syslog spool source, one batch in flight, and none runs a file source.
 - **Docs:** `POSTGRES_DEPLOYMENT.md` is precise about versions; `when-to-use.md` offers PostgreSQL as an option without saying it is a source build.
 
 ### Manifests 0.1 to 0.3
