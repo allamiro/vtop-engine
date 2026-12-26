@@ -464,6 +464,13 @@ descriptor (`fstat`) rather than a second path lookup:
   with the file; the check compares the old fingerprint's length of the new
   file, so an append is never taken for a replacement. A file that was empty
   at a read takes no fingerprint and proves nothing at the next one.
+- **A spool made at another time** (from v0.13.0): a new syslog spool with the
+  inode number and the first page of the old one, and no shorter. Spool rows
+  have no hash of the bytes behind the first page, so the birth time tells
+  (`born`, below), where both are known. A file is told by its bytes instead.
+  If three reads in a row find the spool made at another time and nothing else
+  changed, the filesystem makes the time up. It is then not looked at any more
+  for that spool until the next start, and a WARN says so.
 
 In either case the new content is read from **byte 0**, and the cursor's
 committed point returns to 0 with it. Before this was handled, a read position
@@ -520,9 +527,10 @@ What follows from that, in the engine:
   `copytruncate` while the engine was down is caught even when the file is
   still longer than the committed offset, and the content fingerprint, so a
   replacement at the same inode is caught too. Syslog-spool markers record
-  their length and fingerprint since #578; a spool seeded from an older row
-  has the inode and the offset only. File markers also record, since #620,
-  the fingerprint of the page that ends at their `end_byte`, so the seed
+  their length and fingerprint since #578, and when the spool was made since
+  v0.13.0; a spool seeded from an older row has the inode and the offset only.
+  File markers also record, since #620, the fingerprint of the page that ends
+  at their `end_byte`, so the seed
   catches a rewrite that kept the first page as well (below).
 - **The bytes below the read position are evidence too** (#620). Every file
   read fingerprints the page (at most 4 KiB) that ends where it stopped,
@@ -1220,11 +1228,14 @@ Limits, stated plainly:
     growing list has, and one or two per file in practice.
   - **When a file was made (`born`).** The marker of a read's end also records
     the birth time that the filesystem gives for the open file, for files and
-    spools, in the ledger only, as `ctime` is written. A filesystem gives the
-    inode number of a deleted file to the next one, and the two can have the
-    same pages. Rows with the same time are of one file. Another time alone
-    proves nothing (on overlayfs a file has a new one after its first write), and
-    a missing one is never a difference (a row of a release before v0.13.0, NFS, some
+    spools, in the ledger only, as `ctime` is written. For a spool the marker of
+    the read's start has it too, because a failed range is handed back by that
+    one. A filesystem gives the inode number of a deleted file to the next one,
+    and the two can have the same pages. Rows with the same time are of one file. Another time alone
+    proves nothing (on overlayfs a file has a new one after its first write). A
+    spool is read again from its start for it all the same, because its rows have
+    nothing else to compare: that can archive lines twice, and loses none. A
+    missing time is never a difference (a row of a release before v0.13.0, NFS, some
     FUSE mounts, ext4 with 128-byte inodes).
   - **What a start reads for this (#736).** The seeds are taken from the
     ledger a path at a time, so the rows themselves are not held. Only when a
@@ -2043,7 +2054,7 @@ On startup, the `replay` module inspects `vtop-state` and maps each incomplete b
    |---|---|---|---|
    | `replay_rebuilt` | info | `exact` | the window covers exactly the recorded range and was sealed at the recorded instant, so it names the same derived key, and the key decision used it (with `recorded_digest`, or `unknown` when the earlier attempt recorded no upload); its bytes match the object the earlier attempt uploaded, where the ledger recorded one. Without a digest of both attempts the range is all that is compared, and the line says that the bytes were not |
    | `replay_key_fallback` | info | `fallback` | the window covers exactly the recorded range with the same bytes, but the key decision fell back to the attempt key (an `object_key_fallback` or `object_key_per_attempt` event for the same batch says why), so a second object is written; the counter for the reason is `vtop_object_key_decisions_total` |
-   | `replay_bound_refused` | warn | `refused` | the re-read could not stop at the recorded end (the reason is a field); it reads to the current end as before, so a second object may be written; rate-limited per source with a `suppressed` count; find what rewrote or truncated the source, and run `vtopctl audit-coverage` |
+   | `replay_bound_refused` | warn | `refused` | the re-read could not stop at the recorded end (the reason is a field); it reads to the current end as before, so a second object may be written; rate-limited per source with a `suppressed` count; find what rewrote or truncated the source, and run `vtopctl audit-coverage`. Not written, but counted, if the file of the range was replaced or cut and is not found under another name: the range is lost, and the ERROR line `it will not be re-read` names it in the same pass |
    | `replay_bound_too_large` | warn | `too_large` | the range is over 4x the current limits and is not bounded; raise the limits back or accept a second object |
    | `replay_window_dropped` | warn | `dropped_at_stop` | the engine stopped inside a rebuild; the partial window was dropped, and the next start reads the range again; nothing to do |
    | `replay_bytes_differ` | warn | `bytes_differ` | the window covers exactly the recorded range, but its digest differs from the object the earlier attempt uploaded (the row's `object_sha256`); the batch is written under its own key and the earlier object is left untouched; nothing to do if compression, format or checksum settings changed since, otherwise run `vtopctl scrub` |

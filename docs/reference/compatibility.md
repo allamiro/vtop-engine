@@ -458,12 +458,14 @@ An older release ignores the key and reads every such copy from byte 0.
 
 The key `born` of a file's or a spool's marker (from v0.13.0) says when the file
 was made, where the filesystem tells. It is optional and **ledger only** too. It
-is in the marker of a row's end, and a prune digest keeps it with the row. It tells
-a file from a later one that got its inode number and begins with the same bytes.
+is in the marker of a row's end, for a spool also in the one of its start, and a
+prune digest keeps it with the row. It tells a file from a later one that got its
+inode number and begins with the same bytes.
 No value, on a row of an older release or of a filesystem that does not say, is
-never taken for a difference, and neither is another value alone: the other
-evidence decides then. An older release ignores the key, reads such rows and
-digests, and goes on writing rows without it.
+never taken for a difference. For a file neither is another value alone: the
+other evidence decides then. A spool with another value is read from its start.
+An older release ignores the key, reads such rows and digests, and goes on writing
+rows without it.
 
 The table is generated from the format registry,
 [`scripts/compat/formats.yaml`](../../scripts/compat/formats.yaml), which also

@@ -4,6 +4,8 @@
 //!
 //! Kafka has no such range: a hand-back asks the broker nothing.
 
+mod replaced;
+
 use super::*;
 use crate::coverage::HoleReason;
 use crate::engine::owed::{has_other_bytes, reach, OwedRanges, Proof, Settled};
@@ -442,7 +444,10 @@ async fn every_row_says_when_its_file_was_made() {
             let born = made.get(&inode).map(String::as_str);
             assert!(born.is_some(), "{source:?}: {row:?}");
             assert_eq!(row.progress_end.born(), born, "{source:?}: {row:?}");
-            assert_eq!(row.progress_start.born(), None, "{source:?}: {row:?}");
+            // A spool's position is told by it, so a range is handed back with it.
+            let is_spool = matches!(row.progress_end, ProgressMarker::SyslogSpool { .. });
+            let at_start = born.filter(|_| is_spool);
+            assert_eq!(row.progress_start.born(), at_start, "{source:?}: {row:?}");
             read.insert(inode);
         }
         assert_eq!(read.len(), 2, "{source:?}: both were read");
