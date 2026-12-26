@@ -38,19 +38,21 @@
 use crate::certificates::Plane;
 use crate::readiness::{Readiness, ReadinessGate};
 use crate::renewal::{self, Paths};
+use futures::FutureExt;
 use http_body_util::Full;
 use hyper::body::Bytes;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use prometheus::{Encoder, Registry, TextEncoder};
+use prometheus::{Encoder, IntCounter, Registry, TextEncoder};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::RootCertStore;
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
@@ -488,6 +490,40 @@ impl Slots {
     }
 }
 
+/// Connections of this process's endpoint that ended on a panic.
+fn failed_connections() -> &'static IntCounter {
+    static FAILED: OnceLock<IntCounter> = OnceLock::new();
+    FAILED.get_or_init(|| {
+        IntCounter::new(
+            "metrics_connections_failed_total",
+            "Connections of the metrics endpoint that ended on a fault of this process; the \
+             endpoint went on",
+        )
+        .expect("a static counter definition")
+    })
+}
+
+/// Serve the endpoint's count of failed connections in `registry`.
+pub fn register_failures(registry: &vtop_surface::Registry) -> Result<(), prometheus::Error> {
+    registry.register(Box::new(failed_connections().clone()))
+}
+
+/// Count a connection of `peer` that ended on a panic, and say so at powers of
+/// two.
+fn connection_failed(peer: SocketAddr) {
+    failed_connections().inc();
+    let failed = failed_connections().get();
+    if failed.is_power_of_two() {
+        tracing::warn!(
+            %peer,
+            failed,
+            "a connection of the metrics endpoint ended on a panic. It is closed without an \
+             answer, and the endpoint goes on. This is a fault of this process, not of the \
+             client: report it. vtop_metrics_connections_failed_total counts them"
+        );
+    }
+}
+
 /// How many connections each address holds.
 #[derive(Clone, Default)]
 struct PeerSlots(Arc<Mutex<HashMap<IpAddr, usize>>>);
@@ -577,7 +613,7 @@ async fn accept_loop(
                 // limit sits inside it, so a TLS peer cannot hold a permit
                 // for a handshake budget and then a whole connection's.
                 let deadline = tokio::time::Instant::now() + CONNECTION_DEADLINE;
-                tokio::spawn(async move {
+                let serve = async move {
                     match acceptor {
                         // The transport is the one configured, never
                         // negotiated: a plaintext probe against a TLS
@@ -604,6 +640,11 @@ async fn accept_loop(
                             }
                         }
                         None => serve_io(stream, source, peer, deadline).await,
+                    }
+                };
+                tokio::spawn(async move {
+                    if AssertUnwindSafe(serve).catch_unwind().await.is_err() {
+                        connection_failed(peer);
                     }
                     drop(slot);
                 });
@@ -668,7 +709,7 @@ async fn serve_io<IO>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prometheus::{IntCounter, Opts};
+    use prometheus::Opts;
 
     struct Uninitialized;
     impl MetricsSource for Uninitialized {
@@ -756,6 +797,50 @@ mod tests {
         assert_eq!(get(addr, "/readyz").await.0, StatusCode::OK);
 
         assert_eq!(get(addr, "/nope").await.0, StatusCode::NOT_FOUND);
+    }
+
+    /// A scrape that panics ends alone: it is counted, and the next one is
+    /// answered.
+    #[tokio::test]
+    async fn a_scrape_that_panics_is_counted_and_the_next_is_served() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct FailsOnce(std::sync::atomic::AtomicBool);
+        impl MetricsSource for FailsOnce {
+            fn encode(&self) -> Result<Vec<u8>, MetricsError> {
+                let failed = self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(failed, "the first scrape");
+                Ok(b"served".to_vec())
+            }
+            fn readiness(&self) -> Readiness {
+                Readiness::Ready
+            }
+        }
+        // The count is the process's, but no other test here panics.
+        let registry = vtop_surface::Registry::new_custom(Some("vtop".into()), None).unwrap();
+        register_failures(&registry).unwrap();
+        let addr = start(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(FailsOnce(false.into())),
+        )
+        .await
+        .unwrap();
+        let mut first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        first
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: probe\r\n\r\n")
+            .await
+            .unwrap();
+        let mut answer = Vec::new();
+        let _ = first.read_to_end(&mut answer).await;
+        assert!(answer.is_empty(), "the failed scrape has no answer");
+        let (status, body) = get(addr, "/metrics").await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "served"));
+        for _ in 0..500 {
+            if failed_connections().get() == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the failed scrape was not counted once");
     }
 
     #[test]
