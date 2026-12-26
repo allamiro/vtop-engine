@@ -478,6 +478,98 @@ def _ratio(a: dict[str, Any], b: dict[str, Any]) -> float | None:
     return a["summary"].median / b["summary"].median
 
 
+def _times(ratio: float) -> str:
+    """A factor to one decimal, or to two where one would print an unequal pair as 1.0x."""
+    return f"{ratio:.2f}x" if f"{ratio:.1f}" == "1.0" else f"{ratio:.1f}x"
+
+
+def _held_line(rows, sizes: list[int], pcts: list[int], ser: Series) -> str:
+    """How often one system held the offered rate, counted in repetitions and naming the cells that missed."""
+    rates, total, missed = 0, 0, []
+    for size in sizes:
+        for pct in pcts:
+            criteria: dict[str, Any] = {"system": ser.system, "mode": "fixed_rate", "record_size": size,
+                                        "load_pct": pct, "group_commit": ser.group_commit}
+            reps = schema.select(rows, **criteria)
+            if not reps:
+                continue
+            rates += 1
+            total += len(reps)
+            lost = sum(not _all_sustained([row]) for row in reps)
+            if lost:
+                missed.append((f"{size_label(size)} at {pct}%", lost, len(reps)))
+    if not rates:
+        return ""
+    name = ser.label.replace(", group commit", " with group commit")
+    offered = f"{rates} offered rate" + ("" if rates == 1 else "s")
+    count = sum(lost for _, lost, _ in missed)
+    if not count:
+        return f"{name} held every one of the {offered} in every repetition."
+    if count == total:
+        return f"{name} held none of the {offered} in any repetition."
+    cells = ", ".join(f"{cell} ({lost} of {reps})" for cell, lost, reps in missed)
+    return f"{name} did not hold the offered rate in {count} of {total} repetitions: {cells}."
+
+
+def slower_section(rows, sizes: list[int], pcts: list[int], series: list[Series], env: dict[str, Any]) -> list[str]:
+    """"Where VTOP is slower, and by how much" (#737), from this run's rows and nothing else.
+
+    A latency is compared only where both systems held the offered rate in every repetition: a run short
+    of its rate is a closed loop, and its latency is not comparable."""
+    m, c = env["matrix"], env["comparable"]
+    model = f" ({c['host_model']})" if c.get("host_model") else ""
+    out = ["## Where VTOP is slower, and by how much", "",
+           f"From this run only: {c['host_cpu']}{model}, {c['docker_platform']}, "
+           f"{_counted(m['partitions'], 'partition')}, {_counted(m['producers'], 'producer')}, "
+           f"`acks=all`, profile `{c.get('profile')}`, {_counted([m['repetitions']], 'repetition')}, VTOP at "
+           f"{str(c.get('vtop_commit'))[:9]}. Each cell is the median with the min-max, as in the tables above, "
+           "and the last column compares the medians. Read *Method* first: what an acknowledgement means "
+           "differs between the two systems under this profile.", "",
+           "| measure | record size | Apache Kafka | VTOP | VTOP against Kafka |", "|---|---|---|---|---|"]
+    held_back = []
+    for mode, measure in (("saturation", "produce at saturation, records/s"), ("consume", "consume, records/s")):
+        if not any(row["mode"] == mode for row in rows):
+            continue
+        for size in sizes:
+            for ser in series[1:]:
+                kafka = cell_summary(rows, "kafka", mode, size, "records_per_sec", group_commit="")
+                vtop = cell_summary(rows, "vtop", mode, size, "records_per_sec", group_commit=ser.group_commit)
+                ratio = _ratio(kafka, vtop)
+                if ratio is None:
+                    verdict = "not compared: no result"
+                elif ratio > 1:
+                    verdict = f"slower: Kafka's rate is {_times(ratio)} VTOP's"
+                else:
+                    verdict = f"not slower: VTOP's rate is {_times(1 / ratio)} Kafka's"
+                label = measure + (f" ({ser.label})" if ser.group_commit else "")
+                out.append(f"| {label} | {size_label(size)} | {_summary_cell(kafka)} | {_summary_cell(vtop)} | "
+                           f"{verdict} |")
+    for size in sizes:
+        for pct in pcts:
+            for ser in series[1:]:
+                for column, name in (("lat_p50_ms", "p50"), ("lat_p99_ms", "p99")):
+                    kafka = cell_summary(rows, "kafka", "fixed_rate", size, column, pct, group_commit="")
+                    vtop = cell_summary(rows, "vtop", "fixed_rate", size, column, pct, group_commit=ser.group_commit)
+                    ratio = _ratio(vtop, kafka)
+                    if not (kafka["sustained"] and vtop["sustained"]) or ratio is None:
+                        where = f"{size_label(size)} at {pct}%" + (f" ({ser.label})" if ser.group_commit else "")
+                        if where not in held_back:
+                            held_back.append(where)
+                        continue
+                    verdict = (f"slower: {_times(ratio)} Kafka's latency" if ratio > 1
+                               else f"not slower: {_times(ratio)} Kafka's latency")
+                    label = f"produce latency {name} at {pct}% load, ms" + (
+                        f" ({ser.label})" if ser.group_commit else "")
+                    out.append(f"| {label} | {size_label(size)} | {_summary_cell(kafka)} | {_summary_cell(vtop)} | "
+                               f"{verdict} |")
+    out.append("")
+    if held_back:
+        out += ["Latency at a fixed offered rate is left out where either system did not hold the rate in every "
+                f"repetition (or a median is zero): {', '.join(held_back)}.", ""]
+        out += [" ".join(filter(None, (_held_line(rows, sizes, pcts, ser) for ser in series))), ""]
+    return out
+
+
 def write_markdown(rows, env, run_id, csv_rel: str, env_rel: str, images: dict[str, str], doc_path: str,
                    extra_lines: list[str] | None = None) -> None:
     import matplotlib
@@ -641,6 +733,7 @@ def write_markdown(rows, env, run_id, csv_rel: str, env_rel: str, images: dict[s
                 add(f"| {size_label(size)} | {ser.label} | {_summary_cell(rps)} | {_summary_cell(mib, 2)} |")
         add("")
     lines += extra_lines or []
+    lines.extend(slower_section(rows, sizes, pcts, series, env))
     add("## Reading the results")
     add("")
     add(reading(env, pcts[0], bool(settings)))

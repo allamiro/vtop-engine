@@ -8,6 +8,8 @@
 
 ## The full reports
 
+- [Reproducing the measured charts](reproduce.md): the commands, and the two
+  charts that have no single one.
 - [Comparison summary](comparison-summary.md): VTOP against other telemetry and archive
   products, per use case, with the fairness rules and the limits. Cells are
   "not measured yet" until a run is committed.

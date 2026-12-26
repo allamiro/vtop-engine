@@ -174,6 +174,21 @@ The same end-to-end runs as above, one bar per configuration: Kafka as shipped, 
 
 - 100 B records: an fsync on every message moves Kafka's median p99 from 2 ms to 2 ms, 1.0x.
 
+## Where VTOP is slower, and by how much
+
+From this run only: Apple M5 Max, Docker Engine - Community, 1 partition, 1 producer, `acks=all`, profile `defaults`, 1 repetition, VTOP at aaaaaaaaa. Each cell is the median with the min-max, as in the tables above, and the last column compares the medians. Read *Method* first: what an acknowledgement means differs between the two systems under this profile.
+
+| measure | record size | Apache Kafka | VTOP | VTOP against Kafka |
+|---|---|---|---|---|
+| produce at saturation, records/s (VTOP, group commit off) | 100 B | 300,000 (300,000-300,000) | 6,000 (6,000-6,000) | slower: Kafka's rate is 50.0x VTOP's |
+| produce at saturation, records/s (VTOP, group commit on) | 100 B | 300,000 (300,000-300,000) | 6,000 (6,000-6,000) | slower: Kafka's rate is 50.0x VTOP's |
+| consume, records/s (VTOP, group commit off) | 100 B | 300,000 (300,000-300,000) | 6,000 (6,000-6,000) | slower: Kafka's rate is 50.0x VTOP's |
+| consume, records/s (VTOP, group commit on) | 100 B | 300,000 (300,000-300,000) | 6,000 (6,000-6,000) | slower: Kafka's rate is 50.0x VTOP's |
+
+Latency at a fixed offered rate is left out where either system did not hold the rate in every repetition (or a median is zero): 100 B at 25% (VTOP, group commit off), 100 B at 25% (VTOP, group commit on), 100 B at 50% (VTOP, group commit off), 100 B at 50% (VTOP, group commit on), 100 B at 75% (VTOP, group commit off), 100 B at 75% (VTOP, group commit on).
+
+Apache Kafka held every one of the 3 offered rates in every repetition. VTOP with group commit off held none of the 3 offered rates in any repetition. VTOP with group commit on held none of the 3 offered rates in any repetition.
+
 ## Reading the results
 
 Where Kafka is faster, the reasons known from the code and the configuration are these. Except for group commit (2), which the ablation above measures, none of them was
