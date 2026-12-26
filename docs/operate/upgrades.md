@@ -101,6 +101,49 @@ archive it a second time.
 `vtop_retention_lost_records_total` can rise where it stayed at 0 before: records that were
 removed between two checks were not counted.
 
+### `delete_after_commit` reads a file once more before it deletes it
+
+The engine compares the file with the digest of what it archived. It keeps the file, with a
+WARN, if the file holds other bytes: a part of it was then written after the engine had read
+it, and is not in the archive. [What to do](troubleshooting.md).
+
+- **Expect one more read of each file that is deleted**, as a rule from the disk, because an
+  hour after it was archived the file has left the page cache. All deletes together read for
+  about one second in each pass. Large files on a slow disk are deleted later than before.
+  `vtop_file_delete_waiting_bytes` is new and says how much is still to be compared: if it
+  keeps rising, the deletes fall behind
+  ([sizing](../PRODUCTION_HA.md#11-hardware-sizing-starting-points--validate-with-benchmarks)).
+- **On an overlay or on tmpfs a large file holds up the engine.** The root of a container is an
+  overlay. There each file is compared in one go, and no source is read until that is done. If it
+  takes longer than a second, a WARN names the file:
+  `comparing this file with what was archived takes longer than a pass has for it`. The file is
+  then deleted like any other. Keep the source files on a volume of their own, on a disk, and long
+  files are compared a part at a time.
+- **`process-once` with `delete_quiet_seconds: 0` takes longer.** It ends only when every
+  file it archived is compared and deleted.
+- **A file that a release before v0.12.0 archived a part of has no digest, and is never
+  deleted.** Every such file that is still in the source directories is concerned: those that
+  waited for their delete or were still being read at the upgrade from v0.11 or earlier, and,
+  if you turn `delete_after_commit` on only now, all that were archived before v0.12.0. Before
+  the upgrade, let the old release finish: wait until it has deleted what it archived. What is
+  left after it: the WARN `nothing recorded a digest of the N bytes` names the first file, and
+  INFO lines name the others. Copy each to a new name that a pattern matches, which archives it
+  again, or remove it yourself once you have compared it with the archive. Each file is named once
+  in each run of the engine, so the WARN comes again only when another such file is found more than
+  an hour later, or after a restart. No alert covers these files, and they take up disk space:
+  `vtop_file_delete_decisions_total{outcome="unprovable"}` counts them. A few files of v0.12
+  have no digest either: those that were renamed while a batch of them was on its way.
+- **A file whose times moved after it was read is compared too.** It is kept as before. If it
+  holds what was archived the count stays `metadata_changed`, and the line now says so. If it
+  does not, it is counted as `not_archived`. Such a file is not deleted, so it is read in full
+  again after each start, and with `process-once` and no quiet period in each run. After a
+  `chown -R` or a restore over the source directories that is every file in them. [What to
+  do](troubleshooting.md).
+- **New alert `VtopFileNotArchived`** (ticket): a file was kept because it does not hold what
+  was archived. The archive can then have wrong bytes for it.
+- Files that an earlier release deleted this way cannot be found by the engine. Records that hold
+  long runs of NUL bytes in the archive are the sign of it.
+
 ### Check the S3 permissions before you stop the old release
 
 This is not a change of v0.13.0. The documentation of earlier releases left

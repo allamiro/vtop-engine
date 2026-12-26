@@ -758,11 +758,11 @@ What follows from that, in the engine:
   read recorded, and the candidate keeps that ctime, not the one read at
   the restart. The covering commit makes the same check, so the same
   rewrite between a batch's read and its commit is caught too, with its
-  own warning (`metadata_changed`). A row written before v0.10.0 has no
+  own warning (`metadata_changed`). Since v0.13.0 such a file is compared with
+  what was archived before that is said (below). A row written before v0.10.0 has no
   ctime and arms as before, on the mtime alone, with the file's ctime at
-  the restart: for those rows the limit stands until their quiet period
-  ends. Refusing them instead would keep every file archived within the
-  last quiet period before the upgrade until someone removed it by hand.
+  the restart. It has no digest either, so since v0.13.0 the file is kept
+  when the wait ends (below).
 - **Hard links.** Deleting one name of a file moves the ctime of the
   others (#378 makes each its own source) and lowers the link count. The
   candidate records the link count (in memory), so another name's delete
@@ -793,6 +793,70 @@ What follows from that, in the engine:
   until the range is archived, and at a start until its ledger rows are judged. If
   the range was given up, the file stays for good, is counted as `not_archived`,
   and a WARN names it: what is left of the range can be in that file only.
+
+- **...and only if the file still holds the bytes that were archived.** A file can be
+  written out of order: a download in several streams, a copy that sets the length
+  first, a client whose writes arrive late over a network. A read that passes over a
+  part that is not written yet gets NUL bytes, and archives them. When the part is
+  filled later, nothing above shows it: the times are compared with those of the
+  *last* read, and the pages with the first one and the one at the end. Before
+  v0.13.0 the file was then deleted, with the only copy of that part. Now, before the
+  rename, the file is read once more from its start to the archived end, and its
+  SHA-256 is compared with the one that the last batch recorded of all bytes below
+  its end (`prefix_digest`, `file_source/before_delete.rs`).
+  - Other bytes: the file is kept for good, is counted as `not_archived`, and a WARN
+    says so once in each process.
+  - Other times than those of the last read (a touch, a chmod, or a part that was filled
+    without the file growing): the file is kept in any case, and compared to say which it
+    was. With other bytes it is counted as `not_archived`, else as `metadata_changed`. This
+    needs no lease. It does need the store's answer about what an earlier run archived of
+    the file, as a delete does: a file with a range that is still open, or with an object
+    that is gone, is kept for that reason and not called archived. If the times move while
+    the file is compared, what was compared is dropped and the wait starts again.
+  - No digest to compare with: the file is kept, is counted as `unprovable`, and a
+    WARN says so for the first one in an hour, an INFO for the others. That is so
+    for a file that a release before v0.12.0 archived a part of. It is so
+    for a file whose last 64 KiB below the committed end changed before a restart
+    read on from there. And it is so for a file that, with the delete still off, was
+    renamed while a batch of it was on its way, or had a batch that failed. With the delete
+    on, the digest at the end of each read is kept until the read is committed, for the last
+    256 reads of a file. So a file that is read again from a failed batch has its digest,
+    also if a batch below that one is still on its way.
+  - The file cannot be read at some byte: it is kept, is counted as `failed`, and is
+    tried again from there after the quiet period. A disk can take many seconds to report
+    a bad block, and no source is read meanwhile.
+
+  The cost is one sequential read of each file that is deleted, and one SHA-256 of it.
+  A file whose times moved costs the same and is not deleted, so it is read again after each
+  start, and in each run of `process-once` without a quiet period. A `chown -R` or a restore
+  over the source directories, or a program that sets the times of its files after they were
+  read, makes that all of these files. They share the time below with the files that are
+  deleted.
+  After the default quiet period of an hour the file is as a rule no longer in the page
+  cache, so the read comes from the disk.
+  It is done under the lease, which is looked at after each 1 MiB, so a process that opens
+  the file waits for one such read at most, and the file is then kept as `open`.
+
+  No source is read meanwhile, so the time is limited. A commit compares the first
+  1 MiB. A pass compares up to eight files at once and none for longer than a second.
+  It starts no further file once they have been read for eight seconds together, so
+  this takes about one second, two at most. What is left goes on in the next pass: first
+  the file that has waited longest, then the one with the least left to compare, then the
+  next of the first kind, and so on. So small files do not wait for a large one, and every
+  large one comes to its end. `vtop_file_delete_waiting_bytes` says how much is left.
+  `process-once` makes further passes until nothing is left. An engine that stops
+  waits for the attempts that run, starts no long one, and leaves the rest for its next start.
+
+  What earlier passes compared still counts in the next one if the file's times have not
+  moved: every write moves the ctime, one through a memory mapping too. On a filesystem
+  in memory (tmpfs) such a write need not move it. An overlay, as the root of a container
+  is, can have its upper directory in memory and does not say so. On both a file is compared
+  in one attempt, however long that takes, so a long one is deleted there too. No source is
+  read meanwhile. If it takes longer than a second a WARN names the file and its size:
+  `comparing this file with what was archived takes longer than a pass has for it`. An engine
+  that is stopped just then waits until it is done. If it is killed instead, the file stays and
+  is compared from its start later. After the last read the file's times are compared once
+  more, for where no lease can be taken.
 
 Limits, stated plainly:
 
@@ -965,8 +1029,9 @@ Limits, stated plainly:
     same, the file is read on. If not, it is read from byte 0, with the WARN `file
     replaced at the same inode (made at ...)`. The digest is not known after a start
     from a row written before v0.12.0, after a start that also committed a verified
-    batch above that row, once a failed range above byte 0 was read a second time,
-    and for a file that was renamed while the engine ran. There the first page can
+    batch above that row, once a failed range above byte 0 was read a second time
+    without `delete_after_commit`, and for a file that was renamed while a batch of
+    it was on its way. There the first page can
     stand for it: if it reaches as far as the position, as it does in every file of
     up to 4 KiB, it holds every byte that was read, and is compared instead. In a
     longer file the times alone decide, and the old file is read again from byte 0,
@@ -1092,8 +1157,10 @@ Limits, stated plainly:
     (under 64 KiB) and checks that they, after the row's chain value, give
     the row's digest; when they do not, or the row has none, that cursor
     records no digest until it reads the file from byte 0 again. A re-read
-    of a rotated file, and a file adopted by a running rename, record none
-    either.
+    of a rotated file records none either. A file adopted by a running rename
+    carries its digest on if all that was read of it was committed by then,
+    and else records none. With `delete_after_commit` a rewind to the committed
+    end carries that end's digest on.
   - **What a start reads for this (#736).** The seeds are taken from the
     ledger a path at a time, so the rows themselves are not held. Only when a
     matched file is there that is not empty and that no seed names is the

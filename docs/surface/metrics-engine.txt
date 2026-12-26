@@ -12,6 +12,7 @@ vtop_commits_total counter format,source_type,tenant
 vtop_compression_ratio histogram format,source_type,tenant
 vtop_failed_total counter format,source_type,tenant
 vtop_file_delete_decisions_total counter outcome
+vtop_file_delete_waiting_bytes gauge
 vtop_inflight_batches gauge
 vtop_kafka_partition_events_total counter event
 vtop_last_cycle_timestamp_seconds gauge
