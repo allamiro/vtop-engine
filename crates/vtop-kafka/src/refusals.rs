@@ -76,11 +76,12 @@ impl Refusal {
     }
 }
 
-/// Monotonic totals, one per [`Refusal`], shared between the gateway that
-/// counts and the collector that exports.
+/// Monotonic totals, one per [`Refusal`] and one of the sessions that failed,
+/// shared between the gateway that counts and the collector that exports.
 #[derive(Debug, Default)]
 pub struct Refusals {
     counts: [AtomicU64; Refusal::ALL.len()],
+    sessions_failed: AtomicU64,
 }
 
 impl Refusals {
@@ -88,6 +89,17 @@ impl Refusals {
     /// caller can rate-limit its log line on the same number.
     pub fn count(&self, refusal: Refusal) -> u64 {
         self.counts[refusal.index()].fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Count one session that ended on a fault of this node, and return the
+    /// new total.
+    pub fn session_failed(&self) -> u64 {
+        self.sessions_failed.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Sessions that ended on a fault of this node.
+    pub fn sessions_failed(&self) -> u64 {
+        self.sessions_failed.load(Ordering::Relaxed)
     }
 
     /// The total for one kind.

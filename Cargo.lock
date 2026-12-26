@@ -4155,6 +4155,7 @@ version = "0.12.15"
 dependencies = [
  "async-trait",
  "flate2",
+ "futures",
  "rdkafka",
  "sha2 0.11.3",
  "tempfile",

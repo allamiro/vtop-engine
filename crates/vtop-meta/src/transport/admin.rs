@@ -407,7 +407,8 @@ impl AdminServer {
     pub fn with_max_connections(mut self, max: usize) -> Self {
         self.limit = Arc::new(
             ConnectionLimit::meta_admin(max)
-                .with_handshake_deadline(self.limit.handshake_deadline()),
+                .with_handshake_deadline(self.limit.handshake_deadline())
+                .with_idle_limit(self.limit.idle_limit()),
         );
         self
     }
@@ -418,7 +419,21 @@ impl AdminServer {
     /// cannot hold a slot.
     pub fn with_handshake_deadline(mut self, deadline: std::time::Duration) -> Self {
         self.limit = Arc::new(
-            ConnectionLimit::meta_admin(self.limit.max()).with_handshake_deadline(deadline),
+            ConnectionLimit::meta_admin(self.limit.max())
+                .with_handshake_deadline(deadline)
+                .with_idle_limit(self.limit.idle_limit()),
+        );
+        self
+    }
+
+    /// Close a served connection after `limit` without a request (default
+    /// [`super::limit::DEFAULT_IDLE_LIMIT`]), so an idle client cannot hold a
+    /// slot.
+    pub fn with_idle_limit(mut self, limit: std::time::Duration) -> Self {
+        self.limit = Arc::new(
+            ConnectionLimit::meta_admin(self.limit.max())
+                .with_handshake_deadline(self.limit.handshake_deadline())
+                .with_idle_limit(limit),
         );
         self
     }
@@ -625,7 +640,13 @@ async fn serve_admin_connection(
                 }
             }
         } else {
-            read_frame(&mut stream).await
+            match tokio::time::timeout(limit.idle_limit(), read_frame(&mut stream)).await {
+                Ok(read) => read,
+                Err(_) => {
+                    limit.idle_expired(peer);
+                    return Ok(());
+                }
+            }
         };
         let frame = match read {
             Ok(frame) => frame,
@@ -668,7 +689,13 @@ async fn serve_admin_connection(
                 .encode()?,
             },
         };
-        write_frame(&mut stream, &response).await?;
+        // A client that does not take its answer holds its slot too.
+        let written = write_frame(&mut stream, &response);
+        let Ok(written) = tokio::time::timeout(limit.idle_limit(), written).await else {
+            limit.idle_expired(peer);
+            return Ok(());
+        };
+        written?;
     }
 }
 
@@ -3612,6 +3639,52 @@ mod tests {
         let task = tokio::spawn(server.serve(listener));
         crate::transport::limit::probe::a_silent_connection_loses_its_slot_at_the_deadline(
             addr, &limit,
+        )
+        .await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_idle_admin_connection_gives_its_slot_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = AdminServer::plaintext(
+            Arc::new(CountingHandler::default()) as Arc<dyn AdminHandler>,
+            AdminAuthorizer::permissive(),
+        )
+        .expect("a permissive plaintext endpoint is allowed")
+        .with_idle_limit(Duration::from_secs(1))
+        .with_max_connections(1);
+        let limit = server.connection_limit();
+        let task = tokio::spawn(server.serve(listener));
+        let request = VtpmFrame {
+            kind: KIND_ADMIN_STATUS_REQ,
+            payload: AdminStatusRequest.encode(),
+        };
+        crate::transport::limit::probe::an_idle_connection_loses_its_slot(addr, &limit, &request)
+            .await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_admin_client_that_takes_no_answer_loses_its_slot() {
+        let listener = crate::transport::limit::probe::small_buffer_listener();
+        let addr = listener.local_addr().unwrap();
+        let server = AdminServer::plaintext(
+            Arc::new(CountingHandler::default()) as Arc<dyn AdminHandler>,
+            AdminAuthorizer::permissive(),
+        )
+        .expect("a permissive plaintext endpoint is allowed")
+        .with_idle_limit(Duration::from_secs(1))
+        .with_max_connections(1);
+        let limit = server.connection_limit();
+        let task = tokio::spawn(server.serve(listener));
+        let request = VtpmFrame {
+            kind: KIND_ADMIN_STATUS_REQ,
+            payload: AdminStatusRequest.encode(),
+        };
+        crate::transport::limit::probe::a_client_that_takes_no_answer_loses_its_slot(
+            addr, &limit, &request,
         )
         .await;
         task.abort();

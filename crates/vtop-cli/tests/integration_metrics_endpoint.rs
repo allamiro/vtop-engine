@@ -737,14 +737,20 @@ async fn connection_cap_rejects_excess_and_recovers() {
         .expect("endpoint must start");
     std::env::remove_var(metrics_server::ADDR_ENV);
 
-    // Fill every permit with idle connections that send nothing.
+    // Fill every permit with idle connections that send nothing, from two
+    // addresses, because one gets half of them. Linux has all of 127.0.0.0/8;
+    // elsewhere both are the same, and the connection over the cap is closed
+    // for its address.
+    let connect_from = |last: u8| async move {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        let last = if cfg!(target_os = "linux") { last } else { 1 };
+        socket.bind(([127, 0, 0, last], 0).into()).unwrap();
+        socket.connect(addr).await.expect("connect")
+    };
     let mut parked = Vec::new();
-    for _ in 0..metrics_server::MAX_CONNECTIONS {
-        parked.push(
-            tokio::net::TcpStream::connect(addr)
-                .await
-                .expect("parked connect"),
-        );
+    for _ in 0..metrics_server::MAX_CONNECTIONS / 2 {
+        parked.push(connect_from(2).await);
+        parked.push(connect_from(3).await);
     }
     // Give the accept loop a beat to take the permits.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -752,9 +758,7 @@ async fn connection_cap_rejects_excess_and_recovers() {
     // The connection over the cap is accepted by the OS but closed by the
     // server without being served: the read must hit EOF fast, NOT wait out
     // the 10s connection deadline (which would mean it held a task).
-    let mut over = tokio::net::TcpStream::connect(addr)
-        .await
-        .expect("over-cap connect");
+    let mut over = connect_from(4).await;
     let mut buf = [0u8; 64];
     let n = tokio::time::timeout(std::time::Duration::from_secs(3), over.read(&mut buf))
         .await

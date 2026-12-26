@@ -163,6 +163,8 @@ impl NodeObservability {
             .map_err(|error| format!("register certificate end dates: {error}"))?;
         vtop_observe::certificates::register_reloads(&registry)
             .map_err(|error| format!("register certificate reloads: {error}"))?;
+        vtop_observe::server::register_failures(&registry)
+            .map_err(|error| format!("register failed scrapes: {error}"))?;
         let connection_limits = ConnectionLimits::default();
         registry
             .register(Box::new(ConnectionLimitCollector::new(Arc::clone(
@@ -2493,13 +2495,15 @@ impl Collector for ServerCollector {
 ///
 /// `reason` is `capacity` (closed at accept, the cap was reached) or
 /// `handshake_timeout` (no first request within the handshake deadline, so
-/// a silent socket cannot keep its slot). `plane` is a closed set: `meta_peer` and `meta_admin` on a metadata node,
+/// a silent socket cannot keep its slot) or `idle_timeout` (no further request
+/// on a metadata plane within the idle limit). `plane` is a closed set: `meta_peer` and `meta_admin` on a metadata node,
 /// `replica` on a data node. Any increase means a peer opened more
 /// connections than the node's `max_*_connections` allows: legitimate load
 /// that needs a higher cap, or a flood.
 pub struct ConnectionLimitCollector {
     limits: ConnectionLimits,
     refused: CounterFamily,
+    failed: CounterFamily,
 }
 
 impl ConnectionLimitCollector {
@@ -2509,9 +2513,17 @@ impl ConnectionLimitCollector {
             refused: CounterFamily::new(
                 "listener_connections_refused_total",
                 "Connections a capped listener closed, by listener and why: capacity (closed at \
-                 accept, the listener already held its max_*_connections) or handshake_timeout \
-                 (no first request within the handshake deadline)",
+                 accept, the listener already held its max_*_connections), handshake_timeout \
+                 (no first request within the handshake deadline) or idle_timeout (no further \
+                 request, or an answer not taken, within the idle limit; the replica plane has \
+                 no idle limit)",
                 &["plane", "reason"],
+            )?,
+            failed: CounterFamily::new(
+                "listener_connections_failed_total",
+                "Connections of a capped listener that ended on a fault of this node, by \
+                 listener; the listener and its other connections went on",
+                &["plane"],
             )?,
         })
     }
@@ -2519,7 +2531,7 @@ impl ConnectionLimitCollector {
 
 impl Collector for ConnectionLimitCollector {
     fn desc(&self) -> Vec<&Desc> {
-        vec![&self.refused.desc]
+        vec![&self.refused.desc, &self.failed.desc]
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
@@ -2527,15 +2539,25 @@ impl Collector for ConnectionLimitCollector {
             .limits
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        vec![self.refused.family(limits.iter().flat_map(|limit| {
+        let refused = self.refused.family(limits.iter().flat_map(|limit| {
             [
                 (vec![limit.label(), "capacity"], limit.refused_total()),
                 (
                     vec![limit.label(), "handshake_timeout"],
                     limit.handshake_timeouts_total(),
                 ),
+                (
+                    vec![limit.label(), "idle_timeout"],
+                    limit.idle_timeouts_total(),
+                ),
             ]
-        }))]
+        }));
+        let failed = self.failed.family(
+            limits
+                .iter()
+                .map(|limit| (vec![limit.label()], limit.failed_total())),
+        );
+        vec![refused, failed]
     }
 }
 
@@ -2784,9 +2806,13 @@ impl Collector for PromotionRefusalCollector {
 /// closed set ([`vtop_kafka::Refusal`]): an api key a client sends is never a
 /// label, and every key the gateway does not serve is `api="unserved"`.
 /// Every series is exported from the first scrape, at zero.
+///
+/// And the gateway's sessions that ended on a fault of this node, as
+/// `vtop_kafka_sessions_failed_total`.
 pub struct KafkaRefusalCollector {
     refusals: Arc<vtop_kafka::Refusals>,
     family: CounterFamily,
+    sessions_failed: CounterFamily,
 }
 
 impl KafkaRefusalCollector {
@@ -2802,22 +2828,31 @@ impl KafkaRefusalCollector {
                  answered NOT_LEADER_OR_FOLLOWER because it does not hold the range",
                 &["api", "reason"],
             )?,
+            sessions_failed: CounterFamily::new(
+                "kafka_sessions_failed_total",
+                "Kafka sessions that ended on a fault of this node; the other sessions went on",
+                &[],
+            )?,
         })
     }
 }
 
 impl Collector for KafkaRefusalCollector {
     fn desc(&self) -> Vec<&Desc> {
-        vec![&self.family.desc]
+        vec![&self.family.desc, &self.sessions_failed.desc]
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        vec![self.family.family(
-            self.refusals
-                .snapshot()
-                .into_iter()
-                .map(|(refusal, total)| (vec![refusal.api(), refusal.reason()], total)),
-        )]
+        vec![
+            self.family.family(
+                self.refusals
+                    .snapshot()
+                    .into_iter()
+                    .map(|(refusal, total)| (vec![refusal.api(), refusal.reason()], total)),
+            ),
+            self.sessions_failed
+                .family([(Vec::new(), self.refusals.sessions_failed())]),
+        ]
     }
 }
 
@@ -3929,6 +3964,7 @@ mod tests {
     #[test]
     fn kafka_refusals_are_exported_by_api_and_reason() {
         let refusals = Arc::new(vtop_kafka::Refusals::default());
+        refusals.session_failed();
         let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
         registry
             .register(Box::new(
@@ -3937,6 +3973,7 @@ mod tests {
             .unwrap();
         let text = scrape(&registry);
         for series in [
+            "vtop_kafka_sessions_failed_total 1",
             r#"vtop_kafka_requests_refused_total{api="offset_commit",reason="no_offset_store"} 0"#,
             r#"vtop_kafka_requests_refused_total{api="unserved",reason="unserved_api"} 0"#,
             r#"vtop_kafka_requests_refused_total{api="produce",reason="not_leader"} 0"#,
@@ -4930,6 +4967,7 @@ mod tests {
         let _held = peer.admit(from).unwrap();
         assert!(peer.admit(from).is_none());
         assert!(peer.admit(from).is_none());
+        admin.idle_expired(from);
         // One NodeObservability, as a co-located process shares between its
         // metadata and data roles: each role adds its listeners, and nothing
         // registers a second collector (review: that refused the process).
@@ -4941,6 +4979,16 @@ mod tests {
         assert!(
             text.contains(
                 r#"vtop_listener_connections_refused_total{plane="meta_peer",reason="handshake_timeout"} 0"#
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#"vtop_listener_connections_failed_total{plane="replica"} 0"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r#"vtop_listener_connections_refused_total{plane="meta_admin",reason="idle_timeout"} 1"#
             ),
             "{text}"
         );
