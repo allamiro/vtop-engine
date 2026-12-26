@@ -17,6 +17,7 @@
 #   log-*.vmlog                      the log chunks (VTOPMLG1 chunk, VTOPMLE1 entries)
 #   snapshot-*.vmsnap                the state snapshot (VTOPMSN1)
 #   meta.hardstate, meta.applied, meta.purged, meta.membership_log_id
+#   meta.lock                        empty; from a release that locks the directory
 # and in <workdir>/expect.txt what the writer itself reported, one `key value`
 # per line, which a reader of the directory is checked against:
 #   cluster_id, voters, feature_level, node_generation, node_addr, topic,
