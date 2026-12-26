@@ -1846,6 +1846,8 @@ struct ProvenCopy {
     archived: Archived,
     /// The page that ends where the archived bytes do.
     tail: Option<ContentFingerprint>,
+    /// The ctime that `file` had before it was hashed.
+    ctime: Option<DateTime<Utc>>,
 }
 
 /// Whether `file` holds exactly the bytes that were read below `of`'s end
@@ -1920,6 +1922,7 @@ fn prove_copy(
     unchanged.then(|| ProvenCopy {
         archived,
         tail: ContentFingerprint::of_tail(&tail),
+        ctime: ctime_at(&before),
     })
 }
 
@@ -2408,7 +2411,7 @@ impl FileSource {
                 inode: Some(inode),
                 ..row.archived.clone()
             };
-            self.note_resumed(&path, at, row, row.prefix.clone());
+            self.note_resumed(&path, at, row, row.prefix.clone(), row.ctime);
             self.seed_ctime(&path, row.ctime);
             // The old path's seed names the file too, at a committed point
             // that is no longer the newest once this path archives more of
@@ -2577,7 +2580,7 @@ impl FileSource {
                 row.path
             );
         }
-        let (digest, tail) = (digest?, copy.tail);
+        let (digest, tail, ctime) = (digest?, copy.tail, copy.ctime);
         self.seed_committed_from(
             &path,
             at,
@@ -2587,6 +2590,7 @@ impl FileSource {
             tail.clone(),
         );
         self.seed_prefix_digest(&path, at, Some(digest.clone()));
+        self.seed_ctime(&path, ctime);
         // Not the end of `row`: between the two a range may be missing.
         let resumed = ArchivedEnd {
             inode: Some(inode),
@@ -2594,7 +2598,7 @@ impl FileSource {
             content: row.archived.content.clone(),
             tail,
         };
-        self.note_resumed(&path, resumed, row, Some(digest));
+        self.note_resumed(&path, resumed, row, Some(digest), ctime);
         tracing::info!(
             path = %path,
             from_path = %row.path,
@@ -4662,18 +4666,16 @@ impl FileSource {
         })
     }
 
-    /// Whether a start resumed the file of the range `start`..`end` at a byte
-    /// within it, for what is archived under another path.
-    pub fn resumed_within(&self, start: &ProgressMarker, end: &ProgressMarker) -> bool {
-        let (
-            ProgressMarker::File {
-                path,
-                inode,
-                start_byte,
-                ..
-            },
-            ProgressMarker::File { end_byte, .. },
-        ) = (start, end)
+    /// Whether a start resumed the file of a range that begins at `start` above
+    /// that byte, for what is archived under another path: the first bytes of
+    /// the range are, or all of them.
+    pub fn resumed_above(&self, start: &ProgressMarker) -> bool {
+        let ProgressMarker::File {
+            path,
+            inode,
+            start_byte,
+            ..
+        } = start
         else {
             return false;
         };
@@ -4685,17 +4687,20 @@ impl FileSource {
         else {
             return false;
         };
-        inode == of && start_byte < at && at < end_byte
+        inode == of && start_byte < at
     }
 
     /// The file at `path` resumes at `at`: every byte below is archived, under
-    /// the path of `row`, and `prefix` is their digest.
+    /// the path of `row`, and `prefix` is their digest. `seen` is a ctime the
+    /// file had: a new one that is given its inode was made later, and its bytes
+    /// are archived nowhere ([`crate::new_file`]).
     fn note_resumed(
         &mut self,
         path: &str,
         at: ArchivedEnd,
         row: &CommittedFile,
         prefix: Option<PrefixDigest>,
+        seen: Option<DateTime<Utc>>,
     ) {
         let end = at.end_byte;
         let marker = ProgressMarker::File {
@@ -4707,7 +4712,7 @@ impl FileSource {
             mtime: String::new(),
             content_fingerprint: at.content,
             tail_fingerprint: at.tail,
-            ctime: None,
+            ctime: seen.map(|seen| seen.to_rfc3339()),
             prefix_digest: prefix,
         };
         self.resumed.insert(path.to_string(), marker);
@@ -19110,13 +19115,13 @@ mod tests {
         assert_eq!(lines_of(&mut fs, &log2).await, vec!["b3"]);
     }
 
-    /// A start that resumes a renamed file inside a range that failed under
-    /// its new name says so: the part below is archived under the old name.
-    /// It says nothing of a range that lies on one side of that place, of
-    /// another file at the path, or of another path.
+    /// A start that resumes a renamed file above the first byte of a range that
+    /// failed under its new name says so: what is below is archived under the
+    /// old name. It says nothing of a range that begins at that place or above
+    /// it, of another file at the path, or of another path.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_start_knows_which_ranges_it_resumed_a_renamed_file_inside() {
+    async fn a_start_knows_which_ranges_it_resumed_a_renamed_file_above() {
         let dir = tempfile::tempdir().unwrap();
         let p = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
         let (log, log1) = (p("app.log"), p("app.log.1"));
@@ -19129,17 +19134,14 @@ mod tests {
         let (fs, recognised) = restart_over(&p("app.log*"), &[(log.clone(), row, size)], false);
         assert_eq!((recognised.len(), recognised[0].end_byte), (1, 6));
 
-        let within = |path: &str, inode: u64, start: u64, end: u64| {
-            let at = |start, end| marker_at(path, start, end, Some(inode));
-            fs.resumed_within(&at(start, start), &at(start, end))
+        let above = |path: &str, inode: u64, start: u64| {
+            fs.resumed_above(&marker_at(path, start, start, Some(inode)))
         };
-        assert!(within(&log1, inode, 0, 9), "the whole file");
-        assert!(within(&log1, inode, 3, 9), "a part above and one below");
-        for (start, end) in [(0, 3), (0, 6), (6, 9), (7, 9)] {
-            assert!(!within(&log1, inode, start, end), "{start}..{end}");
+        for (start, is) in [(0, true), (5, true), (6, false), (7, false)] {
+            assert_eq!(above(&log1, inode, start), is, "from byte {start}");
         }
-        assert!(!within(&log1, inode + 1, 0, 9), "another file");
-        assert!(!within(&log, inode, 0, 9), "another path");
+        assert!(!above(&log1, inode + 1, 0), "another file");
+        assert!(!above(&log, inode, 0), "another path");
     }
 
     /// #748: of two rows of other paths that both prove the file, the

@@ -178,11 +178,12 @@ impl Evidence {
 
     /// Look for the file: among the descriptors `held`, each with whether it was
     /// when the range was read, at its path, and where a rotation leaves it, if
-    /// the source looks there: `named` lists the names an inode has now.
+    /// the source looks there: `named` lists the names an inode has now, and says
+    /// if it could not look everywhere.
     pub(crate) fn reach<'a>(
         self,
         held: impl Iterator<Item = (&'a File, bool)>,
-        named: Option<impl FnOnce(&str, u64) -> io::Result<Vec<PathBuf>>>,
+        named: Option<impl FnOnce(&str, u64) -> (Vec<PathBuf>, Option<io::Error>)>,
         kind: Kind,
         format: &TelemetryFormat,
         new_files: &Arc<NewFiles>,
@@ -232,23 +233,19 @@ impl Evidence {
             Err(error) => errors.push(error),
         }
         if let Some(named) = named {
-            match named(&self.path, self.inode) {
-                Ok(names) => {
-                    for name in names {
-                        match continuity::open_regular(&name) {
-                            Ok(file) => {
-                                if let Some(file) = same(file, false) {
-                                    return here(file);
-                                }
-                            }
-                            Err(error) if continuity::settles(&error) => {}
-                            Err(error) => errors.push(error),
+            let (names, unlisted) = named(&self.path, self.inode);
+            for name in names {
+                match continuity::open_regular(&name) {
+                    Ok(file) => {
+                        if let Some(file) = same(file, false) {
+                            return here(file);
                         }
                     }
+                    Err(error) if continuity::settles(&error) => {}
+                    Err(error) => errors.push(error),
                 }
-                Err(error) if continuity::settles(&error) => {}
-                Err(error) => errors.push(error),
             }
+            errors.extend(unlisted.filter(|error| !continuity::settles(error)));
         }
         match (unknown.or_else(|| errors.into_iter().next()), other) {
             (Some(error), _) => Reached::Unopenable(error),
@@ -285,6 +282,12 @@ impl RangeFile {
             Some(at) if self.holds(at, at)? => Ok(Some(at)),
             _ => Ok(None),
         }
+    }
+
+    /// For tests in other crates: read from `file` from now on.
+    #[doc(hidden)]
+    pub fn read_through(&mut self, file: File) {
+        self.file = Arc::new(file);
     }
 
     /// Whether the range between two markers, a committed row's, was read from
