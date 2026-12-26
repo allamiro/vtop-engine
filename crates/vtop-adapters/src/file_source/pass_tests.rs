@@ -70,6 +70,7 @@ fn held_text(held: &HeldFile) -> String {
         committed,
         min_len,
         tail,
+        since: _,
         touched: _,
         fed,
     } = held;
@@ -424,15 +425,16 @@ fn append(path: &Path, text: &str) {
 /// Seed `path` as a restart does, archived up to `end`.
 fn seed(fs: &mut FileSource, path: &str, end: usize) {
     let bytes = std::fs::read(path).unwrap();
-    let inode = inode_of(&std::fs::metadata(path).unwrap());
+    let md = std::fs::metadata(path).unwrap();
     fs.seed_committed_from(
         path,
         end as u64,
-        inode,
+        inode_of(&md),
         Some(bytes.len() as u64),
         ContentFingerprint::of(&bytes),
         ContentFingerprint::of_tail(&bytes[..end]),
     );
+    fs.seed_ctime(path, ctime_at(&md));
     let mut chain = PrefixChain::new();
     chain.update(&bytes[..end]);
     fs.seed_prefix_digest(path, end as u64, Some(chain.digest()));
