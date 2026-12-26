@@ -1271,7 +1271,7 @@ path needed by the distributed options is already implemented (§6.3).
 | `RUST_LOG` | log filter |
 | `VTOP_STATE_STORE` | PostgreSQL URL when named by `engine.state_store.env`; remote URLs require `sslmode=verify-full` |
 | `VTOP_METRICS_ADDR` | opt-in Prometheus metrics + readiness endpoint (e.g. `0.0.0.0:9090`); nothing listens unless set |
-| `VTOP_METRICS_TLS_CERT` / `VTOP_METRICS_TLS_KEY` | serve the metrics endpoint over TLS 1.3 (#294): both or neither — half a pair disables the endpoint rather than serving it plaintext |
+| `VTOP_METRICS_TLS_CERT` / `VTOP_METRICS_TLS_KEY` | serve the metrics endpoint over TLS 1.3 (#294): both or neither — half a pair disables the endpoint rather than serving it plaintext. A renewed certificate is taken over without a restart if the file also has [the CA's certificate](deploy/cluster-plane.md#the-certificate-of-a-metrics-endpoint) |
 | `VTOP_METRICS_TLS_CLIENT_CA` | with the pair above, make the endpoint mutual: only scrapers presenting a certificate under this CA are served |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` (or `..._TRACES_ENDPOINT` / `..._METRICS_ENDPOINT`) | OpenTelemetry export over OTLP/HTTP (#683): traces, and the `/metrics` series. Nothing is exported, and no exporter exists, unless one is set. Every standard `OTEL_*` variable honoured, with its default, is listed in [observability/README.md](../observability/README.md#opentelemetry); one set to something unsupported stops the process at startup |
 | `OTEL_SERVICE_NAME` | `service.name` (default `vtop-engine`; `vtop-node` for the nodes) |

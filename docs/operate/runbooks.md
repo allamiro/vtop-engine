@@ -1261,12 +1261,11 @@ It logs a WARN at its start and once a day. The line names the file and the date
 `vtop_tls_certificate_not_after_timestamp_seconds`. Look at the file on disk with
 `openssl x509 -enddate -noout -in <file>`. If it has a later date, it was renewed
 and the process has not taken it over. The WARN in its log says why
-(`waits for a restart`, or what is wrong with the file). A metrics endpoint
-(`plane="metrics"`) always needs a restart. Look at the other nodes too:
-certificates made on one day end on one day.
+(`waits for a restart`, or what is wrong with the file). Look at the other nodes
+too: certificates made on one day end on one day.
 
-**What to do.** For `cert`, replace the certificate and its key. A node takes a
-certificate from the same CA with the same names over within a minute, without a
+**What to do.** For `cert`, replace the certificate and its key. The process takes
+a certificate from the same CA with the same names over within a minute, without a
 restart. If its log says `waits for a restart`, the line has the reason:
 
 - **Another CA:** do not restart before every node and client trusts it.
@@ -1275,6 +1274,9 @@ restart. If its log says `waits for a restart`, the line has the reason:
   first that it is the right certificate for it, and complete.
 - **This process shows another one:** it was renewed in another file. If this file
   still has the old one, replace it too. Otherwise there is nothing to do.
+- **A self-signed certificate, or a metrics endpoint
+  [whose files lack its CA](../deploy/cluster-plane.md#the-certificate-of-a-metrics-endpoint):**
+  whoever connects has to trust the new certificate. A restart takes it.
 
 Then restart one node at a time. For `ca`, add the next CA to the `ca` file on every
 node and client and restart them, before any certificate comes from it. If a CA in
@@ -1304,14 +1306,13 @@ writes. A process whose metrics endpoint has the ended certificate can no longer
 be scraped: this alert then goes silent for it and `up` is 0. Do not take that as
 the end of the problem.
 
-**What to do.** Replace the certificate and its key. A node takes them over within a
-minute, also after the end, if the same CA signed them and the names are the same.
-Its log says so, and then there is nothing to restart. If it says
+**What to do.** Replace the certificate and its key. The process takes them over
+within a minute, also after the end, if the same CA signed them and the names are
+the same. Its log says so, and then there is nothing to restart. If it says
 `waits for a restart`, read the reason in that line first: the others refuse the
 process after a restart if its certificate is from a CA they do not trust, or has
-another name. A metrics endpoint (`plane="metrics"`) needs a restart. Do not restart
-anything before its new files are in place: the restart ends the connections that
-still work.
+another name. Do not restart anything before its new files are in place: the restart
+ends the connections that still work.
 
 If you have to restart and certificates have ended already, the order matters. If a
 majority of the metadata nodes has ended, restart those first. If only data nodes
