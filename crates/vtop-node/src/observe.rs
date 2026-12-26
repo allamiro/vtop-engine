@@ -2275,6 +2275,7 @@ pub struct ServerCollector {
     requests: CounterFamily,
     sessions_accepted: CounterFamily,
     sessions_refused: CounterFamily,
+    sessions_failed: CounterFamily,
     produced_records: CounterFamily,
     produced_bytes: CounterFamily,
     fetched_records: CounterFamily,
@@ -2309,6 +2310,11 @@ impl ServerCollector {
                 "broker_sessions_refused_total",
                 "Connections that never became a session, by why they were turned away",
                 &["reason"],
+            )?,
+            sessions_failed: CounterFamily::new(
+                "broker_sessions_failed_total",
+                "Sessions that ended on a fault of this node; the other sessions went on",
+                &[],
             )?,
             produced_records: CounterFamily::new(
                 "broker_produced_records_total",
@@ -2395,6 +2401,8 @@ impl ServerCollector {
                     self.metrics.sessions_refused_no_broker_total(),
                 ),
             ]),
+            self.sessions_failed
+                .family([(Vec::new(), self.metrics.sessions_failed_total())]),
             self.produced_records
                 .family([(Vec::new(), self.metrics.records_produced_total())]),
             self.produced_bytes
@@ -2455,6 +2463,7 @@ impl Collector for ServerCollector {
             &self.requests.desc,
             &self.sessions_accepted.desc,
             &self.sessions_refused.desc,
+            &self.sessions_failed.desc,
             &self.produced_records.desc,
             &self.produced_bytes.desc,
             &self.fetched_records.desc,
@@ -4082,7 +4091,12 @@ mod tests {
         metrics.session_opened(vtop_protocol::Role::Consumer);
         metrics.session_closed(vtop_protocol::Role::Consumer);
         metrics.session_refused_at_capacity();
+        metrics.session_failed();
         let text = scrape(&server_registry(metrics));
+        assert!(
+            text.contains("vtop_broker_sessions_failed_total 1"),
+            "{text}"
+        );
         assert!(
             text.contains(r#"vtop_broker_sessions_active{role="producer"} 1"#),
             "{text}"

@@ -62,6 +62,7 @@ vtop_broker_segment_recovery_recovered_records gauge
 vtop_broker_segment_recovery_truncated_bytes gauge
 vtop_broker_sessions_accepted_total counter role
 vtop_broker_sessions_active gauge role
+vtop_broker_sessions_failed_total counter
 vtop_broker_sessions_refused_total counter reason
 vtop_kafka_gateway_serving gauge
 vtop_kafka_requests_refused_total counter api,reason
