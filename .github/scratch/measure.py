@@ -7,7 +7,7 @@ from confluent_kafka.admin import AdminClient, NewPartitions, NewTopic
 a = argparse.ArgumentParser()
 a.add_argument("--name"); a.add_argument("--engine"); a.add_argument("--kind", choices=["topics", "one-topic", "busy-quiet", "two-busy", "inflow", "faults", "many-one", "many-all", "once"])
 a.add_argument("--answer-mib", type=int); a.add_argument("--no-stall-check", action="store_true"); a.add_argument("--most", type=int, default=900)
-a.add_argument("--client", default=""); a.add_argument("--delay-ms", type=int, default=0); a.add_argument("--memory-mib", type=int, default=8000); a.add_argument("--wire", action="store_true")
+a.add_argument("--client", default=""); a.add_argument("--delay-ms", type=int, default=0); a.add_argument("--memory-mib", type=int, default=8000); a.add_argument("--wire", action="store_true"); a.add_argument("--whole-mib", type=int, default=0)
 a = a.parse_args()
 N, AGE, KEEP, RECORD, STORE_MS, LEAST, MOST, READ_BY = 60, 30, 32 * 1024, 1024, 500, 330, a.most, 300
 if a.kind == "topics":
@@ -16,7 +16,7 @@ elif a.kind in ("one-topic", "faults"):
     parts = [(a.name, i) for i in range(N)]; quiet = []
 elif a.kind in ("many-one", "many-all"):
     N = 1000; parts = [(a.name, i) for i in range(N)]; quiet = []; LEAST = MOST = 180
-    KEEP = 4096 if a.kind == "many-all" else 262144
+    KEEP = 4096 if a.kind == "many-all" else (a.whole_mib or 256) * 1024
 elif a.kind == "once":
     parts = [(f"{a.name}-000", i) for i in range(N)] + [(f"{a.name}-001", 0)]; quiet = []; KEEP = 8192
 else:
@@ -164,7 +164,7 @@ while True:
         time.sleep(2)
         for i in (N, N + 1): place[a.name, i] = i; parts.append((a.name, i)); written[a.name, i] = 0
     for p in parts:
-        if a.kind == "many-one" and p[1] != 500: continue
+        if a.whole_mib or a.kind == "many-one" and p[1] != 500: continue  # all of it is there already
         if p in chunks:
             # The inflow so far, in records: whole steps, and the part of this one.
             due = sum(rate * max(0, min(STEP, t - i * STEP)) for i, rate in enumerate(STEPS)) * 2**20 / RECORD / len(small)
@@ -178,8 +178,8 @@ cpu = int(show("CPUUsageNSec")) / 1e9
 producer.flush(60)
 rows = [r for r in ledger() if r[1] <= ended]
 if a.delay_ms: subprocess.run(["sudo", "tc", "qdisc", "del", "dev", "docker0", "root"], check=True)
+log = open(f"{root}/engine.log").read().splitlines()  # before the stop: what it reads while it stops does not count
 subprocess.run(["sudo", "systemctl", "stop", unit]); subprocess.run(["sudo", "systemctl", "reset-failed", unit], stderr=subprocess.DEVNULL)
-log = open(f"{root}/engine.log").read().splitlines()
 mib = sum(r[2] for r in rows) * RECORD / 2**20; rate = mib / took; most = limit(rate)
 def longest(times): at = [began] + sorted(times) + [ended]; return max(y - x for x, y in zip(at, at[1:]))
 taken = sum(int(l.split()[3][5:]) for l in log if l.startswith("SCRATCH served")) * RECORD / 2**20
@@ -204,6 +204,12 @@ if N <= 60: print("  place:first commit s/longest gap s/turns/MiB  " + " ".join(
 first_read = {p: min(turns[p]) - began if turns[p] else float("inf") for p in parts}
 late = [place[p] for p in parts if first_read[p] > READ_BY]
 listed = [int(l.split("us=")[1]) / 1000 for l in log if l.startswith("SCRATCH listed")]
+if a.whole_mib:
+    by = {}
+    for l in log:
+        if l.startswith("SCRATCH served"):
+            x = l.split(); k = int((int(x[2][6:]) / 1000 - began) // 20); by[k] = by.get(k, 0) + int(x[3][5:]) * RECORD / 2**20
+    print(f"  WHOLE: taken in {taken:.0f} MiB until the end, {taken / took:.2f} MiB/s; {sum(written.values()) * RECORD / 2**20 - taken:.0f} MiB of the backlog left; MiB in each 20 s: " + " ".join(f"{by.get(k, 0):.0f}" for k in range(int(took // 20))))
 passes = sum(1 for l in log if l.startswith("SCRATCH served"))
 print(f"  LINES: over the limit {len(over)}{' (undecided)' if took < most else ''}; not read in the first {READ_BY} s {len(late)}: {late[:60]}, the last first read after {max(first_read.values()):.0f} s; sent / archived {fetched / mib if mib else 0:.2f}")
 print(f"  COST: {cpu:.1f} s of CPU, {cpu / mib * 1024 if mib else 0:.2f} s per GiB archived; {passes} passes with records; {len(listed)} listings, median {statistics.median(listed) if listed else 0:.1f} ms, together {sum(listed) / 1000:.1f} s of {took:.0f} s")

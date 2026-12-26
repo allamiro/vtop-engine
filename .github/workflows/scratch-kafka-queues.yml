@@ -21,13 +21,20 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - name: "one busy partition of 1,000, 50 ms away, on the wire"
+          - name: "one busy partition of 1,000, 50 ms away, the backlog written before"
             cases: |
-              w-main main many-one --delay-ms 50 --wire
-              w-q1w100 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire
-              w-q1w10 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=10 --delay-ms 50 --wire
-              w-q2w100 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire
-              w-q8w100 queues many-one --client queued.max.messages.kbytes=8192,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire
+              b1-main main many-one --delay-ms 50 --wire --whole-mib 1024
+              b1-q1 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
+              b1-q2 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
+              b1-q8 queues many-one --client queued.max.messages.kbytes=8192,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
+              b2-main main many-one --delay-ms 50 --wire --whole-mib 1024
+              b2-q1 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
+              b2-q2 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
+              b2-q8 queues many-one --client queued.max.messages.kbytes=8192,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
+              b3-main main many-one --delay-ms 50 --wire --whole-mib 1024
+              b3-q1 queues many-one --client queued.max.messages.kbytes=1024,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
+              b3-q2 queues many-one --client queued.max.messages.kbytes=2048,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
+              b3-q8 queues many-one --client queued.max.messages.kbytes=8192,fetch.queue.backoff.ms=10,fetch.wait.max.ms=100 --delay-ms 50 --wire --whole-mib 1024
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
