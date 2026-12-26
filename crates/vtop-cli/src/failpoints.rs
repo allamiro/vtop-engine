@@ -382,6 +382,9 @@ pub(crate) mod wrap {
         ) -> Result<vtop_state::CommittedOver, VtopError> {
             self.0.committed_over(source_type, path, inode, range).await
         }
+        async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
+            self.0.was_made_before(older, newer).await
+        }
         async fn is_committed_from(
             &self,
             source_type: SourceType,
