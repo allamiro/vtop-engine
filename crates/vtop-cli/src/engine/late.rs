@@ -849,10 +849,10 @@ impl Engine {
             return Ok(is_held_by(Shown::of(rec), &by, false));
         }
         // What committed rows hold alone is no matter of the VERIFIED ones.
-        if self.archived_since(rec).await? {
+        if self.archived_since(rec).await?.is_shown() {
             return Ok(false);
         }
-        self.archived_with(rec, &verified).await
+        Ok(self.archived_with(rec, &verified).await?.is_shown())
     }
 
     /// Recovery: the store gave no answer about `rec`.
@@ -1137,6 +1137,9 @@ impl Engine {
     /// The row needs no more attention of this process.
     fn let_go(&mut self, adapter: &mut dyn SourceAdapter, batch_id: &str) {
         if let Some(row) = self.late.remove(batch_id) {
+            // It may be committed, by this process or by another one.
+            self.owed
+                .forget_the_walks_of(&row.window.start.source_type(), row.window.source());
             self.release(adapter, &row.window);
         }
     }
@@ -1428,7 +1431,7 @@ impl Engine {
                 return Ok(true);
             }
         }
-        self.proven_archived_since(rec).await
+        Ok(self.proven_archived_since(rec).await?.is_shown())
     }
 
     /// Whether another batch has committed the range of `rec`, whose object is
@@ -1457,7 +1460,7 @@ impl Engine {
                 return Ok(true);
             }
         }
-        self.archived_since(rec).await
+        Ok(self.archived_since(rec).await?.is_shown())
     }
 
     /// How the row may be committed if its object is good, or what it has to
@@ -1603,7 +1606,7 @@ impl Engine {
                 None => {
                     let verified = pass.verified.get(&unit).map_or(&[][..], Vec::as_slice);
                     match self.archived_with(row, verified).await {
-                        Ok(is_archived) => is_archived,
+                        Ok(archived) => archived.is_shown(),
                         Err(e) => return Some(format!("the ledger could not be read: {e}")),
                     }
                 }
