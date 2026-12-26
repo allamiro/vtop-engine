@@ -279,12 +279,13 @@ fn shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
                 }
             }
         }
+        // Before the line: a full stdout makes it wait, and the stop with it.
+        let _ = sender.send(true);
         // Stdout, like the ready markers: the chaos harness parses this line
         // to distinguish a drain from a hang.
         vtop_meta::stdout_line!("shutdown_signal received, draining");
         use std::io::Write;
         std::io::stdout().flush().ok();
-        let _ = sender.send(true);
         // Hold the sender for the rest of the process lifetime so receivers
         // never observe a closed channel as an implicit shutdown.
         std::future::pending::<()>().await;
