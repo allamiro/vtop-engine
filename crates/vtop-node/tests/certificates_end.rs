@@ -17,6 +17,8 @@ use vtop_meta::{AdminCandidate, AdminClient, MetaNodeId, TlsMaterial};
 const VALID: i64 = 90;
 const DAY: i64 = 86_400;
 const PATIENCE: Duration = Duration::from_secs(20);
+/// A process looks at its files every minute.
+const A_LOOK: Duration = Duration::from_secs(150);
 
 fn now() -> i64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -158,6 +160,7 @@ impl Node {
             .collect()
     }
 
+    /// With a new log.
     fn restart(&mut self) {
         let _ = self.process.kill();
         let _ = self.process.wait();
@@ -204,6 +207,15 @@ impl Node {
         .collect()
     }
 
+    /// How many looks at the files of its two planes came to `result`.
+    fn reloads(&self, result: &str) -> [Option<i64>; 2] {
+        ["meta_peer", "meta_admin"].map(|plane| {
+            self.metric(&format!(
+                "vtop_tls_certificate_reloads_total{{plane=\"{plane}\",result=\"{result}\"}}"
+            ))
+        })
+    }
+
     /// Whether this node leads and a majority has answered it lately.
     fn leads(&self) -> bool {
         self.metric("vtop_meta_raft_millis_since_quorum_ack")
@@ -211,8 +223,8 @@ impl Node {
     }
 }
 
-fn wait_until(what: &str, nodes: &[Node], mut done: impl FnMut() -> bool) {
-    let until = Instant::now() + PATIENCE;
+fn wait_until(what: &str, nodes: &[Node], patience: Duration, mut done: impl FnMut() -> bool) {
+    let until = Instant::now() + patience;
     while !done() {
         let logs: Vec<String> = nodes.iter().map(Node::log).collect();
         assert!(Instant::now() < until, "{what}:\n{}", logs.join("\n---\n"));
@@ -231,31 +243,16 @@ async fn connect(dir: &Path, node: &Node) -> Result<(), String> {
     connected.map(drop).map_err(|error| error.to_string())
 }
 
-/// Every certificate of a metadata group ends at one moment. Until then the
-/// gauge and the log say so. From then on whoever connects for the first time
-/// is refused, and since the nodes do that for every message, the group has no
-/// leader that a majority answers. New files change nothing until a process is
-/// started again, and then two of three are enough.
-///
-/// Who was connected before resumes that TLS session, which checks no
-/// certificate. A data node asks for its lease through such a client.
-///
-/// The CA ends at the same moment and is not replaced: a node goes on
-/// accepting what an ended CA issued.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_metadata_group_stops_when_its_certificates_end_until_it_is_restarted_with_new_ones() {
-    let dir = tempfile::tempdir().unwrap();
-    let dir = dir.path();
-    let end = now() + VALID;
-    let ca = Ca::new("the CA", end);
+/// Three nodes that serve and have a leader, with certificates of `ca` that
+/// end at `end`. The client is one from before the end.
+async fn group(dir: &Path, ca: &Ca, end: i64) -> (Vec<Node>, AdminClient) {
     std::fs::write(dir.join("ca.pem"), &ca.pem).unwrap();
     ca.issue(dir, "operator", "operator", end + 90 * DAY);
     for id in 1..=3 {
         ca.issue(dir, &format!("node-{id}"), &id.to_string(), end);
     }
-    let mut nodes = Node::start_all(dir);
-
-    wait_until("not every node serves", &nodes, || {
+    let nodes = Node::start_all(dir);
+    wait_until("not every node serves", &nodes, PATIENCE, || {
         nodes
             .iter()
             .all(|node| TcpStream::connect(node.admin).is_ok())
@@ -272,7 +269,32 @@ async fn a_metadata_group_stops_when_its_certificates_end_until_it_is_restarted_
     )
     .unwrap();
     client.init(vec![1, 2, 3]).await.unwrap();
-    wait_until("no leader", &nodes, || nodes.iter().any(Node::leads));
+    wait_until("no leader", &nodes, PATIENCE, || {
+        nodes.iter().any(Node::leads)
+    });
+    (nodes, client)
+}
+
+/// Every certificate of a metadata group ends at one moment. Until then the
+/// gauge and the log say so. From then on whoever connects for the first time
+/// is refused, and since the nodes do that for every message, the group has no
+/// leader that a majority answers. New files from the same CA bring it back
+/// without a restart, and two of three are enough. A node that is given a
+/// certificate of another CA says so and keeps the one it has. Started again with
+/// one that the others accept, it is back too.
+///
+/// Who was connected before resumes that TLS session, which checks no
+/// certificate. A data node asks for its lease through such a client.
+///
+/// The CA ends at the same moment and is not replaced: a node goes on
+/// accepting what an ended CA issued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_metadata_group_stops_when_its_certificates_end_until_it_has_new_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let end = now() + VALID;
+    let ca = Ca::new("the CA", end);
+    let (mut nodes, client) = group(dir, &ca, end).await;
     for node in &nodes {
         assert_eq!(node.ends(), [Some(end); 4], "node {}", node.id);
         connect(dir, node).await.unwrap();
@@ -298,35 +320,79 @@ async fn a_metadata_group_stops_when_its_certificates_end_until_it_is_restarted_
         assert!(refused.contains("certificate expired"), "{refused}");
     }
     client.status().await.expect("a client from before the end");
-    wait_until("a leader still has a majority", &nodes, || {
+    wait_until("a leader still has a majority", &nodes, PATIENCE, || {
         !nodes.iter().any(Node::leads)
     });
 
-    // The files are renewed, and no process reads them.
     let renewed = end + 90 * DAY;
-    for id in 1..=3 {
+    for id in 1..=2 {
         ca.issue(dir, &format!("node-{id}"), &id.to_string(), renewed);
     }
-    for node in &nodes {
-        let refused = connect(dir, node).await.unwrap_err();
-        assert!(refused.contains("certificate expired"), "{refused}");
-        assert_eq!(node.ends(), [Some(end); 4], "node {}", node.id);
-    }
-    assert!(!nodes.iter().any(Node::leads));
-
-    nodes[0].restart();
-    nodes[1].restart();
-    wait_until("no leader after two restarts", &nodes, || {
+    let another = Ca::new("the CA", renewed);
+    another.issue(dir, "node-3", "3", renewed);
+    wait_until("no leader with new files", &nodes, A_LOOK, || {
         nodes[..2].iter().any(Node::leads)
     });
     for node in &nodes[..2] {
         connect(dir, node).await.unwrap();
-        assert_eq!(node.ends()[..2], [Some(renewed); 2], "node {}", node.id);
-        assert!(
-            !node.log().contains("a TLS certificate in "),
-            "{}",
-            node.log()
-        );
+        let ends = [renewed, renewed, end, end].map(Some);
+        assert_eq!(node.ends(), ends, "node {}", node.id);
+        assert_eq!(node.reloads("renewed"), [Some(1); 2]);
+        let log = node.log();
+        assert!(log.contains("is taken over. It ends on "), "{log}");
+    }
+
+    wait_until("node 3 has not looked", &nodes, A_LOOK, || {
+        nodes[2].log().contains("waits for a restart")
+    });
+    let log = nodes[2].log();
+    assert!(log.contains("not signed by the CA of the old one"), "{log}");
+    assert_eq!(nodes[2].ends(), [Some(end); 4]);
+    assert_eq!(nodes[2].reloads("renewed"), [Some(0); 2]);
+    let waits = nodes[2].reloads("waits_for_restart");
+    assert!(waits.iter().all(|&looks| looks >= Some(1)), "{waits:?}");
+    let refused = connect(dir, &nodes[2]).await.unwrap_err();
+    assert!(refused.contains("certificate expired"), "{refused}");
+
+    ca.issue(dir, "node-3", "3", renewed);
+    nodes[2].restart();
+    wait_until("node 3 does not serve", &nodes, PATIENCE, || {
+        nodes[2].ends() == [renewed, renewed, end, end].map(Some)
+            && TcpStream::connect(nodes[2].admin).is_ok()
+    });
+    connect(dir, &nodes[2]).await.unwrap();
+    assert_eq!(nodes[2].reloads("renewed"), [Some(0); 2], "by the start");
+}
+
+/// The order the documentation gives: new files before the old certificates
+/// end. Nobody restarts anything, and the end of the old ones stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_metadata_group_with_renewed_files_outlives_its_first_certificates() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    // Time to start as above, and for one look after it.
+    let end = now() + VALID + 70;
+    let ca = Ca::new("the CA", end + 90 * DAY);
+    let (nodes, _) = group(dir, &ca, end).await;
+    let renewed = end + 60 * DAY;
+    for id in 1..=3 {
+        ca.issue(dir, &format!("node-{id}"), &id.to_string(), renewed);
+    }
+    wait_until("not every node has looked", &nodes, A_LOOK, || {
+        nodes
+            .iter()
+            .all(|node| node.ends()[..2] == [Some(renewed); 2])
+    });
+    assert!(now() < end, "it took over {} s to get here", VALID + 70);
+    // Longer than an answer from before the end counts in `leads`.
+    while now() <= end + 5 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    wait_until("no leader after the old end", &nodes, PATIENCE, || {
+        nodes.iter().any(Node::leads)
+    });
+    for node in &nodes {
+        connect(dir, node).await.unwrap();
     }
 }
 

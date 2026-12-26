@@ -161,6 +161,8 @@ impl NodeObservability {
         // two above: the roles load them where they need them.
         vtop_observe::certificates::register(&registry)
             .map_err(|error| format!("register certificate end dates: {error}"))?;
+        vtop_observe::certificates::register_reloads(&registry)
+            .map_err(|error| format!("register certificate reloads: {error}"))?;
         let connection_limits = ConnectionLimits::default();
         registry
             .register(Box::new(ConnectionLimitCollector::new(Arc::clone(
@@ -4857,8 +4859,9 @@ mod tests {
         // three values, the produce path's (#752), and "operation" three, what
         // a replica's storage can refuse (#727). "plane" and "part" name a
         // node's TLS files, six planes with two files each, and "journal" the
-        // two of a replica that have a limit (#727).
-        const BOUNDED: [&str; 14] = [
+        // two of a replica that have a limit (#727). "result" has three values,
+        // what came of a renewed certificate (#727).
+        const BOUNDED: [&str; 15] = [
             "role",
             "node_id",
             "state",
@@ -4873,6 +4876,7 @@ mod tests {
             "plane",
             "part",
             "journal",
+            "result",
         ];
         let observability = NodeObservability::new("data", "abc").unwrap();
         let report = RecoveryReport {

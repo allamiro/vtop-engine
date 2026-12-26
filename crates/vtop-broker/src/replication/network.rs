@@ -26,6 +26,7 @@ use tokio::time::{sleep, timeout, timeout_at};
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use uuid::Uuid;
+use vtop_meta::transport::tls::shown;
 use vtop_meta::transport::{
     judge_dialect, tls_handshake_hint, warn_rate_limited, with_tls_handshake_hint, ConnectionLimit,
     DialectVerdict, MaybeTls, DEFAULT_MAX_REPLICA_CONNECTIONS,
@@ -4517,19 +4518,21 @@ fn build_server_acceptor(material: ReplicaTlsMaterial) -> BrokerResult<TlsAccept
     .map_err(|error| {
         crate::BrokerError::InvalidConfig(format!("replica client verifier: {error}"))
     })?;
+    let certificate = shown(material.certificate_chain, material.private_key, &provider)?;
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(material.certificate_chain, material.private_key)?;
+        .with_cert_resolver(certificate);
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
 pub(crate) fn build_client_connector(material: ReplicaTlsMaterial) -> BrokerResult<TlsConnector> {
     let provider = vtop_meta::transport::tls::crypto_provider();
+    let certificate = shown(material.certificate_chain, material.private_key, &provider)?;
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(material.trust_roots)
-        .with_client_auth_cert(material.certificate_chain, material.private_key)?;
+        .with_client_cert_resolver(certificate);
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
@@ -5228,7 +5231,10 @@ mod tests {
 
     /// A self-signed certificate with Common Name `cn`, and its key.
     fn self_signed(cn: &str) -> (CertificateDer<'static>, Vec<u8>) {
-        let key = rcgen::KeyPair::generate().unwrap();
+        self_signed_by(cn, rcgen::KeyPair::generate().unwrap())
+    }
+
+    fn self_signed_by(cn: &str, key: rcgen::KeyPair) -> (CertificateDer<'static>, Vec<u8>) {
         let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
         params
@@ -5269,6 +5275,100 @@ mod tests {
         .await
         .expect("the handshake did not finish within 10 s");
         verdict
+    }
+
+    /// A renewed certificate (#727) is shown by both sides of the replica
+    /// plane and by the native plane from the next handshake on. A connection
+    /// that is open goes on.
+    #[tokio::test]
+    async fn a_renewed_certificate_is_shown_from_the_next_handshake_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        struct Nobody;
+        impl crate::SessionAuthorizer for Nobody {
+            fn authorize(&self, _: &[Vec<u8>], _: Uuid, _: vtop_protocol::Role) -> bool {
+                false
+            }
+        }
+        let ((server, server_key), (client, client_key)) = (self_signed("1"), self_signed("2"));
+        let trusts = |certificate: &CertificateDer<'static>| {
+            let mut roots = RootCertStore::empty();
+            roots.add(certificate.clone()).unwrap();
+            roots
+        };
+        let material = || ReplicaTlsMaterial {
+            certificate_chain: vec![server.clone()],
+            private_key: pkcs8(&server_key),
+            trust_roots: trusts(&client),
+        };
+        // Each connector is new, and so has no TLS session to resume: that
+        // would show the certificate of the connection before.
+        let connector = || {
+            build_client_connector(ReplicaTlsMaterial {
+                certificate_chain: vec![client.clone()],
+                private_key: pkcs8(&client_key),
+                trust_roots: trusts(&server),
+            })
+            .unwrap()
+        };
+        let connect = |acceptor: TlsAcceptor, connector: TlsConnector| async move {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let name = ServerName::try_from("localhost").unwrap();
+            let (accepted, connected) =
+                tokio::join!(acceptor.accept(near), connector.connect(name, far));
+            let (accepted, connected) = (accepted.unwrap(), connected.unwrap());
+            let leaf =
+                |certificates: Option<&[CertificateDer<'static>]>| certificates.unwrap()[0].clone();
+            let of_client = leaf(accepted.get_ref().1.peer_certificates());
+            let of_server = leaf(connected.get_ref().1.peer_certificates());
+            ((of_server, of_client), accepted, connected)
+        };
+
+        let provider = vtop_meta::transport::tls::crypto_provider();
+        let register = |certificate: &CertificateDer<'static>, key: &[u8]| {
+            let chain = vec![certificate.clone()];
+            vtop_meta::transport::tls::renewable(chain, pkcs8(key), &provider).unwrap()
+        };
+        let shown = [
+            register(&server, &server_key),
+            register(&client, &client_key),
+        ];
+        let replica = build_server_acceptor(material()).unwrap();
+        let native = crate::NativeServer::over_slot(
+            Arc::new(crate::BrokerSlot::empty()),
+            crate::ServerTlsMaterial {
+                certificate_chain: material().certificate_chain,
+                private_key: material().private_key,
+                client_roots: material().trust_roots,
+            },
+            Arc::new(Nobody),
+            crate::ServerConfig::default(),
+        );
+        let native = native.unwrap().acceptor.unwrap();
+        let (seen, mut near, mut far) = connect(replica.clone(), connector()).await;
+        assert_eq!(seen, (server.clone(), client.clone()));
+
+        // Whoever trusts a self-signed certificate trusts one with its key.
+        let renew = |cn: &str, key: &[u8]| {
+            let (certificate, _) = self_signed_by(cn, rcgen::KeyPair::try_from(key).unwrap());
+            let chain = vec![certificate.clone()];
+            let key = rustls::sign::CertifiedKey::from_der(chain, pkcs8(key), &provider);
+            (certificate, key.unwrap())
+        };
+        let renewed = [renew("1", &server_key), renew("2", &client_key)];
+        assert!(renewed[0].0 != server && renewed[1].0 != client);
+        let expected = (renewed[0].0.clone(), renewed[1].0.clone());
+        for (shown, (_, key)) in shown.iter().zip(renewed) {
+            shown.renew(key);
+        }
+        for (plane, acceptor) in [("replica", replica), ("native", native)] {
+            let (seen, ..) = connect(acceptor, connector()).await;
+            assert_eq!(seen, expected, "{plane}");
+        }
+        far.write_all(b"on").await.unwrap();
+        far.flush().await.unwrap();
+        let mut read = [0; 2];
+        near.read_exact(&mut read).await.unwrap();
+        assert_eq!(&read, b"on");
     }
 
     /// Threat T1 (#730), on the replica plane: the acceptor

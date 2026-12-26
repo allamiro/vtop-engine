@@ -63,9 +63,16 @@ shows how to mint them (ECDSA P-256).
 
 #### Renew the TLS Secrets
 
-A pod reads its certificates when it starts. After you change a Secret, restart
-the pods. With `deployment.mode: colocated`, the default, there is one StatefulSet,
-and each restart renews both roles:
+After you change a Secret, Kubernetes updates the files in the running pods. That
+can take a minute or two. A node looks at them once a minute and takes a
+certificate from the same CA with the same names over by itself. **You need no
+restart for that.** Check it in the log (`is taken over`) or by
+`vtop_tls_certificate_not_after_timestamp_seconds`.
+
+A new CA, other names, and the certificate of the metrics endpoint
+(`observability.tls.secretName`) need a restart of the pods. The log says
+`waits for a restart` for the first two, and what to check first. With `deployment.mode: colocated`, the
+default, there is one StatefulSet, and each restart renews both roles:
 
 ```bash
 kubectl -n vtop rollout restart statefulset/<fullname>
@@ -84,8 +91,9 @@ kubectl -n vtop rollout restart statefulset/<fullname>-data
 The rollout waits for `/readyz`, not for a replaced node to catch up. To check
 each one, step it with `rollingUpdate.partition`
 ([Upgrade the metadata tier](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
-If certificates have ended already, do not use these commands: they can stop ranges
-that still work, or wait for a pod that cannot catch up. Follow the last steps of
+If certificates have ended already and the new ones are from another CA, do not use
+these commands: they can stop ranges that still work, or wait for a pod that cannot
+catch up. Follow the last steps of
 [Renew the certificates in time](cluster-plane.md#renew-the-certificates-in-time)
 instead, for `colocated` its three steps for the data nodes, and restart the pods
 one by one with `kubectl -n vtop delete pod <name>`.

@@ -304,6 +304,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
         // For the life of the process: a certificate that is near its end is
         // said again every day (#727).
         tokio::spawn(vtop_observe::certificates::remind_daily());
+        tokio::spawn(vtop_observe::renewal::watch_files());
     }
     match cli.command {
         // The handler is installed only for the SERVER roles. A client
