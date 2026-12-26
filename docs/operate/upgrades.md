@@ -101,6 +101,12 @@ archive it a second time.
 `vtop_retention_lost_records_total` can rise where it stayed at 0 before: records that were
 removed between two checks were not counted.
 
+**A new WARN line and a new alert name partitions that wait.** `kafka partitions are still
+waiting` comes once a minute while nothing was read for ten minutes of a partition that holds
+records, and [`VtopKafkaPartitionWaiting`](runbooks.md#vtopkafkapartitionwaiting) fires after
+half an hour. Older releases left such partitions waiting too, and mostly without a word. An
+alert of your own on WARN can fire for it.
+
 ### Check the S3 permissions before you stop the old release
 
 This is not a change of v0.13.0. The documentation of earlier releases left
