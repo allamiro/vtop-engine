@@ -1,0 +1,100 @@
+name: "scratch: a short pause"
+on:
+  push:
+    branches: ["scratch/lease-deadline-2"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-lease-deadline-2
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config kafkacat
+jobs:
+  changed-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 3 }
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $APT
+      - run: cargo clippy -p vtop-broker -p vtop-kafka -p vtop-node --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-broker --locked --test lease_deadline --test inherited_records --test epoch_from_the_config
+      - if: ${{ !cancelled() }}
+        run: cargo test -p vtop-node --bin vtop-node --locked -- --nocapture lease_deadline last_commit promotion_crash_sweep lease_holder
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+      CHAOS_PROFILE: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 3 }
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $APT
+      - id: build
+        run: cargo build --release --locked -p vtop-node --bin vtop-node && cargo build --release --locked -p vtop-cli --no-default-features --bin vtopctl
+      - name: the leader alone is cut off, with the change
+        run: CUT=leader CHAOS_WORKDIR="$RUNNER_TEMP/s90leader" scripts/live-chaos/scenarios/90-short-pause.sh
+      - name: metadata is away for every node, with the change
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: CUT=all CHAOS_WORKDIR="$RUNNER_TEMP/s90all" scripts/live-chaos/scenarios/90-short-pause.sh
+      - id: before
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          git worktree add -q "$RUNNER_TEMP/before" HEAD~2
+          cd "$RUNNER_TEMP/before" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --release --locked -p vtop-node --bin vtop-node
+      - name: the leader alone is cut off, without the change
+        if: ${{ !cancelled() && steps.before.outcome == 'success' }}
+        run: ONLY_COUNT=1 CUT=leader CHAOS_WORKDIR="$RUNNER_TEMP/s90leaderb" scripts/live-chaos/scenarios/90-short-pause.sh
+      - name: metadata is away for every node, without the change
+        if: ${{ !cancelled() && steps.before.outcome == 'success' }}
+        run: ONLY_COUNT=1 CUT=all CHAOS_WORKDIR="$RUNNER_TEMP/s90allb" scripts/live-chaos/scenarios/90-short-pause.sh
+      - id: release
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          git fetch -q --depth 1 origin tag v0.12.16
+          git worktree add -q "$RUNNER_TEMP/release" v0.12.16
+          cp scripts/live-chaos/relay.py "$RUNNER_TEMP/release/scripts/live-chaos/"
+          cp scripts/live-chaos/scenarios/90-short-pause.sh "$RUNNER_TEMP/release/scripts/live-chaos/scenarios/"
+          cd "$RUNNER_TEMP/release" && rm -rf "$GITHUB_WORKSPACE/target"
+          cargo build --release --locked -p vtop-node --bin vtop-node && cargo build --release --locked -p vtop-cli --no-default-features --bin vtopctl
+      - name: the leader alone is cut off, v0.12.16
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        run: cd "$RUNNER_TEMP/release" && ONLY_COUNT=1 CUT=leader CHAOS_WORKDIR="$RUNNER_TEMP/s90leaderr" scripts/live-chaos/scenarios/90-short-pause.sh
+      - name: metadata is away for every node, v0.12.16
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        run: cd "$RUNNER_TEMP/release" && ONLY_COUNT=1 CUT=all CHAOS_WORKDIR="$RUNNER_TEMP/s90allr" scripts/live-chaos/scenarios/90-short-pause.sh
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs
+          path: |
+            ${{ runner.temp }}/s90*/logs/*
+            ${{ runner.temp }}/s90*/c1*
+            ${{ runner.temp }}/s90*/c2
+          retention-days: 3
+  cost:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 3 }
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $APT
+      - run: |
+          docker build -q -f docker/Dockerfile -t vtop-bench:after .
+          git worktree add -q "$RUNNER_TEMP/before" HEAD~2
+          docker build -q -f "$RUNNER_TEMP/before/docker/Dockerfile" -t vtop-bench:before "$RUNNER_TEMP/before"
+      - name: before first in each round
+        run: |
+          python3 benchmarks/kafka_compare/steady_ab.py --node-images vtop-bench:before,vtop-bench:after \
+            --client-image vtop-bench:after --rounds 6 --seconds 90 --out "$RUNNER_TEMP/ab"
+          cut -d, -f1-3,8-17,18-21 "$RUNNER_TEMP/ab/ab.csv"
+      - name: after first in each round
+        run: |
+          python3 benchmarks/kafka_compare/steady_ab.py --node-images vtop-bench:after,vtop-bench:before \
+            --client-image vtop-bench:after --rounds 6 --seconds 90 --out "$RUNNER_TEMP/ba"
+          cut -d, -f1-3,8-17,18-21 "$RUNNER_TEMP/ba/ab.csv"
