@@ -49,9 +49,11 @@ pub mod log_store;
 pub mod network;
 pub mod node;
 pub mod observation;
+mod snapshot_receiver;
 pub mod state_machine;
 pub mod store;
 pub mod type_config;
+mod vote_guard;
 
 pub use audit_delivery::{AuditProgress, AuditProgressSnapshot, ReplayReason};
 pub use consensus::{

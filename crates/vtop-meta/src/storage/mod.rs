@@ -79,6 +79,28 @@ pub enum MetaStoreError {
     },
     #[error("unsupported format version {version} in {path}")]
     UnsupportedVersion { path: PathBuf, version: u16 },
+    /// The saved vote has the highest term there is. Refused at the open, with
+    /// what to do.
+    #[error(
+        "the vote saved in {path} has term {term}, the highest one there is. This node does not \
+         start with it. Do not delete or change the file, and do not start the node empty under \
+         the same node id. If the other voters have a leader, replace this one by a node with a \
+         new id: `vtopctl meta add-learner`, then `vtopctl meta change-membership --voters ...` \
+         without this node. If they have none, keep every metadata directory as it is \
+         (docs/operate/runbooks.md, VtopMetaRaftStopped)"
+    )]
+    NoTermLeft { path: PathBuf, term: u64 },
+    /// The newest snapshot ends at the highest entry there is. Refused at the
+    /// open, with what to do.
+    #[error(
+        "the snapshot {path} ends at entry {index}, the highest one there is, so no entry can \
+         follow. This node does not start with it. Do not delete the file, and do not start the \
+         node empty under the same node id. If the other voters have a leader, replace this one \
+         by a node with a new id: `vtopctl meta add-learner`, then `vtopctl meta \
+         change-membership --voters ...` without this node. If they have none, keep every \
+         metadata directory as it is (docs/operate/runbooks.md, VtopMetaRaftStopped)"
+    )]
+    NoEntryLeft { path: PathBuf, index: u64 },
     #[error("invalid metadata store usage: {0}")]
     InvalidConfig(String),
     #[error("{0} is poisoned after an uncertain write; reopen the store to recover")]
@@ -334,6 +356,16 @@ impl MetaStorage {
     ) -> MetaStoreResult<Self> {
         let data_dir = data_dir.as_ref();
         let snapshots = MetaSnapshots::open_in(env, data_dir, cluster_id)?;
+        // First of all: everything below counts from the entry after it.
+        if let Some(meta) = snapshots
+            .newest()
+            .filter(|meta| meta.last_index == u64::MAX)
+        {
+            return Err(MetaStoreError::NoEntryLeft {
+                path: meta.path,
+                index: meta.last_index,
+            });
+        }
         let hardstate =
             HardStateFile::open_in(env, data_dir.join(hardstate::HARD_STATE_FILE_NAME))?;
         let applied = AppliedFrontierFile::open_in(env, data_dir.join(APPLIED_FILE_NAME))?;
@@ -601,6 +633,20 @@ impl MetaStorage {
     /// Persist the exact acknowledged purged log id (meta coordinates).
     pub fn save_purged(&mut self, term: u64, index: u64) -> MetaStoreResult<()> {
         self.purged.save(PurgedLogId { term, index })
+    }
+
+    /// Refuse entries that raise the feature level above what this build
+    /// supports, before they are in the log (#743).
+    pub(crate) fn refuse_raise_above_this_build(
+        &self,
+        entries: &[MetaLogEntry],
+    ) -> MetaStoreResult<()> {
+        let Some((index, level)) = first_raise_above(entries, SUPPORTED_FEATURE_LEVEL) else {
+            return Ok(());
+        };
+        refuse_newer_level(&self.data_dir, level, SUPPORTED_FEATURE_LEVEL, || {
+            format!("raised by the entry at index {index} that the leader sent")
+        })
     }
 
     /// Take back a purged frontier that is above the applied one. Returns the
@@ -975,6 +1021,39 @@ mod feature_level_refusal_tests {
         );
         assert!(text.contains("Run a newer binary"), "{text}");
         assert!(text.contains("snapshot"), "{text}");
+    }
+
+    /// No entry can follow it. The node says so each time, and leaves the file.
+    #[test]
+    fn a_snapshot_that_ends_at_the_highest_entry_is_refused_at_open() {
+        let (_sim, env) = sim();
+        let payload = MetaStateMachine::new().encode_snapshot().unwrap();
+        let written = MetaSnapshots::open_in(&env, "/n1", cluster())
+            .unwrap()
+            .write(
+                u64::MAX,
+                1,
+                MetaMembership::default(),
+                "end",
+                &payload,
+                None,
+            )
+            .unwrap();
+        for _ in 0..2 {
+            let error = MetaStorage::open_in(&env, "/n1", cluster())
+                .err()
+                .expect("must be refused");
+            assert!(
+                matches!(
+                    &error,
+                    MetaStoreError::NoEntryLeft { path, index: u64::MAX } if *path == written.path
+                ),
+                "{error}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("Do not delete the file"), "{text}");
+        }
+        assert!(env.storage.exists(&written.path).unwrap());
     }
 
     #[test]
