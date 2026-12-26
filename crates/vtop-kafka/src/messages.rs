@@ -264,6 +264,10 @@ pub enum ErrorCode {
     InvalidProducerEpoch = 47,
     /// A commit's metadata over the cap.
     OffsetMetadataTooLarge = 12,
+    /// The group's committed offsets cannot be read right now. Kafka's own
+    /// answer for a coordinator that is still loading them: a client asks the
+    /// same coordinator again.
+    CoordinatorLoadInProgress = 14,
     /// The gateway cannot hold another group right now; a client retries.
     CoordinatorNotAvailable = 15,
     /// This node does not hold the range now — its lease moved on — so it
@@ -327,6 +331,7 @@ impl ErrorCode {
             8 => Self::BrokerNotAvailable,
             10 => Self::MessageTooLarge,
             12 => Self::OffsetMetadataTooLarge,
+            14 => Self::CoordinatorLoadInProgress,
             15 => Self::CoordinatorNotAvailable,
             16 => Self::NotCoordinator,
             22 => Self::IllegalGeneration,

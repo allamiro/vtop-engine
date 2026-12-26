@@ -162,6 +162,8 @@ pub struct MetadataOffsetStore {
     groups: Mutex<HashMap<String, GroupState>>,
     /// The metadata warning is given once per store, not per commit.
     metadata_dropped_said: AtomicBool,
+    /// Reads of a cursor that metadata did not answer.
+    unread: std::sync::atomic::AtomicU64,
 }
 
 impl MetadataOffsetStore {
@@ -178,6 +180,7 @@ impl MetadataOffsetStore {
             aliases: Vec::new(),
             groups: Mutex::new(HashMap::new()),
             metadata_dropped_said: AtomicBool::new(false),
+            unread: Default::default(),
         }
     }
 
@@ -443,11 +446,17 @@ impl MetadataOffsetStore {
             .read_group_cursor(group_uuid, target.topic_uuid, target.range_uuid)
             .await
             .map_err(|PlaneError(error)| {
-                tracing::warn!(
-                    range = %target.range_uuid,
-                    error,
-                    "kafka offsets: the metadata plane did not answer a read; the client retries"
-                );
+                // At powers of two: consumers that wait for it ask on and on.
+                let unread = self.unread.fetch_add(1, Ordering::Relaxed) + 1;
+                if unread.is_power_of_two() {
+                    tracing::warn!(
+                        range = %target.range_uuid,
+                        error,
+                        unread,
+                        suppressed = (unread / 2).saturating_sub(1),
+                        "kafka offsets: the metadata plane did not answer a read; the client retries"
+                    );
+                }
                 ErrorCode::CoordinatorNotAvailable
             })?;
         Ok(view.cursor)

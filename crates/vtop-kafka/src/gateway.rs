@@ -853,6 +853,27 @@ impl Gateway {
         );
     }
 
+    /// An OffsetFetch refused because the store could not be read: counted, and
+    /// said under a rate limit. A client that waits for its offsets asks again
+    /// and again, and shows nothing.
+    fn offsets_refused(&self, group: &str, error: ErrorCode) {
+        let refusal = Refusal::OffsetFetchNotRead;
+        let total = self.refusals.count(refusal);
+        if !total.is_power_of_two() {
+            return;
+        }
+        tracing::warn!(
+            api = refusal.api(),
+            group,
+            ?error,
+            refused = total,
+            suppressed = (total / 2).saturating_sub(1),
+            "kafka OffsetFetch refused: the committed offsets cannot be read now, so consumers that \
+             joined their group wait and ask again (`group` is this request's). If it persists, \
+             look at the metadata nodes."
+        );
+    }
+
     /// The refusal a fenced gateway gives the group protocol: retriable, and
     /// the client's next FindCoordinator (here or at another broker) is what
     /// finds the holder.
@@ -1359,11 +1380,13 @@ impl Gateway {
             }
             ApiKey::OffsetFetch => {
                 match consumed(decode_offset_fetch(&mut d, version), &d, "OffsetFetch") {
-                    Ok(request) => {
-                        let response = self.offset_fetch(request).await;
-                        encode_offset_fetch(&mut out, version, &response);
-                        Ok(None)
-                    }
+                    Ok(request) => match self.offset_fetch(request, version).await {
+                        Ok(response) => {
+                            encode_offset_fetch(&mut out, version, &response);
+                            Ok(None)
+                        }
+                        Err(close) => Ok(Some(close)),
+                    },
                     Err(error) => Err(error),
                 }
             }
@@ -2339,25 +2362,35 @@ impl Gateway {
     /// OffsetFetch: what the store holds; without a store, nothing is
     /// committed anywhere, and -1 says so truthfully, so a client falls back
     /// to its reset policy instead of failing.
-    async fn offset_fetch(&self, request: OffsetFetchRequest) -> OffsetFetchResponse {
+    ///
+    /// A store that does not answer is not "nothing committed", and not an
+    /// error of one partition: see [`offsets_not_read`]. `Err` closes the
+    /// connection.
+    async fn offset_fetch(
+        &self,
+        request: OffsetFetchRequest,
+        version: i16,
+    ) -> Result<OffsetFetchResponse, String> {
         let deadline = tokio::time::Instant::now() + self.config.max_offset_wait;
         if request.group_id.is_empty() {
             // Every asked partition says so (review): v1 has no group-level
             // field to carry the code, and an empty answer there would read
             // as success.
-            return OffsetFetchResponse {
+            return Ok(OffsetFetchResponse {
                 error: ErrorCode::InvalidGroupId,
                 topics: every_asked(
                     request.topics.unwrap_or_default(),
                     ErrorCode::InvalidGroupId,
                 ),
-            };
+            });
         }
-        if let Some(error) = self.not_this_groups_coordinator("OffsetFetch", &request.group_id) {
-            return OffsetFetchResponse {
-                error,
-                topics: every_asked(request.topics.unwrap_or_default(), error),
-            };
+        if self
+            .not_this_groups_coordinator("OffsetFetch", &request.group_id)
+            .is_some()
+        {
+            // Always this code: to `COORDINATOR_NOT_AVAILABLE` on this request
+            // the Java client up to 3.7 throws.
+            return offsets_not_read(version, ErrorCode::NotCoordinator);
         }
         // Named topics, or — a null list at v2+ — every partition the group
         // has COMMITTED (review): what the store holds for the group, not the
@@ -2371,10 +2404,10 @@ impl Gateway {
                 // longer serves is still what the group committed. With no
                 // store, nothing is committed anywhere.
                 let Some(store) = &self.offsets else {
-                    return OffsetFetchResponse {
+                    return Ok(OffsetFetchResponse {
                         error: ErrorCode::None,
                         topics: Vec::new(),
-                    };
+                    });
                 };
                 // Bounded in what it answers (review): as many partitions as
                 // a request may name; a group that has committed more is
@@ -2402,10 +2435,10 @@ impl Gateway {
                             "kafka OffsetFetch naming no topics: the group has committed more \
                              partitions than one answer carries; name the partitions wanted"
                         );
-                        OffsetFetchResponse {
+                        Ok(OffsetFetchResponse {
                             error: ErrorCode::InvalidRequest,
                             topics: Vec::new(),
-                        }
+                        })
                     }
                     Ok(rows) => {
                         // Grouped by topic in one pass (review): a map, not
@@ -2438,15 +2471,19 @@ impl Gateway {
                             .into_iter()
                             .map(|(name, partitions)| OffsetFetchTopicResponse { name, partitions })
                             .collect();
-                        OffsetFetchResponse {
+                        Ok(OffsetFetchResponse {
                             error: ErrorCode::None,
                             topics,
-                        }
+                        })
                     }
-                    Err(error) => OffsetFetchResponse {
+                    Err(error) if passes(error) => {
+                        self.offsets_refused(&request.group_id, error);
+                        offsets_not_read(version, ErrorCode::CoordinatorLoadInProgress)
+                    }
+                    Err(error) => Ok(OffsetFetchResponse {
                         error,
                         topics: Vec::new(),
-                    },
+                    }),
                 };
             }
         };
@@ -2468,10 +2505,10 @@ impl Gateway {
                 // A read handed to a task of its own, like a write (audit):
                 // the deadline abandons the WAIT, the read ends on its own and
                 // counts in the drain; nothing is started past the deadline.
-                let answer = match &self.offsets {
-                    None => none(ErrorCode::None),
+                let read = match &self.offsets {
+                    None => Ok(None),
                     Some(_) if tokio::time::Instant::now() >= deadline => {
-                        none(ErrorCode::RequestTimedOut)
+                        Err(ErrorCode::RequestTimedOut)
                     }
                     Some(store) => {
                         let store = Arc::clone(store);
@@ -2481,31 +2518,37 @@ impl Gateway {
                             .jobs
                             .spawn(async move { store.fetch(&group, &topic, partition).await });
                         match tokio::time::timeout_at(deadline, read).await {
-                            Ok(Ok(Ok(Some(committed)))) => OffsetFetchPartitionResponse {
-                                partition,
-                                offset: committed.offset,
-                                metadata: carried_metadata(
-                                    &request.group_id,
-                                    &name,
-                                    partition,
-                                    committed.metadata,
-                                ),
-                                error: ErrorCode::None,
-                            },
-                            Ok(Ok(Ok(None))) => none(ErrorCode::None),
-                            Ok(Ok(Err(error))) => none(error),
-                            Ok(Err(_)) | Err(_) => none(ErrorCode::RequestTimedOut),
+                            Ok(Ok(read)) => read,
+                            Ok(Err(_)) | Err(_) => Err(ErrorCode::RequestTimedOut),
                         }
                     }
                 };
-                partitions.push(answer);
+                partitions.push(match read {
+                    Ok(Some(committed)) => OffsetFetchPartitionResponse {
+                        partition,
+                        offset: committed.offset,
+                        metadata: carried_metadata(
+                            &request.group_id,
+                            &name,
+                            partition,
+                            committed.metadata,
+                        ),
+                        error: ErrorCode::None,
+                    },
+                    Ok(None) => none(ErrorCode::None),
+                    Err(error) if passes(error) => {
+                        self.offsets_refused(&request.group_id, error);
+                        return offsets_not_read(version, ErrorCode::CoordinatorLoadInProgress);
+                    }
+                    Err(error) => none(error),
+                });
             }
             topics.push(OffsetFetchTopicResponse { name, partitions });
         }
-        OffsetFetchResponse {
+        Ok(OffsetFetchResponse {
             error: ErrorCode::None,
             topics,
-        }
+        })
     }
 
     /// An idempotent producer's id and epoch (#457): minted here, unique in
@@ -3380,6 +3423,55 @@ fn carried_metadata(
         }
         other => other,
     }
+}
+
+/// The answer to an OffsetFetch that cannot be served now: the store did not
+/// answer (`COORDINATOR_LOAD_IN_PROGRESS`, which Kafka gives while a coordinator
+/// loads its offsets), or this node does not coordinate the group
+/// (`NOT_COORDINATOR`). The whole request is refused. What the clients make of
+/// the other ways, from their sources:
+///
+/// - An error on a partition is final. librdkafka reports it and does not read
+///   the partition until it is assigned again: the consumer stays a member of
+///   its group and is silent. The Java client throws out of `poll`.
+/// - The first code is the only one for a failed read that the Java client
+///   retries in all versions and librdkafka from 2.0 on; 1.6 to 1.9 take it as
+///   final. With
+///   `COORDINATOR_NOT_AVAILABLE` the Java client throws up to 3.7, and
+///   librdkafka looks for the coordinator and drops the read.
+/// - v1 has no field for the group. librdkafka up to 1.5 asks with v1 and does
+///   not look at the error of a partition: it takes the offset -1 beside it for
+///   "nothing committed" and starts where `auto.offset.reset` says. So the
+///   connection is closed. The client connects anew and asks again, twice, and
+///   then reports an error and reads nothing until it is restarted. It sets the
+///   pace (`reconnect.backoff.ms`, 100 ms and doubled up to 10 s in librdkafka
+///   1.0 to 1.5). No other call of this connection is running then: its
+///   requests are served one after the other.
+fn offsets_not_read(version: i16, error: ErrorCode) -> Result<OffsetFetchResponse, String> {
+    if version < 2 {
+        return Err(format!(
+            "OffsetFetch v{version} has no way to say that the offsets cannot be read now \
+             ({error:?}); the client connects anew and asks again"
+        ));
+    }
+    Ok(OffsetFetchResponse {
+        error,
+        topics: Vec::new(),
+    })
+}
+
+/// Whether a failure of the offset store can be over a moment later: it did not
+/// answer, this node's place for a store is empty while its leadership begins or
+/// ends, or a cutover could not write its journal. The rest says something about
+/// the one partition.
+fn passes(error: ErrorCode) -> bool {
+    matches!(
+        error,
+        ErrorCode::CoordinatorNotAvailable
+            | ErrorCode::NotCoordinator
+            | ErrorCode::RequestTimedOut
+            | ErrorCode::KafkaStorageError
+    )
 }
 
 /// Every partition an OffsetFetch asked for, answered with one code and no
@@ -7762,8 +7854,155 @@ mod tests {
         );
     }
 
-    /// A store that never answers (review): the commit and the fetch are
-    /// `REQUEST_TIMED_OUT` at the gateway's offset cap, not held for good.
+    /// A store whose reads fail as set, over what is committed in it.
+    #[derive(Default)]
+    struct FailingStore {
+        fails: std::sync::Mutex<Option<(&'static str, ErrorCode)>>,
+        inner: crate::offsets::MemoryOffsetStore,
+    }
+    impl FailingStore {
+        fn check(&self, topic: &str) -> Result<(), ErrorCode> {
+            match *self.fails.lock().unwrap() {
+                Some((failing, error)) if topic.starts_with(failing) => Err(error),
+                _ => Ok(()),
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl OffsetStore for FailingStore {
+        async fn commit(
+            &self,
+            group: &str,
+            topic: &str,
+            partition: i32,
+            committed: crate::offsets::Committed,
+        ) -> Result<(), ErrorCode> {
+            self.inner.commit(group, topic, partition, committed).await
+        }
+        async fn fetch(
+            &self,
+            group: &str,
+            topic: &str,
+            partition: i32,
+        ) -> Result<Option<crate::offsets::Committed>, ErrorCode> {
+            self.check(topic)?;
+            self.inner.fetch(group, topic, partition).await
+        }
+        async fn committed(
+            &self,
+            group: &str,
+            at_most: usize,
+        ) -> Result<Vec<(String, i32, crate::offsets::Committed)>, ErrorCode> {
+            self.check("")?;
+            self.inner.committed(group, at_most).await
+        }
+    }
+
+    /// A store that cannot be read now refuses the whole OffsetFetch with the
+    /// code both stock clients retry, and says of no partition that nothing is
+    /// committed or that its error is final. Once it can be read, the committed
+    /// offset is there.
+    #[tokio::test]
+    async fn an_offset_store_that_fails_is_asked_again_by_the_client() {
+        let store = Arc::new(FailingStore::default());
+        for (topic, offset) in [("a", 7), ("b", 9)] {
+            let committed = crate::offsets::Committed {
+                offset,
+                metadata: None,
+            };
+            store.commit("g", topic, 0, committed).await.unwrap();
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let config = GatewayConfig {
+            advertised_port: i32::from(addr.port()),
+            ..GatewayConfig::default()
+        };
+        let gateway = Gateway::new(Arc::new(MemoryBridge::with_topics(["a", "b"])), config)
+            .with_offsets(Arc::clone(&store) as Arc<dyn OffsetStore>);
+        let refusals = gateway.refusals();
+        tokio::spawn(gateway.serve(listener, stopped));
+        let both: &[(&str, &[i32])] = &[("a", &[0]), ("b", &[0])];
+        let ask = |version: i16, topics| async move {
+            let body = offset_fetch_body(version, "g", topics);
+            let reply = call(addr, 9, version, 1, &body).await?;
+            Some(read_offset_fetch(&reply, version))
+        };
+        let rows = |a: (i64, i16), b: (i64, i16)| {
+            vec![
+                ("a".to_owned(), vec![(0, a.0, None, a.1)]),
+                ("b".to_owned(), vec![(0, b.0, None, b.1)]),
+            ]
+        };
+        let wait = ErrorCode::CoordinatorLoadInProgress.as_i16();
+        assert_eq!(wait, 14);
+        for error in [
+            ErrorCode::CoordinatorNotAvailable,
+            ErrorCode::NotCoordinator,
+            ErrorCode::RequestTimedOut,
+            ErrorCode::KafkaStorageError,
+        ] {
+            // Only the second partition fails: a part of the offsets is not an
+            // answer either.
+            *store.fails.lock().unwrap() = Some(("b", error));
+            assert_eq!(ask(1, Some(both)).await, None, "{error:?} v1: closed");
+            for version in 2..=5 {
+                let answer = ask(version, Some(both)).await;
+                assert_eq!(answer, Some((wait, vec![])), "{error:?} v{version}");
+            }
+            *store.fails.lock().unwrap() = Some(("", error));
+            assert_eq!(ask(5, None).await, Some((wait, vec![])), "{error:?}, all");
+        }
+        assert_eq!(refusals.get(Refusal::OffsetFetchNotRead), 4 * 6);
+        // What is wrong with one partition for good is said of that one.
+        let gone = ErrorCode::UnknownTopicOrPartition;
+        *store.fails.lock().unwrap() = Some(("b", gone));
+        let one = rows((7, 0), (-1, gone.as_i16()));
+        assert_eq!(ask(5, Some(both)).await, Some((0, one)));
+        assert_eq!(refusals.get(Refusal::OffsetFetchNotRead), 4 * 6);
+
+        *store.fails.lock().unwrap() = None;
+        for version in 1..=5 {
+            let answer = ask(version, Some(both)).await;
+            assert_eq!(answer, Some((0, rows((7, 0), (9, 0)))), "v{version}");
+        }
+    }
+
+    /// A gateway that does not coordinate the group sends the client to look for
+    /// the one that does: with the code all versions of the Java client take on
+    /// this request, and without an offset of -1 to read as "nothing committed".
+    #[tokio::test]
+    async fn an_offset_fetch_without_the_lease_looks_for_the_coordinator() {
+        struct Gone;
+        impl crate::lease::LeaseView for Gone {
+            fn lease(&self) -> LeaseState {
+                LeaseState::Gone
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let config = GatewayConfig {
+            advertised_port: addr.port() as i32,
+            ..GatewayConfig::default()
+        };
+        let gateway = Gateway::new(Arc::new(MemoryBridge::with_topics(["events"])), config)
+            .with_offsets(Arc::new(crate::offsets::MemoryOffsetStore::default()))
+            .with_lease(Arc::new(Gone));
+        tokio::spawn(gateway.serve(listener, rx));
+        for version in 1..=5 {
+            let body = offset_fetch_body(version, "g", Some(&[("events", &[0])]));
+            let reply = call(addr, 9, version, 1, &body).await;
+            let answer = reply.map(|reply| read_offset_fetch(&reply, version));
+            let elsewhere = (ErrorCode::NotCoordinator.as_i16(), vec![]);
+            assert_eq!(answer, (version > 1).then_some(elsewhere), "v{version}");
+        }
+    }
+
+    /// A store that never answers (review): the commit is `REQUEST_TIMED_OUT`
+    /// and the fetch `COORDINATOR_LOAD_IN_PROGRESS`, both
+    /// answered at the gateway's offset cap, not held for good.
     struct HangingStore;
     #[async_trait::async_trait]
     impl OffsetStore for HangingStore {
@@ -7829,17 +8068,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            read_offset_fetch(&reply, 5).1[0].1[0].3,
-            ErrorCode::RequestTimedOut.as_i16()
-        );
+        let not_read = (ErrorCode::CoordinatorLoadInProgress.as_i16(), Vec::new());
+        assert_eq!(read_offset_fetch(&reply, 5), not_read);
         let reply = call(addr, 9, 5, 3, &offset_fetch_body(5, "g", None))
             .await
             .unwrap();
-        assert_eq!(
-            read_offset_fetch(&reply, 5).0,
-            ErrorCode::RequestTimedOut.as_i16()
-        );
+        assert_eq!(read_offset_fetch(&reply, 5), not_read);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "bounded by the cap, thrice"

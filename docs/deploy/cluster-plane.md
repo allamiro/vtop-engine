@@ -431,7 +431,19 @@ same process, read on 13.0 s to 14.4 s after the kill from its committed
 offset, and the records it had consumed after its last commit came again (41
 for a JVM consumer committing every 500 ms; 369 to 1,761 for librdkafka, which
 commits every 5 s and reads on through the failover before it rejoins). Size
-`auto.commit.interval.ms` for what a consumer may read twice. `kafka.brokers` must name what clients dial: a client that cannot
+`auto.commit.interval.ms` for what a consumer may read twice.
+
+**While the metadata plane does not answer**, the committed offsets cannot be read
+or written. A consumer that joins its group in that time waits, and goes on from
+its committed offset when metadata answers again. Up to v0.12.16 it did not:
+the gateway said so in a way that clients take as final. The JVM client ended with
+an exception, and a librdkafka consumer stayed in the group without reading. Such
+a consumer has to be restarted. Two older lines of librdkafka still need that: up
+to 1.5 a consumer asks three times, about 15 s in all, and 1.6 to 1.9 do not ask
+again after the first answer. Use 2.0 or later. The node counts these requests in
+`vtop_kafka_requests_refused_total{api="offset_fetch",reason="not_read"}`.
+
+`kafka.brokers` must name what clients dial: a client that cannot
 reach or resolve the host a member advertises cannot follow a failover to it.
 
 How it
