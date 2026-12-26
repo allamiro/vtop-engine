@@ -1,0 +1,32 @@
+name: "scratch: proof"
+on:
+  push:
+    branches: ["scratch/exit-lines"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-exit-lines
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  exit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - id: check
+        run: cargo clippy -p vtop-observe -p vtop-cli --no-default-features --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-observe --locked --no-fail-fast
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: cargo test -p vtop-cli --no-default-features --locked --no-fail-fast --lib --test output_not_written --test otel_messages --test otel_hung_collector --test discover_output --test process_once_messages --test process_once_backlog --test audit_trail
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: |
+          cargo build -q --locked -p vtop-cli --no-default-features
+          uname -r
+          for kind in pipe socket; do timeout 300 python3 .github/scratch/blocked.py target/debug/vtopctl $kind || true; done
+      - if: ${{ !cancelled() && steps.check.outcome == 'success' }}
+        run: python3 .github/scratch/without.py
