@@ -206,6 +206,7 @@ not keep publishing the follower lag it saw at the instant of the failover.
 | `vtop_broker_sessions_active{role}` | gauge | Authenticated sessions open now, by role. |
 | `vtop_broker_sessions_accepted_total{role}` | counter | Sessions that completed authorization and negotiation. |
 | `vtop_broker_sessions_refused_total{reason}` | counter | Connections that never became sessions: `capacity`, `unauthorized`, `handshake`. |
+| `vtop_broker_sessions_failed_total` | counter | Native sessions that ended on a fault of this node. Only that session is closed, and a rate-limited WARN names its peer. Expected to stay 0: report it if it does not. |
 | `vtop_broker_memory_used_bytes{scope}` | gauge | Bytes charged to each budget ledger (`process`, `shard`, `fetch_queue`, `replica`). |
 | `vtop_broker_memory_queue_depth` | gauge | Admissions blocked waiting for budget. |
 | `vtop_broker_memory_rejections_total{reason}` | counter | Admissions refused, by which ledger refused (#187). |

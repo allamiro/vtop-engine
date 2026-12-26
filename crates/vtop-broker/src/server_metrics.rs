@@ -237,6 +237,8 @@ pub struct ServerMetrics {
     /// "we are full" and "nothing here can serve you" point an operator at
     /// opposite remedies, and the stderr line splits the two causes.
     sessions_refused_no_broker: AtomicU64,
+    /// Sessions that ended on a panic, before or after they were accepted.
+    sessions_failed: AtomicU64,
     requests: [[AtomicU64; RequestOutcome::ALL.len()]; RequestKind::ALL.len()],
     latency: [LatencyHistogram; RequestKind::ALL.len()],
     records_produced: AtomicU64,
@@ -300,6 +302,11 @@ impl ServerMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A session ended on a panic: a fault of this node, never an ordinary end.
+    pub fn session_failed(&self) {
+        self.sessions_failed.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record one served request: its kind, how it ended, and how long the
     /// broker held it.
     pub fn request_completed(&self, kind: RequestKind, outcome: RequestOutcome, elapsed: Duration) {
@@ -345,6 +352,10 @@ impl ServerMetrics {
 
     pub fn sessions_refused_handshake_total(&self) -> u64 {
         self.sessions_refused_handshake.load(Ordering::Relaxed)
+    }
+
+    pub fn sessions_failed_total(&self) -> u64 {
+        self.sessions_failed.load(Ordering::Relaxed)
     }
 
     pub fn requests_total(&self, kind: RequestKind, outcome: RequestOutcome) -> u64 {

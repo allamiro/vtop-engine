@@ -920,8 +920,28 @@ impl Gateway {
     pub async fn serve(
         self,
         listener: TcpListener,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> std::io::Result<()> {
+        let accept = || async {
+            let accepted = listener.accept().await;
+            if let Ok((socket, _)) = &accepted {
+                crate::no_delay::no_delay("listener", socket.set_nodelay(true));
+            }
+            accepted
+        };
+        self.serve_from(accept, shutdown).await
+    }
+
+    /// [`Self::serve`], with the connections that `accept` answers.
+    async fn serve_from<F, Fut>(
+        self,
+        mut accept: F,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> std::io::Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<(TcpStream, std::net::SocketAddr)>>,
+    {
         let gateway = Arc::new(self);
         // A receiver already reading `true` never changes again (review):
         // judged before the first accept, not after a change that will not
@@ -960,9 +980,12 @@ impl Gateway {
                         Err(_) => watching = false,
                     }
                 }
-                accepted = listener.accept() => {
-                    let (socket, peer) = accepted?;
-                    crate::no_delay::no_delay("listener", socket.set_nodelay(true));
+                accepted = crate::accept::accept_retrying(
+                    "kafka listener",
+                    crate::accept::ACCEPT_RETRY_DELAY,
+                    &mut accept,
+                ) => {
+                    let (socket, peer) = accepted;
                     // One slot per session (review); none free is a closed
                     // socket, at once, and a warning that thins out as the
                     // refusals pile up rather than one line per attempt.
@@ -3440,6 +3463,56 @@ mod tests {
         let gateway = Gateway::new(bridge, config);
         tokio::spawn(gateway.serve(listener, rx));
         (addr, tx)
+    }
+
+    /// After a failed accept the listener accepts and serves the next
+    /// connection.
+    #[tokio::test]
+    async fn the_listener_retries_a_failed_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let gateway = Gateway::new(
+            Arc::new(MemoryBridge::with_topics(["events"])),
+            GatewayConfig {
+                advertised_port: i32::from(addr.port()),
+                ..GatewayConfig::default()
+            },
+        );
+        let serving = tokio::spawn(async move {
+            let mut fails = true;
+            let accept = || {
+                let fails = std::mem::take(&mut fails);
+                let listener = &listener;
+                async move {
+                    if fails {
+                        return Err(std::io::Error::from_raw_os_error(24)); // EMFILE
+                    }
+                    listener.accept().await
+                }
+            };
+            gateway.serve_from(accept, stopped).await
+        });
+        let reply = tokio::time::timeout(
+            Duration::from_secs(10),
+            call(
+                addr,
+                0,
+                3,
+                1,
+                &produce_body("events", 0, -1, None, &batch_bytes(&["a"], false)),
+            ),
+        )
+        .await
+        .expect("the next connection is served")
+        .unwrap();
+        assert_eq!(read_produce(&reply, 3).0, 0);
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), serving)
+            .await
+            .expect("it still stops when it is told to")
+            .unwrap()
+            .unwrap();
     }
 
     /// Two backends, two Kafka names (#458): Metadata is the catalog, a

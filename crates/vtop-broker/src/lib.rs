@@ -4192,9 +4192,9 @@ impl NativeServer {
         loop {
             tokio::select! {
                 _ = &mut shutdown => break,
-                completed = sessions.join_next(), if !sessions.is_empty() => {
-                    if let Some(result) = completed { result?; }
-                }
+                // A session's end is its own, however it ended: `serve_session`
+                // has reported what there is to report.
+                _ = sessions.join_next(), if !sessions.is_empty() => {}
                 accepted = crate::accept::accept_retrying(
                     "native listener",
                     crate::accept::ACCEPT_RETRY_DELAY,
@@ -4222,7 +4222,7 @@ impl NativeServer {
                         // A mismatched install: refuse loudly rather than
                         // serve a format the deployment did not declare.
                         self.metrics.session_refused_no_broker();
-                        eprintln!(
+                        vtop_meta::stderr_line!(
                             "refusing session: installed broker serves {:?} but this listener \
                              declared {:?}",
                             broker.segment_format(),
@@ -4245,19 +4245,13 @@ impl NativeServer {
                     };
                     sessions.spawn(async move {
                         let _permit = permit;
-                        let _ = serve_connection(socket, peer, context, deadline).await;
+                        serve_session(socket, peer, context, deadline).await;
                     });
                 }
             }
         }
         sessions.abort_all();
-        while let Some(result) = sessions.join_next().await {
-            if let Err(problem) = result {
-                if !problem.is_cancelled() {
-                    return Err(problem.into());
-                }
-            }
-        }
+        while sessions.join_next().await.is_some() {}
         Ok(())
     }
 }
@@ -4351,9 +4345,60 @@ struct SessionContext {
     metrics: Arc<ServerMetrics>,
 }
 
+/// Serve one connection to its end. A session that fails ends alone: the
+/// listener and the other sessions go on. It is counted, and a line names its
+/// peer; this line holds nothing the client sent.
+///
+/// Requests are run by the broker in a blocking task. One that fails there
+/// reaches the session as a failed task, and is counted here too.
+async fn serve_session(
+    socket: TcpStream,
+    peer: SocketAddr,
+    context: SessionContext,
+    deadline: tokio::time::Instant,
+) {
+    let metrics = Arc::clone(&context.metrics);
+    let failed_in = match unless_it_panics(serve_connection(socket, context, deadline)).await {
+        None => "its own handling",
+        Some(Err(BrokerError::Task(problem))) if problem.is_panic() => "a request",
+        // Every other end is an ordinary one, and counted where it happens.
+        Some(_) => return,
+    };
+    metrics.session_failed();
+    vtop_meta::transport::warn_rate_limited(
+        "native-session-failed",
+        &format!(
+            "the native session of {peer} ended on a panic in {failed_in}. The connection is \
+             closed, and the node goes on serving every other session. This is a fault of the \
+             node, not of the client: report it. vtop_broker_sessions_failed_total counts them"
+        ),
+    );
+}
+
+/// What `work` comes to, or `None` when it panics.
+async fn unless_it_panics<F>(work: F) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::task::Poll;
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        // Unwind safety: work that panicked is not polled again, and what it
+        // shares with other tasks has to bear a panic in any of them, as it
+        // does under the runtime's own catch around every task.
+        match catch_unwind(AssertUnwindSafe(|| {
+            std::future::Future::poll(work.as_mut(), cx)
+        })) {
+            Ok(polled) => polled.map(Some),
+            Err(_) => Poll::Ready(None),
+        }
+    })
+    .await
+}
+
 async fn serve_connection(
     socket: TcpStream,
-    _peer: SocketAddr,
     context: SessionContext,
     deadline: tokio::time::Instant,
 ) -> BrokerResult<()> {
@@ -6738,6 +6783,62 @@ mod tests {
         assert_eq!(fetched.records.len(), 1);
         assert_eq!(fetched.committed_high_watermark, 1);
         drop(consumer);
+
+        shutdown_tx.send(()).unwrap();
+        server_task.await.unwrap().unwrap();
+    }
+
+    /// A failed session gives its place back: with room for one session, the
+    /// next client is served, and the server stops in order.
+    #[tokio::test]
+    async fn a_failed_session_leaves_the_next_client_served() {
+        struct FailsOnce(AtomicBool);
+        impl SessionAuthorizer for FailsOnce {
+            fn authorize(&self, _: &[Vec<u8>], _: Uuid, _: Role) -> bool {
+                false
+            }
+            fn authorize_unverified(&self, _: Uuid, _: Role) -> bool {
+                assert!(self.0.swap(true, Ordering::SeqCst), "the first session");
+                true
+            }
+        }
+        let (_dir, broker, _range) = fixture();
+        let cluster_id = Uuid::from_u128(30);
+        let principal_id = Uuid::from_u128(32);
+        let server = NativeServer::plaintext(
+            broker,
+            Arc::new(FailsOnce(AtomicBool::new(false))),
+            ServerConfig {
+                max_sessions: 1,
+                ..test_server_config(cluster_id)
+            },
+        )
+        .unwrap();
+        let metrics = Arc::clone(server.metrics());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(server.serve(listener, shutdown_rx));
+        let limits = ProtocolLimits {
+            max_frame_bytes: 16 * 1024,
+            max_records: 32,
+        };
+        let open =
+            || open_plaintext_and_hello(address, cluster_id, principal_id, Role::Producer, limits);
+
+        // Its task fails too, because nobody answers its hello.
+        let first = timeout(Duration::from_secs(10), tokio::spawn(open())).await;
+        assert!(first.expect("the connection is closed").is_err());
+        assert_eq!(metrics.sessions_failed_total(), 1);
+
+        let (_second, answer) = timeout(Duration::from_secs(10), open())
+            .await
+            .expect("the next client is served");
+        assert!(
+            matches!(answer.message, Message::ServerHello(_)),
+            "{answer:?}"
+        );
+        assert_eq!(metrics.sessions_failed_total(), 1);
 
         shutdown_tx.send(()).unwrap();
         server_task.await.unwrap().unwrap();

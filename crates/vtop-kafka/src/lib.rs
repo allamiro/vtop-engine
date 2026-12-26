@@ -29,6 +29,7 @@
 //! reason on the log. The native backend over `LocalBroker` implements
 //! [`bridge::Bridge`] where brokers are wired.
 
+mod accept;
 pub mod api;
 pub mod api_groups;
 pub mod bridge;
