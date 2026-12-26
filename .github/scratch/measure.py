@@ -1,0 +1,69 @@
+"""Add the measurements to the tests: the new answer and the one from the whole path, on one ledger."""
+S, P, B = "crates/vtop-state/src/sqlite_store.rs", "crates/vtop-state/tests/pg_battery.rs", "crates/vtop-state/src/test_battery.rs"
+def put(path, old, new, count=1):
+    text = open(path).read()
+    assert text.count(old) == count, (path, text.count(old), old)
+    open(path, "w").write(text.replace(old, new))
+BODY = '''
+        for rows in [20_000u64, 100_000, 200_000] {
+            let sql = test_battery::SQL_NAME
+                .replace("20001", &(rows + 1).to_string())
+                .replace("20000", &rows.to_string());
+            // The pages and digests that an engine's rows have.
+            let page = |name: &str| format!(", '{name}', JSON('len', 4096, 'block', 65536, 'chain', '{0}', 'sha256', '{0}')", "ab".repeat(32));
+            let pages = ["content_fingerprint", "tail_fingerprint", "prefix_digest"].map(page).concat();
+            let sql = sql.replace("'mtime', ''", &format!("'mtime', '2026-01-01T00:00:00.000000000+00:00'{pages}"));
+            STORE.execute_raw("CLEAR").await.unwrap();
+            STORE.execute_raw(Box::leak(sql.into_boxed_str())).await.unwrap();
+            let day = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap();
+            let mut none = Vec::new();
+            for _ in 0..11 {
+                let t = std::time::Instant::now();
+                let answer = ASK.committed_over(SourceType::File, test_battery::LONG_PATH, 3, 0..10, ("2020-01-01T00:00:00.000000000+00:00", "")).await.unwrap();
+                none.push(t.elapsed().as_secs_f64() * 1000.0);
+                assert!(answer.newest.is_empty());
+            }
+            none.sort_by(f64::total_cmp);
+            println!("LEDGER, {rows} rows: a file without a committed batch: {:.2} ms (median of 11, longest {:.2})", none[5], none[10]);
+            for (what, at) in [("100 rows after it", rows - 100), ("half of the rows after it", rows / 2)] {
+                let late = day + chrono::Duration::seconds(at as i64);
+                let late = late.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false);
+                let range = at * 10..at * 10 + 10;
+                let (mut new, mut old) = (Vec::new(), Vec::new());
+                for _ in 0..11 {
+                    let t = std::time::Instant::now();
+                    let answer = ASK.committed_over(SourceType::File, test_battery::LONG_PATH, 1, range.clone(), (&late, "long-0")).await.unwrap();
+                    new.push(t.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(answer.over.len(), 1);
+                    let t = std::time::Instant::now();
+                    let whole = WHOLE;
+                    old.push(t.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(whole.over.len(), 1);
+                }
+                new.sort_by(f64::total_cmp);
+                old.sort_by(f64::total_cmp);
+                println!("LEDGER, {rows} rows: a range with {what}: new {:.2} ms, the whole path {:.2} ms (median of 11)", new[5], old[5]);
+            }
+        }
+'''
+def body(**names):
+    text = BODY
+    for name, value in names.items(): text = text.replace(name, value)
+    return text
+put(S, "    /// Many histories, among them ones with gaps, overlaps,", '''    #[tokio::test]
+    #[ignore = "a measurement"]
+    async fn measure_committed_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStateStore::connect(&format!("sqlite://{}/ledger.db?mode=rwc", dir.path().display())).await.unwrap();
+''' + body(JSON="json_object", SQL_NAME="A_LONG_HISTORY_SQLITE", CLEAR="DELETE FROM batches", STORE="store", ASK="store", LEDGER="SQLite", WHOLE="committed_over_from_the_whole_path(&store, (&SourceType::File, test_battery::LONG_PATH, 1), range.clone()).await") + '''    }
+
+    /// Many histories, among them ones with gaps, overlaps,''')
+text = open(P).read()
+open(P, "w").write(text + '''
+#[tokio::test]
+#[ignore = "a measurement"]
+async fn measure_committed_over() {
+    use vtop_core::types::SourceType;
+    PgStateStore::migrate(&std::env::var("VTOP_TEST_POSTGRES").unwrap()).await.unwrap();
+    let admin = PgStateStore::connect(&std::env::var("VTOP_TEST_POSTGRES").unwrap()).await.unwrap();
+''' + body(JSON="json_build_object", SQL_NAME="A_LONG_HISTORY_POSTGRES", CLEAR="TRUNCATE batches", STORE="admin", ASK="admin", LEDGER="PostgreSQL", WHOLE="admin.committed_over_from_the_whole_path(&SourceType::File, test_battery::LONG_PATH, 1, range.clone()).await.unwrap()") + "}\n")
