@@ -95,11 +95,11 @@ active" there would tell an operator this node can take writes at the exact
 moment it began rejecting them, so both `/readyz` and `broker_lease_active`
 require the metadata epoch to equal the epoch this broker was granted.
 
-**Scope caveat:** no production path publishes committed metadata grants into
-the broker's lease view yet — the Raft applied-state watcher that drives it is
-follow-up work. Until it lands, a data leader reports ready for its configured
-epoch and the fenced branch fires only under test. The predicate is wired now so
-readiness becomes correct the moment the watcher does.
+The same holds for a lease that was not renewed in time. The leader refuses from
+shortly before its lease ends
+([when](deploy/cluster-plane.md#when-a-lease-is-not-renewed-in-time)), and both say so from that moment
+on, without a delay. If the renewal still comes through, both go back. The node
+does not wait before it reports not ready; the threshold of the probe does that.
 
 ## Metric catalogue
 
@@ -169,7 +169,8 @@ not keep publishing the follower lag it saw at the instant of the failover.
 | `vtop_broker_cluster_committed_offset{topic,range}` | gauge | Quorum-committed HWM; fetch never exposes above it. |
 | `vtop_broker_held_fencing_epoch{topic,range}` | gauge | Epoch this process was granted as leaseholder. |
 | `vtop_broker_meta_fencing_epoch{topic,range}` | gauge | Latest metadata-committed epoch observed. |
-| `vtop_broker_lease_active{topic,range}` | gauge | 1 while *this* broker holds the live lease (metadata epoch equals its granted epoch), 0 once fenced or stolen. `VtopRangeWithoutLeader` pages when no replica of a range reports 1 (#727). |
+| `vtop_broker_requests_refused_past_lease_deadline_total{topic,range}` | counter | Produces and fetches this node's broker refused as the leader because its lease was not renewed in time (#727). Leaders with a lease, and candidates; exported at zero from the first scrape. A healthy cluster counts none. Fetches and lists of offsets that the Kafka gateway refuses by itself are in `vtop_kafka_requests_refused_total`. |
+| `vtop_broker_lease_active{topic,range}` | gauge | 1 while *this* broker holds the live lease (metadata epoch equals its granted epoch) and may serve, 0 once fenced or stolen, and while the lease was not renewed in time. `VtopRangeWithoutLeader` pages when no replica of a range reports 1 (#727). |
 | `vtop_broker_boundary_pending{topic,range}` | gauge | 1 while a new leader may not show all it holds yet (leader only). On a v2 range its epoch's marker is not on a majority, and every read is refused. On a v1 range a leader in between may hold another record at the same offset (#727): reads are served up to `vtop_broker_cluster_committed_offset` and refused from there, and a new record on the range ends it. `/readyz` stays 200 in that case, so that the record can reach the node. `VtopPromotionBoundaryStuck` fires after 2 minutes. |
 | `vtop_broker_follower_durable_offset{follower}` | gauge | Per-follower acknowledged offset (leader only). |
 | `vtop_broker_follower_below_catch_up_horizon{follower}` | gauge | 1 while the follower is durable only below the leader's log start, so the leader cannot catch it up from its log and it needs a rebuild (leader only, #881). `VtopFollowerBelowCatchUpHorizon` fires after 5 minutes. |

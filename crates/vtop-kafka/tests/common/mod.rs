@@ -14,6 +14,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream as StdStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vtop_kafka::{
@@ -35,6 +36,8 @@ pub struct LeaseRecord {
 /// The range's state shared by every node: the lease record and the log.
 pub struct Shared {
     pub lease: Mutex<LeaseRecord>,
+    /// The holder did not renew its lease in time. Nobody else has it yet.
+    pub renewal_is_late: AtomicBool,
     pub log: Arc<MemoryBridge>,
     /// Records appended under each epoch, for a test to prove a client reached
     /// both leaderships.
@@ -45,6 +48,7 @@ impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             lease: Mutex::new(LeaseRecord::default()),
+            renewal_is_late: AtomicBool::new(false),
             log: Arc::new(MemoryBridge::with_topics([TOPIC])),
             appended_by_epoch: Mutex::new(Default::default()),
         })
@@ -72,6 +76,20 @@ pub struct Leadership {
 
 impl Leadership {
     fn fenced<T>(&self, call: impl FnOnce() -> Result<T, ErrorCode>) -> Result<T, ErrorCode> {
+        self.of_the_holder(|| {
+            if self.shared.renewal_is_late.load(Ordering::SeqCst) {
+                return Err(ErrorCode::NotLeaderOrFollower);
+            }
+            call()
+        })
+    }
+
+    /// Without a look at the deadline, as the native bridge answers for the
+    /// bounds of its log.
+    fn of_the_holder<T>(
+        &self,
+        call: impl FnOnce() -> Result<T, ErrorCode>,
+    ) -> Result<T, ErrorCode> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let lease = self.shared.lease.lock().unwrap();
         if lease.holder != Some(self.node) || lease.epoch != self.epoch {
@@ -112,7 +130,7 @@ impl Bridge for Leadership {
     }
 
     fn bounds(&self, topic: &str) -> Result<(i64, i64), ErrorCode> {
-        self.fenced(|| self.shared.log.bounds(topic))
+        self.of_the_holder(|| self.shared.log.bounds(topic))
     }
 }
 
@@ -138,10 +156,12 @@ impl NodeView {
 impl LeaseView for NodeView {
     fn lease(&self) -> LeaseState {
         let record = self.record();
-        if record.holder == Some(self.node) {
-            LeaseState::Held(record.epoch)
-        } else {
+        if record.holder != Some(self.node) {
             LeaseState::Gone
+        } else if self.shared.renewal_is_late.load(Ordering::SeqCst) {
+            LeaseState::Paused(record.epoch)
+        } else {
+            LeaseState::Held(record.epoch)
         }
     }
 }

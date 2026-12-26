@@ -244,7 +244,7 @@ impl LeaderLineage for crate::LocalBroker {
         let fencing_epoch = {
             let meta = self.meta_fencing_epoch().lock();
             let held = self.held_fencing_epoch();
-            if !meta.lease_active || meta.fencing_epoch != held {
+            if !meta.lease_active || meta.fencing_epoch != held || self.may_acknowledge().is_err() {
                 return None;
             }
             held
@@ -282,6 +282,9 @@ impl crate::LocalBroker {
             return CatchUpRead::Unavailable(format!(
                 "this leader holds no live grant at epoch {fencing_epoch}"
             ));
+        }
+        if let Err(refusal) = self.may_acknowledge() {
+            return CatchUpRead::Unavailable(refusal.message.to_owned());
         }
         let mut state = self
             .state

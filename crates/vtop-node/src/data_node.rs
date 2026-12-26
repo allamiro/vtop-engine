@@ -26,6 +26,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 use vtop_broker::inherited::{InheritedNews, InheritedWait, Rival};
+use vtop_broker::lease_term::{LeaseStanding, LeaseTerm};
 use vtop_broker::replication::{
     beside_the_runtime, ClusterCommittedOffset, FlowControlConfig, InProcessFollower,
     LeaderSegmentTransferHandler, NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler,
@@ -83,6 +84,31 @@ impl vtop_kafka::metadata_offsets::LeaseView for BrokerLeaseView {
     }
 }
 
+/// Whether the Kafka gateway reads and appends for the range in this state.
+fn gateway_serves(lease: vtop_kafka::LeaseState) -> bool {
+    use vtop_kafka::LeaseState;
+    !matches!(lease, LeaseState::Gone | LeaseState::Paused(_))
+}
+
+/// Why a leader whose lease was not renewed in time is not ready. The other
+/// reasons are the probes' own. Asked beside the lease view, which a produce
+/// holds for as long as its disk takes.
+fn past_the_deadline(broker: &LocalBroker) -> Option<vtop_observe::Readiness> {
+    let held = broker.held_fencing_epoch();
+    let view = broker.meta_fencing_epoch();
+    if view.published() != (held, true) {
+        return None;
+    }
+    let why = match view.standing(held) {
+        LeaseStanding::InTime => return None,
+        LeaseStanding::NotKnownYet => "has not renewed its lease since it took the range up",
+        LeaseStanding::Paused | LeaseStanding::Over => "did not renew its lease in time",
+    };
+    Some(vtop_observe::Readiness::not_ready(format!(
+        "leading at epoch {held}, but this node {why}; it refuses until the lease is renewed"
+    )))
+}
+
 /// The range's lease as `broker` holds it, for the Kafka gateway.
 pub(crate) fn broker_lease(broker: &LocalBroker) -> vtop_kafka::LeaseState {
     use vtop_kafka::LeaseState;
@@ -90,7 +116,19 @@ pub(crate) fn broker_lease(broker: &LocalBroker) -> vtop_kafka::LeaseState {
     // through its fsync, and an offset commit that blocked there would
     // park a runtime worker past its own ceiling. A view that cannot
     // answer now says so, and the commit is retryable.
-    match broker.meta_fencing_epoch().try_snapshot() {
+    let view = broker.meta_fencing_epoch();
+    let snapshot = view.try_snapshot();
+    // The deadline comes first, also when the view is busy: "busy" means "go
+    // on", and the append that holds it may be what outlasts the lease.
+    let (epoch, live) = snapshot.unwrap_or_else(|| view.published());
+    if live {
+        match view.standing(epoch) {
+            LeaseStanding::InTime => {}
+            LeaseStanding::Paused => return LeaseState::Paused(epoch),
+            LeaseStanding::NotKnownYet | LeaseStanding::Over => return LeaseState::Gone,
+        }
+    }
+    match snapshot {
         Some((epoch, true)) => LeaseState::Held(epoch),
         Some((_, false)) => LeaseState::Gone,
         None => LeaseState::Unknown,
@@ -2024,6 +2062,11 @@ async fn run_leader(
         observed_replicas,
         follower_ids,
     )?))?;
+    // Requests refused because the lease was not renewed in time (#727).
+    observability.register(Box::new(crate::observe::LeaseDeadlineCollector::new(
+        broker.meta_fencing_epoch().clone(),
+        broker.range(),
+    )?))?;
     // A leaseholder that metadata has fenced must stop advertising itself as
     // ready even though its listener is still bound and its process healthy.
     // That distinction is the whole point of separating /healthz from /readyz:
@@ -2054,6 +2097,9 @@ async fn run_leader(
         // Contention serves the LAST DECIDED verdict rather than guessing in
         // either direction: a broker mid-append is working, and a broker that
         // was fenced a scrape ago is still fenced.
+        if let Some(refused) = past_the_deadline(&probe_broker) {
+            return refused;
+        }
         // The gate first, and outside the snapshot (review): an atomic read
         // no append can contend, and a leader refusing every fetch is not
         // ready whatever the lease view says — including a cached "ready"
@@ -2290,14 +2336,15 @@ async fn run_leader(
             observability.register(Box::new(crate::observe::KafkaRefusalCollector::new(
                 gateway.refusals(),
             )?))?;
-            // Serving while the lease is not gone (#751): a leader whose lease
-            // moved keeps its listener and only redirects.
+            // Serving while the lease is not gone (#751) and was renewed in
+            // time: a leader whose lease moved keeps its listener and only
+            // redirects.
             let serving_lease = config.lease.is_some().then(|| Arc::clone(&broker));
             observability.register(Box::new(crate::observe::KafkaGatewayServingCollector::new(
                 Arc::new(move || {
-                    serving_lease.as_ref().is_none_or(|broker| {
-                        !matches!(broker_lease(broker), vtop_kafka::LeaseState::Gone)
-                    })
+                    serving_lease
+                        .as_ref()
+                        .is_none_or(|broker| gateway_serves(broker_lease(broker)))
                 }),
             )?))?;
             let kafka_shutdown = shutdown.clone();
@@ -2750,6 +2797,11 @@ async fn run_candidate(
         meta.clone(),
         &range,
     )?))?;
+    // Requests refused because the lease was not renewed in time (#727).
+    observability.register(Box::new(crate::observe::LeaseDeadlineCollector::new(
+        meta.clone(),
+        &range,
+    )?))?;
     let agent = lease_agent(
         &config,
         lease,
@@ -2841,8 +2893,12 @@ async fn run_candidate(
                 gateway.refusals(),
             )?))?;
             let serving = Arc::clone(&candidate_kafka);
+            let serving_lease = crate::kafka_candidate::SlotLeaseView(Arc::clone(&slot));
             observability.register(Box::new(crate::observe::KafkaGatewayServingCollector::new(
-                Arc::new(move || serving.is_serving()),
+                Arc::new(move || {
+                    serving.is_serving()
+                        && gateway_serves(vtop_kafka::LeaseView::lease(&serving_lease))
+                }),
             )?))?;
             vtop_meta::stderr_line!(
                 "warning: kafka gateway on {bound} speaks Kafka's protocol, which carries no vtop \
@@ -2877,8 +2933,13 @@ async fn run_candidate(
     let probe_last = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let probe_last_probe = Arc::clone(&probe_last);
     observability.set_readiness_probe(Arc::new(move || {
-        match probe_flag.load(std::sync::atomic::Ordering::Relaxed) {
-            1 => match probe_slot.current() {
+        let role = probe_flag.load(std::sync::atomic::Ordering::Relaxed);
+        let leading = (role == 1).then(|| probe_slot.current()).flatten();
+        if let Some(refused) = leading.as_deref().and_then(past_the_deadline) {
+            return refused;
+        }
+        match role {
+            1 => match leading {
                 // The gate first, and outside the snapshot (review): it is
                 // an atomic read that no append can contend, and a leader
                 // refusing every fetch is not ready whatever the lease view
@@ -5083,6 +5144,10 @@ impl crate::lease_agent::LeasePublisher for FollowerObservationAdapter {
     fn suspend(&self, fencing_epoch: u64) {
         self.inner.suspend(fencing_epoch);
     }
+
+    fn observe_term(&self, fencing_epoch: u64, term: LeaseTerm) {
+        self.inner.observe_term(fencing_epoch, term);
+    }
 }
 
 /// What the lease agent decided, as the supervisor consumes it (#284).
@@ -5136,6 +5201,10 @@ impl crate::lease_agent::LeasePublisher for LeadingDemoteAdapter {
 
     fn suspend(&self, fencing_epoch: u64) {
         crate::lease_agent::LeasePublisher::suspend(self.inner.as_ref(), fencing_epoch);
+    }
+
+    fn observe_term(&self, fencing_epoch: u64, term: LeaseTerm) {
+        crate::lease_agent::LeasePublisher::observe_term(self.inner.as_ref(), fencing_epoch, term);
     }
 }
 
@@ -5293,6 +5362,12 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
         }
     }
 
+    fn observe_term(&self, fencing_epoch: u64, term: LeaseTerm) {
+        // Not through the installed role either. The leader this is for is
+        // built after the grant, and on a slow disk after some renewals.
+        self.view.observe_term(fencing_epoch, term);
+    }
+
     fn suspend(&self, fencing_epoch: u64) {
         beside_the_runtime(|| {
             let guard = self
@@ -5322,6 +5397,8 @@ mod candidate_drain_tests;
 mod certificate_tests;
 #[cfg(test)]
 mod inherited_report_tests;
+#[cfg(test)]
+mod lease_deadline_tests;
 #[cfg(test)]
 mod lease_holder_tests;
 #[cfg(test)]
@@ -6308,6 +6385,7 @@ mod tests {
                 self.demoted.lock().unwrap().push(fencing_epoch);
             }
             fn suspend(&self, _fencing_epoch: u64) {}
+            fn observe_term(&self, _: u64, _: LeaseTerm) {}
         }
         let (verdict_tx, verdict_rx) = tokio::sync::watch::channel(RoleVerdict::Undecided);
         let publisher = CandidateLeasePublisher::new(MetaFencingEpoch::new_inactive(0), verdict_tx);
@@ -6913,55 +6991,75 @@ pub(crate) mod stream_wait_tests {
         }
     }
 
+    fn observability(file: &str) -> serde_yaml::Value {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../observability");
+        serde_yaml::from_str(&std::fs::read_to_string(root.join(file)).unwrap()).unwrap()
+    }
+
+    /// One of the lab's Grafana alerts.
+    fn lab_alert(uid: &str) -> serde_yaml::Value {
+        let alerts = observability("grafana/provisioning/alerting/vtop-alerts.yaml");
+        let mut rules = alerts["groups"][0]["rules"].as_sequence().unwrap().iter();
+        let rule = rules.find(|rule| rule["uid"] == uid);
+        rule.expect("the lab ships the alert").clone()
+    }
+
+    /// An expression laid out over several lines is compared by its words.
+    fn words(expr: &serde_yaml::Value) -> String {
+        let expr = expr.as_str().unwrap();
+        expr.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// How often vtop-rules.test.yaml evaluates `expr`.
+    fn evaluated(expr: &str) -> usize {
+        let cases = observability("prometheus/tests/vtop-rules.test.yaml");
+        let cases = cases["tests"].as_sequence().unwrap().iter();
+        cases
+            .filter_map(|case| case["promql_expr_test"].as_sequence())
+            .flatten()
+            .filter(|check| words(&check["expr"]) == expr)
+            .count()
+    }
+
+    /// The lab's two alerts about consumer groups and retention are evaluated by
+    /// vtop-rules.test.yaml as they are shipped, with their thresholds.
+    #[test]
+    fn the_retention_alerts_for_consumer_groups_are_tested_as_shipped() {
+        for (uid, compares, threshold) in [
+            ("vtop-group-cursor-evicted", "gt", 0),
+            ("vtop-group-cursor-eviction-near", "lt", 3600),
+        ] {
+            let rule = lab_alert(uid);
+            let evaluator = &rule["data"][1]["model"]["conditions"][0]["evaluator"];
+            assert_eq!(evaluator["type"], compares, "{uid}");
+            assert_eq!(evaluator["params"][0], threshold, "{uid}");
+            let expr = words(&rule["data"][0]["model"]["expr"]);
+            let expr = match compares {
+                "gt" => format!("{expr} > {threshold}"),
+                _ => format!("({expr}) < bool {threshold}"),
+            };
+            assert!(evaluated(&expr) >= 3, "{uid} is not evaluated: {expr}");
+        }
+    }
+
     /// The lab's "Follower disconnected" alert asks for a series a candidate
     /// exports (the test above), and vtop-rules.test.yaml evaluates that same
     /// expression over a candidate's series. This keeps the copies equal.
     #[test]
     fn the_follower_disconnected_alert_reads_the_series_a_candidate_exports() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../observability");
-        let alerts: serde_yaml::Value = serde_yaml::from_str(
-            &std::fs::read_to_string(root.join("grafana/provisioning/alerting/vtop-alerts.yaml"))
-                .unwrap(),
-        )
-        .unwrap();
-        let rule = alerts["groups"][0]["rules"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .find(|rule| rule["uid"] == "vtop-follower-disconnected")
-            .expect("the lab ships the alert");
-        // Laid out over several lines, so compared by its words.
-        let words = |expr: &serde_yaml::Value| {
-            let expr = expr.as_str().unwrap();
-            expr.split_whitespace().collect::<Vec<_>>().join(" ")
-        };
+        let rule = lab_alert("vtop-follower-disconnected");
         let expr = words(&rule["data"][0]["model"]["expr"]);
         assert!(expr.starts_with("min by (namespace, follower) ("), "{expr}");
         assert!(expr.contains("vtop_broker_follower_connected"), "{expr}");
         let threshold = &rule["data"][1]["model"]["conditions"][0]["evaluator"];
         assert_eq!(threshold["type"], "lt");
         assert_eq!(threshold["params"][0], 1);
-        let cases: serde_yaml::Value = serde_yaml::from_str(
-            &std::fs::read_to_string(root.join("prometheus/tests/vtop-rules.test.yaml")).unwrap(),
-        )
-        .unwrap();
-        let evaluated = cases["tests"]
-            .as_sequence()
-            .unwrap()
-            .iter()
-            .filter_map(|case| case["promql_expr_test"].as_sequence())
-            .flatten()
-            .filter(|check| words(&check["expr"]) == format!("{expr} < 1"))
-            .count();
         assert!(
-            evaluated >= 3,
+            evaluated(&format!("{expr} < 1")) >= 3,
             "vtop-rules.test.yaml no longer evaluates the alert's expression: {expr}"
         );
         // The Prometheus rule set asks the same question for as long.
-        let rules: serde_yaml::Value = serde_yaml::from_str(
-            &std::fs::read_to_string(root.join("prometheus/vtop-rules.yaml")).unwrap(),
-        )
-        .unwrap();
+        let rules = observability("prometheus/vtop-rules.yaml");
         let shipped = rules["groups"][0]["rules"]
             .as_sequence()
             .unwrap()
@@ -7312,7 +7410,7 @@ pub(crate) mod stream_wait_tests {
     /// The Kafka gateway on a candidate (#751), over the real leader build:
     /// a broker built by `build_leader_phase`, a live follower on the replica
     /// plane, and the gateway a candidate builds once at startup.
-    mod candidate_kafka {
+    pub(super) mod candidate_kafka {
         use super::*;
         use crate::kafka_candidate::{CandidateKafka, SlotLeaseView, WatchedHolder};
         use crate::lease_agent::ObservedHolder;
@@ -7324,7 +7422,12 @@ pub(crate) mod stream_wait_tests {
 
         /// One request on a fresh connection, the reply's body after its
         /// correlation id.
-        fn call(addr: std::net::SocketAddr, key: i16, version: i16, body: &[u8]) -> Vec<u8> {
+        pub(in crate::data_node) fn call(
+            addr: std::net::SocketAddr,
+            key: i16,
+            version: i16,
+            body: &[u8],
+        ) -> Vec<u8> {
             let mut socket = std::net::TcpStream::connect(addr).unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(30)))
@@ -7379,7 +7482,7 @@ pub(crate) mod stream_wait_tests {
         }
 
         /// FindCoordinator v1 for a group: `(error, node id)`.
-        fn find_coordinator(addr: std::net::SocketAddr) -> (i16, i32) {
+        pub(in crate::data_node) fn find_coordinator(addr: std::net::SocketAddr) -> (i16, i32) {
             let mut e = Encoder::new();
             e.string("g");
             e.i8(0);

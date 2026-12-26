@@ -363,6 +363,10 @@ impl LeasePublisher for Process {
         self.meta.observe_holder(fencing_epoch, holder);
     }
 
+    fn observe_term(&self, fencing_epoch: u64, term: LeaseTerm) {
+        self.meta.observe_term(fencing_epoch, term);
+    }
+
     fn suspend(&self, fencing_epoch: u64) {
         match self.leading() {
             Some(leading) => leading.publisher.suspend(fencing_epoch),
@@ -396,7 +400,7 @@ impl Nodes {
             node,
             v2: self.v2,
             env: self.cluster.disks[node].env(SEED),
-            meta: MetaFencingEpoch::new_inactive(0),
+            meta: MetaFencingEpoch::new_inactive(0).on_clock(virtual_clock::of_the_lease()),
             replicas: Arc::clone(&self.cluster.replicas),
             records: Arc::clone(&self.records),
             leading: Mutex::default(),

@@ -782,7 +782,8 @@ impl Gateway {
 
     /// Whether this gateway still speaks for its range. `Unknown` is not
     /// evidence of a handoff — a busy broker view is not a lost lease — so it
-    /// keeps serving and the commit path answers retryably.
+    /// keeps serving and the commit path answers retryably. Neither is
+    /// `Paused`: a renewal that is a few seconds late must not end the groups.
     fn speaks_for_the_range(&self) -> bool {
         !matches!(
             self.lease.as_ref().map(|lease| lease.lease()),
@@ -795,16 +796,17 @@ impl Gateway {
     ///
     /// The lease is read here and not left to the bridge. A node whose lease
     /// is gone is deposed: its bridge may still answer a read, and a read from
-    /// a deposed leader can miss records the new leader has acknowledged. A
-    /// client that names an epoch is held to it as Kafka holds it: older than
-    /// this node's is `FENCED_LEADER_EPOCH` (the client is behind a failover),
+    /// a deposed leader can miss records the new leader has acknowledged. So
+    /// can one from a leader whose lease was not renewed in time. A client that
+    /// names an epoch is held to it as Kafka holds it: older than this node's
+    /// is `FENCED_LEADER_EPOCH` (the client is behind a failover),
     /// newer is `UNKNOWN_LEADER_EPOCH` (this node is the one behind). Both are
     /// answered by a metadata refresh, and neither touches the bridge. A busy
     /// view is no evidence of either, and a node with no lease view has no
     /// epoch to hold a client to.
     fn not_serving(&self, requested_epoch: i32) -> Option<ErrorCode> {
         match self.lease.as_ref()?.lease() {
-            LeaseState::Gone => Some(ErrorCode::NotLeaderOrFollower),
+            LeaseState::Gone | LeaseState::Paused(_) => Some(ErrorCode::NotLeaderOrFollower),
             LeaseState::Held(epoch) => {
                 let held = leader_epoch(epoch);
                 if requested_epoch < 0 || requested_epoch == held {
@@ -1446,7 +1448,7 @@ impl Gateway {
         // (#751): a Metadata that read them per topic could name this node as
         // the leader of one topic and a peer as the leader of the next.
         let state = self.lease.as_ref().map(|lease| lease.lease());
-        let leads = !matches!(state, Some(LeaseState::Gone));
+        let leads = !matches!(state, Some(LeaseState::Gone | LeaseState::Paused(_)));
         let own_epoch = match state {
             Some(LeaseState::Held(epoch)) => leader_epoch(epoch),
             _ => NO_LEADER_EPOCH,
@@ -1606,7 +1608,9 @@ impl Gateway {
     /// or has no leader this node can name (`LEADER_NOT_AVAILABLE`, which a
     /// client answers by asking again). A node that holds the lease while its
     /// bridge is not installed yet (a promotion's last step) names itself to
-    /// nobody: the client asks again a moment later and finds it installed.
+    /// nobody: the client asks again a moment later and finds it installed. The
+    /// same for one whose lease was not renewed in time: there is no leader
+    /// until it is, or until another node has the range.
     fn topic_behind_the_holder(
         &self,
         name: String,
@@ -1621,7 +1625,7 @@ impl Gateway {
             error: ErrorCode::LeaderNotAvailable,
         };
         let own_entry = match (state, holder) {
-            (Some(LeaseState::Held(_)), _) | (_, None) => none,
+            (Some(LeaseState::Held(_) | LeaseState::Paused(_)), _) | (_, None) => none,
             (_, Some(holder)) => crate::api::MetadataPartition {
                 index: own,
                 leader: holder.broker_id,
@@ -2650,10 +2654,13 @@ impl Gateway {
         }
         // A deposed leader is refused before the bridge is asked (#751): the
         // broker behind it would refuse the append on its own epoch, and this
-        // refusal is the same answer without the work.
-        if let Some(error) = self.not_serving(NO_LEADER_EPOCH) {
+        // refusal is the same answer without the work. A paused one goes on to
+        // the bridge: the broker refuses the append, and the bridge remembers
+        // which set of an idempotent producer is missing. Refused here, its
+        // next set could arrive after the renewal and be called out of order.
+        if !self.speaks_for_the_range() {
             return Err((
-                error,
+                ErrorCode::NotLeaderOrFollower,
                 "this node does not hold the range's lease".to_owned(),
             ));
         }
@@ -6112,6 +6119,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read_find_coordinator(&reply, 1).0, 0);
+    }
+
+    /// A renewal that is a few seconds late does not end the groups: a member
+    /// with a short session would be thrown out by the first refused heartbeats,
+    /// and the group would rebalance after the leader is back.
+    #[tokio::test]
+    async fn a_gateway_whose_renewal_is_late_keeps_its_groups() {
+        struct View(std::sync::Mutex<LeaseState>);
+        impl crate::lease::LeaseView for View {
+            fn lease(&self) -> LeaseState {
+                *self.0.lock().unwrap()
+            }
+        }
+        let view = Arc::new(View(std::sync::Mutex::new(LeaseState::Held(3))));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let gateway = Gateway::new(
+            Arc::new(MemoryBridge::with_topics(["events"])),
+            GatewayConfig {
+                advertised_port: addr.port() as i32,
+                groups: GroupConfig {
+                    initial_rebalance_delay: Duration::from_millis(50),
+                    ..GroupConfig::default()
+                },
+                ..GatewayConfig::default()
+            },
+        )
+        .with_lease(Arc::clone(&view) as Arc<dyn crate::lease::LeaseView>);
+        tokio::spawn(gateway.serve(listener, rx));
+        let range = [("range", b"m".as_slice())];
+        let join = join_body(2, "g", "", &range);
+        let joined = read_join(&call(addr, 11, 2, 1, &join).await.unwrap(), 2);
+        assert_eq!(joined.error, 0);
+        let member = joined.member_id.as_str();
+        let assignment = consumer_assignment("events", &[0]);
+        let sync = sync_body(1, "g", joined.generation, member, &[(member, &assignment)]);
+        let synced = call(addr, 14, 1, 2, &sync).await.unwrap();
+        assert_eq!(read_sync(&synced, 1).0, 0);
+        let heartbeat = heartbeat_body(1, "g", joined.generation, member);
+        for (state, error) in [
+            (LeaseState::Held(3), 0),
+            (LeaseState::Paused(3), 0),
+            (LeaseState::Held(3), 0),
+            (
+                LeaseState::Gone,
+                ErrorCode::CoordinatorNotAvailable.as_i16(),
+            ),
+        ] {
+            *view.0.lock().unwrap() = state;
+            let answer = call(addr, 12, 1, 3, &heartbeat).await.unwrap();
+            assert_eq!(read_error_only(&answer, 1), error, "{state:?}");
+            let answer = call(addr, 10, 1, 4, &find_coordinator_body(1, "g", 0)).await;
+            let coordinator = read_find_coordinator(&answer.unwrap(), 1).0;
+            assert_eq!(coordinator, error, "{state:?}");
+        }
     }
 
     #[tokio::test]

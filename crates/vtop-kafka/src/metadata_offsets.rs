@@ -516,7 +516,7 @@ impl OffsetStore for MetadataOffsetStore {
         // The lease, before anything else (review): a node that does not
         // hold the range takes no commit for it, and says which code.
         let fencing_epoch = match self.lease.lease() {
-            LeaseState::Held(epoch) => epoch,
+            LeaseState::Held(epoch) | LeaseState::Paused(epoch) => epoch,
             LeaseState::Gone => {
                 tracing::warn!(
                     group,
@@ -1161,6 +1161,31 @@ mod tests {
         );
         // Reads are the plane's truth for anyone.
         assert_eq!(store_a.fetch("g", "events", 0).await, Ok(Some(at(20))));
+    }
+
+    /// A leader that is late with its renewal still commits, and the plane takes
+    /// it: nobody else holds the range yet. Once somebody does, the plane
+    /// refuses.
+    #[tokio::test]
+    async fn a_commit_goes_on_while_the_renewal_is_late() {
+        let plane = Arc::new(MemoryPlane::with_range());
+        let epoch = plane.grant(NODE_A);
+        let view = FixedLease::holding(epoch);
+        let store = MetadataOffsetStore::new(
+            Arc::clone(&plane) as Arc<dyn CursorPlane>,
+            Arc::clone(&view) as Arc<dyn LeaseView>,
+            identity_of(NODE_A),
+        );
+        view.set(LeaseState::Paused(epoch));
+        store.commit("g", "events", 0, at(10)).await.unwrap();
+        assert_eq!(store.fetch("g", "events", 0).await, Ok(Some(at(10))));
+        plane.release(epoch);
+        plane.grant(NODE_B);
+        assert_eq!(
+            store.commit("g", "events", 0, at(20)).await,
+            Err(ErrorCode::NotCoordinator)
+        );
+        assert_eq!(store.fetch("g", "events", 0).await, Ok(Some(at(10))));
     }
 
     /// The commit path's lines hold at the store, before the plane is asked:

@@ -1980,6 +1980,15 @@ in metadata yet (`vtopctl meta create-topic`), or during work that stops the
 metadata nodes. A new range has a leader within seconds of being created, and a
 rolling restart that waits for each takeover stays quiet.
 
+**A shorter gap.** A leader whose lease was not renewed in time refuses too, goes
+on at the same epoch when the renewal comes through, and does not fire this. It
+shows as `vtop_broker_lease_active` going to 0 for a scrape, and as an increase
+of `vtop_broker_requests_refused_past_lease_deadline_total`. A few in a week need
+nothing. If it keeps happening, metadata is slow to answer: look at
+`vtop_meta_client_voter_changes_total` on the data node, which counts the voters
+it left and why, at the load and the disks of the metadata nodes, and at the
+[time a lease leaves for that](../deploy/cluster-plane.md#when-a-lease-is-not-renewed-in-time).
+
 **When it clears by itself.** As soon as a replica leads and may serve. It also
 clears when the last replica goes down.
 

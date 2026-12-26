@@ -1229,7 +1229,8 @@ impl BrokerCollector {
             )?,
             lease_active: gauge_vec(
                 "broker_lease_active",
-                "1 while metadata still records a live lease for this leaseholder; 0 once fenced",
+                "1 while metadata still records a live lease for this leaseholder; 0 once fenced, \
+                 and while its lease was not renewed in time",
                 &["topic", "range"],
             )?,
             boundary_pending: gauge_vec(
@@ -1419,7 +1420,7 @@ impl BrokerCollector {
         // reported for a broker still mid-promotion (which would claim
         // ownership while the next produce gets refused). The reverse order
         // could do exactly that.
-        let (meta_epoch, lease_active) = self.broker.meta_fencing_epoch().published();
+        let (meta_epoch, lease_active) = self.broker.published_lease();
         self.boundary_pending
             .with_label_values(&range)
             .set(i64::from(self.broker.mark_waits()));
@@ -1441,7 +1442,8 @@ impl BrokerCollector {
         // Authorization, not merely "some lease exists somewhere". After a
         // steal the metadata lease is live for the NEW holder while this
         // broker is fenced, and a `1` here would tell an operator the
-        // opposite of what the broker will do with the next produce.
+        // opposite of what the broker will do with the next produce. The same
+        // for a lease that was not renewed in time.
         self.lease_active
             .with_label_values(&range)
             .set(i64::from(lease_active && meta_epoch == held));
@@ -1864,7 +1866,7 @@ impl ReplicaObservation for LocalBroker {
     }
 
     fn try_meta_fencing_epoch(&self) -> Option<(u64, bool)> {
-        Some(self.meta_fencing_epoch().published())
+        Some(self.published_lease())
     }
 
     fn held_fencing_epoch(&self) -> u64 {
@@ -2046,7 +2048,7 @@ impl CandidateCollector {
             lease_active: gauge_vec(
                 "broker_lease_active",
                 "1 while THIS replica is the authorized leaseholder; 0 while it \
-                 follows another holder or is fenced",
+                 follows another holder, is fenced, or did not renew its lease in time",
                 &["topic", "range"],
             )?,
             leading: gauge_vec(
@@ -2639,6 +2641,50 @@ impl Collector for ReplicaWriteRefusalCollector {
                 self.lease.writes_refused_view_inactive(),
             ),
         ])]
+    }
+}
+
+/// Requests this node refused as the leader of its range because its lease had
+/// not been renewed in time (#727), as
+/// `broker_requests_refused_past_lease_deadline_total`. A healthy cluster counts
+/// none. A few now and then mean that metadata sometimes answers a renewal late;
+/// a pause that goes on is `VtopRangeWithoutLeader`.
+pub struct LeaseDeadlineCollector {
+    lease: vtop_broker::MetaFencingEpoch,
+    range_labels: [String; 2],
+    refused: CounterFamily,
+}
+
+impl LeaseDeadlineCollector {
+    pub fn new(
+        lease: vtop_broker::MetaFencingEpoch,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            lease,
+            range_labels: [range.topic.clone(), range.range_id.to_string()],
+            refused: CounterFamily::new(
+                "broker_requests_refused_past_lease_deadline_total",
+                "Produces and fetches this node's broker refused as the leader because its lease \
+                 was not renewed in time; it serves again at the same epoch once the renewal is \
+                 granted",
+                &["topic", "range"],
+            )?,
+        })
+    }
+}
+
+impl Collector for LeaseDeadlineCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        vec![&self.refused.desc]
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let [topic, range] = &self.range_labels;
+        vec![self.refused.family([(
+            vec![topic.as_str(), range.as_str()],
+            self.lease.refused_past_the_deadline(),
+        )])]
     }
 }
 

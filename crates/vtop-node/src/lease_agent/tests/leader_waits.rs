@@ -284,6 +284,9 @@ impl LeasePublisher for Told {
     fn suspend(&self, epoch: u64) {
         self.around("suspend", || self.leader.suspend(epoch));
     }
+    fn observe_term(&self, epoch: u64, term: LeaseTerm) {
+        self.leader.observe_term(epoch, term);
+    }
 }
 
 /// The other tasks go on while the agent waits; the agent itself does not. A

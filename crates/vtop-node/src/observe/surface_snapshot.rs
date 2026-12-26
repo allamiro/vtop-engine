@@ -147,6 +147,10 @@ fn every_collector(dir: &std::path::Path) -> Vec<(&'static str, Box<dyn Collecto
             ),
         ),
         (
+            "LeaseDeadlineCollector",
+            Box::new(LeaseDeadlineCollector::new(MetaFencingEpoch::new(0), &range()).unwrap()),
+        ),
+        (
             "ReplicaSetCollector",
             Box::new(ReplicaSetCollector::new(Arc::default(), &range()).unwrap()),
         ),
