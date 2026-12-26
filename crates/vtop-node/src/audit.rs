@@ -123,6 +123,36 @@ pub fn to_event(record: &AuditRecord, engine: &str) -> AuditEvent {
     event.replayed(record.replayed)
 }
 
+/// Write the record that `build` makes. If that fails, the record of `short`
+/// takes its place, which is made of fixed text and ids.
+///
+/// For a record made while a client waits: whatever becomes of the record, the
+/// client gets its answer.
+fn write(build: impl FnOnce() -> AuditEvent, short: impl FnOnce() -> AuditEvent) {
+    if attempt(build) {
+        return;
+    }
+    // It reached no sink, and the log stream is the one every node has.
+    vtop_observe::audit::count_failure(vtop_observe::audit::Sink::Log);
+    vtop_meta::stderr_line!(
+        "error: an audit record could not be written in full; a short one takes its place, and \
+         the request is answered as it would have been. Please report this"
+    );
+    if !attempt(short) {
+        vtop_meta::stderr_line!("error: the short audit record could not be written either");
+    }
+}
+
+/// Whether the record got as far as the sinks. One that a sink then refused is
+/// reported and counted there. Nothing is used after a panic but the sinks,
+/// which are shared between threads and bear one in any of them.
+fn attempt(build: impl FnOnce() -> AuditEvent) -> bool {
+    vtop_meta::audit::without_panic(|| {
+        let _ = vtop_observe::audit::record(&build());
+    })
+    .is_some()
+}
+
 /// The serving leader's record of a sealed-segment transfer request
 /// (`vtopctl node repair` on the other end): who asked, from where, and
 /// whether this leader let them. `verified` is whether the peer's identity
@@ -137,6 +167,33 @@ pub fn transfer(
     outcome: Outcome,
     reason: Option<&str>,
 ) {
+    write(
+        || transfer_event(leader, peer, verified, request, range, outcome, reason),
+        || {
+            let left_out = "the full record of this request could not be written: the range and \
+                            the reason are left out";
+            transfer_event(
+                leader,
+                peer,
+                verified,
+                request,
+                None,
+                outcome,
+                Some(left_out),
+            )
+        },
+    );
+}
+
+fn transfer_event(
+    leader: Uuid,
+    peer: Uuid,
+    verified: bool,
+    request: &str,
+    range: Option<String>,
+    outcome: Outcome,
+    reason: Option<&str>,
+) -> AuditEvent {
     let actor = if verified {
         Actor::certificate(ActorKind::Node, &peer.to_string())
     } else {
@@ -156,7 +213,7 @@ pub fn transfer(
     if let Some(reason) = reason {
         event = event.reason(reason);
     }
-    let _ = vtop_observe::audit::record(&event);
+    event
 }
 
 /// The record of a native produce/fetch session this node refused at its
@@ -199,14 +256,26 @@ pub fn native_session_refused(
     role: &str,
     reason: &str,
 ) {
-    let _ = vtop_observe::audit::record(&native_session_refusal(
-        node,
-        presented,
-        declared_principal,
-        served_principal,
-        role,
-        reason,
-    ));
+    let refusal = |presented, reason: &str| {
+        native_session_refusal(
+            node,
+            presented,
+            declared_principal,
+            served_principal,
+            role,
+            reason,
+        )
+    };
+    write(
+        || refusal(presented, reason),
+        || {
+            refusal(
+                presented.map(|_| "(left out)"),
+                "the full record of this refusal could not be written: the name in the \
+                 certificate and the reason are left out",
+            )
+        },
+    );
 }
 
 #[cfg(test)]
@@ -219,6 +288,35 @@ mod tests {
             request_id: Uuid::from_u128(0x694),
             issued_at_ms: 0,
         }
+    }
+
+    /// The caller goes on whatever becomes of its record: a client waits for
+    /// the answer.
+    #[test]
+    fn a_record_that_cannot_be_written_leaves_a_short_one_and_the_caller_goes_on() {
+        let short_ones = std::cell::Cell::new(0);
+        let event = || {
+            native_session_refusal(
+                Uuid::from_u128(1),
+                None,
+                Uuid::from_u128(2),
+                Uuid::from_u128(3),
+                "producer",
+                "a reason",
+            )
+        };
+        let short = || {
+            short_ones.set(short_ones.get() + 1);
+            event()
+        };
+        write(event, short);
+        assert_eq!(short_ones.get(), 0, "the full record was written");
+        write(|| panic!("the full record"), short);
+        assert_eq!(short_ones.get(), 1);
+        write(
+            || panic!("the full record"),
+            || panic!("and the short one too"),
+        );
     }
 
     /// Every parameter the metadata plane hands over is on the record's
