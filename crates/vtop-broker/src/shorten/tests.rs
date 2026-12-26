@@ -1334,6 +1334,100 @@ fn a_pass_that_failed_after_its_rename_is_tried_again() {
     assert_eq!(shorten(&weak), 12, "the next pass");
 }
 
+/// The journal on `disk`, opened while the disk has no room for the copy that a
+/// start writes.
+fn opened_without_room(disk: &SimStorage, room: u64) -> ProducerEpochJournal {
+    let clean = SimStorage::new();
+    clean.restore(&disk.snapshot());
+    let from = clean.op_count();
+    drop(journal(&clean, room));
+    let trace = clean.trace();
+    let copy = |entry: &&TraceEntry| entry.index >= from && entry.path.ends_with("epochs.rewrite");
+    let step = trace.iter().find(copy).unwrap().index - from;
+    disk.set_fault(FaultPlan::FailOpsFrom {
+        op: disk.op_count() + step,
+        kind: std::io::ErrorKind::StorageFull,
+    });
+    let journal = journal(disk, room);
+    disk.set_fault(FaultPlan::None);
+    assert!(journal.refused.is_some() && !journal.whole);
+    journal
+}
+
+/// `count` producers at epoch 0, in a journal beside an empty log.
+fn filled(format: SegmentFormat, count: u64) -> SimStorage {
+    let disk = disk();
+    let mut old = journal(&disk, count);
+    for number in 0..u128::from(count) {
+        old.accept(producer(FILLERS + number), 0).unwrap();
+    }
+    drop((old, log(&disk, format)));
+    disk
+}
+
+/// A follower starts with a full journal while its disk is full. Once there is
+/// room again a new producer asks: the disk takes the copy, and the limit still
+/// refuses the producer. The next pass makes room all the same, also if nobody
+/// has asked.
+#[test]
+fn a_full_journal_makes_room_after_a_start_on_a_full_disk() {
+    const ROOM: u64 = 24;
+    for format in FORMATS {
+        for asked in [true, false] {
+            let disk = filled(format, ROOM);
+            let range_log = log(&disk, format);
+            let follower = InProcessFollower::new(
+                Uuid::from_u128(0xF1),
+                range_log,
+                opened_without_room(&disk, ROOM),
+                range(),
+                FENCE,
+                MetaFencingEpoch::new(FENCE),
+                ClusterCommittedOffset::new(0),
+            );
+            let follower = Arc::new(follower.unwrap());
+            let sent = append(producer(1), 1, 0, 0);
+            assert!(follower.log_failing().producer_epoch);
+            if asked {
+                let (_, refused) = follower.apply_append(&sent).unwrap_err();
+                assert!(refused.contains("size ceiling"), "{refused}");
+                assert!(follower.held(|held| held.journal.whole));
+            }
+            let went = shorten(&Arc::downgrade(&follower));
+            assert_eq!(went, ROOM, "{format:?}, asked: {asked}");
+            assert!(!follower.log_failing().producer_epoch);
+            follower.apply_append(&sent).unwrap();
+            assert_eq!(held(&*follower), [(producer(1), 1)]);
+        }
+    }
+}
+
+/// While the disk stays full, the write is tried again after a pause and not at
+/// every look. It needs no new producer, also where the journal has room.
+#[test]
+fn a_refused_write_is_tried_again_without_a_producer_and_not_at_once() {
+    for (count, went) in [(24, 24), (5, 0)] {
+        let disk = filled(SegmentFormat::V1, count);
+        let range_log = log(&disk, SegmentFormat::V1);
+        let bare = Bare::new(opened_without_room(&disk, 24), range_log);
+        let weak = Arc::downgrade(&bare);
+        let refused = || bare.held(|held| held.journal.refused.is_some());
+        disk.set_fault(FaultPlan::FailOpsFrom {
+            op: disk.op_count(),
+            kind: std::io::ErrorKind::StorageFull,
+        });
+        assert_eq!(shorten(&weak), 0);
+        disk.set_fault(FaultPlan::None);
+        let before = disk.op_count();
+        assert_eq!(shorten(&weak), 0);
+        assert_eq!(disk.op_count(), before, "not at once");
+        assert!(refused());
+        bare.held(|held| held.journal.plan.not_before = Some(Instant::now()));
+        assert_eq!(shorten(&weak), went);
+        assert!(!refused());
+    }
+}
+
 /// As if the pause after the last pass were over.
 fn after_the_pause<K: KeepsJournal>(replica: &K) {
     replica.held(|held| {

@@ -225,14 +225,28 @@ impl ProducerEpochJournal {
         entries >= self.room() / 10 * 7
     }
 
-    /// The end of a pass can fail after its rename. Nothing is refused then, so
-    /// nobody but the next new producer would write the journal anew.
+    /// Write the journal anew where nobody else would. The end of a pass can
+    /// fail after its rename, and nothing is refused then. And while a write is
+    /// refused no pass is due. A new producer ends that only if there is room for
+    /// its entry: a full journal turns it away at the limit, the refusal stays,
+    /// and the journal would be full until the next open.
     fn settle_the_file(&mut self) -> BrokerResult<()> {
         let now = self.plan.not_before.is_none_or(|at| Instant::now() >= at);
-        if self.whole || self.refused.is_some() || self.plan.run.is_some() || !now {
+        let owed = !self.whole || self.refused.is_some();
+        if !owed || self.plan.run.is_some() || !now {
             return Ok(());
         }
-        self.write(None)
+        let Some(refused) = self.refused.as_mut() else {
+            return self.write(None);
+        };
+        // Not paced with the producers: while they keep asking, the one try a
+        // second would always be theirs. This one has [`PAUSE`].
+        refused.last_try = None;
+        if self.write(None).is_err() {
+            // `write` has said so, as often as it should.
+            self.plan.try_later();
+        }
+        Ok(())
     }
 
     /// Whether a pass could find what the last one did not.
@@ -611,10 +625,12 @@ pub(crate) fn shorten<K: KeepsJournal>(replica: &Weak<K>) -> u64 {
         }
         Err(problem) => {
             if let Some(replica) = replica.upgrade() {
-                if replica.held(|held| pass.discard(held)) {
+                let ours = replica.held(|held| pass.discard(held));
+                // Before the line, which can wait for whoever reads stderr.
+                while replica.held(|held| held.journal.put_back()) {}
+                if ours {
                     say_it_failed(&pass.path, &problem);
                 }
-                while replica.held(|held| held.journal.put_back()) {}
             }
             0
         }
