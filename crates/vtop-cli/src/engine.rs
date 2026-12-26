@@ -3182,6 +3182,19 @@ impl PendingBuffer {
         self.latest_end.as_ref().map(end_position)
     }
 
+    /// Whether all of `window` was read again into this buffer, from a file that
+    /// is not known to be another one.
+    fn has_all_of(&self, window: &RecordedWindow) -> bool {
+        let (Some(first), Some(last)) = (self.batcher.first_marker(), &self.latest_end) else {
+            return false;
+        };
+        let born = (window.end.born(), last.born());
+        same_content(first, &window.start)
+            && start_position(first) <= start_position(&window.start)
+            && end_position(last) >= end_position(&window.end)
+            && !matches!(born, (Some(one), Some(other)) if one != other)
+    }
+
     /// Whether the buffer holds a rebuilt window that has reached its
     /// recorded end (#626).
     fn rebuild_complete(&self) -> bool {
@@ -5623,6 +5636,7 @@ impl Engine {
         // Buffers sealed early because the next read did not continue them
         // (a rotated or truncated file): flushed this cycle, below.
         let mut discontinued: Vec<PendingBuffer> = Vec::new();
+        let read_again = self.ranges_in_buffers(source_type);
         // Rebuilt windows a read carried past their recorded end (#626).
         let mut overshot: Vec<(ProgressMarker, i128)> = Vec::new();
         // Rebuilt windows whose buffer went over the cap while held (#626,
@@ -5943,10 +5957,20 @@ impl Engine {
         // buffers to seal at once below.
         let mut admitted: Option<std::collections::HashSet<String>> = None;
         let (mut refused_rereads, mut failing_rereads) = (Vec::new(), Vec::new());
+        let mut replaced = std::collections::HashSet::new();
         if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
             self.files_left_behind += files.take_left_behind();
             refused_rereads.extend(files.take_refused_rereads());
             failing_rereads.extend(files.take_failing_rereads());
+            replaced = files.take_replaced();
+        } else if let Some(spools) = adapter.as_any_mut().downcast_mut::<SyslogSpoolSource>() {
+            replaced = spools.take_replaced();
+        }
+        if !replaced.is_empty() && !self.recorded.is_empty() {
+            // Before the cuts of these ranges are settled below, which says of
+            // each that nothing is lost.
+            Box::pin(self.name_ranges_of_replaced(adapter, replaced, &read_again, &discontinued))
+                .await;
         }
         for path in &refused_rereads {
             Box::pin(self.owe_refused_reread(adapter, path)).await;
@@ -7990,6 +8014,8 @@ impl Engine {
         // first pass's rewinds are not clamped to them. Rewind again so no
         // range that was just committed is read a second time.
         let mut refused: Vec<(ProgressMarker, ProgressMarker)> = Vec::new();
+        // Handed back, and not in the file its source reads.
+        let mut not_there: Vec<(ProgressMarker, ProgressMarker)> = Vec::new();
         for (source_type, markers) in by_source {
             let Some(mut adapter) = self.adapters.remove(&source_type) else {
                 // The decision to replay is durable, but there is nothing to
@@ -8061,13 +8087,40 @@ impl Engine {
                         summary.still_pending += 1;
                         summary.not_handed_back.push(source_type.clone());
                     }
+                } else if owed::is_judged(&source_type) {
+                    // Only the lowest range was held against the file.
+                    let of_unit =
+                        |w: &&RecordedWindow| !w.above_replay && same_content(marker, &w.start);
+                    let failed = scanned.iter().filter(of_unit).cloned().collect();
+                    let mut ranges: Vec<(ProgressMarker, ProgressMarker)> = Vec::new();
+                    let lost = Box::pin(owed::of_another_file(adapter.as_mut(), failed)).await;
+                    for lost in lost {
+                        Box::pin(self.let_go_of(adapter.as_mut(), &lost)).await;
+                        let range = (lost.window.start.clone(), lost.window.end.clone());
+                        // Once, however often it failed.
+                        if ranges.contains(&range) {
+                            continue;
+                        }
+                        self.count_refused_replay(&source_type, &range.0);
+                        tracing::error!(
+                            range = %lost.window.range(),
+                            start = ?range.0,
+                            error = owed::REPLACED,
+                            "recovery could not hand an incomplete range back to its source; it will not be re-read"
+                        );
+                        summary.still_pending += 1;
+                        summary.not_handed_back.push(source_type.clone());
+                        ranges.push(range);
+                    }
+                    not_there.extend(ranges);
                 }
             }
             self.adapters.insert(source_type, adapter);
         }
         for (window, first) in &missing_above {
             let is_refused = |r: &(_, _)| r.0 == window.start && r.1 == window.end;
-            if !refused.iter().any(is_refused) {
+            // Nor one that was just named as lost.
+            if !refused.iter().chain(&not_there).any(is_refused) {
                 Box::pin(self.owe_what_is_passed(window, *first, &verified_rows)).await?;
             }
         }
@@ -8077,6 +8130,7 @@ impl Engine {
         for window in &scanned {
             let given_up = refused
                 .iter()
+                .chain(&not_there)
                 .any(|r| r.0 == window.start && r.1 == window.end);
             let is_needed =
                 self.owed.holds(window) || self.owed.closes(window) || self.late.has_place(window);
@@ -8097,6 +8151,7 @@ impl Engine {
             let windows = scanned
                 .iter()
                 .filter(|w| w.start.source_type() == source_type)
+                .filter(|w| !not_there.iter().any(|r| r.0 == w.start && r.1 == w.end))
                 .cloned()
                 .collect();
             self.bound_windows(adapter.as_mut(), windows);
@@ -8982,6 +9037,8 @@ impl Engine {
                         c.observed_size,
                         c.content_fingerprint,
                     );
+                    let born = c.observed_born.as_deref().and_then(recorded_ctime);
+                    ss.seed_birth(&c.path, born);
                 }
             }
         }

@@ -436,6 +436,7 @@ impl CommittedCursor {
             observed_mtime: mtime.filter(|m| !m.is_empty()),
             tail_fingerprint: resume.tail_fingerprint().cloned(),
             observed_ctime: resume.ctime().map(str::to_owned),
+            observed_born: resume.born().map(str::to_owned),
             prefix_digest: resume.prefix_digest().cloned(),
             // How that row's read ended is not carried: unknown.
             batch_records: None,
@@ -505,6 +506,12 @@ pub struct CommittedCursor {
     /// value that is not a timestamp, and every spool row. Read out of the
     /// stored JSON, like the fields above: no migration.
     pub observed_ctime: Option<String>,
+    /// When the file was made, as the same row's end marker says (`born`):
+    /// tells a syslog spool from a new one with its inode number, first page
+    /// and length. Not used for files, which have the digest. `None` for a row
+    /// written before the marker recorded it, a filesystem that does not say,
+    /// and a stored value that is not a timestamp. Read out of the stored JSON.
+    pub observed_born: Option<String>,
     /// The digest of every byte below `end_byte` the same row's batch
     /// recorded (the marker's `prefix_digest`, #748): what proves a
     /// `copytruncate` copy of the file holds exactly the archived bytes, and
