@@ -312,7 +312,9 @@ jobs:
   report:
     name: compatibility matrix
     needs: [select, cell]
-    if: always() && needs.select.result == 'success' && inputs.only != 'upgrade'
+    # Not in a run that was cancelled: its cells have no result to report, and
+    # a red mark here would look like a fault of the change.
+    if: ${{ !cancelled() && needs.select.result == 'success' && inputs.only != 'upgrade' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -327,17 +329,26 @@ jobs:
         run: |
           set -euo pipefail
           expected="$(jq '.include | length' <<< "$MATRIX")"
+          mkdir -p results
+          # One row for each cell that reported. No file at all is no row.
+          find results -name '*.tsv' -exec cat {} + | sort > rows.tsv
           {
             echo "## Compatibility matrix"
             echo
             echo "| Cell | Direction | Release | Age | Expected | Outcome |"
             echo "|---|---|---|---|---|---|"
-            sort results/*.tsv 2>/dev/null | awk -F'\t' '{ printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6 }'
+            awk -F'\t' '{ printf "| %s | %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5, $6 }' rows.tsv
           } >> "$GITHUB_STEP_SUMMARY"
-          got="$(cat results/*.tsv 2>/dev/null | wc -l)"
-          ok="$(cat results/*.tsv 2>/dev/null | awk -F'\t' '$6 == "success"' | wc -l)"
+          got="$(wc -l < rows.tsv)"
+          ok="$(awk -F'\t' '$6 == "success"' rows.tsv | wc -l)"
           echo "$ok of $expected cells succeeded; $got reported"
-          [[ "$got" -eq "$expected" && "$ok" -eq "$expected" ]]
+          if [[ "$got" -ne "$expected" || "$ok" -ne "$expected" ]]; then
+            awk -F'\t' '$6 != "success" { printf "::error::cell %s %s %s: %s\n", $1, $2, $3, $6 }' rows.tsv
+            if [[ "$got" -ne "$expected" ]]; then
+              echo "::error::$((expected - got)) of $expected cells reported nothing; open their jobs in this run"
+            fi
+            exit 1
+          fi
 
   # A rolling upgrade of the whole cluster under load (#743, row C4 of #714):
   # three metadata voters and three data-node candidates start on released
