@@ -149,6 +149,11 @@ enough. `/healthz` can still answer.
 - How often the process has started, and its last ERROR line.
 - A start on a large ledger: recovery is still reading if the log has no ERROR
   line and the process uses CPU or disk.
+- A start that compares large files with what is archived under other names
+  (renamed or copied ones). From v0.13.0 the log says `comparing up to ... in
+  all` before that if it is more than 1 GiB. `/healthz` answers meanwhile. An
+  orderly stop waits until it is done; a kill loses nothing, but the next start
+  begins again.
 
 **What to do.** Bring the mount back; the engine goes on by itself. If it cannot
 come back, take its path out of the configuration and restart. A process that

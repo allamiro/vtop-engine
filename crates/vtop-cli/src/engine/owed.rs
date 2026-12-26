@@ -532,8 +532,9 @@ impl OwedRanges {
     /// `window`, a range with a row, begins below the byte that this start
     /// resumed its file at. It recognised the file, and what is below that byte
     /// is archived under another name: the first part of the range, or all of it.
-    /// The next start cannot know that once the file has a committed row under
-    /// this one, and would archive those bytes again. Whether the file can be
+    /// Once the file has a committed row under this one, the next start has to
+    /// hash it to find that out, and archives those bytes again where that does
+    /// not prove it (`FileSource::look_again_at`). Whether the file can be
     /// opened just now does not matter: the row stays open either way.
     pub(super) fn close_when_archived(&mut self, window: &RecordedWindow, rows: Vec<String>) {
         if let Some(closing) = self.closing.get_mut(window) {
@@ -1200,7 +1201,7 @@ impl Engine {
     /// Recovery: whether this engine closes the row `rec` itself once its range
     /// is archived. It is on the list for that from here on
     /// ([`OwedRanges::close_when_archived`]), whatever the ledger answers next: a
-    /// row that is left open costs a duplicate at the next start.
+    /// row that is left open can cost a duplicate at the next start.
     pub(super) fn closes_when_archived(&mut self, rec: &BatchRecord) -> bool {
         let closes = self.resumes_above(rec);
         if closes {
@@ -1690,7 +1691,7 @@ impl Engine {
     /// Close the rows of the ranges of [`OwedRanges::close_when_archived`] that
     /// are archived by now. One that is not, or whose file cannot be read, is
     /// looked at again after the next commit of its file, or a minute later. A
-    /// row that stays open costs a duplicate at the next start.
+    /// row that stays open can cost a duplicate at the next start.
     ///
     /// The pass waits for this, so it ends when the time of the pass for it is
     /// over, or when the ledger does not answer. In a forced pass, after which
@@ -1821,7 +1822,8 @@ impl Engine {
                             error = %e,
                             "the row of failed range {} of {} could not be closed: {e}. All of \
                              the range is archived. The engine tries again while it runs. Stopped \
-                             before that, the next start archives the first bytes of the range a \
+                             before that, the next start compares the file with what is archived \
+                             and closes the row, or can archive the first bytes of the range a \
                              second time; nothing to do",
                             window.range(),
                             window.source()
