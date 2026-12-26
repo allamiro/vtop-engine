@@ -66,6 +66,7 @@ impl SpoolSeen {
             // The spool records no tail fingerprint (#620 covers the file
             // source); its cursor is judged by inode, length and first page.
             tail: None,
+            ctime: None,
         }
     }
 }
@@ -1647,6 +1648,8 @@ impl SourceAdapter for SyslogSpoolSource {
             None::<fn(&str, u64) -> std::io::Result<Vec<std::path::PathBuf>>>,
             Kind::Spool,
             &TelemetryFormat::Syslog,
+            // A spool's markers have no ctime, so none is taken for a new one.
+            &Default::default(),
         ))
     }
 
@@ -1785,6 +1788,37 @@ mod tests {
                 .unwrap();
             assert_eq!(spool.take_at_end().contains(&path), whole);
         }
+    }
+
+    /// The spool of a failed range is found at its path while it holds the range,
+    /// and nowhere else.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_spool_of_a_failed_range_is_looked_for_at_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("s.log");
+        std::fs::write(&at, "1\n2\n").unwrap();
+        let mut spool = SyslogSpoolSource::new(vec![at.display().to_string()]);
+        let sources = spool.discover_sources().await.unwrap();
+        let report = spool
+            .read_all_batch_candidates(&sources, 10, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let outcome = report.outcomes.into_iter().next().unwrap();
+        let read = outcome.result.unwrap().remove(0);
+        let range = (read.progress_start, read.progress_end);
+
+        let reached = spool.reach_range(&range.0, &range.1).await;
+        assert!(matches!(reached, Some(Reached::Same(_))), "{reached:?}");
+        std::fs::write(&at, "1\n").unwrap();
+        let reached = spool.reach_range(&range.0, &range.1).await;
+        assert!(
+            matches!(reached, Some(Reached::Other { .. })),
+            "{reached:?}"
+        );
+        std::fs::rename(&at, dir.path().join("s.log.1")).unwrap();
+        let reached = spool.reach_range(&range.0, &range.1).await;
+        assert!(matches!(reached, Some(Reached::Gone)), "{reached:?}");
     }
 
     /// #567 (review, Codex): a spool rewritten in place with the same first

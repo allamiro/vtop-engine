@@ -21,7 +21,8 @@ use tracing::instrument::WithSubscriber;
 use tracing::Instrument;
 use vtop_adapters::base::{DiscoveredSource, ReadResult, SourceAdapter};
 use vtop_adapters::file_source::{
-    ArchivedEnd, CommittedFile, LedgerRow, LedgerRows, LostWhileLeft, PassLimit, ReplacedContent,
+    recorded_ctime, ArchivedEnd, CommittedFile, LedgerRow, LedgerRows, LostWhileLeft, PassLimit,
+    ReplacedContent,
 };
 use vtop_adapters::warn_limit::{Said, WarnLimiter};
 #[cfg(feature = "kafka")]
@@ -7904,10 +7905,14 @@ impl Engine {
             return;
         }
         // Only the rows of those paths are kept (#736).
-        let mut archived: Vec<(String, Vec<ArchivedEnd>)> = Vec::new();
+        let mut archived: Vec<(String, Vec<_>)> = Vec::new();
         let keep = &mut |rows: Vec<vtop_state::CommittedCursor>| {
             if paths.contains(&rows[0].path) {
-                let ends = rows.iter().map(archived_end).collect();
+                let end = |row: &vtop_state::CommittedCursor| {
+                    let seen = row.observed_ctime.as_deref().and_then(recorded_ctime);
+                    (archived_end(row), seen)
+                };
+                let ends = rows.iter().map(end).collect();
                 archived.push((rows[0].path.clone(), ends));
             }
             Ok(())
@@ -9946,6 +9951,10 @@ fn seed_path(
     // The digest of every byte below the seed (#748), carried on by the first
     // read once the file is proven to hold them still.
     fs.seed_prefix_digest(&c.path, c.end_byte, c.prefix_digest);
+    fs.seed_ctime(
+        &c.path,
+        c.observed_ctime.as_deref().and_then(recorded_ctime),
+    );
     // A file archived but not yet deleted before the restart (#619): re-armed
     // only if it still has the mtime and the ctime the committed batch saw (a
     // row from before the ctime was recorded has none, and arms on the mtime
@@ -10027,6 +10036,7 @@ fn committed_file(row: vtop_state::CommittedCursor) -> CommittedFile {
         },
         observed_size: row.observed_size,
         prefix: row.prefix_digest,
+        ctime: row.observed_ctime.as_deref().and_then(recorded_ctime),
     }
 }
 
@@ -10268,8 +10278,9 @@ pub(crate) fn batches_not_committed_note(batches: usize) -> String {
 /// ends a drain.
 pub(crate) fn ranges_not_handed_back_note(ranges: usize) -> String {
     format!(
-        "{ranges} range(s) that failed earlier could not be read again from their source and are \
-         not archived. The log says which and why: look for \"will not be re-read\" at ERROR"
+        "{ranges} range(s) that failed earlier could not be read again from their source, and no \
+         batch is known to hold them. The log says which and why: look for \"will not be \
+         re-read\" at ERROR"
     )
 }
 
