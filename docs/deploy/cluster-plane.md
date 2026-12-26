@@ -182,10 +182,59 @@ No acknowledged record is lost by this.
 
 ### Renew the certificates in time
 
-A process reads its certificates when it starts and goes on with them. **A file
-that is renewed on disk changes nothing until the process is restarted.** If all
-certificates were made on one day, they end on one day, and the whole cluster
-stops.
+If all certificates were made on one day, they end on one day, and the whole
+cluster stops.
+
+A node compares its TLS files with what it has loaded once a minute, by content.
+**It takes a renewed certificate over without a restart** if whoever accepts the
+old one accepts the new one too:
+
+- The same CA has signed both. The node checks the signature, not only the name.
+  That CA must be in the `ca` file it has loaded, or behind the certificate in the
+  `cert` file.
+- The CN is the same, every SAN of the old certificate is still there, and it can
+  be used as a server and as a client if the old one could.
+- A root CA in the `ca` file that accepts the old certificate accepts the new one
+  too. Such a CA can limit the names.
+- It has the same kind of key, with the same curve. An RSA key may have another
+  length.
+- It is valid now, its key fits, and the key file has the
+  [permissions](../operate/secrets.md) a start asks for.
+
+New connections show the new certificate, and open ones go on. The log says
+`is taken over` with the end date. A connection that resumes an earlier TLS session
+shows no certificate, and that works for a day. So a peer that refuses the new one
+may be noticed only a day later, or when one side is restarted.
+
+**Everything else waits for a restart.** The node goes on with what it has and logs
+a WARN that says `waits for a restart`, at once and then every hour. The line has
+every reason and what to do before the restart. Two lines, one of each kind below,
+often mean a file from another cluster.
+
+- **Another CA, other CA certificates behind the certificate, or a changed `ca`
+  file.** No node can know whom the others trust, so the order below stays in your
+  hands. Do not restart before every node and client trusts the CA.
+- **Another CN, a SAN less, a name the CA does not allow, not for every use of the
+  old one, another kind of key, or an intermediate CA that stood behind the old
+  certificate and is missing now.** After a restart the others may refuse this
+  node, and no change of a `ca` file helps. Check first that it is the right file:
+  each node has a certificate of its own.
+
+If a node uses copies of one certificate in several files, a renewal in one of them
+is shown everywhere. A WARN names each file that has another one, with its end date,
+because a restart goes by the file. If that is still the old one, replace it too.
+
+Files that cannot be read or used change nothing either, and a WARN has the reason.
+If their disk or mount does not answer, a WARN names the files. That holds up
+nothing else, not even the files on another disk.
+
+If an intermediate CA signs your certificates, that one is "the same CA". It and
+every other CA certificate behind yours in the `cert` file must stay the same, byte
+for byte. A renewed intermediate waits for a restart, also under the same root: a
+peer may trust only the old intermediate.
+
+The metrics endpoints, of a node and of the engine, still need a restart for every
+new file. So does turning TLS on or off, or a new path in the configuration.
 
 **What warns you.** From 14 days before the end:
 
@@ -218,10 +267,8 @@ connection, and only while neither of them was restarted.
 3. If only data nodes have ended, nothing may stop at first. Their replication
    streams go on, and so do their calls to the metadata nodes, which resume.
    They stop when one side is restarted, perhaps weeks later, or when a stream
-   breaks that was open for more than a day. New files on disk do not prevent
-   that: a process has to load them. So restart such a node itself, with its new
-   files in place, before you restart any node it talks to, a metadata node
-   above all.
+   breaks that was open for more than a day. So give such a node its new files
+   before you restart any node it talks to, a metadata node above all.
 
 No acknowledged record is lost by this. An ended CA certificate does not stop
 VTOP's own connections: a node goes on accepting what that CA issued. Other
@@ -232,24 +279,32 @@ programs may not.
 1. Make new ones with the same names (CN and SAN) from the same CA.
 2. Replace a node's certificate and key together, with the
    [permissions](../operate/secrets.md) they had.
-3. Restart that node, and wait until it is ready and has caught up. Then go on
-   with the next one. The gauge shows the new date after the restart.
+3. Within a minute the log says that the certificate is taken over, and the gauge
+   shows the new date. `vtop_tls_certificate_reloads_total` counts what came of
+   it: `renewed`, `waits_for_restart` or `failed`. If a node reads the files
+   between your two writes, it logs one WARN about the key and takes both over a
+   minute later.
 
 **To change the CA**, in this order:
 
 1. Add the new CA to every `ca` file, behind the old one: the file can hold
    several. Do this on every node, and for every client. Restart them one by one.
-2. Only then replace the certificates, as above.
+2. Only then replace the certificates, and restart the nodes one by one again: a
+   certificate of another CA is not taken over while a node runs.
 3. Remove the old CA from the files last, and restart again.
 
 A certificate of the new CA is refused by every process that has loaded only the
-old one. Do not even put one on disk before the first step is done everywhere:
-a data node with `role: candidate` reads its `replica_tls` files again when it
-becomes leader, for the streams it opens to the followers. Its listener goes on
-with the certificate it started with, so it needs the restart like any other.
+old one. Do not even put one on disk before the first step is done everywhere: a
+node that restarts for another reason would show it.
 
-**If they have ended already**, put the new files on every node first. What to
-restart first depends on whose certificates have ended:
+**If they have ended already**, put the new files on every node, and restart
+nothing. Certificates of the same CA are taken over within a minute after their
+end too. The metadata group then has a leader again, and the replication streams
+come back.
+
+**If they have ended and the new ones need a restart**, because another CA signed
+them, put the new files on every node first. What to restart first depends on whose
+certificates have ended:
 
 - **Those of a majority of the metadata nodes.** No lease can be renewed any
   more. Restart the metadata nodes first: a majority with new certificates has a
@@ -279,8 +334,8 @@ The range takes no writes between steps 2 and 3. No acknowledged record is lost.
 These steps follow from the code and from tests of its parts. They have not been
 rehearsed on a cluster.
 
-On Kubernetes, a changed Secret reaches the pods' files by itself, but it does
-not restart them: see [Renew the TLS Secrets](kubernetes.md#renew-the-tls-secrets).
+On Kubernetes, a changed Secret reaches the pods' files by itself: see
+[Renew the TLS Secrets](kubernetes.md#renew-the-tls-secrets).
 
 ### The Kafka gateway
 

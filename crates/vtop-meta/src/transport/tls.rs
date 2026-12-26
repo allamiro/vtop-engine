@@ -99,6 +99,9 @@ fn load_private_key(path: &Path) -> TransportResult<PrivateKeyDer<'static>> {
 /// backends are compiled in.
 pub use vtop_tls::crypto_provider;
 
+/// The certificate an endpoint of the cluster planes shows (#727).
+pub use vtop_tls::shown::{renewable, shown};
+
 /// Build a TLS 1.3 mTLS server acceptor.
 pub fn build_server_acceptor(material: TlsMaterial) -> TransportResult<TlsAcceptor> {
     server_acceptor_with(material, crypto_provider())
@@ -114,12 +117,13 @@ fn server_acceptor_with(
     )
     .build()
     .map_err(|error| TransportError::Tls(format!("client verifier: {error}")))?;
+    let certificate = shown(material.certificate_chain, material.private_key, &provider)
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| TransportError::Tls(error.to_string()))?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(material.certificate_chain, material.private_key)
-        .map_err(|error| TransportError::Tls(error.to_string()))?;
+        .with_cert_resolver(certificate);
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
@@ -132,12 +136,13 @@ fn client_connector_with(
     material: TlsMaterial,
     provider: Arc<CryptoProvider>,
 ) -> TransportResult<TlsConnector> {
+    let certificate = shown(material.certificate_chain, material.private_key, &provider)
+        .map_err(|error| TransportError::Tls(error.to_string()))?;
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|error| TransportError::Tls(error.to_string()))?
         .with_root_certificates(material.trust_roots)
-        .with_client_auth_cert(material.certificate_chain, material.private_key)
-        .map_err(|error| TransportError::Tls(error.to_string()))?;
+        .with_client_cert_resolver(certificate);
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
@@ -206,7 +211,10 @@ mod tests {
     use rustls::pki_types::PrivatePkcs8KeyDer;
 
     fn cert_for_cn(cn: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-        let key = KeyPair::generate().unwrap();
+        cert_with_key(cn, KeyPair::generate().unwrap())
+    }
+
+    fn cert_with_key(cn: &str, key: KeyPair) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
         let mut params = CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, cn);
@@ -506,6 +514,69 @@ mod tests {
             "a client certificate from a CA the server does not trust must be refused as an \
              invalid certificate: {refused:?}"
         );
+    }
+
+    /// A renewed certificate (#727) is shown by the server and by the client
+    /// from the next handshake on. A connection that is open goes on.
+    #[tokio::test]
+    async fn a_renewed_certificate_is_shown_from_the_next_handshake_on() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let copy = |material: &TlsMaterial| TlsMaterial {
+            certificate_chain: material.certificate_chain.clone(),
+            private_key: material.private_key.clone_key(),
+            trust_roots: material.trust_roots.clone(),
+        };
+        let connect = |acceptor: TlsAcceptor, connector: TlsConnector| async move {
+            let (near, far) = tokio::io::duplex(1 << 16);
+            let name = server_name("localhost").unwrap();
+            let (accepted, connected) =
+                tokio::join!(acceptor.accept(near), connector.connect(name, far));
+            let (accepted, connected) = (accepted.unwrap(), connected.unwrap());
+            let leaf =
+                |certificates: Option<&[CertificateDer<'static>]>| certificates.unwrap()[0].clone();
+            let of_client = leaf(accepted.get_ref().1.peer_certificates());
+            let of_server = leaf(connected.get_ref().1.peer_certificates());
+            ((of_server, of_client), accepted, connected)
+        };
+
+        let (server, client) = mutual_material();
+        let provider = crypto_provider();
+        let shown = [&server, &client].map(|material| {
+            let material = copy(material);
+            renewable(material.certificate_chain, material.private_key, &provider).unwrap()
+        });
+        let acceptor = build_server_acceptor(copy(&server)).unwrap();
+        // A node builds one for every message, from the certificate it was
+        // started with.
+        let connector = || build_client_connector(copy(&client)).unwrap();
+        let old = (
+            server.certificate_chain[0].clone(),
+            client.certificate_chain[0].clone(),
+        );
+        let (seen, mut near, mut far) = connect(acceptor.clone(), connector()).await;
+        assert_eq!(seen, old);
+
+        // Whoever trusts a self-signed certificate trusts one with its key.
+        let renew = |cn: &str, material: &TlsMaterial| {
+            let key = KeyPair::try_from(&material.private_key).unwrap();
+            let (certificate, key) = cert_with_key(cn, key);
+            let chain = vec![certificate.clone()];
+            let key = rustls::sign::CertifiedKey::from_der(chain, key, &provider).unwrap();
+            (certificate, key)
+        };
+        let renewed = [renew("1", &server), renew("2", &client)];
+        let expected = (renewed[0].0.clone(), renewed[1].0.clone());
+        assert!(expected.0 != old.0 && expected.1 != old.1);
+        for (shown, (_, key)) in shown.iter().zip(renewed) {
+            shown.renew(key);
+        }
+        let (seen, ..) = connect(acceptor, connector()).await;
+        assert_eq!(seen, expected);
+        far.write_all(b"on").await.unwrap();
+        far.flush().await.unwrap();
+        let mut read = [0; 2];
+        near.read_exact(&mut read).await.unwrap();
+        assert_eq!(&read, b"on");
     }
 
     #[test]

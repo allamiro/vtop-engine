@@ -4049,10 +4049,12 @@ impl NativeServer {
         .map_err(|error| {
             BrokerError::InvalidConfig(format!("client certificate roots: {error}"))
         })?;
+        let certificate =
+            vtop_meta::transport::tls::shown(tls.certificate_chain, tls.private_key, &provider)?;
         let tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(verifier)
-            .with_single_cert(tls.certificate_chain, tls.private_key)?;
+            .with_cert_resolver(certificate);
         Ok(Self {
             broker,
             authorizer,

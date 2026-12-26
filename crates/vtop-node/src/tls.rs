@@ -4,30 +4,57 @@
 //! no file loaders of their own; rather than duplicate PEM parsing, convert
 //! from [`vtop_meta::TlsMaterial`], whose field types match exactly.
 //!
-//! What a plane of a node loads here is reported to
-//! [`vtop_observe::certificates`], which knows when it ends.
+//! What a plane of a node loads here is loaded once and then watched by
+//! [`vtop_observe::renewal`], which takes a renewed certificate over.
 
 use crate::config::TlsPaths;
-use rustls::pki_types::CertificateDer;
+use rustls::RootCertStore;
 use std::path::Path;
 use std::sync::Arc;
 use vtop_broker::replication::ReplicaTlsMaterial;
 use vtop_broker::ServerTlsMaterial;
 use vtop_meta::TlsMaterial;
-use vtop_observe::certificates::{self, Part, Plane};
+use vtop_observe::certificates::Plane;
+use vtop_observe::renewal::{self, Files, Paths};
 
-/// The TLS material for one plane of this node.
+/// The TLS material for one plane of this node, as the process loaded it the
+/// first time. What is built with it shows the certificate that was taken over
+/// last.
 pub fn meta_material(plane: Plane, paths: &TlsPaths) -> Result<TlsMaterial, String> {
-    let (material, ca) = load(paths)?;
-    certificates::loaded(plane, Part::Cert, &paths.cert, &material.certificate_chain);
-    certificates::loaded(plane, Part::Ca, &paths.ca, &ca);
-    Ok(material)
+    material(renewal::load(plane, &paths_of(paths), read)?)
 }
 
-fn load(paths: &TlsPaths) -> Result<(TlsMaterial, Vec<CertificateDer<'static>>), String> {
+fn material(files: Files) -> Result<TlsMaterial, String> {
+    let mut trust_roots = RootCertStore::empty();
+    for ca in files.ca {
+        trust_roots
+            .add(ca)
+            .map_err(|error| format!("load TLS material: add CA: {error}"))?;
+    }
+    Ok(TlsMaterial {
+        certificate_chain: files.chain,
+        private_key: files.key,
+        trust_roots,
+    })
+}
+
+fn paths_of(paths: &TlsPaths) -> Paths {
+    Paths {
+        cert: paths.cert.clone(),
+        key: paths.key.clone(),
+        ca: paths.ca.clone(),
+    }
+}
+
+fn read(paths: &Paths) -> Result<Files, String> {
     check_private_key(&paths.key)?;
-    TlsMaterial::from_pem_files_with_ca(&paths.cert, &paths.key, &paths.ca)
-        .map_err(|error| format!("load TLS material: {error}"))
+    let (material, ca) = TlsMaterial::from_pem_files_with_ca(&paths.cert, &paths.key, &paths.ca)
+        .map_err(|error| format!("load TLS material: {error}"))?;
+    Ok(Files {
+        chain: material.certificate_chain,
+        key: material.private_key,
+        ca,
+    })
 }
 
 /// Refuse a TLS private key other local users can reach, before it is read
@@ -67,7 +94,7 @@ pub fn server_material(paths: &TlsPaths) -> Result<ServerTlsMaterial, String> {
 /// TLS 1.3 mTLS client config for the produce/fetch and replica planes, for
 /// the commands that ask something and end.
 pub fn client_config(paths: &TlsPaths) -> Result<Arc<rustls::ClientConfig>, String> {
-    let (material, _) = load(paths)?;
+    let material = material(read(&paths_of(paths))?)?;
     let config =
         rustls::ClientConfig::builder_with_provider(vtop_meta::transport::tls::crypto_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])

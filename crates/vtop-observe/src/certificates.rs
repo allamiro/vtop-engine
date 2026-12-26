@@ -1,19 +1,21 @@
 //! When the TLS certificates this process has loaded end (#727).
 //!
-//! A process reads its certificates when it starts and goes on with them. A
-//! certificate that ends then stops new connections that use it, and nothing
-//! used to say so before. Whoever loads a certificate file hands what
-//! it read to [`loaded`]. That keeps the end date, serves it as
+//! A process reads its certificates when it starts, and [`crate::renewal`] puts
+//! a renewed one in the place of the one it shows. A certificate that ends
+//! stops new connections that use it, and nothing used to say so before.
+//! Whoever loads a certificate file hands what it read to [`loaded`]. That
+//! keeps the end date, serves it as
 //! `vtop_tls_certificate_not_after_timestamp_seconds{plane, part}`, and logs a
 //! WARN when the date is near. [`remind_daily`] logs it again every day.
 //!
 //! It is the date of what was loaded, never of what the file holds by now: a
-//! file that was renewed on disk does not help a process that has not read it.
+//! file that was renewed on disk does not help a process that has not taken it
+//! over.
 //!
 //! Nothing here can fail a load. A certificate whose date cannot be read is
 //! said in the log, and the process goes on as it did before.
 
-use prometheus::{IntGaugeVec, Opts};
+use prometheus::{IntCounterVec, IntGaugeVec, Opts};
 use rustls::pki_types::CertificateDer;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -23,6 +25,8 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 /// The gauge, without the registry's prefix.
 pub const NOT_AFTER: &str = "tls_certificate_not_after_timestamp_seconds";
+/// The counter of looks at a changed file, without the registry's prefix.
+pub const RELOADS: &str = "tls_certificate_reloads_total";
 
 const DAY: i64 = 86_400;
 /// How long before its end a certificate is warned about. The alert
@@ -78,6 +82,29 @@ impl Part {
     }
 }
 
+/// What came of a file that is not the one loaded, as the `result` label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reload {
+    /// Its certificate is shown now.
+    Renewed,
+    /// Only a start of the process takes it.
+    WaitsForRestart,
+    /// It cannot be used, or not now.
+    Failed,
+}
+
+impl Reload {
+    const ALL: [Self; 3] = [Self::Renewed, Self::WaitsForRestart, Self::Failed];
+
+    fn as_label(self) -> &'static str {
+        match self {
+            Self::Renewed => "renewed",
+            Self::WaitsForRestart => "waits_for_restart",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// One file as it was loaded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Loaded {
@@ -98,6 +125,7 @@ struct Warning {
 
 struct Certificates {
     gauge: IntGaugeVec,
+    reloads: IntCounterVec,
     loaded: Mutex<Vec<Loaded>>,
 }
 
@@ -113,8 +141,20 @@ impl Certificates {
             &["plane", "part"],
         )
         .expect("a static gauge definition");
+        let reloads = IntCounterVec::new(
+            Opts::new(
+                RELOADS,
+                "What came of looking at a plane's TLS files, every minute that they are not \
+                 what this process has loaded: renewed (the new certificate is shown now), \
+                 waits_for_restart (the files have one that only a start takes) or failed (the \
+                 files cannot be read or used). A read that hangs is not counted: the log has it",
+            ),
+            &["plane", "result"],
+        )
+        .expect("a static counter definition");
         Self {
             gauge,
+            reloads,
             loaded: Mutex::default(),
         }
     }
@@ -144,11 +184,9 @@ impl Certificates {
             (other.part, &other.path, other.not_after) == (part, &file.path, file.not_after)
         });
         loaded.push(file.clone());
-        // The first end of all that was loaded for the plane. A process can
-        // load a plane twice: a candidate that becomes leader reads the files
-        // again for the streams it opens, while its listener goes on with the
-        // certificate it was started with. The later date alone would hide
-        // the earlier one.
+        // The first end of all that was loaded for the plane. If it was loaded
+        // twice, the later date alone would hide the earlier one: a certificate
+        // goes out of use only by `renew`.
         let first = loaded
             .iter()
             .filter(|other| (other.plane, other.part) == (plane, part))
@@ -175,6 +213,22 @@ impl Certificates {
             ),
         });
         unread.into_iter().chain(file.warning(now)).collect()
+    }
+
+    /// The certificate from `path` is no longer shown on `plane`, but this one.
+    fn renew(
+        &self,
+        plane: Plane,
+        path: &Path,
+        certificates: &[CertificateDer<'_>],
+        now: i64,
+    ) -> Vec<Warning> {
+        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        loaded.retain(|file| {
+            (file.plane, file.part, file.path.as_path()) != (plane, Part::Cert, path)
+        });
+        drop(loaded);
+        self.load(plane, Part::Cert, path, certificates, now)
     }
 
     /// What there is to say on a later day, once for each file.
@@ -214,11 +268,18 @@ impl Loaded {
             format!("ends on {date}, in {}", days_and_hours(left))
         };
         let text = match self.part {
-            Part::Cert => format!(
+            Part::Cert if self.plane == Plane::Metrics => format!(
                 "a TLS certificate in {path} {when}. This process has loaded it and goes on with \
                  it. Once it has ended, every node and client that checks it refuses new \
                  connections. Replace the file and restart this process: a new file alone \
                  changes nothing"
+            ),
+            Part::Cert => format!(
+                "a TLS certificate in {path} {when}. Once it has ended, every node and client \
+                 that checks it refuses new connections. Replace the certificate and its key. A \
+                 new certificate from the same CA with the same names is taken over within a \
+                 minute, and the log says so. Any other waits for a restart, and the log says \
+                 what to check before it"
             ),
             Part::Ca => format!(
                 "a CA certificate in {path} {when}. This process goes on accepting certificates \
@@ -240,7 +301,7 @@ fn not_after(certificate: &CertificateDer<'_>) -> Option<i64> {
     Some(certificate.validity().not_after.timestamp())
 }
 
-fn date(unix_seconds: i64) -> String {
+pub(crate) fn date(unix_seconds: i64) -> String {
     chrono::DateTime::from_timestamp(unix_seconds, 0).map_or_else(
         || format!("Unix second {unix_seconds}"),
         |date| date.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
@@ -273,10 +334,37 @@ pub fn loaded(plane: Plane, part: Part, path: &Path, certificates: &[Certificate
     }
 }
 
+/// Report that `plane` shows these certificates now, and no longer what was
+/// loaded from `path` before.
+pub(crate) fn shows(plane: Plane, path: &Path, certificates: &[CertificateDer<'_>]) {
+    for warning in process().renew(plane, path, certificates, unix_now()) {
+        warn(&warning);
+    }
+}
+
+pub(crate) fn count(plane: Plane, result: Reload) {
+    let labels = [plane.as_label(), result.as_label()];
+    process().reloads.with_label_values(&labels).inc();
+}
+
+/// The files of `plane` are looked at from now on: its counts start at zero.
+pub(crate) fn watched(plane: Plane) {
+    for result in Reload::ALL {
+        let labels = [plane.as_label(), result.as_label()];
+        process().reloads.with_label_values(&labels);
+    }
+}
+
 /// Serve the process's end dates in `registry`. No series exists until a
 /// certificate is loaded.
 pub fn register(registry: &Registry) -> Result<(), prometheus::Error> {
     registry.register(Box::new(process().gauge.clone()))
+}
+
+/// Serve what came of the files that changed, in a process that looks at them
+/// ([`crate::renewal`]).
+pub fn register_reloads(registry: &Registry) -> Result<(), prometheus::Error> {
+    registry.register(Box::new(process().reloads.clone()))
 }
 
 /// Log the certificates that are near their end once a day, for ever. A
@@ -344,9 +432,9 @@ mod tests {
         );
     }
 
-    /// A candidate that becomes leader reads its files again, and its listener
-    /// goes on with the certificate it had. The date of the renewed file must
-    /// not take the place of the one that ends first.
+    /// Another load of a plane leaves the endpoints alone that were built
+    /// before. Its date must not take the place of the one that ends first,
+    /// until the certificate is replaced where it is shown.
     #[test]
     fn a_renewed_file_does_not_hide_the_certificate_still_in_use() {
         let certificates = Certificates::new();
@@ -358,6 +446,18 @@ mod tests {
         assert_eq!(renewed, []);
         assert_eq!(series(&certificates), [cert("replica", "cert", old)]);
         assert_eq!(certificates.due(NOW), first, "and it is still warned about");
+
+        let ca = NOW + 40 * DAY;
+        certificates.load(Plane::Replica, Part::Ca, path, &[ends(ca)], NOW);
+        assert_eq!(
+            certificates.renew(Plane::Replica, path, &[ends(new)], NOW),
+            []
+        );
+        assert_eq!(
+            series(&certificates),
+            [cert("replica", "ca", ca), cert("replica", "cert", new)]
+        );
+        assert_eq!(certificates.due(NOW), []);
     }
 
     #[test]
@@ -445,8 +545,7 @@ mod tests {
         assert_eq!(REMIND_EVERY, Duration::from_secs(24 * 60 * 60));
     }
 
-    /// The endpoint reports both of its files. The only test here that loads
-    /// one from disk, and so the only one in the process's own gauge.
+    /// The endpoint reports both of its files, in the process's own gauge.
     #[test]
     fn the_metrics_endpoint_reports_what_it_loaded() {
         let dir = tempfile::tempdir().unwrap();
@@ -470,8 +569,10 @@ mod tests {
         .unwrap();
         let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
         register(&registry).unwrap();
+        let mut lines = lines(&registry);
+        lines.retain(|line| line.contains("plane=\"metrics\""));
         assert_eq!(
-            lines(&registry),
+            lines,
             [
                 cert("metrics", "ca", ca_end),
                 cert("metrics", "cert", cert_end)

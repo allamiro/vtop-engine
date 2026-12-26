@@ -23,6 +23,7 @@
 //!   append-only file.
 //! * [`certificates`] — when the TLS certificates a process has loaded end:
 //!   the gauge and the daily warning (#727).
+//! * [`renewal`] — a renewed certificate is taken over without a restart (#727).
 //! * [`otel`] — OpenTelemetry export (traces and metrics over OTLP/HTTP, log
 //!   correlation), compiled in and idle until an OTLP endpoint is set (#683).
 //!
@@ -36,6 +37,7 @@ pub mod certificates;
 pub mod logging;
 pub mod otel;
 pub mod readiness;
+pub mod renewal;
 pub mod server;
 pub mod tls;
 

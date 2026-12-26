@@ -196,9 +196,9 @@ async fn acknowledged(broker: &Arc<LocalBroker>, producer: u128) -> bool {
 /// A stream that is open when its certificates end goes on, and one that
 /// breaks comes back: it resumes the TLS session of the one before, and that
 /// checks no certificate. So a range looks healthy until the follower is
-/// restarted, which forgets the session. New files help a listener when it is
-/// started again, and a candidate the next time it becomes leader, which reads
-/// the files again without a restart.
+/// restarted, which forgets the session. New files bring it back when both
+/// processes have looked at them, and neither is restarted for it. One of the two
+/// is not enough.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_outlives_its_certificates_until_a_restart_and_then_needs_new_ones() {
     let files = Files::new();
@@ -240,9 +240,8 @@ async fn a_stream_outlives_its_certificates_until_a_restart_and_then_needs_new_o
     let peers = [peer(LIVE_PEER, between.address)];
     let range = range();
     let meta = MetaFencingEpoch::new(EPOCH);
-    let lead = || build_leader_phase(&config, &range, &peers, roll(), &meta, EPOCH);
-
-    let leader = lead().await.unwrap();
+    let leader = build_leader_phase(&config, &range, &peers, roll(), &meta, EPOCH);
+    let leader = leader.await.unwrap();
     connects(&leader).await;
     assert!(acknowledged(&leader.broker, 1).await);
     assert!(now() < end, "it took over {VALID} s to get here");
@@ -256,20 +255,19 @@ async fn a_stream_outlives_its_certificates_until_a_restart_and_then_needs_new_o
     connects(&leader).await;
     assert!(acknowledged(&leader.broker, 3).await);
 
-    let follower = follower.restart(&files, &log).await;
+    let _follower = follower.restart(&files, &log).await;
     // An idle leader finds out at its next write that the stream is gone.
     assert!(leader.replicas.force_reconnect(LIVE_PEER));
     between.refused(&leader, "both have ended").await;
 
-    files.issue(SELF, end + 86_400);
     files.issue(LIVE_PEER, end + 86_400);
-    between.refused(&leader, "nobody read the new files").await;
-
-    let _follower = follower.restart(&files, &log).await;
+    between
+        .refused(&leader, "nobody has looked at the new files")
+        .await;
+    vtop_observe::renewal::look();
     between.refused(&leader, "the leader's has ended").await;
-
-    drop(leader);
-    let leader = lead().await.unwrap();
+    files.issue(SELF, end + 86_400);
+    vtop_observe::renewal::look();
     connects(&leader).await;
     assert!(acknowledged(&leader.broker, 4).await);
 }

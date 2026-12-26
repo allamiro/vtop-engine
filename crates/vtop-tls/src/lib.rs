@@ -9,6 +9,8 @@
 //! - [`GroupName`] and [`TlsVersion`]: what a handshake negotiated, as
 //!   bounded metric labels.
 //! - [`metrics`]: the `vtop_tls_*` counters.
+//! - [`shown`]: the certificate an endpoint shows, which can be renewed while
+//!   the process runs.
 //! - `testkit` (feature `testkit`): a TLS server that records what each
 //!   handshake negotiated, and a proxy that reads the negotiated group off
 //!   the wire. Tests use them for clients whose TLS state VTOP cannot read
@@ -20,6 +22,7 @@ use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 
 pub mod metrics;
 mod names;
+pub mod shown;
 
 pub use names::{GroupName, TlsVersion};
 
