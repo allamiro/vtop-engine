@@ -1,0 +1,31 @@
+name: how PostgreSQL reads what is committed over a range (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/committed-plans15-*
+permissions:
+  contents: read
+jobs:
+  plans:
+    name: plans on PostgreSQL ${{ matrix.server }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [15, 18]
+    services:
+      postgres:
+        image: postgres:${{ matrix.server }}
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      PGPASSWORD: vtop
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - run: python3 -u .github/scratch/plans3.py | tee plans.txt; test "${PIPESTATUS[0]}" = 0
