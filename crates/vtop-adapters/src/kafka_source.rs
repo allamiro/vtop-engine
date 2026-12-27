@@ -14,6 +14,7 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::Message;
+use rdkafka::metadata::Metadata;
 use rdkafka::topic_partition_list::TopicPartitionList;
 use rdkafka::Offset;
 use regex::Regex;
@@ -935,6 +936,66 @@ fn list_offsets_within(
     answers
 }
 
+/// The client that is asked in place of the source's own when that one gets no
+/// answer to who the leaders are.
+///
+/// A client sends that question to one broker, the one it used last. A broker
+/// that hangs keeps its connection until the client gives it up, by default
+/// after a minute, and until then the next question can go to it as well. A new
+/// client uses only a broker that has answered it, also where the one that hangs
+/// is the first of the bootstrap servers.
+#[derive(Default)]
+struct StandIn {
+    /// Made once in a pass at most, and closed at its end.
+    client: Option<BaseConsumer>,
+    warnings: WarnLimiter,
+}
+
+impl StandIn {
+    fn instead_of<'a>(&'a self, own: &'a BaseConsumer) -> &'a BaseConsumer {
+        self.client.as_ref().unwrap_or(own)
+    }
+
+    /// Who leads each partition. Waits for `WATERMARK_TIMEOUT_SECONDS` for the
+    /// source's own client, once in a pass, and as long again for the new one.
+    /// The first has all of its time: where every broker is slow, a new client is
+    /// slower still, because it has to connect and log in.
+    fn leaders(&mut self, own: &BaseConsumer, cfg: &KafkaSourceConfig) -> Result<Metadata, String> {
+        let limit = Duration::from_secs(WATERMARK_TIMEOUT_SECONDS);
+        let mut first = None;
+        if self.client.is_none() {
+            match own.fetch_metadata(None, limit) {
+                Ok(metadata) => return Ok(metadata),
+                Err(e) => first = Some(e),
+            }
+            let config = build_client_config(cfg).map_err(|e| e.to_string())?;
+            self.client = Some(config.create().map_err(|e| e.to_string())?);
+        }
+        let metadata = self.instead_of(own).fetch_metadata(None, limit);
+        let metadata = metadata.map_err(|e| {
+            format!(
+                "no broker said who the partition's leader is, over a new connection either: {e}. \
+                 A new connection goes to the brokers of bootstrap_servers: list more than one \
+                 there. Check them and the network"
+            )
+        })?;
+        if let Some(error) = first {
+            if let Some(suppressed) = self.warnings.allow("hangs", Instant::now()) {
+                tracing::warn!(
+                    %error,
+                    suppressed,
+                    "a kafka broker that this engine is connected to does not answer. It was \
+                     asked who leads the partitions; another broker said it over a new \
+                     connection, and the pass goes on. The client library does not say which \
+                     broker it was: look for one that is up and hangs. Until its connection is \
+                     given up, a pass that asks this can wait a few seconds longer"
+                );
+            }
+        }
+        Ok(metadata)
+    }
+}
+
 /// The offset at `at` for each of `partitions`, or why it is not known. One
 /// call for all of them fails as a whole when a single leader does not answer
 /// in time, so each leader is asked by itself, in the order of `last`: one that
@@ -942,20 +1003,28 @@ fn list_offsets_within(
 /// the time left, so that one that hangs does not use up that of the next, and
 /// at least `LEADER_SHARE`, so that every one is asked.
 ///
-/// The caller waits for all of it: up to `WATERMARK_TIMEOUT_SECONDS` for the
-/// metadata, and as long again for the leaders, or `LEADER_SHARE` for each that
-/// does not answer if that is more.
+/// `stand_in` is asked where `consumer` gets no answer to who the leaders are.
+///
+/// The caller waits for all of it: for the leaders' names as
+/// [`StandIn::leaders`] says, and up to `WATERMARK_TIMEOUT_SECONDS` for the
+/// leaders, or `LEADER_SHARE` for each that does not answer if that is more.
 fn list_offsets_by_leader(
     consumer: &BaseConsumer,
+    cfg: &KafkaSourceConfig,
+    stand_in: &mut StandIn,
     partitions: &[(String, i32)],
     at: Offset,
     last: impl Fn(&(String, i32)) -> Option<Instant>,
 ) -> HashMap<(String, i32), Result<i64, String>> {
+    if partitions.is_empty() {
+        return HashMap::new();
+    }
     let limit = Duration::from_secs(WATERMARK_TIMEOUT_SECONDS);
-    let metadata = match consumer.fetch_metadata(None, limit) {
+    let metadata = stand_in.leaders(consumer, cfg);
+    let consumer = stand_in.instead_of(consumer);
+    let metadata = match metadata {
         Ok(metadata) => metadata,
-        Err(e) => {
-            let why = format!("no broker named the partition's leader: {e}");
+        Err(why) => {
             let all = partitions.iter();
             return all.map(|key| (key.clone(), Err(why.clone()))).collect();
         }
@@ -1707,6 +1776,7 @@ pub struct KafkaSource {
     discovered: std::sync::Mutex<Option<HashMap<String, Vec<i32>>>>,
     /// Rate limit for the read path's repeated warnings (#675 follow-up).
     warnings: WarnLimiter,
+    stand_in: StandIn,
 }
 
 /// How long a cached partition list is trusted.
@@ -1792,6 +1862,7 @@ impl KafkaSource {
             gone_since: HashMap::new(),
             discovered: std::sync::Mutex::new(None),
             warnings: WarnLimiter::default(),
+            stand_in: StandIn::default(),
         })
     }
 
@@ -1869,6 +1940,26 @@ impl KafkaSource {
         }
         self.waiting
             .retain(|key| self.assigned.binary_search(key).is_ok());
+        // Each leader is asked once for all of its partitions, and one that
+        // does not answer holds the pass up for its share of the time only.
+        let lows = list_offsets_by_leader(
+            consumer,
+            &self.cfg,
+            &mut self.stand_in,
+            &self.assigned,
+            Offset::Beginning,
+            |_| None,
+        );
+        let there = |key: &&(String, i32)| lows.get(*key).is_some_and(Result::is_ok);
+        let there: Vec<(String, i32)> = self.assigned.iter().filter(there).cloned().collect();
+        let highs = list_offsets_by_leader(
+            consumer,
+            &self.cfg,
+            &mut self.stand_in,
+            &there,
+            Offset::End,
+            |_| None,
+        );
         for (topic, partition) in &self.assigned {
             // The in-memory cursor is what this process would read next; the
             // group commit is what a fresh one would. Whichever exists is the
@@ -1891,11 +1982,9 @@ impl KafkaSource {
             let key = (topic.clone(), *partition);
             let position = next_offset.max(stands_at.get(&key).copied());
             self.waiting.read_on(&key, position);
-            let Ok((low_watermark, high_watermark)) = consumer.fetch_watermarks(
-                topic,
-                *partition,
-                std::time::Duration::from_secs(WATERMARK_TIMEOUT_SECONDS),
-            ) else {
+            let (Some(&Ok(low_watermark)), Some(&Ok(high_watermark))) =
+                (lows.get(&key), highs.get(&key))
+            else {
                 continue;
             };
             if let Some(position) = end_below_position(next_offset, high_watermark) {
@@ -2655,7 +2744,7 @@ impl KafkaSource {
                              read yet: where that is could not be asked (see why). It has \
                              waited for waiting_secs and is asked for again after retry_secs; \
                              nothing is skipped, and every partition whose leader answers is \
-                             read. Check the partition's leader if this repeats"
+                             read. Check what why names if this repeats"
                         );
                     }
                 }
@@ -2683,7 +2772,8 @@ impl KafkaSource {
             return failed("there is no consumer".to_owned());
         };
         let last = |key: &(String, i32)| self.born_deferred.get(key).map(|out| out.again);
-        let answers = list_offsets_by_leader(consumer, &due, at, last);
+        let answers =
+            list_offsets_by_leader(consumer, &self.cfg, &mut self.stand_in, &due, at, last);
         let mut answers: Vec<_> = answers.into_iter().collect();
         answers.sort_by(|a, b| a.0.cmp(&b.0));
         answers
@@ -2763,7 +2853,7 @@ impl KafkaSource {
                              the ledger's position can be used, could not be asked (see why). It \
                              has waited for waiting_secs and is asked for again after \
                              retry_secs; nothing is skipped, and every partition whose leader \
-                             answers is read. Check the partition's leader if this repeats"
+                             answers is read. Check what why names if this repeats"
                         );
                     }
                     continue;
@@ -3600,8 +3690,17 @@ impl KafkaSource {
             .filter(|key| matches!(answers.as_ref().and_then(|a| a.get(*key)), Some(None)))
             .cloned()
             .collect();
+        // Each leader by itself: one that hangs keeps only its own waiting.
+        let last = |key: &(String, i32)| self.born_deferred.get(key).map(|out| out.again);
         let lows = match self.consumer.as_ref() {
-            Some(consumer) => list_offsets(consumer, &need_low, Offset::Beginning),
+            Some(consumer) => list_offsets_by_leader(
+                consumer,
+                &self.cfg,
+                &mut self.stand_in,
+                &need_low,
+                Offset::Beginning,
+                last,
+            ),
             None => HashMap::new(),
         };
         let mut starts = Vec::new();
@@ -3619,7 +3718,7 @@ impl KafkaSource {
                     self.partitions.settle_born(key);
                     starts.push((key.clone(), Offset::Stored));
                 }
-                (Some(None), Some(&low)) => {
+                (Some(None), Some(&Ok(low))) => {
                     tracing::info!(
                         topic = %key.0,
                         partition = key.1,
@@ -3637,12 +3736,12 @@ impl KafkaSource {
                     count_partition_event("new_partition_from_beginning");
                     starts.push((key.clone(), Offset::Offset(low)));
                 }
-                (answered, _) => {
+                (answered, low) => {
                     let waiting = self.leave_out(key);
-                    let unanswered = if answered.is_none() {
-                        "group coordinator"
-                    } else {
-                        "partition's leader"
+                    let unanswered = match (answered, low) {
+                        (None, _) => "group coordinator",
+                        (_, Some(Err(why))) => why.as_str(),
+                        _ => "partition's leader",
                     };
                     let subject = format!("born:{}:{}", key.0, key.1);
                     if let Some(suppressed) = self.warnings.allow(&subject, Instant::now()) {
@@ -3656,8 +3755,8 @@ impl KafkaSource {
                             "kafka partition added after this consumer began reading its topic \
                              is not assigned yet: where it starts could not be established (see \
                              unanswered). Asked again after retry_secs; nothing is skipped, and \
-                             every other partition is read. Check the group coordinator or the \
-                             partition's leader if this repeats (#675)"
+                             every other partition is read. Check what unanswered names if this \
+                             repeats (#675)"
                         );
                     }
                 }
@@ -4648,6 +4747,8 @@ impl SourceAdapter for KafkaSource {
         // instead of fetching. assign() is rebalance-free and lets us control
         // the exact start offset per partition.
         self.consumer()?;
+        // A pass that ended with an error can have left it.
+        self.stand_in.client = None;
         self.recheck_partition_counts();
         // The ids of the topics this pass reads are what its markers carry
         // (so a restart can tell a recreated topic from the old one).
@@ -4828,6 +4929,7 @@ impl SourceAdapter for KafkaSource {
         if assignment_set.is_empty() {
             // Nothing waits that is not read any more.
             self.waiting.retain(|_| false);
+            self.stand_in.client = None;
             let elapsed = started.elapsed().as_millis() as u64;
             return Ok(AdapterReadReport {
                 outcomes: source_errors
@@ -5238,6 +5340,7 @@ impl SourceAdapter for KafkaSource {
             );
             self.check_stalled_partitions();
         }
+        self.stand_in.client = None;
 
         // Demux into one ReadResult per (topic, partition), routed to the
         // outcome of the source that owns the topic. The ENGINE isolates
@@ -8014,6 +8117,183 @@ mod tests {
         }
         assert_eq!(read, BTreeMap::from([(0, 30), (1, 30), (2, 30)]));
         assert!(src.born_deferred.is_empty() && src.unproven.is_empty());
+    }
+
+    type Mock = rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>;
+
+    /// The topic `t`, whose partitions are led by `leaders` and hold five
+    /// records each, and a source whose client is connected to every broker. It
+    /// used broker 1 last, the first of the bootstrap servers. The last broker
+    /// is the coordinator of the group, which has no offsets.
+    fn connected_to(leaders: &[i32]) -> (Mock, KafkaSource, Vec<(String, i32)>) {
+        use rdkafka::mocking::MockCoordinator;
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        let brokers = leaders.iter().copied().max().unwrap();
+        let cluster = Mock::new(brokers).unwrap();
+        let count = i32::try_from(leaders.len()).unwrap();
+        cluster.create_topic("t", count, 1).unwrap();
+        let mut cfg = cfg();
+        let servers = cluster.bootstrap_servers();
+        cfg.bootstrap_servers = servers.split(',').map(str::to_owned).collect();
+        cfg.auto_offset_reset = "latest".into();
+        let group = MockCoordinator::Group(cfg.consumer_group.clone());
+        cluster.coordinator(group, brokers).unwrap();
+        let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+        for (partition, broker) in (0..).zip(leaders) {
+            let led = cluster.partition_leader("t", partition, Some(*broker));
+            led.unwrap();
+            for _ in 0..5 {
+                let record = BaseRecord::<(), str>::to("t").partition(partition);
+                producer.send(record.payload("x")).unwrap();
+            }
+        }
+        producer.flush(Duration::from_secs(10)).unwrap();
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+        let listed: Vec<i32> = (0..count).collect();
+        src.partitions.observe("t", &listed, Instant::now());
+        src.topic_ids.ids.insert("t".into(), None);
+        src.topic_ids.asked = Some(Instant::now());
+        let keys: Vec<(String, i32)> = listed.iter().map(|p| tp("t", *p)).collect();
+        assert!(src.group_committed_answers(&keys).is_some());
+        let own = src.consumer().unwrap();
+        let limit = Duration::from_secs(10);
+        // The first answer names the brokers, and the client connects to them
+        // anew. The second one shows that a connection is up.
+        own.fetch_metadata(None, limit).unwrap();
+        let metadata = own.fetch_metadata(None, limit).unwrap();
+        let first = metadata.brokers().iter().find(|broker| broker.id() == 1);
+        let first = format!("{}:{}", first.unwrap().host(), first.unwrap().port());
+        assert!(
+            servers.starts_with(&first),
+            "{first} is not the first of {servers}"
+        );
+        assert_eq!(list_offsets(own, &keys, Offset::End).len(), keys.len());
+        // The client counts in whole seconds how long it has not used a broker.
+        std::thread::sleep(Duration::from_millis(1100));
+        let led_by_1 = leaders.iter().position(|broker| *broker == 1).unwrap();
+        let led_by_1 = std::slice::from_ref(&keys[led_by_1]);
+        assert_eq!(list_offsets(own, led_by_1, Offset::End).len(), 1);
+        (cluster, src, keys)
+    }
+
+    /// Every answer takes four seconds. That is slow and not a fault: the
+    /// leaders are asked, by the source's own client. A new one would need as
+    /// long for its connection alone, and again for the answer.
+    #[test]
+    fn a_slow_cluster_is_not_taken_for_one_that_hangs() {
+        let (cluster, mut src, keys) = connected_to(&[1, 1]);
+        let slow = Duration::from_secs(4);
+        cluster.broker_round_trip_time(1, slow).unwrap();
+
+        let asked = Instant::now();
+        let (ends, lines) = logged(|| src.ask_leaders(&keys, Offset::End));
+        assert!(asked.elapsed() > slow * 2, "the answers were not slow");
+        let known = keys.iter().map(|key| (key.clone(), Ok(5)));
+        assert_eq!(ends, known.collect::<Vec<_>>(), "{lines:#?}");
+        assert!(src.stand_in.client.is_none(), "{lines:#?}");
+    }
+
+    /// The client asks the broker it used last who the leaders are, and that one
+    /// hangs. It is the first of the bootstrap servers too, and leads one
+    /// partition. The leaders of the others are asked in the same pass, and a
+    /// second question of that pass does not wait for the first client again.
+    #[test]
+    fn a_broker_that_hangs_does_not_keep_the_leaders_unknown() {
+        let (cluster, mut src, keys) = connected_to(&[2, 2, 1]);
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(60))
+            .unwrap();
+
+        let (mut ends, lines) = logged(|| src.ask_leaders(&keys, Offset::End));
+        let (key, end) = ends.pop().unwrap();
+        let known = keys[..2].iter().map(|key| (key.clone(), Ok(5)));
+        assert_eq!(ends, known.collect::<Vec<_>>(), "{lines:#?}");
+        let why = end.unwrap_err();
+        assert!(key == keys[2] && why.contains("broker 1, did not answer within"));
+        let said = one_line(&lines, "that this engine is connected to does not answer");
+        assert!(said.starts_with("WARN"), "{said}");
+
+        let asked = Instant::now();
+        let again = src.ask_leaders(&keys[..1], Offset::End);
+        assert_eq!(again, [(keys[0].clone(), Ok(5))]);
+        assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    /// One pass, from its beginning to its end: it reads the partitions whose
+    /// leader answers, and closes the client it had to make.
+    #[test]
+    fn a_pass_starts_what_it_can_and_closes_its_new_client() {
+        let (cluster, mut src, keys) = connected_to(&[2, 2, 1]);
+        let rows = (0..3).map(|p| answer("t", p, "vtop-engine", None, 3, Some(3)));
+        let own = src.resume_points(rows);
+        src.place_by_ledger(own, &HashMap::new());
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(60))
+            .unwrap();
+
+        let listed = HashMap::from([("t".to_owned(), vec![0, 1, 2])]);
+        *src.discovered.lock().unwrap() = Some(listed);
+        let topic = DiscoveredSource {
+            source_type: SourceType::Kafka,
+            source_name: "t".into(),
+            format: TelemetryFormat::Raw,
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let wait = Duration::from_millis(100);
+        let read = src.read_all_batch_candidates(std::slice::from_ref(&topic), 100, 1 << 20, wait);
+        let (read, lines) = logged(|| runtime.block_on(read));
+        read.unwrap();
+        one_line(&lines, "that this engine is connected to does not answer");
+        assert!(src.stand_in.client.is_none(), "{lines:#?}");
+        assert_eq!(src.assigned, keys[..2], "{lines:#?}");
+        let said = one_line(&lines, "a kafka partition is not read yet");
+        assert!(said.contains("partition=2") && said.contains("broker 1, did not answer within"));
+    }
+
+    /// Partitions added while the engine runs, under `latest`: one whose leader
+    /// hangs waits, and the others are read from their beginning.
+    #[test]
+    fn a_new_partition_whose_leader_hangs_does_not_hold_up_the_others() {
+        let (cluster, mut src, keys) = connected_to(&[2, 2, 1]);
+        src.partitions.born.extend(keys.iter().cloned());
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(60))
+            .unwrap();
+
+        let (starts, lines) = logged(|| src.start_born_partitions(&keys));
+        let begins = |key: &(String, i32)| (key.clone(), Offset::Offset(0));
+        assert_eq!(starts, [begins(&keys[0]), begins(&keys[1])], "{lines:#?}");
+        let said = one_line(&lines, "is not assigned yet");
+        assert!(said.contains("partition=2") && said.contains("broker 1, did not answer within"));
+        assert!(src.partitions.is_born(&keys[2]), "asked for again");
+    }
+
+    /// The look at what retention removed asked for each partition in turn, for
+    /// 5 s each. With a broker that hangs and 12 partitions on it, the next look
+    /// was due when one had ended. The partition of the other broker is looked at.
+    #[test]
+    fn a_leader_that_hangs_does_not_hold_the_retention_look_up() {
+        let mut leaders = [1; 13];
+        leaders[12] = 2;
+        let (cluster, mut src, keys) = connected_to(&leaders);
+        for key in &keys {
+            src.delivered.insert(key.clone(), 6);
+        }
+        src.assigned = keys;
+        src.assigned.sort();
+        cluster
+            .broker_round_trip_time(1, Duration::from_secs(60))
+            .unwrap();
+
+        let began = Instant::now();
+        let ((), lines) = logged(|| src.report_retention_gaps());
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(20), "the look took {took:?}");
+        let said = one_line(&lines, "end offset fell below this consumer's position");
+        assert!(said.contains("partition=12"), "{said}");
     }
 
     /// Every way a start can go: what the ledger holds of a partition (rows of
