@@ -902,6 +902,29 @@ tests:
   - eval_time: 20m
     alertname: VtopRecoveryLedgerWriteFailed
     exp_alerts: []
+- name: 'VtopLedgerRowUnreadable: fires on the first row, and stays firing until a restart'
+  interval: 1m
+  input_series:
+  - series: vtop_ledger_unreadable_rows_total{job="vtop-engine",instance="engine-1:9090"}
+    values: 0x5 1x10 0x10
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopLedgerRowUnreadable
+    exp_alerts: []
+  - eval_time: 15m
+    alertname: VtopLedgerRowUnreadable
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-engine
+        instance: engine-1:9090
+      exp_annotations:
+        summary: A ledger row cannot be read on engine-1:9090
+        description: "A value in the state ledger was changed by hand or is damaged. The ERROR line ledger_row_unreadable names the table, the column and the row. The running engine goes on with the other files and partitions, but its next start is refused until the row is put right: the process then ends at the start, as a rule before it is scraped, and VtopEngineDown is the alert that fires (VtopEngineNotCycling, if a scrape gets through now and then). Do not restart it before you have read the runbook."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopledgerrowunreadable
+  - eval_time: 25m
+    alertname: VtopLedgerRowUnreadable
+    exp_alerts: []
 - name: 'VtopMultipartSessionsPiling: fires when kept sessions are neither resumed nor swept'
   interval: 30m
   input_series:

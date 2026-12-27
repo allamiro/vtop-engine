@@ -37,6 +37,7 @@ macro_rules! audit_columns {
 }
 
 pub mod audit;
+mod columns;
 pub mod deadline;
 mod fence;
 pub mod models;

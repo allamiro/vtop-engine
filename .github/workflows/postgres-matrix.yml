@@ -220,6 +220,16 @@ jobs:
             --test clock_steps -- postgres:: 2>&1 | tee clock.log
           grep -Eq 'test result: ok\. [1-9][0-9]+ passed' clock.log
           ! grep -q 'not set; skipping' clock.log
+      # A row that cannot be read ends a start, for each source that has no
+      # broker, and the runbook's commands put one right. The cases skip without a
+      # database, so the count is checked.
+      - name: Unreadable ledger rows on PostgreSQL
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres \
+            --test unreadable_ledger_rows -- postgres:: 2>&1 | tee unreadable.log
+          grep -q 'test result: ok. 4 passed' unreadable.log
+          ! grep -q 'not set; skipping' unreadable.log
       # A file renamed to a name no pattern matches is read to its end, and an
       # engine killed while it does so goes on from the ledger. The failpoints
       # feature is for these tests only: it is how the engine is killed at a

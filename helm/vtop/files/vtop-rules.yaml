@@ -370,6 +370,20 @@ groups:
           description: "At startup the state store refused recovery's write of a replay decision, so recovery held those ranges instead of rewinding them. Each held range is read again with the ranges above it, which are archived twice. A range of a file or spool below what is already committed is read again only by the next start: keep its file until then. Check the state store's disk, permissions and connectivity, then restart the engine; the batch ids are in the ERROR lines beside the count. The alert clears when the engine restarts without a hold."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprecoveryledgerwritefailed"
 
+      # A row of the ledger that cannot be read. The engine counts each row and
+      # column once a day, and stops counting with the process, so the rule
+      # fires on the value. A start that meets such a row ends, as a rule
+      # before it is scraped: that is VtopEngineDown.
+      - alert: VtopLedgerRowUnreadable
+        expr: |
+          vtop_ledger_unreadable_rows_total > 0
+        labels:
+          severity: page
+        annotations:
+          summary: "A ledger row cannot be read on {{ $labels.instance }}"
+          description: "A value in the state ledger was changed by hand or is damaged. The ERROR line ledger_row_unreadable names the table, the column and the row. The running engine goes on with the other files and partitions, but its next start is refused until the row is put right: the process then ends at the start, as a rule before it is scraped, and VtopEngineDown is the alert that fires (VtopEngineNotCycling, if a scrape gets through now and then). Do not restart it before you have read the runbook."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopledgerrowunreadable"
+
       # Sessions kept after failed uploads that the sweep should have
       # aborted by now, with none resumed and none swept: incomplete uploads
       # pile up in the bucket, where their parts are billed. The sweep aborts

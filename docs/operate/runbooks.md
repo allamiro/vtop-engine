@@ -121,7 +121,9 @@ why in its last ERROR line. If it runs, can Prometheus reach its metrics address
 retention of its sources removes data. If the ERROR line says that a state-store
 request `did not complete within` its limit at each start, the ledger is larger
 than that limit allows: raise `engine.state_store_timeout_seconds` (a read of the
-whole ledger gets ten times the value), and see `engine.ledger_retention_days`.
+whole ledger gets ten times the value), and see `engine.ledger_retention_days`. If it
+says that a `ledger row ... cannot be read`, follow
+[VtopLedgerRowUnreadable](#vtopledgerrowunreadable).
 
 **What it does not see.** An engine whose target has gone from service discovery,
 such as a deployment scaled to zero, has no `up` series. The rule names the job
@@ -621,6 +623,156 @@ last start; the alert clears after a restart that holds nothing.
 **When it is safe to ignore.** Not while it fires: the next write the state
 store refuses may be a commit, and a range below what is committed waits for
 the restart.
+
+## VtopLedgerRowUnreadable
+
+**What it means.** A value in the state ledger is not what its column is for: text where
+a number belongs, nothing where every release writes something, or a position (a byte
+or an offset) that is missing. No release writes such a row. It was changed by hand, or
+the disk, a copy or a restore damaged it.
+
+**What the engine already did.** It logged one ERROR for the row and the column, once
+a day, however often it is read: `event=ledger_row_unreadable`, with `table`,
+`column` and `row`. The line does not have the value. The engine takes nothing for
+archived because of the row, and never starts a source at its beginning, or a Kafka
+partition by `auto_offset_reset`, instead of an answer.
+
+- **A running engine** goes on with the other files, spools and partitions. While an
+  open row cannot be read, it does not delete a file that an earlier run archived
+  (`delete_after_commit`), and cannot tell of a failed range whether the ledger still has
+  a row of it.
+- **A start is refused** and the program ends with the same message, whichever file,
+  spool or partition the row is of. `process-once` and `replay` end the same way, with
+  exit status 1. Under systemd or Kubernetes that is a restart loop. As a rule this alert
+  cannot see it, because the program ends before it is scraped, and
+  [VtopEngineDown](#vtopenginedown) is what fires. If a scrape gets through now and then,
+  it is [VtopEngineNotCycling](#vtopenginenotcycling).
+- `/healthz` and `/readyz` do not show it. They answer for the program, not for the rows.
+
+**What to check.** The ERROR line, for the row and the column. In the audit trail
+(table `audit_events`) the row is a `seq`, and has nothing to do with a source. Then why:
+who wrote to the ledger, and whether the disk has errors. If more than one row is
+named, or SQLite's `PRAGMA integrity_check` does not print `ok`, take the ledger for damaged
+as a whole and restore it.
+
+**What to do.**
+
+1. Stop every engine on this ledger, and every scheduled `vtopctl`. Keep the source: delete
+   and rotate no file, and see that the topic's retention does not run out.
+2. With every engine stopped, make a copy of the ledger, before the first correction and
+   before a restore. `/backup` is a directory on another disk:
+
+   ```bash
+   umask 077
+   # SQLite
+   sqlite3 /var/lib/vtop/state.db ".backup '/backup/before-repair.db'"
+   # PostgreSQL
+   pg_dump --format=custom --file=/backup/before-repair.dump "$VTOP_STATE_STORE"
+   ```
+
+   If `sqlite3` ends with an error, copy the file as it is, with its `-wal` and `-shm`.
+3. Restore the last [backup](backup-and-recovery.md) that does not have the damage. This is
+   the safe way: what was archived since is read and archived once more, and nothing is
+   lost while the sources still have it.
+4. Only without a backup, find the right value of the one row. Look at it first:
+
+   ```bash
+   sqlite3 -line /var/lib/vtop/state.db "SELECT * FROM batches WHERE batch_id = '<row>'"
+   psql "$VTOP_STATE_STORE" -x -c "SELECT * FROM batches WHERE batch_id = '<row>'"
+   ```
+
+   On SQLite, if the message says `it is not JSON`, look for every such row. The engine
+   names one at a time, and while one is left it cannot make its indexes again after step 5.
+   Correct them all in one transaction, with an `UPDATE` for each:
+
+   ```sql
+   -- Rows that are not JSON (SQLite)
+   SELECT batch_id FROM batches
+    WHERE NOT json_valid(progress_start_json) OR NOT json_valid(progress_end_json);
+   ```
+
+   | Damaged | Where the right value is |
+   |---|---|
+   | `source_type` | In both `progress_..._json` columns, as `source_type`. |
+   | `path`, `inode`, `topic`, `partition`, `consumer_group`, `topic_id`, and the start (`start_byte`, `start_offset`) | In the other `progress_..._json` column of the row, under the same name. |
+   | The end (`end_byte`, `end_offset`) | Only in the archive: `source_progress` in the manifest that `manifest_uri` names. A row without a `manifest_uri` has it nowhere else. |
+   | The whole of a `progress_..._json` column | The manifest's `source_progress`. For Kafka, add the `topic_id` of the other column if it has one. |
+   | `created_at` | Nowhere to the letter. `sealed_at` in the row is a little later. The value has to sort between those of the rows of the same source before and after it, and is a time such as `2026-07-01T10:00:00.000000000+00:00`. |
+
+   **If you cannot find it, do not guess.** Leave the ledger and the source as they are, and
+   take the way for [a lost ledger](disaster-recovery.md#the-ledger-is-lost-with-no-backup):
+   it archives what the source still has, and loses nothing of that.
+5. Set that one column, and no other. `<value>` is its whole new content, with each `'` in it
+   written twice. The commands are for `progress_end_json`; put another column in its place if
+   that is the damaged one.
+
+   With SQLite, `sqlite3 /var/lib/vtop/state.db`. Four indexes have fields of
+   `progress_end_json`. If the old value is not JSON, SQLite cannot take the row out of
+   them, and ends every `UPDATE` and `DELETE` of it with `malformed JSON`. So they go first,
+   and the engine makes them again when it opens the ledger:
+
+   ```sql
+   -- SQLite
+   BEGIN IMMEDIATE;
+   DROP INDEX IF EXISTS idx_batches_commit_cursor;
+   DROP INDEX IF EXISTS idx_batches_commit_newest;
+   DROP INDEX IF EXISTS idx_batches_kafka_max_end;
+   DROP INDEX IF EXISTS idx_batches_kafka_id_newest;
+   UPDATE batches SET progress_end_json = '<value>' WHERE batch_id = '<row>';
+   COMMIT;
+   ```
+
+   With PostgreSQL, `psql -v ON_ERROR_STOP=1` as the owner of the table. A trigger refuses to
+   change a committed row. It is off only inside the transaction, so that no other session
+   ever writes without it, and an engine does not start while it is off:
+
+   ```sql
+   -- PostgreSQL
+   BEGIN;
+   ALTER TABLE batches DISABLE TRIGGER trg_commit_after_verify;
+   UPDATE batches SET progress_end_json = '<value>' WHERE batch_id = '<row>';
+   ALTER TABLE batches ENABLE TRIGGER trg_commit_after_verify;
+   COMMIT;
+   ```
+
+   By itself, PostgreSQL refuses a `progress_end_json` that is not JSON, and an `end_byte` or
+   `end_offset` in it that is no whole number, because its indexes have them. Nobody wrote
+   such a value there by hand: look for a damaged disk or index.
+6. Start the engine, then compare the sources with the archive with
+   [`vtopctl audit-coverage`](scrub-and-audit.md).
+
+**What a wrong value costs.** It depends on the `state` of the row:
+
+- **Committed** (`source_committed`). The range is archived. The last such row of a file or a
+  partition is where its source goes on.
+- **Open** (every other state but `superseded`). The range is **not** archived. If a later
+  range of the same file or spool is committed, this row is all that says that something is
+  missing below it, and the engine archives what the row says, and no more.
+
+| Wrong | In a committed row | In an open row |
+|---|---|---|
+| The end, too high | Kafka and spools: **records are lost.** The source goes on above what was archived. A file is read again from its beginning, because its last bytes do not fit the row. | A file with a later range committed: **the range is lost**, its last bytes do not fit the row. Otherwise nothing. |
+| The end, too low | Kafka and spools: records are archived twice. A file is read again from its beginning. | With a later range committed: **the records above it are lost**, for a file the whole range. Otherwise nothing. |
+| The start, too high | Nothing at a start. | **The records below it are lost.** |
+| The start, too low | Nothing at a start, but a range that failed below it can count as archived (1). | Files and spools: the records above it that were archived before are archived twice. Kafka: nothing. |
+| `topic`, `partition` or `consumer_group` of another partition or group | The range is archived twice. **The other partition loses records:** it goes on at an offset that is not its own. The same holds for another group (1). | The other partition goes on at an offset that is not its own, and **loses the records below it.** The same holds for another group (1). |
+| `path`, to one where no file is | The range is archived twice. | Spools, with a later range committed: **the range is lost.** Files: what follows it is archived twice, under both paths, and so is the range itself if no later one is committed. |
+| `path` and `inode` of another file | The range is archived twice, and so is what was archived of the other file. | With a later range committed: **the range is lost.** Otherwise nothing. |
+| `inode` | The range is archived twice, for a spool all of it that is still in the file. | With a later range committed: **the range is lost.** Otherwise nothing. |
+| `topic_id` | The range is archived twice (1). | Nothing (1). |
+| `source_type` of another source | The range is archived twice. | Nothing. |
+| `state` set to `source_committed` | | **The range is lost.** |
+| The row deleted | The range is archived twice. | With a later range committed: **the range is lost.** |
+| `created_at` | It decides which row is the last. Too early: an older position, and records are archived twice (1). Too late: every start goes on at this row again, and what was archived since is archived twice (1). | Nothing (1). |
+
+So no direction of a wrong end or start is the safe one for every row. (1) is from reading
+the code. The other lines are what the engine did in a test with that value wrong
+(`crates/vtop-cli/tests/unreadable_ledger_rows/repairs.rs`). A lost range is
+an ERROR and counts in `vtop_source_replay_refused_total` only where the file does not fit the
+row. Otherwise nothing but `audit-coverage` reports it, so run that whatever you changed.
+
+**When it is safe to ignore.** Never. The engine cannot start again before the row is put
+right.
 
 ## VtopMultipartSessionsPiling
 

@@ -258,7 +258,8 @@ mod tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("yesterday"), "{err}");
+            let named = "ledger row before cannot be read: table batches, column created_at";
+            assert!(err.contains(named) && !err.contains("yesterday"), "{err}");
         }
     }
 }
