@@ -5,7 +5,8 @@
 //! result: leave it as it was.
 //!
 //! What this file does not hold (`unit_ranges`, `rotation_unproven`,
-//! `observed`, `audit_unit`) is shared, because it did not change.
+//! `observed`, `audit_unit`) is shared. It did not change, but for the rows in
+//! flight below the first committed one: `audit_unit` lists them on both sides.
 
 use std::collections::HashMap;
 
@@ -126,6 +127,7 @@ pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> 
                 state: record.state,
                 start,
                 end,
+                reason: None,
             });
         }
         if record.state == BatchState::SourceCommitted {

@@ -1370,6 +1370,7 @@ async fn superseded_rows_are_pruned_like_committed_history(store: &dyn StateStor
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     let row = |id: &str, start: u64, end: u64, created: &str| {
         let mut rec = sample_record(id);
@@ -2081,6 +2082,7 @@ pub async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             r.progress_start = marker(0);
             r.progress_end = marker(10);
@@ -2293,6 +2295,7 @@ pub async fn committed_batches_of_a_path_are_read_a_page_at_a_time(store: &dyn S
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         (row.progress_start, row.progress_end) = (marker(0), marker(10));
         row.source_type = source_type;
@@ -2345,6 +2348,7 @@ async fn max_committed_end_bytes_aggregates_in_store(store: &dyn StateStore) {
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     let mk = |id: &str, path: &str, end: u64| {
         let mut r = sample_record(id);
@@ -2420,6 +2424,7 @@ async fn committed_cursors_carry_the_newest_rows_prefix_digest(store: &dyn State
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: prefix,
+        born: None,
     };
     let (older, newer) = (digest(b"one\n"), digest(b"one\ntwo\n"));
     let p = BatchPatch::default();
@@ -2501,6 +2506,7 @@ fn range_row(id: &str, spool: bool, path: &str, inode: u64, start: u64, end: u64
                 received_time_end: None,
                 file_size: Some(end),
                 content_fingerprint: None,
+                born: None,
             }
         } else {
             ProgressMarker::File {
@@ -2514,6 +2520,7 @@ fn range_row(id: &str, spool: bool, path: &str, inode: u64, start: u64, end: u64
                 tail_fingerprint: None,
                 ctime: Some(format!("2026-01-01T00:01:0{last}+00:00")),
                 prefix_digest: None,
+                born: None,
             }
         }
     };
@@ -2888,6 +2895,7 @@ async fn committed_cursors_tell_a_read_beside_a_failed_window(store: &dyn StateS
         content_fingerprint: None,
         tail_fingerprint: None,
         prefix_digest: None,
+        born: None,
     };
     let p = BatchPatch::default();
     // The path of a committed [20, 30), the window that failed (its path, inode
@@ -2998,6 +3006,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
             .map(|_| format!("2026-01-01T00:00:01.{end:09}+00:00")),
         prefix_digest: None,
         content_fingerprint: content,
+        born: None,
     };
     let spool = |end: u64, content: Option<ContentFingerprint>| ProgressMarker::SyslogSpool {
         spool_id: "fp".into(),
@@ -3009,6 +3018,7 @@ async fn committed_cursors_carry_the_newest_rows_content_fingerprint(store: &dyn
         received_time_end: None,
         file_size: Some(end + 1),
         content_fingerprint: content,
+        born: None,
     };
     let p = BatchPatch::default();
     for (id, source_type, marker) in [
@@ -3192,6 +3202,7 @@ pub async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     let p = BatchPatch::default();
     for (id, path, inode, end, commit) in [
@@ -3232,6 +3243,7 @@ pub async fn committed_cursors_by_file_answer_each_file_that_lived_at_a_path(
         received_time_end: None,
         file_size: Some(end * 10),
         content_fingerprint: None,
+        born: None,
     };
     for (id, inode, end, commit) in [
         ("at-s1", 41, 100, true),
@@ -3383,6 +3395,7 @@ pub(crate) fn provable_file_marker(path: &str, inode: u64, start: u64, end: u64)
         tail_fingerprint: page,
         ctime: None,
         prefix_digest: Some(bytes.digest()),
+        born: None,
     }
 }
 
@@ -3556,6 +3569,7 @@ async fn every_row_of_a_file_gives_its_range_newest_first(store: &dyn StateStore
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: known.then(|| digest.clone()),
+        born: None,
     };
     // Above i64::MAX, which a JSON number of a database can lose.
     let large = u64::MAX - 1;
@@ -3686,6 +3700,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     let mk = |id: &str, path: &str, inode: Option<u64>, end: u64| {
         let mut r = sample_record(id);
@@ -3826,6 +3841,7 @@ async fn committed_cursors_never_mix_the_offsets_of_two_files(store: &dyn StateS
         received_time_end: None,
         file_size: None,
         content_fingerprint: None,
+        born: None,
     };
     for (id, inode, end) in [("cur-s1", Some(31), 500), ("cur-s2", Some(32), 20)] {
         let mut r = sample_record(id);
@@ -4008,6 +4024,7 @@ async fn prune_preserves_cursor_seeds_and_bounds_deletion(store: &dyn StateStore
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     let kafka_marker = |partition: i32, group: &str| ProgressMarker::Kafka {
         topic: "app_events".into(),
@@ -4542,6 +4559,7 @@ async fn listed_prune_deletes_only_what_was_listed(store: &dyn StateStore) {
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     for (id, end) in [("lp-10", 10), ("lp-20", 20), ("lp-30", 30), ("lp-40", 40)] {
         let mut rec = sample_record(id);

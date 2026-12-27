@@ -188,6 +188,73 @@ records, and [`VtopKafkaPartitionWaiting`](runbooks.md#vtopkafkapartitionwaiting
 half an hour. Older releases left such partitions waiting too, and mostly without a word. An
 alert of your own on WARN can fire for it.
 
+### `vtopctl audit-coverage` can fail on a ledger that passed before
+
+A filesystem gives the inode number of a deleted file to the next new one, and many files
+begin with the same bytes. The audit used to take two such files for one. So it could pass
+although a range of the first file failed and was lost with it, because the rows of the
+second one covered the range. It now compares what the rows record of the bytes. That
+concerns file, whole-file and syslog spool sources, not Kafka.
+
+- **A range is `undecided`** if later batches cover it and the rows do not show that they are
+  of the same file. The unit is `part`, the last line says `coverage audit UNDECIDED`, and
+  **the command exits non-zero**. The audit does not say that such a range is lost: mostly it is
+  not. [Look for its lines in the archive](runbooks.md#a-range-the-coverage-audit-lists-as-undecided).
+- **A range that no batch of the ledger has is `undecided`** if the file was read on above it and
+  batches of what the file held before cover it. The audit used to pass over it. The line says
+  `the ledger has no row of that read for it`, and with `--json` the entry has the `reason` `no_row`.
+  [What leaves such a range](runbooks.md#a-range-without-a-row). It can be a false alarm for a
+  renamed file, if the range is archived under the name before
+  ([how to tell](runbooks.md#a-range-that-is-archived-under-an-earlier-name)).
+- **`not judged [0, N)`** is a new line, for a file or spool whose first row begins above byte 0. The
+  audit judged nothing below it before either, and did not say so. It still passes. With `--json` the
+  unit has `not_judged_below`. A batch below the first archived range that is still on its way is
+  listed as `pending` now, also one of a Kafka partition.
+- **`--allow-undecided`** makes the audit pass when nothing else is wrong. The ranges are still
+  listed, in the text, with `--json` and in the new gauge
+  `vtop_coverage_audit_undecided_ranges`, and the last line counts them: `coverage audit PASSED,
+  2 ranges undecided`. A range that is known to be lost still fails the audit.
+- **More ranges are a `hole`.** A failed range at the end of a file that was replaced or cut short
+  since is one now. It was `pending`, although nothing could read it again. The audit then fails.
+- **A `hole` can have a reason.** If the file was written again in place after the range was first
+  read, the line says so, and `--json` has a new field `reason` in that entry of `failed_holes`.
+  `--allow-undecided` does not cover such a range.
+  [How to judge it](runbooks.md#vtopsourcereplayrefused).
+- **Expect undecided ranges once after the upgrade**, if the ledger still has failed batches of
+  files. The rows of earlier releases do not say when a file was made, and a range that was read
+  again while the engine ran has no digest in its row. The first start of v0.13.0 closes such
+  rows as before, when later batches have the range and the same pages. It now says so with a WARN for
+  each, `is taken as archived, without proof`, and the audit lists the range from then on, until
+  the row is pruned and its digest file is removed.
+
+  **Before the upgrade**, restart the old release once while its store is reachable, and let it
+  read its sources to the end. That closes the rows of what failed before, without the mark. Run
+  `vtopctl audit-coverage` of the old release and keep its output. If you check the archive with a
+  scheduled audit, add `--allow-undecided` to it after the upgrade only when you have looked at what
+  it lists. The runbook says
+  [how to check such a range by hand](runbooks.md#a-range-the-coverage-audit-lists-as-undecided).
+
+New rows have what is needed to tell: on the usual local filesystems (ext4, XFS, Btrfs) the
+ledger records when each file was made (`born` in the row's marker). It is not in a manifest or a
+log line. An older release ignores it, so a downgrade needs no step.
+
+**On NFS and some FUSE mounts there is no such time.** There, expect undecided ranges after every
+outage of the store, not only once. A log that was created during the outage fails from byte 0,
+grows, and is archived in a longer batch from byte 0. Nothing in the two rows can be compared, so
+the range stays undecided until the row of the failed batch is pruned and its digest file is
+removed, although nothing was lost. Look at the listed ranges after an outage, keep the list, and
+run the scheduled audit with `--allow-undecided`
+([how to compare](runbooks.md#a-range-the-coverage-audit-lists-as-undecided)).
+
+**A file that is written over in place** (logrotate's `copytruncate`) keeps the time it was made.
+If the store was away since before anything of it was archived, or if the new content begins with
+all that was archived of the old one, the rows are those of a file that only grew. The audit can
+then pass over a range that was lost with the old content. In most cases the engine names such a
+range: look for `will not be re-read` in the log and at `vtop_source_replay_refused_total`.
+The other way round, if such a file was cut and written again during an outage, a range of the new
+content that failed and was archived later can be listed as undecided, although it is in the archive.
+Rotation by rename does not have this gap.
+
 ### Check the S3 permissions before you stop the old release
 
 This is not a change of v0.13.0. The documentation of earlier releases left

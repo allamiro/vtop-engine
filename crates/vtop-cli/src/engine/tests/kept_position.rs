@@ -17,6 +17,7 @@ fn marker(inode: u64, start_byte: u64, end_byte: u64) -> ProgressMarker {
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     }
 }
 
