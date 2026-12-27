@@ -179,9 +179,9 @@ anything of it is archived, records are gone.
   backlog is worked off. It has to be longer than the whole backlog takes at the pace the
   engine archives **now**. That pace is low while this lasts: 4 MiB/s in our run. If more is
   written than archived, the backlog does not end and no retention is long enough.
-- **With `auto_offset_reset: latest`, do not restart the engine** while partitions wait. Up to
-  v0.12.16 a start goes to the end of a partition that nothing was archived of yet, and skips
-  what is in it.
+- **With `auto_offset_reset: latest`, do not restart the engine** while partitions wait. In every
+  release before v0.13.0, v0.12.17 included, a start goes to the end of a partition that nothing
+  was archived of yet and that the consumer group has no offset for, and skips what is in it.
 - **Do not start a second engine to share the work.** Engines do not divide the partitions of a
   topic: each reads all of them, and everything is archived twice.
 - **To save single partitions** before retention reaches them, a second engine can archive just
