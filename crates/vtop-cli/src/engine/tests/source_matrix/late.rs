@@ -1300,6 +1300,10 @@ async fn a_file_is_replaced_while_its_batches_wait() {
 
 /// The store is back at the next start, and the file is gone. The start commits
 /// the batches, and the rows of the re-reads that failed are no losses.
+///
+/// Those of a spool can be of what it held after it was written over, and it can be back
+/// with its disk. So the second batch waits until a file is at the path, and the log says
+/// what to do if none comes.
 #[tokio::test]
 async fn a_start_commits_batches_whose_re_reads_failed() {
     for source in FILES {
@@ -1318,6 +1322,19 @@ async fn a_start_commits_batches_whose_re_reads_failed() {
         rig.store.speak();
         rig.start().await;
         rig.settle().await;
+        if source == Source::SyslogSpool {
+            let rows = rig.rows().await;
+            let mut waiting = rows.iter().filter(|r| r.state == BatchState::Verified);
+            let starts = waiting.next().map(|r| start_position(&r.progress_start));
+            assert_eq!(starts, Some(2 * 2_100), "{at}");
+            assert_eq!(waiting.count(), 0, "{at}: only that one");
+            let logged = rig.logs.lines().join("\n");
+            assert!(logged.contains("put an empty file there"), "{at}: {logged}");
+            rig.stop();
+            std::fs::write(rig.path(APP), "").unwrap();
+            rig.start().await;
+            rig.settle().await;
+        }
         assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
         rig.assert_nothing_lost(&at);
         rig.stop();
