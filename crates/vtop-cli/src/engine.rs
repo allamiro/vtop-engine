@@ -14365,6 +14365,19 @@ mod tests {
                 .for_each_file_range(source_type, paths, visit)
                 .await
         }
+        async fn newest_object_uris(
+            &self,
+            under: Option<&str>,
+            limit: u32,
+        ) -> Result<Vec<String>, VtopError> {
+            self.inner.newest_object_uris(under, limit).await
+        }
+        async fn rows_since_the_last_commit(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.inner.rows_since_the_last_commit(source_type).await
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.inner.list_batches().await
         }

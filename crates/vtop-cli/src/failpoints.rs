@@ -359,6 +359,29 @@ pub(crate) mod wrap {
         ) -> Result<(), VtopError> {
             self.0.for_each_file_range(source_type, paths, visit).await
         }
+        async fn newest_object_uris(
+            &self,
+            under: Option<&str>,
+            limit: u32,
+        ) -> Result<Vec<String>, VtopError> {
+            self.0.newest_object_uris(under, limit).await
+        }
+        async fn rows_since_the_last_commit(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.rows_since_the_last_commit(source_type).await
+        }
+        async fn committed_batches_with_digest(
+            &self,
+            source_type: SourceType,
+            source_name: &str,
+            object_sha256: &str,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0
+                .committed_batches_with_digest(source_type, source_name, object_sha256)
+                .await
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_batches().await
         }

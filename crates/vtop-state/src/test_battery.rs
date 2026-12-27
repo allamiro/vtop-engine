@@ -1725,8 +1725,8 @@ async fn lists_incomplete_and_failed(store: &dyn StateStore) {
 /// What is not committed and newer than every committed row of its path, the
 /// oldest first, closed or not. Not a row as old as the last commit, not one of
 /// another source type, and every row of a path that has no commit. A row is of
-/// the path its marker names. Public for the trait's default.
-pub async fn the_rows_since_the_last_commit_of_a_path_are_told(store: &dyn StateStore) {
+/// the path its marker names.
+async fn the_rows_since_the_last_commit_of_a_path_are_told(store: &dyn StateStore) {
     use BatchState::{ReplayRequired, SourceCommitted, Superseded, Verified};
     let spool = SourceType::SyslogSpool;
     let path = "/since.log";
@@ -1800,9 +1800,8 @@ pub async fn the_rows_since_the_last_commit_of_a_path_are_told(store: &dyn State
 /// (the `verification-failed` DR drill): the COMMITTED rows of one source
 /// whose object has one digest. Not a row that is only VERIFIED (it has not
 /// committed anything), not a row of another source or source type, and not
-/// a row with another digest or none. Public so `store.rs` runs it against
-/// the trait's default as well, which neither SQL store uses.
-pub async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
+/// a row with another digest or none.
+async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
     store: &dyn StateStore,
 ) {
     // A file row carries a file marker; a Kafka row keeps the sample's.
