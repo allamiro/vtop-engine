@@ -1,0 +1,52 @@
+name: scratch audit rest (throwaway)
+on:
+  push:
+    branches: [scratch/audit-last]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: It compiles
+        timeout-minutes: 45
+        run: cargo check -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/failpoints --all-targets --locked --keep-going
+      - name: The tests that changed
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p vtop-adapters --lib --locked --no-fail-fast 2>&1 | tee adapters.log
+          cargo test -p vtop-cli --no-default-features --features failpoints --locked --no-fail-fast --lib -- source_matrix::owed same_bytes:: coverage:: 2>&1 | tee owed.log
+          grep -q 'the_digest_below_a_gap_is_what_all_rows_there_say ... ok' owed.log
+          grep -q 'a_read_says_when_the_file_was_made_unless_it_is_the_time_0 ... ok' adapters.log
+      - if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        if: always()
+        with:
+          tool: cargo-mutants
+      - name: Mutants that the full run did not catch
+        if: ${{ !cancelled() }}
+        run: |
+          timeout 90m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/engine/owed.rs --re 'is_read_again|failed_ranges_of' \
+            --timeout 600 --no-shuffle -o owed -- --lib the_failed_ranges_of_a_file | tail -30 || true
+          timeout 60m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/same_bytes.rs --re 'same_object' \
+            --timeout 300 --no-shuffle -o object -- --lib same_bytes:: | tail -30 || true
+          timeout 100m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/same_bytes.rs --re 'Evidence::same_bytes' \
+            --timeout 300 --no-shuffle -o bytes -- --lib -- coverage:: same_bytes:: | tail -30 || true
+          for of in owed object bytes; do
+            echo "== $of missed"; cat $of/mutants.out/missed.txt; echo "== $of timeout"; cat $of/mutants.out/timeout.txt; echo "== $of unviable"; cat $of/mutants.out/unviable.txt; wc -l $of/mutants.out/caught.txt; test -s $of/mutants.out/caught.txt
+          done
