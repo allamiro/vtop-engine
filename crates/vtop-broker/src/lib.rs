@@ -188,7 +188,7 @@ pub enum BrokerError {
     Tls(#[from] rustls::Error),
     #[error("protocol error: {0}")]
     Protocol(#[from] vtop_protocol::ProtocolError),
-    #[error("server task failed: {0}")]
+    #[error("server task failed: {}", vtop_meta::task_ended(.0.is_panic(), .0))]
     Task(#[from] tokio::task::JoinError),
     #[error("{0} timed out")]
     Timeout(&'static str),

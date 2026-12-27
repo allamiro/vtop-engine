@@ -1607,7 +1607,8 @@ impl BrokerLeasePublisher {
                     }
                 }
                 Err(join) => {
-                    tracing::error!(%join, "boundary marker attempt panicked; retrying");
+                    let why = vtop_meta::task_ended(join.is_panic(), &join);
+                    tracing::error!(%why, "boundary marker attempt ended abnormally; retrying");
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             }

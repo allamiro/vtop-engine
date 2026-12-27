@@ -3016,7 +3016,7 @@ impl Gateway {
                     tracing::error!(
                         topic,
                         partition,
-                        %error,
+                        error = %vtop_surface::task_ended(true, &error),
                         "kafka produce: the batch decoder panicked, which is a gateway fault, not \
                          the client's; nothing was appended and the client was answered \
                          UNKNOWN_SERVER_ERROR. Report it with the producer's library and codec."
@@ -3138,7 +3138,10 @@ impl Gateway {
             )),
             Ok(Err(join)) => Err((
                 ErrorCode::RequestTimedOut,
-                format!("produce task failed: {join}"),
+                format!(
+                    "produce task failed: {}",
+                    vtop_surface::task_ended(join.is_panic(), &join)
+                ),
             )),
             Err(_) => Err((
                 ErrorCode::RequestTimedOut,

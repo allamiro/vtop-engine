@@ -52,9 +52,10 @@ impl RaftSnapshotBuilder<MetaRaftTypeConfig> for MetaRaftStateMachine {
 async fn off_the_workers<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, StorageError<NodeId>> + Send + 'static,
 ) -> Result<T, StorageError<NodeId>> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| sto_err_snapshot(format!("snapshot work did not end: {error}")))?
+    tokio::task::spawn_blocking(work).await.map_err(|error| {
+        let why = crate::task_ended(error.is_panic(), &error);
+        sto_err_snapshot(format!("snapshot work did not end: {why}"))
+    })?
 }
 
 /// The store is locked while the state is encoded, and again to publish the

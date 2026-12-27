@@ -4166,6 +4166,7 @@ dependencies = [
  "vtop-log",
  "vtop-meta",
  "vtop-protocol",
+ "vtop-surface",
  "zstd",
 ]
 
@@ -4200,6 +4201,7 @@ dependencies = [
  "tokio-rustls",
  "uuid",
  "vtop-log",
+ "vtop-surface",
  "vtop-tls",
  "x509-parser",
 ]

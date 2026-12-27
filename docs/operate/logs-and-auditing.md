@@ -61,9 +61,10 @@ address. An address names no function by itself, and all of them move with each 
 the process: within one release only the distances between those of our own code stay
 the same. So report the whole line, with the version and the platform.
 
-A later line about the task that ended can still quote the panic's message, escaped, and so
-does `RaftCore exited`, a line of the Raft library's own at `INFO`. A stack overflow, and a
-panic during another panic, end the process with a raw line of Rust's own.
+A later line about the task that ended says `it panicked` and points here. Only
+`RaftCore exited`, a line of the Raft library's own at `INFO`, still quotes the message,
+escaped. A stack overflow, and a panic during another panic, end the process with a raw line
+of Rust's own.
 
 Batch ids, paths, topics and offsets appear in log fields, never in metric
 labels, so the logs are where you find *which* batch a counter counted.

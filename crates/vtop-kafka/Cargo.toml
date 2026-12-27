@@ -27,6 +27,7 @@ zstd = { workspace = true }
 vtop-broker = { workspace = true, optional = true }
 vtop-protocol = { workspace = true, optional = true }
 vtop-meta = { workspace = true, optional = true }
+vtop-surface = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "sync", "time", "macros"] }
 async-trait = { workspace = true }
 futures = { workspace = true }

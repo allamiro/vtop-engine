@@ -79,8 +79,9 @@ async fn ends_without(running: Running, armed: &Arc<AtomicBool>, task: &str) -> 
     armed.store(true, Ordering::SeqCst);
     let (error, lease) = running.ends(Duration::from_secs(30)).await;
     assert!(!armed.load(Ordering::SeqCst), "nothing was ended");
-    assert!(error.contains(&format!("{task} task failed")), "{error}");
-    assert!(error.contains("ended by the test"), "{error}");
+    let panicked = format!("{task} task failed: it panicked");
+    assert!(error.contains(&panicked), "{error}");
+    assert!(!error.contains("ended by the test"), "{error}");
     let not_ready = match observability.gate.get() {
         vtop_observe::Readiness::NotReady(why) => why,
         vtop_observe::Readiness::Ready => String::new(),

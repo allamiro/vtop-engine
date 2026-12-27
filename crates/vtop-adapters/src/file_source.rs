@@ -1138,7 +1138,10 @@ impl DeleteJob {
             .await
             .unwrap_or_else(|error| Attempted {
                 came_to: DeleteAttempt::Failed {
-                    what: format!("the delete task failed: {error}"),
+                    what: format!(
+                        "the delete task failed: {}",
+                        vtop_core::task_ended(error.is_panic(), &error)
+                    ),
                     ctime: None,
                 },
                 hashed: None,
@@ -6319,7 +6322,10 @@ impl FileSource {
             });
             let born = match asked.await {
                 Ok(born) => born,
-                Err(stopped) => Err(std::io::Error::other(stopped)),
+                Err(e) => Err(std::io::Error::other(vtop_core::task_ended(
+                    e.is_panic(),
+                    &e,
+                ))),
             };
             let born = born.map_err(SliceError::before_judged)?;
             discontinuity = born.map(|born| Discontinuity::Remade { born });

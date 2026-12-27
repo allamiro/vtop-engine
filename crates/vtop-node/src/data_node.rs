@@ -3662,7 +3662,10 @@ fn why_it_ended<E: std::fmt::Display>(
     match result {
         Ok(Ok(())) => ENDED_EARLY.to_owned(),
         Ok(Err(error)) => format!("exited: {error}"),
-        Err(join) => format!("task failed: {join}"),
+        Err(join) => format!(
+            "task failed: {}",
+            vtop_meta::task_ended(join.is_panic(), &join)
+        ),
     }
 }
 
@@ -3683,7 +3686,10 @@ async fn off_the_runtime<T: Send + 'static>(
     let log = tracing::dispatcher::get_default(|log| log.clone());
     tokio::task::spawn_blocking(move || tracing::dispatcher::with_default(&log, work))
         .await
-        .map_err(|error| format!("{what} stopped unexpectedly: {error}"))
+        .map_err(|error| {
+            let why = vtop_meta::task_ended(error.is_panic(), &error);
+            format!("{what} stopped unexpectedly: {why}")
+        })
 }
 
 /// How long a node that stops waits for its last commit, and before it for the
@@ -4215,7 +4221,7 @@ fn shorten_the_producer_journal<R: Send + Sync + 'static>(
             if let Err(problem) = ended {
                 if problem.is_panic() {
                     tracing::error!(
-                        %problem,
+                        problem = %vtop_meta::task_ended(true, &problem),
                         "shortening a producer epoch journal ended in a defect. The journal is \
                          whole and producers go on, but it may not get shorter until this node \
                          restarts"

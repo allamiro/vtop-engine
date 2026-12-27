@@ -642,10 +642,11 @@ impl OpenraftConsensus {
                 // was asking would drop out of the judgement: refuse the
                 // raise rather than judge without it.
                 Err(error) => {
+                    let why = crate::task_ended(error.is_panic(), &error);
                     return Err(ConsensusError::Refused(format!(
-                        "asking the metadata members what they run failed ({error}); the \
+                        "asking the metadata members what they run failed ({why}); the \
                          raise to {level} is refused and nothing was proposed"
-                    )))
+                    )));
                 }
             }
         }
