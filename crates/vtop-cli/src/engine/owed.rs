@@ -463,10 +463,64 @@ impl OwedRanges {
         }
     }
 
+    /// `owed` stays owed. While it was tried, a batch of the same range that was
+    /// under way can have failed, and the range is owed anew then: the two are one.
     fn put_back(&mut self, mut owed: Owed) {
         let rows = std::mem::take(&mut owed.rows);
-        self.rows.insert(&owed.window, rows);
-        self.ranges.push(owed);
+        let Some(known) = self.rows.get_mut(&owed.window) else {
+            self.rows.insert(&owed.window, rows);
+            self.ranges.push(owed);
+            return;
+        };
+        add_rows(known, rows);
+        // Every field by its name: a new one has to be decided on here.
+        let Owed {
+            window,
+            rows: _,
+            mut above,
+            since,
+            next,
+            pause,
+            reported,
+            came_back,
+            tried,
+            file,
+        } = owed;
+        let place = ByRange::<()>::place(&window);
+        let known = self.ranges.iter_mut().find(|known| {
+            ByRange::<()>::place(&known.window) == place
+                && is_same_end(&known.window.end, &window.end)
+        });
+        if let Some(known) = known {
+            known.above.append(&mut above);
+            known.since = known.since.min(since);
+            known.next = known.next.max(next);
+            known.pause = known.pause.max(pause);
+            known.reported |= reported;
+            known.came_back |= came_back;
+            known.tried = known.tried.max(tried);
+            known.file = known.file.take().or(file);
+        } else {
+            // Its rows are known, so it is among the ranges. If it ever is not, it
+            // is owed on its own: forgotten, it would not be read again.
+            tracing::error!(
+                range = %window.range(),
+                source = %window.source(),
+                "a range that is owed has rows and is not listed; it is listed again and will be read"
+            );
+            self.ranges.push(Owed {
+                window,
+                rows: Vec::new(),
+                above,
+                since,
+                next,
+                pause,
+                reported,
+                came_back,
+                tried,
+                file,
+            });
+        }
     }
 
     /// The file at the path of `owed` was just found to have its content. If this
@@ -2361,8 +2415,9 @@ mod tests {
 
     /// A range is found in its file, and a batch of that file that was under way
     /// then fails: it was of other bytes. The range is put back, and one of the
-    /// later content is tried in the same pass. It is no part of the first one,
-    /// which is given up. A further attempt at the later content is a part of it.
+    /// later content, whose batch had failed before as well, is tried in the same
+    /// pass. It is no part of the first one, which is given up. A further attempt at
+    /// the later content is a part of it.
     #[test]
     fn a_range_that_is_outdated_during_its_own_try_takes_no_other_one_in() {
         let mut ranges = OwedRanges::default();
@@ -2378,6 +2433,7 @@ mod tests {
 
         let number = ranges.number_read();
         ranges.was_read(&later.end, number);
+        assert!(ranges.is_outdated(&first.end), "the control");
         ranges.put_back(tried);
         let mut tried = owed(&later, "b");
         assert!(!ranges.join(&mut tried), "a part of an outdated one");
@@ -2386,5 +2442,41 @@ mod tests {
 
         assert_eq!(ranges.rows.get(&first).unwrap(), &["a"]);
         assert_eq!(ranges.rows.get(&later).unwrap(), &["b", "c"]);
+    }
+    /// While a range is tried, a batch of it that was under way fails, and its row is
+    /// owed as well. The range is put back: it is owed once, with both rows.
+    #[test]
+    fn a_range_that_is_owed_anew_during_its_own_try_is_owed_once() {
+        let mut ranges = OwedRanges::default();
+        let range = window("the same");
+        ranges.push(range.clone(), vec!["a".into()], Vec::new(), true);
+        let tried = ranges.take_due(&SourceType::File, true).remove(0);
+        assert!(!ranges.holds(&range), "the control");
+        ranges.push(range.clone(), vec!["b".into()], Vec::new(), false);
+        ranges.put_back(tried);
+
+        let mut rows = ranges.rows.get(&range).unwrap().clone();
+        rows.sort();
+        assert_eq!(rows, ["a", "b"], "a row is forgotten");
+        assert_eq!(ranges.count(&SourceType::File), 1, "owed twice");
+        assert!(ranges.ranges[0].reported, "it would be counted again");
+    }
+
+    /// Rows without their range are not known to happen. A range that is put back
+    /// is not forgotten for them.
+    #[test]
+    fn a_range_with_rows_that_is_not_listed_is_listed_again() {
+        let mut ranges = OwedRanges::default();
+        let range = window("the same");
+        ranges.push(range.clone(), vec!["a".into()], Vec::new(), true);
+        let tried = ranges.take_due(&SourceType::File, true).remove(0);
+        ranges.rows.insert(&range, vec!["b".into()]);
+        assert_eq!(ranges.count(&SourceType::File), 0, "the control");
+        ranges.put_back(tried);
+
+        assert_eq!(ranges.count(&SourceType::File), 1, "the range is forgotten");
+        let mut rows = ranges.rows.get(&range).unwrap().clone();
+        rows.sort();
+        assert_eq!(rows, ["a", "b"]);
     }
 }

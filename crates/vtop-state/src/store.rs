@@ -734,6 +734,20 @@ pub trait StateStore: Send + Sync {
         Ok(rows)
     }
 
+    /// Whether the row `older` was made before `newer`, by every order that the
+    /// ledger keeps of its rows. `false` if it cannot tell: they have one time,
+    /// one of them is gone, or two orders differ.
+    ///
+    /// The time of a row is above that of every older one since v0.12.7,
+    /// whatever the clock says. Of a release before that, SQLite still knows in
+    /// which order the rows were written. PostgreSQL does not, and goes by the
+    /// time alone, as the default does.
+    async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
+        let (older, newer) = (self.get_batch(older).await?, self.get_batch(newer).await?);
+        let rows = older.zip(newer);
+        Ok(rows.is_some_and(|(older, newer)| older.created_at < newer.created_at))
+    }
+
     /// Mark a batch `FAILED` with an error message (legal from any state).
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError>;
 
@@ -1041,6 +1055,13 @@ mod tests {
     async fn the_default_committed_batches_of_path_answers_like_the_sql_stores() {
         let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
         crate::test_battery::committed_batches_of_a_path_are_read_a_page_at_a_time(&store).await;
+    }
+
+    /// As above, for `was_made_before`.
+    #[tokio::test]
+    async fn the_default_was_made_before_answers_like_the_sql_stores() {
+        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
+        crate::test_battery::the_older_of_two_rows_is_told_by_the_ledger(&store).await;
     }
 
     /// As above, for `batch_ids_matching`.
