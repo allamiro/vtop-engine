@@ -54,6 +54,7 @@ use crate::spans::{self, BatchTrace, Stage};
 use crate::verification_mode::{self, Recheck};
 
 mod owed;
+pub(crate) use owed::has_other_bytes;
 
 /// How long a batch claim stays exclusive without renewal (#93). Batches
 /// complete in seconds; the lease only has to outlive the slowest healthy
@@ -5391,6 +5392,20 @@ impl Engine {
                  start then takes the batch over. If this line comes back after that, copy the \
                  file to a new name that a source pattern matches, which archives all of it again, \
                  and remove the old one by hand"
+            );
+        }
+        if let Some((files, first)) = self.kept_files.no_row.next_line(last) {
+            tracing::warn!(
+                event = "archive_no_row",
+                files,
+                "{files} file(s) are not deleted: the ledger has no committed batch of a part of \
+                 each, so nothing shows that this part is archived (the first: {first}). The rows \
+                 were pruned from the ledger (`engine.ledger_retention_days`, `vtopctl \
+                 prune-ledger`), or never written. The files are kept, and looked at again when \
+                 more of them is archived, or at the next start; with \
+                 RUST_LOG=info,vtop_cli::archive_check=debug a line `archive_no_row` names each \
+                 one then. Copy each to a new name that a source pattern matches, which archives \
+                 all of it again; when the copy is archived and gone, remove the old file by hand"
             );
         }
         if let Some((files, why)) = self.kept_files.unknown.next_line(last) {

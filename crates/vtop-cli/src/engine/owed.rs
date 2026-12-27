@@ -31,6 +31,8 @@ use super::*;
 use crate::failed_ranges::without;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vtop_adapters::lost_range::{RangeFile, Reached};
+use vtop_core::checksum::PrefixChain;
+use vtop_core::types::PrefixDigest;
 
 /// The first pause after a try that failed, and the longest.
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
@@ -136,7 +138,7 @@ impl<T> ByRange<T> {
 /// The first page and the page below the end can be equal all the same, in a file
 /// that was written again in place, and in a new one with the inode of a deleted
 /// one. Not known where an end has no digest, as a spool's never has.
-pub(super) fn has_other_bytes(a: &ProgressMarker, b: &ProgressMarker) -> bool {
+pub(crate) fn has_other_bytes(a: &ProgressMarker, b: &ProgressMarker) -> bool {
     matches!((a.prefix_digest(), b.prefix_digest()), (Some(a), Some(b)) if a != b)
 }
 
@@ -225,6 +227,9 @@ pub(super) struct Owed {
     /// Its file, once a part of it is archived. By the next part it can be
     /// renamed to where nobody looks, or removed.
     file: Option<KeptFile>,
+    /// The part that ends where the range does was archived, and held other bytes
+    /// than the read that failed.
+    found_other: bool,
 }
 
 #[derive(Debug)]
@@ -253,6 +258,7 @@ impl Owed {
             came_back: false,
             tried: None,
             file: None,
+            found_other: false,
         }
     }
 
@@ -485,6 +491,7 @@ impl OwedRanges {
             came_back,
             tried,
             file,
+            found_other,
         } = owed;
         let place = ByRange::<()>::place(&window);
         let known = self.ranges.iter_mut().find(|known| {
@@ -500,6 +507,7 @@ impl OwedRanges {
             known.came_back |= came_back;
             known.tried = known.tried.max(tried);
             known.file = known.file.take().or(file);
+            known.found_other |= found_other;
         } else {
             // Its rows are known, so it is among the ranges. If it ever is not, it
             // is owed on its own: forgotten, it would not be read again.
@@ -519,6 +527,7 @@ impl OwedRanges {
                 came_back,
                 tried,
                 file,
+                found_other,
             });
         }
     }
@@ -686,6 +695,14 @@ impl OwedRanges {
     pub(super) fn put_off(&mut self) {
         for owed in &mut self.ranges {
             owed.next += Duration::from_secs(3_600);
+        }
+    }
+
+    /// Let the next pass try what is owed, however short ago it failed.
+    #[cfg(test)]
+    pub(super) fn try_now(&mut self) {
+        for owed in &mut self.ranges {
+            owed.next = Instant::now();
         }
     }
 
@@ -2018,8 +2035,17 @@ impl Engine {
             // After a forced pass there may be no other one, and each part that is
             // archived shows that it gets on.
             let until = (!force).then_some(until);
+            if let (Some(files), Some(inode), false) = (
+                adapter.as_any_mut().downcast_mut::<FileSource>(),
+                marker_inode(&window.start),
+                judged.below.is_empty(),
+            ) {
+                files.read_apart(inode);
+            }
             let mut gaps = judged.below.iter().peekable();
             while let Some(&gap) = gaps.next() {
+                let below = self.digest_below(&window, gap.0, failed).await?;
+                let gap = (gap, below);
                 let archived = self.archive_gap(owed, &file, gap, resume, until, outcomes);
                 match Box::pin(archived).await? {
                     Tried::Done
@@ -2030,6 +2056,9 @@ impl Engine {
                     Tried::Done => {}
                     other => return Ok(other),
                 }
+            }
+            if owed.found_other {
+                return Ok(self.give_up(adapter, owed, WRITTEN_AGAIN));
             }
         }
         // The source reads what is left of it.
@@ -2144,16 +2173,75 @@ impl Engine {
         true
     }
 
+    /// The digest of the bytes below `at` as they were read for the range `window`,
+    /// whose batch failed as `failed` says: what a read that begins at `at` goes on
+    /// from. The rows that end there have it.
+    ///
+    /// At the start of the range these are the rows from before it failed, which it
+    /// was read on from, whether they were archived or not. Within it, or if there
+    /// are none, those from after it, which archived a part of it or what is below.
+    /// If they do not agree, or one has no digest, nobody can tell which is right,
+    /// and there is none. The file is then kept, with `delete_after_commit`. Without
+    /// that it is not asked for: only a delete needs it.
+    async fn digest_below(
+        &self,
+        window: &RecordedWindow,
+        at: i128,
+        failed: (&str, &str),
+    ) -> Result<Option<PrefixDigest>, VtopError> {
+        let ProgressMarker::File { path, inode, .. } = &window.start else {
+            return Ok(None);
+        };
+        let files = self.config.sources.file.as_ref();
+        if !files.is_some_and(|files| files.delete_after_commit) {
+            return Ok(None);
+        }
+        let end = u64::try_from(at).unwrap_or_default();
+        if end == 0 {
+            return Ok(Some(PrefixChain::new().digest()));
+        }
+        // The open rows first: one that is committed meanwhile is then in both.
+        let source_type = SourceType::File;
+        let open = self.store.list_incomplete_batches_of(source_type.clone());
+        let mut rows = open.await?;
+        let inode = inode.unwrap_or_default();
+        let committed = self
+            .store
+            .committed_over(source_type, path, inode, end - 1..end)
+            .await?;
+        rows.extend(committed.over);
+        let unit = unit_key(&window.start);
+        rows.retain(|row| {
+            end_position(&row.progress_end) == at && unit_key(&row.progress_end) == unit
+        });
+        let is_before =
+            |row: &BatchRecord| (row.created_at.as_str(), row.batch_id.as_str()) < failed;
+        if at == start_position(&window.start) && rows.iter().any(is_before) {
+            rows.retain(is_before);
+        } else {
+            rows.retain(|row| !is_before(row));
+        }
+        let mut digests = rows.iter().map(|row| row.progress_end.prefix_digest());
+        let first = digests.next().flatten();
+        Ok(first
+            .filter(|_| digests.all(|digest| digest == first))
+            .cloned())
+    }
+
     /// Archive the bytes `gap` of `file`, which are below what is committed of
     /// it, and leave the position of the file at `resume`. Limits that were
     /// lowered since can make that many batches, and the pass reads nothing else
     /// meanwhile: when `until` is over it stops after one that is committed, if
     /// `file` is kept for the rest.
+    ///
+    /// With the digest of what is `below` the gap each part records the one of its
+    /// own end. The last part then shows whether these are the bytes that the read
+    /// that failed had found.
     async fn archive_gap(
         &mut self,
         owed: &mut Owed,
         file: &RangeFile,
-        gap: (i128, i128),
+        (gap, mut below): ((i128, i128), Option<PrefixDigest>),
         resume: &ProgressMarker,
         until: Option<Instant>,
         outcomes: &mut Vec<BatchOutcome>,
@@ -2177,6 +2265,7 @@ impl Engine {
                     to,
                     max_records.saturating_mul(cap),
                     max_bytes.saturating_mul(cap),
+                    below.as_ref(),
                 )
                 .await?;
             rebuilt = read.filter(|read| end_position(&read.progress_end) == gap.1);
@@ -2185,13 +2274,19 @@ impl Engine {
             let rebuild = rebuilt.is_some().then(|| owed.window.clone());
             let read = match rebuilt.take() {
                 Some(read) => Some(read),
-                None => file.read(from, to, max_records, max_bytes).await?,
+                None => {
+                    file.read(from, to, max_records, max_bytes, below.as_ref())
+                        .await?
+                }
             };
             let Some(read) = read else {
                 self.report_owed(owed, &"its bytes are no longer the ones that were read");
                 return Ok(Tried::Failed);
             };
             from = bytes(end_position(&read.progress_end));
+            below = read.progress_end.prefix_digest().cloned();
+            let found_other = end_position(&read.progress_end) == end_position(&owed.window.end)
+                && has_other_bytes(&read.progress_end, &owed.window.end);
             let step = self.archive_below(file.source(), read, rebuild, resume);
             let step = Box::pin(step).await?;
             let verified = match step {
@@ -2210,6 +2305,7 @@ impl Engine {
                     self.owed.look_at_closing(resume);
                     outcomes.push(outcome);
                     self.owed.part_archived(owed, file);
+                    owed.found_other |= found_other;
                 }
                 Err(e) => {
                     tracing::error!(batch_id = %id, error = %e, "commit failed after verify");
@@ -2450,8 +2546,9 @@ mod tests {
         let mut ranges = OwedRanges::default();
         let range = window("the same");
         ranges.push(range.clone(), vec!["a".into()], Vec::new(), true);
-        let tried = ranges.take_due(&SourceType::File, true).remove(0);
+        let mut tried = ranges.take_due(&SourceType::File, true).remove(0);
         assert!(!ranges.holds(&range), "the control");
+        tried.found_other = true;
         ranges.push(range.clone(), vec!["b".into()], Vec::new(), false);
         ranges.put_back(tried);
 
@@ -2460,6 +2557,7 @@ mod tests {
         assert_eq!(rows, ["a", "b"], "a row is forgotten");
         assert_eq!(ranges.count(&SourceType::File), 1, "owed twice");
         assert!(ranges.ranges[0].reported, "it would be counted again");
+        assert!(ranges.ranges[0].found_other, "it would not be named");
     }
 
     /// Rows without their range are not known to happen. A range that is put back
