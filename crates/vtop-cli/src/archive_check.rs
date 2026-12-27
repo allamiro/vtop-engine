@@ -14,9 +14,14 @@
 //! behind it, and the file looks archived to its end. So a file is kept while a
 //! batch that failed, or is not finished, read a part of it and no committed batch
 //! that was made after it holds that part ([`Waiting`]).
+//!
+//! And what failed is read again, from a file that can have been changed by then.
+//! What that read archived is not what the first one saw, and the file can hold
+//! the first one's bytes again: then it has the only copy. So a file of which a
+//! range was read again is held against the digest of those reads ([`ReadAgain`]).
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -26,7 +31,7 @@ use futures::stream::{self, StreamExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::task::{JoinError, JoinHandle};
 use vtop_adapters::file_source::{
-    ArchiveAnswer, ArchiveQuestion, FirstPage, SameBytes, STORE_ANSWER_HOLDS,
+    ArchiveAnswer, ArchiveQuestion, EndsHeld, EveryEnd, FirstPage, SameBytes, STORE_ANSWER_HOLDS,
 };
 use vtop_adapters::FileSource;
 use vtop_core::errors::VtopError;
@@ -35,12 +40,16 @@ use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType};
 use vtop_state::{BatchRecord, StateStore};
 use vtop_upload::UploadBackend;
 
+use crate::engine::has_other_bytes;
+
 /// The most files one round asks for.
 pub(crate) const FILES_PER_ROUND: usize = 1_000;
 const FILES_AT_ONCE: usize = 4;
 const REQUESTS_PER_FILE: usize = 4;
 /// Rows of a file read from the ledger at once.
 const ROWS_PER_PAGE: u32 = 500;
+/// How much of a file is read at once to compare it. A stop waits for that.
+const COMPARED_AT_ONCE: u64 = 64 << 20;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// After this many files without an answer the round ends: a store that does
 /// not answer is not asked for each of the others.
@@ -92,6 +101,9 @@ pub(crate) struct KeptFiles {
     pub unknown: Kept,
     /// With a range that is not archived ([`Waiting`]).
     pub range_open: Kept,
+    /// With a part that the ledger has no committed row of
+    /// ([`ArchiveAnswer::NoRow`]).
+    pub no_row: Kept,
 }
 
 /// What is held for one file does not grow with its history: its other names,
@@ -138,9 +150,7 @@ impl Check {
     }
 
     /// Give `files` the answers that are there or come by `until`. Whether that
-    /// was the last one. Each file that is `kept` is named here, at DEBUG. So is
-    /// one of which a part was not asked for, at INFO: it can be deleted before
-    /// the round is over.
+    /// was the last one. Each file that is `kept` is named, at DEBUG.
     pub async fn hand_over(
         &mut self,
         files: &mut FileSource,
@@ -177,17 +187,17 @@ impl Check {
                 );
                 kept.unknown.add(path, why);
             }
-            if let Some((from, to)) = answered.not_asked {
-                tracing::info!(
-                    event = "archive_partly_asked",
+            if let ArchiveAnswer::NoRow { from, to } = answered.answer {
+                tracing::debug!(
+                    event = "archive_no_row",
                     path,
                     from,
                     to,
-                    "the store was not asked for a part of {path}, the first of it bytes {from} \
-                     to {to}: no committed row in the ledger was found for it. It was pruned, or \
-                     these bytes were never archived. The store has what the ledger names of the \
-                     file, so it can be deleted"
+                    "{path} is not deleted: the ledger has no committed batch of bytes {from} to \
+                     {to} of it"
                 );
+                let part = format!("bytes {from} to {to} of {path}");
+                kept.no_row.add(path, Some(part));
             }
             files.archive_answered(&answered.question, answered.answer, answered.began);
         }
@@ -228,9 +238,6 @@ struct Answered {
     /// When the store was first asked about the file.
     began: Instant,
     why: Option<NoAnswer>,
-    /// Bytes of a file whose archive is there that no committed row covers, so
-    /// that nothing was asked for them.
-    not_asked: Option<(u64, u64)>,
     /// The batch that keeps the file: [`Waiting`]. The answer is
     /// [`ArchiveAnswer::Unknown`] then, and says nothing about the store.
     held: Option<String>,
@@ -338,6 +345,82 @@ struct Asked {
     /// How many batches were.
     batches: usize,
     waiting: Vec<Waiting>,
+    again: ReadAgain,
+}
+
+/// What the rows that archived a file say of the parts that were read again after
+/// a read of them had failed.
+///
+/// The row of a range below the position of its source says that it is of such a
+/// read. A read through the descriptor of a file that had left its path is known
+/// in the process that made it ([`ArchiveQuestion::read_apart`]), and then every
+/// row is looked at.
+#[derive(Clone, Default)]
+struct ReadAgain {
+    /// Where those rows end, with the digest of what was read below that.
+    ends: BTreeMap<u64, String>,
+    /// The lowest that has none.
+    without: Option<(u64, u64)>,
+    /// The lowest of the other rows that has no digest. Where the row at the end of
+    /// the file has one, all below it was read by a release that records digests:
+    /// this row is older than that, or a release before v0.13.0 read its range
+    /// again. If it is older, a batch of the later read failed there.
+    bare: Option<(u64, u64)>,
+    /// Where the row at the end of the file ends, if it has a digest, and that.
+    last: Option<(u64, String)>,
+    /// Where two of `ends` are, with different digests.
+    two_at: Option<u64>,
+}
+
+impl ReadAgain {
+    /// `range` is that of the row that archived it last. `is_end` if that has the
+    /// end of the file.
+    fn add(&mut self, range: &Range<'_>, is_again: bool, is_end: bool) {
+        let bytes = (range.start, range.end);
+        let lowest = |of: Option<(u64, u64)>| Some(of.map_or(bytes, |other| other.min(bytes)));
+        match range.digest {
+            Some(digest) if is_again => {
+                let known = self.ends.insert(range.end, digest.to_owned());
+                if known.is_some_and(|known| known != digest) {
+                    self.two_at = Some(range.end);
+                }
+            }
+            Some(_) => {}
+            None if is_again => self.without = lowest(self.without),
+            None => self.bare = lowest(self.bare),
+        }
+        if is_end {
+            self.last = range.digest.map(|digest| (range.end, digest.to_owned()));
+        }
+    }
+
+    /// A range of which nothing is known to compare the file with.
+    fn unknown(&self) -> Option<(u64, u64)> {
+        self.without.or(self.bare.filter(|_| self.last.is_some()))
+    }
+
+    /// A byte at which two of the batches end that it has to be compared with, and
+    /// up to which they read different bytes. The file holds those of one at most.
+    /// If it has them now, the other ones can be put back before the delete.
+    fn two_reads(&self) -> Option<u64> {
+        let at_the_end = || {
+            let (end, digest) = self.last.as_ref()?;
+            let again = self.ends.get(end)?;
+            (again != digest).then_some(*end)
+        };
+        self.two_at.or_else(at_the_end)
+    }
+
+    /// What the file has to hold: what was read again, and all of it as it was read
+    /// last. The first can be in it now, and be written over before the delete with
+    /// what was there before.
+    fn to_compare(&self) -> BTreeMap<u64, String> {
+        let mut ends = self.ends.clone();
+        if !ends.is_empty() {
+            ends.extend(self.last.clone());
+        }
+        ends
+    }
 }
 
 /// A batch that read a range of the file and did not archive it. It failed, or
@@ -352,7 +435,8 @@ struct Waiting {
     /// What no committed batch that was created after it holds. An older one can
     /// be of what the file held before it was truncated. One that was created
     /// before and committed after does not count either: the file is then kept
-    /// though nothing is missing, and never the other way round.
+    /// though nothing is missing, and never the other way round. Nor does one that
+    /// ends where this one does and read other bytes: these are archived nowhere.
     left: Vec<(u64, u64)>,
 }
 
@@ -385,6 +469,7 @@ impl Asked {
             began: Instant::now(),
             batches: 0,
             waiting: Vec::new(),
+            again: ReadAgain::default(),
         };
         let (inode, path) = (file.question.inode, file.question.path.clone());
         for row in unfinished.of(Some(inode), &path) {
@@ -416,11 +501,22 @@ impl Asked {
     fn archived(&mut self, row: &BatchRecord, range: &Range<'_>) -> bool {
         let at = (&row.created_at, &row.batch_id);
         for waiting in &mut self.waiting {
-            if (&waiting.row.created_at, &waiting.row.batch_id) <= at {
+            let is_other = has_other_bytes(&waiting.row.progress_end, &row.progress_end)
+                && Range::of(&waiting.row).is_some_and(|its| its.end == range.end);
+            if (&waiting.row.created_at, &waiting.row.batch_id) <= at && !is_other {
                 take_out(&mut waiting.left, range.start, range.end);
             }
         }
-        take_out(&mut self.open, range.start, range.end)
+        // The file can have been archived further since.
+        let end = self.question.end_byte;
+        let is_open = self.open.last().is_some_and(|&(_, to)| to == end);
+        let is_end = is_open && range.end >= end;
+        let covers = take_out(&mut self.open, range.start, range.end);
+        if covers {
+            let is_again = self.question.read_apart > 0 || row.resume.is_some();
+            self.again.add(range, is_again, is_end);
+        }
+        covers
     }
 
     /// Whether `range` has a part of the file that no batch was found for yet, or
@@ -518,7 +614,6 @@ impl Round {
             answer: ArchiveAnswer::Skipped,
             began: file.began,
             why: None,
-            not_asked: None,
             held: None,
         });
     }
@@ -546,7 +641,6 @@ impl Round {
                     answer: ArchiveAnswer::Unknown,
                     began: file.began,
                     why: None,
-                    not_asked: None,
                     held,
                 });
                 return;
@@ -558,14 +652,19 @@ impl Round {
                 Err(NoAnswer::File(why.to_owned()))
             }
             Ok(None) if file.began.elapsed() >= STORE_ANSWER_HOLDS => {
-                let why = "the store took more than an hour to answer for all of it";
+                let why = "it took more than an hour to ask the store for all of it";
                 Err(NoAnswer::Store(why.to_owned()))
             }
             found => found,
         };
+        let found = match found {
+            Ok(None) => self.held_against_the_rows(&file).await.map(Ok),
+            Ok(Some(what)) => Ok(Err(what)),
+            Err(why) => Err(why),
+        };
         let (answer, why) = match found {
-            Ok(None) => (ArchiveAnswer::There, None),
-            Ok(Some(what)) => (ArchiveAnswer::Missing(what), None),
+            Ok(Ok(answer)) => (answer, None),
+            Ok(Err(what)) => (ArchiveAnswer::Missing(what), None),
             Err(why) => {
                 if matches!(why, NoAnswer::Store(_)) {
                     self.unanswered.fetch_add(1, Ordering::Relaxed);
@@ -573,16 +672,79 @@ impl Round {
                 (ArchiveAnswer::Unknown, Some(why))
             }
         };
-        let there = answer == ArchiveAnswer::There;
         // The engine is gone if nobody takes it.
         let _ = self.answers.send(Answered {
-            not_asked: file.open.first().copied().filter(|_| there),
             question: file.question,
             answer,
             began: file.began,
             why,
             held: None,
         });
+    }
+
+    /// The answer for `file`, of which the store has all that the rows name. A part
+    /// without a row can be in the file only, whether its row was pruned or never
+    /// written: the file is never deleted then.
+    async fn held_against_the_rows(&self, file: &Asked) -> Result<ArchiveAnswer, NoAnswer> {
+        if let Some(answer) = self.not_as_read(file).await? {
+            return Ok(answer);
+        }
+        Ok(match file.open.first() {
+            Some(&(from, to)) => ArchiveAnswer::NoRow { from, to },
+            None if file.began.elapsed() < STORE_ANSWER_HOLDS => ArchiveAnswer::There,
+            // The next time takes as long, and reads all of it again.
+            None => ArchiveAnswer::Unproven(
+                "a range of it failed and was read again, and it took more than an hour to \
+                 compare the file with what was archived"
+                    .to_owned(),
+            ),
+        })
+    }
+
+    /// Whether something was read again of `file` that it does not hold now, or may
+    /// not hold: the answer then. Reads the file once from its start, if there is
+    /// anything to compare.
+    async fn not_as_read(&self, file: &Asked) -> Result<Option<ArchiveAnswer>, NoAnswer> {
+        if let Some((from, to)) = file.again.unknown() {
+            return Ok(Some(ArchiveAnswer::Unproven(format!(
+                "nothing shows that bytes {from} to {to} of it are archived as they are now, for \
+                 their row in the ledger has no digest to compare the file with. No release \
+                 before v0.12.0 recorded one, and none before v0.13.0 for a range that it read \
+                 again after a failure"
+            ))));
+        }
+        if let Some(end) = file.again.two_reads() {
+            return Ok(Some(ArchiveAnswer::Unproven(format!(
+                "two batches that archived a part of it end at byte {end}, and read different \
+                 bytes up to there. It can hold those of one of them only"
+            ))));
+        }
+        let ends = file.again.to_compare();
+        if ends.is_empty() {
+            return Ok(None);
+        }
+        let ArchiveQuestion { path, inode, .. } = file.question.clone();
+        let unreadable = |e: std::io::Error| unreadable(&e);
+        let opened = blocking(move || EveryEnd::open(&path, inode, ends)).await?;
+        let mut opened = opened.map_err(unreadable)?;
+        loop {
+            let (now, held) = blocking(move || {
+                let held = opened.go_on(COMPARED_AT_ONCE);
+                (opened, held)
+            })
+            .await?;
+            opened = now;
+            match held.map_err(unreadable)? {
+                EndsHeld::NotYet => {}
+                EndsHeld::All => return Ok(None),
+                EndsHeld::OtherBelow(end) => {
+                    return Ok(Some(ArchiveAnswer::OtherBytes(format!(
+                        "its first {end} bytes are not the ones that were archived. A range of it \
+                         failed and was read again, and the file had other bytes at that time"
+                    ))))
+                }
+            }
+        }
     }
 
     /// Ask for the batches archived under the file's own path, the newest
@@ -712,7 +874,7 @@ impl Round {
     /// for all the files. That notes only under which names to look. The rows
     /// are then read by those, a page at a time, and asked for as they come: a
     /// file can have had more batches than fit in memory. What is not found was
-    /// pruned (`engine.ledger_retention_days`) and cannot be asked for.
+    /// pruned (`engine.ledger_retention_days`) or never written, and keeps the file.
     ///
     /// A part that is still open then can have been read by a batch that was
     /// retired ([`Waiting`]). If the file or an original of it has such batches,
@@ -1299,7 +1461,7 @@ impl Search {
             return Err(NoAnswer::File(format!(
                 "more than {MOST_RETIRED} batches that were retired read a part of it that no \
                  committed batch was found for, which are too many to look at. It stays until \
-                 `engine.ledger_retention_days` prunes them from the ledger, or you remove it"
+                 you remove it"
             )));
         }
         let open = self.file.open.clone();
@@ -2079,6 +2241,7 @@ mod tests {
             path: path.into(),
             inode: 7,
             end_byte,
+            read_apart: 0,
         }
     }
 
@@ -2183,18 +2346,291 @@ mod tests {
         assert!(names(&found, "a-00000.log"), "{found:?}");
     }
 
-    /// Rows that were pruned cannot be asked for: the ones left decide. With
-    /// none of the file at all nothing is known of it.
+    /// What a row recorded of the bytes below its end.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Read {
+        /// The bytes that the file has.
+        Same,
+        /// Other ones, between two pages that are the same.
+        Other,
+        /// No digest.
+        Unknown,
+        /// Not even a page, as the releases before v0.7.0 left it.
+        Nothing,
+    }
+
+    /// Three batches of a file, one after the other. The first can be of a range
+    /// that failed and was read again below the position, or the engine knows that
+    /// one was read apart from the cursor.
     #[tokio::test]
-    async fn the_rows_that_are_left_decide() {
+    async fn a_file_is_held_to_what_was_read_of_it_again() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").display().to_string();
+        let text: Vec<u8> = (0..30_000u32).map(|n| (n % 251) as u8).collect();
+        let mut other = text.clone();
+        other[5_000] ^= 1;
+        std::fs::write(&path, &text).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let bucket = Arc::new(Bucket::default());
+        let (same, unknown) = (Read::Same, Read::Unknown);
+        let others = "its first 10000 bytes are not the ones that were archived";
+        let none = "nothing shows that bytes 0 to 10000 of it are archived";
+        for (reads, is_again, read_apart, why) in [
+            ([same; 3], false, false, None),
+            ([same; 3], true, false, None),
+            ([same; 3], false, true, None),
+            ([Read::Other, same, same], true, false, Some(others)),
+            ([Read::Other, same, same], false, true, Some(others)),
+            ([unknown, same, same], true, false, Some(none)),
+            ([unknown, same, same], false, true, Some(none)),
+            // As a release before v0.13.0 left it.
+            ([unknown, same, same], false, false, Some(none)),
+            ([unknown; 3], true, false, Some(none)),
+            // Nothing was known of its first bytes from the start.
+            ([unknown; 3], false, false, None),
+            ([unknown, unknown, same], false, false, Some(none)),
+            // Older than what the file was read as from byte 0 later: that batch of
+            // it failed, and was retired.
+            ([Read::Nothing, same, same], false, false, Some(none)),
+            ([Read::Nothing; 3], false, false, None),
+            ([Read::Nothing, same, same], true, false, Some(none)),
+        ] {
+            let at = format!("{reads:?}, below the position: {is_again}, apart: {read_apart}");
+            let store = ledger().await;
+            for (n, read) in (0..).zip(reads) {
+                let mut batch = batch_of(&path, Some(inode), n, (0, 0), Some(&text));
+                batch.range = (u64::from(n) * 10_000, u64::from(n) * 10_000 + 10_000);
+                match read {
+                    Read::Same => {}
+                    Read::Other => batch.text = &other,
+                    Read::Unknown => batch.records = Records::Pages,
+                    Read::Nothing => batch.records = Records::Nothing,
+                }
+                let mut row = row_of(&batch);
+                if n == 0 && is_again {
+                    row.resume = Some(row.progress_end.clone());
+                }
+                store.save_batch_state(&row).await.unwrap();
+                go_on_to(&*store, &bucket, row.batch_id, batch.state).await;
+            }
+            let question = ArchiveQuestion {
+                path: path.clone(),
+                inode,
+                end_byte: 30_000,
+                read_apart: u32::from(read_apart),
+            };
+            let (found, _) = answer(&store, &bucket, question).await;
+            match (&found, why) {
+                (ArchiveAnswer::There, None) => {}
+                (ArchiveAnswer::OtherBytes(what), Some(why)) if why == others => {
+                    assert!(what.contains(why), "{at}: {what}");
+                }
+                (ArchiveAnswer::Unproven(what), Some(why)) if what.contains(why) => {}
+                _ => panic!("{at}: {found:?}"),
+            }
+        }
+    }
+
+    /// A range was read again when the file had other bytes, and the file still has
+    /// them when it is compared. The first ones can be put back before the delete, and
+    /// then it has all of what the digest of the row at its end is of. So that is
+    /// compared as well, also if this row is older than a longer one or goes beyond the
+    /// end that was asked for.
+    #[tokio::test]
+    async fn a_file_is_held_to_what_the_row_at_its_end_read_too() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").display().to_string();
+        let text: Vec<u8> = (0..30_000u32).map(|n| (n % 251) as u8).collect();
+        let mut other = text.clone();
+        other[5_000] ^= 1;
+        std::fs::write(&path, &other).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let bucket = Arc::new(Bucket::default());
+        for (last, end_byte, is_there) in [
+            (&text, 30_000, false),
+            (&text, 25_000, false),
+            (&other, 30_000, true),
+            (&other, 25_000, true),
+        ] {
+            let store = ledger().await;
+            // What the file held before all this, archived as one batch.
+            let rows = [
+                ((0, 30_000), &text, false),
+                ((20_000, 30_000), last, false),
+                ((0, 10_000), &other, true),
+            ];
+            for (n, (range, read, is_again)) in (0..).zip(rows) {
+                let batch = batch_of(&path, Some(inode), n, range, Some(read));
+                let mut row = row_of(&batch);
+                if is_again {
+                    row.resume = Some(row.progress_end.clone());
+                }
+                store.save_batch_state(&row).await.unwrap();
+                go_on_to(&*store, &bucket, row.batch_id, batch.state).await;
+            }
+            let question = ArchiveQuestion {
+                path: path.clone(),
+                inode,
+                end_byte,
+                read_apart: 0,
+            };
+            let (found, _) = answer(&store, &bucket, question).await;
+            let others = "its first 30000 bytes are not the ones that were archived";
+            if is_there {
+                assert_eq!(found, ArchiveAnswer::There, "to {end_byte}");
+            } else {
+                let is_named =
+                    matches!(&found, ArchiveAnswer::OtherBytes(what) if what.contains(others));
+                assert!(is_named, "to {end_byte}: {found:?}");
+            }
+        }
+    }
+
+    /// A range was read again, and a newer batch that ends at the same byte archived the
+    /// upper part of it. If the two read different bytes, the file is kept whichever of
+    /// them it holds.
+    #[tokio::test]
+    async fn a_file_that_two_batches_read_differently_up_to_one_byte_is_kept() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").display().to_string();
+        let text: Vec<u8> = (0..30_000u32).map(|n| (n % 251) as u8).collect();
+        let mut other = text.clone();
+        other[5_000] ^= 1;
+        let bucket = Arc::new(Bucket::default());
+        for (now, newer, is_again, end, why) in [
+            (&text, &text, false, 20_000, "end at byte 20000"),
+            (&other, &text, false, 20_000, "end at byte 20000"),
+            (&text, &text, true, 20_000, "end at byte 20000"),
+            (&other, &text, true, 20_000, "end at byte 20000"),
+            (
+                &text,
+                &other,
+                false,
+                20_000,
+                "its first 20000 bytes are not",
+            ),
+            (&other, &other, false, 20_000, ""),
+            (&other, &other, true, 20_000, ""),
+            // And if the file goes on above the two.
+            (&text, &text, true, 30_000, "end at byte 20000"),
+            (&other, &text, true, 30_000, "end at byte 20000"),
+            (&other, &other, true, 30_000, ""),
+        ] {
+            let at = format!(
+                "it holds the first bytes: {}, the newer batch read them: {}, again: {is_again}, \
+                 to {end}",
+                now == &text,
+                newer == &text
+            );
+            std::fs::write(&path, &now[..end as usize]).unwrap();
+            let inode = std::fs::metadata(&path).unwrap().ino();
+            let store = ledger().await;
+            let rows = [
+                ((0, 20_000), &other, true),
+                ((10_000, 20_000), newer, is_again),
+                ((20_000, 30_000), now, false),
+            ];
+            let rows = rows.into_iter().filter(|((_, to), ..)| *to <= end);
+            for (n, (range, read, is_again)) in (0..).zip(rows) {
+                let batch = batch_of(&path, Some(inode), n, range, Some(read));
+                let mut row = row_of(&batch);
+                if is_again {
+                    row.resume = Some(row.progress_end.clone());
+                }
+                store.save_batch_state(&row).await.unwrap();
+                go_on_to(&*store, &bucket, row.batch_id, batch.state).await;
+            }
+            let question = ArchiveQuestion {
+                path: path.clone(),
+                inode,
+                end_byte: end,
+                read_apart: 0,
+            };
+            let (found, _) = answer(&store, &bucket, question).await;
+            match &found {
+                ArchiveAnswer::There => assert_eq!(why, "", "{at}"),
+                ArchiveAnswer::Unproven(what) | ArchiveAnswer::OtherBytes(what) => {
+                    assert!(!why.is_empty() && what.contains(why), "{at}: {what}");
+                }
+                _ => panic!("{at}: {found:?}"),
+            }
+        }
+    }
+
+    /// A batch that failed, and a committed one of the same range after it: it
+    /// holds the range only if it read the same bytes.
+    #[tokio::test]
+    async fn a_later_batch_with_other_bytes_does_not_hold_a_range_that_failed() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").display().to_string();
+        let text: Vec<u8> = (0..10_000u32).map(|n| (n % 251) as u8).collect();
+        let mut other = text.clone();
+        other[5_000] ^= 1;
+        std::fs::write(&path, &text).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let bucket = Arc::new(Bucket::default());
+        for (read, records, is_held) in [
+            (&text, Records::Digest, false),
+            (&other, Records::Digest, true),
+            // Nobody can tell, and it counts as before.
+            (&other, Records::Pages, false),
+        ] {
+            let store = ledger().await;
+            let mut failed = batch_of(&path, Some(inode), 0, (0, 10_000), Some(&text));
+            failed.state = BatchState::Failed;
+            commit_row(&*store, &bucket, failed).await;
+            let mut later = batch_of(&path, Some(inode), 1, (0, 10_000), Some(read));
+            later.records = records;
+            commit_row(&*store, &bucket, later).await;
+            let question = ArchiveQuestion {
+                path: path.clone(),
+                inode,
+                end_byte: 10_000,
+                read_apart: 0,
+            };
+            let (found, _) = said(&store, &bucket, question).await;
+            assert_eq!(found.held.is_some(), is_held, "{:?}", found.held);
+            let there = found.answer == ArchiveAnswer::There;
+            assert_eq!(there, !is_held, "{:?}", found.answer);
+        }
+    }
+
+    /// A part of the file has no committed row, because that was pruned or never
+    /// written: nothing shows that it is archived. With no row of the file at all
+    /// nothing is known of it, and it is asked again.
+    #[tokio::test]
+    async fn a_file_with_a_part_that_has_no_row_is_not_archived() {
+        for left_out in 0..5 {
+            let (store, bucket) = (ledger().await, Bucket::default());
+            for n in (0..4).filter(|n| *n != left_out) {
+                let start = u64::from(n) * 10;
+                commit(&*store, &bucket, "/a", Some(7), n, (start, start + 10)).await;
+            }
+            let found = answer(&store, &Arc::new(bucket), file("/a", 40)).await;
+            let from = u64::from(left_out) * 10;
+            let expected = match left_out {
+                4 => (ArchiveAnswer::There, 8),
+                _ => (
+                    ArchiveAnswer::NoRow {
+                        from,
+                        to: from + 10,
+                    },
+                    6,
+                ),
+            };
+            assert_eq!(found, expected, "without row {left_out}");
+        }
         let (store, bucket) = (ledger().await, Bucket::default());
         commit(&*store, &bucket, "/a", Some(7), 5, (20, 30)).await;
         // A row from before the inode was recorded can be of this file.
         commit(&*store, &bucket, "/a", None, 4, (10, 20)).await;
         let bucket = Arc::new(bucket);
-        let (found, requests) = said(&store, &bucket, file("/a", 30)).await;
-        assert_eq!((found.answer, requests), (ArchiveAnswer::There, 4));
-        assert_eq!(found.not_asked, Some((0, 10)), "and it is said");
+        let found = answer(&store, &bucket, file("/a", 30)).await;
+        assert_eq!(found, (ArchiveAnswer::NoRow { from: 0, to: 10 }, 4));
         let found = answer(&store, &bucket, file("/other", 30)).await;
         assert_eq!(found, (ArchiveAnswer::Unknown, 0));
     }
@@ -2243,6 +2679,7 @@ mod tests {
                 path,
                 inode,
                 end_byte: 20,
+                read_apart: 0,
             });
         }
         bucket.silent_on = Some("s3://b/log-");
@@ -2277,6 +2714,7 @@ mod tests {
             path,
             inode,
             end_byte: 10,
+            read_apart: 0,
         };
         let file = Asked::new(question, &Unfinished::default());
         let mut searches = [Search::of(file, Arc::default())];
@@ -2295,11 +2733,10 @@ mod tests {
         assert_eq!((&*name.path, &name.newest, oldest), ("/log", at, Some(at)));
     }
 
-    /// The round goes on, but a file can be deleted on the answer it has. So it
-    /// is said before that what was not asked for, and why another file has no
-    /// answer is there to be told.
+    /// Every file that is kept is named at DEBUG, with why, and one of each kind is
+    /// there to be told.
     #[tokio::test]
-    async fn a_part_that_was_not_asked_for_is_said_before_the_round_is_over() {
+    async fn every_file_that_is_kept_is_named() {
         #[derive(Clone, Default)]
         struct Lines(Arc<Mutex<Vec<u8>>>);
         impl std::io::Write for Lines {
@@ -2334,13 +2771,9 @@ mod tests {
             answer,
             began: Instant::now(),
             why: None,
-            not_asked: None,
             held: None,
         };
-        let there = Answered {
-            not_asked: Some((0, 10)),
-            ..answered("/a", ArchiveAnswer::There)
-        };
+        let no_row = |path| answered(path, ArchiveAnswer::NoRow { from: 0, to: 10 });
         let unknown = Answered {
             why: Some(NoAnswer::Store("http 503".into())),
             ..answered("/b", ArchiveAnswer::Unknown)
@@ -2349,7 +2782,7 @@ mod tests {
             held: Some(format!("bytes 0 to 10 of {path}")),
             ..answered(path, ArchiveAnswer::Unknown)
         };
-        for answer in [there, unknown, held("/c"), held("/d")] {
+        for answer in [no_row("/a"), unknown, held("/c"), held("/d"), no_row("/e")] {
             assert!(sender.send(answer).is_ok());
         }
         let mut files = FileSource::new(Vec::new(), TelemetryFormat::Raw, true);
@@ -2359,10 +2792,11 @@ mod tests {
         assert!(!over, "it goes on");
         let said = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
         for line in [
-            "not asked for a part of /a, the first of it bytes 0 to 10",
+            "/a is not deleted: the ledger has no committed batch of bytes 0 to 10",
             "/b is not deleted: /b: http 503",
             "/c is not deleted: no committed batch holds bytes 0 to 10 of /c",
             "/d is not deleted: no committed batch holds bytes 0 to 10 of /d",
+            "/e is not deleted: the ledger has no committed batch of bytes 0 to 10",
         ] {
             assert!(said.contains(line), "{line}: {said}");
         }
@@ -2371,6 +2805,8 @@ mod tests {
             kept.unknown.next_line(false),
             Some((1, "/b: http 503".into()))
         );
+        let first = "bytes 0 to 10 of /a".to_owned();
+        assert_eq!(kept.no_row.next_line(false), Some((2, first)));
         let first = "bytes 0 to 10 of /c".to_owned();
         assert_eq!(kept.range_open.next_line(false), Some((2, first)));
     }
@@ -2404,13 +2840,19 @@ mod tests {
         /// Path, inode, range and whether it held the file's bytes (or recorded
         /// none). Inode 0 is the file's own.
         type Row = (&'static str, u64, (u64, u64), Option<bool>);
+        /// For the first part that has no row, or whose row has no digest.
+        enum Kept {
+            NoRow(u64, u64),
+            NoDigest(u64, u64),
+        }
         struct Case {
             what: &'static str,
             /// The oldest first.
             rows: &'static [Row],
             /// The rows that are asked for.
             asked: &'static [usize],
-            not_asked: Option<(u64, u64)>,
+            /// Why the file is kept all the same.
+            kept: Option<Kept>,
         }
         const OURS: Option<bool> = Some(true);
         const OTHER: Option<bool> = Some(false);
@@ -2419,31 +2861,31 @@ mod tests {
                 what: "renamed",
                 rows: &[("/log", 0, (0, 100), OURS), ("/log", 0, (100, 200), OURS)],
                 asked: &[0, 1],
-                not_asked: None,
+                kept: None,
             },
             Case {
                 what: "renamed twice",
                 rows: &[("/log", 0, (0, 100), OURS), ("/log.1", 0, (100, 200), OURS)],
                 asked: &[0, 1],
-                not_asked: None,
+                kept: None,
             },
             Case {
                 what: "renamed, and a file on another filesystem has its inode number",
                 rows: &[("/log", 0, (0, 200), OURS), ("/mnt/x", 0, (0, 300), OTHER)],
                 asked: &[0],
-                not_asked: None,
+                kept: None,
             },
             Case {
                 what: "renamed, its first row of a release that recorded no page",
                 rows: &[("/log", 0, (0, 100), None), ("/log", 0, (100, 200), OURS)],
                 asked: &[0, 1],
-                not_asked: None,
+                kept: Some(Kept::NoDigest(0, 100)),
             },
             Case {
                 what: "rows of its inode that nothing shows to be of it",
                 rows: &[("/log", 0, (0, 200), None)],
                 asked: &[],
-                not_asked: Some((0, 200)),
+                kept: Some(Kept::NoRow(0, 200)),
             },
             Case {
                 what: "a copy, whose original has gone on with other lines",
@@ -2454,19 +2896,19 @@ mod tests {
                     ("/log", 1, (100, 200), OTHER),
                 ],
                 asked: &[0, 1],
-                not_asked: None,
+                kept: None,
             },
             Case {
                 what: "a copy of a renamed file",
                 rows: &[("/old", 1, (0, 100), OURS), ("/log", 1, (100, 200), OURS)],
                 asked: &[0, 1],
-                not_asked: None,
+                kept: None,
             },
             Case {
                 what: "a copy of a copy",
                 rows: &[("/log", 1, (0, 100), OURS), ("/log.1", 2, (100, 200), OURS)],
                 asked: &[0, 1],
-                not_asked: None,
+                kept: None,
             },
             Case {
                 what: "a copy of a copy that has two rows",
@@ -2476,25 +2918,25 @@ mod tests {
                     ("/log.1", 2, (150, 200), OURS),
                 ],
                 asked: &[0, 1, 2],
-                not_asked: None,
+                kept: None,
             },
             Case {
                 what: "a copy that was renamed after it was read on",
                 rows: &[("/log", 1, (0, 100), OURS), ("/log.1", 0, (100, 200), OURS)],
                 asked: &[0, 1],
-                not_asked: None,
+                kept: None,
             },
             Case {
                 what: "a copy, whose original's first row was pruned",
                 rows: &[("/log", 1, (100, 200), OURS)],
                 asked: &[0],
-                not_asked: Some((0, 100)),
+                kept: Some(Kept::NoRow(0, 100)),
             },
             Case {
                 what: "another file with rows of the same length",
                 rows: &[("/log", 1, (0, 200), OTHER)],
                 asked: &[],
-                not_asked: Some((0, 200)),
+                kept: Some(Kept::NoRow(0, 200)),
             },
         ];
         let text: Vec<u8> = (0..300u32).map(|n| b'a' + (n % 23) as u8).collect();
@@ -2520,13 +2962,22 @@ mod tests {
                 path,
                 inode: own,
                 end_byte: 300,
+                read_apart: 0,
             };
             let bucket = Arc::new(bucket);
             let (found, requests) = said(&store, &bucket, question.clone()).await;
-            let expected = (case.not_asked, 2 * (case.asked.len() + 1));
-            assert_eq!(found.answer, ArchiveAnswer::There, "{what}");
-            if (found.not_asked, requests) != expected {
-                wrong.push(format!("{what}: {:?}, {requests}", found.not_asked));
+            let is_expected = match (&found.answer, &case.kept) {
+                (ArchiveAnswer::There, None) => true,
+                (ArchiveAnswer::NoRow { from, to }, Some(Kept::NoRow(of, end))) => {
+                    (from, to) == (of, end)
+                }
+                (ArchiveAnswer::Unproven(why), Some(Kept::NoDigest(from, to))) => {
+                    why.contains(&format!("bytes {from} to {to} of it"))
+                }
+                _ => false,
+            };
+            if !is_expected || requests != 2 * (case.asked.len() + 1) {
+                wrong.push(format!("{what}: {:?}, {requests}", found.answer));
                 continue;
             }
             for (n, object) in objects.iter().enumerate() {
@@ -2817,11 +3268,23 @@ mod tests {
                 path: path.clone(),
                 inode: own,
                 end_byte: 300,
+                read_apart: 0,
             };
             let (found, _) = said(&store, &Arc::new(bucket), question).await;
             let Some((from, to)) = held else {
                 assert_eq!(found.held, None, "{what}");
-                assert_eq!(found.answer, ArchiveAnswer::There, "{what}");
+                // What no batch read can have no row.
+                let mut open = vec![(0, 300)];
+                for (_, _, (from, to), bytes, state) in *rows {
+                    if (*bytes, *state) == (OURS, SourceCommitted) {
+                        take_out(&mut open, *from, *to);
+                    }
+                }
+                let expected = match open[..] {
+                    [] => ArchiveAnswer::There,
+                    [(from, to), ..] => ArchiveAnswer::NoRow { from, to },
+                };
+                assert_eq!(found.answer, expected, "{what}");
                 continue;
             };
             assert_eq!(found.answer, ArchiveAnswer::Unknown, "{what}");
@@ -2871,6 +3334,7 @@ mod tests {
                 path,
                 inode,
                 end_byte: 20,
+                read_apart: 0,
             });
         }
         let answers = round(&store, &Arc::new(bucket), questions).await;
@@ -2949,6 +3413,7 @@ mod tests {
                 path,
                 inode,
                 end_byte: 20,
+                read_apart: 0,
             });
         }
         bucket.takes = Duration::from_millis(20);
@@ -2969,9 +3434,7 @@ mod tests {
             let (started, count) = (Instant::now(), rounds.len());
             for questions in rounds {
                 let answers = round(&store, &bucket, questions).await;
-                assert!(answers
-                    .iter()
-                    .all(|a| a.answer == ArchiveAnswer::There && a.not_asked.is_none()));
+                assert!(answers.iter().all(|a| a.answer == ArchiveAnswer::There));
             }
             println!(
                 "{what}: {} requests in {count} round(s), {:?}",

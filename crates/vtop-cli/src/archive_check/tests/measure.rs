@@ -81,6 +81,7 @@ async fn measure_a_long_history() {
         path,
         inode,
         end_byte: text.len() as u64,
+        read_apart: 0,
     };
     drop(text);
     let what = format!("{rows} batches of one file, renamed: {is_renamed}");
@@ -109,6 +110,7 @@ async fn measure_many_files_at_the_limits() {
             path,
             inode,
             end_byte,
+            read_apart: 0,
         });
     }
     let url = format!("sqlite://{}/ledger.db?mode=rwc", dir.path().display());
