@@ -4,8 +4,9 @@
 # columns it does not know.
 #
 # Only N-1 may share a ledger with this build (#743). What N-1 meets from
-# here: the nullable `sealed_at` column, rows that carry it, and prune
-# digests whose rows carry it. Each must leave N-1 working: it archives,
+# here: the nullable `sealed_at` column, rows that carry it, prune digests
+# whose rows carry it, and rows and digests whose marker says when the file was
+# made (`born`, from v0.13.0). Each must leave N-1 working: it archives,
 # reports status, audits coverage over the digests, and writes NULL into the
 # column, and this build then carries on over what N-1 wrote.
 #
@@ -51,6 +52,12 @@ log() { echo "[ledger-compat/$OLD_LABEL] $*"; }
 knows_sealed_at() {
   local v="${1#v}"
   [[ "$(printf '%s\n%s\n' "0.10.0" "${v%%-*}" | sort -V | head -n 1)" == "0.10.0" ]]
+}
+# Whether the filesystem says when a file was made (0 or - when it does not).
+says_birth_times() {
+  local at
+  at="$(stat -c %W "$1" 2> /dev/null || stat -f %B "$1")"
+  [[ "$at" =~ ^[1-9][0-9]*$ ]]
 }
 fail() { echo "[ledger-compat/$OLD_LABEL] FAIL: $*" >&2; exit 1; }
 
@@ -122,6 +129,12 @@ exercise() {
     || fail "$p: prune-ledger wrote no digest; see $WORKDIR/logs/$p-new-prune.log"
   grep -q '"sealed_at"' "$dir"/digests/* \
     || fail "$p: the digest rows carry no sealed_at, so the old reader is not tested on it"
+  if says_birth_times "$dir/input.log"; then
+    grep -q '"born"' "$dir"/digests/* \
+      || fail "$p: the digest rows do not say when the file was made, so the old reader is not tested on it"
+  else
+    log "$p: the filesystem of $dir gives no birth times; rows with one are not tested here"
+  fi
 
   # An incomplete row of this build's, for the old release's recovery.
   append "$dir" "$p third"

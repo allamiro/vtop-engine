@@ -1,6 +1,7 @@
 //! The audit that reads a row at a time (#736), against the one that held
 //! every row (`reference.rs`), and against a ledger that changes under it.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -14,10 +15,10 @@ use super::reference::Printed;
 use super::*;
 
 /// A fixed sequence of numbers: the same ledgers in every run.
-struct Numbers(u64);
+pub(super) struct Numbers(pub(super) u64);
 
 impl Numbers {
-    fn below(&mut self, limit: u64) -> u64 {
+    pub(super) fn below(&mut self, limit: u64) -> u64 {
         // The generator of Knuth's MMIX; the high bits are the good ones.
         self.0 = self
             .0
@@ -26,11 +27,11 @@ impl Numbers {
         (self.0 >> 33) % limit
     }
 
-    fn one_in(&mut self, n: u64) -> bool {
+    pub(super) fn one_in(&mut self, n: u64) -> bool {
         self.below(n) == 0
     }
 
-    fn pick<T: Clone>(&mut self, from: &[T]) -> T {
+    pub(super) fn pick<T: Clone>(&mut self, from: &[T]) -> T {
         from[self.below(from.len() as u64) as usize].clone()
     }
 }
@@ -88,6 +89,7 @@ fn file_marker(
             received_time_end: None,
             file_size: (!numbers.one_in(4)).then_some(size),
             content_fingerprint,
+            born: None,
         }
     } else {
         ProgressMarker::File {
@@ -101,6 +103,7 @@ fn file_marker(
             tail_fingerprint,
             ctime: None,
             prefix_digest: None,
+            born: None,
         }
     }
 }
@@ -162,12 +165,12 @@ fn markers(numbers: &mut Numbers) -> (ProgressMarker, ProgressMarker) {
 }
 
 /// A ledger in the order the store lists it, and the rows of its digests.
-struct Generated {
-    ledger: Vec<BatchRecord>,
-    digested: Vec<BatchRecord>,
+pub(super) struct Generated {
+    pub(super) ledger: Vec<BatchRecord>,
+    pub(super) digested: Vec<BatchRecord>,
 }
 
-fn generate(seed: u64) -> Generated {
+pub(super) fn generate(seed: u64) -> Generated {
     let mut numbers = Numbers(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     // Some ledgers have rows created together, some a time nobody can read.
     let instants = numbers.pick(&[4, 1_000_000]);
@@ -254,17 +257,94 @@ fn json<T: Serialize + ?Sized>(value: &T) -> String {
     serde_json::to_string(value).unwrap()
 }
 
+/// The files of a ledger that the audit judges otherwise than v0.12.5 did, by
+/// their unit at generation 0. A range of them was handed back, and
+///
+/// - more than one row begins at byte 0, or one does that is not the first, so
+///   the rows can be of two files (`same_file_tests` has these), or
+/// - there is more than one generation: a failed range of an earlier one is a
+///   hole now where it was pending, and one that nothing reads again is a hole
+///   where nothing of its generation was archived and it was not listed.
+fn judged_otherwise(rows: &[BatchRecord]) -> HashSet<Unit> {
+    type Created = Option<chrono::DateTime<chrono::FixedOffset>>;
+    let created = |row: &BatchRecord| chrono::DateTime::parse_from_rfc3339(&row.created_at).ok();
+    #[derive(Default)]
+    struct File<'a> {
+        handed_back: bool,
+        from_the_start: usize,
+        /// The first row above byte 0, and the last one at byte 0.
+        above: Option<Created>,
+        at_0: Option<Created>,
+        read_to: u64,
+        pages: HashMap<u64, &'a str>,
+        has_another: bool,
+    }
+    let mut seen = HashSet::new();
+    let mut rows: Vec<&BatchRecord> = rows.iter().collect();
+    rows.retain(|row| seen.insert(&row.batch_id));
+    // As the audit orders them.
+    rows.sort_by_cached_key(|row| created(row));
+    let mut files: HashMap<Unit, File> = HashMap::new();
+    for row in rows {
+        for (unit, start, end) in unit_ranges(row) {
+            if !unit.contiguous() || start >= end {
+                continue;
+            }
+            let (size, page) = observed(row, &unit);
+            let file = files.entry(unit).or_default();
+            file.handed_back |= handed_back(row.state);
+            file.from_the_start += usize::from(start == 0);
+            if start == 0 {
+                file.at_0 = Some(created(row));
+            } else {
+                file.above.get_or_insert(created(row));
+            }
+            file.has_another |= size.is_some_and(|size| size > 0 && size < file.read_to);
+            file.read_to = file.read_to.max(end);
+            if let Some(page) = page {
+                let known = file.pages.insert(page.len, &page.sha256);
+                file.has_another |= known.is_some_and(|known| known != page.sha256);
+            }
+        }
+    }
+    files.retain(|_, file| {
+        let after_others = file.above.is_some() && file.at_0 >= file.above;
+        file.handed_back && (file.from_the_start > 1 || after_others || file.has_another)
+    });
+    files.into_keys().collect()
+}
+
+/// `units` without those of `files`, and without what v0.12.5 did not look for: the
+/// ranges that no row is of, and the bytes below the first row (`same_file_tests` has
+/// these). What is said besides is compared.
+fn but(files: &HashSet<Unit>, mut units: Vec<UnitReport>) -> Vec<UnitReport> {
+    units.retain(|report| !files.contains(&report.unit.clone().at_generation(0)));
+    for report in &mut units {
+        report.undecided.retain(|hole| !is_without_a_row(hole));
+        report.not_judged_below = None;
+    }
+    units
+}
+
+fn is_without_a_row(hole: &Hole) -> bool {
+    hole.reason == Some(HoleReason::NoRow)
+}
+
 /// The verdict and the unreferenced objects of 4,000 generated ledgers, from
-/// the rows one at a time and from the functions that held them all.
+/// the rows one at a time and from the functions that held them all. The files
+/// of [`judged_otherwise`] are left out on both sides, and what [`but`] says.
 #[test]
 fn the_audit_is_the_same_function_as_before() {
     // How often each shape was in a ledger: a generator that stopped making
     // one would leave this test passing without it.
     let mut shapes: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut without_a_row = 0;
     for seed in 0..4_000 {
         let Generated { ledger, digested } = generate(seed);
         let all: Vec<BatchRecord> = ledger.iter().chain(&digested).cloned().collect();
         let expected = reference::audit(all.clone());
+        let otherwise = judged_otherwise(&all);
+        let expected = but(&otherwise, expected);
 
         let mut numbers = Numbers(seed);
         let options = OrphanOptions {
@@ -277,6 +357,9 @@ fn the_audit_is_the_same_function_as_before() {
         }
         assert_eq!(scan.ledger_rows(), ledger.len());
         let (units, unreferenced, committed) = scan.finish(&digested, &options);
+        let mut holes = units.iter().flat_map(|report| &report.undecided);
+        without_a_row += usize::from(holes.any(is_without_a_row));
+        let units = but(&otherwise, units);
         assert_eq!(json(&units), json(&expected), "ledger {seed}, by row");
         assert_eq!(
             committed.len(),
@@ -286,7 +369,7 @@ fn the_audit_is_the_same_function_as_before() {
                 .count()
         );
         assert_eq!(
-            json(&audit(all.clone())),
+            json(&but(&otherwise, audit(all.clone()))),
             json(&expected),
             "ledger {seed}, from a list"
         );
@@ -336,6 +419,8 @@ fn the_audit_is_the_same_function_as_before() {
             objects != json(&OrphanReport::default()),
         );
     }
+    println!("{without_a_row} ledgers with a range that no row is of");
+    assert!(without_a_row > 0);
     for (shape, ledgers) in shapes {
         assert!(ledgers >= 100, "{shape}: in {ledgers} of 4,000 ledgers");
     }
@@ -355,10 +440,11 @@ fn the_report_is_printed_as_before() {
             ledger_rows: ledger.len(),
             digest_rows: digested.len(),
             digest_files: 1,
-            units: audit(all.clone()),
+            units: but(&judged_otherwise(&all), audit(all.clone())),
             storage: numbers.pick(&[None, Some(Vec::new()), Some(vec![finding.clone(), finding])]),
             storage_incomplete: None,
             orphans: orphans(&all, &OrphanOptions::default()),
+            allow_undecided: false,
         };
         longest = longest.max(report.units.len());
         assert_eq!(report.lines(), Printed(&report).lines(), "ledger {seed}");
@@ -395,6 +481,7 @@ fn window(id: &str, start: u64, minute: u32) -> BatchRecord {
         tail_fingerprint: None,
         ctime: None,
         prefix_digest: None,
+        born: None,
     };
     let created_at = format!("2026-01-01T00:{minute:02}:00.000000000+00:00");
     BatchRecord {
@@ -550,7 +637,7 @@ async fn a_prune_during_the_audit_does_not_change_the_verdict() {
         .await
         .unwrap();
     assert_eq!(store.list_batches().await.unwrap().len(), 2, "pruned");
-    let (during, _) = judge(scan, &files.digests(), &options).unwrap();
+    let (during, _) = judge(scan, Digests::read(&files.digests()).unwrap(), &options);
     assert_eq!(clean(&during), (3, 4, 2), "each row counted once");
     assert_eq!(json(&during.units), json(&before.units));
 
@@ -565,7 +652,7 @@ async fn a_prune_during_the_audit_does_not_change_the_verdict() {
         .await
         .unwrap();
     files.prune(&store).await;
-    let (between, _) = judge(scan, &files.digests(), &options).unwrap();
+    let (between, _) = judge(scan, Digests::read(&files.digests()).unwrap(), &options);
     assert_eq!(clean(&between), (3, 4, 2), "each row counted once");
     assert_eq!(json(&between.units), json(&before.units));
 }

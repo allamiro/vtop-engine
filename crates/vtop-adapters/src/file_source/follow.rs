@@ -787,7 +787,7 @@ impl FileSource {
     }
 
     /// Move `path`'s cursor to the file `opened`, of which nothing is read.
-    fn start_on(&mut self, path: &str, why: Discontinuity, opened: FileIdentity) {
+    pub(super) fn start_on(&mut self, path: &str, why: Discontinuity, opened: FileIdentity) {
         self.note_departed(path);
         self.note_unheld(path, why);
         let cursor = self.cursors.entry(path.to_owned()).or_default();
@@ -1684,6 +1684,7 @@ mod tests {
                     content_fingerprint: ContentFingerprint::of(read),
                     tail_fingerprint: ContentFingerprint::of_tail(read).filter(|_| ends),
                     prefix_digest: None,
+                    born: None,
                 });
                 let beside = fs.recovered.as_ref().unwrap().files.len();
                 let cursor = &fs.cursors["/a.log"];

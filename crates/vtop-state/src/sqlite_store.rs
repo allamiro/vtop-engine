@@ -3971,6 +3971,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             rec.progress_start = rec.progress_end.clone();
             rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");
@@ -4075,6 +4076,7 @@ mod tests {
                     tail_fingerprint: None,
                     ctime: None,
                     prefix_digest: None,
+                    born: None,
                 };
                 rec.progress_start = rec.progress_end.clone();
                 rec.created_at = format!("2020-01-01T{hour:02}:00:00Z");

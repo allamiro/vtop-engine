@@ -478,9 +478,18 @@ several for that inode, treat the range as lost. `vtopctl list-batches` does not
 decide it. `vtopctl --json list-batches --source <path>` has the `range` of each
 batch, with the inode, but only the audit puts the ranges together.
 
-If the ERROR line says `its file was written again`, the audit does not decide. It shows the
-range as archived, and what is archived is what a later read found there. The question is
-what the first read had found, and whether that is missing. With `delete_after_commit`, first
+If the ERROR line says `its file was written again`, the audit does not decide. It lists the
+range as a `hole`, because a later read found other bytes up to the same end, and what is
+archived there is what that read found. It says `hole` also if nothing is missing, with two exceptions.
+One is a file that was put back to what it held at first and was archived then: a later batch with
+the same end and the same digest of all bytes below it holds the range, if it does not begin above
+it. The other is a failed batch that had stored its object before it failed, if the later batch of
+exactly this range has the same one. The line of such a `hole` has the reason:
+`the file was written again after the range was first read, or replaced by one with the same inode
+number`. If it adds `Bytes below the range were changed`, that much is certain, but the range
+itself can have been changed as well. `failed and never re-archived` in its place names a range that no
+later batch of this file covers. The question is what the first read had found, and whether that
+is missing. With `delete_after_commit`, first
 copy the file to a name that no source pattern matches, because the engine can delete it while
 you compare (see below):
 
@@ -503,14 +512,19 @@ you compare (see below):
    content is not in the archive: take it from a copy of the file from before.
 
 The row of the failed batch stays open, and no command closes it. So the ERROR line comes back
-at every start and counts the range again. Once the file is removed, the line gives another
+at every start and counts the range again, and every audit lists the `hole` and fails. Once the file is removed, the line gives another
 reason (`nothing is at its path`); it is the same range if the path, the inode and the bytes
-are the same. Once you have judged it, that line needs nothing more for this range.
+are the same. Once you have judged it, neither needs anything more for this range:
+in a script, compare the holes that `vtopctl audit-coverage --json` lists with those you have judged.
+Such a hole has the `reason` `written_again` or `written_again_below` there, and one that no
+later batch of the file covers has none.
 
-The audit takes a file that was deleted and made again with the same inode number and
-the same first bytes (it compares up to 4,096) for one file, unless the new one was seen
-shorter than what had been read of the old one. If that can have happened, treat the range
-as lost, unless you find its lines in the archive: the rows of the new file can cover it.
+In releases before v0.13.0 the audit takes a file that was deleted and made again with the
+same inode number and the same first bytes (it compares up to 4,096) for one file, unless
+the new one was seen shorter than what had been read of the old one. The rows of the new file
+can cover the range then: treat it as lost, unless you find its lines in the archive. From
+v0.13.0 on the audit lists such a range as a `hole` or as `undecided`
+([next section](#a-range-the-coverage-audit-lists-as-undecided)).
 
 What the audit reports for a range that is lost:
 
@@ -582,6 +596,191 @@ whole-file or syslog spool range named at a start, only if the audit shows it as
 archived, as described above, and, if the line says `its file was written again`, the
 three steps show that nothing is missing.
 Otherwise never: a range is missing from the archive.
+
+## A range the coverage audit lists as undecided
+
+**What it means.** The last line of `vtopctl audit-coverage` is `coverage audit UNDECIDED`, and a
+file or spool has a line like this one:
+
+```text
+part file /var/log/app/app.log (inode 1573012): ...
+     undecided [14000, 28000): failed (b-01…); later rows cover it, but the ledger cannot show that they are of the same file
+```
+
+A batch of the bytes 14,000 to 28,000 failed. Later batches of the same path and inode number
+hold these bytes. But a filesystem gives the inode number of a deleted file to the next one, and
+the two can begin alike. If the file was replaced between the two batches, the bytes of the
+first one are not in the archive. The rows do not say whether it was. No alert is raised: the audit runs
+when you run it. The gauge is `vtop_coverage_audit_undecided_ranges` in its metrics file.
+
+A WARN, `is taken as archived, without proof`, names the same range once: at a start, or in a running
+engine when the re-read of another range of that file stopped for good and the file is not found, or
+cannot be read at that moment, for example because a mount is away. No later start looks for the file
+again. Only if the line goes on with `but its file cannot be opened now`, the row stays open and the
+next start looks again.
+
+Not every close without a proof has this WARN and is listed as undecided for it. In two cases the
+engine closes the row of a failed batch without the mark. Both are of rows that record little, as those
+of older releases:
+
+- The row has no inode number or no first page, and the source is past the range. The log then has an
+  INFO line with `its row does not say of which file`.
+- The row has no digest, but its file is found: the file has the pages that the row and the later
+  batches over the range record. What is between the pages is not compared.
+
+**When it happens.** After an upgrade from v0.12 or earlier, for ranges that failed before it.
+Later on a filesystem that does not say when a file was made (NFS, some FUSE mounts): there it is
+normal for each log that was created while the store was away, and nothing is lost. After an outage
+in which a file was cut to zero and written again (`copytruncate`), also for a range of the new
+content that is archived. And
+anywhere for a file that was replaced, or written over from its start, between the two batches:
+then the range is probably lost.
+
+**What to check.** Look at the lines that the archive has for the range:
+
+1. Find the batches. The one in the brackets is the one that failed. The later ones have the same
+   path, a range that covers it, and the state `source_committed`:
+
+    ```bash
+    vtopctl --json list-batches --config /etc/vtop/config.yaml --source /var/log/app/app.log
+    ```
+
+2. Download the object of the later one (`object_uri`) and look at the times in its lines. Lines
+   that were written well before the row of the failed batch (its `created_at`) were in the file that
+   failed: the range is archived. If all of them are later than that, the file is another one, and
+   the range is lost.
+3. For lines without a time, compare with another copy of the file, or ask what writes it whether
+   and when it deleted the file or made it again.
+
+**After an upgrade from v0.12 or earlier.** The audit can fail once for ranges that failed before
+the upgrade, also when nothing is lost. Nothing the engine does later settles them, so look at each
+of them once. If the file is still there, under its name or the one it was rotated to, this can be
+quicker than its lines:
+
+```bash
+TZ=UTC stat -c '%i %w' /var/log/app/app.log
+```
+
+It prints the inode number and the time the file was made, in UTC as `created_at` is. If the number
+is the one in the audit's line, and the file was made well before the `created_at` of the failed
+batch, the file was not replaced: the range is archived. Well before means by several minutes more
+than `batching.max_batch_age_seconds` (60 by default): a batch collects for that long before its row
+is written. That does not hold if the file was written over in place (`copytruncate`), or if the
+clock of the host was set back in between. With another number, a later time, a time close to
+`created_at`, or a `-` in place of the time, look at the lines as above.
+
+When you have looked at all ranges, go on with `--allow-undecided`, as the next paragraph says: the
+audit passes again.
+
+**What to do.** If the lines are there, nothing is wrong, and the audit cannot be told so for one
+range: it lists the range until the row of the failed batch is pruned and its digest file is
+removed. Run the audit with `--allow-undecided`. It lists such ranges and passes, and still fails for
+a loss. The number in its last line does not show whether there is a new one: a range can go with a
+prune while another one comes. So keep the list of those you have looked at, and compare with it:
+
+```bash
+vtopctl --json audit-coverage --config /etc/vtop/config.yaml --allow-undecided \
+  | jq -c '.units[] | .unit as $of | .undecided[]? | [$of.path, $of.inode, .start, .end, .failed_batches]' \
+  | sort > undecided-now
+comm -13 undecided-looked-at undecided-now
+```
+
+`undecided-looked-at` is the `undecided-now` of the last time, after you looked at its ranges; the first
+time it is an empty file. `comm` prints the ranges that are new, each with its file, its bytes and the
+failed batches.
+
+If the lines are not there, go on as for a lost range:
+[VtopSourceReplayRefused](#vtopsourcereplayrefused).
+
+### A range without a row
+
+The line can also have no failed batch:
+
+```text
+     undecided [5000, 7000): the file was read on above this range, and the ledger has no row of that read for it; a row that covers it is of another read
+```
+
+The path and inode number had other content before: the file was written over in place
+(`copytruncate`), or a new file has the inode number of a deleted one. The engine read the new
+content from its start and later went on above the range. A file is read without a gap, so a row is
+missing.
+
+**If the engine that reads this file is running, let it run, and do not restart it.** It can still
+be reading the range again. Without a row a restart does not try that, and the range is lost. Search
+the engine's log for `The state store has no row of it`: such a line names the range and says to let the
+engine run. Audit again after some minutes. If the file may be removed or rotated away meanwhile, copy
+it first. Go on here once the engine has stopped, or if the line stays and the log does not name
+the range.
+
+These leave a ledger like that:
+
+- A batch failed before its row could be written, because the state store did not take it. Later lines
+  were archived, and the engine was started again. **The bytes are not in the archive.** Before
+  the restart the log has a line with `The state store has no row of it`, and at the stop, if it was
+  not killed, the ERROR line `failed and is not archived, and the state store has no row of it`.
+- A release with a fault that skipped lines, such as the one of v0.7.0 to v0.12.6 after the host's
+  clock was set back ([limitations](../reference/limitations.md)). The bytes are not in the
+  archive either.
+- Rows were pruned and the audit did not find their digest file: another `--digest-dir`, or the file
+  was removed. The range is archived.
+- Rows were deleted by hand.
+- A release before v0.7.0 made a batch that began in the file before and went on in this one. Its row
+  does not say from which byte on it read this one, so the range can be in the archive.
+- The file was renamed, and the range is archived under its earlier name
+  ([next section](#a-range-that-is-archived-under-an-earlier-name)).
+
+Look for the log lines and for the digest files first. If neither explains it, look for the lines of
+the range in the archive. If they are missing, take them from the file or from a copy of it. If the
+file had no other content before, the same range is a `gap`: nothing covers it then, and the audit
+fails also with `--allow-undecided`.
+
+The audit cannot place each row above such a range for certain. So a failed batch above it can go
+unnamed while this line is there. Look at the failed batches of the file in
+`vtopctl list-batches` too.
+
+### A range that is archived under an earlier name
+
+The audit judges a file by its path and inode number. Two files can have the same inode number, one after
+the other, and both can be renamed to the same name before all of them was read:
+
+```text
+app.log.1, the first file    [9000, 9500)
+app.log,   the second file   [0, 9600)
+app.log.1, the second file   [9600, 9800)
+```
+
+Everything is archived. But under the name `app.log.1` no row has the bytes 9,500 to 9,600, and the
+audit lists them there: as `undecided`, without a failed batch, or as a `gap` if the two files begin
+with the same 4,096 bytes. The copies that `copytruncate` makes can leave the same line. Releases
+before v0.13.0 list only the `gap`.
+
+**If a step below is not clear, or cannot be done, treat the range as lost.** If the file still
+exists, copy it to a new name that a pattern matches: the copy is read from its start. What was archived
+of the file before is then archived twice.
+
+It is this case if all of the following is so:
+
+1. The path in the line is one that the file was rotated to.
+2. `vtopctl --json list-batches --source` with the name before that (`/var/log/app/app.log`) shows
+   batches in the state `source_committed` that hold every byte of the range. They have the inode
+   number of the line, or another one if the file was copied and not renamed. This command reads the
+   ledger only. If rows were pruned, look in the digest files too (`--digest-dir` of the audit).
+3. The last of these ends where the range in the line ends (9,600), and was made before the batch of
+   the rotated name that begins there.
+4. The object of that last batch ends with the lines that come right before the first line in the object of
+   the batch that begins there. Compare with the file, or with a copy of it.
+5. The same is so for every other batch that holds a part of the range, from the last one down to the one
+   that holds its first byte: each ends with the lines that come right before the first line of the next.
+   If one does not, the range is lost, or a part of it.
+
+Look at the lines, not only at the batches, and at every batch. The first three are also so if a file
+was written over in place under its earlier name, and then the range is lost. The last batch can be of
+the new content and the one below it of the old. For that reason the audit does not pass
+over the range by itself. If it is archived, go on as for other undecided ranges: keep it in the list of
+those you have looked at, and use `--allow-undecided`. For a `gap` there is no such flag. The audit
+fails until the rows are pruned and their digest files are removed.
+
+**When it is safe to ignore.** An undecided range of either kind: only once you have looked at it.
 
 ## VtopRecoveryLedgerWriteFailed
 
