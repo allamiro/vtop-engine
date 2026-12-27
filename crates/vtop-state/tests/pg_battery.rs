@@ -910,6 +910,14 @@ $fn$ LANGUAGE plpgsql;",
                 of_path.extend(work.await.unwrap().iter().map(rows_read));
             }
         }
+        // A page of its rows, and whether a file is archived up to a byte.
+        let page = admin.work_of_a_page_of_a_path(path, (late, ""), 500);
+        of_path.push(rows_read(&(500, page.await.unwrap())));
+        for (inode, at) in [(1, 100_000), (3, 100_000)] {
+            let work = admin.work_of_is_committed_from(path, inode, at);
+            let most = 2 * vtop_state::store::NEAREST_ROWS;
+            of_path.push(rows_read(&(most, work.await.unwrap())));
+        }
         if of_the_first.is_empty() {
             of_the_first.clone_from(&of_path);
         }

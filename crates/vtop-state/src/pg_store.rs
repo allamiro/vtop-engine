@@ -576,6 +576,7 @@ impl PgStateStore {
         limit: u32,
     ) -> Result<Vec<String>, VtopError> {
         let sql = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {BATCHES_OF_PATH}");
+        let mut read = self.read_in_the_order_of_an_index().await?;
         let lines = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
             .bind(BatchState::SourceCommitted.as_str())
             .bind(SourceType::File.as_str())
@@ -583,7 +584,7 @@ impl PgStateStore {
             .bind(below.0)
             .bind(below.1)
             .bind(i64::from(limit))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *read)
             .await;
         lines.map_err(map_sqlx)
     }
@@ -1003,8 +1004,9 @@ macro_rules! end_of_row {
     };
 }
 
-/// Begins the reads of [`StateStore::committed_over`]. One snapshot: a row must
-/// not be missing from every part because it was written between two of them.
+/// Begins a read of rows of one path: [`StateStore::committed_over`] and
+/// [`StateStore::committed_batches_of_path`]. One snapshot: a row must not be
+/// missing from every part because it was written between two of them.
 ///
 /// Each part is the first rows in an order that one index has. Without
 /// statistics of the path, PostgreSQL 15 and 18 took another index, read every
@@ -1966,6 +1968,7 @@ impl StateStore for PgStateStore {
         limit: u32,
     ) -> Result<Vec<BatchRecord>, VtopError> {
         let (created_at, batch_id) = below.unzip();
+        let mut read = self.read_in_the_order_of_an_index().await?;
         let rows = sqlx::query(BATCHES_OF_PATH)
             .bind(BatchState::SourceCommitted.as_str())
             .bind(source_type.as_str())
@@ -1973,9 +1976,10 @@ impl StateStore for PgStateStore {
             .bind(created_at.unwrap_or(ABOVE_EVERY_TIME))
             .bind(batch_id.unwrap_or_default())
             .bind(i64::from(limit))
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *read)
             .await
             .map_err(map_sqlx)?;
+        read.rollback().await.map_err(map_sqlx)?;
         rows.into_iter().map(row_to_record).collect()
     }
 
