@@ -445,10 +445,12 @@ fn what_a_wrong_repair_costs_of_a_spool() {
             (At::OpenLast, Wrong::Nothing, "none"),
             (At::OpenLast, Wrong::End(5), "none"),
             (At::OpenLast, Wrong::End(-5), "none"),
-            (At::OpenLast, Wrong::Start(5), "lost 20-24"),
+            // The spool is read on from where it is committed.
+            (At::OpenLast, Wrong::Start(5), "none"),
             (At::OpenLast, Wrong::Start(-5), "twice 15-19"),
             (At::OpenLast, Wrong::Name, "none"),
-            (At::OpenLast, Wrong::Inode, "none"),
+            // The row can be of a later file at that path, so the spool is read again.
+            (At::OpenLast, Wrong::Inode, "twice 0-19"),
             (At::OpenLast, Wrong::SourceType("file"), "none"),
             (At::OpenLast, Wrong::State("source_committed"), "lost 20-29"),
             (At::OpenLast, Wrong::Deleted, "none"),
