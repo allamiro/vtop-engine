@@ -1,0 +1,74 @@
+# First run: scenario 39 without the change, for the numbers, and tests 1 and 5 red.
+# Two jobs. The branch is the commit of the change and one more with this file. Each
+# job puts main's code of the agent back and keeps the new tests and the scenario.
+name: scratch restart own lease before
+on:
+  push:
+    branches: [scratch/restart-own-lease-before]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-restart-own-lease-before
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+  MAIN: 3fd449bc6074d393b8ea99c451a2a421de42d73f
+jobs:
+  red:
+    name: the new tests with main's code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - name: fmt and clippy of the change
+        run: bad=0; cargo fmt --all --check || bad=1; cargo clippy -p vtop-node --all-targets --keep-going --locked -- -D warnings || bad=1; exit $bad
+      - name: tests 1 and 5 fail with main's code
+        if: ${{ always() }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$MAIN"
+          git checkout "$MAIN" -- crates/vtop-node/src/lease_agent.rs crates/vtop-node/src/lease_agent/used_epochs.rs
+          cargo test -p vtop-node --bin vtop-node --no-fail-fast --locked used_epochs > out.txt 2> err.txt || true
+          grep -E '^error' -A6 err.txt | head -40 || true
+          grep -E '^test ' out.txt; grep -E "panicked" -A4 out.txt | cut -c1-400 | head -120 || true
+          bad=0
+          for t in a_leader_killed_and_started_again_leads_before_its_old_lease_runs_out a_node_does_not_go_on_under_a_lease_whose_epoch_was_used; do
+            if grep -Eq "^test (.*::)?$t \.\.\. FAILED" out.txt; then echo "red with main's code: $t"; else echo "NOT RED: $t"; bad=1; fi
+          done
+          exit $bad
+  numbers:
+    name: scenario 39 with main and with v0.12.16
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CHAOS_PROFILE: release
+      CHAOS_RESTART_LIMIT_MS: "60000"
+      CHAOS_SCENARIOS: "39"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - uses: ./.github/actions/cosign
+      - name: build main
+        run: |
+          git fetch --no-tags --depth=1 origin "$MAIN"
+          git checkout "$MAIN" -- crates
+          cargo build --release --locked -p vtop-node --bin vtop-node
+          cargo build --release --locked -p vtop-cli --no-default-features --bin vtopctl
+          scripts/live-chaos/install-kafka-client.sh
+      - name: main, three times
+        run: bad=0; for _ in 1 2 3; do scripts/live-chaos/run-all.sh | tee -a main.txt || bad=1; done; grep LEADER_RESTART main.txt; exit $bad
+        shell: bash
+      - name: v0.12.16, three times
+        if: ${{ always() }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$(scripts/compat/fetch-release.sh v0.12.16 released x86_64-unknown-linux-gnu)"
+          ls -l "$dir"
+          export CHAOS_VTOP_NODE="$dir/vtop-node" CHAOS_VTOPCTL="$dir/vtopctl"
+          bad=0; for _ in 1 2 3; do scripts/live-chaos/run-all.sh | tee -a old.txt || bad=1; done; grep LEADER_RESTART old.txt; exit $bad
