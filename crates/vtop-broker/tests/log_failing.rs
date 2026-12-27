@@ -37,11 +37,13 @@ const LEADER_OK: LogFailing = LogFailing {
     append: false,
     read: Some(false),
     producer_epoch: false,
+    leader_history: false,
 };
 const FOLLOWER_OK: LogFailing = LogFailing {
     append: false,
     read: None,
     producer_epoch: false,
+    leader_history: false,
 };
 
 fn range() -> RangeIdentity {

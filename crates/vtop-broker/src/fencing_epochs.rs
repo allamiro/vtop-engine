@@ -200,6 +200,8 @@ pub struct EpochHistoryHealth {
     behind: Arc<AtomicBool>,
     /// How many epochs the attached journal holds, kept and read the same way.
     entries: Arc<AtomicU64>,
+    /// Whether the file with the leader's history is damaged, the same way.
+    leader_history_damaged: Arc<AtomicBool>,
     /// The episode being waited out, if any was reported.
     waiting: Mutex<Option<WaitingWrite>>,
     /// When the owed write was last tried; `None` if not yet.
@@ -333,6 +335,12 @@ impl EpochHistoryHealth {
         self.behind.load(Ordering::SeqCst) && !self.broken.load(Ordering::SeqCst)
     }
 
+    /// Whether the file with the history of this replica's last leader could not
+    /// be read, and none was written since. One atomic load.
+    pub(crate) fn leader_history_damaged(&self) -> bool {
+        self.leader_history_damaged.load(Ordering::SeqCst)
+    }
+
     /// How many epochs the journal holds. One atomic load.
     pub(crate) fn entries(&self) -> u64 {
         self.entries.load(Ordering::SeqCst)
@@ -386,6 +394,7 @@ impl EpochHistoryHealth {
         served: Option<u64>,
     ) {
         journal.held = Arc::clone(&self.entries);
+        journal.damaged = Arc::clone(&self.leader_history_damaged);
         journal.attach(Arc::clone(&self.behind));
         journal.owe(Owed {
             first,
@@ -983,6 +992,35 @@ pub(crate) fn known_epochs_in(
     known
 }
 
+/// A replica that leads at `epoch` no longer needs what a leader's history that
+/// cannot be read may name, so the damaged file is emptied and the replica can
+/// tell its highest epoch again. `Ok(false)` if there was no such file, or if
+/// `epoch` is not the last entry of its own history on disk. One body for
+/// [`crate::LocalBroker`] and [`crate::replication::InProcessFollower`].
+///
+/// PRECONDITION, on every caller: metadata has recorded the promotion of this
+/// replica at `epoch`, and before `epoch` was requested this replica counted as
+/// one that was not heard, and every answer that was counted named an epoch.
+/// Then no epoch from `epoch` on had a majority before, whatever the file names.
+pub(crate) fn drop_refused_lineage_in(
+    journal: &Mutex<Option<FencingEpochJournal>>,
+    health: &EpochHistoryHealth,
+    epoch: u64,
+) -> BrokerResult<bool> {
+    let mut guard = journal
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if health.is_broken() {
+        return Ok(false);
+    }
+    if health.write_pending() {
+        return Err(BrokerError::EpochHistoryBehind(health.refusal()));
+    }
+    guard
+        .as_mut()
+        .map_or(Ok(false), |journal| journal.drop_refused_lineage(epoch))
+}
+
 /// Durable `(epoch → start offset)` vector for one range replica.
 pub struct FencingEpochJournal {
     env: Env,
@@ -995,6 +1033,8 @@ pub struct FencingEpochJournal {
     /// The sidecar was there at the open and did not read back, and none was
     /// written since: it may name a higher epoch than anything else here.
     lineage_refused: bool,
+    /// Says so without the journal's lock.
+    damaged: Arc<AtomicBool>,
     /// The file may not say what `entries` and `dispute_gate` say, or may say
     /// it only in the page cache: a write or fsync failed, or another process
     /// wrote it and may have died after one that did. The next write is then
@@ -1129,6 +1169,7 @@ impl FencingEpochJournal {
                 owed: None,
                 behind: None,
                 held: Arc::default(),
+                damaged: Arc::default(),
                 handle: None,
                 confirmed: created.is_ok(),
                 dispute_gate: false,
@@ -1182,6 +1223,7 @@ impl FencingEpochJournal {
             owed: None,
             behind: None,
             held: Arc::default(),
+            damaged: Arc::default(),
             handle: None,
             confirmed: left.journal,
             dispute_gate,
@@ -1235,6 +1277,7 @@ impl FencingEpochJournal {
             behind.store(is_behind, Ordering::SeqCst);
         }
         self.held.store(self.entries.len() as u64, Ordering::SeqCst);
+        self.damaged.store(self.lineage_refused, Ordering::SeqCst);
         if let Some(handle) = &self.handle {
             handle
                 .journal_whole
@@ -2131,6 +2174,25 @@ impl FencingEpochJournal {
         &self.entries
     }
 
+    /// Empty a sidecar that did not read back, once this replica leads at
+    /// `epoch`; `Ok(true)` if there was one. What it named is not needed then,
+    /// see [`drop_refused_lineage_in`]. A disk that refuses changes nothing: the
+    /// file goes on being refused, and the next call tries again.
+    fn drop_refused_lineage(&mut self, epoch: u64) -> BrokerResult<bool> {
+        if !self.lineage_refused || self.lineage.is_some() || self.unsettled {
+            return Ok(false);
+        }
+        if self.entries.last().map(|last| last.epoch) != Some(epoch) {
+            return Ok(false);
+        }
+        let handle = self.handle.clone();
+        let _current = Self::hold(handle.as_ref(), &self.path)?;
+        self.stage_lineage(None)?;
+        self.lineage_refused = false;
+        self.refresh();
+        Ok(true)
+    }
+
     /// What the files say about the epochs the replica has seen. The log and
     /// the held epoch are looked at in [`known_epochs_in`].
     fn known_epochs(&self) -> KnownEpochs {
@@ -2504,11 +2566,8 @@ fn read_lineage(env: &Env, path: &Path) -> BrokerResult<(Option<LeaderLineage>, 
     let bytes = match read.map_err(failed)? {
         Ok(bytes) => bytes,
         Err(len) => {
-            vtop_log::stderr_line!(
-                "leader-lineage sidecar {} is {len} bytes, past the {MAX_LINEAGE_BYTES} of the \
-                 largest lineage; following without it, as before #640",
-                path.display()
-            );
+            let problem = format!("is {len} bytes, more than the {MAX_LINEAGE_BYTES} it can have");
+            vtop_log::stderr_line!("{}", damaged_lineage_line(path, &problem));
             return Ok((None, true));
         }
     };
@@ -2517,13 +2576,27 @@ fn read_lineage(env: &Env, path: &Path) -> BrokerResult<(Option<LeaderLineage>, 
     }
     let decoded = decode_lineage(&bytes);
     if let Err(reason) = &decoded {
-        vtop_log::stderr_line!(
-            "leader-lineage sidecar {} {reason}; following without it, as before #640",
-            path.display()
-        );
+        vtop_log::stderr_line!("{}", damaged_lineage_line(path, reason));
     }
     let refused = decoded.is_err();
     Ok((decoded.ok(), refused))
+}
+
+/// The line for a sidecar that cannot be trusted. A replica reads it at its
+/// start, so this is the earliest anybody can know, and most often long before
+/// it matters.
+fn damaged_lineage_line(path: &Path, problem: &str) -> String {
+    format!(
+        "warning: the file {} with the history of this replica's last leader cannot be read: it \
+         {problem}. No record is lost, and the replica goes on without it. Until the file is \
+         written anew, the replica cannot say which fencing epochs were used, and does not count \
+         when a node asks for that before it takes the lease. The range's leader writes it anew \
+         when it connects, so with a leader there is nothing to do. Without one, start the \
+         replicas that are down and still have their disk. Only if those are lost for good, use \
+         `vtopctl node promote-unproven` (docs/PRODUCTION_HA.md). If this happens again, \
+         check the disk",
+        path.display()
+    )
 }
 
 fn decode_lineage(bytes: &[u8]) -> Result<LeaderLineage, String> {
@@ -4379,6 +4452,57 @@ mod tests {
         // One that was dropped is empty, and says that there is none.
         std::fs::write(&sidecar, []).unwrap();
         assert_eq!(journal(&dir).known_epochs().highest_epoch, Some(18));
+    }
+
+    /// The operator learns it at the start: which file, what follows, and the way
+    /// out, in the order to try it.
+    #[test]
+    fn the_line_about_a_damaged_leaders_history_names_the_file_and_the_way_out() {
+        let path = Path::new("/data/r/fencing-epochs.leader");
+        let line = damaged_lineage_line(path, "fails its checksum");
+        let mut from = 0;
+        for part in [
+            "/data/r/fencing-epochs.leader",
+            "fails its checksum",
+            "No record is lost",
+            "The range's leader writes it anew",
+            "start the replicas that are down",
+            "Only if those are lost for good, use `vtopctl node promote-unproven`",
+        ] {
+            let at = line[from..].find(part);
+            from += at.unwrap_or_else(|| panic!("{part:?} is missing after {from}: {line}"));
+        }
+    }
+
+    /// A replica that leads needs no other leader to replace the damaged file,
+    /// and the end of it holds after a restart. Only the epoch it leads at, on
+    /// its own disk, ends it.
+    #[test]
+    fn a_leader_empties_a_lineage_that_cannot_be_read() {
+        let dir = TempDir::new().unwrap();
+        let sidecar = lineage_path(&dir.path().join("fencing-epochs"));
+        let mut j = journal(&dir);
+        j.record(18, 0).unwrap();
+        assert!(!j.drop_refused_lineage(18).unwrap(), "there is none");
+        let leader = starts(&[(18, 0), (20, 10)]);
+        assert!(j.take_leader_lineage(20, &leader, 5, 0).unwrap());
+        assert!(!j.drop_refused_lineage(18).unwrap(), "it can be read");
+        drop(j);
+        let mut damaged = std::fs::read(&sidecar).unwrap();
+        damaged[LINEAGE_HEADER_BYTES + 3] ^= 0x40;
+        std::fs::write(&sidecar, &damaged).unwrap();
+
+        let mut j = journal(&dir);
+        assert!(!j.drop_refused_lineage(21).unwrap(), "not on disk yet");
+        assert_eq!(j.known_epochs().highest_epoch, None);
+        assert_eq!(std::fs::read(&sidecar).unwrap(), damaged);
+        j.record(21, 5).unwrap();
+        assert!(!j.drop_refused_lineage(20).unwrap(), "not its last epoch");
+        assert!(j.drop_refused_lineage(21).unwrap());
+        assert_eq!(j.known_epochs().highest_epoch, Some(21));
+        assert!(!j.drop_refused_lineage(21).unwrap(), "once");
+        drop(j);
+        assert_eq!(journal(&dir).known_epochs().highest_epoch, Some(21));
     }
 
     /// What a replica adds to its files: the epoch it holds, and whether its

@@ -54,6 +54,14 @@ does_not_reach_the_boundary() { # <candidate> <epoch>
     says "$1" "2026-12-26T09:42:55.298704Z  WARN vtop_node::lease_agent: refusing promotion: this node's log does not reach the quorum-proven boundary; letting the lease lapse so a caught-up replica can win the range range=$RANGE fencing_epoch=$2 committed_offset=604 leader_committed_offset=603"
 }
 
+passes_over() { # <candidate> <epoch>, up to epoch 4
+    says "$1" "2026-12-26T09:42:55.298704Z  WARN vtop_node::lease_agent::used_epochs: metadata granted this node an epoch that replicas of the range know already, so another leader may have used it. This node does not lead under it, and is taking a new one, until a grant is above used_epoch. range=$RANGE node=aaaaaaaa-0000-0000-0000-0000000000a$1 fencing_epoch=$2 used_epoch=4 named_by=[]"
+}
+
+passes_over_the_next() { # <candidate> <epoch>
+    says "$1" "2026-12-26T09:42:55.310012Z  INFO vtop_node::lease_agent::used_epochs: metadata granted this node an epoch that replicas of the range know already, and it is taking the next one range=$RANGE node=aaaaaaaa-0000-0000-0000-0000000000a$1 fencing_epoch=$2 used_epoch=4"
+}
+
 could_not_write_the_record() { # <candidate> <epoch>
     says "$1" "2026-12-26T09:42:55.100000Z  WARN vtop_node::lease_agent: refusing to expose the boundary this round: its transition record could not be written first, and a boundary metadata does not hold cannot floor the next promotion (#449) range=$RANGE fencing_epoch=$2 committed_offset=Some(604) error=metadata did not answer"
 }
@@ -345,4 +353,31 @@ run_wait() {
     [ "$status" -eq 0 ]
     [[ "$output" == *"leader=1 epoch=3"* ]]
     [[ "$output" == *" hand_ons=0" ]]
+}
+
+# No scenario restores metadata from an older copy, so no node passes over an
+# epoch there. If one does, its log line is the reason of the failure.
+@test "an epoch that replicas know already fails the scenario" {
+    passes_over 3 2
+    leads 3 3
+    leads 1 3
+    # Whoever leads after it.
+    for next in 3 1; do
+        lease "3 2" "$next 3"
+        run_wait
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"FAIL: candidate 3 gave the range up at epoch 2 for a reason a failover does not explain: metadata granted this node an epoch that replicas of the range know already, so another leader"* ]]
+        [[ "$output" != *"hand-on "* ]]
+    done
+}
+
+@test "an epoch that replicas know already fails when only the log shows it" {
+    # The second one has the shorter line.
+    is_behind 1 2
+    passes_over_the_next 3 3
+    leads 3 4
+    lease "2 1" "3 4"
+    run_wait
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"FAIL: candidate 3 gave the range up at epoch 3 for a reason a failover does not explain: metadata granted this node an epoch that replicas of the range know already, and it is taking the next one"* ]]
 }

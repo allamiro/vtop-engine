@@ -2414,7 +2414,7 @@ tests:
         operation: append
       exp_annotations:
         summary: "Replica data-1:9611 of range r1 (telemetry) has a failing log: append"
-        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
+        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. leader_history: its file fencing-epochs.leader is damaged. The range's leader writes that anew when it connects; until then this replica cannot say which epochs were used, and with one more replica down the range can stay without a leader. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangelogfailing
   # The leader is there, so no other rule says anything.
   - eval_time: 14m
@@ -2449,7 +2449,7 @@ tests:
         operation: read
       exp_annotations:
         summary: "Replica data-1:9611 of range r1 (telemetry) has a failing log: read"
-        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
+        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. leader_history: its file fencing-epochs.leader is damaged. The range's leader writes that anew when it connects; until then this replica cannot say which epochs were used, and with one more replica down the range can stay without a leader. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangelogfailing
     - exp_labels:
         severity: page
@@ -2460,7 +2460,30 @@ tests:
         operation: producer_epoch
       exp_annotations:
         summary: "Replica data-2:9612 of range r1 (telemetry) has a failing log: producer_epoch"
-        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
+        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. leader_history: its file fencing-epochs.leader is damaged. The range's leader writes that anew when it connects; until then this replica cannot say which epochs were used, and with one more replica down the range can stay without a leader. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
+        runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangelogfailing
+- name: 'VtopRangeLogFailing: a damaged history of the leader that no leader writes anew'
+  interval: 30s
+  input_series:
+  # The leader connects within the minute, and writes it.
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-1:9611",topic="telemetry",range="r1",operation="leader_history"}
+    values: '1 0x20'
+  - series: vtop_broker_log_failing{job="vtop-node",instance="data-2:9612",topic="telemetry",range="r1",operation="leader_history"}
+    values: '1x20'
+  alert_rule_test:
+  - eval_time: 5m
+    alertname: VtopRangeLogFailing
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: data-2:9612
+        topic: telemetry
+        range: r1
+        operation: leader_history
+      exp_annotations:
+        summary: "Replica data-2:9612 of range r1 (telemetry) has a failing log: leader_history"
+        description: "For a minute the storage under this replica has refused the operation (a full or a failing disk). append: it writes no record; if it leads the range, it refuses the writes and keeps the lease, so no other replica takes over. read: the leader cannot read a part of its log, and the consumers and followers that need it are stopped. producer_epoch: it refuses new producers. leader_history: its file fencing-epochs.leader is damaged. The range's leader writes that anew when it connects; until then this replica cannot say which epochs were used, and with one more replica down the range can stay without a leader. The node's log names the cause. If the disk is full, free space on the data directory; no restart is needed. If the disk is failing, stop the node, so that another replica can lead. Delete nothing of the range."
         runbook_url: https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangelogfailing
 - name: 'VtopRangeLogFailing: quiet for a refusal that is over within the minute'
   interval: 30s

@@ -19,18 +19,24 @@
 //!    record (v1) or the epoch's marker (v2) after each refusal.
 //! 5. A dies, C restarts, B returns. If the two elect nobody, A returns too.
 //! 6. Everybody is up; the leader takes one more record.
+//!
+//! A second shape has one step more. After step 3 metadata is restored from a
+//! copy taken before it, so nothing there says that B led. Step 4's leader is
+//! granted B's epoch, passes it over as `lease_agent/used_epochs.rs` has it, and
+//! leads under the next one.
 
 use super::*;
-use crate::lease_agent::{BrokerLeasePublisher, LeasePublisher};
+use crate::lease_agent::{used_epoch, BrokerLeasePublisher, EpochAnswer, LeasePublisher};
 use crate::rivals::{rivals, CountedSet, GrantHistory};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use vtop_broker::inherited::FencedHistory;
 use vtop_broker::lease_term::LeaseTerm;
 use vtop_broker::replication::network::{CatchUpRead, LeaderLineage};
-use vtop_broker::replication::{ReplicaQuorumResult, ReplicaSet};
+use vtop_broker::replication::{HighestEpoch, ReplicaQuorumResult, ReplicaSet};
 use vtop_broker::LocalBroker;
 use vtop_log::{SegmentConfigV2, SegmentDescriptorV2};
+use vtop_meta::{PromotionOutcome, PromotionRefusal};
 use vtop_protocol::{Durability, FetchRequest, Message, ProduceRequest, Role, WireFrame};
 
 const A: usize = 0;
@@ -137,6 +143,14 @@ struct World {
     violations: Vec<Violation>,
     log: Vec<String>,
     steps: u64,
+}
+
+/// Whether metadata keeps the epoch of the leader in between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shape {
+    TwoFailovers,
+    /// It is restored from a copy that lacks it.
+    MetadataForgets,
 }
 
 /// One run: what broke, and what the sweep derives its faults from.
@@ -315,7 +329,8 @@ impl World {
         }
     }
 
-    fn grant(&mut self, candidate: usize) -> u64 {
+    /// The next epoch, which nobody has seen yet but the node that asked for it.
+    fn next_epoch(&mut self, candidate: usize) -> u64 {
         self.epoch += 1;
         let epoch = self.epoch;
         self.chain.push(vtop_meta::AdminTransitionView {
@@ -329,6 +344,31 @@ impl World {
             outcome: vtop_meta::TransitionOutcome::Pending,
             mac: None,
         });
+        epoch
+    }
+
+    /// What the candidate finds when it asks the replicas which epochs were used.
+    /// `None` if too few can say.
+    fn used_epoch(&self, candidate: usize) -> Option<u64> {
+        let answers: Vec<EpochAnswer> = (0..3)
+            .filter_map(|node| Some((node, self.up(node)?)))
+            .map(|(node, replica)| {
+                let known = replica.known_epochs();
+                EpochAnswer {
+                    node_uuid: node_id(node),
+                    next_offset: Some(replica.next_offset()),
+                    last_epoch: known.epoch_starts.last().map(|last| last.epoch),
+                    highest: known
+                        .highest_epoch
+                        .map_or(HighestEpoch::Unknown, HighestEpoch::AtLeast),
+                }
+            })
+            .collect();
+        used_epoch(&answers, REPLICATION_FACTOR, node_id(candidate))
+    }
+
+    fn grant(&mut self, candidate: usize) -> u64 {
+        let epoch = self.next_epoch(candidate);
         for node in 0..3 {
             let Some(follower) = self.up(node) else {
                 continue;
@@ -350,6 +390,23 @@ impl World {
 
     /// One election, and the leader it makes. False if nobody leads after it.
     fn elect(&mut self, candidate: usize) -> bool {
+        let Some(used) = self.used_epoch(candidate) else {
+            self.note(format!("node {candidate} does not campaign"));
+            return false;
+        };
+        let asked = self.up(candidate);
+        while self.epoch < used {
+            let epoch = self.next_epoch(candidate);
+            self.note(format!("node {candidate} passes over {epoch}"));
+            self.step();
+            if !asked
+                .as_ref()
+                .is_some_and(|own| self.still_follows(candidate, own))
+            {
+                return false;
+            }
+        }
+        drop(asked);
         let epoch = self.grant(candidate);
         let Some(own) = self.up(candidate) else {
             return false;
@@ -412,11 +469,19 @@ impl World {
             Some(self.published),
         );
         self.note(format!("node {candidate} at {epoch}: {promotion:?}"));
-        let Promotion::Established {
-            committed_offset, ..
-        } = promotion
-        else {
-            return false;
+        let committed_offset = match promotion {
+            Promotion::Established {
+                committed_offset, ..
+            } => committed_offset,
+            refused => {
+                self.report(PromotionOutcome::Refused {
+                    reason: match refused {
+                        Promotion::LineageUnproven { .. } => PromotionRefusal::LineageUnproven,
+                        _ => PromotionRefusal::CandidateBehindVoters,
+                    },
+                });
+                return false;
+            }
         };
         let answered: Vec<Uuid> = histories.iter().map(|history| history.node_id).collect();
         let mut chain = GrantHistory::new(&answered);
@@ -427,7 +492,14 @@ impl World {
         };
         let rivals = rivals(node_id(candidate), epoch, three, Some(&chain), &histories);
         self.published = self.published.max(committed_offset);
-        self.report_established(committed_offset);
+        self.report(PromotionOutcome::Established {
+            boundary_offset: Some(committed_offset),
+            sealed_prefix_end: None,
+            quorum: Vec::new(),
+            votes: 2,
+            required: 2,
+            attestation: None,
+        });
 
         let _ = own.quiesce();
         self.step();
@@ -464,17 +536,10 @@ impl World {
         self.leads() == Some(candidate)
     }
 
-    fn report_established(&mut self, committed_offset: u64) {
+    fn report(&mut self, outcome: PromotionOutcome) {
         let grant = self.chain.last_mut().expect("this epoch's grant");
         grant.outcome = vtop_meta::TransitionOutcome::Reported {
-            outcome: vtop_meta::PromotionOutcome::Established {
-                boundary_offset: Some(committed_offset),
-                sealed_prefix_end: None,
-                quorum: Vec::new(),
-                votes: 2,
-                required: 2,
-                attestation: None,
-            },
+            outcome,
             reported_at_ms: 0,
             reported_apply_index: grant.epoch_to,
         };
@@ -701,13 +766,18 @@ impl World {
     }
 
     /// Steps 2 to 6.
-    fn run(&mut self) {
+    fn run(&mut self, shape: Shape) {
         self.cut.store(true, Ordering::SeqCst);
         self.produce("r");
         self.kill_the_leader(A);
+        let copy = (self.epoch, self.chain.clone(), self.published);
         self.lead_one_of(&[B, C]);
         self.produce("x");
         self.kill_the_leader(B);
+        if shape == Shape::MetadataForgets {
+            (self.epoch, self.chain, self.published) = copy;
+            self.note(format!("metadata is restored, and ends at {}", self.epoch));
+        }
         self.cut.store(false, Ordering::SeqCst);
         self.release(A);
 
@@ -813,7 +883,7 @@ fn ask(broker: &LocalBroker, role: Role, message: Message) -> Message {
     broker.handle(role, frame).message
 }
 
-fn run_with(v2: bool, fault: Fault) -> Finding {
+fn run_with(shape: Shape, v2: bool, fault: Fault) -> Finding {
     let mut world = World::new(v2);
     assert!(
         world.elect(A) && world.produce("first"),
@@ -826,7 +896,7 @@ fn run_with(v2: bool, fault: Fault) -> Finding {
         world.disks[node].set_fault(plan);
     }
     world.fault = fault;
-    world.run();
+    world.run(shape);
     Finding {
         violations: world.violations,
         log: world.log,
@@ -842,6 +912,14 @@ impl Finding {
     fn report(&self, fault: &Fault) -> String {
         format!("{fault}: {:#?}\n{}", self.violations, self.log.join("\n"))
     }
+
+    fn assert_logged(&self, part: &str, without: &str) {
+        assert!(
+            self.log.iter().any(|line| line.contains(part)),
+            "the case is gone, {without}:\n{}",
+            self.log.join("\n")
+        );
+    }
 }
 
 fn format_name(v2: bool) -> &'static str {
@@ -855,7 +933,7 @@ fn format_name(v2: bool) -> &'static str {
 /// The shape with no fault, with its client history written first, so that a
 /// build with the bug leaves it for the checker.
 pub(super) fn assert_reproduction(v2: bool) {
-    let clean = run_with(v2, Fault::None);
+    let clean = run_with(Shape::TwoFailovers, v2, Fault::None);
     let name = format!("promotion-sweep-reproduction-727-{}", format_name(v2));
     write_rendered(&clean.history, &name);
     assert!(
@@ -863,24 +941,24 @@ pub(super) fn assert_reproduction(v2: bool) {
         "{}",
         clean.report(&Fault::None)
     );
-    assert!(
-        clean.log.iter().any(|line| line.contains("x refused")),
-        "the case is gone, B wrote nothing alone:\n{}",
-        clean.log.join("\n")
-    );
+    clean.assert_logged("x refused", "B wrote nothing alone");
 }
 
 /// The shape under a crash before every storage operation of every node, during
 /// every write, and after every step.
-pub(super) fn assert_sweep(v2: bool) {
-    let clean = run_with(v2, Fault::None);
+pub(super) fn assert_sweep(shape: Shape, v2: bool) {
+    let clean = run_with(shape, v2, Fault::None);
+    clean.assert_logged("x refused", "B wrote nothing alone");
+    if shape == Shape::MetadataForgets {
+        clean.assert_logged("passes over 2", "no epoch was granted twice");
+    }
     let deaths = (clean.first_step + 1..=clean.steps)
         .flat_map(|step| (0..3).map(move |node| Fault::ProcessDeath { node, step }));
     let faults = storage_faults(&clean.traces, clean.first_op);
     let mut runs = 0;
     let mut failures = Vec::new();
     for fault in [Fault::None].into_iter().chain(faults).chain(deaths) {
-        let found = run_with(v2, fault);
+        let found = run_with(shape, v2, fault);
         runs += 1;
         if found.violations.is_empty() {
             continue;
@@ -890,13 +968,13 @@ pub(super) fn assert_sweep(v2: bool) {
             let format = format_name(v2);
             write_rendered(
                 &found.history,
-                &format!("promotion-sweep-InheritedRecord-{format}-failing-{number}"),
+                &format!("promotion-sweep-InheritedRecord-{shape:?}-{format}-failing-{number}"),
             );
         }
         failures.push(found.report(&fault));
     }
     eprintln!(
-        "InheritedRecord {}: {runs} runs, {} failed",
+        "InheritedRecord {shape:?} {}: {runs} runs, {} failed",
         format_name(v2),
         failures.len()
     );

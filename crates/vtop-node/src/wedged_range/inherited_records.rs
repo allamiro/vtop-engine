@@ -419,6 +419,8 @@ impl Nodes {
             members: self.cluster.members.clone(),
             replicas: Arc::clone(&self.cluster.replicas),
             hosts_drop: Arc::clone(&self.cluster.hosts_drop),
+            says: Arc::clone(&self.cluster.says),
+            questions: AtomicU64::default(),
             histories: Mutex::default(),
         });
         let agent = LeaseAgent::over(
@@ -596,6 +598,10 @@ enum BLed {
     /// Its report reached metadata only after A was elected at the third epoch:
     /// a process that was slow, not dead.
     Late,
+    /// It was promoted before A, and then metadata was restored from a copy that
+    /// lacks its epoch. A is granted that epoch and passes it over, so metadata
+    /// names A for it.
+    AndIsForgotten,
 }
 
 async fn contested(v2: bool, b_led: BLed) -> Contested {
@@ -613,12 +619,13 @@ async fn contested(v2: bool, b_led: BLed) -> Contested {
         .produce(first, PRODUCER, 0, "first")
         .expect("three replicas are up");
     let before = nodes.end(C);
+    let copy = nodes.cluster.metadata.copy();
     nodes.records(Records::Lost);
     nodes.produce(first, PRODUCER, 1, "r").unwrap_err();
     nodes.kill(A).await;
     nodes.kill(B).await;
 
-    let second = if b_led == BLed::First {
+    let second = if b_led != BLed::Late {
         nodes.start(B);
         let second = nodes.next_leader(Some(first)).await;
         if v2 {
@@ -627,6 +634,9 @@ async fn contested(v2: bool, b_led: BLed) -> Contested {
             nodes.produce(second, OTHER_PRODUCER, 0, "x").unwrap_err();
         }
         nodes.kill(B).await;
+        if b_led == BLed::AndIsForgotten {
+            nodes.cluster.metadata.restore(&copy);
+        }
         second.fencing_epoch
     } else {
         tokio::time::sleep(2 * CONFIG.lease_duration).await;
@@ -643,6 +653,14 @@ async fn contested(v2: bool, b_led: BLed) -> Contested {
         b_serves_late(&mut nodes, second, before).await;
     }
     assert_eq!(third.node, A);
+    if b_led == BLed::AndIsForgotten {
+        let grants = nodes.cluster.metadata.grants_from(second);
+        assert_eq!(
+            (grants[0].epoch_to, grants[0].holder_to),
+            (second, node_id(A)),
+            "the case is gone, A took no epoch that B had: {grants:?}"
+        );
+    }
     assert_eq!(
         nodes.end(C),
         before,
@@ -1079,6 +1097,18 @@ async fn an_acknowledged_record_survives_two_failovers_v2() {
 #[tokio::test(start_paused = true)]
 async fn an_acknowledged_record_survives_a_leader_whose_report_came_late() {
     an_acknowledged_record_survives(false, BLed::Late).await;
+}
+
+/// Nothing in metadata says that B led at the second epoch, and it names A as the
+/// holder. A's own history does not speak for B.
+#[tokio::test(start_paused = true)]
+async fn an_acknowledged_record_survives_a_leader_that_metadata_forgot_v1() {
+    an_acknowledged_record_survives(false, BLed::AndIsForgotten).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_acknowledged_record_survives_a_leader_that_metadata_forgot_v2() {
+    an_acknowledged_record_survives(true, BLed::AndIsForgotten).await;
 }
 
 /// A v1 leader that inherits a record it cannot vouch for, with nobody writing:

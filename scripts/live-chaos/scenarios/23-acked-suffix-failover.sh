@@ -5,7 +5,7 @@
 # System model: crash-recovery processes, honest nodes, a partially
 # synchronous network. Three identical candidates over TLS, as scenario 14.
 #
-# The #611 shape, placed with signals rather than luck:
+# The #611 shape, placed on purpose rather than by luck:
 #   1. the leader L and both followers take a shared prefix, and both
 #      followers' committed offsets are seen to cover it;
 #   2. one follower, C, is SIGKILLed, so the suffix L produces next is
@@ -15,10 +15,12 @@
 #      shape (a first draft froze C and C came back holding everything);
 #   3. L is SIGKILLed while the producer is mid-stream, so R may not have
 #      learned the last commit mark;
-#   4. R is frozen and C restarted from its own directory, so C is the only
-#      candidate that can take the lease, and it does;
-#   5. R is thawed the moment C holds the lease, so C's promotion probe fences
-#      R. R must keep the suffix C lacks and answer above C, and C must be
+#   4. metadata has R as draining since before that, so it does not give R the
+#      lease, and C is restarted from its own directory. C asks R which epochs
+#      were used, R answers, and C takes the lease. Were R frozen instead, C
+#      would hear nobody and not ask for the lease at all;
+#   5. R is made active again the moment C holds the lease. C's promotion probe
+#      fences R. R must keep the suffix C lacks and answer above C, and C must be
 #      refused. Before #616, R truncated the suffix at the fence and C was
 #      established without it;
 #   6. L restarts. C is behind R's tail, and a new leader does not stream a
@@ -116,6 +118,7 @@ await_log_line "$WORKDIR/logs/data-candidate-$L.log" \
 read -r F_LOW F_HIGH <<<"$(for n in 1 2 3; do [[ $n -ne $L ]] && printf '%s ' "$n"; done)"
 if (( SEED % 2 == 0 )); then C="$F_LOW" R="$F_HIGH"; else C="$F_HIGH" R="$F_LOW"; fi
 read -r C_UUID _ <<<"$(candidate_identity "$C")"
+read -r R_UUID _ <<<"$(candidate_identity "$R")"
 log "leader L=$L at epoch $EPOCH; C=$C will lag, R=$R will hold the suffix"
 
 # --- 1. the shared prefix, 2. the suffix only L and R acknowledge ------------
@@ -168,12 +171,19 @@ log "C=$C SIGKILLed with the acknowledged floor at $FROZEN_AT"
 await_acked_floor "$ACKED_FILE" $((FROZEN_AT + SUFFIX)) "$PRODUCER" "$WORKDIR/logs/produce.log"
 
 # --- 3. L dies mid-stream --------------------------------------------------
+# Metadata gives the lease to no node that drains. R goes on following and
+# answering, and its registration is the only change of its record so far.
+set_r_state() { # <state> <expected generation>
+  meta_admin_leader "$LEADER_ID" set-node-state --node-uuid "$R_UUID" \
+    --state "$1" --expected-generation "$2" > "$WORKDIR/logs/r-$1.log" 2>&1 \
+    || fail "could not make R=$R $1 in metadata: $(tail -3 "$WORKDIR/logs/r-$1.log")"
+}
+set_r_state draining 0
 kill9_pid "${PIDS[$L]}"
-kill -STOP "${PIDS[$R]}"
 stop_retrying_producer produce "$(wall_ms)"
 ACKED="$(cat "$ACKED_FILE")"
 log "L=$L SIGKILLed mid-stream; $ACKED records acknowledged, $((ACKED - FROZEN_AT)) of \
-them by L and R alone; R=$R frozen; $PRODUCER_SUMMARY"
+them by L and R alone; R=$R draining; $PRODUCER_SUMMARY"
 [[ "$ACKED" -gt "$FROZEN_AT" ]] \
   || fail "no record was acknowledged while C was down; the #611 shape was not reached"
 
@@ -199,9 +209,9 @@ shape (C lacking acknowledged records) was not reached"
 fi
 C_EPOCH="$(await_lease_holder "$LEADER_ID" "$C_UUID" \
   $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))"
-# --- 5. R answers C's fence ------------------------------------------------
-kill -CONT "${PIDS[$R]}"
-log "C=$C holds the lease at epoch $C_EPOCH; R=$R thawed to answer its fence"
+# --- 5. R answers C's fence, and may lead again -----------------------------
+set_r_state active 1
+log "C=$C holds the lease at epoch $C_EPOCH; R=$R is active again"
 
 # --- the #611 claim: R, not C, takes the range ------------------------------
 R_LOG="$WORKDIR/logs/data-candidate-$R.log"

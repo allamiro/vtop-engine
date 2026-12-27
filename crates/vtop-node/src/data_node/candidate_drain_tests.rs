@@ -131,9 +131,13 @@ impl vtop_meta::AdminHandler for Metadata {
         self.answers().await;
         let mut leases = self.0.lock().unwrap();
         let response = match command {
+            // Its holder may take it too, at a new epoch, as in real metadata.
             MetadataCommand::AcquireRangeLease {
                 holder_node_uuid, ..
-            } if leases.now.is_none() => {
+            } if leases
+                .now
+                .is_none_or(|(holder, _)| holder == holder_node_uuid) =>
+            {
                 leases.highest += 1;
                 leases.now = Some((holder_node_uuid, leases.highest));
                 MetadataResponse::LeaseGranted {
@@ -326,7 +330,9 @@ impl Running {
         let [peer_dir, tls_dir] = [(); 2].map(|()| tempfile::tempdir().unwrap());
         // A candidate fences its peers, and only TLS says who asks for that.
         let certificates = [SELF, LIVE_PEER].map(certificate);
-        let follower = follower_of_the_live_peer(peer_dir.path());
+        // This node and its peer follow the rival. If one of them knew EPOCH
+        // already, this node would not lead under it.
+        let follower = follower_of_the_live_peer(peer_dir.path(), EPOCH - 1);
         follower.set_fencing_epoch_journal(
             vtop_broker::fencing_epochs::FencingEpochJournal::open(
                 peer_dir.path().join("fencing-epochs"),
@@ -362,6 +368,7 @@ impl Running {
                 lease_block(endpoint)
             ),
         );
+        config.fencing_epoch = EPOCH - 1;
         config.replica_transport = PlaneTransport::Tls;
         config.replica_tls = Some(tls_files(tls_dir.path(), &certificates, 0));
         change(&mut config);

@@ -33,6 +33,9 @@ pub struct LogFailing {
     /// The disk refused a new producer epoch, so new producers are refused
     /// before the log is asked.
     pub producer_epoch: bool,
+    /// The file with the history of the replica's last leader is damaged. A
+    /// start finds it, and the leader's next session writes it anew.
+    pub leader_history: bool,
 }
 
 /// One read of the log, as a client or a follower's catch-up asked for it.
@@ -106,12 +109,14 @@ impl LogHealth {
         }
     }
 
-    /// Atomic loads only, so a scrape never waits for a disk.
-    pub(crate) fn failing(&self) -> LogFailing {
+    /// Atomic loads only, so a scrape never waits for a disk. `leader_history` is
+    /// known to the epoch journal.
+    pub(crate) fn failing(&self, leader_history: bool) -> LogFailing {
         LogFailing {
             append: self.append.now(),
             read: (self.role == LogRole::Leader).then(|| self.read.now()),
             producer_epoch: self.producer_epoch.load(Ordering::SeqCst),
+            leader_history,
         }
     }
 
@@ -421,8 +426,9 @@ mod tests {
             append: false,
             read: Some(false),
             producer_epoch: false,
+            leader_history: false,
         };
-        assert_eq!(health.failing(), healthy);
+        assert_eq!(health.failing(false), healthy);
     }
 
     /// A retry of a record the log holds is acknowledged without a write.
@@ -434,8 +440,12 @@ mod tests {
             &replica(),
             &Ok(vec![AppendOutcome::Duplicate { offset: 0 }]),
         );
-        assert!(health.failing().append);
-        assert_eq!(health.failing().read, None, "a follower serves no reads");
+        assert!(health.failing(false).append);
+        assert_eq!(
+            health.failing(false).read,
+            None,
+            "a follower serves no reads"
+        );
         health.note_append(
             &replica(),
             &Ok(vec![
@@ -443,14 +453,14 @@ mod tests {
                 AppendOutcome::Appended { offset: 1 },
             ]),
         );
-        assert!(!health.failing().append);
+        assert!(!health.failing(false).append);
     }
 
     /// Damage at one offset is not over because another offset reads.
     #[test]
     fn only_the_read_that_failed_ends_a_failed_read() {
         let health = health(LogRole::Leader);
-        let failing = || health.failing().read == Some(true);
+        let failing = || health.failing(false).read == Some(true);
         health.note_read(&replica(), read(5, 100, 10), &Err(full_disk()));
         health.note_read(&replica(), read(90, 100, 10), &Err(full_disk()));
         assert_eq!(health.failed_read(), Some(read(5, 100, 10)));

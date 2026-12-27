@@ -59,7 +59,7 @@ fails the run.
 | `range_leader_kill` | `SIGKILL` the range's leaseholder; start it again 30 s later from its own directory | the lease names a holder, and it is the process killed | scenario 14 |
 | `meta_leader_kill` | `SIGKILL` the metadata Raft leader; start it again 30 s later | the node said it led (`vtop_meta_raft_state`) | scenario 01, 02 |
 | `partition` | drop everything on one node's interface for 120 s: the range leader, the metadata leader and a range follower in turn | its metrics endpoint does not answer across the bridge while it is cut | scenario 06 |
-| `pause` | `SIGSTOP` the range leader, then the metadata leader in turn, for 60 s, then `SIGCONT` | the process is in the stopped state | scenario 23's freeze |
+| `pause` | `SIGSTOP` the range leader, then the metadata leader in turn, for 60 s, then `SIGCONT` | the process is in the stopped state | scenario 32 |
 | `disk_full` | fill a data node's tmpfs to the last byte for 300 s: a follower, then the leader in turn | under 1 MiB is left | scenario 05 |
 | `clock_step` | stop the range leader, then the metadata leader in turn, and start it under scenario 07's shim with its wall clock 3,600 s ahead (then behind, alternating) for 300 s, then on the true clock | the shim records the time it gives the node, which must be the host's plus the step | scenario 07 |
 

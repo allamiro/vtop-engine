@@ -8,7 +8,7 @@
 # leader that is paused (a GC or VM pause, a hung disk) keeps its sockets and
 # its beliefs, a survivor legitimately takes the range while it sleeps, and
 # then it wakes up still thinking it leads, with requests queued for it. Here
-# the stall is SIGSTOP and SIGCONT, as scenario 23 does to a replica.
+# the stall is SIGSTOP and SIGCONT.
 #
 # System model: crash-recovery processes, a partially synchronous network,
 # honest nodes. Safety rests on the fencing epoch the replicas check, not on

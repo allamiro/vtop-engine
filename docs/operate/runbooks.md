@@ -1820,6 +1820,7 @@ refused an operation on the range's log. The label `operation` says which:
 | `append` | A write to the log. The disk is full, or it fails | On the leader: every producer of the range. On a follower: the range has one copy less |
 | `read` | A read of a part of the log. Exported by the leader only | Consumers that ask for that part, and a follower that lacks it. Reads of the rest go on |
 | `producer_epoch` | The record of a new producer, or of a new epoch of one | New producers, and producers that start again. Those whose epoch the replica holds go on |
+| `leader_history` | Not a request. The file `fencing-epochs.leader` was found damaged when the node opened the range (from v0.13.0) | Nobody yet. With one more replica down, the range can stay without a leader |
 
 A record that is over the size limit, a gap in a producer's sequence, or an
 offset that retention has removed does not count.
@@ -1828,7 +1829,8 @@ offset that retention has removed does not count.
 producer was told that a refused record is stored. Records acknowledged before
 are not affected. It logged one line with the cause: `cannot write its log` or
 `cannot read its log from offset ...` at ERROR, `producer epoch journal ... could
-not be written` at WARN. **A leader keeps its lease.** Its other metrics look
+not be written` at WARN. For `leader_history` the line names the file and says that it
+`cannot be read`. **A leader keeps its lease.** Its other metrics look
 healthy, `vtop_broker_lease_active` is 1, and no other replica takes over by
 itself.
 
@@ -1872,6 +1874,14 @@ fill at about the same time.
 - **A follower's disk is failing.** Stop that node. If the disk is replaced, do
   not start the replica on the new one: follow
   [a replica's disk was lost](lost-replica-disk.md).
+- **`leader_history`.** While the range has a leader this ends by itself within
+  seconds: the leader writes the file anew when it connects. If it stays, look on the
+  leader at `vtop_broker_follower_connected` for this replica, and at
+  [VtopEpochHistoryBroken](#vtopepochhistorybroken): a leader without a history has none
+  to send. If the node with the damaged file leads itself, it empties the file, but not
+  while a replica of an earlier release was among those it asked. Then it ends with the
+  first change of leader after the upgrade. Without a leader, read
+  [the entry in VtopRangeWithoutLeader](#vtoprangewithoutleader).
 - **`read` on a leader with damaged bytes.** Another replica may hold a good copy.
   Stop the node, so that another one leads, then rebuild the stopped replica from
   the new leader into a new, empty directory
@@ -2161,7 +2171,8 @@ serve. `vtopctl meta range-lease --config <meta client yaml> --topic-uuid ...
 
 | What you find | What it is | What to do |
 |---|---|---|
-| `vtop_broker_campaign_withheld` is 1 | This replica could ask for the lease and holds back | Its WARN line "this replica is not campaigning" gives the `reason` and `next_campaign_in_seconds`. Remove the reason; it then campaigns by itself |
+| `vtop_broker_campaign_withheld` is 1 | This replica could ask for the lease and holds back | Its WARN line "this replica is not campaigning" gives the `reason` and `next_campaign_in_seconds`. Remove the reason; it then campaigns by itself. From v0.13.0 the line can name the replicas in `not_heard` instead: start those that still have their disk |
+| That line names a replica in `cannot_tell`, or a node's log says that its file `fencing-epochs.leader` `cannot be read` (from v0.13.0) | The file may name an epoch that was used, so this replica does not count when another asks before it takes the lease. `vtop_broker_log_failing{operation="leader_history"}` is 1 on it | Start the replica that is down, on the disk it had. The range then has a leader, which writes the file anew. Only if that replica is lost for good, use `vtopctl node promote-unproven` ([the last resort](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). It loses every record that the replica it names does not hold. If the file can be read, the replica's epoch history is broken: [VtopEpochHistoryBroken](#vtopepochhistorybroken) |
 | That reason is `replica_set_mismatch`, or a WARN line says the "configured replica set is not the one metadata recorded" | The node counts a majority of the wrong set. No refusal is counted for it | Configure the node with the recorded set (`vtopctl meta replica-set` prints it) and restart it on the disk it has, or correct the record ([change a range's replica set](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)) |
 | That reason is `metadata_unavailable`, or lines say that metadata does not answer | Without metadata no replica can take or keep the lease | Bring the metadata nodes back, each with the disk it had (a lost metadata voter is replaced through [membership change](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). One whose disk is full ends its process, again after each start, until there is room ([VtopMetaRaftStopped](#vtopmetaraftstopped)). Then exactly one of them should report `vtop_meta_raft_state{state="leader"}` 1 |
 | `vtopctl meta range-lease` prints `expires_at_ms=never` | An administrative lease. It never runs out, so no other replica takes over, and its holder does not lead again after a crash | [Give the lease back](troubleshooting.md#a-range-without-a-leader-after-its-node-restarted) |
@@ -2459,7 +2470,8 @@ records that data may be the last copy of.
 
 **What it means.** The range went through more than 30 fencing epochs in an
 hour. Each one is a change of leader, or a replica that took the lease and then
-refused to be promoted. A healthy range changes epoch only when its leader
+refused to be promoted, or, from v0.13.0, an epoch that a node passed over because
+the replicas knew it already. A healthy range changes epoch only when its leader
 does: in the seven-day soak that was about 4 an hour with a fault injected
 every hour, and 565 an hour once no replica could lead.
 
@@ -2483,7 +2495,10 @@ churn itself.
    skew between the nodes, and at the metadata tier's commit latency
    (`vtop_meta_raft_millis_since_quorum_ack`). A lease shorter than the slowest
    renewal lapses again and again.
-3. `vtopctl meta transitions` lists each epoch, its holder and how it ended.
+3. Did `vtop_broker_epochs_not_used_total` rise? Then metadata granted epochs that
+   the replicas knew already, up to 256 in a row. The rise ends by itself. Read
+   [what an older copy no longer knows](backup-and-recovery.md#what-an-older-copy-no-longer-knows).
+4. `vtopctl meta transitions` lists each epoch, its holder and how it ended.
    From feature level 11 that is the newest 1,024 epochs and every recorded
    promotion; each run of older epochs is one line (`folded=`).
 

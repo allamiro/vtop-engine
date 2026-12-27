@@ -393,15 +393,19 @@ fn a_follower_tells_that_it_knows_no_epoch_only_if_that_is_so() {
     assert_eq!((known, stream), (unknown, REPLICA_HIGHEST_EPOCH_UNKNOWN));
 }
 
+fn damage_the_leaders_history(node: &Replica) {
+    let beside = node.dir.path().join("fencing-epochs.leader");
+    let mut bytes = std::fs::read(&beside).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&beside, bytes).unwrap();
+}
+
 /// The file with the leader's history names the epoch, and it is damaged. What
 /// is left names 18, and the replica knows that this may not be all.
 #[test]
 fn a_follower_that_cannot_read_its_leaders_history_says_that_it_cannot_tell() {
     let (_r, c) = up_to_the_fence_at_20();
-    let beside = c.dir.path().join("fencing-epochs.leader");
-    let mut bytes = std::fs::read(&beside).unwrap();
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(&beside, bytes).unwrap();
+    damage_the_leaders_history(&c);
     let c = c.reopen();
     let (known, stream, history) = asked(&c, REPLICA_HIGHEST_EPOCH_STREAM);
     let unknown = told(&[(OLD_EPOCH, 0)], HighestEpoch::Unknown);
@@ -409,6 +413,32 @@ fn a_follower_that_cannot_read_its_leaders_history_says_that_it_cannot_tell() {
     // An older reader sees the history that it always saw.
     assert_eq!(history, unknown.epoch_starts);
     assert_eq!(known, unknown);
+}
+
+/// A start finds the damaged file, and the metric says so. While the range has a
+/// leader that is over at once: the leader opens its next session with a fence,
+/// the fence brings its history, and that is written in place of the file. A
+/// leader that sends no history replaces nothing.
+#[test]
+fn the_leaders_next_session_replaces_a_damaged_history_file() {
+    let (r, c) = up_to_the_fence_at_20();
+    assert!(!c.node.log_failing().leader_history);
+    damage_the_leaders_history(&c);
+    let c = c.restart(R_EPOCH);
+    let says = |c: &Replica| {
+        let (known, ..) = asked(c, 0);
+        (known.highest_epoch, c.node.log_failing().leader_history)
+    };
+    assert_eq!(says(&c), (HighestEpoch::Unknown, true));
+    c.node.fence(R_EPOCH, &[]).unwrap();
+    assert_eq!(says(&c), (HighestEpoch::Unknown, true));
+
+    c.node.fence(R_EPOCH, &r.node.epoch_starts()).unwrap();
+    assert_eq!(says(&c), (HighestEpoch::AtLeast(R_EPOCH), false));
+    let c = c.restart(R_EPOCH);
+    assert_eq!(says(&c), (HighestEpoch::AtLeast(R_EPOCH), false));
+    catch_up_and_write(&r, &c);
+    assert_c_files_like_r(&r, &c);
 }
 
 /// A leader whose own history broke goes on leading, and sends none when it

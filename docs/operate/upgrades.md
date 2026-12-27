@@ -243,6 +243,70 @@ Expect to be told to keep an old directory whose oldest records retention has re
 replicas since. The line says how many there are. If nobody needs them, and it names nothing else, the
 directory can go.
 
+### A data node asks the replicas before it takes a range's lease
+
+Metadata that was restored from an older copy grants epochs a second time. From
+v0.13.0 a data node asks the replicas which epochs they know, and leads only above
+the ones a majority may have followed. Four things change for you:
+
+- **While too few replicas answer, no epoch is taken any more.** The range has no
+  leader then, as before. The WARN line "this replica is not campaigning" names the
+  replicas that are missing, and the range has a leader again as soon as enough of
+  them are back.
+- **The first leader of a new range has epoch 2** if its replicas are configured
+  with `fencing_epoch: 1`. With 0 it stays 1.
+- **A follower without a `lease` block no longer works beside a leader with one, not
+  even in a new range.** It accepts only the `fencing_epoch` of its config. So up to
+  now it worked until the leader's epoch changed for the first time, and a restart of
+  the leader does that. From v0.13.0 the leader of a new range begins above that
+  number. Give each such follower a `lease` block and `fencing_epoch: 0`, and restart
+  it. It says at its start that it has none, and names this case when it refuses the
+  leader: "This node has no `lease` block". The Helm chart sets
+  both already, and a range whose leader has no `lease` block is not affected.
+- **On a v1 range one wait ends only with a new record.** A node was granted the lease
+  and did not report whether it leads: because it stopped, or because the grant came
+  late and it took the next epoch instead. The next leader may then refuse an old
+  record that a producer sends again, and reads of the newest records, both retryably.
+  Up to now the return of that node ended this too. Any new record does. The leader's
+  WARN line says which of the two it is
+  ([Promotion boundary stuck](https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#promotion-boundary-stuck)).
+
+When a range has a leader, before v0.13.0 and from then on:
+
+| Replicas | Before | From v0.13.0 |
+|---|---|---|
+| One | Leads alone | The same. It asks nobody |
+| Two, one down | No replica can take over. A leader that is up goes on leading, and acknowledges no quorum write | The same, and no epoch is used up |
+| Three, one down | Has a leader | The same, but for the case below the table |
+| Three, two down | As two, one down | The same, and no epoch is used up |
+| A new range whose nodes start one after another | A leader once a majority is up | The same |
+| All restarted at once | A leader once a majority is up and the old lease has run out | The same |
+| A rolling upgrade beside an earlier release | A leader while a majority is up | The same. An earlier release answers with its history, and that counts |
+
+**One case has no leader any more.** A replica finds its file `fencing-epochs.leader`
+damaged when it opens the range, the range has no leader then, and no more replicas are
+up than a majority: two of three, one of them with the damaged file, or two of two, both
+with one. Before, such a replica went on without the file. But the file may name an epoch
+that was used, so now its answer is not enough. Start the replica that is down, and the
+range has a leader. Only if it is lost for good, use `vtopctl node promote-unproven`.
+
+While the range has a leader this repairs itself: the leader writes the file anew when it
+connects to the restarted replica. Until then the replica's log names the file, and
+`vtop_broker_log_failing{operation="leader_history"}` is 1. If that lasts a minute,
+[VtopRangeLogFailing](runbooks.md#vtoprangelogfailing) pages, before a second replica
+fails.
+
+Where there is no leader because too few replicas answer, a node that is up logs the
+WARN line above, `vtop_broker_campaign_withheld` is 1,
+`vtop_broker_promotion_refusals_total` rises, and the alerts are
+[VtopRangeWithoutLeader](runbooks.md#vtoprangewithoutleader) after 2 minutes and
+[VtopPromotionsRefused](runbooks.md#vtoppromotionsrefused) after 10.
+
+A replica of an earlier release does not tell its number, so the protection is
+complete once every replica of a range runs v0.13.0. The order of the upgrade does
+not change. See [what an older copy no longer
+knows](backup-and-recovery.md#what-an-older-copy-no-longer-knows).
+
 ## Upgrading from v0.12.15 to v0.12.16
 
 > **On a cluster:** upgrade every node (`vtop-node`), metadata nodes and data nodes. The release has a

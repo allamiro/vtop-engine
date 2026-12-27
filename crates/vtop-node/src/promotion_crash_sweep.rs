@@ -2150,12 +2150,24 @@ fn reproduction_inherited_record_acknowledged_after_two_failovers_v2() {
 
 #[test]
 fn a_crash_at_every_step_of_a_resend_after_two_failovers_loses_no_record_v1() {
-    inherited_record::assert_sweep(false);
+    inherited_record::assert_sweep(inherited_record::Shape::TwoFailovers, false);
 }
 
 #[test]
 fn a_crash_at_every_step_of_a_resend_after_two_failovers_loses_no_record_v2() {
-    inherited_record::assert_sweep(true);
+    inherited_record::assert_sweep(inherited_record::Shape::TwoFailovers, true);
+}
+
+/// The same when metadata is restored in between from a copy that lacks B's
+/// epoch. Whoever leads next is named as its holder, and wrote nothing under it.
+#[test]
+fn a_crash_at_every_step_after_metadata_forgot_an_epoch_loses_no_record_v1() {
+    inherited_record::assert_sweep(inherited_record::Shape::MetadataForgets, false);
+}
+
+#[test]
+fn a_crash_at_every_step_after_metadata_forgot_an_epoch_loses_no_record_v2() {
+    inherited_record::assert_sweep(inherited_record::Shape::MetadataForgets, true);
 }
 
 /// NOT WANTED, and written down so that a fix is noticed: an acknowledged

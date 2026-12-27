@@ -269,8 +269,11 @@ There are two causes:
      once it has a session with the leader. If the wait goes on after that,
      write a record. Where the WARN says that nothing else ends the wait, only a
      new record does: in a set of four or more replicas, for an epoch from
-     before the last change of the set's members, and with `rival_node` or
-     `inherited_epoch` unknown.
+     before the last change of the set's members, with `rival_node` or
+     `inherited_epoch` unknown, and, from v0.13.0, for an epoch without a
+     verdict. A node reports whether it led under an epoch. If it stopped or
+     restarted before that, or passed the epoch over because the replicas knew it
+     already, nobody can say who wrote under it.
 
 ### Group eviction
 

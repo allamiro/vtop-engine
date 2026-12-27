@@ -2257,7 +2257,8 @@ await_failover_leader() {
 # Right is only one that holds fewer records than another replica, and says so;
 # HAND_ON_REASON is its line. A missed quorum is what it says while it waits for
 # an answer, and no reason to give the range up: the other survivor is there.
-# Everything else fails the scenario.
+# Everything else fails the scenario, also an epoch that replicas know already:
+# no scenario restores metadata from an older copy.
 HAND_ON_REASONS='fewer than a majority of the fenced replicas are at or below this node'
 HAND_ON_REASONS+='|does not reach the quorum-proven boundary|sits below a watermark'
 MOMENTARY_REASONS='too few replicas could confirm|refusing (promotion|to expose the boundary) this round'
@@ -2285,8 +2286,10 @@ could_lead_at() {
 # refusals_of <candidate> <epoch> — each line in which it said why it does not
 # lead at that epoch.
 refusals_of() {
-  { grep -E "refusing (promotion|to expose the boundary).* fencing_epoch=$2( |\$)" "$(candidate_log "$1")" || true; } \
-    | sed 's/^.*vtop_node::lease_agent: //'
+  local refuses='refusing (promotion|to expose the boundary)'
+  refuses+='|metadata granted this node an epoch that replicas of the range know already'
+  { grep -E "($refuses).* fencing_epoch=$2( |\$)" "$(candidate_log "$1")" || true; } \
+    | sed -E 's/^.*vtop_node::lease_agent(::used_epochs)?: //'
 }
 
 # holder_in_logs <epoch> — the candidate whose log says that it held the epoch.

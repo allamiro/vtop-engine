@@ -481,7 +481,10 @@ it. On a v2 range the boundary marker is that record. On a v1 range it is the
 next record a producer sends, and until then a resend is refused and reads
 stop at the mark, both retryably. In a set of up to three replicas whose
 members have not changed since, the return of the node that led in between ends
-the wait as well, if its history shows no record of its epoch. A leader whose
+the wait as well, if its history shows no record of its epoch, and if it had
+reported whether it led. Without that report metadata may name another node than
+the one that led, since after a restore from an older copy it grants an epoch
+twice. A leader whose
 own history does not name the writer of its last record waits for a new record
 after any leader change. The rule is in
 `crates/vtop-broker/src/inherited.rs`, what counts as a possible other record
