@@ -1798,6 +1798,12 @@ pub struct KafkaSource {
     /// first record. `delivered` counts from then on. `None`: the group has no
     /// offset there. No entry: the coordinator has not said.
     stored_at: HashMap<(String, i32), Option<i64>>,
+    /// Where the log of a partition without a position began at the first look,
+    /// but under `latest`. If the group lost its offset, where the ledger ends:
+    /// what is below was archived. Only to count what retention removes before
+    /// the first record, and only once the group has said that it has nothing
+    /// ([`Self::unread_from`]): nothing is read by it. A restart forgets it.
+    log_began: HashMap<(String, i32), i64>,
     /// Partitions with records of which nothing is read, by the look for what
     /// retention removed.
     waiting: crate::waiting::Waiting,
@@ -1999,6 +2005,7 @@ impl KafkaSource {
             begun_over: HashMap::new(),
             past_markers: HashMap::new(),
             stored_at: HashMap::new(),
+            log_began: HashMap::new(),
             waiting: crate::waiting::Waiting::default(),
             unreadable: Default::default(),
             open_transactions: Default::default(),
@@ -2108,11 +2115,12 @@ impl KafkaSource {
         let no_position = no_position.count();
         // Those read from the start of their logs, whatever that is by then.
         let mut from_start = HashSet::new();
+        let latest = resets_to_latest(&self.cfg.auto_offset_reset);
         for (key, at) in answers {
             self.stored_at.insert(key.clone(), at);
             if let Some(at) = at {
                 next.insert(key, at);
-            } else if !resets_to_latest(&self.cfg.auto_offset_reset) {
+            } else if !latest {
                 from_start.insert(key);
             }
         }
@@ -2139,7 +2147,10 @@ impl KafkaSource {
                     end_fell.push((key.clone(), position, low, *high));
                 }
             }
-            if let Some(position) = position {
+            if position.is_none() && !latest {
+                self.log_began.entry(key.clone()).or_insert(low);
+            }
+            if let Some(position) = position.or_else(|| self.unread_from(key)) {
                 self.note_lost(key, position, low);
             }
         }
@@ -2343,6 +2354,16 @@ impl KafkaSource {
         delivered.or_else(left_out_at).or_else(stored_at)
     }
 
+    /// Where `key` is read from if no record of it was read yet and the group
+    /// has nothing of it: where its log began at the first look. Not before the
+    /// group has answered: it can stand further on, and what is below that is
+    /// not lost.
+    fn unread_from(&self, key: &(String, i32)) -> Option<i64> {
+        let has_nothing = matches!(self.stored_at.get(key), Some(None));
+        let began = self.log_began.get(key).copied();
+        began.filter(|_| has_nothing && !self.seen.contains(key))
+    }
+
     /// Count and say what retention removed between `position`, the next
     /// offset to read, and `low`, the oldest one there was then.
     fn note_lost(&mut self, key: &(String, i32), position: i64, low: i64) {
@@ -2493,7 +2514,8 @@ impl KafkaSource {
     /// `first` is the first offset a pass got of `key`. Notes what it stepped
     /// over since the one before.
     fn note_first(&mut self, key: &(String, i32), first: i64) {
-        let Some(expected) = self.next_to_read(key).filter(|&at| at < first) else {
+        let expected = self.next_to_read(key).or_else(|| self.unread_from(key));
+        let Some(expected) = expected.filter(|&at| at < first) else {
             return;
         };
         self.note_begun_over(key, expected);
@@ -3131,6 +3153,7 @@ impl KafkaSource {
         self.begun_over.retain(|key, _| other(key));
         self.past_markers.retain(|key, _| other(key));
         self.stored_at.retain(|key, _| other(key));
+        self.log_began.retain(|key, _| other(key));
         self.seen.retain(other);
         self.unreadable.retain(other);
         self.open_transactions.forget(other);
@@ -3713,6 +3736,8 @@ impl KafkaSource {
                          start of its log: nothing is skipped, and records below \
                          ledger_resume_at that are still there are archived a second time"
                     );
+                    self.stored_at.insert(key.clone(), None);
+                    self.log_began.insert(key, resume_at);
                     continue;
                 }
                 None if latest || !without_id => tracing::warn!(
@@ -3736,6 +3761,7 @@ impl KafkaSource {
                          group's offset once the broker gives it, and auto.offset.reset if there \
                          is none. Records can be archived twice"
                     );
+                    self.log_began.insert(key, resume_at);
                     continue;
                 }
             }
@@ -4931,6 +4957,8 @@ impl KafkaSource {
         self.past_markers
             .retain(|(topic, _), _| live.contains(topic.as_str()));
         self.stored_at
+            .retain(|(topic, _), _| live.contains(topic.as_str()));
+        self.log_began
             .retain(|(topic, _), _| live.contains(topic.as_str()));
         self.seen.retain(|(topic, _)| live.contains(topic.as_str()));
         self.unreadable
@@ -9925,6 +9953,189 @@ mod tests {
         counts(&mut src, further - low);
         assert_eq!(src.assigned, both[1..]);
         assert!(src.unreadable.leaves_out(&both[0]), "precondition");
+    }
+
+    /// Nothing was read of a partition yet, and the group has nothing of it.
+    /// Retention removes records twice, before the next look and between a look
+    /// and the first record. Under `latest` it is not known where the partition
+    /// begins.
+    #[test]
+    fn what_retention_removes_before_the_first_record_is_counted() {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        for reset in ["earliest", "latest"] {
+            let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+            cluster.create_topic("t", 1, 1).unwrap();
+            let mut cfg = cfg();
+            cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+            cfg.auto_offset_reset = reset.into();
+            let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+            // The broker keeps 5 MiB. Each record is a batch of its own.
+            let large = "x".repeat(900_000);
+            let write = |records: usize| {
+                for _ in 0..records {
+                    let record = BaseRecord::<(), str>::to("t").partition(0);
+                    producer.send(record.payload(&large)).unwrap();
+                    producer.flush(Duration::from_secs(10)).unwrap();
+                }
+            };
+            write(1);
+            let key = tp("t", 0);
+            let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+            src.consumer().unwrap();
+            src.assigned = vec![key.clone()];
+            let look = |src: &mut KafkaSource| {
+                src.last_retention_check = None;
+                logged(|| src.report_retention_gaps()).1
+            };
+            let begins = |src: &KafkaSource| {
+                let asked = src.consumer.as_ref().unwrap();
+                let ends = asked.fetch_watermarks("t", 0, Duration::from_secs(10));
+                ends.unwrap().0
+            };
+            // The group's coordinator can need a moment to come up.
+            let answered = (0..50).any(|_| {
+                look(&mut src);
+                std::thread::sleep(Duration::from_millis(20));
+                src.stored_at.contains_key(&key)
+            });
+            assert!(answered, "the group says that it has nothing");
+            assert_eq!(begins(&src), 0);
+
+            write(9);
+            let low = begins(&src);
+            assert!(low > 1, "precondition: the broker has removed records");
+            let removed = "retention removed records this source had not read";
+            let lines = look(&mut src);
+            if reset == "latest" {
+                assert!(!lines.iter().any(|line| line.contains(removed)));
+                assert!(src.pending_lost.is_empty());
+                continue;
+            }
+            let said = one_line(&lines, removed);
+            let expected = format!("resuming_from=0 oldest_available={low} records_lost={low}");
+            assert!(said.contains(&expected), "{said}");
+            let lost = |src: &KafkaSource| src.pending_lost.get("t").copied().unwrap_or(0);
+            assert_eq!(lost(&src), low as u64);
+            look(&mut src);
+            assert_eq!(lost(&src), low as u64, "counted once");
+
+            write(2);
+            let first = begins(&src);
+            assert!(first > low + 1, "precondition");
+            src.note_first(&key, first);
+            src.settle_steps();
+            assert_eq!(lost(&src), first as u64);
+
+            // From the first record on this process has a position of its own.
+            src.seen.insert(key.clone());
+            write(2);
+            look(&mut src);
+            assert_eq!(lost(&src), first as u64);
+        }
+    }
+
+    /// The group's coordinator is away at the first look, and retention removes
+    /// records before it answers. They are counted then, from the start of the
+    /// log at that first look on.
+    #[test]
+    fn what_retention_removes_before_the_group_answers_is_counted_later() {
+        use rdkafka::mocking::MockCoordinator;
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        let cluster = rdkafka::mocking::MockCluster::new(2).unwrap();
+        cluster.create_topic("t", 1, 1).unwrap();
+        cluster.partition_leader("t", 0, Some(1)).unwrap();
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+        let group = MockCoordinator::Group(cfg.consumer_group.clone());
+        cluster.coordinator(group, 2).unwrap();
+        let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+        // The broker keeps 5 MiB. Each record is a batch of its own.
+        let large = "x".repeat(900_000);
+        let write = |records: usize| {
+            for _ in 0..records {
+                let record = BaseRecord::<(), str>::to("t").partition(0);
+                producer.send(record.payload(&large)).unwrap();
+                producer.flush(Duration::from_secs(10)).unwrap();
+            }
+        };
+        write(1);
+        let key = tp("t", 0);
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+        src.consumer().unwrap();
+        src.assigned = vec![key.clone()];
+        let look = |src: &mut KafkaSource| {
+            src.last_retention_check = None;
+            src.report_retention_gaps();
+        };
+        cluster.broker_down(2).unwrap();
+        // The leader can need a moment to be found.
+        let is_kept = (0..5).any(|_| {
+            look(&mut src);
+            src.log_began.contains_key(&key)
+        });
+        assert!(is_kept, "the start of the log at the first look");
+        assert!(!src.stored_at.contains_key(&key), "precondition: no answer");
+
+        write(9);
+        look(&mut src);
+        assert!(!src.stored_at.contains_key(&key), "precondition: no answer");
+        assert!(
+            src.pending_lost.is_empty(),
+            "the group can stand further on"
+        );
+
+        cluster.broker_up(2).unwrap();
+        let answered = (0..50).any(|_| {
+            look(&mut src);
+            std::thread::sleep(Duration::from_millis(100));
+            src.stored_at.contains_key(&key)
+        });
+        assert!(answered, "the group says that it has nothing");
+        let asked = src.consumer.as_ref().unwrap();
+        let (low, _) = asked
+            .fetch_watermarks("t", 0, Duration::from_secs(10))
+            .unwrap();
+        assert!(low > 1, "precondition: the broker has removed records");
+        let lost = src.pending_lost.get("t").copied();
+        assert_eq!(lost, Some(low as u64), "from the first look on");
+    }
+
+    /// The group lost its offset, and what the ledger has is archived again from
+    /// the start of the log. What retention removes of that is not lost. While the
+    /// group does not answer, it can stand further on than the ledger: then
+    /// nothing is compared.
+    #[test]
+    fn what_the_ledger_has_is_not_lost_when_the_group_forgot_it() {
+        let key = tp("t", 0);
+        for (answered, without_id) in [(true, false), (false, true)] {
+            let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+            let own = ResumePoint {
+                key: key.clone(),
+                end: 99,
+                without_id,
+            };
+            let nothing = answered.then(|| (key.clone(), None));
+            src.place_by_ledger(vec![own], &nothing.into_iter().collect());
+            assert_eq!(src.next_to_read(&key), None, "read as the reset says");
+            assert_eq!(src.unread_from(&key), answered.then_some(100));
+            src.stored_at.insert(key.clone(), Some(500));
+            assert_eq!(src.unread_from(&key), None, "the group stands at 500");
+            src.stored_at.insert(key.clone(), None);
+            assert_eq!(src.unread_from(&key), Some(100), "it has nothing");
+        }
+    }
+
+    /// The log of a topic that was deleted and created again begins anew, so
+    /// what was known of the old one counts nothing in it.
+    #[test]
+    fn where_a_log_began_is_forgotten_with_its_topic() {
+        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
+        for topic in ["again", "gone", "stays"] {
+            src.log_began.insert(tp(topic, 0), 7);
+        }
+        src.forget_partitions(&|key| key.0 == "again");
+        src.prune_partition_cache(&["again".into(), "stays".into()]);
+        assert_eq!(src.log_began, HashMap::from([(tp("stays", 0), 7)]));
     }
 
     /// Audit K5: a step is a loss up to where the log starts, and only once.
