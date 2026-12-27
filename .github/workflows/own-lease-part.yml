@@ -1,0 +1,98 @@
+name: scratch restart own lease
+on:
+  push:
+    branches: [scratch/restart-own-lease]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-restart-own-lease
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  lint:
+    name: fmt, and clippy of vtop-node and vtop-meta
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: bad=0; cargo fmt --all --check || bad=1; cargo clippy -p vtop-node -p vtop-meta --all-targets --keep-going --locked -- -D warnings || bad=1; exit $bad
+      - name: shellcheck and bats of the live chaos harness
+        if: ${{ always() }}
+        run: |
+          bad=0
+          docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0 -x -P scripts/live-chaos/scenarios \
+            scripts/live-chaos/lib.sh scripts/live-chaos/scenarios/*.sh || bad=1
+          docker run --rm -v "$PWD:/code" -w /code bats/bats:1.13.0 scripts/tests/live-chaos-failover.bats || bad=1
+          exit $bad
+      - name: promtool on the alert rules
+        if: ${{ always() }}
+        run: |
+          for what in "check rules vtop-rules.yaml" "test rules tests/vtop-rules.test.yaml"; do
+            # shellcheck disable=SC2086
+            docker run --rm --network none -v "$PWD/observability/prometheus:/rules:ro" -w /rules --entrypoint promtool \
+              prom/prometheus@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2 $what || exit 1
+          done
+      - name: naming, egress claims, formats and runbooks
+        if: ${{ always() }}
+        run: |
+          bad=0
+          bash scripts/check-naming.sh || bad=1
+          bash scripts/check-egress-claims.sh || bad=1
+          python -m pip install --quiet --require-hashes -r observability/prometheus/requirements.txt || bad=1
+          python scripts/check-alert-runbooks.py || bad=1
+          python scripts/check-format-registry.py || bad=1
+          exit $bad
+  proof:
+    needs: lint
+    name: ${{ matrix.part.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part:
+          - name: tests of vtop-node and vtop-meta
+            run: cargo test -p vtop-node -p vtop-meta --no-fail-fast --locked
+          - name: without one part
+            run: bash .github/own-lease-without.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: ${{ matrix.part.run }}
+        shell: bash
+      - name: scenarios with a leader that holds a lease
+        if: ${{ always() && matrix.part.name == 'tests of vtop-node and vtop-meta' }}
+        env:
+          CHAOS_PROFILE: debug
+          CHAOS_WORKDIR: ${{ runner.temp }}/chaos
+          CHAOS_SCENARIOS: "23 39"
+        run: |
+          scripts/live-chaos/install-kafka-client.sh
+          cargo build --locked -p vtop-node --bin vtop-node
+          cargo build --locked -p vtop-cli --no-default-features --bin vtopctl
+          scripts/live-chaos/run-all.sh
+          CHAOS_39_UNLOCKED=1 CHAOS_WORKDIR=$RUNNER_TEMP/chaos/unlocked CHAOS_SCENARIOS=39 scripts/live-chaos/run-all.sh
+          for seed in 1 2 3 4; do CHAOS_611_SEED=$seed CHAOS_WORKDIR=$RUNNER_TEMP/chaos/seed-$seed CHAOS_SCENARIOS=23 scripts/live-chaos/run-all.sh; done
+      - name: scenario 39 with release binaries, for the numbers
+        if: ${{ always() && matrix.part.name == 'tests of vtop-node and vtop-meta' }}
+        env:
+          CHAOS_PROFILE: release
+          CHAOS_SCENARIOS: "39"
+        run: |
+          cargo build --release --locked -p vtop-node --bin vtop-node
+          cargo build --release --locked -p vtop-cli --no-default-features --bin vtopctl
+          for n in 1 2 3; do CHAOS_WORKDIR=$RUNNER_TEMP/chaos/release-$n scripts/live-chaos/run-all.sh; done
+          CHAOS_39_UNLOCKED=1 CHAOS_WORKDIR=$RUNNER_TEMP/chaos/release-unlocked scripts/live-chaos/run-all.sh
+      - name: did a restart in a scenario wait for the lock
+        if: ${{ always() && matrix.part.name == 'tests of vtop-node and vtop-meta' }}
+        run: |
+          cd "$RUNNER_TEMP/chaos" || exit 0
+          echo "logs of nodes that got ready: $(grep -rl --include='*.log' data_node_ready . | wc -l)"
+          grep -rnE --include='*.log' 'another process holds|is free after|cannot lock' . | grep 'data\.lock' || echo "no start waited for data.lock"
+          grep -rhoE --include='*.log' 'this node has a lease whose epoch may have been used.*' . | sort | uniq -c
