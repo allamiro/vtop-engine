@@ -100,7 +100,7 @@ Scoreboard (each system in its primary profile; VTOP's row is always present):
 
 ### (a) CPU and store requests per GiB archived
 
-CPU-seconds from the tool container's cgroup counters; PUT and GET from the store's own request counters. VTOP reads objects back by design.
+CPU-seconds from the tool container's cgroup counters; PUT and GET from the store's own request counters. VTOP reads objects back by design. PUT per GiB is not on an equal footing: each tool closes an object at 32 MiB, and each counts other bytes (the drain's page has them).
 
 ![(a) CPU and store requests per GiB archived](summary/img/summary-a-cost.png)
 
