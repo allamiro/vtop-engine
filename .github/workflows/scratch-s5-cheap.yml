@@ -1,0 +1,107 @@
+name: scratch spool (throwaway)
+on:
+  push:
+    branches: [scratch/spool-same-inode]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: It compiles
+        timeout-minutes: 45
+        run: cargo check -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked --keep-going
+      - name: The files that changed
+        if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-core -p vtop-state -p vtop-adapters --lib --locked --no-fail-fast
+      - if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast \
+            --lib -- --nocapture coverage:: same_bytes:: rebuild:: source_matrix 2>&1 | tee lib.log
+          grep -E 'looks for a file|NOT SHOWN' lib.log || true
+      - if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --test renamed_unlisted 2>&1 | tee renamed.log
+          grep -q 'test result: ok. 20 passed' renamed.log
+          ! grep -q 'not set; skipping' renamed.log
+      - if: always()
+        run: cargo clippy -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked -- -D warnings
+      - name: Without each part its test fails
+        if: ${{ !cancelled() }}
+        timeout-minutes: 200
+        run: |
+          cat > /tmp/put.py <<'P'
+          import sys
+          p, a, b = sys.argv[1:]
+          s = open(p).read()
+          assert s.count(a) == 1, a
+          open(p, 'w').write(s.replace(a, b))
+          P
+          bad=0
+          without() {
+            echo "::group::$1: $2 ($6)"
+            cp "$1" /tmp/keep.rs
+            python3 /tmp/put.py "$1" "$2" "$3"
+            cargo test $5 --locked -- $6 2>&1 | tee /tmp/lost.log || true
+            cp /tmp/keep.rs "$1"
+            echo "::endgroup::"
+            if grep -q "test result: FAILED. 0 passed; $4 failed" /tmp/lost.log; then
+              echo "fails without: $2"
+            else
+              echo "NOT CAUGHT: $2"; bad=1
+            fi
+          }
+          without crates/vtop-adapters/src/syslog_spool_source.rs '.or_else(|| continuity::made_again(last_seen.as_ref(), opened.born))' '' 1 '-p vtop-adapters --lib' 'a_spool_made_at_another_time_is_read'
+          without crates/vtop-adapters/src/syslog_spool_source.rs '&& !is_other' '&& (!is_other || is_other)' 1 '-p vtop-adapters --lib' 'a_range_of_a_spool_made_at_another'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'if trusts_births && continuity::is_other_birth(born, current_born) {' 'if false && continuity::is_other_birth(born, current_born) {' 1 '-p vtop-adapters --lib' 'a_range_of_a_spool_made_at_another'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'if trusts_births && continuity::is_other_birth(seen.born, current_born) {' 'if false && continuity::is_other_birth(seen.born, current_born) {' 1 '-p vtop-adapters --lib' 'a_batch_of_the_new_spool_is_recovered'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'if continuity::is_other_birth(born, marker.born().and_then(recorded_ctime)) {' 'if false && continuity::is_other_birth(born, None) {' 1 '-p vtop-adapters --lib' 'a_range_of_a_spool_made_at_another'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'if c.trusts_births() && continuity::is_other_birth(seen.born, born) {' 'if false && continuity::is_other_birth(seen.born, born) {' 1 '-p vtop-adapters --lib' 'a_range_of_a_spool_made_at_another'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'born: born.or(kept_born),' 'born: { let _ = born; kept_born },' 1 '-p vtop-adapters --lib' 'a_batch_of_the_new_spool_is_recovered'
+          without crates/vtop-adapters/src/syslog_spool_source.rs '&& !(cursor.trusts_births() && continuity::is_other_birth(seen.born, current.born))' '' 1 '-p vtop-adapters --lib' 'a_spool_made_at_another_time_is_not_skippable'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'self.other_births += 1;' 'self.other_births += 0;' 1 '-p vtop-adapters --lib' 'birth_times_that_change_with_every'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'if self.trusts_births() && was.is_some() && was == seen.born {' 'if false && was == seen.born {' 1 '-p vtop-adapters --lib' 'birth_times_that_change_with_every'
+          without crates/vtop-adapters/src/lost_range.rs 'if self.born.is_some() && continuity::is_other_birth(self.born, continuity::born(file)) {' 'if false && continuity::is_other_birth(self.born, None) {' 1 '-p vtop-adapters --lib' 'a_range_of_a_spool_made_at_another'
+          without crates/vtop-cli/src/engine.rs 'ss.seed_birth(&c.path, born);' 'let _ = born;' 2 '-p vtop-cli --no-default-features --features postgres,failpoints --test renamed_unlisted' 'a_new_spool_with_the_inode'
+          without crates/vtop-cli/src/engine.rs $'Box::pin(self.name_ranges_of_replaced(adapter, replaced, &read_again, &discontinued))\n                .await;' 'let _ = (&replaced, &read_again);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_failed_range_is_named_by_the_pass'
+          without crates/vtop-cli/src/engine.rs $'Box::pin(self.name_ranges_of_replaced(adapter, replaced, &read_again, &discontinued))\n                .await;' 'let _ = (&replaced, &read_again);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --test stable_object_keys' 'a_range_rewritten_in_place'
+          without crates/vtop-cli/src/engine.rs $'if owed::is_judged(source_type) {\n                        // Only the lowest' $'if false && owed::is_judged(source_type) {\n                        // Only the lowest' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_that_fails_with_one_of_the_new'
+          without crates/vtop-cli/src/engine.rs '} else if owed::is_judged(&source_type) {' '} else if false && owed::is_judged(&source_type) {' 2 '-p vtop-cli --no-default-features --features postgres,failpoints --test renamed_unlisted' 'a_lost_range_is_not_read_from'
+          without crates/vtop-cli/src/rebuild.rs 'return end_position(&w.end) > through;' 'return end_position(&w.end) > through || through >= position;' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_archived_under_another_cut'
+          without crates/vtop-cli/src/engine/owed.rs $'failed.retain(|window| {\n                !read_again' $'failed.retain(|window| {\n                true || !read_again' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_read_again_before'
+          without crates/vtop-cli/src/engine/owed.rs '            self.owed.forget_outdated(window);' '' 2 '-p vtop-cli --no-default-features --features postgres,failpoints --test renamed_unlisted' 'a_lost_range_is_not_read_from'
+          without crates/vtop-cli/src/engine/owed.rs 'if window.bounded {' 'if window.bounded && !window.bounded {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --test stable_object_keys' 'a_range_rewritten_in_place'
+          without crates/vtop-cli/src/engine/owed.rs 'Err(e) if e.kind() == IS_REPLACED => {}' 'Err(e) if false && e.kind() == IS_REPLACED => {}' 2 '-p vtop-cli --no-default-features --features postgres,failpoints --test renamed_unlisted' 'a_lost_range_is_not_read_from'
+          without crates/vtop-adapters/src/lost_range.rs 'if self.born.is_some() && continuity::is_other_birth(self.born, continuity::born(file)) {' 'if false && continuity::is_other_birth(self.born, None) {' 2 '-p vtop-cli --no-default-features --features postgres,failpoints --test renamed_unlisted' 'a_lost_range_is_not_read_from'
+          git diff --exit-code -- crates
+          exit $bad
