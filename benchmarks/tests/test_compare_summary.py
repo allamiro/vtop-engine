@@ -217,8 +217,9 @@ def test_the_committed_split_runs_are_all_on_the_summary():
         for run in regenerate.current_runs(kind):
             name = os.path.basename(run)
             assert f"`{name}`" in page.split("## Where VTOP is behind", 1)[0], f"{name} is not in the status table"
-            drawn = not summary.other_profiles(summary.load(kind, run, registry.load()))
-            assert (f"Source: `{name}`" in page) == drawn, f"{name}: drawn on the summary or not, against its profiles"
+            drawn = not summary.set_aside(summary.load(kind, run, registry.load()))
+            assert (f"Source: `{name}`" in page) == drawn, (
+                f"{name}: drawn on the summary or not, against its profiles and products")
 
 
 def test_two_runs_of_a_kind_that_measured_the_same_cell_are_refused(tmp_path):
@@ -238,6 +239,15 @@ def test_a_run_in_another_profile_is_not_the_kind_s_comparison(tmp_path):
                                                          plan_name="verify-readback"), reg)
     assert summary.other_profiles(full) == []
     assert summary.other_profiles(readback) == [("vtop", "verify-readback")]
+
+
+def test_a_run_of_one_product_in_another_profile_is_listed_with_its_profile(tmp_path):
+    fixture = importlib.import_module("archive_compare.fixture")
+    readback = summary.load("archive", fixture.write_run(str(tmp_path), "archive-readback",
+                                                         plan_name="verify-readback"), registry.load())
+    lines = summary._aside_lines([readback._replace(systems=["vtop"])])
+    assert "- `archive-readback` ran VTOP only, in `verify-readback`: [full report](" in "\n".join(lines)
+    assert "one profile per product" not in "\n".join(lines), "a run of one product is listed once"
 
 
 def test_two_directories_with_one_run_id_and_different_results_are_refused(tmp_path):

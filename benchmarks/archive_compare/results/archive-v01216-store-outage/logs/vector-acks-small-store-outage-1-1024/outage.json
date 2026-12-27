@@ -1,0 +1,37 @@
+[
+ {
+  "started_at": 1798349929.5686135,
+  "ends_at": 1798349949.5686135,
+  "refused": 20,
+  "cut": 0,
+  "handed_back": {}
+ },
+ {
+  "started_at": 1798349965.6619465,
+  "ends_at": 1798349985.6619465,
+  "refused": 14,
+  "cut": 0,
+  "handed_back": {}
+ },
+ {
+  "started_at": 1798350001.7522519,
+  "ends_at": 1798350021.7522519,
+  "refused": 31,
+  "cut": 0,
+  "handed_back": {}
+ },
+ {
+  "started_at": 1798350041.1081853,
+  "ends_at": 1798350061.1081853,
+  "refused": 45,
+  "cut": 0,
+  "handed_back": {}
+ },
+ {
+  "started_at": 1798350078.2835135,
+  "ends_at": 1798350098.2835135,
+  "refused": 40,
+  "cut": 0,
+  "handed_back": {}
+ }
+]

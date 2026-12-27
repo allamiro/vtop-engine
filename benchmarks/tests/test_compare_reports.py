@@ -340,3 +340,33 @@ def test_a_chart_of_a_column_that_older_live_runs_did_not_fill_is_left_out_and_n
         text = page.read_text()
         assert (f"## {title}" in text) is not blank and ("| object size p50, bytes |" in text) is not blank
         assert (title in text.split("Not run in this plan, so not drawn: ")[1].split("\n")[0]) is blank
+
+
+def test_a_page_s_heading_names_only_the_products_that_ran():
+    # A run of VTOP alone was headed "VTOP, Vector and Fluent Bit", with no figure of the other two on the page.
+    title = "Files and a syslog spool to object storage: VTOP, Vector and Fluent Bit"
+    assert creport.page_title(title, ["VTOP", "Vector", "Fluent Bit"]) == title
+    assert creport.page_title(title, ["VTOP", "Fluent Bit", "Vector"]) == title, "the title's own order is kept"
+    assert creport.page_title(title, ["VTOP"]) == "Files and a syslog spool to object storage: VTOP only"
+    two = "Files and a syslog spool to object storage: VTOP and Vector"
+    assert creport.page_title(title, ["VTOP", "Vector"]) == two
+    four = "Upload over a long, lossy and policed link: VTOP, aws-cli, rclone and s5cmd"
+    assert creport.page_title(four, ["VTOP", "aws-cli", "rclone", "s5cmd"]) == four
+    assert creport.page_title(four, ["VTOP", "rclone", "s5cmd"]) == (
+        "Upload over a long, lossy and policed link: VTOP, rclone and s5cmd")
+
+
+def test_every_committed_page_is_headed_by_the_products_of_its_run():
+    for kind in regenerate.kinds():
+        spec = importlib.import_module(f"{kind}_compare.report").REPORT
+        named = re.split(r", | and ", spec.title.partition(":")[2].strip())
+        for run in regenerate.current_runs(kind):
+            with open(os.path.join(run, "environment.json"), encoding="utf-8") as handle:
+                ran = json.load(handle)["plan"]["systems"]
+            doc = f"docs/benchmarks/{spec.doc_name}.md"  # the kind's page, for a run that names none
+            if os.path.exists(os.path.join(run, "report.json")):
+                with open(os.path.join(run, "report.json"), encoding="utf-8") as handle:
+                    doc = json.load(handle).get("doc", doc)
+            with open(os.path.join(regenerate.REPO, doc), encoding="utf-8") as handle:
+                heading = re.search(r"^# (.+)$", handle.read(), re.M).group(1)
+            assert (heading == spec.title) == (len(ran) >= len(named)), f"{doc}: {heading!r} for a run of {ran}"

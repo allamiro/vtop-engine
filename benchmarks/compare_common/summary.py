@@ -413,6 +413,16 @@ def other_profiles(m: Measured) -> list[tuple[str, str]]:
     return [(s, m.profiles[s]) for s in m.systems if m.profiles[s] != m.spec.kind.profiles[s][0]]
 
 
+def alone(m: Measured) -> bool:
+    """A run of one product: it has a page of its own, and nothing here to be compared with."""
+    return len(m.systems) == 1
+
+
+def set_aside(m: Measured) -> bool:
+    """Committed and not drawn on the summary: one product only, or a product in another profile."""
+    return alone(m) or bool(other_profiles(m))
+
+
 def kind_page(kind: str, run_dir: str | None = None) -> str:
     """The page that holds a run's full report, relative to the summary: the kind's default page, or the page the
     run's `report.json` names (a split plan's runs each write their own, see run_outputs.py)."""
@@ -450,9 +460,9 @@ def build(runs: Mapping[str, str | Sequence[str]], repo: str, *, doc_path: str |
     dirs = {kind: [runs[kind]] if isinstance(runs[kind], str) else list(runs[kind]) for kind in runs}
     committed = {kind: distinct_runs(kind, [load(kind, run_dir, reg) for run_dir in dirs[kind]])
                  for kind in KIND_ORDER if dirs.get(kind)}
-    aside = [m for kind_runs in committed.values() for m in kind_runs if other_profiles(m)]
+    aside = [m for kind_runs in committed.values() for m in kind_runs if set_aside(m)]
     measured = {kind: drawn for kind, kind_runs in committed.items()
-                if (drawn := [m for m in kind_runs if not other_profiles(m)])}
+                if (drawn := [m for m in kind_runs if not set_aside(m)])}
     sources = {chart.name: chart_runs(chart, measured[chart.kind])
                for case in USE_CASES for chart in case.charts if chart.kind in measured}
     drawn_from = {chart.name: combine(chart, sources[chart.name])
@@ -576,11 +586,25 @@ def _status_table(measured: Mapping[str, Sequence[Measured]], doc_dir: str, reg:
 def _aside_lines(aside: Sequence[Measured]) -> list[str]:
     if not aside:
         return []
-    lines = ["Committed and not drawn on this page, because a chart here holds one profile per product:", ""]
-    for m in aside:
-        ran = ", ".join(f"{m.names[s]} in `{profile}`" for s, profile in other_profiles(m))
-        lines.append(f"- `{m.env['run_id']}` ran {ran}: [full report]({kind_page(m.name, m.run_dir)}).")
-    return [*lines, ""]
+    lines: list[str] = []
+    profiles = [m for m in aside if not alone(m)]
+    if profiles:
+        lines += ["Committed and not drawn on this page, because a chart here holds one profile per product:", ""]
+        for m in profiles:
+            ran = ", ".join(f"{m.names[s]} in `{profile}`" for s, profile in other_profiles(m))
+            lines.append(f"- `{m.env['run_id']}` ran {ran}: [full report]({kind_page(m.name, m.run_dir)}).")
+        lines.append("")
+    single = [m for m in aside if alone(m)]
+    if single:
+        lines += ["Committed and not drawn on this page, because a chart here compares products and these runs ran "
+                  "one:", ""]
+        for m in single:
+            only = m.names[m.systems[0]]
+            profile = "".join(f", in `{p}`" for _, p in other_profiles(m))
+            lines.append(f"- `{m.env['run_id']}` ran {only} only{profile}: "
+                         f"[full report]({kind_page(m.name, m.run_dir)}).")
+        lines.append("")
+    return lines
 
 
 def _standing_section(scores_by_case: Mapping[str, Mapping[str, list[creport.Score]]],

@@ -31,7 +31,13 @@ How does VTOP's actual job, archiving telemetry to object storage under the comm
 
 Committed and not drawn on this page, because a chart here holds one profile per product:
 
+- `archive-v01216-store-outage` ran VTOP in `strong-small`, Vector in `acks-small`: [full report](archive-comparison-store-outage.md).
 - `archive-v0127-readback` ran VTOP in `verify-readback`: [full report](archive-comparison-readback.md).
+
+Committed and not drawn on this page, because a chart here compares products and these runs ran one:
+
+- `spool-v01216-drain-vtop` ran VTOP only: [full report](spool-comparison-drain-spool-source.md).
+- `spool-v01216-spool-correct` ran VTOP only: [full report](spool-comparison-spool-source.md).
 
 ## Where VTOP is behind, level and ahead
 

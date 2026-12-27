@@ -247,6 +247,7 @@ nav:
       - Reproducing the charts: benchmarks/reproduce.md
       - Kafka comparison: benchmarks/kafka-comparison.md
       - Kafka failover: benchmarks/kafka-failover.md
+      - AWS results, v0.12.16: benchmarks/aws-v0.12.16.md
       - AWS results, v0.12.7: benchmarks/aws-v0.12.7.md
       - AWS results, v0.11.1: benchmarks/aws-v0.11.1.md
       - Kafka whole-replica-set crash: benchmarks/kafka-crash.md
@@ -256,10 +257,13 @@ nav:
       - Archive comparison, store kills: benchmarks/archive-comparison-store-kills.md
       - Archive comparison, time kills and fault: benchmarks/archive-comparison-time-kills-fault.md
       - Archive comparison, read-back fault: benchmarks/archive-comparison-readback.md
+      - Archive comparison, store outage: benchmarks/archive-comparison-store-outage.md
       - Link comparison: benchmarks/link-comparison.md
       - Spool comparison, drain: benchmarks/spool-comparison-drain.md
       - Spool comparison, crash: benchmarks/spool-comparison-crash.md
       - Spool comparison, rotation: benchmarks/spool-comparison-rotation.md
+      - Spool source, kills and rotation: benchmarks/spool-comparison-spool-source.md
+      - Spool source, drain: benchmarks/spool-comparison-drain-spool-source.md
       - AWS plan, v0.11.0: benchmarks/aws-v0.11.0.md
       - Throughput research: THROUGHPUT_RESEARCH.md
       - Egress transport research: EGRESS_TRANSPORT_RESEARCH.md

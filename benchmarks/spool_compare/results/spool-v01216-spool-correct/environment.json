@@ -1,0 +1,221 @@
+{
+  "commands": [
+    "VTOP_ENGINE_REF=v0.12.16 python3 benchmarks/spool_compare/run.py --plan jan-spool-correct --host-class dedicated --budget-minutes 251 --run-id spool-v01216-spool-correct"
+  ],
+  "comparable": {
+    "config_sha256": {
+      "vtop": {
+        "strong": "c3020bd074eaab062f84f11580db981ede048316e11c24864dc038a0d78c6207"
+      }
+    },
+    "docker_cgroup_version": "2",
+    "docker_platform": "Docker Engine - Community",
+    "docker_server_version": "29.10.2",
+    "docker_storage_driver": "overlayfs",
+    "docker_vm_arch": "x86_64",
+    "docker_vm_cpus": 16,
+    "docker_vm_kernel": "7.0.0-1021-aws",
+    "docker_vm_memory_bytes": 33081937920,
+    "harness_image": "python:3.12.16-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b",
+    "host_class": "dedicated",
+    "host_cpu": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "host_disk": "Amazon Elastic Block Store, non-rotational (kernel flag), nvme, ext4",
+    "host_logical_cpus": "16",
+    "host_memory_bytes": "33081937920",
+    "host_os": "Linux 7.0.0-1021-aws",
+    "images": {
+      "vtop": "sha256:ef6c5fee5e8e48bd6b8eebb06cf812abcbdf85750a350f3250205f5e9bee8912"
+    },
+    "minio_image": "vtop-minio:RELEASE.2025-09-07T16-13-09Z",
+    "tool_limits": "2 CPUs, 2g, no swap",
+    "vtop_commit": "63ff8bf007ea08eebb174e7db3fcd124ba0370eb",
+    "vtop_engine_tree": "ec1ccdccc6c7",
+    "vtop_release": "v0.12.16"
+  },
+  "configs": {
+    "vtop": {
+      "strong": {
+        "path": "benchmarks/spool_compare/tools/vtop/strong.yaml",
+        "sha256": "c3020bd074eaab062f84f11580db981ede048316e11c24864dc038a0d78c6207",
+        "text": "# VTOP, profile `strong` (the default commit rule), for the spool comparison (#748).\n# Every setting names the page it comes from: docs/configure/reference.md (the\n# reference for every config.yaml key) and examples/config.yaml at the commit\n# under test.\n#\n# telemetry: VTOP has no usage reporting; OpenTelemetry export runs only when an\n# OTEL_EXPORTER_OTLP_*ENDPOINT is set, and the compose file sets\n# OTEL_SDK_DISABLED=true (crates/vtop-observe/src/otel/settings.rs).\n\nengine:\n  name: spool-bench\n  tenant: bench\n  # docs/configure/reference.md \"engine.state_store\": SQLite on the tool's own data volume,\n  # the same volume class as every other tool's state.\n  state_store: \"sqlite:///data/state/vtop-state.db\"\n  work_dir: /data/work\n  work_retention_seconds: 86400\n  work_max_bytes: 10737418240\n  log_level: INFO\n\nbatching:\n  # #744 rule 15: about 32 MiB or 60 s per object, whichever first; records unbounded.\n  # docs/configure/reference.md \"batching.max_bytes\", \"batching.max_batch_age_seconds\".\n  max_records: 100000000\n  max_bytes: 33554432\n  max_batch_age_seconds: 60\n  # The shipped default (examples/config.yaml \"max_concurrent_batches\").\n  max_concurrent_batches: 8\n\ncompression:\n  # #744 rule 15: gzip at the tool's documented default level (examples/config.yaml\n  # \"compression\": the code default is gzip level 6).\n  type: gzip\n  level: 6\n\nsources:\n  # docs/configure/reference.md \"sources.file.paths\" and \"sources.syslog_spool.paths\":\n  # the active file and its rotated names (app.log.1, app.log.2, ...), the same\n  # pattern every tool here is given: a backlog is written across rotated files\n  # before the tool starts (#748 `drain`). A file renamed while it is being read\n  # is followed by inode (crates/vtop-adapters/src/rotated.rs).\n  # The generator writes one of the two directories per run (the `source` variant).\n  file:\n    enabled: true\n    paths:\n      - /spool/file/app.log*\n  syslog_spool:\n    enabled: true\n    paths:\n      - /spool/syslog-spool/app.log*\n\nupload:\n  # docs/configure/reference.md \"upload\": the native S3 backend against the lab MinIO.\n  # In crash and fault cells `minio` resolves to the S3 tap, which forwards to the store.\n  backend: s3_native\n  bucket: bench\n  prefix: \"vtop/\"\n  endpoint_url: http://minio:9000\n  region: us-east-1\n  force_path_style: true\n  # The lab store is plaintext (examples/config.yaml \"verify_tls\": the explicit lab opt-out).\n  verify_tls: false\n  create_bucket: true\n  # The default: VERIFIED needs a digest derived from stored content.\n  require_strong_verification: true\n\npartitioning:\n  template: \"source={source}/format={format}/\"\n"
+      }
+    }
+  },
+  "deviations": [
+    "VTOP stores each line as read (newline-framed syslog, gzip); Vector and Fluent Bit wrap each line in a JSON object (their documented JSON output). The checker reads the id token in either form; object sizes and MiB/s are of SOURCE bytes, so the wrapping does not change them (rule 15).",
+    "Fluent Bit's S3 output has no byte-and-age pair identical to the others': `total_file_size 32M` and `upload_timeout 60s` are the closest documented settings.",
+    "Every tool reads the active file and its rotated names (`app.log*`): a backlog is written across rotated files before the tool starts. Rotated names are `app.log.<k>`, k never reused, never deleted. The live cells start on an empty spool, and there Fluent Bit reads `app.log` alone: its documentation says that a pattern matching rotated files makes it read them again, which is what it does with a copytruncate copy in the other cells.",
+    "Fluent Bit runs with `db.sync full` and `storage.sync full`, not its defaults (`normal`): its documentation gives `db.sync full` a high I/O performance cost, so its drain rate here is that of its safest settings.",
+    "Time to store-visible uses the generator's write time and MinIO's LastModified (milliseconds), both on the Docker VM's clock."
+  ],
+  "durability": {
+    "vtop": {
+      "strong": {
+        "require_strong_verification": "true"
+      }
+    }
+  },
+  "events": [],
+  "finished_at": "2026-12-27T05:14:42+00:00",
+  "first_object_after_restart": "each restart, up to its own next kill",
+  "harness_commit": "773a4e682f6e990fa4bbed293ab7fcd57077aa27",
+  "host_metadata": {
+    "cpu_model": "Intel(R) Xeon(R) Platinum 8375C CPU @ 2.90GHz",
+    "instance_type": "c6i.4xlarge",
+    "kernel": "Linux 7.0.0-1021-aws"
+  },
+  "kind": "spool",
+  "plan": {
+    "_comment": "January 2027, the dedicated host: full-spool's kills and rotations at full size on VTOP's Syslog-spool source. The backlog makes at least 36 objects and 36 manifests, so three kills at the 20th PUT are reachable; with 8 batches on the wire one is archived by the 17th at the latest.",
+    "cells": [
+      {
+        "cell": "smoke",
+        "minutes_per_run": 3,
+        "params": {
+          "records": 10000,
+          "rotate_bytes": 524288,
+          "seed": 748
+        },
+        "repetitions": 1,
+        "variants": [
+          {
+            "rotation": "rename",
+            "source": "syslog-spool"
+          }
+        ]
+      },
+      {
+        "cell": "crash-K1",
+        "minutes_per_run": 8,
+        "params": {
+          "kill_seed": 748,
+          "kills_per_run": 3,
+          "n_range": [
+            6,
+            20
+          ],
+          "records": 6000000,
+          "rotate_bytes": 67108864,
+          "seed": 748
+        },
+        "repetitions": 3,
+        "variants": [
+          {
+            "rotation": "rename",
+            "source": "syslog-spool"
+          }
+        ]
+      },
+      {
+        "cell": "crash-K2",
+        "minutes_per_run": 8,
+        "params": {
+          "kill_seed": 748,
+          "kills_per_run": 3,
+          "n_range": [
+            6,
+            20
+          ],
+          "records": 6000000,
+          "rotate_bytes": 67108864,
+          "seed": 748
+        },
+        "repetitions": 3,
+        "variants": [
+          {
+            "rotation": "rename",
+            "source": "syslog-spool"
+          }
+        ]
+      },
+      {
+        "cell": "crash-K3",
+        "minutes_per_run": 8,
+        "params": {
+          "kill_seed": 748,
+          "kills_per_run": 3,
+          "records": 6000000,
+          "rotate_bytes": 67108864,
+          "seconds_range": [
+            4.0,
+            7.0
+          ],
+          "seed": 748
+        },
+        "repetitions": 3,
+        "variants": [
+          {
+            "rotation": "rename",
+            "source": "syslog-spool"
+          }
+        ]
+      },
+      {
+        "cell": "crash-K4-rotation",
+        "minutes_per_run": 8,
+        "params": {
+          "kill_seed": 748,
+          "kills_per_run": 3,
+          "records": 1500000,
+          "rotate_bytes": 16777216,
+          "seed": 748
+        },
+        "repetitions": 3,
+        "variants": [
+          {
+            "rotation": "rename",
+            "source": "syslog-spool"
+          },
+          {
+            "rotation": "copytruncate",
+            "source": "syslog-spool"
+          }
+        ]
+      },
+      {
+        "cell": "down-while-rotating",
+        "minutes_per_run": 8,
+        "params": {
+          "records": 1500000,
+          "rotate_bytes": 16777216,
+          "seed": 748
+        },
+        "repetitions": 3,
+        "variants": [
+          {
+            "rotation": "rename",
+            "source": "syslog-spool"
+          },
+          {
+            "rotation": "copytruncate",
+            "source": "syslog-spool"
+          }
+        ]
+      }
+    ],
+    "cooldown_seconds": 60,
+    "expected_rows": 22,
+    "host_class": "dedicated",
+    "kind": "spool",
+    "name": "jan-spool-correct",
+    "profiles": {
+      "vtop": [
+        "strong"
+      ]
+    },
+    "projected_hours": 3.2,
+    "systems": [
+      "vtop"
+    ]
+  },
+  "private": false,
+  "run_id": "spool-v01216-spool-correct",
+  "run_state": "complete",
+  "schema_version": 1,
+  "started_at": "2026-12-27T03:19:44+00:00",
+  "store": "MinIO (lab build, upstream archived)",
+  "stored_records": 1,
+  "telemetry": {
+    "vtop": "no usage reporting; OpenTelemetry export off (OTEL_SDK_DISABLED=true, no endpoint set)"
+  }
+}
