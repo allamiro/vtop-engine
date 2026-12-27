@@ -279,6 +279,17 @@ stay on v0.12.x, see "Syslog spool rewritten in place" in the
   `it will not be re-read`, that was archived when the spool was read from its start: the ledger
   has two times for one spool. Look for the lines in the later batches of the spool.
 
+**A spool that is written over in place** keeps the time it was made, so this does not tell it from the
+old one. If the engine was stopped while batches of the old or of the new content were not committed yet,
+earlier releases could go on from a position in the old content, and lines were never archived. Now a
+start looks at the order in which the batches were made. A batch of the old content no longer moves the
+position, and if one of the new content was begun the engine reads on from where it begins. The log then
+has the INFO line `is archived up to byte ..., and a batch of it that is not committed and may be a later
+one begins at`, or the WARN `not committing a VERIFIED batch of syslog spool`. You do not have to do
+anything. Lines can be archived twice. Rotate by rename where you can: a spool that was written over
+while no batch of the new content was begun is still taken for the old one if it begins with the same
+4,096 bytes and is no shorter.
+
 ### A lost range is named as soon as the engine finds its file replaced
 
 This concerns file, whole-file and syslog spool sources. A batch fails, and its file is cut or
