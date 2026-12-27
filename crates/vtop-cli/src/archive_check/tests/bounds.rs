@@ -234,10 +234,12 @@ async fn a_file_archived_under_too_many_names_is_kept() {
 
 /// A range of the file was read again, so the digest of every batch of it is held. With
 /// as many batches as are held it is compared with all of them. With more it is kept,
-/// and none is held any more.
+/// and none is held any more. The same if no range was, and the rows do not say when the
+/// file was made.
 #[tokio::test]
 async fn a_file_with_too_many_batches_to_compare_is_kept() {
-    for batches in MOST_ENDS..=MOST_ENDS + 2 {
+    let each = (MOST_ENDS..=MOST_ENDS + 2).map(|batches| (batches, false));
+    for (batches, is_old) in each.chain([(MOST_ENDS, true), (MOST_ENDS + 1, true)]) {
         let file = OneFile::new(vec![b'a'; batches]).await;
         let mut asked = Asked::new(file.question.clone(), &Unfinished::default());
         let mut chain = PrefixChain::new();
@@ -250,8 +252,11 @@ async fn a_file_with_too_many_batches_to_compare_is_kept() {
                 start,
                 end: start + 1,
                 digest: Some(&digest),
+                is_dated: !is_old,
             };
-            asked.again.add(&range, true, start + 1 == batches as u64);
+            asked
+                .again
+                .add(&range, !is_old, start + 1 == batches as u64);
         }
         let (round, _) = file.round();
         let found = round.not_as_read(&mut asked).await.unwrap();
@@ -264,6 +269,7 @@ async fn a_file_with_too_many_batches_to_compare_is_kept() {
             panic!("{found:?}");
         };
         assert!(why.contains("more than 131072 batches"), "{why}");
+        assert_eq!(why.contains("was read again"), !is_old, "{why}");
     }
 }
 

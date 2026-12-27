@@ -647,6 +647,17 @@ What follows from that, in the engine:
     answer does not count if a range was read again since the question. To record
     that digest, a re-read goes on from the row that ends where it begins. This
     costs a read of less than 64 KiB, and it needs `delete_after_commit`.
+  - A row that does not say when the file was made can be of what the file held
+    before it was written over in place, although it covers the range. Releases
+    before v0.13.0 wrote no such time, and could retire the batch of the later
+    content that failed there. So the file is held against the digest of every such
+    row as well, in the same read. A file of one batch is not read for this: the
+    comparison right before the delete is with the same digest. Rows of a filesystem
+    that does not tell the time are treated alike, for good. The bound of 131,072
+    batches is for these as well. An old row without a digest is judged as before.
+  - All this has to end within an hour of the first request, because an answer of the
+    store does not count for longer. A file that took more than half of that by itself is
+    kept (`unprovable`). One that others held up is asked for again.
 
   The requests run beside the read passes, for four files at once with four
   requests each. There are two requests for a batch: 2,000 for a file of 1,000

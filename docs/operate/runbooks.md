@@ -1510,6 +1510,7 @@ copy, until you have acted.
 |---|---|---|
 | `are not the ones that were archived` | A part was written after the engine had read it: a download in several streams, a copy that sets the length first, late writes over a network, or a rewrite | NUL bytes or the old bytes in that part |
 | `A range of it failed and was read again`, after that | The file was changed between the two reads of that range, and changed back since | What the file held in between |
+| `A batch read other bytes there`, after that | The file was written to after that batch had read it. Its batches are of a release before v0.13.0, or the filesystem does not say when a file was made | What the file held before |
 | Any other | A failed range of the file was given up ([VtopSourceReplayRefused](#vtopsourcereplayrefused)) | Nothing of that range |
 
 **What to do.** Wait until nothing writes to the file any more. Copy it to a new name that

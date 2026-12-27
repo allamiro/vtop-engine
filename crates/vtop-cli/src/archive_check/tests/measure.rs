@@ -83,7 +83,8 @@ async fn measure_a_long_history() {
                          '$.end_byte', 9990 + i * 10), \
                 json_set(progress_end_json, '$.start_byte', 9999 + i * 10, \
                          '$.end_byte', 10000 + i * 10, \
-                         '$.prefix_digest.sha256', digest), {columns} \
+                         '$.prefix_digest.sha256', digest, \
+                         '$.born', '2026-01-01T00:00:00+00:00'), {columns} \
            FROM n, (SELECT * FROM batches WHERE batch_id = '{first}'); \
          UPDATE batches SET state = 'verified' WHERE state = 'batching'; \
          UPDATE batches SET state = 'source_committed' WHERE state = 'verified';"
@@ -156,6 +157,7 @@ async fn measure_many_files_at_the_limits() {
                          '$.start_byte', first, '$.end_byte', first), \
                 json_set(progress_end_json, '$.path', path, '$.inode', abs(inode), \
                          '$.start_byte', past - 1, '$.end_byte', past, \
+                         '$.born', '2026-01-01T00:00:00+00:00', \
                          '$.prefix_digest.sha256', printf('%064x', i), \
                          '$.tail_fingerprint.sha256', \
                          CASE WHEN i > 79 THEN printf('%064x', i) \

@@ -117,10 +117,11 @@ const MOST_ENDINGS: usize = 16;
 /// that no committed one was found for. With more it has no answer.
 const MOST_RETIRED: usize = 64;
 
-/// A file of which a range was read again is compared with the digests of so many
-/// batches at most ([`ReadAgain`]). One takes 40 bytes, so that is 5 MB for a file, up to
-/// three times that for a moment while the list grows, and [`FILES_AT_ONCE`] files are
-/// looked at at a time. With more, nothing shows that it is archived, and it is kept.
+/// A file of which a range was read again, or whose rows do not say when it was made,
+/// is compared with the digests of so many batches at most ([`ReadAgain`]). One takes
+/// 40 bytes, so that is 5 MB for a file, up to three times that for a moment while the
+/// list grows, and [`FILES_AT_ONCE`] files are looked at at a time. With more, nothing
+/// shows that it is archived, and it is kept.
 const MOST_ENDS: usize = 1 << 17;
 /// And of all files together that wait for a scan of the ledger: 42 MB at the most, as a
 /// list that grew can have room for twice as many. For one too many there is no answer in
@@ -370,10 +371,15 @@ struct Asked {
 /// row is looked at.
 #[derive(Default)]
 struct ReadAgain {
-    /// Where those rows end, with the digest of what was read below that.
+    /// Where those rows end, with the digest of what was read below that. And where
+    /// the rows end that do not say when the file was made: a release before v0.13.0
+    /// wrote them, and it can have retired a failed batch of what was written over
+    /// their range later.
     ends: Vec<(u64, [u8; 32])>,
     /// There were more than [`MOST_ENDS`]. None is held then.
     more_ends: bool,
+    /// Whether a part of the file was read again.
+    is_any_again: bool,
     /// The lowest that has none.
     without: Option<(u64, u64)>,
     /// The lowest of the other rows that has no digest. Where the row at the end of
@@ -392,13 +398,15 @@ impl ReadAgain {
         let bytes = (range.start, range.end);
         let lowest = |of: Option<(u64, u64)>| Some(of.map_or(bytes, |other| other.min(bytes)));
         let digest = range.digest.and_then(sha256_from_hex);
+        let is_held = is_again || !range.is_dated;
+        self.is_any_again |= is_again;
         match digest {
-            Some(_) if is_again && self.more_ends => {}
-            Some(_) if is_again && self.ends.len() == MOST_ENDS => {
+            Some(_) if is_held && self.more_ends => {}
+            Some(_) if is_held && self.ends.len() == MOST_ENDS => {
                 self.more_ends = true;
                 self.ends = Vec::new();
             }
-            Some(digest) if is_again => self.ends.push((range.end, digest)),
+            Some(digest) if is_held => self.ends.push((range.end, digest)),
             Some(_) => {}
             None if is_again => self.without = lowest(self.without),
             None => self.bare = lowest(self.bare),
@@ -413,16 +421,23 @@ impl ReadAgain {
         self.without.or(self.bare.filter(|_| self.last.is_some()))
     }
 
-    /// What the file has to hold, by the end: what was read again, and all of it as it
-    /// was read last. The first can be in it now, and be written over before the delete
-    /// with what was there before. It is not held any more after that.
-    fn take_ends(&mut self) -> Vec<(u64, [u8; 32])> {
+    /// What the file, archived up to `end`, has to hold, by the end: what was read again,
+    /// and all of it as it was read last. The first can be in it now, and be written over
+    /// before the delete with what was there before. It is not held any more after that.
+    ///
+    /// Nothing, if that is only what the delete itself compares the file with, as for a
+    /// file of one batch.
+    fn take_ends(&mut self, end: u64) -> Vec<(u64, [u8; 32])> {
         let mut ends = std::mem::take(&mut self.ends);
         if !ends.is_empty() {
             ends.extend(self.last);
         }
         ends.sort_unstable();
         ends.dedup();
+        let is_the_last = matches!(ends[..], [(at, _)] if at == end) && self.last.is_some();
+        if is_the_last && !self.is_any_again {
+            ends.clear();
+        }
         ends
     }
 }
@@ -711,19 +726,14 @@ impl Round {
     /// without a row can be in the file only, whether its row was pruned or never
     /// written: the file is never deleted then.
     async fn held_against_the_rows(&self, file: &mut Asked) -> Result<ArchiveAnswer, NoAnswer> {
+        let started = Instant::now();
         if let Some(answer) = self.not_as_read(file).await? {
             return Ok(answer);
         }
-        Ok(match file.open.first() {
-            Some(&(from, to)) => ArchiveAnswer::NoRow { from, to },
-            None if file.began.elapsed() < STORE_ANSWER_HOLDS => ArchiveAnswer::There,
-            // The next time takes as long, and reads all of it again.
-            None => ArchiveAnswer::Unproven(
-                "a range of it failed and was read again, and it took more than an hour to \
-                 compare the file with what was archived"
-                    .to_owned(),
-            ),
-        })
+        match file.open.first() {
+            Some(&(from, to)) => Ok(ArchiveAnswer::NoRow { from, to }),
+            None => there_after(file.began.elapsed(), started.elapsed()),
+        }
     }
 
     /// Whether something was read again of `file` that it does not hold now, or may
@@ -739,12 +749,17 @@ impl Round {
             ))));
         }
         if file.again.more_ends {
+            let why = if file.again.is_any_again {
+                "a range of it failed and was read again"
+            } else {
+                "its rows in the ledger do not say when it was made"
+            };
             return Ok(Some(ArchiveAnswer::Unproven(format!(
-                "a range of it failed and was read again, and more than {MOST_ENDS} batches \
-                 archived it, which are too many to compare it with"
+                "{why}, and more than {MOST_ENDS} batches archived it, which are too many to \
+                 compare it with"
             ))));
         }
-        let ends = file.again.take_ends();
+        let ends = file.again.take_ends(file.question.end_byte);
         if let Some(end) = two_reads(&ends) {
             return Ok(Some(ArchiveAnswer::Unproven(format!(
                 "two batches that archived a part of it end at byte {end}, and read different \
@@ -769,10 +784,15 @@ impl Round {
                 EndsHeld::NotYet => {}
                 EndsHeld::All => return Ok(None),
                 EndsHeld::OtherBelow(end) => {
+                    let since = if file.again.is_any_again {
+                        "A range of it failed and was read again, and the file had other bytes at \
+                         that time"
+                    } else {
+                        "A batch read other bytes there, and the file was written to since"
+                    };
                     return Ok(Some(ArchiveAnswer::OtherBytes(format!(
-                        "its first {end} bytes are not the ones that were archived. A range of it \
-                         failed and was read again, and the file had other bytes at that time"
-                    ))))
+                        "its first {end} bytes are not the ones that were archived. {since}"
+                    ))));
                 }
             }
         }
@@ -1159,6 +1179,25 @@ impl Round {
     }
 }
 
+/// The answer for a file that is as it was read: the first request for it was made
+/// `asked` ago, and `compared` of that went by while it was read. An older answer of
+/// the store does not count any more. If the file alone takes that long, it does so the
+/// next time too, and all of it is read again; if others did, that is over then.
+fn there_after(asked: Duration, compared: Duration) -> Result<ArchiveAnswer, NoAnswer> {
+    if asked < STORE_ANSWER_HOLDS {
+        Ok(ArchiveAnswer::There)
+    } else if compared < STORE_ANSWER_HOLDS / 2 {
+        let why = "the answer of the store was more than an hour old when it had been compared";
+        Err(NoAnswer::File(why.to_owned()))
+    } else {
+        Ok(ArchiveAnswer::Unproven(
+            "it took too long to compare the file with what each of its batches read, and the \
+             answer of the store was more than an hour old by then"
+                .to_owned(),
+        ))
+    }
+}
+
 fn unread(e: &VtopError) -> NoAnswer {
     NoAnswer::Store(format!("the ledger could not be read ({e})"))
 }
@@ -1236,6 +1275,8 @@ struct Range<'r> {
     end: u64,
     /// The digest of every byte below `end`.
     digest: Option<&'r str>,
+    /// Whether the row says when the file was made.
+    is_dated: bool,
 }
 
 impl<'r> Range<'r> {
@@ -1259,6 +1300,7 @@ impl<'r> Range<'r> {
             start: *start_byte,
             end: *end_byte,
             digest: prefix_digest.as_ref().map(|digest| &*digest.sha256),
+            is_dated: row.progress_end.born().is_some(),
         })
     }
 }
@@ -2423,6 +2465,13 @@ mod tests {
         Nothing,
     }
 
+    /// `row`, as this release writes it on a filesystem that says when a file was made.
+    fn dated(mut row: BatchRecord) -> BatchRecord {
+        let born = Some("2026-01-01T00:00:00+00:00".to_owned());
+        row.progress_end = row.progress_end.with_born(born);
+        row
+    }
+
     /// Three batches of a file, one after the other. The first can be of a range
     /// that failed and was read again below the position, or the engine knows that
     /// one was read apart from the cursor.
@@ -2475,6 +2524,7 @@ mod tests {
                 if n == 0 && is_again {
                     row.resume = Some(row.progress_end.clone());
                 }
+                let row = dated(row);
                 store.save_batch_state(&row).await.unwrap();
                 go_on_to(&*store, &bucket, row.batch_id, batch.state).await;
             }
@@ -2496,6 +2546,130 @@ mod tests {
         }
     }
 
+    /// Nothing of the file was read again as far as its rows say. One that does not
+    /// say when the file was made can be of what the file held before it was written
+    /// over: a release before v0.13.0 retired the batch of the later content that
+    /// failed there. So the file has to hold what each such batch read.
+    #[tokio::test]
+    async fn a_file_is_held_to_what_each_batch_of_an_earlier_release_read() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").display().to_string();
+        let text: Vec<u8> = (0..30_000u32).map(|n| (n % 251) as u8).collect();
+        let mut other = text.clone();
+        other[5_000] ^= 1;
+        std::fs::write(&path, &text).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let bucket = Arc::new(Bucket::default());
+        let thirds = [(0, 10_000), (10_000, 20_000), (20_000, 30_000)];
+        // Which batch read other bytes, whether that one and the others say when the
+        // file was made, and up to where the file is not as it was read.
+        for (first_read, is_dated, are_dated, up_to) in [
+            (&text, false, false, None),
+            (&text, true, true, None),
+            (&other, false, false, Some(10_000)),
+            (&other, false, true, Some(10_000)),
+            // Known limitation: nothing says that it has to be compared.
+            (&other, true, true, None),
+            // It is compared with the others, and they are of what the file holds.
+            (&other, true, false, None),
+        ] {
+            let at = format!(
+                "as read: {}, dated: {is_dated}, the others: {are_dated}",
+                first_read == &text
+            );
+            let store = ledger().await;
+            for (n, range) in (0..).zip(thirds) {
+                let read = if n == 0 { first_read } else { &text };
+                let batch = batch_of(&path, Some(inode), n, range, Some(read));
+                let row = row_of(&batch);
+                let says_when = if n == 0 { is_dated } else { are_dated };
+                let row = if says_when { dated(row) } else { row };
+                store.save_batch_state(&row).await.unwrap();
+                go_on_to(&*store, &bucket, row.batch_id, batch.state).await;
+            }
+            let question = ArchiveQuestion {
+                path: path.clone(),
+                inode,
+                end_byte: 30_000,
+                read_apart: 0,
+            };
+            let (found, _) = answer(&store, &bucket, question).await;
+            match (&found, up_to) {
+                (ArchiveAnswer::There, None) => {}
+                (ArchiveAnswer::OtherBytes(what), Some(end)) => {
+                    let others = format!("its first {end} bytes are not the ones");
+                    assert!(what.contains(&others), "{at}: {what}");
+                    assert!(
+                        what.contains("the file was written to since"),
+                        "{at}: {what}"
+                    );
+                }
+                _ => panic!("{at}: {found:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_answer_of_the_store_holds_for_an_hour() {
+        let minutes = |n| Duration::from_secs(n * 60);
+        for (asked, compared, answer) in [
+            (0, 0, "there"),
+            (59, 59, "there"),
+            (60, 29, "again"),
+            (90, 0, "again"),
+            (60, 30, "kept"),
+            (90, 90, "kept"),
+        ] {
+            let found = match there_after(minutes(asked), minutes(compared)) {
+                Ok(ArchiveAnswer::There) => "there",
+                Err(NoAnswer::File(_)) => "again",
+                Ok(ArchiveAnswer::Unproven(_)) => "kept",
+                _ => "another",
+            };
+            assert_eq!(found, answer, "asked {asked}, compared {compared}");
+        }
+    }
+
+    /// What the delete itself compares the file with is not compared before it: a file
+    /// of one batch is read once.
+    #[test]
+    fn a_file_of_one_batch_is_compared_by_the_delete_alone() {
+        let text: Vec<u8> = (0..30_000u32).map(|n| (n % 251) as u8).collect();
+        let first = |to| row_of(&batch_of("/a", Some(7), 0, (0, to), Some(&text)));
+        let second = row_of(&batch_of("/a", Some(7), 1, (20_000, 30_000), Some(&text)));
+        let digest = |row| sha256_from_hex(Range::of(row).unwrap().digest.unwrap()).unwrap();
+        for (rows, is_again, end, compared) in [
+            (vec![first(30_000)], false, 30_000, vec![]),
+            (vec![first(30_000)], true, 30_000, vec![30_000]),
+            // The delete compares the file up to a lower end, and with another digest.
+            (vec![first(30_000)], false, 25_000, vec![30_000]),
+            (
+                vec![second.clone(), first(20_000)],
+                false,
+                30_000,
+                vec![20_000, 30_000],
+            ),
+            // The older one of the two reads ends where the file does, too.
+            (vec![second.clone(), first(30_000)], false, 30_000, vec![]),
+        ] {
+            let mut again = ReadAgain::default();
+            for (n, row) in rows.iter().enumerate() {
+                again.add(&Range::of(row).unwrap(), is_again, n == 0);
+            }
+            let ends = again.take_ends(end);
+            assert_eq!(two_reads(&ends), None);
+            let at = format!("{} rows, again: {is_again}, to {end}", rows.len());
+            let at_bytes: Vec<u64> = ends.iter().map(|(end, _)| *end).collect();
+            assert_eq!(at_bytes, compared, "{at}");
+            for row in &rows {
+                let its = Range::of(row).unwrap().end;
+                let known = ends.iter().find(|(end, _)| *end == its);
+                assert!(known.is_none_or(|(_, known)| *known == digest(row)), "{at}");
+            }
+        }
+    }
+
     /// A range was read again when the file had other bytes, and the file still has
     /// them when it is compared. The first ones can be put back before the delete, and
     /// then it has all of what the digest of the row at its end is of. So that is
@@ -2512,11 +2686,19 @@ mod tests {
         std::fs::write(&path, &other).unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
         let bucket = Arc::new(Bucket::default());
-        for (last, end_byte, is_there) in [
-            (&text, 30_000, false),
-            (&text, 25_000, false),
-            (&other, 30_000, true),
-            (&other, 25_000, true),
+        let others = "its first 30000 bytes are not the ones that were archived";
+        let two = "two batches that archived a part of it end at byte 30000";
+        for (last, end_byte, is_dated, why) in [
+            (&text, 30_000, true, Some(others)),
+            (&text, 25_000, true, Some(others)),
+            (&other, 30_000, true, None),
+            (&other, 25_000, true, None),
+            (&text, 30_000, false, Some(others)),
+            (&text, 25_000, false, Some(others)),
+            // The batch in the middle is of what the file held before all this, and its
+            // row does not say when the file was made.
+            (&other, 30_000, false, Some(two)),
+            (&other, 25_000, false, Some(two)),
         ] {
             let store = ledger().await;
             // What the file held before all this, archived as one batch.
@@ -2531,6 +2713,9 @@ mod tests {
                 if is_again {
                     row.resume = Some(row.progress_end.clone());
                 }
+                if is_dated {
+                    row = dated(row);
+                }
                 store.save_batch_state(&row).await.unwrap();
                 go_on_to(&*store, &bucket, row.batch_id, batch.state).await;
             }
@@ -2541,13 +2726,16 @@ mod tests {
                 read_apart: 0,
             };
             let (found, _) = answer(&store, &bucket, question).await;
-            let others = "its first 30000 bytes are not the ones that were archived";
-            if is_there {
-                assert_eq!(found, ArchiveAnswer::There, "to {end_byte}");
-            } else {
-                let is_named =
-                    matches!(&found, ArchiveAnswer::OtherBytes(what) if what.contains(others));
-                assert!(is_named, "to {end_byte}: {found:?}");
+            let at = format!("to {end_byte}, dated: {is_dated}");
+            match (&found, why) {
+                (ArchiveAnswer::There, None) => {}
+                (ArchiveAnswer::OtherBytes(what), Some(why)) if why == others => {
+                    assert!(what.contains(why), "{at}: {what}");
+                }
+                (ArchiveAnswer::Unproven(what), Some(why)) if why == two => {
+                    assert!(what.contains(why), "{at}: {what}");
+                }
+                _ => panic!("{at}: {found:?}"),
             }
         }
     }

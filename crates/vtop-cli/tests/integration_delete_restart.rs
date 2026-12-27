@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use vtop_cli::testkit::file_config;
 use vtop_cli::Engine;
+use vtop_core::checksum::PrefixChain;
 use vtop_core::config::{StreamsConfig, VtopConfig};
 use vtop_core::types::{ProgressMarker, SourceType};
 use vtop_upload::{HeadFault, MockBackend};
@@ -270,6 +271,65 @@ async fn a_file_with_a_part_whose_row_was_pruned_is_kept() {
             let mut next = engine(dir.path(), &input, whole_file, true).await;
             passes(&mut next).await;
             assert_eq!(input.exists(), is_kept, "{case}, start {start}");
+        }
+    }
+}
+
+/// A file was archived by an earlier release, whose rows do not say when it was made.
+/// It was written over in place after its first part was read, between two pages that
+/// stayed the same; the batch of the new first part failed, and that release retired it
+/// once later lines were archived. The row of the old part covers the range, and the
+/// row at the end has the digest of what the file holds now. The new first part is in
+/// the file only.
+#[tokio::test]
+async fn a_file_written_over_after_an_earlier_release_archived_its_first_part_is_kept() {
+    for whole_file in [false, true] {
+        for is_as_read in [true, false] {
+            let case = format!("whole_file={whole_file}, as read: {is_as_read}");
+            let dir = tempfile::tempdir().unwrap();
+            let input = write_input(dir.path());
+            let content = std::fs::read(&input).unwrap();
+            let first_part = 10_000;
+            if whole_file {
+                std::fs::write(&input, &content[..first_part]).unwrap();
+            }
+            let mut first = engine(dir.path(), &input, whole_file, false).await;
+            passes(&mut first).await;
+            if whole_file {
+                let mut file = std::fs::OpenOptions::new().append(true).open(&input);
+                let file = file.as_mut().unwrap();
+                file.write_all(&content[first_part..]).unwrap();
+                passes(&mut first).await;
+            }
+            drop(first);
+
+            // What the ledger of that release had after all this.
+            let mut before = content[..first_part].to_vec();
+            if !is_as_read {
+                before[5_000..5_099].fill(b'y');
+            }
+            let mut chain = PrefixChain::new();
+            chain.update(&before);
+            let url = format!("sqlite://{}", dir.path().join("state.db").display());
+            let ledger = sqlx::SqlitePool::connect(&url).await.unwrap();
+            let edit = "UPDATE batches SET progress_end_json = json_set(\
+                        json_remove(progress_end_json, '$.born'), \
+                        '$.prefix_digest.sha256', ?) \
+                        WHERE json_extract(progress_end_json, '$.end_byte') = ?";
+            let edited = sqlx::query(edit)
+                .bind(chain.digest().sha256)
+                .bind(first_part as i64)
+                .execute(&ledger)
+                .await
+                .unwrap();
+            assert_eq!(edited.rows_affected(), 1, "{case}: two batches");
+            ledger.close().await;
+
+            for start in 1..=2 {
+                let mut next = engine(dir.path(), &input, whole_file, true).await;
+                passes(&mut next).await;
+                assert_eq!(input.exists(), !is_as_read, "{case}, start {start}");
+            }
         }
     }
 }

@@ -239,7 +239,7 @@ fn in_bytes(text: &str) -> Vec<u8> {
 /// the same objects are asked for. So many rows after each other have the same
 /// time.
 async fn the_answers_are_those_of_every_row(on: Ledger, of_one_instant: u32) {
-    let mut seen = [0; 7];
+    let mut seen = [0; 8];
     for seed in 0..HISTORIES {
         let (batches, files) = history(&mut Dice(seed));
         for (path, there) in files.iter().filter(|(_, there)| there.archived > 0) {
@@ -322,12 +322,28 @@ async fn the_answers_are_those_of_every_row(on: Ledger, of_one_instant: u32) {
                 seen[0] += 1;
                 continue;
             }
-            // The file is as every row recorded it, so only a digest that is not
-            // there can keep it.
+            // A digest that is not there keeps it, and a batch that read other bytes: a
+            // file that was truncated has the pages of what it held before.
             if file.again.unknown().is_some() {
                 let is_kept = matches!(found.answer, ArchiveAnswer::Unproven(_));
                 assert!(is_kept, "{:?}, {at}", found.answer);
                 seen[6] += 1;
+                continue;
+            }
+            let text = in_bytes(&there.text);
+            let is_as_read = |(end, digest): (&u64, &[u8; 32])| {
+                let mut chain = PrefixChain::new();
+                chain.update(&text[..*end as usize]);
+                sha256_from_hex(&chain.digest().sha256) == Some(*digest)
+            };
+            let ends = file.again.to_compare(file.question.end_byte);
+            if file.again.two_reads().is_some() || !ends.iter().all(is_as_read) {
+                let is_kept = matches!(
+                    found.answer,
+                    ArchiveAnswer::Unproven(_) | ArchiveAnswer::OtherBytes(_)
+                );
+                assert!(is_kept, "{:?}, {at}", found.answer);
+                seen[7] += 1;
                 continue;
             }
             seen[2] += usize::from(elsewhere);
@@ -340,10 +356,10 @@ async fn the_answers_are_those_of_every_row(on: Ledger, of_one_instant: u32) {
             seen[1] += 1;
         }
     }
-    let [unknown, there, elsewhere, partly, held, too_often, unproven] = seen;
+    let [unknown, there, elsewhere, partly, held, too_often, unproven, other] = seen;
     println!("{unknown} unknown, {there} there, {partly} partly, {elsewhere} with rows elsewhere");
     println!("{held} kept for a batch that is not archived, {too_often} of them without need");
-    println!("{unproven} kept for a range that was read again");
+    println!("{unproven} kept without a digest, {other} for a batch that read other bytes");
     assert!(unknown >= 3 && there >= 80 && elsewhere >= 25 && partly >= 20);
     assert!(held >= 10 && too_often * 4 <= held);
     assert!(unproven >= 10);

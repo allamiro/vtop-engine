@@ -152,6 +152,16 @@ it, and is not in the archive. [What to do](troubleshooting.md).
   file only, and earlier releases deleted it. The WARN says `A range of it failed and was read
   again`. For this the engine asks the store for the whole archive of such a file, and reads the
   file one time more. If that takes more than an hour, the file is kept until the next start.
+- **Files that an earlier release archived in more than one batch are read twice before the
+  delete.** The rows of those releases do not say when the file was made, so such a row can be of
+  what the file held before it was written over in place, and the later bytes can be in the file
+  only. The file is compared with what each of its batches read. If it differs from one it is kept,
+  is counted as `not_archived`, and the WARN says `A batch read other bytes there`. This is so for
+  the files that wait for their delete at the upgrade, and for all old files if you turn
+  `delete_after_commit` on later. On a filesystem that does not say when a file was made it is so
+  for good, for each file that was archived before the last start. Four files are read at once,
+  beside the read passes. A file for which this takes more than an hour is kept until the next
+  start, so with very large files let the old release delete what it archived before the upgrade.
 - **Such a file from before the upgrade is kept until you remove it.** Earlier releases recorded no digest
   for most of these reads, so nothing can be compared. Before the upgrade, let the old release
   finish and delete what it archived. What is left after it is named once in each run of the
