@@ -1,0 +1,50 @@
+name: rewritten spool (throwaway)
+on:
+  push:
+    branches: ["scratch/rewritten-spool"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-rewritten
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+  RUST_BACKTRACE: 0
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {on: main, parent: 1, postgres: "postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553"}
+          - {on: v0.12, parent: 2, postgres: "postgres:16@sha256:63e83b5a3dc36a917dccb76fe1bd2ac51f1ec9c1deb47ff20d4f04233bf6eae9"}
+    name: the new tests, ${{ matrix.on }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: ${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 3
+      - run: git checkout -q --detach "$GITHUB_SHA^${{ matrix.parent }}" && git log --oneline -2
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - run: cargo clippy -p vtop-state -p vtop-cli --no-default-features --features vtop-state/postgres,vtop-state/test-support --all-targets --locked -- -D warnings
+      - name: the engine
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --lib --locked --no-fail-fast -- old_seed --nocapture 2>&1 | grep -E '^(LEFT|thread|error|test result)|FAILED|panicked|  (left|right):|ACopyOf|TwoVerified|BelowAndOneAbove|missing: |lost: |is held|written over after' -A3 | cut -c1-1800
