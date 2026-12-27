@@ -17,6 +17,7 @@ async fn measured(
     store: SqliteStateStore,
     bucket: Bucket,
     questions: Vec<ArchiveQuestion>,
+    is_expected: fn(&ArchiveAnswer) -> bool,
 ) {
     let files = questions.len();
     // Sets the peak back to what is in use.
@@ -29,12 +30,14 @@ async fn measured(
     println!("measured: {what}: {took:?}, {peak} KiB more at the peak");
     assert_eq!(answers.len(), files);
     for answer in answers {
-        assert_eq!(answer.answer, ArchiveAnswer::There, "{:?}", answer.why);
+        let Answered { answer, why, .. } = answer;
+        assert!(is_expected(&answer), "{answer:?}, {why:?}");
     }
 }
 
 /// One renamed file with a long history. `VTOP_TEST_ROWS` says how many batches
-/// it had. With `VTOP_TEST_OWN` it was not renamed.
+/// it had. With `VTOP_TEST_OWN` it was not renamed. With `VTOP_TEST_APART` a range of it
+/// was read again through its descriptor, so it is compared with what each batch read.
 #[ignore = "a measurement"]
 #[tokio::test]
 async fn measure_a_long_history() {
@@ -48,6 +51,7 @@ async fn measure_a_long_history() {
     let store = SqliteStateStore::connect(&url).await.unwrap();
     let bucket = Bucket::default();
     let is_renamed = std::env::var_os("VTOP_TEST_OWN").is_none();
+    let is_apart = std::env::var_os("VTOP_TEST_APART").is_some();
     let at = if is_renamed { "/log" } else { &path };
     let first = format!("{}-00000", at.trim_start_matches('/'));
     // One row as the engine writes it, and copies of it further up in the file.
@@ -57,21 +61,29 @@ async fn measure_a_long_history() {
         at,
         Some(inode),
         0,
-        (9_990, 10_000),
+        (0, 10_000),
         Some(&text[..10_000]),
     )
     .await;
     let columns = "tenant, source_type, source_name, format, object_uri, manifest_uri, \
                    object_size_bytes, updated_at";
+    let mut chain = PrefixChain::new();
+    chain.update(&text[..10_000]);
+    let digests = (1..=rows).map(|n| {
+        chain.update(&[b'a'; 10]);
+        format!("({n}, '{}')", chain.digest().sha256)
+    });
+    let digests = digests.collect::<Vec<_>>().join(", ");
     let sql = format!(
-        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+        "WITH n(i, digest) AS (VALUES {digests}) \
          INSERT INTO batches (batch_id, state, created_at, progress_start_json, \
                               progress_end_json, {columns}) \
          SELECT printf('log-%09d', i), 'batching', printf('2026-01-02T00:00:00.%09d+00:00', i), \
                 json_set(progress_start_json, '$.start_byte', 9990 + i * 10, \
                          '$.end_byte', 9990 + i * 10), \
                 json_set(progress_end_json, '$.start_byte', 9999 + i * 10, \
-                         '$.end_byte', 10000 + i * 10), {columns} \
+                         '$.end_byte', 10000 + i * 10, \
+                         '$.prefix_digest.sha256', digest), {columns} \
            FROM n, (SELECT * FROM batches WHERE batch_id = '{first}'); \
          UPDATE batches SET state = 'verified' WHERE state = 'batching'; \
          UPDATE batches SET state = 'source_committed' WHERE state = 'verified';"
@@ -81,10 +93,12 @@ async fn measure_a_long_history() {
         path,
         inode,
         end_byte: text.len() as u64,
+        read_apart: u32::from(is_apart),
     };
     drop(text);
-    let what = format!("{rows} batches of one file, renamed: {is_renamed}");
-    measured(&what, store, bucket, vec![question]).await;
+    let what = format!("{rows} batches of one file, renamed: {is_renamed}, read again: {is_apart}");
+    let is_there = |answer: &ArchiveAnswer| *answer == ArchiveAnswer::There;
+    measured(&what, store, bucket, vec![question], is_there).await;
 }
 
 /// A round of files that all have as much as is held for one: other names, rows
@@ -109,6 +123,7 @@ async fn measure_many_files_at_the_limits() {
             path,
             inode,
             end_byte,
+            read_apart: 0,
         });
     }
     let url = format!("sqlite://{}/ledger.db?mode=rwc", dir.path().display());
@@ -158,5 +173,6 @@ async fn measure_many_files_at_the_limits() {
     );
     store.execute_raw(sql.leak()).await.unwrap();
     let what = format!("{files} files at the limits");
-    measured(&what, store, bucket, questions).await;
+    let has_no_row = |answer: &ArchiveAnswer| matches!(answer, ArchiveAnswer::NoRow { .. });
+    measured(&what, store, bucket, questions, has_no_row).await;
 }

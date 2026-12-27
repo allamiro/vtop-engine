@@ -221,6 +221,59 @@ async fn a_file_continued_after_a_restart_is_kept_when_its_first_part_is_gone() 
     }
 }
 
+/// What was pruned of the ledger before the delete is turned on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pruned {
+    Nothing,
+    /// One of three rows, neither the first nor the last.
+    TheMiddle,
+    /// As `engine.ledger_retention_days` does it: all but the newest of the path.
+    ByAge,
+}
+
+/// The ledger has no row any more of a part of a file: nothing shows that it is
+/// archived, and the file is kept, at every start. A file of one batch has
+/// its row for as long as it is the newest of its path, and is deleted as before.
+#[tokio::test]
+async fn a_file_with_a_part_whose_row_was_pruned_is_kept() {
+    for (whole_file, pruned, is_kept) in [
+        (false, Pruned::Nothing, false),
+        (false, Pruned::TheMiddle, true),
+        (false, Pruned::ByAge, true),
+        (true, Pruned::ByAge, false),
+    ] {
+        let case = format!("whole_file={whole_file}, {pruned:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let input = write_input(dir.path());
+        let mut first = engine(dir.path(), &input, whole_file, false).await;
+        passes(&mut first).await;
+        let mut rows = first.store.list_batches().await.unwrap();
+        rows.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        assert_eq!(rows.len(), if whole_file { 1 } else { 3 }, "{case}");
+        let later = "9999-01-01T00:00:00Z";
+        let gone = match pruned {
+            Pruned::Nothing => Ok(0),
+            Pruned::TheMiddle => {
+                let middle = [rows[1].batch_id.clone()];
+                first.store.prune_listed(later, &middle).await
+            }
+            Pruned::ByAge => first.store.prune_committed_history(later, 100).await,
+        };
+        let expected = match pruned {
+            Pruned::TheMiddle => 1,
+            Pruned::ByAge if !whole_file => 2,
+            _ => 0,
+        };
+        assert_eq!(gone.unwrap(), expected, "{case}");
+        drop(first);
+        for start in 1..=2 {
+            let mut next = engine(dir.path(), &input, whole_file, true).await;
+            passes(&mut next).await;
+            assert_eq!(input.exists(), is_kept, "{case}, start {start}");
+        }
+    }
+}
+
 /// How a file came to its name.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Moved {

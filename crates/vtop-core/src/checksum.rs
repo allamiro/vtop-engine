@@ -77,6 +77,13 @@ pub fn sha256_bytes(data: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// The bytes of a SHA-256 in hex, in a third of the memory. `None` if it is not one.
+pub fn sha256_from_hex(hex: &str) -> Option<[u8; 32]> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(hex, &mut digest).ok()?;
+    Some(digest)
+}
+
 /// [`sha256_bytes`] of the first bytes of `data`, for each of `lens`, which go
 /// up. Every byte is hashed once. Stops at a length `data` does not have.
 pub fn sha256_of_prefixes(data: &[u8], lens: impl IntoIterator<Item = usize>) -> Vec<String> {
@@ -295,6 +302,15 @@ impl PrefixChain {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_digest_in_hex_is_read_back_only_if_it_is_one() {
+        let hex = sha256_bytes(b"abc");
+        let digest = sha256_from_hex(&hex).unwrap();
+        assert_eq!(digest, *Sha256::digest(b"abc"));
+        assert_eq!(sha256_from_hex(&hex[2..]), None);
+        assert_eq!(sha256_from_hex(&hex.replace('a', "x")), None);
+    }
 
     #[test]
     fn the_digests_of_prefixes_are_those_of_the_bytes() {

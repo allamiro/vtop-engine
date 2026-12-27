@@ -43,7 +43,7 @@ use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use vtop_core::types::ContentFingerprint;
+use vtop_core::types::{ContentFingerprint, PrefixDigest};
 
 /// The most descriptors the file adapter keeps open for re-reads, counting
 /// both the files cursors are reading and the files that have left their
@@ -266,6 +266,8 @@ pub(crate) struct RotatedFile {
     pub replay: Option<Replay>,
     /// Set while it is read on to its end.
     pub follow: Option<Follow>,
+    /// A position up to which every byte was read, and the digest of all below it.
+    pub below: Option<(u64, PrefixDigest)>,
 }
 
 impl RotatedFile {
@@ -275,6 +277,7 @@ impl RotatedFile {
             held,
             replay,
             follow: None,
+            below: None,
         }
     }
 
