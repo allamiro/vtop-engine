@@ -821,6 +821,27 @@ impl PgStateStore {
         Ok(page_of_a_path(rows.collect::<Result<Vec<_>, _>>()?, limit))
     }
 
+    /// A page of the rows of a path in one state, the newest first.
+    async fn batches_of_path(
+        &self,
+        (state, source_type, path): (BatchState, SourceType, &str),
+        below: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let (created_at, batch_id) = below.unzip();
+        let rows = sqlx::query(BATCHES_OF_PATH)
+            .bind(state.as_str())
+            .bind(source_type.as_str())
+            .bind(path)
+            .bind(created_at.unwrap_or(ABOVE_EVERY_TIME))
+            .bind(batch_id.unwrap_or_default())
+            .bind(i64::from(limit))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        rows.into_iter().map(row_to_record).collect()
+    }
+
     async fn is_committed_from_with(
         &self,
         source_type: &SourceType,
@@ -2216,18 +2237,19 @@ impl StateStore for PgStateStore {
         below: Option<(&str, &str)>,
         limit: u32,
     ) -> Result<Vec<BatchRecord>, VtopError> {
-        let (created_at, batch_id) = below.unzip();
-        let rows = sqlx::query(BATCHES_OF_PATH)
-            .bind(BatchState::SourceCommitted.as_str())
-            .bind(source_type.as_str())
-            .bind(path)
-            .bind(created_at.unwrap_or(ABOVE_EVERY_TIME))
-            .bind(batch_id.unwrap_or_default())
-            .bind(i64::from(limit))
-            .fetch_all(&self.pool)
-            .await
-            .map_err(map_sqlx)?;
-        rows.into_iter().map(row_to_record).collect()
+        let of = (BatchState::SourceCommitted, source_type, path);
+        self.batches_of_path(of, below, limit).await
+    }
+
+    async fn superseded_batches_of_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        below: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let of = (BatchState::Superseded, source_type, path);
+        self.batches_of_path(of, below, limit).await
     }
 
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError> {
