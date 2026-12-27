@@ -968,7 +968,7 @@ as a whole and restore it.
 |---|---|---|
 | The end, too high | Kafka and spools: **records are lost.** The source goes on above what was archived. A file is read again from its beginning, because its last bytes do not fit the row. | A file with a later range committed: **the range is lost**, its last bytes do not fit the row. Otherwise nothing. |
 | The end, too low | Kafka and spools: records are archived twice. A file is read again from its beginning. | With a later range committed: **the records above it are lost**, for a file the whole range. Otherwise nothing. |
-| The start, too high | Nothing at a start. | **The records below it are lost.** |
+| The start, too high | Nothing at a start. | **The records below it are lost**, but for a spool with no later range committed: that one is read on from where it is committed. |
 | The start, too low | Nothing at a start, but a range that failed below it can count as archived (1). | Files and spools: the records above it that were archived before are archived twice. Kafka: nothing. |
 | `topic`, `partition` or `consumer_group` of another partition or group | The range is archived twice. **The other partition loses records:** it goes on at an offset that is not its own. The same holds for another group (1). | The other partition goes on at an offset that is not its own, and **loses the records below it.** The same holds for another group (1). |
 | `path`, to one where no file is | The range is archived twice. | Spools, with a later range committed: **the range is lost.** Files: what follows it is archived twice, under both paths, and so is the range itself if no later one is committed. |
