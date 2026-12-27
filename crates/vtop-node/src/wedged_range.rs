@@ -110,6 +110,8 @@ pub(crate) struct Metadata {
     cut_off: AtomicBool,
     /// Whether promotions cannot be recorded, though leases are granted.
     records_nothing: AtomicBool,
+    /// Whether it answers no question about the grants it has made.
+    tells_no_grants: AtomicBool,
     /// Whether the next grant is applied and its answer lost, and the client
     /// tells the agent to make the request again.
     loses_a_grant: AtomicBool,
@@ -132,6 +134,7 @@ impl Metadata {
             applied: Mutex::default(),
             cut_off: AtomicBool::default(),
             records_nothing: AtomicBool::default(),
+            tells_no_grants: AtomicBool::default(),
             loses_a_grant: AtomicBool::default(),
             holds_back: tokio::sync::watch::Sender::new(None),
             grants_asked: Mutex::default(),
@@ -314,6 +317,9 @@ impl LeaseMetadata for Metadata {
         from_epoch: u64,
         limit: u16,
     ) -> TransportResult<AdminReadRangeTransitionsResponse> {
+        if self.tells_no_grants.load(Ordering::SeqCst) {
+            return Err(TransportError::Closed);
+        }
         Ok(self.read(
             |state, read_at_applied_index| AdminReadRangeTransitionsResponse {
                 found: true,

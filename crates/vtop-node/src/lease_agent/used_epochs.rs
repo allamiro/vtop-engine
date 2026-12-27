@@ -18,12 +18,15 @@
 //! answer (#577), so it leads only under an operator's attestation, and only a
 //! campaign finds out about that. It campaigns as before.
 //!
+//! A node that starts can find its own lease still running. It asks before it uses
+//! that one too, and mostly it does not: the process before it led under that epoch,
+//! or a follower has seen it. Then it takes a new epoch at once, or lets the lease
+//! run out if the grant is young ([`LeaseAgent::judge_own_lease`]). A range with one
+//! replica always waits for that.
+//!
 //! What is not covered: a replica whose number is too low (see
-//! [`vtop_broker::fencing_epochs::KnownEpochs`]), a replica of an older release,
-//! which does not tell its number, and a node that restarts between its grant and
-//! the record of its promotion, while the lease still runs. It goes on under that
-//! grant. Once the promotion is recorded it does not: metadata takes no second
-//! one for an epoch, so the node lets the lease run out and campaigns.
+//! [`vtop_broker::fencing_epochs::KnownEpochs`]), and a replica of an older release,
+//! which does not tell its number.
 //!
 //! Nor is it covered that somebody else leads and metadata is restored, both
 //! between the answers and the grant of one round. The restore brings the range's
@@ -183,14 +186,50 @@ pub(crate) fn used_epoch(answers: &[EpochAnswer], size: usize, me: Uuid) -> Opti
 
 /// What a grant of this process is held against.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Basis {
-    /// It has asked nobody yet. A lease it finds is from before its start.
+pub(super) enum Basis {
+    /// It has asked nobody yet. A lease it finds is from before its start, and
+    /// [`LeaseAgent::judge_own_lease`] asks about it.
     #[default]
     NotAsked,
     /// It asked nobody, because its own log has records and no history.
     WithoutAHistory,
     /// The epochs up to this one may have been used.
     Above(u64),
+}
+
+/// What to do about this node's own lease while it still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OwnLease {
+    /// Go on under its epoch.
+    GoesOn,
+    /// Do not lead under its epoch, and take a new one at once. With what the
+    /// replicas say, if they were asked in this round.
+    IsReplaced(Option<Basis>),
+    /// Do not renew it, and look again in the next round.
+    RunsOut,
+}
+
+/// Whether metadata renewed a lease that runs out at `expires_at_ms` a whole
+/// `lease` or more after it had granted it.
+///
+/// This is what keeps a node that crashes again and again from using up an epoch
+/// at every start: the grants it takes over its own lease are a `lease` apart. It
+/// says nothing about whether an epoch was used. The replicas do, and a node takes
+/// no epoch without asking them, however old the grant is. So a wrong answer costs
+/// one epoch, or the wait for the old lease to run out.
+///
+/// * The clock. Both times were in requests of the holder, and the metadata leader
+///   of that moment took them because they were close to its own. If the clocks
+///   jumped forward in between, the answer can be yes too early. The next grant and
+///   its renewals have the new time, so that happens once for a jump. If they jumped
+///   back, no renewal moves the deadline until the time has caught up, and the
+///   answer is no for longer.
+/// * The setting. `lease` is the one this process has now. Metadata does not keep
+///   the length a lease was granted with. After a restart with a shorter lease the
+///   answer can be yes too early, and once: the next grant has the new length. With
+///   a longer one it is no for longer, and the old lease still ends when it did.
+fn was_renewed_a_lease_later(granted_at_ms: i64, expires_at_ms: i64, lease: Duration) -> bool {
+    expires_at_ms.saturating_sub(granted_at_ms) >= lease_ms(lease).saturating_mul(2)
 }
 
 /// What the agent remembers of its last question and of its last request. Not the
@@ -217,8 +256,7 @@ pub(super) struct UsedEpochs {
     /// are too few to elect it: see [`LeaseAgent::gives_way`].
     others_hold_more: bool,
     /// Whether enough replicas answered to tell every epoch that was used. Not
-    /// for a lease from before this process started, and not for an attested node
-    /// that did without them.
+    /// for an attested node that did without them.
     enough_told: bool,
     /// The epoch of the lapsed lease that it left to them last.
     gave_way_at: Option<u64>,
@@ -245,7 +283,8 @@ impl LeaseAgent {
             // Not cleared: the history it lacks may come while it holds this
             // grant, and then it has to ask first.
             Basis::WithoutAHistory => return !probe.candidate_history_is_provable(),
-            Basis::NotAsked | Basis::Above(_) => {}
+            Basis::NotAsked => return false,
+            Basis::Above(_) => {}
         }
         used.cleared = Some(fencing_epoch);
         if !used.enough_told {
@@ -254,12 +293,160 @@ impl LeaseAgent {
         true
     }
 
+    /// What to do about this node's own lease at `fencing_epoch`, which `view`
+    /// shows and which still runs.
+    ///
+    /// One that this process asked for was judged by what the replicas said before.
+    /// One that it only found, because the process before it was killed, is judged
+    /// here, and not renewed until it stands:
+    ///
+    /// * No majority can have followed its epoch: the node goes on under it.
+    /// * It may have been used, by this node or by another: the node takes a new
+    ///   one. At once if the grant is old enough ([`was_renewed_a_lease_later`]).
+    ///   If not, or if metadata does not say, it lets the lease run out first, and
+    ///   then it is like any other node. So it does if others hold more records:
+    ///   they cannot take the range over while this lease runs.
+    /// * Too few replicas answer: it asks again in the next round.
+    ///
+    /// A range with one replica goes on as it always did. If the node led under that
+    /// epoch, metadata takes no second promotion for it, and the range has a leader
+    /// once the lease has run out. That wait is on purpose. The process before this
+    /// one may be frozen and not gone, and no majority of others would refuse what it
+    /// still acknowledges within its lease.
+    pub(super) async fn judge_own_lease(
+        &mut self,
+        view: &vtop_meta::AdminReadRangeLeaseResponse,
+        fencing_epoch: u64,
+    ) -> Result<OwnLease, String> {
+        let used = &self.used_epochs;
+        if used.cleared.is_some() || used.basis != Basis::NotAsked {
+            if self.grant_stands(fencing_epoch) {
+                return Ok(OwnLease::GoesOn);
+            }
+            self.say_what_becomes_of_it(view, fencing_epoch, true);
+            return Ok(OwnLease::IsReplaced(None));
+        }
+        let Some(probe) = self.others_to_ask() else {
+            return Ok(OwnLease::GoesOn);
+        };
+        // An attestation first, as before a request.
+        let Some(basis) = self.ask_which_were_used(&probe, view.fencing_epoch).await? else {
+            return Ok(OwnLease::RunsOut);
+        };
+        let was_used = matches!(basis, Basis::Above(used) if fencing_epoch <= used);
+        if !was_used {
+            self.used_epochs.basis = basis;
+            if basis == Basis::WithoutAHistory {
+                self.promoter.unchecked_epoch = Some(fencing_epoch);
+            }
+            let stands = self.grant_stands(fencing_epoch);
+            // The process before this one may not be gone, only stopped, and
+            // lead under it yet. So a refusal is no verdict on the epoch.
+            self.promoter.unasked_epoch = Some(fencing_epoch);
+            return Ok(if stands {
+                OwnLease::GoesOn
+            } else {
+                OwnLease::IsReplaced(None)
+            });
+        }
+        let grant = self.own_grant(fencing_epoch).await;
+        if let Err(problem) = &grant {
+            tracing::debug!(
+                range = %self.range_uuid,
+                fencing_epoch,
+                %problem,
+                "metadata did not say when it granted this node's own lease"
+            );
+        }
+        let expires_at_ms = view.lease.as_ref().and_then(|lease| lease.expires_at_ms);
+        let is_old = match (&grant, expires_at_ms) {
+            (Ok(Some(grant)), Some(expires_at_ms)) => was_renewed_a_lease_later(
+                grant.granted_at_ms,
+                expires_at_ms,
+                self.config.lease_duration,
+            ),
+            _ => false,
+        };
+        let gives_way =
+            self.used_epochs.others_hold_more && self.promoter.attestation_here().await.is_none();
+        let at_once = is_old && !gives_way;
+        self.say_what_becomes_of_it(view, fencing_epoch, at_once);
+        Ok(if at_once {
+            OwnLease::IsReplaced(Some(basis))
+        } else {
+            OwnLease::RunsOut
+        })
+    }
+
+    /// Metadata's record of the grant of `fencing_epoch` to this node.
+    async fn own_grant(
+        &self,
+        fencing_epoch: u64,
+    ) -> Result<Option<vtop_meta::AdminTransitionView>, String> {
+        let page = self
+            .bounded(
+                "read the transition of this node's own lease",
+                self.admin.read_range_transitions(
+                    self.topic_uuid,
+                    self.range_uuid,
+                    fencing_epoch,
+                    1,
+                ),
+            )
+            .await?;
+        Ok(page
+            .transitions
+            .into_iter()
+            .find(|grant| grant.epoch_to == fencing_epoch && grant.holder_to == self.node_uuid))
+    }
+
+    /// Say it once for each epoch, and not in every round.
+    fn say_what_becomes_of_it(
+        &self,
+        view: &vtop_meta::AdminReadRangeLeaseResponse,
+        fencing_epoch: u64,
+        at_once: bool,
+    ) {
+        let what = if at_once { "replaced" } else { "runs-out" };
+        if !warn_due(&format!(
+            "lease-own-{what}-{}-{fencing_epoch}",
+            self.range_uuid
+        )) {
+            return;
+        }
+        let expires_at_ms = view.lease.as_ref().and_then(|lease| lease.expires_at_ms);
+        let runs_for_ms = expires_at_ms.map(|at| at.saturating_sub(now_ms()));
+        if at_once {
+            tracing::info!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                fencing_epoch,
+                runs_for_ms,
+                "this node has a lease whose epoch may have been used, by itself before a restart \
+                 or by another leader. It does not lead under that epoch, and is taking a new one \
+                 at once"
+            );
+        } else {
+            tracing::info!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                fencing_epoch,
+                runs_for_ms,
+                "this node has a lease whose epoch may have been used, by itself before a restart \
+                 or by another leader. It does not lead under that epoch, and does not renew the \
+                 lease. The range has a leader once it has run out"
+            );
+        }
+    }
+
     /// Take the lease that `view` shows as free, or as this node's own under a
-    /// grant that does not stand, at an epoch that was not used. `None` when the
+    /// grant that does not stand, at an epoch that was not used. `heard` is what
+    /// the replicas said in this round, if they were asked already. `None` when the
     /// node leaves the lease alone, or did not get it.
     pub(super) async fn take_an_unused_epoch(
         &mut self,
         view: &vtop_meta::AdminReadRangeLeaseResponse,
+        heard: Option<Basis>,
     ) -> Result<Option<(u64, LeaseExpiry)>, String> {
         let mut generation = view.range_generation;
         let Some(probe) = self.others_to_ask() else {
@@ -267,8 +454,12 @@ impl LeaseAgent {
         };
         // Always before the request: what the replicas say afterwards may name
         // the very grant it is for.
-        let Some(basis) = self.ask_which_were_used(&probe, view.fencing_epoch).await? else {
-            return Ok(None);
+        let basis = match heard {
+            Some(basis) => basis,
+            None => match self.ask_which_were_used(&probe, view.fencing_epoch).await? {
+                Some(basis) => basis,
+                None => return Ok(None),
+            },
         };
         // Also if it makes no request now: one that a killed process of this node
         // had sent may still be granted.
@@ -619,6 +810,28 @@ fn way_out(one_cannot_tell: bool, empty: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What keeps a node that crashes again and again from taking an epoch at every
+    /// start. Times of a clock that jumped, and of another lease length, cost one
+    /// epoch or a longer wait, and nothing else.
+    #[test]
+    fn a_grant_is_old_once_metadata_renewed_it_a_lease_later() {
+        const GRANTED: i64 = 1_000_000;
+        let lease = Duration::from_secs(15);
+        let is_old = |after_ms| was_renewed_a_lease_later(GRANTED, GRANTED + after_ms, lease);
+        assert!(!is_old(15_000), "granted and not renewed");
+        assert!(!is_old(29_999), "renewed for the last time after 14.999 s");
+        assert!(is_old(30_000), "renewed after 15 s");
+        for (granted, expires) in [(i64::MIN, i64::MAX), (0, i64::MAX)] {
+            assert!(was_renewed_a_lease_later(granted, expires, lease));
+        }
+        assert!(!was_renewed_a_lease_later(i64::MAX, i64::MIN, lease));
+        assert!(!was_renewed_a_lease_later(0, i64::MAX - 1, Duration::MAX));
+        // Granted with 15 s, and the setting is another one now.
+        let fresh = |lease| was_renewed_a_lease_later(GRANTED, GRANTED + 15_000, lease);
+        assert!(fresh(Duration::from_secs(5)), "one epoch too early");
+        assert!(!fresh(Duration::from_secs(60)));
+    }
 
     /// The line of the node that would campaign names the damaged file, the cheap
     /// way out first, and the one that can lose records last.

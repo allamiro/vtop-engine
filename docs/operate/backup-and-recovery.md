@@ -464,8 +464,6 @@ others. **These cases stay open:**
   they knew is gone.
 - A replica that was restarted and then followed a leader with a lower number,
   which only an earlier release can become. It can forget the higher one.
-- A node that restarts after it was granted the lease and before it led, while that
-  lease still runs. It goes on under that lease without asking.
 - A copy that is restored within one round of a node that is asking for the lease, if
   another node led in that round too. The answers the first node counts are then older
   than that leader. A round is at most one `lease.renew_interval_ms` long by the node's own

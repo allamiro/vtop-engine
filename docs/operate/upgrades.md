@@ -260,7 +260,7 @@ directory can go.
 
 Metadata that was restored from an older copy grants epochs a second time. From
 v0.13.0 a data node asks the replicas which epochs they know, and leads only above
-the ones a majority may have followed. Four things change for you:
+the ones a majority may have followed. Five things change for you:
 
 - **While too few replicas answer, no epoch is taken any more.** The range has no
   leader then, as before. The WARN line "this replica is not campaigning" names the
@@ -283,6 +283,11 @@ the ones a majority may have followed. Four things change for you:
   Up to now the return of that node ended this too. Any new record does. The leader's
   WARN line says which of the two it is
   ([Promotion boundary stuck](https://github.com/allamiro/vtop-engine/blob/main/observability/README.md#promotion-boundary-stuck)).
+- **A leader that was killed and is back within its lease leads again sooner.** It takes
+  a new epoch at once if it had led for longer than one `lease_duration_ms`, and else when
+  the old lease has run out. Before, the range had no leader for about two lease lengths,
+  30 seconds by default. A range of one replica still waits that long
+  ([why](../deploy/cluster-plane.md#when-a-lease-is-not-renewed-in-time)). An orderly stop gives the lease back, as before.
 
 When a range has a leader, before v0.13.0 and from then on:
 
@@ -293,7 +298,8 @@ When a range has a leader, before v0.13.0 and from then on:
 | Three, one down | Has a leader | The same, but for the case below the table |
 | Three, two down | As two, one down | The same, and no epoch is used up |
 | A new range whose nodes start one after another | A leader once a majority is up | The same |
-| All restarted at once | A leader once a majority is up and the old lease has run out | The same |
+| The leader killed and started again within its lease | A leader after about two lease lengths | At once, or when the old lease has run out. With one replica the same as before |
+| All restarted at once | A leader once a majority is up and the old lease has run out | The same. If the old leader is among the first that are up, it need not wait for its old lease |
 | A rolling upgrade beside an earlier release | A leader while a majority is up | The same. An earlier release answers with its history, and that counts |
 
 **One case has no leader any more.** A replica finds its file `fencing-epochs.leader`

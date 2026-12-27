@@ -63,6 +63,7 @@ use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse, TransportResult}
 mod used_epochs;
 #[cfg(test)]
 pub(crate) use used_epochs::used_epoch;
+use used_epochs::OwnLease;
 pub use used_epochs::{Enough, EpochAnswer};
 
 /// What the agent asks of the metadata plane.
@@ -2368,9 +2369,9 @@ struct Promoter {
     /// has no history: see [`used_epochs`]. An attestation that comes while it
     /// holds that one is for the next.
     unchecked_epoch: Option<u64>,
-    /// A grant this node holds without knowing from enough replicas that its
-    /// epoch is a new one: an operator's, or one from before it started. A
-    /// refusal at that epoch is not reported, see [`Self::report_refusal`].
+    /// A grant this node holds without having asked enough replicas before it: an
+    /// operator's, or one from before it started. A refusal at that epoch is not
+    /// reported, see [`Self::report_refusal`].
     unasked_epoch: Option<u64>,
 }
 
@@ -5265,17 +5266,27 @@ impl LeaseAgent {
             StoodDownVerdict::Cleared => self.stood_down_latched = false,
             StoodDownVerdict::NotLatched => {}
         }
+        let own_lease = match decision {
+            LeaseDecision::Renew { fencing_epoch } => {
+                self.judge_own_lease(&view, fencing_epoch).await?
+            }
+            _ => OwnLease::GoesOn,
+        };
         match decision {
-            // This node's own lease, at an epoch that may have been used: metadata
-            // granted it on a request whose answer was lost, or was restored since.
-            LeaseDecision::Renew { fencing_epoch } if !self.grant_stands(fencing_epoch) => {
+            // This node's own lease, at an epoch that may have been used: it is from
+            // before this process started, metadata granted it on a request whose
+            // answer was lost, or metadata was restored since.
+            LeaseDecision::Renew { .. } if own_lease != OwnLease::GoesOn => {
                 if let LeaseState::Held { fencing_epoch } = self.state {
                     self.publish_lost(fencing_epoch);
                 }
+                let OwnLease::IsReplaced(heard) = own_lease else {
+                    return Ok(self.config.poll_interval);
+                };
                 // If it gets no other one it lets this lease run out, and others
                 // go first then.
                 self.campaign_hold_off_rounds = QUORUM_MISS_STEP_BACK_ROUNDS;
-                self.campaign(&view, round_started_ms).await
+                self.campaign(&view, heard, round_started_ms).await
             }
             LeaseDecision::Renew { fencing_epoch } => {
                 // Trust exactly what metadata reported until the renewal
@@ -5403,7 +5414,7 @@ impl LeaseAgent {
                         return Ok(self.config.poll_interval);
                     }
                 }
-                self.campaign(&view, round_started_ms).await
+                self.campaign(&view, None, round_started_ms).await
             }
             LeaseDecision::Wait { fencing_epoch } => {
                 if let LeaseState::Held {
@@ -5460,13 +5471,16 @@ impl LeaseAgent {
     }
 
     /// Take the lease at an epoch that was not used, and serve it if the
-    /// replicas let it: see [`used_epochs`].
+    /// replicas let it: see [`used_epochs`]. `heard` is what they said in this
+    /// round, if they were asked already.
     async fn campaign(
         &mut self,
         view: &vtop_meta::AdminReadRangeLeaseResponse,
+        heard: Option<used_epochs::Basis>,
         round_started_ms: i64,
     ) -> Result<Duration, String> {
-        let Some((fencing_epoch, granted_until)) = self.take_an_unused_epoch(view).await? else {
+        let Some((fencing_epoch, granted_until)) = self.take_an_unused_epoch(view, heard).await?
+        else {
             // It did not ask for the lease, lost the race, or its CAS token was
             // stale. Either way the next read tells the truth; guessing would
             // not.
