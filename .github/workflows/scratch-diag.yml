@@ -1,0 +1,63 @@
+name: scratch spool diag (throwaway)
+on:
+  push:
+    branches: [scratch/spool-diag]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          cat > /tmp/put.py <<'P'
+          import sys
+          p, a, b = sys.argv[1:]
+          s = open(p).read()
+          assert s.count(a) == 1, (s.count(a), a)
+          open(p, 'w').write(s.replace(a, b))
+          P
+          E=crates/vtop-cli/src/engine.rs
+          T=crates/vtop-cli/tests/renamed_unlisted.rs
+          python3 /tmp/put.py $T '                let is_error = |line: &&str| line.contains("it will not be re-read");' '                if nth == 0 { eprintln!("CASE {case}"); } let is_error = |line: &&str| line.contains("it will not be re-read");'
+          cp $E /tmp/keep.rs
+          both() {
+            echo "::group::$1 lib"
+            cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --lib -- --nocapture source_matrix 2>&1 | tee /tmp/lib.log | tail -5 || true
+            grep -E "^test .*FAILED|panicked at" -A3 /tmp/lib.log | head -60 || true
+            echo "::endgroup::"; echo "::group::$1 restart"
+            cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --test renamed_unlisted --test stable_object_keys -- --nocapture --test-threads=1 > /tmp/r.log 2>&1 || true
+            grep -E "^test .*(FAILED|ok)|test result" /tmp/r.log || true
+            awk '/CASE both_failed_(spool|lines)_new/ {p=1} /CASE both_failed_.*_(neither|old)/ {p=0} p' /tmp/r.log | grep -E "CASE|next start|WARN|ERROR|state=" | cut -c1-420 | head -120
+            echo "::endgroup::"
+          }
+          python3 /tmp/put.py $E $'if owed::is_judged(source_type) {\n                        // Only the lowest' $'if false && owed::is_judged(source_type) {\n                        // Only the lowest'
+          both running
+          cp /tmp/keep.rs $E
+          python3 /tmp/put.py $E '} else if owed::is_judged(&source_type) {' '} else if false && owed::is_judged(&source_type) {'
+          both start
