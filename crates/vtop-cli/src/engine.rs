@@ -7402,20 +7402,30 @@ impl Engine {
         // its rebuild committed in another object; and two VERIFIED rows of
         // one range are committed here one after the other. A failed lookup
         // leaves the row VERIFIED, for a later pass to settle.
-        let copy = match self.committed_copy_of(rec).await {
-            Ok(copy) => copy,
-            Err(e) => {
-                tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not check whether a VERIFIED range is already committed; it stays VERIFIED and is settled by a later pass");
-                summary.still_pending += 1;
-                self.unsettled
-                    .push(Unsettled::recovered_commit_failed(rec, recheck));
-                return Ok(());
-            }
-        };
+        //
+        // The source is committed all the same, and set back to the end of the
+        // range: its position can be of what a spool held before it was written
+        // over. A pass would read on from there and commit past what is between
+        // the two, before it settles the row, and nothing would read that again.
+        let copy = self.committed_copy_of(rec).await;
+        if let Err(e) = &copy {
+            tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not check whether a VERIFIED range is already committed; it stays VERIFIED and is settled by a later pass");
+        }
         if let Some(adapter) = self.adapters.get_mut(&rec.source_type) {
             failpoints::hit(failpoints::BEFORE_SOURCE_COMMIT);
+            if let ProgressMarker::SyslogSpool { path, .. } = &rec.progress_end {
+                let spools = adapter.as_any_mut().downcast_mut::<SyslogSpoolSource>();
+                if let Some(spools) = spools {
+                    spools.forget_confirmed(path);
+                }
+            }
             match (adapter.commit_progress(&rec.progress_end).await, &copy) {
-                (Ok(()), Some(copy)) => {
+                (Ok(()), Err(_)) => {
+                    summary.still_pending += 1;
+                    self.unsettled
+                        .push(Unsettled::recovered_commit_failed(rec, recheck));
+                }
+                (Ok(()), Ok(Some(copy))) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     match self.retire_committed_copy(rec, copy).await {
                         Ok(()) => summary.superseded += 1,
@@ -7427,7 +7437,7 @@ impl Engine {
                         }
                     }
                 }
-                (Ok(()), None) => {
+                (Ok(()), Ok(None)) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
                     self.store.mark_source_committed(&rec.batch_id).await?;
                     // A restart-recovery commit is still a commit:
@@ -14153,11 +14163,13 @@ mod tests {
 
     /// A ledger write [`FaultyLedger`] can refuse: a row's insert, or a
     /// transition to the named state. `mark_failed`, `mark_verified` and
-    /// `mark_source_committed` count as transitions to theirs.
+    /// `mark_source_committed` count as transitions to theirs. Or one answer:
+    /// what is committed with the same bytes.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum LedgerWrite {
         Insert,
         To(BatchState),
+        Copies,
     }
 
     /// Delegates to a real store, except that each armed write is refused
@@ -14237,6 +14249,17 @@ mod tests {
         }
         async fn renew_claim(&self, batch_id: &str, lease_until: &str) -> Result<bool, VtopError> {
             self.inner.renew_claim(batch_id, lease_until).await
+        }
+        async fn committed_batches_with_digest(
+            &self,
+            source_type: SourceType,
+            source_name: &str,
+            object_sha256: &str,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.refuse(LedgerWrite::Copies)?;
+            self.inner
+                .committed_batches_with_digest(source_type, source_name, object_sha256)
+                .await
         }
         async fn max_committed_end_bytes(
             &self,
