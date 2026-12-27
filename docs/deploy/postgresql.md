@@ -96,6 +96,18 @@ changes. The full rollout, grants and schema rules are in
     beyond its list wait for the next scheduled run. Small passes keep each
     digest, and each hold of the table, small.
 
+    A pass asks the ledger twice, for the list and for the delete. Each has ten
+    times `engine.state_store_timeout_seconds` (300 seconds by default). One that
+    takes longer fails with `state store prune_candidates did not complete
+    within` or `state store prune_listed did not complete within`, and the
+    command ends with an error. The pass then deletes nothing: from v0.13.0 the
+    delete is undone also where the server goes on with it. The next run starts
+    from the same rows. If only the delete failed, the digest of the pass is
+    there already and names rows that are still in the ledger; that does no harm.
+    In releases before v0.13.0 a pass on a path or a Kafka topic with very many
+    rows can run into this every time
+    ([Limitations](../reference/limitations.md)).
+
     Keep autovacuum on for `batches`: it makes deleted rows' space reusable,
     so the table's files level off rather than grow. It gives back only the
     empty pages at the end of the table (`vacuum_truncate`, on by default);

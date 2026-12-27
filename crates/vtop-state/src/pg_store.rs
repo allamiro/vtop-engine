@@ -145,6 +145,13 @@ const MAX_CONFLICT_RETRIES: u32 = 5;
 /// SQLite predicate.
 /// A SUPERSEDED row ($4, #567) is deletable on age alone: it is never a
 /// restart cursor.
+///
+/// Each question about another row asks for the first one in the order of an index,
+/// and is asked without sorting ([`PRUNE_IN_THE_ORDER_OF_AN_INDEX`]). As MAX and
+/// EXISTS they were answered by another index, which read every row of the path or
+/// the topic id for every candidate: a pass of 500 rows did not end. Nor is the
+/// list joined to the table again: with old statistics that read the whole table
+/// for each row of it.
 macro_rules! pg_prune_predicate_sql {
     () => {
         "b.updated_at < $2 AND (b.state = $4 OR (b.state = $1 \
@@ -152,7 +159,7 @@ macro_rules! pg_prune_predicate_sql {
           WHEN b.source_type = 'kafka' \
            AND (b.progress_end_json::jsonb ->> 'topic_id') IS NOT NULL THEN ( \
             ((b.progress_end_json::jsonb ->> 'end_offset')::bigint) < ( \
-              SELECT MAX((n.progress_end_json::jsonb ->> 'end_offset')::bigint) \
+              SELECT (n.progress_end_json::jsonb ->> 'end_offset')::bigint \
               FROM batches n \
               WHERE n.state = $1 \
                 AND n.source_type = 'kafka' \
@@ -164,7 +171,10 @@ macro_rules! pg_prune_predicate_sql {
                     = (b.progress_end_json::jsonb ->> 'consumer_group') \
                 AND (n.progress_end_json::jsonb ->> 'topic_id') \
                     = (b.progress_end_json::jsonb ->> 'topic_id') \
-            ) OR EXISTS ( \
+                AND (n.progress_end_json::jsonb ->> 'end_offset')::bigint IS NOT NULL \
+              ORDER BY (n.progress_end_json::jsonb ->> 'end_offset')::bigint DESC \
+              LIMIT 1 \
+            ) OR ( \
             SELECT 1 FROM batches n \
             WHERE n.state = $1 \
               AND n.source_type = 'kafka' \
@@ -176,11 +186,16 @@ macro_rules! pg_prune_predicate_sql {
                   = (b.progress_end_json::jsonb ->> 'consumer_group') \
               AND (n.progress_end_json::jsonb ->> 'topic_id') \
                   = (b.progress_end_json::jsonb ->> 'topic_id') \
-              AND ((n.progress_end_json::jsonb ->> 'end_offset')::bigint) \
-                = ((b.progress_end_json::jsonb ->> 'end_offset')::bigint) \
+              AND (n.progress_end_json::jsonb ->> 'end_offset')::bigint \
+                >= (b.progress_end_json::jsonb ->> 'end_offset')::bigint \
+              AND (n.progress_end_json::jsonb ->> 'end_offset')::bigint \
+                <= (b.progress_end_json::jsonb ->> 'end_offset')::bigint \
               AND (n.created_at, n.batch_id) > (b.created_at, b.batch_id) \
-          )) \
-          AND (SELECT MAX((m.progress_end_json::jsonb ->> 'end_offset')::bigint) \
+            ORDER BY (n.progress_end_json::jsonb ->> 'end_offset')::bigint, \
+                     n.created_at, n.batch_id \
+            LIMIT 1 \
+          ) IS NOT NULL) \
+          AND (SELECT (m.progress_end_json::jsonb ->> 'end_offset')::bigint \
                FROM batches m \
                WHERE m.state = $1 \
                  AND m.source_type = 'kafka' \
@@ -192,7 +207,9 @@ macro_rules! pg_prune_predicate_sql {
                     = (b.progress_end_json::jsonb ->> 'consumer_group') \
                 AND (m.progress_end_json::jsonb ->> 'topic_id') \
                     = (b.progress_end_json::jsonb ->> 'topic_id') \
-              ) \
+                AND (m.progress_end_json::jsonb ->> 'end_offset')::bigint IS NOT NULL \
+               ORDER BY (m.progress_end_json::jsonb ->> 'end_offset')::bigint DESC \
+               LIMIT 1) \
             <= (SELECT (w.progress_end_json::jsonb ->> 'end_offset')::bigint \
                 FROM batches w \
                 WHERE w.state = $1 \
@@ -206,7 +223,7 @@ macro_rules! pg_prune_predicate_sql {
                 AND (w.progress_end_json::jsonb ->> 'topic_id') \
                     = (b.progress_end_json::jsonb ->> 'topic_id') \
                 ORDER BY w.created_at DESC, w.batch_id DESC LIMIT 1) \
-          WHEN b.source_type = 'kafka' THEN EXISTS ( \
+          WHEN b.source_type = 'kafka' THEN ( \
             SELECT 1 FROM batches n \
             WHERE n.state = $1 \
               AND n.source_type = 'kafka' \
@@ -218,8 +235,10 @@ macro_rules! pg_prune_predicate_sql {
                   = (b.progress_end_json::jsonb ->> 'consumer_group') \
               AND (n.progress_end_json::jsonb ->> 'topic_id') IS NULL \
               AND (n.created_at, n.batch_id) > (b.created_at, b.batch_id) \
-          ) \
-          ELSE EXISTS ( \
+            ORDER BY (n.progress_end_json::jsonb ->> 'topic_id'), n.created_at, n.batch_id \
+            LIMIT 1 \
+          ) IS NOT NULL \
+          ELSE ( \
             SELECT 1 FROM batches n \
             WHERE n.state = $1 \
               AND n.source_type = b.source_type \
@@ -232,9 +251,10 @@ macro_rules! pg_prune_predicate_sql {
               AND ((n.progress_end_json::jsonb -> 'resume') IS NULL \
                    OR (n.progress_end_json::jsonb ->> 'inode') \
                       IS NOT DISTINCT FROM (b.progress_end_json::jsonb ->> 'inode')) \
-              AND (n.created_at > b.created_at \
-                   OR (n.created_at = b.created_at AND n.batch_id > b.batch_id)) \
-          ) AND NOT EXISTS ( \
+              AND (n.created_at, n.batch_id) > (b.created_at, b.batch_id) \
+            ORDER BY n.created_at, n.batch_id \
+            LIMIT 1 \
+          ) IS NOT NULL AND NOT EXISTS ( \
             SELECT 1 FROM batches f \
             WHERE f.state IN ('failed', 'replay_required') \
               AND f.source_type = b.source_type \
@@ -257,10 +277,19 @@ macro_rules! pg_prune_candidates_sql {
         concat!(
             "SELECT ",
             batch_columns!(),
-            " FROM batches WHERE batch_id IN ( \
-                SELECT b.batch_id FROM batches b WHERE ",
+            " FROM (SELECT b.* FROM batches b WHERE ",
             pg_prune_predicate_sql!(),
-            " LIMIT $3 ) ORDER BY created_at, batch_id"
+            " LIMIT $3) AS listed ORDER BY created_at, batch_id"
+        )
+    };
+}
+
+/// The delete of the rows that were listed, each of them only if it may still go.
+macro_rules! pg_prune_listed_sql {
+    () => {
+        concat!(
+            "DELETE FROM batches b WHERE b.batch_id = ANY($3) AND ",
+            pg_prune_predicate_sql!()
         )
     };
 }
@@ -618,6 +647,22 @@ impl PgStateStore {
         read.await.map_err(map_sqlx)
     }
 
+    /// Runs the DELETE that `delete` makes, with the same settings. The rows are
+    /// gone when it is over, and not before: one that is dropped at its deadline is
+    /// rolled back, also where the server goes on with it for a while.
+    async fn prune<'a>(
+        &self,
+        delete: impl Fn() -> sqlx::query::Query<'a, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<u64, VtopError> {
+        with_retry(|| async {
+            let mut pass = self.pool.begin_with(PRUNE_IN_THE_ORDER_OF_AN_INDEX).await?;
+            let deleted = delete().execute(&mut *pass).await?.rows_affected();
+            pass.commit().await?;
+            Ok(deleted)
+        })
+        .await
+    }
+
     /// A store with one connection, so that each query has the one that the query
     /// before it had. TEST-ONLY.
     #[cfg(any(test, feature = "test-support"))]
@@ -804,15 +849,17 @@ impl PgStateStore {
         Ok(work)
     }
 
-    /// What PostgreSQL did to list the rows a prune would delete: the plan, with
-    /// the rows that each step read. TEST-ONLY.
+    /// What PostgreSQL did to list the rows a prune would delete, and to delete
+    /// them: the two plans, with the rows that each step read. Nothing is deleted.
+    /// TEST-ONLY.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn work_of_prune_candidates(
+    pub async fn work_of_a_prune(
         &self,
         older_than: &str,
         limit: u32,
-    ) -> Result<Vec<String>, VtopError> {
-        let lines = sqlx::query_scalar(concat!(
+    ) -> Result<[Vec<String>; 2], VtopError> {
+        let mut read = self.read_in_the_order_of_an_index().await?;
+        let list = sqlx::query_scalar(concat!(
             "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) ",
             pg_prune_candidates_sql!()
         ))
@@ -820,9 +867,34 @@ impl PgStateStore {
         .bind(older_than)
         .bind(i64::from(limit))
         .bind(BatchState::Superseded.as_str())
-        .fetch_all(&self.pool)
-        .await;
-        lines.map_err(map_sqlx)
+        .fetch_all(&mut *read)
+        .await
+        .map_err(map_sqlx)?;
+        read.rollback().await.map_err(map_sqlx)?;
+        let listed = self.prune_candidates(older_than, limit).await?;
+        let ids: Vec<String> = listed.into_iter().map(|row| row.batch_id).collect();
+        let pass = self.pool.begin_with(PRUNE_IN_THE_ORDER_OF_AN_INDEX).await;
+        let mut pass = pass.map_err(map_sqlx)?;
+        let delete = sqlx::query_scalar(concat!(
+            "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) ",
+            pg_prune_listed_sql!()
+        ))
+        .bind(BatchState::SourceCommitted.as_str())
+        .bind(older_than)
+        .bind(ids)
+        .bind(BatchState::Superseded.as_str())
+        .fetch_all(&mut *pass)
+        .await
+        .map_err(map_sqlx)?;
+        pass.rollback().await.map_err(map_sqlx)?;
+        Ok([list, delete])
+    }
+
+    /// The rows that `sql` gives, by their ids. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn ids_of(&self, sql: &str) -> Result<Vec<String>, VtopError> {
+        let ids = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()));
+        ids.fetch_all(&self.pool).await.map_err(map_sqlx)
     }
 
     /// The answer of the query that read every row of the path, before it was
@@ -1058,6 +1130,10 @@ macro_rules! end_of_row {
 /// order: one that does not is free to take any index.
 const READ_IN_THE_ORDER_OF_AN_INDEX: &str = "\
     BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; SET LOCAL enable_sort = off";
+
+/// The same for a prune, which writes. For each row it could delete it asks for the
+/// first row of the same path or topic id in the order of an index.
+const PRUNE_IN_THE_ORDER_OF_AN_INDEX: &str = "BEGIN; SET LOCAL enable_sort = off";
 
 /// [`StateStore::newest_of_file`]: see the SQLite store, which asks the same
 /// questions. Here the time alone orders the rows, so one row is the newest.
@@ -2066,21 +2142,19 @@ impl StateStore for PgStateStore {
         // always survives. The probes' expressions must stay identical to
         // idx_batches_commit_newest and idx_batches_kafka_max_end in
         // migrations/postgres/0001_state_store.sql, which bound them.
-        let result = with_retry(|| {
+        self.prune(|| {
             sqlx::query(concat!(
-                "DELETE FROM batches WHERE batch_id IN ( \
+                "DELETE FROM batches WHERE batch_id = ANY (ARRAY( \
                     SELECT b.batch_id FROM batches b WHERE ",
                 pg_prune_predicate_sql!(),
-                " LIMIT $3 )"
+                " LIMIT $3))"
             ))
             .bind(BatchState::SourceCommitted.as_str())
             .bind(older_than)
             .bind(i64::from(limit))
             .bind(BatchState::Superseded.as_str())
-            .execute(&self.pool)
         })
-        .await?;
-        Ok(result.rows_affected())
+        .await
     }
 
     async fn prune_candidates(
@@ -2088,15 +2162,16 @@ impl StateStore for PgStateStore {
         older_than: &str,
         limit: u32,
     ) -> Result<Vec<BatchRecord>, VtopError> {
-        let rows = with_retry(|| {
-            sqlx::query(pg_prune_candidates_sql!())
-                .bind(BatchState::SourceCommitted.as_str())
-                .bind(older_than)
-                .bind(i64::from(limit))
-                .bind(BatchState::Superseded.as_str())
-                .fetch_all(&self.pool)
-        })
-        .await?;
+        let mut read = self.read_in_the_order_of_an_index().await?;
+        let rows = sqlx::query(pg_prune_candidates_sql!())
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(older_than)
+            .bind(i64::from(limit))
+            .bind(BatchState::Superseded.as_str())
+            .fetch_all(&mut *read)
+            .await
+            .map_err(map_sqlx)?;
+        read.rollback().await.map_err(map_sqlx)?;
         rows.into_iter().map(row_to_record).collect()
     }
 
@@ -2104,22 +2179,14 @@ impl StateStore for PgStateStore {
         if batch_ids.is_empty() {
             return Ok(0);
         }
-        let result = with_retry(|| {
-            sqlx::query(concat!(
-                "DELETE FROM batches WHERE batch_id IN ( \
-                    SELECT b.batch_id FROM batches b \
-                    WHERE b.batch_id = ANY($3) AND ",
-                pg_prune_predicate_sql!(),
-                " )"
-            ))
-            .bind(BatchState::SourceCommitted.as_str())
-            .bind(older_than)
-            .bind(batch_ids)
-            .bind(BatchState::Superseded.as_str())
-            .execute(&self.pool)
+        self.prune(|| {
+            sqlx::query(pg_prune_listed_sql!())
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(older_than)
+                .bind(batch_ids)
+                .bind(BatchState::Superseded.as_str())
         })
-        .await?;
-        Ok(result.rows_affected())
+        .await
     }
 
     async fn append_audit(

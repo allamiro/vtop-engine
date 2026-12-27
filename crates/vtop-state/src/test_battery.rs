@@ -2734,6 +2734,66 @@ pub async fn write_the_histories(store: &dyn StateStore) {
     }
 }
 
+/// The rows of many partitions, made in the same way: ranges in a line, with gaps
+/// and over one another, logs that were cut or made anew under another topic id,
+/// rows without one, two consumer groups, rows created at one instant and clocks
+/// that were set back.
+fn kafka_histories() -> Vec<BatchRecord> {
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = move |limit: u64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) % limit
+    };
+    let day = chrono::DateTime::parse_from_rfc3339("2026-01-01T12:00:00Z").unwrap();
+    let mut rows = Vec::new();
+    for history in 0..60 {
+        let (mut topic_id, mut at, mut clock) = (0, 0_i64, 0_i64);
+        for n in 0..24 {
+            match below(12) {
+                0 => (topic_id, at) = (below(4), 0),
+                1 => at += below(30) as i64,
+                2..=4 => at = (at - below(60) as i64).max(0),
+                _ => {}
+            }
+            clock += match below(10) {
+                0 => -(below(20) as i64),
+                1..=3 => 0,
+                _ => below(5) as i64,
+            };
+            let kind = if below(6) == 0 { "failed" } else { "kept" };
+            let id = format!("gen-{kind}-{:05}-{n}-k{history}", below(100_000));
+            // 0 is a row without an id. Some ends are the same.
+            let topic_ids = [None, Some("inc-1"), Some("inc-2"), Some("inc-3")];
+            let end = at + 5 * (1 + below(6) as i64);
+            let created = (day + chrono::Duration::seconds(clock)).to_rfc3339();
+            let topic = format!("gen-{}", history / 2);
+            let part = history % 2;
+            let of_id = topic_ids[topic_id as usize];
+            let mut row = kafka_row(&topic, part, of_id, &id, (at, end), &created);
+            if below(8) == 0 {
+                for marker in [&mut row.progress_start, &mut row.progress_end] {
+                    if let ProgressMarker::Kafka { consumer_group, .. } = marker {
+                        *consumer_group = "h".into();
+                    }
+                }
+            }
+            row.created_at = crate::store::canonical_created_at(&row.created_at);
+            rows.push(row);
+            at = end;
+        }
+    }
+    rows
+}
+
+/// As [`write_the_histories`], of Kafka partitions.
+pub async fn write_the_kafka_histories(store: &dyn StateStore) {
+    for row in &kafka_histories() {
+        store.save_batch_state(row).await.unwrap();
+    }
+}
+
 /// All rows of the histories are committed, but for the windows that failed.
 pub const COMMIT_THE_HISTORIES: &str = "\
     UPDATE batches SET state = 'failed' WHERE batch_id LIKE 'gen-failed-%'; \
@@ -3094,6 +3154,30 @@ pub fn a_long_history_postgres(name: &str, rows: u64) -> String {
            written, written FROM r; \
     UPDATE batches SET state = 'verified' WHERE source_name = '/{name}.log'; \
     UPDATE batches SET state = 'source_committed' WHERE source_name = '/{name}.log';"
+    )
+}
+
+/// As many committed rows of one partition, a second apart, with `topic_id` or
+/// without one.
+pub fn a_long_partition_postgres(topic: &str, topic_id: Option<&str>, rows: u64) -> String {
+    let id = topic_id.map(|id| format!("'topic_id', '{id}', "));
+    let id = id.unwrap_or_default();
+    let marker = format!(
+        "json_build_object('source_type', 'kafka', 'topic', '{topic}', 'partition', 0, {id}\
+           'consumer_group', 'g', 'start_offset', (i - 1) * 10, 'end_offset', i * 10)::text"
+    );
+    format!(
+        "\
+    INSERT INTO batches (batch_id, tenant, source_type, source_name, format, state, \
+                         progress_start_json, progress_end_json, created_at, updated_at) \
+    SELECT '{topic}-' || i, 'default', 'kafka', '{topic}', 'raw', 'batching', \
+           {marker}, {marker}, written, written \
+      FROM (SELECT i, to_char(timestamp '2020-01-01' + i * interval '1 second', \
+                              'YYYY-MM-DD\"T\"HH24:MI:SS') \
+                        || '.000000000+00:00' AS written \
+              FROM generate_series(1, {rows}) AS i) AS r; \
+    UPDATE batches SET state = 'verified' WHERE source_name = '{topic}'; \
+    UPDATE batches SET state = 'source_committed' WHERE source_name = '{topic}';"
     )
 }
 

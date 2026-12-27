@@ -982,8 +982,8 @@ $fn$ LANGUAGE plpgsql;",
 
     // ---- 10. What a prune reads ----
     // For each row it seeks the next one of the path, which it finds at once.
-    let plan = admin.work_of_prune_candidates("2021-01-01T00:00:00+00:00", 1_000);
-    let plan = plan.await.unwrap();
+    let work = admin.work_of_a_prune("2021-01-01T00:00:00+00:00", 1_000);
+    let [plan, _] = work.await.unwrap();
     let mut next_rows = 0;
     for (n, line) in plan.iter().enumerate() {
         if !line.contains(" on batches n") || line.contains("never executed") {
@@ -996,6 +996,164 @@ $fn$ LANGUAGE plpgsql;",
         assert_eq!(left_out.next(), None, "{plan:#?}");
     }
     assert_eq!(next_rows, 1, "{plan:#?}");
+
+    // No more for each row on a long path, topic id or partition without one, before
+    // PostgreSQL has statistics of it, with those of before, and with fresh ones.
+    let ids = [Some("inc-1"), None];
+    let partition = |id: Option<&str>, rows| {
+        let topic = format!("long-partition-{}", id.unwrap_or("none"));
+        test_battery::a_long_partition_postgres(&topic, id, rows)
+    };
+    let long = [
+        test_battery::a_long_history_postgres("prune", 50_000),
+        partition(ids[0], 50_000),
+        partition(ids[1], 50_000),
+    ];
+    for one in &long {
+        for has_others in [false, true] {
+            let mut fill = "TRUNCATE batches; ANALYZE batches; \
+                            ALTER TABLE batches SET (autovacuum_enabled = false); "
+                .to_owned();
+            if has_others {
+                fill += &test_battery::a_long_history_postgres("other", 2_000);
+                // Too new to go.
+                fill += "UPDATE batches SET updated_at = '2200'; ANALYZE batches; ";
+            }
+            admin.execute_raw(&(fill + one)).await.unwrap();
+            for statistics in ["SELECT 1", "ANALYZE batches"] {
+                admin.execute_raw(statistics).await.unwrap();
+                for plan in admin.work_of_a_prune("2100", 500).await.unwrap() {
+                    let looks = one_row_for_each(&plan, 500);
+                    assert!(looks > 0, "{has_others}, {statistics}: {plan:#?}");
+                }
+            }
+        }
+    }
+    let again = "ALTER TABLE batches RESET (autovacuum_enabled)";
+    admin.execute_raw(again).await.unwrap();
+
+    // ---- 11. The rows a prune deletes ----
+    // Over many histories, in passes of a few rows: each pass finds the rows that
+    // the predicate of before finds, and deletes some of them.
+    admin.execute_raw("DELETE FROM batches").await.unwrap();
+    test_battery::write_the_histories(&admin).await;
+    test_battery::write_the_kafka_histories(&admin).await;
+    admin.execute_raw(commit).await.unwrap();
+    let kept = "SELECT batch_id FROM batches ORDER BY batch_id COLLATE \"C\"";
+    let before = include_str!("data/prune_predicate_before.sql");
+    let before = before
+        .replace("$1", "'source_committed'")
+        .replace("$2", "'2100'")
+        .replace("$4", "'superseded'");
+    let before = format!(
+        "SELECT b.batch_id FROM batches b WHERE \n{before} ORDER BY b.batch_id COLLATE \"C\""
+    );
+    let mut passes = 0;
+    loop {
+        let expected = admin.ids_of(&before).await.unwrap();
+        if passes == 0 {
+            let of_kafka = |id: &&String| id.replace("-kept-", "").contains("-k");
+            let kafka = expected.iter().filter(of_kafka).count();
+            assert!(kafka > 100 && expected.len() - kafka > 100, "{kafka}");
+        }
+        let listed = admin.prune_candidates("2100", 100_000).await.unwrap();
+        let mut listed: Vec<String> = listed.into_iter().map(|row| row.batch_id).collect();
+        listed.sort();
+        assert_eq!(listed, expected, "pass {passes}");
+        let rows = admin.ids_of(kept).await.unwrap();
+        // The two statements that delete, in turn.
+        let deleted = if passes % 2 == 0 {
+            admin.prune_committed_history("2100", 40).await.unwrap()
+        } else {
+            let ids: Vec<String> = rows.iter().step_by(9).cloned().collect();
+            admin.prune_listed("2100", &ids).await.unwrap()
+        };
+        let left = admin.ids_of(kept).await.unwrap();
+        let gone: Vec<&String> = rows.iter().filter(|id| !left.contains(id)).collect();
+        assert_eq!(gone.len() as u64, deleted, "pass {passes}");
+        assert!(
+            gone.iter().all(|id| expected.contains(id)),
+            "pass {passes}: {gone:?}"
+        );
+        passes += 1;
+        if expected.is_empty() {
+            break;
+        }
+        assert!(passes < 500, "{} rows are left to delete", expected.len());
+    }
+
+    // ---- 12. A prune that is given up at its deadline ----
+    // It waits for a row that another client has. Nothing is deleted, also when
+    // the server goes on with it, and the next one deletes the rows.
+    admin.execute_raw("DELETE FROM batches").await.unwrap();
+    admin
+        .execute_raw(&test_battery::a_long_history_postgres("given-up", 50))
+        .await
+        .unwrap();
+    let listed = admin.prune_candidates("2100", 100).await.unwrap();
+    let ids: Vec<String> = listed.into_iter().map(|row| row.batch_id).collect();
+    assert!(ids.len() > 10, "{ids:?}");
+    let holder = PgStateStore::connect(&migrator_conn).await.unwrap();
+    let last = ids[ids.len() - 1].clone();
+    let hold = tokio::spawn(async move {
+        let hold = format!(
+            "BEGIN; UPDATE batches SET tenant = tenant WHERE batch_id = '{last}'; \
+             SELECT pg_sleep(3); COMMIT"
+        );
+        holder.execute_raw(&hold).await
+    });
+    let of_batches = "wait_event_type = 'Lock' AND query LIKE 'DELETE FROM batches%'";
+    let is_waiting = format!(
+        "DO $$ BEGIN WHILE NOT EXISTS (SELECT 1 FROM pg_stat_activity WHERE {of_batches}) \
+         LOOP PERFORM pg_sleep(0.01); PERFORM pg_stat_clear_snapshot(); END LOOP; END $$"
+    );
+    let is_held = "DO $$ BEGIN WHILE NOT EXISTS (SELECT 1 FROM pg_stat_activity \
+         WHERE wait_event = 'PgSleep' AND query LIKE '%SET tenant = tenant%' \
+           AND pid <> pg_backend_pid()) \
+         LOOP PERFORM pg_sleep(0.01); PERFORM pg_stat_clear_snapshot(); END LOOP; END $$";
+    admin.execute_raw(is_held).await.unwrap();
+    let other = PgStateStore::connect(&migrator_conn).await.unwrap();
+    tokio::select! {
+        answer = other.prune_listed("2100", &ids) => panic!("a row is locked: {answer:?}"),
+        waiting = admin.execute_raw(&is_waiting) => waiting.unwrap(),
+    }
+    hold.await.unwrap().unwrap();
+    let is_over = "DO $$ BEGIN WHILE EXISTS (SELECT 1 FROM pg_stat_activity \
+         WHERE state <> 'idle' AND query LIKE 'DELETE FROM batches%') \
+         LOOP PERFORM pg_sleep(0.01); PERFORM pg_stat_clear_snapshot(); END LOOP; END $$";
+    admin.execute_raw(is_over).await.unwrap();
+    let left = admin.prune_candidates("2100", 100).await.unwrap();
+    assert_eq!(
+        left.len(),
+        ids.len(),
+        "a prune that was given up deleted rows"
+    );
+    let deleted = admin.prune_listed("2100", &ids).await.unwrap();
+    assert_eq!(deleted, ids.len() as u64, "the next one");
+}
+
+/// The scans that `plan` ran once for each of `rows` rows. None read more than one
+/// row a time, nor the entries of an index for more than that.
+fn one_row_for_each(plan: &[String], rows: u32) -> usize {
+    let mut scans = 0;
+    for (n, line) in plan.iter().enumerate() {
+        let Some((_, of)) = line.split_once("(actual rows=") else {
+            continue;
+        };
+        if !line.contains(" Scan") || !of.contains(&format!("loops={rows})")) {
+            continue;
+        }
+        scans += 1;
+        let read = of.split(' ').next().unwrap_or_default();
+        let read: f64 = read.parse().expect("a number of rows");
+        assert!(read <= 1.0, "{line}: {plan:#?}");
+        let mut below = plan[n + 1..].iter().take_while(|l| !l.contains("->"));
+        assert!(
+            !below.any(|l| l.contains("Rows Removed")),
+            "{line}: {plan:#?}"
+        );
+    }
+    scans
 }
 
 /// The rows that the scans of a plan passed on, and those they read and left out:
