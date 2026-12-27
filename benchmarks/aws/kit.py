@@ -6,6 +6,8 @@ Standard library only. It also runs on the benchmark host, where `queue.sh` read
     python3 benchmarks/aws/kit.py gate ROUND_FILE        the gate's stages, the same way
     python3 benchmarks/aws/kit.py rows RUN.csv           print each row's cell and status; exit 1 unless all are ok
     python3 benchmarks/aws/kit.py usable RUN.csv         exit 0 when at least one row is ok
+    python3 benchmarks/aws/kit.py counted RUN.csv        print the store snapshots that may go, since what is kept of
+                                                         them is whole; exit 1 when others have to stay
     python3 benchmarks/aws/kit.py expected ROUND_FILE TAG    the runs the round should leave, as JSON
     python3 benchmarks/aws/kit.py scan PATH...           print every AWS or personal identifier; exit 1 if there is one
 """
@@ -14,6 +16,7 @@ from __future__ import annotations
 import ast
 import csv
 import datetime as dt
+import glob
 import json
 import os
 import pprint
@@ -31,6 +34,8 @@ if BENCH not in sys.path:
     sys.path.insert(0, BENCH)
 
 from aws.guard import LIMITS, RATES, Refused, limits  # noqa: E402
+from compare_common import kinds, row_evidence  # noqa: E402
+from compare_common import plan as plans  # noqa: E402
 
 ROUNDS = os.path.join(HERE, "rounds")
 REMOTE = "https://github.com/allamiro/vtop-engine.git"
@@ -176,12 +181,55 @@ def read_rows(path: str) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
+def no_evidence(path: str, row: dict[str, str]) -> str | None:
+    """Why a row that says ok has no evidence that somebody could count again, or None. A run says in its environment
+    whether its rows have any (`row_evidence.RECORDED`): older runs kept none."""
+    run_dir, name = os.path.split(path)
+    if row.get("status") != "ok":
+        return None
+    try:
+        with open(os.path.join(run_dir, "environment.json"), encoding="utf-8") as handle:
+            recorded = json.load(handle).get("stored_records")
+    except (OSError, ValueError) as problem:
+        return f"environment.json cannot be read: {problem}"
+    if not recorded:
+        return None
+    return row_evidence.why_not(run_dir, [row.get(column, "") for column in kinds.get(name[:-4]).key], row, count=False)
+
+
 def bad_rows(path: str) -> int:
-    """Print every row's cell and status. The number of rows that are not ok, and 1 when there is no row."""
+    """Print every row's cell and status. The number of rows that are not ok, and 1 when there is no row. A row that
+    says ok and has no evidence is not."""
     rows = read_rows(path)
-    for row in rows:
-        print(row.get("cell"), row.get("status"), row.get("note") or "")
-    return sum(1 for row in rows if row.get("status") != "ok") if rows else 1
+    lacks = [no_evidence(path, row) for row in rows]
+    for row, why in zip(rows, lacks):
+        print(row.get("cell"), row.get("status"), row.get("note") or "", *([f"NO EVIDENCE: {why}"] if why else []))
+    return sum(1 for row, why in zip(rows, lacks) if row.get("status") != "ok" or why) if rows else 1
+
+
+def counted_snapshots(path: str) -> tuple[list[str], list[str]]:
+    """(the store snapshots of a run whose evidence is whole, a line for each of the others). A snapshot is all there
+    is of a bucket until its row's evidence is written, so one without good evidence stays, whatever its row says.
+    Evidence that is larger than the money guard counts has a line too, and its snapshot goes."""
+    run_dir, name = os.path.dirname(path), os.path.basename(path)
+    found = sorted(glob.glob(os.path.join(glob.escape(run_dir), "logs", "*", "snap-*")))
+    if not found:
+        return [], []
+    key = kinds.get(name[:-4]).key
+    rows = {row_evidence.folder(run_dir, [row.get(column, "") for column in key]): row
+            for row in (read_rows(path) if os.path.isfile(path) else [])}
+    gone, said = [], []
+    for snapshot in found:
+        row = rows.get(os.path.dirname(snapshot))
+        why = "no row" if row is None else row_evidence.why_not(
+            run_dir, [row.get(column, "") for column in key], row, count=False)
+        if why:
+            said.append(f"{os.path.relpath(snapshot, run_dir)} stays, since nothing holds what was in it: {why}")
+        else:
+            gone.append(snapshot)
+            large = row_evidence.why_large(run_dir, [row.get(column, "") for column in key])
+            said += [f"{os.path.relpath(os.path.dirname(snapshot), run_dir)}: {large}"] if large else []
+    return gone, said
 
 
 # ---------------------------------------------------------------- the release, and the harness laid over it
@@ -261,8 +309,26 @@ def check_soak_release(data: dict[str, Any], release: str, harness: str) -> None
         raise Refused(f"the release supports feature level {supported}, but this soak needs at least {needed}")
 
 
+def evidence_rows(data: dict[str, Any], commit: str | None = None) -> int:
+    """How many rows of a round write evidence, for the money guard: the rows of every plan, with every tool. The plans
+    are this checkout's, or a commit's. A plan that is not there counts nothing: `check_plans` refuses it."""
+    count = 0
+    for stage in data["gate"]["stages"] + data["stages"]:
+        if stage["kind"] == "soak":
+            continue
+        path = f"{stage['kind']}_compare/plans.json"
+        if commit is None:
+            with open(os.path.join(REPO, "benchmarks", path), encoding="utf-8") as handle:
+                listed = json.load(handle)
+        else:
+            listed = json.loads(git("show", f"{commit}:benchmarks/{path}").stdout or '{"plans": {}}')
+        if stage["plan"] in listed["plans"]:
+            count += len(plans.expected_keys(plans.select(listed, stage["plan"]), kinds.get(stage["kind"])))
+    return count
+
+
 def check_plans(data: dict[str, Any], commit: str) -> None:
-    """Every plan the round names exists at the harness commit."""
+    """Every plan the round names exists at the harness commit, and has the rows whose evidence was paid for."""
     if git("cat-file", "-e", f"{commit}:benchmarks/aws/rounds/{data['name']}.json").returncode != 0:
         raise Refused(f"the round {data['name']} is not committed at {commit[:12]}")
     missing = []
@@ -278,6 +344,10 @@ def check_plans(data: dict[str, Any], commit: str) -> None:
             missing.append(f"{stage['plan']} ({path})")
     if missing:
         raise Refused(f"not at {commit[:12]}: {', '.join(missing)}")
+    here, there = evidence_rows(data), evidence_rows(data, commit)
+    if here != there:
+        raise Refused(f"the plans here give {here} rows and those of {commit[:12]} give {there}: check it out, so that "
+                      "the money is judged on what runs")
 
 
 # ---------------------------------------------------------------- the script composer
@@ -459,14 +529,20 @@ def scan_paths(paths: list[str]) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) < 2 or argv[0] not in ("stages", "gate", "rows", "usable", "expected", "scan") or (
+    if len(argv) < 2 or argv[0] not in ("stages", "gate", "rows", "usable", "counted", "expected", "scan") or (
             argv[0] == "expected" and len(argv) != 3):
         print(__doc__, file=sys.stderr)
         return 2
     if argv[0] == "rows":
         return 1 if bad_rows(argv[1]) else 0
     if argv[0] == "usable":
-        return 0 if any(row.get("status") == "ok" for row in read_rows(argv[1])) else 1
+        return 0 if any(row.get("status") == "ok" and not no_evidence(argv[1], row)
+                        for row in read_rows(argv[1])) else 1
+    if argv[0] == "counted":
+        gone, said = counted_snapshots(argv[1])
+        print("\n".join(gone))
+        print("\n".join(said), file=sys.stderr)
+        return 1 if said else 0
     if argv[0] == "scan":
         found = scan_paths(argv[1:])
         print("\n".join(found) or "no identifier found")

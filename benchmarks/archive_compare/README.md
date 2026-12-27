@@ -108,7 +108,7 @@ refused one or a silent one: those two are not covered.
 which write no manifest, a record in an object at its final key. A missing record that does lie in the bucket, in an
 object nothing names, is missing all the same, and the row's `note` counts those apart.
 
-**No result is not a pass.** A VTOP row with a record missing, torn or sent by nobody is a result whatever the
+**No result is not a pass.** A VTOP row with a record missing, altered, torn or sent by nobody is a result whatever the
 outages did. Otherwise a row is `refused` with `NO RESULT: fault not reached` when no connection of the tool was reset
 (its note counts what is missing), and with `NO RESULT: not caught up` when the group's lag did not reach 0 or the bucket did not go quiet within 15
 minutes. A VTOP
@@ -195,6 +195,14 @@ file that is rotated away and a new one under its name, which the rotation cells
 file by its inode and by the first and the last bytes they read of it, not by its name alone, so a new file does not
 inherit an old position. Whole files are
 in [`link_compare`](../link_compare/), which has no cell that replaces a file under its name.
+
+## Kafka Connect is killed before its first data object
+
+The Connect sink's first object PUTs are lock files under `.indexes/`, and K1 and K2 fire on those. In `archive-store-kills-v0111`
+and `archive-time-kills-fault-v0111` all 27 of its kills, K3 included, came before it had begun to upload any record, and in the
+hosted run of the same cells all 18 K1 and K2 kills did. Its zeros under `crash-K1`, `crash-K2` and `crash-K3` therefore say
+nothing about a kill during a data upload. `records_archived_before` in `kills.csv` shows this for every kill. A trigger that waits
+for the first data object is still to be made (#746).
 
 ## A loss with the disk buffer
 
@@ -348,8 +356,8 @@ question is the maintainer's.
 A fault cell is one method and these entries:
 
 1. [`kind.py`](kind.py): the name and class in `CELLS`, the columns an `ok` row must carry in `REQUIRED`, a line in the
-   docstring. A new CSV column changes the header, which every committed run is checked against, so evidence goes in `note`
-   or in a file under `logs/`.
+   docstring. A new CSV column also goes in `ADDED_COLUMNS`, so that the tables of earlier runs, which lack it, are
+   still read. What a reader needs to check a row goes in a file under `logs/`.
 2. [`run.py`](run.py): a driver method beside `_offer_live` and `_kill_and_restart`, called where `_cell` runs the
    started tool, and the cell in `uses_tap` if the tool must reach the store through the S3 tap (`compare_common/tap.py`'s
    `TAP_CELLS` must allow it). A cell scored for loss is also in `kind.LOSS_CELLS`, which gives it the NO RESULT rule.
@@ -365,12 +373,46 @@ A fault cell is one method and these entries:
 digests, every configuration verbatim with its sha256 and the Connect worker's, the JVM flags, the telemetry
 statement of each tool, the plan, the command that started the run and one more per resume (`commands`, with paths outside the repository shortened to the last part), the
 deviations), and `logs/<key>/` (the tool's log, the tap trace in tap cells, the
-offset commits, the producer's log, the bucket snapshot the checker read, `missing.json` with the id of every lost
-record, `outage.json` or `recreated.json` in the cells that are scored for loss, `buffer.json` and `buffer/` in kill runs
+offset commits, the producer's log, the bucket snapshot the checker read, what is kept of it
+([below](#what-is-kept-of-the-bucket)), `missing.json` with the id of every lost record, `outage.json` or `recreated.json` in the cells that are scored for loss, `buffer.json` and `buffer/` in kill runs
 with a disk buffer). The hosted workflow uploads separate snapshots only after a failed job.
+
+`archive.csv` also has `kills_planned` (the kills the cell asked for; a row with fewer is not scored), `memory_kills` (how
+often the kernel killed the tool for memory), `unnamed_only`, `altered_lines`, `vtop_release` and `evidence_sha256`.
+`unnamed_only` is for VTOP: the
+records whose only copies lie in objects that no manifest names. VTOP does not hold those for archived, so more
+than 0 is a loss even where `gaps` is 0. Outside `store-outage` and `recreated-topic`, `gaps` and `duplicates` take every
+object, as for the other tools and as in every table before. `kills.csv` has, per kill, the
+`source` (`kafka`), the `record_size`, and how many of the run's records were by then archived
+(`records_archived_before`) and committed (`records_committed_before`). 0 is an answer: the tool was killed before it
+had finished anything. Blank means that it was not measured.
 
 Every row's `note` ends with the state of the tool's container: running or its exit code, and how often the kernel killed
 it for memory. A failed or refused row has it too, when the container was made.
+
+### What is kept of the bucket
+
+The bucket goes when the run is over, and its snapshot when the host does. So every row of the archive, spool and
+link kinds writes `logs/<key>/stored.jsonl.gz` first: every object's key, size and SHA-256, whether a manifest names
+it, and the sequence numbers in it in the order they are stored. `evidence_sha256` in the row is that file's SHA-256. A
+row whose file is missing, altered or gives other counts is `failed`, not `ok`, and `run.py --check` counts every row
+again. By hand, from `benchmarks/`:
+
+```bash
+python3 -c 'import sys; from compare_common.row_evidence import recount; print(recount(sys.argv[1]))' \
+  archive_compare/results/<run-id>/logs/<key>/stored.jsonl.gz
+```
+
+The ids say which records are there, not whether their bytes are right. So in the correctness cells each stored line is
+also compared with the one that the generator or the producer wrote for its id: `altered` in an object's entry is the
+number of lines that differ, `altered_lines` in the row is their sum, and the `note` names the first one. More than 0
+fails a smoke cell, and for VTOP `assert_no_loss`. This holds for VTOP on files, a syslog spool and
+Kafka, and for Vector on Kafka. The other tools write a record their own way, and the timed cells have too many lines:
+there `altered` is null and the column is blank. Whole files are compared by their SHA-256.
+
+`missing-repeated.json.gz` beside it lists the ids that no object holds and those stored more than once, as ranges, at
+most 100,000 of each. A list that was cut says so in the file and in the row's note. The format is in
+[`row_evidence.py`](../compare_common/row_evidence.py).
 
 ## Deviations (rule 15), recorded in every run's `environment.json`
 
