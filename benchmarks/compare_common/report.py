@@ -448,6 +448,16 @@ def colours_order(kind: schema.Kind) -> list[str]:
 # --------------------------------------------------------------------- build
 
 
+def page_title(title: str, ran: Sequence[str]) -> str:
+    """The kind's title for a run of as many products as the title names. For a run of fewer, the title's part
+    before the colon and the products that ran: a heading names no product the page has no figure of."""
+    head, _, products = title.partition(":")
+    if len(ran) >= len(re.split(r", | and ", products.strip())):
+        return title
+    listed = f"{ran[0]} only" if len(ran) == 1 else f"{', '.join(ran[:-1])} and {ran[-1]}"
+    return f"{head}: {listed}"
+
+
 def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
           img_dir: str | None = None) -> list[str]:
     """Draw every chart and write the page; returns the paths written. RunRefused before anything is written."""
@@ -503,7 +513,7 @@ def build(run_dir: str, spec: Report, repo: str, *, doc_path: str | None = None,
     secondary = [f"{names[s]} `{p}`" for s, p in extra if not any(p == other.get(s) for other in instead.values())]
     text = [
         f"{GENERATED_MARK} from {rel_csv}. Do not edit; regenerate. -->",
-        f"# {spec.title}",
+        f"# {page_title(spec.title, [names[s] for s in sorted(systems, key=lambda s: s != 'vtop')])}",
         "",
         *reply_note.lines(
             reply_note.tools_from_configs(names, env.get("configs") or {}, systems)

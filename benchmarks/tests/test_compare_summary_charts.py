@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import importlib
+import json
 import os
 import re
 import shutil
@@ -173,3 +174,33 @@ def test_one_run_committed_under_two_directories_is_drawn_once(tmp_path):
     summary.build({"spool": [one, two]}, str(tmp_path), doc_path=str(out / "p.md"), img_dir=str(out / "img"))
     page = (out / "p.md").read_text(encoding="utf-8")
     assert page.count("`spool-a`") >= 1 and "spool-a-again" not in page
+
+
+def test_a_run_of_one_product_is_listed_and_not_drawn(tmp_path):
+    # A run of VTOP alone (a source only VTOP reads) is not one of a chart's bars beside a run of three products:
+    # the summary refused the two together. It is named with its page instead, and the other run is drawn as before.
+    fixture = importlib.import_module("spool_compare.fixture")
+    reg = registry.load()
+    three = fixture.write_run(str(tmp_path / "a"), "spool-three")
+    one = fixture.write_run(str(tmp_path / "b"), "spool-one")
+    with open(os.path.join(one, "environment.json"), encoding="utf-8") as handle:
+        env = json.load(handle)
+    assert len(env["plan"]["systems"]) > 1
+    env["plan"]["systems"] = ["vtop"]
+    with open(os.path.join(one, "environment.json"), "w", encoding="utf-8") as handle:
+        json.dump(env, handle)
+    with open(os.path.join(one, "spool.csv"), encoding="utf-8") as handle:
+        header, *rows = handle.read().splitlines()
+    at = header.split(",").index("system")
+    with open(os.path.join(one, "spool.csv"), "w", encoding="utf-8") as handle:
+        handle.write("\n".join([header, *[r for r in rows if r.split(",")[at] == "vtop"]]) + "\n")
+    alone_page, _, _ = _build(tmp_path, ["spool"], "alone", {"spool": [three]})
+    page, _, _ = _build(tmp_path, ["spool"], "both", {"spool": [three, one]})
+    assert not summary.alone(summary.load("spool", three, reg))
+    assert summary.alone(summary.load("spool", one, reg))
+    assert "- `spool-one` ran VTOP only: [full report](" in page.split("## Where VTOP is behind", 1)[0]
+    assert "Source: `spool-three`" in page and "Source: `spool-one`" not in page
+    assert "these runs ran one" not in alone_page
+    cut = "## Where VTOP is behind"
+    drawn_alone = alone_page.split(cut, 1)[1].replace("alone-img/", "both-img/")
+    assert page.split(cut, 1)[1] == drawn_alone, "the run of one product changed what is drawn"

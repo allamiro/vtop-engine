@@ -155,6 +155,9 @@ fit in 2 GiB and never drains. The lines stay in the spool. The file source had 
 bounded since v0.12.6 (#1046), which is why it finished here. #1169 bounds the spool source in the same way. It was not
 in a release when this page was written, and this run has not been repeated with it.
 
+**Added 2026-12-27.** The drain was repeated on v0.12.16, which has #1169: VTOP finished all three runs. Its syslog
+spool source was also run under kills and rotation ([AWS results, v0.12.16](aws-v0.12.16.md)).
+
 **Vector with acknowledgements was killed for memory in all six of its drain runs,** at the same limit. This is a result
 for that configuration at that limit: Vector 0.61.0 with the settings in
 [`acks.yaml`](https://github.com/allamiro/vtop-engine/blob/main/benchmarks/spool_compare/tools/vector/acks.yaml). It
