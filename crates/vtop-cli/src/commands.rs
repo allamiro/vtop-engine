@@ -252,9 +252,9 @@ pub enum Command {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Offline verification tools for sealed native segments. Unlike every
-    /// other subcommand these take no --config: an independent verifier must
-    /// run from the sealed artifacts and explicit pins alone.
+    /// Offline tools for native segments. Unlike every other subcommand these
+    /// take no --config: an independent verifier must run from the files and
+    /// explicit pins alone.
     Segment {
         #[command(subcommand)]
         command: crate::segment_tools::SegmentCommand,

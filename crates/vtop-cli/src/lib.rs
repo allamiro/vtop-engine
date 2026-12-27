@@ -27,6 +27,7 @@ mod repair_check;
 pub mod report;
 pub mod row_stamps;
 pub mod scrub;
+pub mod segment_compare;
 pub mod segment_tools;
 mod spans;
 pub mod testkit;

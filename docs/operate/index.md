@@ -110,7 +110,8 @@ archive is complete, then the procedures you will need less often.
     new, empty or restored disk breaks that promise, and the steps to rebuild
     it from the leader.
 
-    [:octicons-arrow-right-24: A replica's disk was lost](lost-replica-disk.md)
+    [:octicons-arrow-right-24: A replica's disk was lost](lost-replica-disk.md) ·
+    [Compare two replicas](compare-replicas.md)
 
 -   **Whole-file archives**
 

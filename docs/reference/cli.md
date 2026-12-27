@@ -97,6 +97,17 @@ is no failure. The flags and what the audit can judge are in [Coverage audit](..
 What to do about a `hole` of a Kafka partition is in
 [Troubleshooting](../operate/troubleshooting.md#kafka-records-that-are-missing-from-the-archive).
 
+## Comparing two replicas of a range
+
+`vtopctl segment compare DIR_A DIR_B` reads the data directories of two replicas and lists
+the records that only one of them has. It changes nothing and takes no config. The exit code is 0
+only if either directory can go without losing a record, provided that nothing has them open: the
+output says `NOT CHECKED` if the command could not see that. It is 7 if the logs differ or one has
+records that were not compared, 3 if not everything could be read, 2 for wrong arguments or
+directories that are not two replicas of one range, and 1 if the result could not be printed. **Two sound replicas often give 7,** because retention deletes old records on
+each of them by itself: one then has older records that the other does not have.
+[Compare two replicas](../operate/compare-replicas.md) explains the output.
+
 ## PostgreSQL migrations
 
 PostgreSQL schema changes are never run by normal engine startup. Use a

@@ -1680,7 +1680,8 @@ to the repaired directory and start the node again. It carries the source's
 history and no mark; the replica rejoins through an ordinary session and
 catches up. Keep the old directory until it has. Then remove it only if you know
 that the leader has every acknowledged record: the repair does not compare the
-two, and an old directory can hold the only copy of a record. If the range's
+two, and an old directory can hold the only copy of a record. From v0.13.0 on,
+[`vtopctl segment compare`](compare-replicas.md) shows whether it does. If the range's
 `fencing_epoch` was ever raised in the configuration, read
 [this](upgrades.md#a-range-whose-epoch-was-raised-in-the-configuration) before
 you repair. Do not delete `fencing-epochs.broken` by hand to bring the old
@@ -1895,7 +1896,8 @@ vtopctl node repair --config node-client.yaml \
 from. Then set the data node's `data_dir` to the new directory and start it.
 Keep the old directory until the follower has caught up, and after that until you
 know that the leader has every acknowledged record. The repair does not compare
-the two ([more](upgrades.md#a-range-whose-epoch-was-raised-in-the-configuration)).
+the two; from v0.13.0 on, [`vtopctl segment compare`](compare-replicas.md) does
+([more](upgrades.md#a-range-whose-epoch-was-raised-in-the-configuration)).
 
 Do not delete `epochs` in the old directory by hand to get past the refusal. It
 is the replica's record of which producer epochs are fenced; without it, the
@@ -1993,10 +1995,14 @@ carried over. So before you change anything:
 
 - Stop the producers, and copy the data directory of every replica of the range,
   or keep it as it is.
-- Compare how much each side holds from the offset in the log line on.
-  `vtopctl node status --config node-client.yaml` shows how far each replica
-  is. Records written over days on the leader's side can be worth more than a few
-  that only the follower has.
+- See what each side holds that the other lacks. From v0.13.0 on, `vtopctl
+  segment compare <directory> <directory>` lists those records, from the copies
+  and for logs that any release wrote
+  ([how to read it](compare-replicas.md)). Compare every pair of replicas. An
+  earlier release has no command for it: `vtopctl node status --config
+  node-client.yaml` shows only how far each replica is.
+- Decide which side is to stay. Records written over days on the leader's side
+  can be worth more than a few that only the follower has.
 - If the leader's side is to stay, leave the leader as it is, and rebuild the
   follower from it ([VtopFollowerDisconnected](#vtopfollowerdisconnected)). The
   records that only the follower had are then in its old directory alone.
@@ -2036,7 +2042,11 @@ repair` copies only from the node that leads:
    no metadata to ask. The repair then warns that it is not checked against metadata.
 5. Keep the old directories of the old leader **and** of those followers until the
    records written on that side have been written again, or you know that nobody
-   needs them. They can be the only copy.
+   needs them. They can be the only copy. From v0.13.0 on, end with `vtopctl
+   segment compare`, as root on the host, of each old directory with a copy of every replica
+   in turn. Remove an old one only if every comparison ended with 0 or 7 **and**
+   its line with `Now:` says that this directory is not needed. No such line, an
+   error or `NOT CHECKED` means: keep it.
 
 These steps come from the code. They have not been run on a cluster.
 

@@ -30,6 +30,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 use vtop_broker::committed_floor::CommittedFloorFile;
+use vtop_broker::compare_replicas::{compare, Found, Mark, Options, Outcome};
 use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
 use vtop_broker::replication::{
     CatchUpRead, ClusterCommittedOffset, FlowControlConfig, InProcessFollower, LeaderLineage,
@@ -858,6 +859,59 @@ fn it_knows_the_mark(cluster: &Cluster, epoch: u64, mark: u64) {
         })
         .unwrap();
     assert_eq!(follower.cluster_committed().get(), mark);
+}
+
+/// What an operator can see of it from the two directories, before anything
+/// is started or rebuilt: each side has two records that the other lacks. The
+/// follower knew its own two to be acknowledged.
+#[test]
+fn the_directories_show_which_records_only_one_side_has() {
+    for v2 in [false, true] {
+        let cluster = Cluster::new(v2);
+        let base = first_run_and_two_lost_records(&cluster, EPOCH);
+        // As its next append would have stored it.
+        let mark = cluster.dirs[AWAY].path().join("committed-floor");
+        CommittedFloorFile::open(mark)
+            .unwrap()
+            .save(base + 2)
+            .unwrap();
+        let second = cluster.start(EPOCH, &[THERE]);
+        second.write(&cluster.range, PRODUCER, SHARED, "S");
+        second.write(&cluster.range, PRODUCER, SHARED + 1, "T");
+        cluster.stop(second);
+
+        let directories = [cluster.leader_dir.path(), cluster.dirs[AWAY].path()];
+        let env = vtop_log::env::Env::real();
+        let comparison = compare(&env, directories, Options::default()).unwrap();
+        assert_eq!(comparison.outcome(), Outcome::BothHaveMore, "v2: {v2}");
+        assert_eq!(comparison.first_difference, Some(base));
+        let [leader, away] = &comparison.sides;
+        assert_eq!(away.mark, Mark::Stored(base + 2));
+        assert_eq!(leader.counts.missing_there(), 2);
+        assert_eq!(away.counts.missing_there(), 2);
+        assert_eq!(away.counts.missing_below_a_mark, 2);
+        let lost: Vec<_> = comparison
+            .differences
+            .iter()
+            .filter(|record| record.side == 1)
+            .map(|record| {
+                (
+                    record.offset,
+                    record.producer,
+                    record.sequence,
+                    record.found,
+                )
+            })
+            .collect();
+        let producer = Some((LOST_PRODUCER, 1));
+        assert_eq!(
+            lost,
+            [
+                (base, producer, 0, Found::OnlyHere),
+                (base + 1, producer, 1, Found::OnlyHere)
+            ]
+        );
+    }
 }
 
 /// `quiet`: nothing is written after the second restart, and the leader only

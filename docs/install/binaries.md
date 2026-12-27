@@ -180,8 +180,9 @@ These tests cannot run on an archive's binaries, and run on a source build only:
 - **`postgres_migrate_restore`**, and the cases of `renamed_unlisted` on a
   PostgreSQL ledger: the archives are built without the `postgres` feature. The
   container image has it.
-- **`ledger_read_memory`** on macOS: it is written for Linux. So is the case of
-  `output_not_written` that writes to a full disk.
+- **`ledger_read_memory`** and **`segment_compare_memory`** on macOS: they are
+  written for Linux. So is the case of `output_not_written` that writes to a
+  full disk.
 
 ### Earlier releases
 

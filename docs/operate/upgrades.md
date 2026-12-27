@@ -212,6 +212,36 @@ majority (PR #1234). Both have to run v0.13.0 for that.
 The [known limitations](../reference/limitations.md#known-limitations) have the details, in the row on a
 range with a fencing epoch from the configuration.
 
+### Old directories that you kept of a rebuilt replica
+
+This is for replicated ranges only. The notes for earlier releases say to keep the old data
+directory of a replica that was rebuilt, because it can hold the only copy of an acknowledged
+record, and no release had a command to find out. This one has: `vtopctl segment compare`.
+It reads directories that any release wrote and changes nothing in them, and it does not need
+the cluster to be upgraded: the new `vtopctl` alone is enough. If one of the two cases in the notes above
+can concern a range (its leader lost records from its disk, or its epoch was raised in the
+configuration), compare copies of its replicas **before** you upgrade its nodes: from v0.13.0 on a
+follower cuts what differs from its leader's log and is above its mark.
+
+1. Copy the data directory of every replica of the range, one after the other: stop its node, copy,
+   and start it again. Wait until it has caught up before you go on with the next one. If the leader
+   stops, another replica takes the lease. Without a lease, the range takes no writes until the node
+   is back.
+2. Compare each old directory with each of the copies, as root on the host, not in a container:
+
+    ```bash
+    vtopctl segment compare <old directory> <copy of a replica's directory>
+    ```
+
+3. Remove an old directory only if every one of these comparisons ended with 0 or 7 **and** its line
+   with `Now:` says that the old directory is not needed. If one has no such line, ended with an
+   error or says `NOT CHECKED`, keep the directory, and start no node on it.
+   [Compare two replicas](compare-replicas.md) says what to do then.
+
+Expect to be told to keep an old directory whose oldest records retention has removed from the
+replicas since. The line says how many there are. If nobody needs them, and it names nothing else, the
+directory can go.
+
 ## Upgrading from v0.12.15 to v0.12.16
 
 > **On a cluster:** upgrade every node (`vtop-node`), metadata nodes and data nodes. The release has a
@@ -353,9 +383,11 @@ copies.
 3. Once every directory is copied, you can start the nodes and the producers again as they were. Start no
    node on a copy, and rebuild nothing until your report is answered.
 4. Keep the copies, and [report it](https://github.com/allamiro/vtop-engine/issues/new?template=data_safety.yml).
-   Do not attach records or keys: the report is public. No release has a command that shows which records
-   one replica has and another lacks. Equal offsets in `vtopctl node status` do not rule it out, and
-   `vtopctl segment verify` does not read the newest segment of a range.
+   Do not attach records or keys: the report is public. No release before v0.13.0 has a command that
+   shows which records one replica has and another lacks. Equal offsets in `vtopctl node status` do not
+   rule it out, and `vtopctl segment verify` does not read the newest segment of a range. **With the
+   `vtopctl` of v0.13.0 or later, [compare the copies](compare-replicas.md).** The nodes can still run
+   v0.12.16, and the last lines of the output say what you may do.
 
 **When to rebuild.** Only if no other node led before, as above, or once your report is answered:
 
@@ -379,7 +411,8 @@ arguments are explained [in the runbooks](runbooks.md#vtopepochhistorybroken).
 
 **Keep the old directory of every follower, also after it has caught up.** The repair does not change it
 and does not compare it with the leader's records. It ends with `remaining gap: 0` also if only the old
-directory has a record. Remove it only when you know that no record is missing. If you have already
+directory has a record. Remove it only when you know that no record is missing: from v0.13.0 on,
+[`vtopctl segment compare`](compare-replicas.md) says so. If you have already
 rebuilt a follower and still have its old directory, keep it, and do not start a node on it.
 
 **Still not covered.** A leader whose own history is empty, because it is broken or was never known

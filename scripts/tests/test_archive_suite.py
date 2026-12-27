@@ -108,8 +108,9 @@ class EveryTestAsks(unittest.TestCase):
         # Tests of the library alone.
         self.assertNotIn("integration_scrub", linux)
         darwin, left_out = suite.targets(REPO, "darwin")
-        self.assertEqual(set(linux) - set(darwin), {"ledger_read_memory"})
-        self.assertIn("ledger_read_memory", left_out)
+        linux_only = {"ledger_read_memory", "segment_compare_memory"}
+        self.assertEqual(set(linux) - set(darwin), linux_only)
+        self.assertLessEqual(linux_only, set(left_out))
 
     def test_the_distributions_are_the_ones_the_release_smokes(self):
         def images(path: str, line: str) -> list[str]:
