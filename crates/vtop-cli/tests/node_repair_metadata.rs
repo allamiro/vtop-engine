@@ -528,6 +528,41 @@ impl Cluster {
     }
 }
 
+/// A data node that found nothing to start on left its lock file there. While it has
+/// the directory, nothing is copied. Once it is gone, the file is not in the way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repair_is_refused_into_a_directory_that_a_data_node_has() {
+    let cluster = Cluster::start(Case::default()).await;
+    let into = cluster.destination();
+    std::fs::create_dir(&into).unwrap();
+    let node = vtop_meta::directory_lock::RANGE.take(&into);
+    let node = node.await.unwrap().expect("a lock");
+    let ran = cluster.repair(30).await;
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    let why = "a data node runs on it already";
+    assert!(ran.stderr.contains(why), "{}", ran.stderr);
+    let files = std::fs::read_dir(&into).unwrap().count();
+    assert_eq!(files, 1, "only the lock file");
+
+    // It makes a file and ends while the command waits for it.
+    let made = into.join("a-file-of-the-node");
+    let ends = async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        std::fs::write(&made, "").unwrap();
+        drop(node);
+    };
+    let (ran, ()) = tokio::join!(cluster.repair(30), ends);
+    assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+    assert!(ran.stderr.contains("is not empty"), "{}", ran.stderr);
+    let files = std::fs::read_dir(&into).unwrap().count();
+    assert_eq!(files, 2, "nothing of a repair");
+
+    std::fs::remove_file(&made).unwrap();
+    let ran = cluster.repair(30).await;
+    assert_eq!(ran.code, Some(0), "{}", ran.stderr);
+    assert!(cluster.adopted());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_that_fits_the_record_is_copied_epochs_of_a_folded_run_included() {
     let cluster = Cluster::start(Case::default()).await;

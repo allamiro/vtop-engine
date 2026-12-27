@@ -97,6 +97,42 @@ loop, so alert on restarts; the runbook of
 [VtopMetaRaftStopped](../operate/runbooks.md#vtopmetaraftstopped) says what to
 look for.
 
+### One process on a data directory
+
+A data node runs one range and has one data directory. From v0.13.0 it locks that
+directory (the empty file `data.lock`) before it reads anything there, and keeps the lock
+until its process has ended. A metadata node does the same with `meta.lock`. This matters
+when a process was paused and not ended: its container was paused, or its program was
+stopped with SIGSTOP. If a successor starts on the same directory and the first one goes
+on, both write at the end of the same log, and the next start can cut a record that was
+acknowledged.
+
+- **A second process** waits up to 10 seconds, changes nothing, and then ends with exit
+  code 1 and a line that says `another process holds .../data.lock`. End the first one,
+  also if it is paused: `fuser` or `lsof` on that file names it. If the two share a network
+  and `observability.listen` is set, the second one ends at once instead, with `bind
+  observability endpoint`, because the first one still has that port.
+- **After a crash or `kill -9`** the kernel ends the lock with the process, so a restart
+  on the same machine does not wait. A process that hangs in a call to the disk cannot end, and keeps the lock.
+  Then each start fails after 10 seconds, and the supervisor tries again until the old
+  process is gone.
+- **`vtopctl node repair`, `vtopctl node reconfigure-range` and `vtop-node seal-active`**
+  write to a data directory and take the same lock, so they are refused beside a node.
+  Commands that only read, such as `vtopctl segment compare` and `vtopctl node status`, take
+  none.
+- **Where a lock cannot be taken,** on some network file systems or on a full disk that has
+  no `data.lock` yet, the node logs `warning: cannot lock` once and runs without it. On SMB
+  it does so also if another process holds the lock, so the lock does not protect there.
+- **On NFS, after a machine died,** the file server can keep that machine's lock, and a
+  start on another machine fails after 10 seconds, again and again. With NFSv4 the server
+  lets go of it when the lease of the dead client is over, 90 seconds by default on a Linux
+  server: let the supervisor try again. With NFSv3 it can keep it until that machine is back
+  or its locks are cleared on the server.
+- **Two machines that mount the same disk are not protected,** unless the file system carries
+  locks from one to the other. Do not rely on that.
+
+Do not delete `data.lock`: a node that runs would then no longer be protected by it.
+
 A data node does not depend on one metadata voter, provided its `lease` block
 lists them all in `admin_peers`. It stays with the voter that served it last. A
 voter that refuses the connection, answers that it cannot serve, or names

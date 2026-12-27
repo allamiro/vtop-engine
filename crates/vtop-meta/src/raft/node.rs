@@ -15,6 +15,7 @@ use super::network::{
 };
 use super::state_machine::MetaRaftStateMachine;
 use super::store::MetaRaftStore;
+use crate::directory_lock;
 use crate::storage::MetaStorageConfig;
 use crate::transport::tls::TlsMaterial;
 use openraft::{Config, Raft};
@@ -55,7 +56,7 @@ pub struct MetaNode {
 /// that reaches peers through `directory` over mTLS.
 ///
 /// The directory, which must exist, is locked before anything in it is read,
-/// and stays so for as long as the store is held: see `directory_lock`.
+/// and stays so for as long as the store is held: see [`directory_lock`].
 ///
 /// The node starts idle: a fresh cluster is formed once via the admin
 /// `init` RPC on exactly one node, after which membership is Raft state.
@@ -69,7 +70,7 @@ pub async fn start_meta_node(
     timers: MetaNodeTimers,
 ) -> Result<MetaNode, String> {
     let data_dir = data_dir.as_ref();
-    let directory_lock = super::directory_lock::take(data_dir).await?;
+    let directory_lock = directory_lock::METADATA.take(data_dir).await?;
     // Without the lock another process may be writing one of these. So may a
     // release that takes no lock and was left running by mistake: its build
     // then fails, and its Raft engine stops.

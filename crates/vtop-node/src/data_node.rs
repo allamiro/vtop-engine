@@ -40,6 +40,7 @@ use vtop_log::{
     ActiveSegment, KeyRange, RangeLineage, RecoveryReport, SegmentConfig, SegmentDescriptor,
     SegmentSet, UnprovenRoll,
 };
+use vtop_meta::directory_lock;
 use vtop_observe::certificates::Plane;
 use vtop_protocol::RangeIdentity;
 
@@ -55,7 +56,12 @@ pub const WINDOW_BYTES: u64 = 32 * 1024 * 1024;
 /// already sealed and verify as-is. Recovery seeds the tail's inherited
 /// producer frontier from its `.producers` sidecar, so sealing a rolled
 /// tail needs nothing beyond what sealing the first segment ever did.
-pub fn seal_active(path: &Path) -> Result<(), String> {
+pub async fn seal_active(path: &Path) -> Result<(), String> {
+    let data_dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let _lock = directory_lock::RANGE.take(data_dir).await?;
     let segment = ActiveSegment::recover(path).map_err(|error| error.to_string())?;
     let committed = segment.committed_offset();
     segment.seal().map_err(|error| error.to_string())?;
@@ -1368,6 +1374,9 @@ fn oneshot_on_shutdown(
 }
 
 /// Run a data node against a caller-owned observability surface (#215).
+///
+/// Its directory is locked before anything in it is read. A data node has one range
+/// and one directory.
 pub async fn serve(
     config: DataNodeConfig,
     observability: &NodeObservability,
@@ -1392,6 +1401,11 @@ pub async fn serve(
     )?;
     std::fs::create_dir_all(&config.data_dir)
         .map_err(|error| format!("create {}: {error}", config.data_dir.display()))?;
+    // Never given back, also not when the role ends or is dropped. It waits only so
+    // long for a write that hangs in the disk, and that one can still land later,
+    // beside a successor. The kernel ends the lock with the process, and then nothing
+    // of it writes any more.
+    std::mem::forget(directory_lock::RANGE.take(&config.data_dir).await?);
     let range = config.range.identity();
     let (set, recovery) = open_range(
         &config.data_dir,
@@ -6346,14 +6360,57 @@ mod tests {
         assert!(set.sealed().is_empty(), "a legacy layout is a set of one");
     }
 
+    /// It writes to the directory, so it is refused beside a node that has it.
+    #[tokio::test(start_paused = true)]
+    async fn seal_active_is_refused_beside_a_data_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let _node = directory_lock::RANGE.take(dir.path()).await.unwrap();
+        let tail = dir.path().join("00000000000000000000.active");
+        let refused = seal_active(&tail).await.expect_err("a node has it");
+        assert!(refused.contains("another process holds"), "{refused}");
+    }
+
+    /// The role is told to stop and ends, or is dropped. The process goes on, and what
+    /// hangs in the disk could still be written, so nobody else gets the directory.
+    #[tokio::test]
+    async fn the_directory_stays_locked_after_the_role_has_ended() {
+        for told in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = format!(
+                "role: standalone\nnode_uuid: aaaaaaaa-0000-0000-0000-0000000000a1\n\
+             cluster_id: aaaaaaaa-0000-0000-0000-0000000000c0\n\
+             data_dir: \"{}\"\nfencing_epoch: 1\n\
+             range: {{ topic: telemetry, topic_epoch: 1, \
+             range_id: aaaaaaaa-0000-0000-0000-0000000000b1, range_generation: 0 }}\n\
+             segment_id: aaaaaaaa-0000-0000-0000-0000000000d1\n\
+             native_listen: \"127.0.0.1:0\"\nnative_transport: plaintext\n\
+             principal_id: aaaaaaaa-0000-0000-0000-0000000000a1\n",
+                dir.path().display()
+            );
+            let config = serde_yaml::from_str(&config).unwrap();
+            let observability = NodeObservability::new("data", "a1").unwrap();
+            let (_told, stop) = tokio::sync::watch::channel(told);
+            let limit = std::time::Duration::from_secs(if told { 60 } else { 1 });
+            let role = serve(config, &observability, None, stop);
+            let ended = tokio::time::timeout(limit, role).await;
+            assert_eq!(ended.ok(), told.then_some(Ok(())));
+
+            tokio::time::pause();
+            let refused = directory_lock::RANGE.take(dir.path()).await;
+            let refused = refused.expect_err("the process still has the directory");
+            assert!(refused.contains("another process holds"), "{refused}");
+            tokio::time::resume();
+        }
+    }
+
     /// The offline seal used by `vtopctl segment verify` and the chaos
     /// harness works on a rolled range: it seals the TAIL, and the segments
     /// the range sealed while running are already the artifacts verification
     /// consumes. Recovery of the tail seeds its inherited producer frontier
     /// from the `.producers` sidecar, which is what makes a mid-range tail
     /// recoverable in isolation at all.
-    #[test]
-    fn seal_active_seals_the_tail_of_a_rolled_range() {
+    #[tokio::test]
+    async fn seal_active_seals_the_tail_of_a_rolled_range() {
         let dir = tempfile::tempdir().unwrap();
         let range = test_range();
         let descriptor = SegmentDescriptor {
@@ -6399,7 +6456,7 @@ mod tests {
             .collect();
         assert_eq!(tails.len(), 1, "a quiesced range has exactly one tail");
 
-        seal_active(&tails[0]).unwrap();
+        seal_active(&tails[0]).await.unwrap();
         assert!(
             tails[0].with_extension("segment").exists(),
             "sealing must publish the tail as a sealed segment"

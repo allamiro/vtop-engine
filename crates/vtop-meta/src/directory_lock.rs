@@ -1,56 +1,107 @@
-//! One process on a metadata directory (#727).
+//! One process on a directory (#727): on that of a metadata node, and on that of
+//! a range.
 //!
-//! Opening a store writes to it: a torn tail is cut, and the last chunk of the
-//! log is written again. A second process that is started on the directory by
-//! mistake would do that under the running node, before it finds its ports
+//! Opening a metadata store writes to it: a torn tail is cut, and the last chunk
+//! of the log is written again. A second process that is started on the directory
+//! by mistake would do that under the running node, before it finds its ports
 //! taken, and could take back an entry that node has acknowledged.
+//!
+//! The log of a range keeps its end in memory. If a process was paused, its
+//! successor runs on the same directory, and the first goes on, it can still write
+//! what it had begun or what was queued. Both take the same offset then, and a
+//! restart keeps the record that comes first in the file. That need not be the one
+//! that was acknowledged.
 //!
 //! The lock is the kernel's, on an open file, so it ends with the process that
 //! holds it, a killed one too. The file stays, and says nothing by itself.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Write as _;
+use std::io::{ErrorKind, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
-const FILE_NAME: &str = "meta.lock";
+/// A kind of directory that belongs to one process: its lock file, and what the
+/// lines about it say.
+pub struct Owned {
+    pub file_name: &'static str,
+    directory: &'static str,
+    holder: &'static str,
+    goes_on: &'static str,
+}
+
+/// The directory of a metadata node.
+pub const METADATA: Owned = Owned {
+    file_name: "meta.lock",
+    directory: "metadata directory",
+    holder: "this node already runs",
+    goes_on: "The metadata node",
+};
+
+/// The directory of a range: a data node's, or one that a command writes to. Its
+/// lock has a name of its own, so that a co-located node can have both on one
+/// directory.
+pub const RANGE: Owned = Owned {
+    file_name: "data.lock",
+    directory: "data directory",
+    holder: "a data node runs on it already, or was paused and has not ended, or vtopctl works \
+             on it",
+    goes_on: "This process",
+};
+
 /// How long a start waits for a process that is still ending.
 const PATIENCE: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(100);
 
-/// Lock `data_dir` for as long as the returned file is open.
-///
-/// `None` if nothing can be locked there: a filesystem without locks, or no
-/// room for the file. A voter that would run otherwise is not stopped by that.
-/// It says so and goes on.
-pub(super) async fn take(data_dir: &Path) -> Result<Option<File>, String> {
-    take_by(data_dir, File::try_lock).await
+impl Owned {
+    /// Lock `data_dir` for as long as the returned file is open.
+    ///
+    /// `None` if nothing can be locked there: a filesystem without locks, or no
+    /// room for the file. A node that would run otherwise is not stopped by that.
+    /// It says so and goes on.
+    pub async fn take(&self, data_dir: &Path) -> Result<Option<File>, String> {
+        take_by(self, data_dir, File::try_lock).await
+    }
 }
 
 async fn take_by(
+    owned: &Owned,
     data_dir: &Path,
     try_lock: fn(&File) -> Result<(), TryLockError>,
 ) -> Result<Option<File>, String> {
-    let path = data_dir.join(FILE_NAME);
+    let path = data_dir.join(owned.file_name);
     let file = match open(&path) {
         Ok(file) => file,
-        Err(error) => return Ok(go_on_without(&path, &error)),
+        Err(error) => return Ok(go_on_without(owned, &path, &error)),
     };
-    let until = tokio::time::Instant::now() + PATIENCE;
+    let since = tokio::time::Instant::now();
     let mut said = false;
     loop {
         match try_lock(&file) {
-            Ok(()) => return Ok(Some(file)),
-            Err(TryLockError::Error(error)) => return Ok(go_on_without(&path, &error)),
+            Ok(()) => {
+                if said {
+                    let waited = since.elapsed().as_millis();
+                    say(&format!("{} is free after {waited} ms", path.display()));
+                }
+                return Ok(Some(file));
+            }
+            Err(TryLockError::Error(error))
+                if error.kind() == ErrorKind::Interrupted && since.elapsed() < PATIENCE =>
+            {
+                tokio::time::sleep(PAUSE).await;
+                continue;
+            }
+            Err(TryLockError::Error(error)) => return Ok(go_on_without(owned, &path, &error)),
             Err(TryLockError::WouldBlock) => {}
         }
-        if tokio::time::Instant::now() >= until {
+        if since.elapsed() >= PATIENCE {
             return Err(format!(
-                "another process holds {}, so the metadata directory {} is in use. Most likely \
-                 this node already runs. This process changed nothing there. Start no second one: \
-                 look for the first, and stop it if it should not run",
+                "another process holds {}, so the {} {} is in use. Most likely {}. This process \
+                 changed nothing there. Start no second one: look for the first, and stop it if \
+                 it should not run",
                 path.display(),
-                data_dir.display()
+                owned.directory,
+                data_dir.display(),
+                owned.holder
             ));
         }
         if !said {
@@ -76,11 +127,12 @@ fn open(path: &Path) -> std::io::Result<File> {
         .or_else(|error| File::open(path).map_err(|_| error))
 }
 
-fn go_on_without(path: &Path, error: &std::io::Error) -> Option<File> {
+fn go_on_without(owned: &Owned, path: &Path, error: &std::io::Error) -> Option<File> {
     say(&format!(
-        "warning: cannot lock {}: {error}. The metadata node goes on without the lock, and nothing \
-         stops a second process on this directory: make sure that none is started",
-        path.display()
+        "warning: cannot lock {}: {error}. {} goes on without the lock, and nothing stops a \
+         second process on this directory: make sure that none is started",
+        path.display(),
+        owned.goes_on
     ));
     None
 }
@@ -123,7 +175,7 @@ mod tests {
     async fn a_node_does_not_open_a_directory_another_process_holds() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path();
-        let running = take(dir).await.unwrap().expect("a lock");
+        let running = METADATA.take(dir).await.unwrap().expect("a lock");
 
         let refused = start(dir).await.err().expect("a second node started");
         assert!(refused.contains("another process"), "{refused}");
@@ -131,7 +183,7 @@ mod tests {
             refused.contains(&format!("directory {} is", dir.display())),
             "{refused}"
         );
-        assert_eq!(files(dir), [FILE_NAME]);
+        assert_eq!(files(dir), [METADATA.file_name]);
 
         drop(running);
         start(dir).await.map(drop).unwrap();
@@ -142,7 +194,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_start_waits_for_a_process_that_is_still_ending() {
         let dir = tempfile::tempdir().unwrap();
-        let ending = take(dir.path()).await.unwrap().expect("a lock");
+        let ending = METADATA.take(dir.path()).await.unwrap().expect("a lock");
         tokio::spawn(async move {
             tokio::time::sleep(PATIENCE / 2).await;
             drop(ending);
@@ -175,7 +227,8 @@ mod tests {
             if !locked {
                 // The file cannot be made or opened, so the node goes on
                 // without a lock.
-                std::os::unix::fs::symlink(dir.join("gone/lock"), dir.join(FILE_NAME)).unwrap();
+                std::os::unix::fs::symlink(dir.join("gone/lock"), dir.join(METADATA.file_name))
+                    .unwrap();
             }
             for name in left.iter().chain(&others) {
                 std::fs::write(dir.join(name), "half a snapshot").unwrap();
@@ -192,10 +245,25 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn a_lock_call_that_was_interrupted_is_made_again() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static CALLED: AtomicBool = AtomicBool::new(false);
+        let dir = tempfile::tempdir().unwrap();
+        let locked = take_by(&METADATA, dir.path(), |file| {
+            if CALLED.swap(true, Ordering::Relaxed) {
+                return file.try_lock();
+            }
+            Err(TryLockError::Error(ErrorKind::Interrupted.into()))
+        })
+        .await;
+        assert!(locked.unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_filesystem_without_locks_does_not_stop_a_node() {
         let dir = tempfile::tempdir().unwrap();
-        let locked = take_by(dir.path(), |_| {
-            Err(TryLockError::Error(std::io::ErrorKind::Unsupported.into()))
+        let locked = take_by(&METADATA, dir.path(), |_| {
+            Err(TryLockError::Error(ErrorKind::Unsupported.into()))
         })
         .await;
         assert!(locked.unwrap().is_none());
