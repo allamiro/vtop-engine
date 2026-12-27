@@ -498,4 +498,5 @@ table differs from what the registry generates. Edit the registry and run
 | 25 | `vtopctl` JSON output and exit codes | `report_version` `1` on every object report | D | evolving | classified at the freeze | unfrozen |
 | 26 | Metric names and labels | none | D | evolving | a stable subset | unfrozen |
 | 27 | Helm values | the chart `version` | D | evolving | classified at the freeze | unfrozen |
+| 28 | Which grant a data node led under (`led-grant`) | `vtop led-grant` `1` | B | evolving | classified at the freeze | unfrozen |
 <!-- inventory:end -->

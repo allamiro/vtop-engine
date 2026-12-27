@@ -1405,7 +1405,12 @@ pub async fn serve(
     // long for a write that hangs in the disk, and that one can still land later,
     // beside a successor. The kernel ends the lock with the process, and then nothing
     // of it writes any more.
-    std::mem::forget(directory_lock::RANGE.take(&config.data_dir).await?);
+    let lock = directory_lock::RANGE.take(&config.data_dir).await?;
+    let led_grant = lock.is_some().then(|| {
+        let boot = crate::lease_agent::boot_id();
+        crate::lease_agent::LedGrant::in_locked(&Env::real(), &config.data_dir, boot)
+    });
+    std::mem::forget(lock);
     let range = config.range.identity();
     let (set, recovery) = open_range(
         &config.data_dir,
@@ -1544,6 +1549,7 @@ pub async fn serve(
                 epochs,
                 meta,
                 true,
+                led_grant,
                 observability,
                 metrics_addr,
                 shutdown,
@@ -1557,6 +1563,7 @@ pub async fn serve(
                 set,
                 epochs,
                 meta,
+                led_grant,
                 observability,
                 metrics_addr,
                 shutdown,
@@ -1571,6 +1578,7 @@ pub async fn serve(
                 epochs,
                 meta,
                 false,
+                led_grant,
                 observability,
                 metrics_addr,
                 shutdown,
@@ -1776,6 +1784,7 @@ async fn run_leader(
     epochs: ProducerEpochJournal,
     meta: MetaFencingEpoch,
     replicated: bool,
+    led_grant: Option<crate::lease_agent::LedGrant>,
     observability: &NodeObservability,
     metrics_addr: Option<std::net::SocketAddr>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -2056,7 +2065,8 @@ async fn run_leader(
         // The standalone case has no probe to carry this node's view, and
         // its transition record still wants the sealed prefix (#240 item 5).
         .with_local_view(Arc::clone(&broker) as Arc<dyn crate::lease_agent::CandidateLocalView>)
-        .with_refusal_counters(refusals);
+        .with_refusal_counters(refusals)
+        .with_led_grant(led_grant);
         agent = Some((
             lease,
             Arc::clone(&publisher),
@@ -2602,6 +2612,7 @@ async fn run_candidate(
     set: SegmentSet,
     epochs: ProducerEpochJournal,
     meta: MetaFencingEpoch,
+    led_grant: Option<crate::lease_agent::LedGrant>,
     observability: &NodeObservability,
     metrics_addr: Option<std::net::SocketAddr>,
     shutdown: tokio::sync::watch::Receiver<bool>,
@@ -2838,7 +2849,8 @@ async fn run_candidate(
         Arc::clone(&publisher) as Arc<dyn crate::lease_agent::LeasePublisher>,
         Some(Arc::new(probe) as Arc<dyn crate::lease_agent::QuorumProbe>),
     )?
-    .with_refusal_counters(refusals);
+    .with_refusal_counters(refusals)
+    .with_led_grant(led_grant);
     // Who holds the range, read every poll, for the Kafka gateway to name
     // while this node follows (#751).
     let (holder_tx, holder_rx) = tokio::sync::watch::channel(None);

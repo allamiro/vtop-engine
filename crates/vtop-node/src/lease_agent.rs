@@ -60,9 +60,12 @@ use vtop_meta::transport::{
 };
 use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse, TransportResult};
 
+mod led_grant;
 mod used_epochs;
+pub use led_grant::{boot_id, LedGrant};
 #[cfg(test)]
 pub(crate) use used_epochs::used_epoch;
+use used_epochs::OwnLease;
 pub use used_epochs::{Enough, EpochAnswer};
 
 /// What the agent asks of the metadata plane.
@@ -109,6 +112,17 @@ pub trait LeaseMetadata: Send + Sync {
         from_epoch: u64,
         limit: u16,
     ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse>;
+    /// The same read beside the regular ones, as [`Self::look_at_range_lease`].
+    async fn look_at_range_transitions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        from_epoch: u64,
+        limit: u16,
+    ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse> {
+        self.read_range_transitions(topic_uuid, range_uuid, from_epoch, limit)
+            .await
+    }
     /// The metadata leader, when the last request failed because this node has
     /// no address for it ([`AdminClient::leader_without_address`]).
     fn leader_without_address(&self) -> Option<vtop_meta::MetaNodeId> {
@@ -165,6 +179,17 @@ impl LeaseMetadata for AdminClient {
         limit: u16,
     ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse> {
         AdminClient::read_range_transitions(self, topic_uuid, range_uuid, from_epoch, limit).await
+    }
+
+    async fn look_at_range_transitions(
+        &self,
+        topic_uuid: Uuid,
+        range_uuid: Uuid,
+        from_epoch: u64,
+        limit: u16,
+    ) -> TransportResult<vtop_meta::AdminReadRangeTransitionsResponse> {
+        AdminClient::look_at_range_transitions(self, topic_uuid, range_uuid, from_epoch, limit)
+            .await
     }
 
     fn leader_without_address(&self) -> Option<vtop_meta::MetaNodeId> {
@@ -2368,9 +2393,9 @@ struct Promoter {
     /// has no history: see [`used_epochs`]. An attestation that comes while it
     /// holds that one is for the next.
     unchecked_epoch: Option<u64>,
-    /// A grant this node holds without knowing from enough replicas that its
-    /// epoch is a new one: an operator's, or one from before it started. A
-    /// refusal at that epoch is not reported, see [`Self::report_refusal`].
+    /// A grant this node holds without having asked enough replicas before it: an
+    /// operator's, or one from before it started. A refusal at that epoch is not
+    /// reported, see [`Self::report_refusal`].
     unasked_epoch: Option<u64>,
 }
 
@@ -4329,6 +4354,10 @@ pub struct LeaseAgent {
     campaign_backoff: CampaignBackoff,
     /// What the replicas said about the epochs they know.
     used_epochs: used_epochs::UsedEpochs,
+    /// See [`LeaseAgent::with_led_grant`].
+    led_grant: Option<Arc<LedGrant>>,
+    /// The task that writes it.
+    writes_led_grant: Option<tokio::task::JoinHandle<()>>,
     /// Set by a round that found the lease free and left it (#727).
     campaign_withheld: bool,
     /// The epoch a rival holds the range at, and since when this node has
@@ -4563,6 +4592,8 @@ impl LeaseAgent {
             campaign_hold_off_rounds: 0,
             campaign_backoff: CampaignBackoff::default(),
             used_epochs: Default::default(),
+            led_grant: None,
+            writes_led_grant: None,
             campaign_withheld: false,
             rival_term: None,
             quorum_miss_hold: None,
@@ -4587,6 +4618,15 @@ impl LeaseAgent {
     /// counters the node's metrics collector reads.
     pub fn with_refusal_counters(mut self, refusals: Arc<PromotionRefusals>) -> Self {
         self.promoter.refusals = refusals;
+        self
+    }
+
+    /// Where a node that has locked its data directory writes down which grant it led
+    /// under. `None`, as without this call, if it could not lock it. Then the process
+    /// before may be paused and not gone, and the node waits for the end of a lease that
+    /// it finds.
+    pub fn with_led_grant(mut self, led_grant: Option<LedGrant>) -> Self {
+        self.led_grant = led_grant.map(Arc::new);
         self
     }
 
@@ -5265,17 +5305,27 @@ impl LeaseAgent {
             StoodDownVerdict::Cleared => self.stood_down_latched = false,
             StoodDownVerdict::NotLatched => {}
         }
+        let own_lease = match decision {
+            LeaseDecision::Renew { fencing_epoch } => {
+                self.judge_own_lease(&view, fencing_epoch).await?
+            }
+            _ => OwnLease::GoesOn,
+        };
         match decision {
-            // This node's own lease, at an epoch that may have been used: metadata
-            // granted it on a request whose answer was lost, or was restored since.
-            LeaseDecision::Renew { fencing_epoch } if !self.grant_stands(fencing_epoch) => {
+            // This node's own lease, at an epoch that may have been used: it is from
+            // before this process started, metadata granted it on a request whose
+            // answer was lost, or metadata was restored since.
+            LeaseDecision::Renew { .. } if own_lease != OwnLease::GoesOn => {
                 if let LeaseState::Held { fencing_epoch } = self.state {
                     self.publish_lost(fencing_epoch);
                 }
+                let OwnLease::IsReplaced(heard) = own_lease else {
+                    return Ok(self.config.poll_interval);
+                };
                 // If it gets no other one it lets this lease run out, and others
                 // go first then.
                 self.campaign_hold_off_rounds = QUORUM_MISS_STEP_BACK_ROUNDS;
-                self.campaign(&view, round_started_ms).await
+                self.campaign(&view, heard, round_started_ms).await
             }
             LeaseDecision::Renew { fencing_epoch } => {
                 // Trust exactly what metadata reported until the renewal
@@ -5318,6 +5368,7 @@ impl LeaseAgent {
                         // Not the later of old and new: after the wall clock
                         // was set back, the old one is later and wrong.
                         self.held_until = Some(HeldUntil::Granted(renewed_until));
+                        self.write_down_the_grant(fencing_epoch);
                         Ok(self.config.renew_interval)
                     }
                     None => {
@@ -5403,7 +5454,7 @@ impl LeaseAgent {
                         return Ok(self.config.poll_interval);
                     }
                 }
-                self.campaign(&view, round_started_ms).await
+                self.campaign(&view, None, round_started_ms).await
             }
             LeaseDecision::Wait { fencing_epoch } => {
                 if let LeaseState::Held {
@@ -5460,13 +5511,16 @@ impl LeaseAgent {
     }
 
     /// Take the lease at an epoch that was not used, and serve it if the
-    /// replicas let it: see [`used_epochs`].
+    /// replicas let it: see [`used_epochs`]. `heard` is what they said in this
+    /// round, if they were asked already.
     async fn campaign(
         &mut self,
         view: &vtop_meta::AdminReadRangeLeaseResponse,
+        heard: Option<used_epochs::Basis>,
         round_started_ms: i64,
     ) -> Result<Duration, String> {
-        let Some((fencing_epoch, granted_until)) = self.take_an_unused_epoch(view).await? else {
+        let Some((fencing_epoch, granted_until)) = self.take_an_unused_epoch(view, heard).await?
+        else {
             // It did not ask for the lease, lost the race, or its CAS token was
             // stale. Either way the next read tells the truth; guessing would
             // not.
