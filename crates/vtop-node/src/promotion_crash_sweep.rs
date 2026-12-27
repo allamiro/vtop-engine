@@ -2170,6 +2170,18 @@ fn a_crash_at_every_step_after_metadata_forgot_an_epoch_loses_no_record_v2() {
     inherited_record::assert_sweep(inherited_record::Shape::MetadataForgets, true);
 }
 
+/// The same, and whoever dies between its grant and its promotion is back while
+/// that lease still runs.
+#[test]
+fn a_crash_at_every_step_with_a_restart_within_the_lease_loses_no_record_v1() {
+    inherited_record::assert_sweep(inherited_record::Shape::OwnGrantStillRuns, false);
+}
+
+#[test]
+fn a_crash_at_every_step_with_a_restart_within_the_lease_loses_no_record_v2() {
+    inherited_record::assert_sweep(inherited_record::Shape::OwnGrantStillRuns, true);
+}
+
 /// NOT WANTED, and written down so that a fix is noticed: an acknowledged
 /// record is lost if the disk of the node that led in between was restored
 /// from a copy older than its term. Its history says that it never wrote, and

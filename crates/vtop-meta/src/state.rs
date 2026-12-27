@@ -3536,6 +3536,12 @@ impl MetaStateMachine {
         // be rewritten by a later report. A refusal may be superseded — a
         // quorum miss is retryable, and the retry that succeeds at the same
         // epoch is exactly the report that should stand.
+        //
+        // The holder is refused too, also with the same outcome: a node is one
+        // process after the other, and only the one that got its report in may
+        // lead under this grant. A data node that is restarted within its lease
+        // rests on that (`led_grant.rs` in vtop-node): it takes the process that
+        // led under the old grant for gone without waiting. Do not loosen this.
         if let TransitionOutcome::Reported {
             outcome: PromotionOutcome::Established { .. },
             ..
@@ -10534,26 +10540,34 @@ mod tests {
         assert_eq!(
             chain[0].outcome,
             TransitionOutcome::Reported {
-                outcome: evidence,
+                outcome: evidence.clone(),
                 reported_at_ms: 1_500,
                 reported_apply_index: 7,
             }
         );
-        // Established is final: a later report cannot rewrite what was proven.
-        assert!(matches!(
-            report(
+        // Established is final: a later report cannot rewrite what was proven, and
+        // the next process of the same node cannot lead under this grant either,
+        // whether it saw the same or not.
+        for (index, again) in [(8, evidence), (9, established(0, &[], 0, 0))] {
+            let answer = report(
                 &mut machine,
-                8,
-                8,
+                index,
+                u128::from(index),
                 1_600,
                 holder,
                 topic_uuid,
                 range_uuid,
                 1,
-                established(0, &[], 0, 0)
-            ),
-            MetadataResponse::Rejected(MetadataError::InvalidTransition(_))
-        ));
+                again,
+            );
+            assert!(
+                matches!(
+                    answer,
+                    MetadataResponse::Rejected(MetadataError::InvalidTransition(_))
+                ),
+                "a second promotion under one grant: {answer:?}"
+            );
+        }
         // The quorum list is bounded in apply as well as on the wire.
         let oversized = established(
             0,
@@ -10566,8 +10580,8 @@ mod tests {
         let generation = range_of(&machine, topic_uuid, range_uuid).generation;
         acquire(
             &mut machine,
-            9,
-            9,
+            10,
+            10,
             9_000,
             holder,
             topic_uuid,
@@ -10578,8 +10592,8 @@ mod tests {
         assert!(matches!(
             report(
                 &mut machine,
-                10,
-                10,
+                11,
+                11,
                 9_100,
                 holder,
                 topic_uuid,

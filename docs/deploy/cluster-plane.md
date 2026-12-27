@@ -129,7 +129,10 @@ acknowledged.
   server: let the supervisor try again. With NFSv3 it can keep it until that machine is back
   or its locks are cleared on the server.
 - **Two machines that mount the same disk are not protected,** unless the file system carries
-  locks from one to the other. Do not rely on that.
+  locks from one to the other. Do not rely on that. A node that is started on the other
+  machine waits for its old lease
+  ([below](#when-a-lease-is-not-renewed-in-time)), but that wait does not replace the lock:
+  end the old process first.
 
 Do not delete `data.lock`: a node that runs would then no longer be protected by it.
 
@@ -252,10 +255,47 @@ the node asks again at most 7 seconds after the last time, with the defaults, un
 metadata answers. If the lease has run out by then, it asks for a new one.
 
 A leader that was recorded and is restarted within its lease is not in this
-position. As before, it serves nothing under the old epoch and lets the lease run
-out. After about two lease lengths, 30 seconds by default, a replica leads at a new
-epoch, and knows from the start how long that one runs
+position. It serves nothing under the old epoch, asks the other replicas which epochs
+they know, and takes a new one. It does that at once if metadata renewed the old lease
+a whole `lease_duration_ms` or more after it had granted it. If not, it renews nothing,
+and the range has a leader when the old lease has run out: after about 15 seconds by
+default, and a few more if another replica has more records. So a node that crashes
+again and again takes one epoch for a lease length, and not one at every start. A node
+that was granted a lease and killed before it led does the same if a majority may know
+that epoch, and goes on under it if not. The new leader knows from the start how long
+its lease runs.
+
+**Where the node cannot tell that its old process is gone, it waits for its old lease as
+before,** because a process that was paused may still be there
+([One process on a data directory](#one-process-on-a-data-directory)). This holds for any
+number of replicas.
+
+It can tell if that process held the lock of the data directory on this machine. So a
+leader with the lock writes down which grant it leads under and the boot id of its machine,
+in the small file `led-grant` in the data directory. It does that after its first renewal,
+and tries again after each later one if it fails. A node that restarts takes a new epoch at
+once only if it has the lock too, and that file names the lease that it finds and the boot
+id of now. In all other cases it waits:
+
+- The data directory cannot be locked.
+- The first start after an upgrade, because an earlier release does not write the file, and
+  the first start on a directory from a backup.
+- The machine was started again, or the node now runs on another machine that has the same
+  disk. That is one wait, and only for what is left of the old lease.
+- The system has no boot id. The node reads it from `/proc/sys/kernel/random/boot_id`, which
+  only Linux has. Containers on one machine share it, and the lock holds between them.
+
+The file holds no record, and nothing else reads it: if it is lost,
+one restart takes longer. A write that fails does not stop the leader. The log says why a
+node waits
 ([Troubleshooting](../operate/troubleshooting.md#a-range-without-a-leader-after-its-node-restarted)).
+
+**A range of one replica always waits for the old lease,** about two lease lengths, as
+every range did up to v0.12.x.
+
+A node without an epoch history needs an operator's attestation to lead. If that arrives
+while the node still holds a lease from before its restart, it counts from the next epoch
+on, and the range can wait up to about two lease lengths for a leader.
 
 What this does not cover:
 

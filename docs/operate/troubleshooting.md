@@ -565,8 +565,46 @@ the topic was missing.
 ## A range without a leader after its node restarted
 
 A data node was killed or lost power, came back on its own disk, and the range
-still has no leader. The node logs one WARN line again and again, with this
-message and this error:
+still has no leader.
+
+**From v0.13.0, in a range with more than one replica,** the node asks the others
+before it uses the lease that the process before it held. If that one may have led under it, the node takes a new
+epoch. It says so once, in an INFO line that begins `this node has a lease whose
+epoch may have been used`. How that line ends tells you what comes next:
+
+- `is taking a new one at once`: a leader within a few seconds. This is the ordinary
+  case: metadata renewed the lease one `lease_duration_ms` or more after it had granted it,
+  and the node knows that the process that led under it is gone.
+- `The range has a leader once it has run out`: metadata has not yet renewed the lease one
+  `lease_duration_ms` after it had granted it, it did not say when that was, or other
+  replicas hold more records. Wait for about one lease
+  duration (15 seconds by default), and a few seconds more if another replica has more
+  records.
+- `Nothing to do, unless this comes back at every start`: the file `led-grant` in the data
+  directory does not name this lease, as at the first start after an upgrade, or on a data
+  directory from a backup. Wait as above. If it comes back at every such restart, the file
+  cannot be written: look whether the disk is full or the file belongs to another user.
+
+A WARN line with the same beginning and `It waits until that lease has run out` means that
+the node cannot tell whether its old process is gone. One that was paused may still be there.
+The line says why:
+
+- `could not be locked`: it is so after every such restart. The line `cannot lock` from the
+  start of the node has the cause. Keep the data directory on a file system that takes locks,
+  or free space if the disk is full
+  ([One process on a data directory](../deploy/cluster-plane.md#one-process-on-a-data-directory)).
+- `has the boot id of another machine, or of this one before it was started again`: nothing to
+  do if this machine was started again. If not, another machine has the same directory. Make
+  sure that no process there uses it.
+- `has no boot id that can be read`: it is so after every such restart on a system other than
+  Linux. On Linux, make `/proc/sys/kernel/random/boot_id` readable for the node.
+
+If none of these lines is there, and the log says "this replica is not campaigning", too few
+replicas answer. That line names the ones that are missing.
+
+**Up to v0.12.x, and from v0.13.0 on in a range of one replica or with an
+administrative lease,** the node logs one WARN line again and again, with this message
+and this error:
 
 ```text
 refusing to expose the boundary this round: its transition record could not be written first, and a boundary metadata does not hold cannot floor the next promotion (#449)
@@ -580,15 +618,15 @@ vtopctl meta range-lease --config <meta client yaml> \
   --topic-uuid <topic uuid> --range-uuid <range uuid>
 ```
 
-**It prints a time after `expires_at_ms=`.** Wait. The lease runs out, after about
-two lease durations (15 seconds each by default), and a replica leads at a new
-epoch.
+**It prints a time after `expires_at_ms=`.** Wait. The node renews the lease
+once more before it lets it run out, so a replica leads at a new epoch after about two
+lease durations (15 seconds each by default).
 
 **It prints `expires_at_ms=never`.** This is an *administrative lease*: an
 operator's program gave the range to this node, with no end. `vtopctl`
 has no command for that. The node does not lead again by itself, and no other
-replica may take over. This holds up to v0.12.16 and on `main`. It was read in
-the code, not run.
+replica may take over. This holds for v0.13.0 too. It was read in the code,
+not run.
 
 - **Cause.** The restarted node reports its promotion a second time, metadata
   keeps the first report and refuses the second, and the epoch never changes

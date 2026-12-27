@@ -585,6 +585,11 @@ async fn a_look_that_nobody_serves_leaves_the_next_request_as_it_was() {
         for _ in 0..3 {
             assert!(!read_or_look(&client, true, S * 3 / 2).await);
             assert_eq!(next_request(&client), (S, false), "{first:?}: a look");
+            let (topic, range) = (uuid::Uuid::from_u128(7), uuid::Uuid::from_u128(8));
+            let look = client.look_at_range_transitions(topic, range, 7, 1);
+            let served = tokio::time::timeout(S * 3 / 2, look).await;
+            assert!(!matches!(served, Ok(Ok(_))));
+            assert_eq!(next_request(&client), (S, false), "{first:?}: a grant");
         }
         assert!(!read_or_look(&client, false, S * 3 / 2).await);
         assert_eq!(next_request(&client), (S * 2, pauses), "{first:?}: a read");

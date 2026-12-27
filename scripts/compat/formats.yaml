@@ -590,6 +590,16 @@ formats:
     at_1_0: classified at the freeze
     state: unfrozen
 
+  - id: 28
+    name: Which grant a data node led under (`led-grant`)
+    class: B
+    marker: "`vtop led-grant` `{LED_GRANT_VERSION}`"
+    status: evolving
+    at_1_0: classified at the freeze
+    state: unfrozen
+    constants:
+      - {file: crates/vtop-node/src/lease_agent/led_grant.rs, name: LED_GRANT_VERSION, value: '1'}
+
 # Fuzz targets that are not a persisted or wire format's decoder, and why.
 fuzz_other:
   detect_record: source-side format detection of a log line (what a source hands the engine), not a persisted format
