@@ -1,0 +1,69 @@
+name: scratch delete measure (throwaway)
+on:
+  push:
+    branches: [scratch/delete-measure]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: 100,000 batches, before and after
+        if: ${{ !cancelled() }}
+        timeout-minutes: 90
+        run: |
+          set -eo pipefail
+          export CARGO_TARGET_DIR=$PWD/target VTOP_TEST_ROWS=100000
+          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          git fetch -q --depth 1 origin 3d94bc5ae9891b7ab50b50805e6f26d40718a653
+          git worktree add -q /tmp/before FETCH_HEAD
+          cp crates/vtop-cli/src/archive_check/tests/measure.rs /tmp/before/crates/vtop-cli/src/archive_check/tests/
+          measure() {
+            cargo test --release $2 --locked -- --ignored --exact --nocapture archive_check::tests::measure::$1 > /tmp/m.log 2>&1 || { tail -40 /tmp/m.log; return 1; }
+            grep '^measured' /tmp/m.log
+            awk '/^copied/ { n += $2; c++ } END { print "copies: " c+0 ", entries copied: " n+0 }' /tmp/m.log
+          }
+          both() {
+            for own in own renamed; do for apart in "" 1; do
+              unset VTOP_TEST_OWN VTOP_TEST_APART
+              if [ $own = own ]; then export VTOP_TEST_OWN=1; fi
+              if [ -n "$apart" ]; then export VTOP_TEST_APART=1; fi
+              measure measure_a_long_history '-p vtop-cli --no-default-features --features postgres,failpoints --lib'
+            done; done
+          }
+          echo "after:"; both
+          VTOP_TEST_FILES=100 measure measure_many_files_at_the_limits '-p vtop-cli --no-default-features --features postgres,failpoints --lib'
+          cd /tmp/before
+          # Its own: with the same one cargo takes the program that was built above.
+          export CARGO_TARGET_DIR=/tmp/before-target
+          test "$(git rev-parse HEAD)" = 3d94bc5ae9891b7ab50b50805e6f26d40718a653
+          echo "before:"; both
+          sed -i 's/^            let copy = file.clone();$/            let copy = file.clone(); println!("copied: {}", copy.again.ends.len());/' crates/vtop-cli/src/archive_check.rs
+          grep -c 'println!("copied' crates/vtop-cli/src/archive_check.rs
+          echo "before, counted:"; both
