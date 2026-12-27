@@ -681,6 +681,17 @@ impl SyslogSpoolSource {
         }
     }
 
+    /// Read the spool at `path` from `to` on, below the position that was seeded: it
+    /// was written over after that position was committed, and the first batch of what
+    /// it holds now begins at `to` and is not committed. Its first page, its inode
+    /// number and its length need not show that.
+    pub fn go_back(&mut self, path: &str, to: u64) {
+        if let Some(cursor) = self.cursors.get_mut(path) {
+            cursor.committed_byte = to;
+            cursor.read_byte = to;
+        }
+    }
+
     /// When the spool of [`Self::seed_committed_from`] was made, if its row says
     /// so: a new spool with the inode number, the first page and the length of
     /// the old one is then not taken for that one. Before v0.13.0 no row did.

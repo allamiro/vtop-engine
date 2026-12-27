@@ -11,7 +11,7 @@
 //! crash-recoverable, and `commit_progress` is invoked on the source adapter
 //! only after the batch reaches `VERIFIED`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8648,6 +8648,7 @@ impl Engine {
             .store
             .committed_cursors(SourceType::SyslogSpool)
             .await?;
+        let rewritten = rewritten_spools(self.store.as_ref(), &spool_cursors).await?;
         // Where the ledger's two orders of its rows name different ends
         // (#714), for one word about all of them.
         let mut disagreements: Vec<Disagreement> = Vec::new();
@@ -8748,6 +8749,19 @@ impl Engine {
                     );
                     let born = c.observed_born.as_deref().and_then(recorded_ctime);
                     ss.seed_birth(&c.path, born);
+                }
+                for (path, committed, to) in rewritten {
+                    tracing::info!(
+                        event = "spool_read_from_a_lower_byte",
+                        path = %path,
+                        committed,
+                        to,
+                        "syslog spool {path} is archived up to byte {committed}, and a later batch \
+                         of it that is not committed begins at byte {to}: it was written over in \
+                         between, or read again. The engine goes on from byte {to}, so that it \
+                         skips no line; some can be archived twice"
+                    );
+                    ss.go_back(&path, to);
                 }
             }
         }
@@ -10341,6 +10355,59 @@ async fn stays_at(
     Ok(false)
 }
 
+/// The spools that were written over after their position was committed, as far as the
+/// ledger shows it, each with the position and where to read from instead: at the first
+/// batch of what the spool holds now.
+///
+/// The engine reads on from a position and not below it. So a row that begins below it,
+/// and was made after the row it is from, is of other content. The marker of a spool has
+/// the first page only and no digest, so nothing else tells the two apart when the first
+/// pages are the same and the spool has grown past the position since: what is between
+/// the end of that batch and the position was in no object.
+///
+/// A row that was read below the position on purpose says so ([`BatchRecord::resume`]).
+/// One that is known to be older is of what is committed. Where the ledger cannot tell
+/// which is older the spool is read again, which can archive lines twice and loses none.
+async fn rewritten_spools(
+    store: &dyn StateStore,
+    positions: &[vtop_state::CommittedCursor],
+) -> Result<Vec<(String, u64, u64)>, VtopError> {
+    let positions: HashMap<&str, _> = positions.iter().map(|at| (&*at.path, at)).collect();
+    let mut found: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    let rows = store.list_incomplete_batches_of(SourceType::SyslogSpool);
+    for row in rows.await? {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode: Some(inode),
+            start_byte,
+            ..
+        } = &row.progress_start
+        else {
+            continue;
+        };
+        let Some(position) = positions.get(path.as_str()) else {
+            continue;
+        };
+        let (start, committed) = (*start_byte, position.end_byte);
+        if position.inode != Some(*inode) || start >= committed || row.resume.is_some() {
+            continue;
+        }
+        let newest = store
+            .committed_batches_of_path(SourceType::SyslogSpool, path, None, 1)
+            .await;
+        let is_older = match newest.as_deref() {
+            Ok([newest]) => store.was_made_before(&row.batch_id, &newest.batch_id).await,
+            _ => Ok(false),
+        };
+        if !is_older.unwrap_or(false) {
+            let (_, to) = found.entry(path.clone()).or_insert((committed, start));
+            *to = start.min(*to);
+        }
+    }
+    let spools = found.into_iter();
+    Ok(spools.map(|(path, (at, to))| (path, at, to)).collect())
+}
+
 /// The files, by path and inode, with an open row that begins below every byte
 /// that is archived under their own path, of those that `looks_at` says yes to.
 /// An earlier start may have resumed such a file above that row, because what is
@@ -10895,6 +10962,8 @@ mod tests {
     mod source_matrix;
 
     mod kept_position;
+
+    mod rewritten_spool;
 
     /// #559: a buffered window spans several reads; its event-time range is
     /// the earliest and latest of theirs, not the first read's start and the
