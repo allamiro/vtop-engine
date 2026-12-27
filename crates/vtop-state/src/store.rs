@@ -145,13 +145,12 @@ pub(crate) fn parse_newest_created_at(
     };
     match chrono::DateTime::parse_from_rfc3339(&newest) {
         Ok(at) => Ok(Some(at.with_timezone(&chrono::Utc))),
-        Err(e) => Err(VtopError::State(format!(
-            "the latest created_at in the ledger is {newest:?}, which is not a time ({e}); no \
-             release writes such a value, so the row was changed by hand. Correct it to the time \
-             the row was created and start again"
-        ))),
+        Err(_) => Err(VtopError::State(NOT_A_TIME.to_owned())),
     }
 }
+
+/// Of the latest `created_at`. The stores name its row with it.
+pub(crate) const NOT_A_TIME: &str = "it is not the time that the row was created at";
 
 /// Above the `created_at` of every row, as text and in every collation.
 pub(crate) const ABOVE_EVERY_TIME: &str = "9999-12-31T23:59:59Z";

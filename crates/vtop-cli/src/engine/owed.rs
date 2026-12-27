@@ -951,6 +951,18 @@ fn after_a_restart(rows: &[String]) -> &'static str {
     }
 }
 
+/// [`after_a_restart`], from what the ledger answered.
+fn after_a_restart_by(answer: &Result<Vec<String>, VtopError>) -> &'static str {
+    match answer {
+        Ok(rows) => after_a_restart(rows),
+        Err(_) => {
+            ". The state store could not be read, so whether it has a row of it is not known, nor \
+             whether a restart tries again: let the engine run until it has archived the range, or \
+             archive it from a copy of the file"
+        }
+    }
+}
+
 /// [`SourceAdapter::reach_range`]. That the file is not there, or is another
 /// one, is answered from names listed now: it can have been renamed since the
 /// others were ([`FileSource::list_names_once`]). `was_gone` when that is known
@@ -1019,7 +1031,7 @@ impl Engine {
                 // Reported, and looked for all the same: the mount it is on
                 // may be away.
                 keep_file(adapter, window, false);
-                let rows = self.rows_of(window).await;
+                let rows = self.rows_of(window).await.unwrap_or_default();
                 self.owed.push(window.clone(), rows, above, true);
                 return false;
             }
@@ -1031,7 +1043,8 @@ impl Engine {
         };
         keep_file(adapter, window, false);
         let rows = self.rows_of(window).await;
-        let next_start = after_a_restart(&rows);
+        let next_start = after_a_restart_by(&rows);
+        let rows = rows.unwrap_or_default();
         self.owed.push(window.clone(), rows, above, false);
         // What is said of an outdated range the next try says.
         if said || self.owed.is_outdated(&window.end) {
@@ -1405,19 +1418,21 @@ impl Engine {
 
     /// The rows the ledger has of `window`'s range that are not closed. The
     /// window names none when the write of its row failed, and also when a
-    /// later write of the batch did.
-    pub(super) async fn rows_of(&self, window: &RecordedWindow) -> Vec<String> {
+    /// later write of the batch did. After an error the range is owed without a
+    /// row: it stays in its file, and the next start reads it again at worst.
+    pub(super) async fn rows_of(&self, window: &RecordedWindow) -> Result<Vec<String>, VtopError> {
         if let Some(id) = &window.batch_id {
-            return vec![id.clone()];
+            return Ok(vec![id.clone()]);
         }
         let place = ByRange::<()>::place(window);
-        let rows = self.store.list_incomplete_batches().await;
-        let rows = rows.unwrap_or_default().into_iter().filter(|row| {
+        let source_type = window.start.source_type();
+        let rows = self.store.list_incomplete_batches_of(source_type).await?;
+        let rows = rows.into_iter().filter(|row| {
             row.source_name == window.source()
                 && ByRange::<()>::place(&RecordedWindow::from_row(row)) == place
                 && is_same_end(&row.progress_end, &window.end)
         });
-        rows.map(|row| row.batch_id).collect()
+        Ok(rows.map(|row| row.batch_id).collect())
     }
 
     /// The ranges read from the file `path` that failed and are not archived,
@@ -1488,7 +1503,7 @@ impl Engine {
         // Given up now: counted before, or not.
         let (mut counted, mut uncounted) = (false, false);
         let mut next_start = after_a_restart(&[String::new()]);
-        for (window, mut rows) in ranges {
+        for (window, rows) in ranges {
             let start = start_position(&window.start);
             let reads_it = adapter.read_position(&window.start);
             if reads_it.is_some_and(|at| at <= start) {
@@ -1499,9 +1514,13 @@ impl Engine {
                 }
                 continue;
             }
-            if rows.is_empty() {
-                rows = self.rows_of(&window).await;
-            }
+            let found = if rows.is_empty() {
+                self.rows_of(&window).await
+            } else {
+                Ok(rows)
+            };
+            let of_a_restart = after_a_restart_by(&found);
+            let rows = found.unwrap_or_default();
             if self.owed.holds(&window) {
                 self.owed.push(window, rows, Vec::new(), false);
                 (owed, said) = (true, true);
@@ -1511,7 +1530,7 @@ impl Engine {
                 Some(Reached::Same(_) | Reached::Unopenable(_)) => {
                     keep_file(adapter, &window, false);
                     if rows.is_empty() {
-                        next_start = after_a_restart(&rows);
+                        next_start = of_a_restart;
                     }
                     let earlier = self.owed.handed_back.get_mut(&window);
                     said |= earlier.is_some_and(|earlier| earlier.came_back);
@@ -1588,7 +1607,7 @@ impl Engine {
 
     /// This process ends. The next start finds a failed range by a row of it, or
     /// by reading on from where its file is committed. Name and count each range
-    /// that has neither.
+    /// that has neither, or of which that cannot be told.
     pub(super) async fn report_owed_without_a_row(&mut self) {
         let mut ranges = std::mem::take(&mut self.owed.ranges);
         let mut handed_back = std::mem::take(&mut self.owed.handed_back);
@@ -1605,11 +1624,19 @@ impl Engine {
         }
         left.extend(handed_back.values_mut().filter(|owed| owed.rows.is_empty()));
         // Read once more since, its rows can be cut in another way.
-        let rows = if left.is_empty() {
-            Vec::new()
-        } else {
-            let rows = self.store.list_incomplete_batches().await;
-            rows.unwrap_or_default()
+        let (mut rows, mut unread) = (Vec::new(), None);
+        for source_type in [SourceType::File, SourceType::SyslogSpool] {
+            let mut types = left.iter().map(|owed| owed.window.start.source_type());
+            if types.any(|of| of == source_type) {
+                match self.store.list_incomplete_batches_of(source_type).await {
+                    Ok(open) => rows.extend(open),
+                    Err(e) => unread = Some(e),
+                }
+            }
+        }
+        let has_no_row = match unread {
+            None => "the state store has no row of it".to_owned(),
+            Some(e) => format!("the state store could not be read for a row of it ({e})"),
         };
         for owed in left {
             let window = &owed.window;
@@ -1643,7 +1670,7 @@ impl Engine {
                 source_type = %source_type,
                 source = window.source(),
                 range = %window.range(),
-                "range {} of {} failed and is not archived, and the state store has no row of it: \
+                "range {} of {} failed and is not archived, and {has_no_row}: \
                  the next start reads it only if nothing above it in the file was archived. Keep \
                  the file, and archive the range from a copy of it",
                 window.range(),

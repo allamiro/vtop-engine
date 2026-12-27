@@ -3024,6 +3024,59 @@ async fn under_latest_a_recreated_topic_with_a_quiet_partition_is_read_from_its_
     }
 }
 
+/// Commit `at` as the offset of `group` for partition 0 of `topic`, as an
+/// operator does by hand.
+fn set_group_offset(topic: &str, group: &str, at: i64) {
+    use rdkafka::consumer::{BaseConsumer, CommitMode, Consumer};
+
+    let by_hand: BaseConsumer = build_client_config(&kafka_cfg(&bootstrap(), group))
+        .unwrap()
+        .create()
+        .unwrap();
+    let mut tpl = rdkafka::TopicPartitionList::new();
+    tpl.add_partition_offset(topic, 0, rdkafka::Offset::Offset(at))
+        .unwrap();
+    // The coordinator can still be starting.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while let Err(e) = by_hand.commit(&tpl, CommitMode::Sync) {
+        assert!(std::time::Instant::now() < deadline, "commit by hand: {e}");
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// A partition stands at an offset that was set by hand, and nothing of it was
+/// read, when its topic is deleted and created again. Kafka drops the group's
+/// offset with the topic, and the engine must not go on at the number: the new
+/// log is longer already, and its first records would be skipped.
+#[tokio::test]
+#[ignore = "requires a running Kafka broker"]
+async fn a_topic_created_again_is_not_read_from_an_offset_set_by_hand() {
+    for reset in ["earliest", "latest"] {
+        let topic = fresh_topic_name("by_hand_recreated");
+        let old = create_topic_of(&topic, 1).await;
+        fill(&topic, &[5]);
+        let group = unique_group("by-hand-recreated");
+        set_group_offset(&topic, &group, 5);
+        let dir = tempfile::tempdir().unwrap();
+        let mock = std::sync::Arc::new(vtop_upload::MockBackend::new());
+        let mut engine = engine_over(dir.path(), &topic, &group, reset, &mock).await;
+        quiet_passes(&mut engine).await;
+        assert!(all_archived(&engine).await.is_empty(), "{reset}");
+
+        let _new = recreate_topic(&topic, old, &[30]).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while let Some(at) = group_offset_if_any(&topic, &group) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the group still has {at} for a topic that was deleted"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let new_id = id_of(&topic).await;
+        archive_all_of(&mut engine, &new_id, &[30]).await;
+    }
+}
+
 /// `earliest` is as it was: a start commits nothing for the group, and a
 /// partition nothing was archived of is read from the start of its log.
 #[tokio::test]

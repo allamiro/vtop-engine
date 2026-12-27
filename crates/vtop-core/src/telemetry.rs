@@ -509,6 +509,11 @@ pub struct Metrics {
     /// line and the audit record beside it. Anything above zero is an
     /// exposure an operator chose to keep.
     pub secret_file_permission_overrides_total: IntCounter,
+    /// Ledger rows this process could not read: a value that is not of its
+    /// column's type, or no position in a source. Each row counts once a day,
+    /// however often it is read. Unlabelled: the row, the table and the column are
+    /// in the ERROR line beside it. The next start refuses such a ledger.
+    pub ledger_unreadable_rows_total: IntCounter,
 }
 
 /// The values of `action` on `vtop_audit_events_total` (#694); the same set
@@ -790,6 +795,11 @@ impl Metrics {
             "Key, state-store, ledger and audit files other local users can read, accepted only because security.allow_loose_secret_permissions is true (#733); the path and mode are in the log line and the audit record",
         ))?;
         registry.register(Box::new(secret_file_permission_overrides_total.clone()))?;
+        let ledger_unreadable_rows_total = IntCounter::with_opts(Opts::new(
+            "ledger_unreadable_rows_total",
+            "Ledger rows that could not be read, each counted once a day: a value was changed by hand or damaged. The ERROR line ledger_row_unreadable names table, column and row. The engine does not start on such a ledger",
+        ))?;
+        registry.register(Box::new(ledger_unreadable_rows_total.clone()))?;
         let source_replay_refused_total = cv(
             "source_replay_refused_total",
             "Failed ranges the source refused to hand back for re-reading, or whose re-read it then refused; each is a range missing from the archive (see logs for the path). For a file: its file cannot be proven reachable - truncated, replaced or rewritten in place, or rotated away and then removed, compressed, copied by copytruncate, or truncated or rewritten before its re-read",
@@ -922,6 +932,7 @@ impl Metrics {
             multipart_sessions_total,
             multipart_bytes_reused_total,
             secret_file_permission_overrides_total,
+            ledger_unreadable_rows_total,
         })
     }
 

@@ -5134,7 +5134,11 @@ impl Engine {
             // Gone, or moved on: nothing left for this process to commit.
             Ok(_) => return true,
             Err(e) => {
-                tracing::warn!(batch_id = %row.batch_id, error = %e, "could not re-read an uncommitted VERIFIED row; retried after the next pass");
+                // A damaged row stays one, and every pass comes here again.
+                if let Some(suppressed) = self.key_notices.admit("unsettled_unread", &row.batch_id)
+                {
+                    tracing::warn!(batch_id = %row.batch_id, suppressed, error = %e, "could not re-read an uncommitted VERIFIED row; retried after the next pass");
+                }
                 return false;
             }
         };
@@ -6916,7 +6920,7 @@ impl Engine {
             match &window.batch_id {
                 Some(id) => self.owed.has_a_row(window, id),
                 None => {
-                    let rows = self.rows_of(window).await;
+                    let rows = self.rows_of(window).await.unwrap_or_default();
                     self.owed.await_reread(window.clone(), rows);
                 }
             }
@@ -7861,7 +7865,7 @@ impl Engine {
         // where it was rotated to (#621) - and its FAILED row is rewound again
         // at every restart, so the re-read must start above what a later
         // batch already archived of that file.
-        self.floor_rotated_replays().await;
+        self.floor_rotated_replays().await?;
         for (source_type, markers) in &by_source {
             let Some(adapter) = self.adapters.get(source_type) else {
                 continue;
@@ -8125,19 +8129,20 @@ impl Engine {
     }
 
     /// Start each re-read of a rotated file (#621) above what the ledger says
-    /// is already archived of that file. Failing to ask costs a duplicate of
-    /// what was archived, never a skip, so it is a warning, not an error.
-    async fn floor_rotated_replays(&mut self) {
+    /// is already archived of that file. A ledger that does not answer ends the
+    /// start, as everywhere in it: no answer is not "nothing is archived", which
+    /// would read the file from byte 0.
+    async fn floor_rotated_replays(&mut self) -> Result<(), VtopError> {
         let Some(files) = self
             .adapters
             .get_mut(&SourceType::File)
             .and_then(|adapter| adapter.as_any_mut().downcast_mut::<FileSource>())
         else {
-            return;
+            return Ok(());
         };
         let paths = files.rotated_replay_paths();
         if paths.is_empty() {
-            return;
+            return Ok(());
         }
         // Only the rows of those paths are kept (#736).
         let mut archived: Vec<(String, Vec<_>)> = Vec::new();
@@ -8152,20 +8157,13 @@ impl Engine {
             }
             Ok(())
         };
-        let read = self.store.for_each_committed_path(SourceType::File, keep);
-        if let Err(e) = read.await {
-            tracing::warn!(
-                paths = ?paths,
-                error = %e,
-                "recovery could not read what is already archived of rotated files; their \
-                 failed ranges are re-read from their start, which may archive part of them \
-                 again"
-            );
-            return;
-        }
+        self.store
+            .for_each_committed_path(SourceType::File, keep)
+            .await?;
         for (path, archived) in archived {
             files.raise_rotated_replay_floor(&path, &archived);
         }
+        Ok(())
     }
 
     /// A source refused to hand a failed range back (#621): counted under the
@@ -8796,10 +8794,13 @@ impl Engine {
         // Taken a path at a time, as the store reads them (#736): there is a
         // row for every file ever archived, and holding them all took several
         // times what the cursors they seed take.
-        let spool_cursors = self
-            .store
-            .committed_cursors(SourceType::SyslogSpool)
-            .await?;
+        let spool_cursors = if self.adapters.contains_key(&SourceType::SyslogSpool) {
+            self.store
+                .committed_cursors(SourceType::SyslogSpool)
+                .await?
+        } else {
+            Vec::new()
+        };
         // Where the ledger's two orders of its rows name different ends
         // (#714), for one word about all of them.
         let mut disagreements: Vec<Disagreement> = Vec::new();

@@ -340,6 +340,14 @@ resumes a partition is decided first (#614):
   the engine goes on at the oldest record that is left, and counts the ones that
   are gone.
 
+  The group's answer is kept, with the topic's id. As long as no record of such a
+  partition was read, it is assigned again at that offset by number: the group's
+  own can have expired by then, and `rdkafka` would begin at the oldest record.
+  Without a topic id, or with another one, the group is asked again instead,
+  because the topic can have been created again. Move a group's offsets by hand
+  only while the engine is stopped: Kafka's tool does not refuse it for a group
+  whose consumer assigns its partitions itself, and the engine does not look.
+
   Where the ledger is used without an offset of the group to compare it with, or
   the group only has a start, the
   engine first asks where the partition's log ends. If that is below the

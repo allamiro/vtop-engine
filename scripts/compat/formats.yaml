@@ -126,7 +126,11 @@ formats:
     constants:
       - {file: crates/vtop-state/src/sqlite_store.rs, name: SQLITE_SCHEMA_VERSION, value: '1'}
       - {file: crates/vtop-state/src/sqlite_store.rs, name: SQLITE_OPEN_VERSION, value: '1'}
-    fixtures: [crates/vtop-cli/tests/fixtures/ledger-sqlite, crates/vtop-cli/tests/fixtures/ledger-v0.9.0]
+    fixtures:
+      - crates/vtop-cli/tests/fixtures/ledger-sqlite
+      - crates/vtop-cli/tests/fixtures/ledger-v0.9.0
+      - crates/vtop-state/tests/fixtures/ledger-v0.1.0/sqlite.sql
+      - crates/vtop-state/tests/fixtures/ledger-v0.1.0/rows.sql
     cells: [ledger-sqlite]
 
   - id: 6
@@ -141,6 +145,7 @@ formats:
       - {file: crates/vtop-state/src/pg_store.rs, name: MIN_SCHEMA_VERSION, value: '3'}
       - {file: crates/vtop-state/src/pg_store.rs, name: SCHEMA_MARKER_PREFIX, value: '"-- vtop-state-schema "'}
       - {file: crates/vtop-state/src/pg_store.rs, name: STATE_ADDED_SINCE_FIRST_SCHEMA, value: '"superseded"'}
+    fixtures: [crates/vtop-state/tests/fixtures/ledger-v0.1.0/postgres.sql, crates/vtop-state/tests/fixtures/ledger-v0.1.0/rows.sql]
     cells: [ledger-postgres]
     one_way:
       - "schema marker 3 (vtopctl migrate, v0.8.0, #567): v0.7.0 refuses the database once a SUPERSEDED row exists"
@@ -153,7 +158,7 @@ formats:
     at_1_0: stable
     state: unfrozen
     fuzz: [ledger_rows]
-    fixtures: [crates/vtop-core/tests/fixtures/markers]
+    fixtures: [crates/vtop-core/tests/fixtures/markers, crates/vtop-state/tests/fixtures/ledger-v0.1.0/rows.sql]
 
   - id: 8
     name: "`audit_events` table and hash chain"

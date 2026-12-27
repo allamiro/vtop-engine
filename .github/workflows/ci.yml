@@ -96,6 +96,8 @@ jobs:
               - 'tests/**'
               # Read by the surface snapshot tests (#719).
               - 'docs/surface/**'
+              # Its commands for a damaged ledger row are run by a test.
+              - 'docs/operate/runbooks.md'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
@@ -223,6 +225,9 @@ jobs:
               - 'crates/vtop-cli/tests/clock_steps.rs'
               - 'crates/vtop-cli/tests/postgres_migrate_restore.rs'
               - 'crates/vtop-cli/tests/renamed_unlisted.rs'
+              - 'crates/vtop-cli/tests/unreadable_ledger_rows.rs'
+              - 'crates/vtop-cli/tests/unreadable_ledger_rows/**'
+              - 'docs/operate/runbooks.md'
               - 'docs/operate/troubleshooting.md'
               - 'tests/integration_state_recovery.rs'
               - 'Cargo.toml'
