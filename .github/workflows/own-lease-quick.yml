@@ -1,0 +1,25 @@
+name: scratch restart own lease quick
+on:
+  push:
+    branches: [scratch/restart-own-lease-quick]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-restart-own-lease-quick
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+  APT: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+jobs:
+  proof:
+    name: without one part
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c rustfmt -c clippy && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $APT
+      - run: cargo fmt --all --check && cargo clippy -p vtop-node --all-targets --locked -- -D warnings
+      - run: bash .github/own-lease-without.sh
+        if: ${{ always() }}
