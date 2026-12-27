@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use vtop_core::errors::VtopError;
-use vtop_core::types::{ContentFingerprint, ProgressMarker, SourceType, TelemetryFormat};
+use vtop_core::types::{
+    ContentFingerprint, PrefixDigest, ProgressMarker, SourceType, TelemetryFormat,
+};
 
 use crate::base::{DiscoveredSource, ReadResult};
 use crate::continuity::{self, Identity, Tail};
@@ -311,20 +313,27 @@ impl RangeFile {
     /// Read from `from`, at most up to `to` and the budgets, as the source
     /// reads: whole lines, or bytes as they are for a whole file. `None` when
     /// the bytes do not end at `to` as they did, so this is not the content.
+    ///
+    /// `below` is the digest of the bytes below `from`, as they were read for the
+    /// row that ends there. If the file still has those just below `from`, the read
+    /// records the digest up to its own end. A spool has none.
     pub async fn read(
         &self,
         from: u64,
         to: u64,
         max_records: usize,
         max_bytes: usize,
+        below: Option<&PrefixDigest>,
     ) -> Result<Option<ReadResult>, VtopError> {
         let file = tokio::fs::File::from_std(self.file.try_clone()?);
         let path = &self.path;
         match self.kind {
             Kind::Lines => {
-                FileSource::read_lines_of(file, path, from, to, max_records, max_bytes).await
+                FileSource::read_lines_of(file, path, from, to, max_records, max_bytes, below).await
             }
-            Kind::WholeFile => FileSource::read_bytes_of(file, path, from, to, max_bytes).await,
+            Kind::WholeFile => {
+                FileSource::read_bytes_of(file, path, from, to, max_bytes, below).await
+            }
             Kind::Spool => {
                 SyslogSpoolSource::read_lines_of(file, path, from, to, max_records, max_bytes).await
             }

@@ -5,9 +5,11 @@
 //! Before it is deleted, the store is asked for the objects of the rows that
 //! do ([`super::FileSource::archives_to_ask`]).
 
-use std::collections::HashMap;
+use std::collections::btree_map::IntoIter;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, ErrorKind};
+use std::iter::Peekable;
 
 use vtop_core::checksum::PrefixChain;
 use vtop_core::types::{ContentFingerprint, PrefixDigest, ProgressMarker};
@@ -98,6 +100,63 @@ impl SameBytes {
     }
 }
 
+/// A file that is held against what several rows recorded of all bytes below their
+/// ends, in one read of it from its start.
+pub struct EveryEnd {
+    file: File,
+    chain: PrefixChain,
+    /// Where the rows end, and the SHA-256 that each recorded
+    /// ([`PrefixDigest::sha256`]).
+    ends: Peekable<IntoIter<u64, String>>,
+}
+
+/// How far [`EveryEnd::go_on`] came.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EndsHeld {
+    /// All ends that were read up to hold, and there are more.
+    NotYet,
+    /// The file has what every row recorded.
+    All,
+    /// It has other bytes below this end, and what is recorded below the ends
+    /// before it.
+    OtherBelow(u64),
+}
+
+impl EveryEnd {
+    /// Of the regular file at `path`, if it is the one with `inode`. Blocking.
+    pub fn open(path: &str, inode: u64, ends: BTreeMap<u64, String>) -> io::Result<Self> {
+        Ok(Self {
+            file: SameBytes::open(path, inode)?.file,
+            chain: PrefixChain::new(),
+            ends: ends.into_iter().peekable(),
+        })
+    }
+
+    /// Read on, `most` bytes and one read more at the most. Blocking.
+    pub fn go_on(&mut self, most: u64) -> io::Result<EndsHeld> {
+        let until = self.chain.pos().saturating_add(most);
+        while let Some((end, recorded)) = self.ends.peek() {
+            let at = self.chain.pos();
+            if at == *end {
+                if self.chain.digest().sha256 != *recorded {
+                    return Ok(EndsHeld::OtherBelow(at));
+                }
+                self.ends.next();
+                continue;
+            }
+            if at >= until {
+                return Ok(EndsHeld::NotYet);
+            }
+            let bytes = continuity::read_at_most(&self.file, at, READ.min(end - at))?;
+            if bytes.is_empty() {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            self.chain.update(&bytes);
+        }
+        Ok(EndsHeld::All)
+    }
+}
+
 /// The first page of a file, to tell the rows of others by, without a read for
 /// each row.
 pub struct FirstPage {
@@ -159,6 +218,49 @@ mod tests {
             ctime: None,
             prefix_digest: Some(chain.digest()),
         }
+    }
+
+    #[test]
+    fn a_file_is_held_to_the_digests_of_many_rows_in_one_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").display().to_string();
+        let len = 3 * READ as usize + 9_000;
+        let text: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+        std::fs::write(&path, &text).unwrap();
+        let inode = inode_of(&std::fs::metadata(&path).unwrap()).unwrap();
+        let ends = |of: &[u8]| -> BTreeMap<u64, String> {
+            let ends = [100, READ as usize, 2 * READ as usize + 7, len - 1];
+            let digest = |end| row(of, end).prefix_digest().unwrap().sha256.clone();
+            ends.map(|end| (end as u64, digest(end))).into()
+        };
+        let mut other = text.clone();
+        other[READ as usize + 5] ^= 1;
+        let open = |of: &[u8]| EveryEnd::open(&path, inode, ends(of)).unwrap();
+
+        assert!(EveryEnd::open(&path, inode + 1, ends(&text)).is_err());
+        assert_eq!(open(&text).go_on(u64::MAX).unwrap(), EndsHeld::All);
+        let below = EndsHeld::OtherBelow(2 * READ + 7);
+        assert_eq!(open(&other).go_on(u64::MAX).unwrap(), below);
+        // A little at a time comes to the same, and reads nothing twice.
+        for (of, last) in [(&text, EndsHeld::All), (&other, below)] {
+            let mut file = open(of);
+            let mut reads = Vec::new();
+            loop {
+                let held = file.go_on(1).unwrap();
+                reads.push(file.chain.pos());
+                if held != EndsHeld::NotYet {
+                    assert_eq!(held, last);
+                    break;
+                }
+            }
+            assert!(reads.len() > 2, "{reads:?}");
+            assert!(reads.is_sorted(), "{reads:?}");
+        }
+        // It is shorter by now.
+        let mut file = open(&text);
+        std::fs::write(&path, &text[..5_000]).unwrap();
+        let short = file.go_on(u64::MAX).unwrap_err();
+        assert_eq!(short.kind(), ErrorKind::UnexpectedEof);
     }
 
     #[test]

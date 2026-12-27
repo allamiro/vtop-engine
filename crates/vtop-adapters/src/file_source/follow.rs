@@ -670,6 +670,11 @@ impl FileSource {
             drained: false,
         });
         let mut rotated = RotatedFile::new(path, held, replay).followed(from);
+        if rewound {
+            let below = self.below_of(path, inode, from);
+            rotated.below = PrefixState::reaching(below.as_ref(), from);
+            self.read_apart(inode);
+        }
         Self::read_on(&mut rotated);
         self.rotated.push(rotated);
     }
