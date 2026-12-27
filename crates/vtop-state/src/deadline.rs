@@ -508,6 +508,22 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn superseded_batches_of_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        below: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        self.within(
+            "superseded_batches_of_path",
+            self.scan,
+            self.inner
+                .superseded_batches_of_path(source_type, path, below, limit),
+        )
+        .await
+    }
+
     async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
         self.within(
             "was_made_before",

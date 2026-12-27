@@ -458,6 +458,17 @@ pub(crate) mod wrap {
                 .committed_batches_of_path(source_type, path, below, limit)
                 .await
         }
+        async fn superseded_batches_of_path(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            below: Option<(&str, &str)>,
+            limit: u32,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0
+                .superseded_batches_of_path(source_type, path, below, limit)
+                .await
+        }
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_incomplete_batches().await
         }
