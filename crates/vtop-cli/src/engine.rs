@@ -9285,6 +9285,9 @@ pub struct RecoverySummary {
 mod tests {
     use super::*;
     use crate::testkit::file_config;
+
+    mod old_seed;
+
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
     use vtop_core::config::StreamsConfig;
