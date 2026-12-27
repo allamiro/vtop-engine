@@ -402,12 +402,47 @@ pub(crate) fn born(file: &std::fs::File) -> Option<DateTime<Utc>> {
     birth_time(file)
 }
 
+/// When the open `file` was made, for the marker of a read: `md` is its
+/// metadata, asked for just before. That was the request that can wait for a
+/// server, so this one answers from what the kernel has and does not block.
+pub(crate) fn born_beside(file: &tokio::fs::File, md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
+    #[cfg(test)]
+    if NO_BIRTH_TIME.get() {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    let born = {
+        let _ = md;
+        statx_birth_time(file, rustix::fs::AtFlags::STATX_DONT_SYNC)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let born = {
+        let _ = file;
+        md.created().ok().and_then(in_utc)
+    };
+    born.filter(is_a_birth)
+}
+
+/// Some filesystems give the time 0 in place of saying that they have none.
+fn is_a_birth(at: &DateTime<Utc>) -> bool {
+    at.timestamp() > 0
+}
+
 /// Not `Metadata::created`: the standard library asks the kernel only when it
 /// is built for glibc, and there are releases built for musl.
 #[cfg(target_os = "linux")]
 fn birth_time(file: &std::fs::File) -> Option<DateTime<Utc>> {
+    statx_birth_time(file, rustix::fs::AtFlags::empty())
+}
+
+#[cfg(target_os = "linux")]
+fn statx_birth_time(
+    file: impl std::os::fd::AsFd,
+    how: rustix::fs::AtFlags,
+) -> Option<DateTime<Utc>> {
     use rustix::fs::{AtFlags, StatxFlags};
-    let stat = rustix::fs::statx(file, c"", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?;
+    let how = how | AtFlags::EMPTY_PATH;
+    let stat = rustix::fs::statx(file, c"", how, StatxFlags::BTIME).ok()?;
     if !StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::BTIME) {
         return None;
     }
@@ -918,6 +953,22 @@ mod tests {
             UNIX_EPOCH.checked_sub(absurd),
         ] {
             assert_eq!(in_utc(at.expect("the platform holds it")), None);
+        }
+    }
+
+    /// The marker of a read says when the file was made, and nothing where that is
+    /// the time 0: every file of such a filesystem would be as old as any other.
+    #[tokio::test]
+    async fn a_read_says_when_the_file_was_made_unless_it_is_the_time_0() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let opened = tokio::fs::File::open(file.path()).await.unwrap();
+        let md = opened.metadata().await.unwrap();
+        let made = md.created().ok().and_then(in_utc);
+        assert!(made.is_some(), "the control");
+        assert_eq!(born_beside(&opened, &md), made);
+        for (second, is_one) in [(-1, false), (0, false), (1, true)] {
+            let at = DateTime::from_timestamp(second, 5).unwrap();
+            assert_eq!(is_a_birth(&at), is_one, "{second}");
         }
     }
 

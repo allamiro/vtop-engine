@@ -5,7 +5,8 @@
 //! Kafka has no such range: a hand-back asks the broker nothing.
 
 use super::*;
-use crate::engine::owed::{has_other_bytes, reach, OwedRanges, Settled};
+use crate::coverage::HoleReason;
+use crate::engine::owed::{has_other_bytes, reach, OwedRanges, Proof, Settled};
 use vtop_adapters::lost_range::Reached;
 use vtop_core::types::PrefixDigest;
 
@@ -81,7 +82,46 @@ fn seen_and_digests(row: &BatchRecord) -> [(Option<String>, Option<PrefixDigest>
     })
 }
 
+/// The change of the ledger that gives `row` the end marker `end`. Where the file
+/// resumes is stored in it too, and stays.
+fn with_end(row: &BatchRecord, end: &ProgressMarker) -> String {
+    let mut stored = serde_json::to_value(end).unwrap();
+    if let Some(resume) = &row.resume {
+        stored["resume"] = serde_json::to_value(resume).unwrap();
+    }
+    format!(
+        "UPDATE batches SET progress_end_json = '{}' WHERE batch_id = '{}';",
+        stored.to_string().replace('\'', "''"),
+        row.batch_id.replace('\'', "''")
+    )
+}
+
+/// The change that takes what is known of its object from `row`.
+fn without_object(row: &BatchRecord) -> String {
+    let id = row.batch_id.replace('\'', "''");
+    format!("UPDATE batches SET object_sha256 = NULL WHERE batch_id = '{id}';")
+}
+
 impl Rig {
+    /// The rows that are not committed record no more of what they read than
+    /// those of an old release: two pages, and no object.
+    async fn only_pages_in_open_rows(&self) {
+        let ledger = self.cfg.resolve_state_store().unwrap();
+        let mut sql = String::new();
+        for row in open_rows(ledger.expose_secret()).await {
+            let end = row.progress_end.clone().with_prefix_digest(None);
+            let end = serde_json::to_string(&end.with_born(None)).unwrap();
+            sql += &format!(
+                "UPDATE batches SET progress_end_json = '{}', object_sha256 = NULL \
+                 WHERE batch_id = '{}';",
+                end.replace('\'', "''"),
+                row.batch_id.replace('\'', "''")
+            );
+        }
+        assert!(!sql.is_empty(), "no row to change");
+        change_ledger(&self.cfg, sql).await;
+    }
+
     /// Every row that is not committed becomes one of a read that saw the ctime
     /// `seen`, and loses the digest of the bytes unless it `has_digest`. No
     /// engine runs. The rows are those of the ledger that the next one opens,
@@ -112,18 +152,7 @@ impl Rig {
                 row.batch_id.replace('\'', "''")
             );
         }
-        // `execute_raw` takes literals; a test process is short.
-        let sql: &'static str = Box::leak(sql.into_boxed_str());
-        if ledger.is_postgres() {
-            #[cfg(feature = "postgres")]
-            {
-                let on = vtop_state::PgStateStore::connect(url).await.unwrap();
-                on.execute_raw(sql).await.unwrap();
-            }
-        } else {
-            let on = vtop_state::SqliteStateStore::connect(url).await.unwrap();
-            on.execute_raw(sql).await.unwrap();
-        }
+        change_ledger(&self.cfg, sql).await;
         let after = open_rows(url).await;
         let arrived: Vec<_> = after.iter().map(seen_and_digests).collect();
         let wanted: Vec<_> = before
@@ -368,6 +397,60 @@ async fn a_range_left_behind_without_a_decision_is_named_at_the_end() {
         rig.start().await;
         rig.settle().await;
         rig.assert_once(&format!("{source:?}")).await;
+    }
+}
+
+/// Each row says in its end when its file was made: of a read at the path, of one
+/// of a range left behind, and of one of a file that was renamed. The object does
+/// not say it.
+#[tokio::test]
+async fn every_row_says_when_its_file_was_made() {
+    use std::os::unix::fs::MetadataExt;
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in FILES {
+        // No "born" in the name: it is in the manifests, which are searched for it.
+        let mut rig = rig(source, "owed-made", 2).await;
+        rig.leave_behind(APP, "failed", 2, "above", true).await;
+        rig.restart().await;
+        rig.pass(true).await.unwrap();
+        rig.write(APP, "last", 2).await;
+        let renamed = format!("{APP}.1");
+        rotate(&rig.path(APP));
+        // In another tick of the file system's clock.
+        std::thread::sleep(Duration::from_millis(20));
+        rig.write(APP, "new", 2).await;
+        rig.settle().await;
+
+        let made: HashMap<u64, String> = [APP, &renamed]
+            .map(|name| {
+                let file = std::fs::metadata(rig.path(name)).unwrap();
+                let born = file.created().expect("a birth time");
+                (file.ino(), chrono::DateTime::<Utc>::from(born).to_rfc3339())
+            })
+            .into();
+        assert_eq!(made.len(), 2, "{source:?}: the control");
+        let mut read = BTreeSet::new();
+        for row in rig.rows().await {
+            let (ProgressMarker::File { inode, .. } | ProgressMarker::SyslogSpool { inode, .. }) =
+                &row.progress_end
+            else {
+                panic!("a file's or a spool's: {row:?}");
+            };
+            let inode = inode.expect("an inode");
+            let born = made.get(&inode).map(String::as_str);
+            assert!(born.is_some(), "{source:?}: {row:?}");
+            assert_eq!(row.progress_end.born(), born, "{source:?}: {row:?}");
+            assert_eq!(row.progress_start.born(), None, "{source:?}: {row:?}");
+            read.insert(inode);
+        }
+        assert_eq!(read.len(), 2, "{source:?}: both were read");
+        for uri in rig.store.inner.object_uris() {
+            let body = rig.store.get_object(&uri).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(!text.contains("born"), "{uri}: {text}");
+        }
     }
 }
 
@@ -1273,6 +1356,101 @@ async fn a_range_whose_re_read_fails_is_archived_without_a_restart() {
     }
 }
 
+/// The first range of a file fails twice, and the file is renamed before the second
+/// failure. The path has a new file, whose first byte is read next, and the re-read
+/// of the old one stops: that range is owed, and is archived without a restart.
+#[tokio::test]
+async fn the_first_range_of_a_renamed_file_is_owed_when_its_re_read_stops() {
+    for source in [Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = rig(source, "owed-first-range", 100).await;
+        rig.write(APP, "failed", 2).await;
+        rig.fail_batches(1, None).await;
+        let path = rig.path(APP);
+        rig.fail_batches(1, Some(Box::new(move || rotate(&path))))
+            .await;
+        rig.write(APP, "new", 2).await;
+        rig.files()
+            .unwrap()
+            .fail_rereads(usize::MAX, Duration::ZERO);
+        for _ in 0..4 {
+            let _ = rig.pass(true).await;
+            assert_eq!(rig.engine().ranges_owed(&SourceType::File), 1, "{at}");
+            assert_eq!(rig.refused(), 0, "{at}");
+        }
+        rig.files().unwrap().fail_rereads(0, Duration::ZERO);
+        rig.settle().await;
+        assert_eq!(rig.engine().ranges_owed(&SourceType::File), 0, "{at}");
+        assert_eq!(rig.refused(), 0, "{at}");
+        rig.assert_once(&at).await;
+        // Its rows can stay open while the renamed file is there: a start leaves
+        // them to a read of what is above the range in it.
+        let rows = rig.rows().await.len();
+        for start in 1..=2 {
+            rig.restart().await;
+            rig.settle().await;
+            assert_eq!(rig.rows().await.len(), rows, "{at}: start {start} read");
+            assert_eq!(rig.refused(), 0, "{at}: start {start}");
+        }
+    }
+}
+
+/// A range was read again and archived, and only the pages in its row say so. Then
+/// the re-read of a later range of the file stops for good. The file proves the
+/// first one if it is found. If not, the range is named: it is not known to be
+/// archived. While the source goes on trying, it is not called missing.
+#[tokio::test]
+async fn a_range_archived_by_its_pages_is_looked_at_when_a_re_read_stops() {
+    const NO_PROOF: &str = "is taken as archived, without proof";
+    const AFTER_ALL: &str = "a failed range is archived after all";
+    for source in [Source::File, Source::WholeFile] {
+        for file in ["found", "removed", "tried"] {
+            let at = format!("{source:?}, {file}");
+            let mut rig = rig(source, &format!("owed-by-pages-{file}"), 100).await;
+            // The rig's own log begins at WARN.
+            let (logs, _capturing) = CapturedLogs::start_at(tracing::Level::INFO);
+            let said = |phrase: &str| {
+                let lines = logs.lines();
+                lines.iter().filter(|line| line.contains(phrase)).count()
+            };
+            // Over a page, so that no page has all of it.
+            rig.write_lines(APP, "first", 2, 5_000).await;
+            rig.fail_batches(1, None).await;
+            rig.settle().await;
+            rig.only_pages_in_open_rows().await;
+            let first = rig.row_of(0, BatchState::ReplayRequired).await;
+            let proof = rig.engine().settled(&first).await.unwrap();
+            let by_pages = matches!(proof, Settled::Yes(Proof::Pages(_)));
+            assert!(by_pages, "{at}: the control: {proof:?}");
+            rig.write(APP, "second", 2).await;
+            let path = rig.path(APP);
+            rig.fail_batches(1, Some(Box::new(move || rotate(&path))))
+                .await;
+            let hold_for = Duration::from_secs(if file == "tried" { 3_600 } else { 0 });
+            if file == "removed" {
+                std::fs::remove_file(rig.path("app.log.1")).unwrap();
+            }
+            rig.write(APP, "new", 2).await;
+            if file != "found" {
+                rig.engine().owed.report_after = Duration::ZERO;
+            }
+            rig.files().unwrap().fail_rereads(usize::MAX, hold_for);
+            for _ in 0..4 {
+                let _ = rig.pass(true).await;
+            }
+            // Only the second range is counted, and none that is still tried.
+            assert_eq!(rig.refused(), u64::from(file != "found"), "{at}");
+            assert_eq!(said(AFTER_ALL) > 0, file == "found", "{at}");
+            assert_eq!(said(NO_PROOF), usize::from(file == "removed"), "{at}");
+            if file == "found" {
+                rig.files().unwrap().fail_rereads(0, hold_for);
+                rig.settle().await;
+                rig.assert_once(&at).await;
+            }
+        }
+    }
+}
+
 /// Two versions of a file that end in the same page: the second one does not
 /// stand for the first, whose range stays named and counted.
 #[tokio::test]
@@ -1347,8 +1525,58 @@ async fn a_row_of_other_bytes_between_the_same_pages_does_not_stand_for_the_rang
             let heads = ends.map(|end| end.content_fingerprint().expect("a page"));
             assert_eq!(heads[0], heads[1], "{case}: the control");
             let settled = rig.engine().settled(&failed).await.unwrap();
-            assert_eq!(matches!(settled, Settled::Yes), !has_others, "{case}");
+            let is_shown = matches!(settled, Settled::Yes(Proof::Shown));
+            assert_eq!(is_shown, !has_others, "{case}: {settled:?}");
+            assert!(
+                is_shown || matches!(settled, Settled::No),
+                "{case}: {settled:?}"
+            );
         }
+    }
+}
+
+/// The range was read again in two parts. The second one ends where the range does,
+/// but its row has no digest. The first one has, and by the whole blocks below its
+/// end it can be of `others`: then the pages of the two show nothing.
+#[tokio::test]
+async fn a_part_of_other_bytes_by_its_blocks_does_not_stand_for_the_range() {
+    let mut rig = rig(Source::File, "owed-other-blocks", 7).await;
+    rig.write_lines(APP, "first", 8, 10_000).await;
+    rig.settle().await;
+    let parts = [
+        rig.row_of(0, BatchState::SourceCommitted).await,
+        rig.row_of(70_000, BatchState::SourceCommitted).await,
+    ];
+    let [part, last] = &parts;
+    assert_eq!(end_position(&part.progress_end), 70_000, "the control");
+    assert!(part.progress_end.prefix_digest().is_some(), "the control");
+    // The batch that failed before them, with all of the range.
+    let mut failed = last.clone();
+    failed.batch_id = "failed".into();
+    failed.created_at = "2000-01-01T00:00:00+00:00".into();
+    failed.state = BatchState::ReplayRequired;
+    failed.progress_start = part.progress_start.clone();
+    assert!(last.progress_end.prefix_digest().is_some(), "the control");
+    let without_digest = last.progress_end.clone().with_prefix_digest(None);
+    let sql = with_end(part, &part.progress_end.clone().with_born(None))
+        + &with_end(last, &without_digest.with_born(None));
+    change_ledger(&rig.cfg, sql).await;
+    // The engine has read that range, and would know another digest of it.
+    rig.engine().owed = OwedRanges::default();
+    for others in [false, true] {
+        let mut failed = failed.clone();
+        failed.object_sha256 = None;
+        failed.progress_end = failed.progress_end.with_born(None);
+        if others {
+            let mut chain = vtop_core::checksum::PrefixChain::new();
+            chain.update(&[b'z'; 80_000]);
+            let digest = Some(chain.digest());
+            failed.progress_end = failed.progress_end.with_prefix_digest(digest);
+        }
+        let settled = rig.engine().settled(&failed).await.unwrap();
+        let by_pages = matches!(settled, Settled::Yes(Proof::Pages(_)));
+        assert_eq!(by_pages, !others, "others: {others}: {settled:?}");
+        assert!(by_pages || matches!(settled, Settled::No), "{settled:?}");
     }
 }
 
@@ -1468,8 +1696,7 @@ async fn a_range_that_failed_with_two_contents_is_owed_for_each() {
 }
 
 /// The same, when a pass gets only to the last of the two and archives it. The
-/// other one is named by a later pass, and by the next start again, also when what
-/// was archived has no digest to compare it with.
+/// other one is named by a later pass, and by the next start again.
 #[tokio::test]
 async fn a_range_of_another_content_is_named_by_a_later_pass() {
     if no_mode_stops_us() {
@@ -1809,17 +2036,19 @@ async fn the_row_that_shows_that_a_range_was_rewritten_stays_open() {
 /// range was, in another object. `[20, 40)` and `[40, 15040)` fail, and the file is
 /// written again in place with the same pages. `[40, 15040)` is read and verified
 /// behind `[20, 40)`, which fails once more, so it is held; it has a digest. The
-/// re-read from byte 20 on has none, and commits both. The row that was held stays
-/// open then, FAILED. The next starts name the range of the first content and read
-/// nothing again. Also when the engine was `killed` before it could write that.
+/// re-read from byte 20 on commits both. If it has no digest, the row that was held
+/// stays open then, FAILED. If the source `kept` that of what is below, the new row
+/// shows the other content itself, and the held one is closed. The next starts name
+/// the range of the first content and read nothing again. Also when the engine was
+/// `killed` before it could write that.
 /// In whole-file mode the two are read again as one range, up to the end of the
 /// file, so none is held above the other.
 #[tokio::test]
 async fn the_row_of_a_held_batch_that_shows_another_content_stays_open() {
     const RANGE: &str = "b40-15040";
     let starts_at = |row: &BatchRecord| start_position(&row.progress_start);
-    for killed in [false, true] {
-        let at = format!("killed: {killed}");
+    for (killed, kept) in [(false, false), (true, false), (false, true), (true, true)] {
+        let at = format!("killed: {killed}, digests kept: {kept}");
         let mut rig = rig(Source::File, "owed-held-shows", 1).await;
         rig.write(APP, "archived", 1).await;
         rig.settle().await;
@@ -1866,6 +2095,9 @@ async fn the_row_of_a_held_batch_that_shows_another_content_stays_open() {
             digest.expect("a digest").clone()
         });
         assert_ne!(digests[0], digests[1], "{at}: the control");
+        if !kept {
+            rig.files().unwrap().forget_digests();
+        }
         below.add_permits(1_000);
         for _ in 0..500 {
             if rig.engine().unsettled.iter().any(|row| row.held_back) {
@@ -1898,7 +2130,8 @@ async fn the_row_of_a_held_batch_that_shows_another_content_stays_open() {
         assert_eq!(copy.object_sha256, held.object_sha256, "{at}: the control");
         assert_ne!(copy.object_uri, held.object_uri, "{at}: the control");
         let digest = copy.progress_end.prefix_digest();
-        assert_eq!(digest, None, "{at}: the control");
+        let wanted = kept.then_some(&digests[1]);
+        assert_eq!(digest, wanted, "{at}: the control");
         let stored = |rig: &Rig| rig.store.data_objects().into_iter().collect();
         let (rows, objects): (_, BTreeSet<String>) = (rig.rows().await.len(), stored(&rig));
         for start in 1..=3 {
@@ -1914,10 +2147,20 @@ async fn the_row_of_a_held_batch_that_shows_another_content_stays_open() {
             assert_eq!(rig.rows().await.len(), rows, "{at}: read again");
             assert_eq!(stored(&rig), objects, "{at}: uploaded again");
         }
-        let row = rig.row_of(40, BatchState::Failed).await;
-        assert_eq!(row.batch_id, held.batch_id, "{at}: the held one is kept");
-        assert_eq!(rig.failed_rows().await, 2, "{at}: open rows");
-        assert_eq!(times(&rig, "is retired as SUPERSEDED"), 0, "{at}");
+        let rows = rig.rows().await;
+        let row = rows.iter().find(|row| row.batch_id == held.batch_id);
+        let state = if kept {
+            BatchState::Superseded
+        } else {
+            BatchState::Failed
+        };
+        assert_eq!(row.map(|row| row.state), Some(state), "{at}: the held one");
+        assert_eq!(rig.failed_rows().await, 2 - usize::from(kept), "{at}");
+        let retired = times(&rig, "is retired as SUPERSEDED");
+        assert_eq!(retired, usize::from(kept), "{at}");
+        if kept {
+            continue;
+        }
         // A start counts no older copy for the held row, and one with a digest
         // shows the rewrite itself: that row is closed as before.
         let mut older = copy.clone();
@@ -2010,7 +2253,9 @@ async fn a_stop_names_a_range_without_a_row_whose_file_was_written_again() {
 
 /// The file was put back to its first content after the second attempt. That
 /// attempt decides, so both ranges are named, though the first is in the file
-/// and is archived with it. The start that finds it archived closes its row.
+/// and is archived with it. The start that finds it archived closes its row. The
+/// audit names only the other one. The store was away for both attempts, so their
+/// rows name no object, and only the digest of the bytes tells.
 #[tokio::test]
 async fn a_range_whose_file_was_put_back_is_named_and_closed_later() {
     if no_mode_stops_us() {
@@ -2022,6 +2267,10 @@ async fn a_range_whose_file_was_put_back_is_named_and_closed_later() {
             let of_group = rig.written.iter().find(|(g, _)| *g == group);
             format!("{}\n", of_group.expect("written").1)
         });
+        let failed = rig.rows().await;
+        let objects = failed.iter().map(|row| row.object_sha256.as_ref());
+        let objects = objects.collect::<Vec<_>>();
+        assert_eq!(objects, [None, None], "{source:?}: the control");
         rig.stop();
         let_in(&rig.path(APP));
         write_again(&rig.path(APP), lines.concat().as_bytes());
@@ -2036,6 +2285,8 @@ async fn a_range_whose_file_was_put_back_is_named_and_closed_later() {
             let superseded = rows.iter().filter(|r| r.state == BatchState::Superseded);
             assert_eq!(superseded.count(), closed, "{at}");
             assert_eq!(rows.len(), 3, "{at}: archived twice");
+            let hole = (0, 15_000, Some(HoleReason::WrittenAgain));
+            assert_eq!(audited(&rig).await, (vec![hole], vec![]), "{at}");
             rig.stop();
         }
     }
@@ -2051,9 +2302,11 @@ async fn a_change_below_a_range_says_that_bytes_of_it_may_be_missing() {
     }
     let mut rig = rig(Source::File, "owed-change-below", 1).await;
     rig.hold_no_file();
-    // A batch of its own for each line, and both fail once the file is closed.
-    let gate = rig.fail_next();
-    rig.store.refuse_once("");
+    // A batch of its own for each line, and both fail once the file is closed. The
+    // object of the second one is stored by then, so its row has the digest of it.
+    rig.store.refuse_once("-b0-");
+    rig.store.fail_reads("-b10000-", 1);
+    let gate = rig.store.gate("");
     for group in ["first", "second"] {
         rig.write_lines(APP, group, 1, 10_000).await;
         rig.pass_unforced().await;
@@ -2078,6 +2331,225 @@ async fn a_change_below_a_range_says_that_bytes_of_it_may_be_missing() {
     assert_eq!(rig.refused(), counted + 2);
     assert_eq!(times(&rig, MAY_BE_MISSING), 2);
     assert_eq!(times(&rig, "is not archived"), 0, "said as a fact");
+    // Not from the file any more, but by its object, which the later row has too:
+    // the next start closes the row of the second range, and the audit agrees.
+    let counted = rig.refused();
+    rig.restart().await;
+    rig.settle().await;
+    assert_eq!(rig.refused(), counted + 1, "only the first is named");
+    let closed = rig.row_of(10_000, BatchState::Superseded).await;
+    let again = rig.row_of(10_000, BatchState::SourceCommitted).await;
+    assert_eq!(closed.object_sha256, again.object_sha256, "the control");
+    let digests = [&closed, &again].map(|row| row.progress_end.prefix_digest());
+    assert_ne!(digests[0], digests[1], "the control");
+    let hole = (0, 10_000, Some(HoleReason::WrittenAgain));
+    assert_eq!(audited(&rig).await, (vec![hole], vec![]));
+}
+
+/// A range with what the audit says of it.
+type Listed = (u64, u64, Option<HoleReason>);
+
+/// The ranges that the audit lists: those that failed and are archived nowhere,
+/// and the undecided ones.
+async fn audited(rig: &Rig) -> (Vec<Listed>, Vec<Listed>) {
+    let units = crate::coverage::audit(rig.rows().await);
+    let of = |holes: &dyn Fn(&crate::coverage::UnitReport) -> Vec<Listed>| {
+        units.iter().flat_map(holes).collect::<Vec<_>>()
+    };
+    let ranges = |holes: &[crate::coverage::Hole]| {
+        let ranges = holes.iter().map(|hole| (hole.start, hole.end, hole.reason));
+        ranges.collect::<Vec<_>>()
+    };
+    (
+        of(&|unit| ranges(&unit.failed_holes)),
+        of(&|unit| ranges(&unit.undecided)),
+    )
+}
+
+/// A file was written again, and what is archived of the range since has neither
+/// a digest nor a time at which its file was made: only its pages are those of the
+/// first content. While a row shows that a later read `found` other bytes, the
+/// range of the first content is not archived: its row stays open, each start names
+/// it, and the audit calls it a hole. Without that the pages are all there is, and
+/// the range is closed as one that is not proven.
+#[tokio::test]
+async fn a_range_that_was_written_again_is_not_archived_by_its_pages() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        for found in [true, false] {
+            let at = format!("{source:?}, other bytes were found: {found}");
+            let lines = if source == Source::WholeFile { 1 } else { 3 };
+            let mut rig = two_contents(source, "owed-again-by-pages", lines, false).await;
+            rig.engine().owed.put_off();
+            let_in(&rig.path(APP));
+            rig.write(APP, "above", 3).await;
+            rig.passes_until("the lines above are archived", |rows| {
+                rows.iter().any(|r| r.state == BatchState::SourceCommitted)
+            })
+            .await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, ["failed"], "{at}: the control");
+            let rows = rows_in_order(&rig).await;
+            let (first, second) = (&rows[0], &rows[1]);
+            rig.stop();
+            let mut sql = String::new();
+            for row in &rows {
+                let mut end = row.progress_end.clone().with_born(None);
+                if !found && row.batch_id == second.batch_id {
+                    end = end.with_prefix_digest(None);
+                }
+                sql += &with_end(row, &end);
+                if row.state != BatchState::SourceCommitted {
+                    sql += &without_object(row);
+                }
+            }
+            change_ledger(&rig.cfg, sql).await;
+
+            let (logs, _capturing) = CapturedLogs::start_at(tracing::Level::INFO);
+            let said = |phrase: &str| {
+                let lines = logs.lines();
+                lines.iter().filter(|line| line.contains(phrase)).count()
+            };
+            for start in 1..=2 {
+                let at = format!("{at}, start {start}");
+                let counted = rig.refused();
+                rig.start().await;
+                rig.settle().await;
+                assert_eq!(rig.refused(), counted + u64::from(found), "{at}");
+                assert_eq!(rig.lines_lost().await, ["failed"], "{at}");
+                assert_eq!(rig.rows().await.len(), rows.len(), "{at}: read again");
+                let open = usize::from(found) * 2;
+                assert_eq!(rig.failed_rows().await, open, "{at}: open rows");
+                let now = rig.rows().await;
+                for before in [first, second] {
+                    let row = now.iter().find(|row| row.batch_id == before.batch_id);
+                    let error = &row.expect("the row").error_message;
+                    let unchanged = *error == before.error_message;
+                    assert_eq!(unchanged, found, "{at}: {error:?}");
+                }
+                let (holes, undecided) = if found {
+                    (vec![(0, 15_000, Some(HoleReason::WrittenAgain))], vec![])
+                } else {
+                    (vec![], vec![(0, 15_000, None)])
+                };
+                assert_eq!(audited(&rig).await, (holes, undecided), "{at}");
+                rig.stop();
+            }
+            let closed = said("is taken as archived, without proof: batch");
+            assert_eq!(closed, if found { 0 } else { 2 }, "{at}");
+            let stays = said("is taken as archived, without proof, and its row stays open");
+            assert_eq!(stays, if found { 2 } else { 0 }, "{at}");
+        }
+    }
+}
+
+/// The bytes between the two pages of a range are not those that are archived, and
+/// a start closes the range by its pages, without proof. The file can then be the
+/// only copy of them. `delete_after_commit` does not go by the rows: it compares all
+/// bytes with the digest of the last batch, and leaves a file whose batch has none.
+/// The file has the times that the batch recorded, so nothing else keeps it.
+///
+/// That digest is of the bytes that were read below the end, not of those that were
+/// archived. So the comparison alone would pass a file whose failed bytes are in
+/// the digest of a later row. A range that is handed back to the cursor drops the
+/// digests above its start, so later rows are of the bytes that were read again.
+/// After a start a file with another ctime than the last batch recorded is compared
+/// and never deleted. Without a digest a file is kept, as one that cannot be proven.
+///
+/// Here the digest is of the archived bytes and the file has others, or there is
+/// none. A digest over bytes that were read and not archived is not tested here.
+#[tokio::test]
+async fn a_file_whose_range_was_closed_by_its_pages_is_not_deleted() {
+    const DELETED: &str = "";
+    for source in [Source::File, Source::WholeFile] {
+        // Whether the file holds what is archived, whether the batch has a digest,
+        // and why the file is kept.
+        for (same, digest, kept) in [
+            (true, true, DELETED),
+            (
+                false,
+                true,
+                "its 15000 bytes are not the ones that were archived",
+            ),
+            (
+                false,
+                false,
+                "nothing recorded a digest of the 15000 bytes that were archived",
+            ),
+        ] {
+            let at = format!("{source:?}, the archived bytes: {same}, a digest: {digest}");
+            let mut rig = rig(source, "owed-deleted-by-pages", 100).await;
+            rig.hold_no_file();
+            three_lines(&mut rig).await;
+            let path = rig.path(APP);
+            let first = std::fs::read(&path).unwrap();
+            let second = with_another_middle(&mut rig);
+            let rewrite = Box::new(|| write_again(&path, &second));
+            rig.fail_batches(1, Some(rewrite)).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, ["failed"], "{at}: the control");
+            let rows = rows_in_order(&rig).await;
+            let states: Vec<_> = rows.iter().map(|row| row.state).collect();
+            assert_eq!(states.len(), 2, "{at}: the control: {states:?}");
+            assert_eq!(states[1], BatchState::SourceCommitted, "{at}: the control");
+            rig.stop();
+
+            if !same {
+                write_again(&path, &first);
+            }
+            let file = std::fs::metadata(&path).unwrap();
+            let modified = chrono::DateTime::<Utc>::from(file.modified().unwrap());
+            let changed = {
+                use std::os::unix::fs::MetadataExt;
+                chrono::DateTime::from_timestamp(file.ctime(), file.ctime_nsec() as u32)
+            };
+            let changed = changed.expect("a time").to_rfc3339();
+            let mut sql = String::new();
+            for row in &rows {
+                let is_archived = row.state == BatchState::SourceCommitted;
+                let mut end = row.progress_end.clone().with_born(None);
+                if !is_archived || !digest {
+                    end = end.with_prefix_digest(None);
+                }
+                if let ProgressMarker::File { mtime, ctime, .. } = &mut end {
+                    if is_archived {
+                        *mtime = modified.to_rfc3339();
+                        *ctime = Some(changed.clone());
+                    }
+                }
+                sql += &with_end(row, &end);
+                if !is_archived {
+                    sql += &without_object(row);
+                }
+            }
+            change_ledger(&rig.cfg, sql).await;
+
+            deleting(&mut rig.cfg);
+            let (logs, _capturing) = CapturedLogs::start_at(tracing::Level::INFO);
+            let said = |phrase: &str| logs.lines().iter().any(|line| line.contains(phrase));
+            rig.start().await;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while path.exists() && (kept == DELETED || !said(kept)) {
+                let lines = logs.lines().join("\n");
+                assert!(Instant::now() < deadline, "{at}: {lines}");
+                let _ = Box::pin(rig.engine().run_source(SourceType::File, true)).await;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            rig.settle().await;
+            let by_pages = "is taken as archived, without proof: batch";
+            assert!(said(by_pages), "{at}: the control");
+            assert_eq!(rig.failed_rows().await, 0, "{at}: the control");
+            assert_eq!(rig.rows().await.len(), rows.len(), "{at}: read again");
+            if kept == DELETED {
+                assert!(!path.exists(), "{at}: the control: it is deleted");
+            } else {
+                let now = std::fs::read(&path).expect("the only copy was deleted");
+                assert!(now == first, "{at}: other bytes");
+            }
+        }
+    }
 }
 
 /// Batches of one file end in any order. One that was read before another and
@@ -2099,6 +2571,7 @@ fn a_batch_that_fails_late_is_not_the_last_read() {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         of.with_prefix_digest(Some(chain.digest()))
     };
@@ -2232,6 +2705,88 @@ async fn a_file_that_was_changed_before_its_range_was_read_again_is_kept() {
     }
 }
 
+/// What a read of a gap goes on from is the digest in the rows that end where the
+/// gap begins. At the start of the range that failed those from before it count,
+/// further on those from after it. If they do not agree, or one has no digest, there
+/// is none: with a wrong one `delete_after_commit` could take a file for archived
+/// that is not.
+#[tokio::test]
+async fn the_digest_below_a_gap_is_what_all_rows_there_say() {
+    const START: u64 = 100;
+    const WITHIN: u64 = 140;
+    const BEFORE: &str = "2027-01-01T00:00:00Z";
+    const FAILED: &str = "2027-01-02T00:00:00Z";
+    const AFTER: &str = "2027-01-03T00:00:00Z";
+    let (a, b) = (Some('a'), Some('b'));
+    let cases = [
+        ("one before", START, vec![(BEFORE, a), (AFTER, b)], a),
+        ("two alike", START, vec![(BEFORE, a), (BEFORE, a)], a),
+        (
+            "two that differ",
+            START,
+            vec![(BEFORE, a), (BEFORE, b)],
+            None,
+        ),
+        (
+            "one without",
+            START,
+            vec![(BEFORE, a), (BEFORE, None)],
+            None,
+        ),
+        ("only one after", START, vec![(AFTER, b)], b),
+        ("within", WITHIN, vec![(BEFORE, a), (AFTER, b)], b),
+        ("no row", WITHIN, vec![], None),
+    ];
+    let mut rig = Rig::new(Source::File, "owed-below", &[APP], |cfg| {
+        deleting(cfg);
+        cfg.sources.file.as_mut().unwrap().delete_quiet_seconds = 3_600;
+    })
+    .await;
+    rig.write(APP, "row", 2).await;
+    rig.settle().await;
+    let row = rig.rows().await.remove(0);
+    let digest = |of: char| PrefixDigest {
+        block: vtop_core::checksum::PREFIX_BLOCK,
+        chain: of.to_string().repeat(64),
+        sha256: of.to_string().repeat(64),
+    };
+    for (nth, (case, at, rows, wanted)) in (1_u64..).zip(cases) {
+        let marker = |from: u64, to: u64, of: Option<char>| {
+            let mut marker = row.progress_end.clone().with_prefix_digest(of.map(digest));
+            let ProgressMarker::File {
+                inode,
+                start_byte,
+                end_byte,
+                ..
+            } = &mut marker
+            else {
+                panic!("a file's: {marker:?}");
+            };
+            // A file of its own for each case.
+            (*inode, *start_byte, *end_byte) = (Some(nth), from, to);
+            marker
+        };
+        let mut below = row.clone();
+        (below.state, below.resume) = (BatchState::Batching, None);
+        (below.object_uri, below.object_sha256) = (None, None);
+        below.progress_start = marker(0, 0, None);
+        for (n, (created_at, of)) in rows.into_iter().enumerate() {
+            below.batch_id = format!("below-{nth}-{n}");
+            below.created_at = created_at.to_owned();
+            below.progress_end = marker(0, at, of);
+            let store = &rig.engine().store;
+            store.save_batch_state(&below).await.unwrap();
+        }
+        let mut window = RecordedWindow::from_row(&below);
+        window.start = marker(START, START, None);
+        window.end = marker(START, 200, None);
+        let failed = (FAILED, "failed");
+        let engine = rig.engine();
+        let found = engine.digest_below(&window, at.into(), failed).await;
+        assert_eq!(found.unwrap(), wanted.map(digest), "{case}");
+    }
+}
+
 /// The file of a range that was left behind was made while its clock was ahead
 /// and read after that was set back, so that its times say that it is a new one.
 /// The range is archived all the same, by the bytes that were read. Where the
@@ -2281,8 +2836,15 @@ async fn a_start_that_cannot_open_the_file_leaves_its_rest_to_the_next() {
     if no_mode_stops_us() {
         return;
     }
+    for by_pages in [false, true] {
+        a_start_while_the_file_is_locked(by_pages).await;
+    }
+}
+
+/// If the range is taken for archived `by_pages` alone, the log says that.
+async fn a_start_while_the_file_is_locked(by_pages: bool) {
     let mut rig = rig(Source::File, "owed-rest", 2).await;
-    rig.write(APP, "failed", 2).await;
+    rig.write_lines(APP, "failed", 2, 5_000).await;
     rig.fail_batches(1, None).await;
     rig.write(APP, "rest", 2).await;
     rotate(&rig.path(APP));
@@ -2293,14 +2855,19 @@ async fn a_start_that_cannot_open_the_file_leaves_its_rest_to_the_next() {
     }
     assert_eq!(rig.lines_lost().await, ["rest"]);
     rig.stop();
+    if by_pages {
+        rig.only_pages_in_open_rows().await;
+    }
     let rotated = rig.path("app.log.1");
     lock_out(&rotated);
     rig.write(APP, "new", 2).await;
     rig.start().await;
     rig.settle().await;
     rig.row_of(0, BatchState::ReplayRequired).await;
-    let said = |line: &&String| line.contains("is archived, but its file cannot be opened now");
-    assert_eq!(rig.logs.lines().iter().filter(said).count(), 1);
+    let archived = "is archived, but its file cannot be opened now";
+    let taken = "is taken as archived, without proof, but its file cannot be opened now";
+    let said = [archived, taken].map(|phrase| times(&rig, phrase));
+    assert_eq!(said, [usize::from(!by_pages), usize::from(by_pages)]);
     assert_eq!(rig.refused(), 0);
     rig.stop();
     let_in(&rotated);

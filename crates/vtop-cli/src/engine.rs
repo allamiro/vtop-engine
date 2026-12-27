@@ -50,6 +50,7 @@ use vtop_upload::{ObjectChecksum, UploadBackend};
 use crate::failed_ranges::FailedRanges;
 use crate::failpoints;
 use crate::rebuild::{RecordedWindow, RecordedWindows};
+use crate::same_bytes::closed_without_proof;
 use crate::spans::{self, BatchTrace, Stage};
 use crate::verification_mode::{self, Recheck};
 
@@ -101,6 +102,11 @@ const MAX_PARTITION_SEARCHES: u32 = 5;
 /// at INFO (`file_pass_bounded`) so the next scale run can. A constant for
 /// now, with no config key; the pass also stops at the in-flight byte budget
 /// (review of #1046, S4).
+///
+/// It bounds the digests of these files as well. The file source keeps one, of
+/// 72 bytes, for each read of a file that is not committed yet, 256 at most: at
+/// this many files with as many reads under way each that is 72 MiB, and twice
+/// that with the room a growing list has. A file has one or two in practice.
 const MAX_FILE_SOURCES_PER_PASS: usize = 4_096;
 
 /// How many sources that cannot be read one pass names at WARN; one line more
@@ -7472,7 +7478,13 @@ impl Engine {
                             // a no-op. Left VERIFIED, it was claimed,
                             // downloaded and counted pending at every restart
                             // and never pruned (review of #674). Retiring it
-                            // makes no source commit.
+                            // makes no source commit. Not where it is the row
+                            // that shows that another range was rewritten.
+                            if self.owed.stays_open(&rec, owed::IS_PASSED) {
+                                spans::decide(&row, "shows_another_was_rewritten");
+                                summary.still_pending += 1;
+                                continue;
+                            }
                             self.retire_unsupported(&rec, &mut summary).await;
                             spans::decide(&row, "retired_unsupported_version");
                             continue;
@@ -7583,7 +7595,8 @@ impl Engine {
                     passed.push((rec, row));
                 }
                 _ if self.committed_past(&rec) => {
-                    self.retire_passed(&rec, &row, &mut summary).await;
+                    let why = "its source has committed past it";
+                    self.retire_passed(&rec, why, &row, &mut summary).await;
                 }
                 _ => {
                     // Any other incomplete state has no durable, replayable
@@ -7916,29 +7929,47 @@ impl Engine {
     async fn retire_passed(
         &mut self,
         rec: &BatchRecord,
+        why: &str,
         row: &tracing::Span,
         summary: &mut RecoverySummary,
     ) {
-        if self.owed.stays_open(rec) {
+        if self.retire(rec, None, row, summary).await {
+            tracing::info!(
+                batch_id = %rec.batch_id,
+                state = %rec.state,
+                "recovered: SUPERSEDED ({why}; nothing to re-read)"
+            );
+        }
+    }
+
+    /// Recovery: write `rec` as SUPERSEDED, and count it. Whether the ledger took
+    /// it: not where the row stays open ([`owed::OwedRanges::stays_open`]). The committed
+    /// batch `not_proven_by` is named in the row if nothing proves that it has the
+    /// range.
+    async fn retire(
+        &mut self,
+        rec: &BatchRecord,
+        not_proven_by: Option<&str>,
+        row: &tracing::Span,
+        summary: &mut RecoverySummary,
+    ) -> bool {
+        let why = owed::is_archived(not_proven_by.is_none());
+        if self.owed.stays_open(rec, why) {
             spans::decide(row, "shows_another_was_rewritten");
             summary.still_pending += 1;
-            return;
+            return false;
         }
-        match self.retire_superseded(rec).await {
+        let error = rec.error_message.as_deref().unwrap_or("no error recorded");
+        let patch = BatchPatch {
+            error_message: not_proven_by.map(|by| closed_without_proof(error, by)),
+            ..BatchPatch::default()
+        };
+        match self.write_superseded(rec, &patch).await {
             Ok(()) => {
                 spans::decide(row, "superseded");
                 summary.superseded += 1;
                 count_superseded(rec);
-                let why = if owed::is_judged(&rec.source_type) {
-                    "later batches hold its range"
-                } else {
-                    "its source has committed past it"
-                };
-                tracing::info!(
-                    batch_id = %rec.batch_id,
-                    state = %rec.state,
-                    "recovered: SUPERSEDED ({why}; nothing to re-read)"
-                );
+                true
             }
             Err(e) => {
                 let again = if self.closes_when_archived(rec) {
@@ -7954,6 +7985,7 @@ impl Engine {
                 );
                 spans::decide_error(row, "superseded_write_failed");
                 summary.still_pending += 1;
+                false
             }
         }
     }
@@ -8194,6 +8226,14 @@ impl Engine {
     /// handed-back range, so a row a crashed engine left in flight is
     /// recorded as FAILED first. Neither write moves any source progress.
     async fn retire_superseded(&self, rec: &BatchRecord) -> Result<(), VtopError> {
+        self.write_superseded(rec, &BatchPatch::default()).await
+    }
+
+    async fn write_superseded(
+        &self,
+        rec: &BatchRecord,
+        patch: &BatchPatch,
+    ) -> Result<(), VtopError> {
         if !matches!(rec.state, BatchState::Failed | BatchState::ReplayRequired) {
             self.store
                 .mark_failed(
@@ -8203,11 +8243,7 @@ impl Engine {
                 .await?;
         }
         self.store
-            .update_batch_state(
-                &rec.batch_id,
-                BatchState::Superseded,
-                &BatchPatch::default(),
-            )
+            .update_batch_state(&rec.batch_id, BatchState::Superseded, patch)
             .await
     }
 
@@ -10875,6 +10911,7 @@ mod tests {
                 received_time_end: hi.map(str::to_owned),
                 file_size: Some(300),
                 content_fingerprint: None,
+                born: None,
             }
         };
         let read = |start: u64, end: u64, lo: Option<&str>, hi: Option<&str>| ReadResult {
@@ -11110,6 +11147,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         assert_eq!(buffer_key(&file, &fm).1, "/a.log");
     }
@@ -11338,6 +11376,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let read = ReadResult {
             records: vec![b"one".to_vec()],
@@ -11404,6 +11443,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             ReadResult {
                 records: vec![line.to_vec()],
@@ -13467,6 +13507,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         for round in 0..200u64 {
             let task = tokio::spawn(async move {
@@ -14518,6 +14559,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let row = |id: &str, state: BatchState, object: &str, digest: &str| {
             let mut r = vtop_state::test_battery::sample_record(id);
@@ -14926,6 +14968,29 @@ mod tests {
         })
     }
 
+    /// Runs `sql` on the ledger of `cfg`.
+    async fn change_ledger(cfg: &VtopConfig, sql: String) {
+        let ledger = cfg.resolve_state_store().unwrap();
+        let url = ledger.expose_secret();
+        // `execute_raw` takes literals; a test process is short.
+        let literal = |sql: String| -> &'static str { Box::leak(sql.into_boxed_str()) };
+        if ledger.is_postgres() {
+            #[cfg(feature = "postgres")]
+            {
+                // Its trigger refuses every change of a committed row.
+                let sql = format!(
+                    "ALTER TABLE batches DISABLE TRIGGER USER; {sql}; \
+                     ALTER TABLE batches ENABLE TRIGGER USER"
+                );
+                let on = vtop_state::PgStateStore::connect(url).await.unwrap();
+                on.execute_raw(literal(sql)).await.unwrap();
+            }
+        } else {
+            let on = vtop_state::SqliteStateStore::connect(url).await.unwrap();
+            on.execute_raw(literal(sql)).await.unwrap();
+        }
+    }
+
     /// Lines of `app.log` are read as they are written, two to a batch, and
     /// that is copied to `app.log.1` and truncated. A digest in a committed row
     /// says that the bytes below its end were read, not that they were archived.
@@ -14943,9 +15008,12 @@ mod tests {
         /// [0, 40) failed, but was archived before the stop. Its failed row is
         /// still in the ledger.
         AfterTheReRead,
-        /// The same with [40, 80): a file read again from another byte than 0
-        /// has no digest to prove a copy by.
+        /// The same with [40, 80). What was read again has a digest too, also
+        /// from another byte than 0, and with `delete_after_commit` off.
         AfterAReReadFromAbove,
+        /// The same in a ledger of a release before v0.13.0, which recorded no
+        /// digest of what was read again from there: nothing proves the copy.
+        AfterAReReadWithoutADigest,
         /// Before `app.log` was truncated and began anew it held other lines,
         /// of which [0, 40) was archived. Of the new ones, [0, 40) failed, and
         /// is only in the copy.
@@ -14994,8 +15062,8 @@ mod tests {
         fn resumes_at(self) -> i128 {
             use Copied::*;
             match self {
-                Healthy | AfterTheReRead => 100,
-                AfterAReReadFromAbove | OverOtherLines | OverTheSameLines => 0,
+                Healthy | AfterTheReRead | AfterAReReadFromAbove => 100,
+                AfterAReReadWithoutADigest | OverOtherLines | OverTheSameLines => 0,
                 _ => 40,
             }
         }
@@ -15016,7 +15084,11 @@ mod tests {
         fn hole(self) -> Vec<(u64, u64)> {
             use Copied::*;
             match self {
-                Healthy | AfterTheReRead | AfterAReReadFromAbove | OverTheSameLines => vec![],
+                Healthy
+                | AfterTheReRead
+                | AfterAReReadFromAbove
+                | AfterAReReadWithoutADigest
+                | OverTheSameLines => vec![],
                 OverOtherLines => vec![(0, 40)],
                 _ => vec![(40, 80)],
             }
@@ -15262,6 +15334,29 @@ mod tests {
                 .filter(|row| row.state == BatchState::Superseded);
             assert_eq!((retired.count(), rows.len()), (1, 3), "{case}: {rows:?}");
         }
+        if copied == Copied::AfterAReReadWithoutADigest {
+            let ledger = cfg.resolve_state_store().unwrap();
+            let wait = Duration::from_secs(30);
+            let ledger = connect_state_store_with_deadline(ledger.expose_secret(), wait);
+            let mut again = ledger.await.unwrap().list_batches().await.unwrap();
+            again.retain(|row| {
+                row.source_name.ends_with("app.log")
+                    && row.state == BatchState::SourceCommitted
+                    && start_position(&row.progress_start) >= 40
+            });
+            assert!(!again.is_empty(), "{case}: no row to change");
+            for row in again {
+                let had = row.progress_end.prefix_digest().is_some();
+                assert!(had, "{case}: {row:?}");
+                let end = row.progress_end.with_prefix_digest(None);
+                let end = serde_json::to_string(&end).unwrap().replace('\'', "''");
+                let id = row.batch_id.replace('\'', "''");
+                let sql = format!(
+                    "UPDATE batches SET progress_end_json = '{end}' WHERE batch_id = '{id}'"
+                );
+                change_ledger(&cfg, sql).await;
+            }
+        }
         if !copied.at_once() {
             copy_and_truncate();
         }
@@ -15311,7 +15406,9 @@ mod tests {
         assert_eq!(stops, failed_again, "{case}: the copy's first batch");
         let not_shown = matches!(
             copied,
-            Copied::AfterTheReRead | Copied::AfterAReReadFromAbove
+            Copied::AfterTheReRead
+                | Copied::AfterAReReadFromAbove
+                | Copied::AfterAReReadWithoutADigest
         );
         let by_the_start = copied.at_once() || whole && not_shown;
         let refused = u64::from(copied.at_once()) + stops + u64::from(by_the_start);
@@ -15332,6 +15429,7 @@ mod tests {
             AndTheCopyFails,
             AfterTheReRead,
             AfterAReReadFromAbove,
+            AfterAReReadWithoutADigest,
             OverOtherLines,
             OverTheSameLines,
             WithoutARow,
@@ -18750,6 +18848,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             row.progress_start = marker(0);
             row.progress_end = marker(7);
@@ -19267,6 +19366,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let inodes = |plan: &RewindPlan| -> Vec<Option<u64>> {
             plan.markers().iter().map(marker_inode).collect()
@@ -19303,6 +19403,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let kafka = |partition: i32, start: i64| ProgressMarker::Kafka {
             topic: "t".into(),
@@ -19366,6 +19467,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, 100));
@@ -19403,6 +19505,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file("/a", 1, 100, 150));
@@ -19464,6 +19567,7 @@ mod tests {
             received_time_end: None,
             file_size: None,
             content_fingerprint: None,
+            born: None,
         };
         // Pending range with an inode, VERIFIED range from a legacy marker.
         let mut plan = RewindPlan::default();
@@ -19502,6 +19606,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let spool = |start: u64, content: Option<ContentFingerprint>| ProgressMarker::SyslogSpool {
             spool_id: "s".into(),
@@ -19513,6 +19618,7 @@ mod tests {
             received_time_end: None,
             file_size: Some(8_192),
             content_fingerprint: content,
+            born: None,
         };
         for marker in [file, spool] {
             let mut plan = RewindPlan::default();
@@ -19557,6 +19663,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, ContentFingerprint::of(&text[..100])));
@@ -19603,6 +19710,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut plan = RewindPlan::default();
         plan.add(&file(0, page(b'A')));
@@ -20299,6 +20407,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let limits = BatchLimits::default();
         let src = DiscoveredSource {
@@ -21487,6 +21596,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
         let mut plan = RewindPlan::default();
         plan.hold(&file(1, 0, page(b'A')));
@@ -21909,8 +22019,23 @@ mod tests {
     /// made for it. Each meeting with a newer manifest is counted.
     #[tokio::test]
     async fn a_newer_release_range_the_file_committed_past_is_superseded() {
+        a_newer_release_range_the_file_committed_past(false).await;
+    }
+
+    /// The same row stays open while it is what shows that the range of an earlier
+    /// failed batch was of other bytes. Once that one is closed it is retired.
+    #[tokio::test]
+    async fn a_newer_release_range_that_shows_a_rewrite_stays_open() {
+        a_newer_release_range_the_file_committed_past(true).await;
+    }
+
+    async fn a_newer_release_range_the_file_committed_past(shows_a_rewrite: bool) {
         use BatchState::*;
-        let tenant = "newer-release-671";
+        let tenant = if shows_a_rewrite {
+            "newer-release-rewrite"
+        } else {
+            "newer-release-671"
+        };
         let unsupported = || -> u64 {
             let mx = telemetry::init().unwrap();
             mx.registry
@@ -21999,6 +22124,30 @@ mod tests {
                 .await
                 .unwrap();
         }
+        if shows_a_rewrite {
+            // The file held other bytes when this one was read.
+            let mut chain = vtop_core::checksum::PrefixChain::new();
+            chain.update(b"line 0\n");
+            let end = a.progress_end.clone();
+            assert!(end.prefix_digest().is_some(), "the control");
+            let earlier = BatchRecord {
+                batch_id: "earlier".into(),
+                state: Batching,
+                created_at: "2020-01-01T00:00:00+00:00".into(),
+                progress_end: end.with_prefix_digest(Some(chain.digest())),
+                object_uri: None,
+                object_sha256: None,
+                manifest_uri: None,
+                manifest_sha256: None,
+                manifest_version_id: None,
+                owner: None,
+                lease_expires_at: None,
+                ..a.clone()
+            };
+            first.store.save_batch_state(&earlier).await.unwrap();
+            let failed = first.store.mark_failed("earlier", "the store was away");
+            failed.await.unwrap();
+        }
         // B: [7, 14), VERIFIED, its commit refused.
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -22021,6 +22170,29 @@ mod tests {
             SourceCommitted,
             "B is held back by a range its file has committed past: {summary:?}"
         );
+        let (mut second, mut summary, mut met) = (second, summary, 1);
+        if shows_a_rewrite {
+            for (id, state) in [("newer-release", Verified), ("earlier", Failed)] {
+                let row = second.store.get_batch(id).await.unwrap().unwrap();
+                let is_open = row.state == state || row.state == ReplayRequired;
+                assert!(is_open, "{id}: {:?}, {summary:?}", row.state);
+            }
+            assert_eq!(summary.superseded, 0, "{summary:?}");
+            let now = Utc::now();
+            let until = (now + chrono::Duration::seconds(LEASE_TTL_SECS)).to_rfc3339();
+            let (name, now) = (&second.config.engine.name, now.to_rfc3339());
+            let claimed = second.store.claim_incomplete_batches(name, &now, &until);
+            claimed.await.unwrap();
+            let patch = BatchPatch::default();
+            let closed = second
+                .store
+                .update_batch_state("earlier", Superseded, &patch);
+            closed.await.unwrap();
+            drop(second);
+            second = engine("work-3").await;
+            summary = second.recover().await.unwrap();
+            met += 1;
+        }
         let newer = second
             .store
             .get_batch("newer-release")
@@ -22031,7 +22203,7 @@ mod tests {
         assert_eq!(summary.superseded, 1, "{summary:?}");
         assert_eq!(summary.still_pending, 0, "{summary:?}");
         assert_eq!(summary.replay_required, 0, "{summary:?}");
-        assert_eq!(unsupported() - before, 1, "the newer manifest is counted");
+        assert_eq!(unsupported() - before, met, "the newer manifest is counted");
     }
 
     /// #639, `Engine::recover`'s stale-VERIFIED path: FAILED is refused.
@@ -22618,6 +22790,7 @@ mod tests {
                     prefix_digest: None,
                     content_fingerprint: None,
                     tail_fingerprint: None,
+                    born: None,
                 },
                 _ => ProgressMarker::SyslogSpool {
                     spool_id: "s".into(),
@@ -22629,6 +22802,7 @@ mod tests {
                     received_time_end: None,
                     file_size: None,
                     content_fingerprint: None,
+                    born: None,
                 },
             }
         }
@@ -23194,6 +23368,7 @@ mod tests {
                     prefix_digest: None,
                     content_fingerprint: content,
                     tail_fingerprint: None,
+                    born: None,
                 }
             };
         // The same marker, read again from `start`.
@@ -23338,6 +23513,7 @@ mod tests {
             received_time_end: None,
             file_size: None,
             content_fingerprint: None,
+            born: None,
         };
         assert_eq!(
             rewinds(&spool("/spool", 0), &spool("/spool", 14)),
@@ -23861,6 +24037,7 @@ mod tests {
                 prefix_digest: None,
                 content_fingerprint,
                 tail_fingerprint: None,
+                born: None,
             },
             other => panic!("not a file marker: {other:?}"),
         };

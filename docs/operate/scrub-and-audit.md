@@ -44,6 +44,7 @@ vtopctl audit-coverage --config /etc/vtop/config.yaml --check-storage \
 | `--config` | The engine's config. Required. |
 | `--digest-dir` | Where prune digests are read from. Default: `engine.ledger_digest_dir`, else `<database file>.ledger-digests` beside a SQLite file, else `<engine.work_dir>/ledger-digests`. |
 | `--check-storage` | Also check that every committed object and manifest is present, and every object at its recorded size. |
+| `--allow-undecided` | Pass although ranges are `undecided`. They are listed and counted as without it. |
 | `--metrics-file` | Also write the result as a Prometheus text file. |
 | `--orphans-limit` | List at most this many unreferenced objects (default 200; 0 lists none). The counts and the gauge always cover all of them. |
 | `--orphans-after` | List unreferenced objects after this key: the value the previous page printed. |
@@ -53,7 +54,53 @@ spool file at one inode), committed ranges must tile. A range that failed and wa
 archived again, or a gap in a file's bytes, is lost data. Ranges above the last commit
 are pending, not holes, and overlaps are counted as duplicates. A failed range at the
 end of a file or spool is pending also when the file is gone, so the audit can pass over
-a loss ([VtopSourceReplayRefused](runbooks.md#vtopsourcereplayrefused)). A Kafka topic
+a loss ([VtopSourceReplayRefused](runbooks.md#vtopsourcereplayrefused)). Once a new file has
+the path and the inode number, it is a hole.
+
+**`ok` is said only of the range after `over`.** Nothing below the first range that has a row is
+judged. If that range of a file or spool begins above byte 0, the audit passes and prints `not judged
+[0, N)`. That is normal for a file that was read under another name before: its first bytes are
+in the unit of that name. The line is the same if rows were pruned and their digest is not found, and if
+the first batch failed and its row was never written. Then the bytes can be in the file only. So
+do not delete a file because the audit says `ok`. With `--json` the first byte that has a row is
+`not_judged_below`, which is absent if that is byte 0.
+
+The line is about what the file held first. If it was written over since, or replaced by a file with
+its inode number, and the first batch of the later content was lost without a row, the audit passes
+as well. It then lists the range as `unproven`, or says nothing if no row shows that the content
+changed.
+
+A failed range of a file or spool is `undecided` when later rows cover it, but can be of another
+file: one that got the inode number of the deleted one and begins with the same bytes. The audit
+compares what the rows record: the first page, the page below the end, the digest of all bytes, and
+when the file was made. If they show one file, the range is archived; if they show two, it is
+judged by the rows of its own file; if they show neither, it is undecided. The unit is `part` then, and the audit
+exits non-zero with the last line `coverage audit UNDECIDED`.
+[What to do](runbooks.md#a-range-the-coverage-audit-lists-as-undecided). With
+`--allow-undecided` it passes, and says `coverage audit PASSED, 1 range undecided`. With `--json` the
+ranges are the `undecided` of a unit, which is absent when it has none.
+
+A range is `undecided` as well when no row of the ledger is of it, but the file was read on above
+it, and rows of what the file held before lie over it. Then `failed_batches` is empty and the entry
+has the `reason` `no_row`. [What leaves such a range](runbooks.md#a-range-without-a-row).
+
+**One false alarm is known.** Two files had the same inode number, one after the other, and both were
+renamed to the same name, such as `app.log.1`, before all of them was read. A range of the second one that
+was archived under its first name, `app.log`, is then `undecided` under `app.log.1`, or a `gap` if the two
+begin with the same 4,096 bytes. The audit does not pass it by itself: a file that was written over
+in place can leave the same rows, and then the range is lost.
+[How to tell](runbooks.md#a-range-that-is-archived-under-an-earlier-name).
+
+If a file was written again in place after a range was first read, and later rows have the new
+bytes there, the range is a `hole` with a reason of its own: `the file was written again after the
+range was first read, or replaced by one with the same inode number`. Bytes of the range may be
+missing, or only bytes below it were changed: the ledger cannot always tell.
+[How to judge it](runbooks.md#vtopsourcereplayrefused). `--allow-undecided` does not cover it. With
+`--json` the entry in `failed_holes` has a `reason`, `written_again`, or `written_again_below` if
+bytes below the range were changed for certain. A hole that no later row covers, or whose file was
+replaced by one made at another time, has no `reason`.
+
+A Kafka topic
 that was deleted and recreated is a unit of its own, named with its topic id (as is any
 Kafka unit with a failed range in a hole): ranges of the old topic do not cover a gap in
 the new one, and a failed range of the old topic is a hole, also above its last commit,
@@ -83,7 +130,8 @@ lists the ids of the batches it has to ask about. In the project's test that
 took about 600 bytes a batch without `--check-storage` and about 500 with it.
 The ids in that test are 12 characters. Real ones are longer, up to 200 bytes,
 and with `--check-storage` add that length for each batch; longer file names add
-theirs.
+theirs. If some files have to be compared as above, the audit reads the ledger a second time
+and keeps about 150 bytes more for each batch of those files.
 
 `--check-storage` comes after the verdict and can take hours. It reads the
 ledger again, 500 rows at a time, and holds no statement open while it asks
