@@ -1,0 +1,79 @@
+name: scratch audit rest (throwaway)
+on:
+  push:
+    branches: [scratch/audit-rest]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: It compiles
+        timeout-minutes: 45
+        run: cargo check -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/failpoints --all-targets --locked --keep-going
+      - name: The tests that changed
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p vtop-adapters --lib --locked --no-fail-fast 2>&1 | tee adapters.log
+          cargo test -p vtop-cli --no-default-features --features failpoints --locked --no-fail-fast --lib -- source_matrix::owed 2>&1 | tee owed.log
+          grep -q 'the_digest_below_a_gap_is_what_all_rows_there_say ... ok' owed.log
+          grep -q 'a_read_says_when_the_file_was_made_unless_it_is_the_time_0 ... ok' adapters.log
+      - if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        if: always()
+        with:
+          tool: cargo-mutants
+      - name: Mutants that the full run did not catch
+        if: ${{ !cancelled() }}
+        run: |
+          timeout 60m cargo mutants --package vtop-adapters -f crates/vtop-adapters/src/continuity.rs --re 'born_beside|is_a_birth|statx_birth_time' \
+            --timeout 300 --no-shuffle -o born -- --lib | tail -30 || true
+          timeout 60m cargo mutants --package vtop-adapters -f crates/vtop-adapters/src/file_source.rs --re 'FileSource::apply_slice' \
+            --timeout 300 --no-shuffle -o slice -- --lib | tail -30 || true
+          timeout 90m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/engine/owed.rs --re 'digest_below' \
+            --timeout 600 --no-shuffle -o below -- --lib the_digest_below_a_gap | tail -30 || true
+          for of in born slice below; do
+            echo "== $of missed"; cat $of/mutants.out/missed.txt; echo "== $of timeout"; cat $of/mutants.out/timeout.txt; echo "== $of unviable"; cat $of/mutants.out/unviable.txt; wc -l $of/mutants.out/caught.txt; test -s $of/mutants.out/caught.txt
+          done
+      - name: Those that a test of the engine is there for
+        if: ${{ !cancelled() }}
+        run: |
+          caught=0
+          without() {
+            local file=$1 old=$2 new=$3 test=$4
+            cp "$file" /tmp/kept.rs
+            OLD=$old NEW=$new python3 - "$file" <<'PY'
+          import os, sys
+          path = sys.argv[1]
+          text = open(path).read()
+          old = os.environ["OLD"]
+          assert text.count(old) == 1, (old, text.count(old))
+          open(path, "w").write(text.replace(old, os.environ["NEW"]))
+          PY
+            cargo test -p vtop-cli --no-default-features --features failpoints --locked --lib --no-run
+            if cargo test -p vtop-cli --no-default-features --features failpoints --locked --lib -- "$test" > /tmp/one.log 2>&1; then
+              echo "NOT CAUGHT by $test: $new"
+            else
+              grep -q '^test result: FAILED' /tmp/one.log && caught=$((caught + 1)) && echo "caught by $test"
+            fi
+            grep -E '^test .* (ok|FAILED)$' /tmp/one.log || true
+            cp /tmp/kept.rs "$file"
+          }
+          without crates/vtop-adapters/src/continuity.rs 'born.filter(is_a_birth)' 'born.filter(is_a_birth).filter(|_| false)' every_row_says_when_its_file_was_made
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'if records.is_empty() || matches!(cut, CutOutcome::Refused(..)) || (at_end && end < to) {' 'if to > 0 || records.is_empty() || matches!(cut, CutOutcome::Refused(..)) || (at_end && end < to) {' ranges_left_behind_are_archived_one_after_the_other
+          without crates/vtop-adapters/src/file_source.rs 'cursor.set_rare(false, |rare| rare.digests.clear());' '{ let _ = cursor; }' the_row_of_a_held_batch_that_shows_another_content
+          echo "caught $caught of 3"
+          test "$caught" = 3
