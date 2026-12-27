@@ -1,0 +1,326 @@
+name: scratch audit (throwaway)
+on:
+  push:
+    branches: [scratch/audit-undecided]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: It compiles
+        timeout-minutes: 45
+        run: cargo check -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked --keep-going
+      - name: The tests of this change, and of the one below it
+        if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-adapters --lib --locked --no-fail-fast 2>&1 | tee adapters.log
+      - name: The tests of the engine and the audit
+        if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast \
+            --lib -- coverage:: same_bytes:: source_matrix:: a_copy a_file a_newer_release 2>&1 | tee lib.log
+      - name: Both ledgers, lost and copied files
+        if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast \
+            --test renamed_unlisted 2>&1 | tee renamed.log
+          grep -q 'test result: ok. 16 passed' renamed.log
+          ! grep -q 'not set; skipping' renamed.log
+      - if: always()
+        run: cargo clippy -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked -- -D warnings
+      - name: Without each part its test fails
+        if: always()
+        timeout-minutes: 150
+        run: |
+          cat > /tmp/put.py <<'P'
+          import sys
+          p, a, b = sys.argv[1:]
+          a = a.replace('\\n', '\n')
+          s = open(p).read()
+          assert s.count(a) == 1, a
+          open(p, 'w').write(s.replace(a, b))
+          P
+          bad=0
+          without() {
+            echo "::group::$1: $2 ($6)"
+            cp "$1" /tmp/keep.rs
+            python3 /tmp/put.py "$1" "$2" "$3"
+            (ulimit -v 12000000; timeout -k 10 900 cargo test $5 --locked -- $6) 2>&1 | tee /tmp/lost.log || true
+            cp /tmp/keep.rs "$1"
+            echo "::endgroup::"
+            if grep -q "test result: FAILED. 0 passed; $4 failed" /tmp/lost.log; then
+              echo "fails without: $2"
+            else
+              echo "NOT CAUGHT: $2"; bad=1
+            fi
+          }
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'one.born.zip(born).is_none_or(|(one, row)| one == row);' 'one.born.zip(born).is_none_or(|(one, row)| one == row || one != row);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_new_file_that_is_read_on'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'Some(first) if !known.reads_again =>' 'Some(first) if !known.reads_again || known.reads_again =>' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_that_was_written_over'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'join_by_birth(&mut joined, rows, &placed, &evidence_of_rows);' 'let _ = (join_by_birth, &evidence_of_rows);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_made_at_the_same_time'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'evidence.is_some() && !(row.not_proven && other == own)' 'evidence.is_some()' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_closed_without_proof'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'evidence.is_some() && !(row.not_proven && other == own)' '!(row.not_proven && other == own)' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_whose_hashes_were_not_kept'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'let otherwise = read_otherwise(&scans);' 'let otherwise: HashSet<&Unit> = HashSet::new();' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_is_told_apart_if_its_rows'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'FROM_THE_START_AGAIN | MADE_AGAIN | NOT_PROVEN;' 'FROM_THE_START_AGAIN | NOT_PROVEN;' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_is_told_apart_if_its_rows'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'let after_others = read_from_the_start_later(&scans, after_others.collect());' 'let after_others = read_from_the_start_later(&scans, after_others.filter(|_| false).collect());' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_is_told_apart_if_a_later'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs '|| rows.first().is_some_and(|row| row.start > 0)' '|| rows.first().is_some_and(|row| row.start > 0 && row.start == 0)' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'of_one_that_was_renamed_to_the_path'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'committed: is_read_on.then_some((0, row.start)),' 'committed: is_read_on.then_some((0, row.start)).filter(|_| false),' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'of_one_that_was_renamed_to_the_path'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'row.start > 0 && lowest_failed >= row.start;' 'row.start > 0 && (lowest_failed >= row.start || row.start > 0);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_whose_birth_time_changed'
+          without crates/vtop-cli/src/engine/owed.rs 'if matches!(proof, Some(Proof::Pages(_))) {' 'if proof.is_none() && matches!(proof, Some(Proof::Pages(_))) {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_archived_by_its_pages'
+          without crates/vtop-cli/src/coverage.rs 'replaced && handed_back(row.state)' 'replaced && !replaced && handed_back(row.state)' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_failed_range_at_the_end_of_an_earlier'
+          without crates/vtop-cli/src/coverage.rs '&& (self.allow_undecided || self.undecided_ranges() == 0)' '' 2 '-p vtop-cli --no-default-features --features postgres,failpoints --test renamed_unlisted' 'a_range_that_was_lost_with_its_file'
+          without crates/vtop-cli/src/engine/owed.rs 'if is_rewritten && !same_digest && !bytes.same_object(&evidence) {' 'if is_rewritten && false {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_that_was_written_again'
+          without crates/vtop-cli/src/engine/owed.rs '!same_digest && !bytes.same_object(&evidence)' '!same_digest' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_change_below_a_range_says'
+          without crates/vtop-cli/src/engine/owed.rs 'Some(false) => continue,' 'Some(false) => {}' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_part_of_other_bytes_by_its_blocks'
+          without crates/vtop-cli/src/engine/owed.rs 'Archived::Yes(Proof::Pages(by.to_owned()))' '{ let _ = by; Archived::Yes(Proof::Shown) }' 2 '-p vtop-cli --no-default-features --features postgres,failpoints --test renamed_unlisted' 'a_range_that_was_lost_with_its_file'
+          without crates/vtop-adapters/src/file_source.rs 'cursor.note_committed_digest(start, below);' 'let _ = below;' 1 '-p vtop-adapters --lib' 'without_the_delete_a_range_read_again'
+          without crates/vtop-adapters/src/file_source.rs 'self.set_rare(false, |rare| rare.digests = Vec::new());' '' 1 '-p vtop-adapters --lib' 'without_the_delete_a_range_read_again'
+          without crates/vtop-cli/src/engine.rs 'if self.owed.stays_open(rec, why) {' 'if not_proven_by.is_none() && self.owed.stays_open(rec, why) {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_that_was_written_again'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'own.same_object(over)' 'own.same_object(over) && row.end == 0' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_in_the_same_object'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'own.same_object(over)' 'own.same_object(over) && row.end == 0' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_change_below_a_range_says'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs '*from <= row.start' '*from <= row.start && row.end == 0' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_whose_file_was_put_back'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs '*from <= row.start' '*from <= row.start && row.end == 0' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_of_a_file_that_was_put_back'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'if archived.contains(&nth) {' 'if archived.contains(&nth) { rows.push(Row { batch_id: String::new(), state: BatchState::SourceCommitted, start: row.start, end: row.end, reason: None });' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'what_archives_one_failed_row'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'if archived.contains(&nth) {' 'if archived.contains(&nth) { rows.push(Row { batch_id: String::new(), state: BatchState::SourceCommitted, start: row.start, end: row.end, reason: None });' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_audit_agrees_with_what'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'leave_out(&mut report.unexplained_holes, &elsewhere);' '' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'what_another_content_archived'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'leave_out(&mut report.unexplained_holes, &elsewhere);' '' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_audit_agrees_with_what'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'leave_out(&mut report.unproven, &elsewhere);' '' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_content_begins_with_its_first'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'row.start > 0 && is_first' 'row.start > 0 && rows.is_empty()' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_content_begins_with_its_first'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs '*from <= row.start' '(*from <= row.start || row.end > 0)' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_of_a_file_that_was_put_back'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'marks.find(|mark| mark.of == Of::All).copied()' 'marks.find(|mark| mark.of == Of::LastPage).copied()' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_of_a_file_that_was_put_back'
+          without crates/vtop-cli/src/engine/owed.rs 'is_archived(*proof == Proof::Shown)' 'is_archived(*proof == Proof::Shown || !rec.batch_id.is_empty())' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_start_that_cannot_open_the_file'
+          without crates/vtop-cli/src/engine.rs 'if self.owed.stays_open(&rec, owed::IS_PASSED) {' 'if rec.batch_id.is_empty() && self.owed.stays_open(&rec, owed::IS_PASSED) {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_newer_release_range_that_shows'
+          without crates/vtop-adapters/src/file_source.rs 'if self.delete_after_commit || end > start {' 'if self.delete_after_commit {' 1 '-p vtop-adapters --lib' 'without_the_delete_a_range_read_again'
+          without crates/vtop-adapters/src/file_source.rs 'c.note_committed_digest(*end_byte, digest);' 'if self.delete_after_commit { c.note_committed_digest(*end_byte, digest); }' 1 '-p vtop-adapters --lib' 'without_the_delete_a_batch_committed_by'
+          without crates/vtop-adapters/src/file_source.rs 'c.note_committed_digest(*end_byte, digest);' 'if self.delete_after_commit { c.note_committed_digest(*end_byte, digest); }' 1 '-p vtop-adapters --lib' 'without_the_delete_a_range_read_again'
+          without crates/vtop-adapters/src/file_source.rs 'self.set_rewound_for(None);' '' 1 '-p vtop-adapters --lib' 'a_rewind_does_not_speak_for_the_next_file'
+          without crates/vtop-adapters/src/file_source.rs 'self.set_rewound_for(None);' '' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_first_range_of_a_renamed_file'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'cursor.rewound_for = None;\n            cursor.read_byte = 0;' 'cursor.read_byte = 0;' 1 '-p vtop-adapters --lib' 'a_rewind_does_not_speak_for_the_next_spool'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'cursor.rewound_for = None;\n            cursor.generations' 'cursor.generations' 1 '-p vtop-adapters --lib' 'a_rewind_does_not_speak_for_the_next_spool'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'written_again.push((at, reason));' 'let _ = (&mut written_again, at, reason);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_of_a_file_that_was_written_again'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'let reason = if others.iter().all(changed_below) {' 'let reason = if others.iter().all(changed_below) && others.is_empty() {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_of_a_file_that_was_written_again'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'let reason = if others.iter().all(changed_below) {' 'let reason = if others.iter().all(changed_below) || at > 0 {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_of_a_file_that_was_written_again'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'over > at && births.is_some_and' 'births.is_some_and' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_that_later_rows_do_not_hold'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'one.same_birth(over) != Some(false))' 'one.same_birth(over) != Some(false) || at > 0)' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_that_later_rows_do_not_hold'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'if missing.iter().all(is_held) {' 'if missing.iter().all(is_held) || own == 0 {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_that_later_rows_do_not_hold'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'let Some((differs, born)) = other else { break };' 'let Some((differs, born)) = other.filter(|_| content == newest) else { break };' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_new_file_that_was_written_over'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'let Some((differs, born)) = other else { break };' 'let Some((differs, born)) = other.filter(|_| content == newest) else { break };' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_audit_agrees_with_what'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'if born.is_some() && known != born {' 'if born.is_some() && (known != born || contents.len() < 4) {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_read_over_an_upgrade'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'let known = differs.born.or_else(first_born);' 'let known = differs.born.or_else(|| first_born().filter(|_| false));' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_read_over_an_upgrade'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'if born.is_some() && known != born {' 'if born.is_some() && differs.born.is_some() && known != born {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_new_file_is_told_from_one'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'let Some(born) = born_of.get(part).copied() else {' 'let Some(born) = born_of.get(part).copied().filter(|_| ![(0, 5_000), (5_000, 9_000)].contains(&(row.start, row.end))) else {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'what_was_committed_before_an_upgrade'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs '            over = reading;' '            over = reading.min(over);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_without_a_row_is_undecided_if'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs '            over = reading;' '            over = reading.min(over);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_audit_agrees_with_what'
+          without crates/vtop-cli/src/coverage/ledger_scan/readings.rs 'without((*start, *end), ranges)' 'without((*start, *end), ranges.into_iter().filter(|_| false).collect())' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_without_a_row_is_undecided_if'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'if about.is_to_look_for_gaps(unit, rows) {' 'if about.is_to_look_for_gaps(unit, rows) && apart.is_some() {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_without_a_row_is_undecided_if'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs '|| is_read_on && self.flags & FROM_THE_START != 0;' '|| is_read_on && self.flags == 0;' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_without_a_row_is_undecided_under'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'let said = said.chain(&report.undecided);' 'let said = said.chain(&report.undecided).chain(&report.unproven);' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_without_a_row_lets_no'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs '    report.undecided.sort_by_key(|hole| hole.start);' '    report.undecided.sort_by_key(|hole| hole.start); report.unexplained_holes.clear();' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_without_a_row_lets_no'
+          without crates/vtop-cli/src/coverage/ledger_scan.rs 'readings::without(*range, said.clone())' 'readings::without(*range, said.iter().copied().filter(|_| false).collect())' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_range_without_a_row_is_listed_once'
+          without crates/vtop-cli/src/coverage.rs '.map(|row| row.reason).min()' '.map(|row| row.reason).max()' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_hole_over_two_ranges'
+          without crates/vtop-cli/src/coverage.rs '.extend(pending_within(&in_flight, start, end));' '.extend(pending_within(&in_flight, start, end).into_iter().filter(|_| false));' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_bytes_below_the_first_row'
+          without crates/vtop-cli/src/coverage.rs 'ranges.chain(committed).chain(elsewhere).min()' 'ranges.chain(committed).chain(elsewhere.filter(|_| false)).min()' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_bytes_below_the_first_row'
+          without crates/vtop-cli/src/coverage.rs '(self.committed > 0).then_some(self.audited_from)' 'Some(self.audited_from)' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_bytes_below_the_first_row'
+          without crates/vtop-adapters/src/file_source/before_delete.rs 'if SeededDigest::of(&hashed.digest()) == Some(archived) {' 'if SeededDigest::of(&hashed.digest()) == Some(archived) || end > 0 {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_whose_range_was_closed'
+          without crates/vtop-adapters/src/syslog_spool_source.rs 'Self::timed_marker(path, &seen, start, end, &times).with_born(born);' '{ let _ = &born; Self::timed_marker(path, &seen, start, end, &times) };' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'every_row_says_when'
+          git diff --exit-code -- crates
+          exit $bad
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        if: always()
+        with:
+          tool: cargo-mutants
+      - name: Mutants of the comparison and of the audit
+        if: always()
+        run: |
+          timeout 120m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/same_bytes.rs -f crates/vtop-cli/src/coverage/ledger_scan/readings.rs \
+            --timeout 300 --no-shuffle -- --lib -- coverage:: same_bytes:: | tail -60 || true
+          echo "== missed"; cat mutants.out/missed.txt; echo "== timeout"; cat mutants.out/timeout.txt; echo "== unviable"; cat mutants.out/unviable.txt
+          wc -l mutants.out/caught.txt; test -s mutants.out/caught.txt
+      - name: Mutants of what the review changed
+        if: always()
+        run: |
+          timeout 60m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/coverage/ledger_scan.rs --re 'read_from_the_start_later|is_to_tell_apart|is_to_look_for_gaps|leave_undecided' \
+            --timeout 300 --no-shuffle -o scan -- --lib coverage:: | tail -20 || true
+          timeout 60m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/engine/owed.rs --re 'is_read_again|failed_ranges_of' \
+            --timeout 600 --no-shuffle -o owed -- --lib source_matrix::owed | tail -20 || true
+          for of in scan owed; do
+            echo "== $of missed"; cat $of/mutants.out/missed.txt; echo "== $of timeout"; cat $of/mutants.out/timeout.txt; wc -l $of/mutants.out/caught.txt; test -s $of/mutants.out/caught.txt
+          done
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: The whole workspace
+        timeout-minutes: 110
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee /tmp/ws.log
+      - if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        if: always()
+        with:
+          tool: cargo-mutants
+      - name: Mutants of the file source
+        if: always()
+        run: |
+          git diff 3d94bc5ae9891b7ab50b50805e6f26d40718a653 HEAD -- crates/vtop-adapters/src > /tmp/changed.diff
+          timeout 120m cargo mutants --package vtop-adapters --in-diff /tmp/changed.diff \
+            --timeout 300 --no-shuffle -- --lib | tail -60 || true
+          echo "== missed"; cat mutants.out/missed.txt; echo "== timeout"; cat mutants.out/timeout.txt; echo "== unviable"; cat mutants.out/unviable.txt; echo "== caught"; cat mutants.out/caught.txt
+          test -s mutants.out/caught.txt
+      - name: Mutants of the check before a delete and of the digest below a range
+        if: always()
+        run: |
+          timeout 60m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/archive_check.rs --re 'ReadAgain|not_as_read|held_against_the_rows|KeptFiles|Asked::archived' \
+            --timeout 300 --no-shuffle -o check -- --lib archive_check:: | tail -30 || true
+          timeout 60m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/engine/owed.rs --re 'digest_below' \
+            --timeout 900 --no-shuffle -o owed -- --lib source_matrix:: | tail -30 || true
+          for of in check owed; do
+            echo "== $of missed"; cat $of/mutants.out/missed.txt; echo "== $of timeout"; cat $of/mutants.out/timeout.txt; echo "== $of unviable"; cat $of/mutants.out/unviable.txt; wc -l $of/mutants.out/caught.txt; test -s $of/mutants.out/caught.txt
+          done
+      - name: Counts
+        if: always()
+        run: |
+          grep -c '^test result: ok' /tmp/ws.log || true
+          grep -E '^test result: FAILED|^test .* FAILED$' /tmp/ws.log || true
+  counts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: 'v3.0.2'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo build -p vtop-cli --no-default-features --features failpoints --bin vtopctl --locked
+        timeout-minutes: 45
+      - name: A filesystem without birth times, and a vtopctl that counts
+        run: |
+          set -euo pipefail
+          sudo truncate -s 12G /mnt/old.img
+          sudo mkfs.ext4 -q -F -I 128 /mnt/old.img
+          mkdir -p "$RUNNER_TEMP/unborn" "$RUNNER_TEMP/born" head
+          sudo mount -o loop /mnt/old.img "$RUNNER_TEMP/unborn"
+          sudo chown "$USER" "$RUNNER_TEMP/unborn"
+          : > "$RUNNER_TEMP/unborn/f"; : > "$RUNNER_TEMP/born/f"
+          stat -c '%n made at %W' "$RUNNER_TEMP/unborn/f" "$RUNNER_TEMP/born/f"
+          [[ "$(stat -c %W "$RUNNER_TEMP/unborn/f")" == 0 && "$(stat -c %W "$RUNNER_TEMP/born/f")" != 0 ]]
+          # An audit with undecided ranges goes on, so that all of them are counted.
+          cat > head/vtopctl <<S
+          #!/usr/bin/env bash
+          real="$PWD/target/debug/vtopctl"
+          for one in "\$@"; do
+            [[ "\$one" == audit-coverage ]] || continue
+            out="\$(mktemp)"
+            code=0
+            "\$real" "\$@" --allow-undecided > "\$out" || code=\$?
+            ranges="\$(grep -c '^ *undecided \[' "\$out" || true)"
+            printf '%s\t%s\t%s\t%s\n' "\$COUNT_NAME" "\$ranges" "\$code" "\$*" >> "$RUNNER_TEMP/counts.tsv"
+            [[ "\$ranges" == 0 ]] || { echo "== \$COUNT_NAME"; cat "\$out"; } >> "$RUNNER_TEMP/undecided.txt"
+            cat "\$out"
+            exit "\$code"
+          done
+          exec "\$real" "\$@"
+          S
+          chmod +x head/vtopctl
+          head/vtopctl --version
+      - name: The compatibility cells of every release
+        if: always()
+        run: |
+          set -uo pipefail
+          python scripts/compat/select_cells.py --mode full --tags-from-releases \
+            | jq -r '.include[] | select(.cell == "ledger-sqlite" or .cell == "digests-audit") | [.cell, .tag, .direction, .expect, .message // ""] | join("\u001f")' > cells.txt
+          wc -l < cells.txt
+          bad=0
+          while IFS=$'\x1f' read -r cell tag direction expect message; do
+            released="$(scripts/compat/fetch-release.sh "$tag" released x86_64-unknown-linux-gnu < /dev/null)" || { bad=1; continue; }
+            for fs in born unborn; do
+              export COUNT_NAME="$cell $direction $tag $fs"
+              COMPAT_WORKDIR="$RUNNER_TEMP/$fs/$cell-$direction-$tag" \
+                scripts/compat/cell.sh "$cell" "$tag" "$direction" "$expect" "$released" head "$message" < /dev/null \
+                || { echo "RED: $COUNT_NAME"; bad=1; }
+            done
+          done < cells.txt
+          exit $bad
+      - name: The crash sweep of files and spools
+        if: always()
+        run: |
+          set -uo pipefail
+          docker compose build minio && docker compose up -d --wait minio
+          bad=0
+          for leg in file/ordered_outage whole_file/ordered_outage syslog_spool/ordered_outage file/none syslog_spool/none syslog_spool/store_outage; do
+            for fs in born unborn; do
+              export COUNT_NAME="sweep $leg $fs"
+              echo "::group::$COUNT_NAME"
+              CHAOS_VTOPCTL="$PWD/head/vtopctl" CHAOS_WORKDIR="$RUNNER_TEMP/$fs/sweep-${leg//\//-}" CHAOS_KEEP=1 \
+                ENGINE_SWEEP_SOURCE="${leg%/*}" ENGINE_SWEEP_FAULT="${leg#*/}" ENGINE_SWEEP_BACKEND=sqlite \
+                timeout 40m scripts/live-chaos/engine/run-sweep.sh < /dev/null || { echo "RED: $COUNT_NAME"; bad=1; }
+              echo "::endgroup::"
+            done
+          done
+          exit $bad
+      - name: Undecided ranges
+        if: always()
+        run: |
+          awk -F'\t' '{n[$1]++; u[$1]+=$2} $3 != 0 {r[$1]++} END {for (k in n) print k": "n[k]" audits, "u[k]" undecided ranges, "r[k]+0" failed"}' "$RUNNER_TEMP/counts.tsv" | sort
+          cat "$RUNNER_TEMP/undecided.txt" || true
