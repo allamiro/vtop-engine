@@ -28,6 +28,8 @@ mod test_logs;
 mod topics;
 #[cfg(feature = "kafka")]
 mod unreadable;
+#[cfg(feature = "kafka")]
+mod waiting;
 pub mod warn_limit;
 mod write_lease;
 

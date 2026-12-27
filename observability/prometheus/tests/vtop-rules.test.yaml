@@ -1300,6 +1300,33 @@ tests:
   - eval_time: 46m
     alertname: VtopKafkaPartitionUnreadable
     exp_alerts: []
+- name: 'VtopKafkaPartitionWaiting: fires past half an hour, ends with the first record, and not for one high look after a pause'
+  interval: 1m
+  input_series:
+  - series: vtop_kafka_longest_wait_seconds{job="vtop-engine",instance="engine-1:9090"}
+    values: '0x9 0+60x40 0x20'
+  - series: vtop_kafka_longest_wait_seconds{job="vtop-engine",instance="engine-2:9090"}
+    values: '0+60x25 0+60x25 0x20'
+  - series: vtop_kafka_longest_wait_seconds{job="vtop-engine",instance="engine-3:9090"}
+    values: '60x43 3000 0x20'
+  alert_rule_test:
+  - eval_time: 40m
+    alertname: VtopKafkaPartitionWaiting
+    exp_alerts: []
+  - eval_time: 44m
+    alertname: VtopKafkaPartitionWaiting
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-engine
+        instance: engine-1:9090
+      exp_annotations:
+        summary: 'A Kafka partition engine-1:9090 reads has waited for 34m 0s'
+        description: 'The partition holds records, and the engine has read none of them for over half an hour. With a backlog in many partitions, some wait until others are done; a store that takes less than arrives makes all of them slow. Nothing fails, so no error is counted, and the topic''s retention goes on: records it removes before they are read are lost. The WARN line "kafka partitions are still waiting" names the partitions and their lag. Raise the topic''s retention first, then look for the cause: the runbook says how.'
+        runbook_url: 'https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopkafkapartitionwaiting'
+  - eval_time: 52m
+    alertname: VtopKafkaPartitionWaiting
+    exp_alerts: []
 - name: 'VtopKafkaTransactionOpen: fires soon after one is counted, and stops when it has ended'
   interval: 1m
   input_series:
