@@ -25,7 +25,7 @@ use uuid::Uuid;
 use vtop_broker::replication::{ReplicaStatusClient, ReplicaTlsMaterial, SegmentTransferClient};
 use vtop_log::env::Env;
 use vtop_log::{SegmentReceiver, SegmentSet, StartupCatalog};
-use vtop_meta::{resolve_endpoint, TlsMaterial};
+use vtop_meta::{directory_lock, resolve_endpoint, TlsMaterial};
 use vtop_protocol::RangeIdentity;
 
 #[derive(Subcommand, Debug)]
@@ -740,7 +740,7 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
             max_segment_bytes,
             max_segment_records,
         } => {
-            let reconfigured = reconfigure_range(
+            let reconfigured = reconfigure_locked(
                 &data_dir,
                 vtop_log::RollThresholds {
                     max_record_bytes,
@@ -749,7 +749,8 @@ async fn run_inner(command: NodeCommand, json: bool) -> Result<i32, String> {
                     max_segment_records,
                 },
                 json,
-            );
+            )
+            .await;
             // Rewrites the thresholds every later segment of the range is
             // rolled by (#694).
             let mut event = vtop_observe::audit::AuditEvent::new(
@@ -886,6 +887,22 @@ fn refuse_without_a_range(env: &Env, data_dir: &Path) -> Result<(), String> {
         )),
         None => Ok(()),
     }
+}
+
+/// [`reconfigure_range`], unless another process has the directory. The lock file
+/// is made only where there is a range: see there.
+async fn reconfigure_locked(
+    data_dir: &Path,
+    thresholds: vtop_log::RollThresholds,
+    json: bool,
+) -> Result<String, String> {
+    let lock = data_dir.join(directory_lock::RANGE.file_name);
+    let is_there = lock.try_exists();
+    if !is_there.map_err(|error| format!("look for {}: {error}", lock.display()))? {
+        refuse_without_a_range(&Env::real(), data_dir)?;
+    }
+    let _range_lock = directory_lock::RANGE.take(data_dir).await?;
+    reconfigure_range(data_dir, thresholds, json)
 }
 
 /// Returns the report, for the caller to print once the change is recorded.
@@ -1077,12 +1094,30 @@ fn directory_is_occupied(into: &Path, entries: std::fs::ReadDir) -> Result<bool,
         })?;
         match entry.file_name().to_str() {
             Some(OWNER_MARKER | DIVERGED_MARKER | LOCK_FILE) => continue,
+            // Of a data node too: one that was started here and found nothing.
+            Some(name) if name == directory_lock::RANGE.file_name => continue,
             // Non-UTF-8 is somebody else's file by definition — this command
             // only ever writes ASCII names — so it counts.
             _ => return Ok(true),
         }
     }
     Ok(false)
+}
+
+/// Refuse a destination with content that no earlier repair put there.
+fn refuse_an_occupied_directory(into: &Path, entries: std::fs::ReadDir) -> Result<(), String> {
+    if directory_is_occupied(into, entries)? && !into.join(OWNER_MARKER).exists() {
+        return Err(format!(
+            "{} is not empty and was not created by a previous repair. Repair rebuilds a \
+             range from scratch and must not run over existing data: a stopped replica's \
+             own directory still holds its active segment, and segments left by \
+             something else may have been truncated away by the leader since — adopting \
+             those would report success onto records the leader no longer has. Repair \
+             into a fresh directory and start the replica against that.",
+            into.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Refuse a destination that already has a tail, and say what it holds.
@@ -1319,18 +1354,7 @@ async fn repair(
             // nothing but a file this command created. Exempting the three
             // names it writes keeps the order of those two writes from
             // mattering at all, which beats getting the order right once.
-            let occupied = directory_is_occupied(into, entries)?;
-            if occupied && !marker.exists() {
-                return Err(format!(
-                    "{} is not empty and was not created by a previous repair. Repair rebuilds a \
-                     range from scratch and must not run over existing data: a stopped replica's \
-                     own directory still holds its active segment, and segments left by \
-                     something else may have been truncated away by the leader since — adopting \
-                     those would report success onto records the leader no longer has. Repair \
-                     into a fresh directory and start the replica against that.",
-                    into.display()
-                ));
-            }
+            refuse_an_occupied_directory(into, entries)?;
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             std::fs::create_dir_all(into)
@@ -1338,6 +1362,12 @@ async fn repair(
         }
         Err(error) => return Err(format!("read {}: {error}", into.display())),
     }
+    // And no data node beside it. One that has just ended may have made its range
+    // there after the look above.
+    let _range_lock = directory_lock::RANGE.take(into).await?;
+    let entries = std::fs::read_dir(into);
+    let entries = entries.map_err(|error| format!("read {}: {error}", into.display()))?;
+    refuse_an_occupied_directory(into, entries)?;
     // ONE REPAIR AT A TIME PER DESTINATION. The ownership marker makes a
     // directory reusable, which is what a resume needs, and by itself that is
     // also what lets a SECOND repair start while the first is still running.
@@ -2556,6 +2586,31 @@ replicas: []
             };
             assert!(error.contains(expected), "cut at {left:?}: {error}");
         }
+    }
+
+    /// A data node has the directory, also a paused one. The command waits for it to
+    /// end, and then says who is in the way. It changes nothing.
+    #[tokio::test]
+    async fn reconfigure_range_is_refused_beside_a_data_node() {
+        let directory = tempfile::tempdir().unwrap();
+        drop(create_range(directory.path()));
+        let node = directory_lock::RANGE.take(directory.path()).await.unwrap();
+        let node = node.expect("a lock");
+        let before = files_in(directory.path());
+        let thresholds = vtop_log::RollThresholds {
+            max_segment_records: Some(7),
+            ..Default::default()
+        };
+        let error = reconfigure_locked(directory.path(), thresholds, false)
+            .await
+            .expect_err("a data node has the directory");
+        assert!(error.contains("a data node runs on it already"), "{error}");
+        assert_eq!(files_in(directory.path()), before);
+
+        drop(node);
+        reconfigure_locked(directory.path(), thresholds, false)
+            .await
+            .unwrap();
     }
 
     /// A lock that was there before can come from a real repair, so it stays.

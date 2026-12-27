@@ -213,6 +213,19 @@ majority (PR #1234). Both have to run v0.13.0 for that.
 The [known limitations](../reference/limitations.md#known-limitations) have the details, in the row on a
 range with a fencing epoch from the configuration.
 
+### A data node locks its data directory
+
+From v0.13.0 a data node locks its data directory, and a second process on it ends after 10
+seconds with an error. [One process on a data
+directory](../deploy/cluster-plane.md#one-process-on-a-data-directory) says what that covers.
+There is nothing to configure. The directory gets one new file, the empty `data.lock`. A data
+node of an earlier release ignores it. `vtopctl node repair` of an earlier release counts it as
+content, and refuses a directory that holds nothing else: use the new `vtopctl`, or an empty
+directory.
+
+**An earlier release takes no lock,** so the new one does not notice it. When you upgrade a
+node, make sure that its old process has ended before the new one starts, also a paused one.
+
 ### Old directories that you kept of a rebuilt replica
 
 This is for replicated ranges only. The notes for earlier releases say to keep the old data

@@ -331,7 +331,7 @@ async fn run(cli: Cli) -> Result<i32, String> {
             Ok(0)
         }
         Command::SealActive { path } => {
-            data_node::seal_active(&path)?;
+            data_node::seal_active(&path).await?;
             Ok(0)
         }
         Command::Produce {

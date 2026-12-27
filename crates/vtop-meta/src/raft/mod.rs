@@ -42,7 +42,6 @@
 pub mod audit_delivery;
 pub mod consensus;
 pub mod convert;
-mod directory_lock;
 pub mod election_jitter;
 pub mod log_store;
 pub mod network;

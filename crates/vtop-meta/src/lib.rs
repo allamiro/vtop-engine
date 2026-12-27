@@ -34,6 +34,7 @@
 
 pub mod audit;
 pub mod command;
+pub mod directory_lock;
 pub mod keys;
 pub mod placement;
 pub mod raft;
