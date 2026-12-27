@@ -1,0 +1,173 @@
+name: scratch audit rebased (throwaway)
+on:
+  push:
+    branches: [scratch/audit-rebased]
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Format
+        if: ${{ !cancelled() }}
+        run: |
+          cargo fmt --all --check
+      - name: Clippy, default features
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy, PostgreSQL and failpoints
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked -- -D warnings
+  workspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: The whole workspace
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee ws.log
+          echo "suites ok: $(grep -c '^test result: ok' ws.log)"
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: The engine and the audit, both ledgers
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --lib 2>&1 | tee lib.log
+          grep -q 'the_digest_below_a_gap_is_what_all_rows_there_say ... ok' lib.log
+          grep -q 'the_failed_ranges_of_a_file_are_those_that_no_batch_has ... ok' lib.log
+  ledgers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Lost and copied files on both ledgers
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --test renamed_unlisted 2>&1 | tee renamed.log
+          grep -q 'test result: ok. 16 passed' renamed.log
+          ! grep -q 'not set; skipping' renamed.log
+      - name: Unreadable rows and the ledger commands on both ledgers
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --test unreadable_ledger_rows --test ledger_read_commands --test clock_steps 2>&1 | tee unreadable.log
+          ! grep -q 'not set; skipping' unreadable.log
+      - name: The battery of the state store
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test -p vtop-state --features postgres,test-support --locked --no-fail-fast --test pg_battery
+  takeouts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Two parts that the last mutant runs did not catch
+        if: ${{ !cancelled() }}
+        run: |
+          cat > /tmp/put.py <<'P'
+          import sys
+          p, a, b = sys.argv[1:]
+          a = a.replace('\\n', '\n')
+          s = open(p).read()
+          assert s.count(a) == 1, (a, s.count(a))
+          open(p, 'w').write(s.replace(a, b))
+          P
+          T="cargo test -p vtop-cli --no-default-features --features failpoints --locked --lib"
+          $T -- source_matrix:: > /tmp/base.log 2>&1 || { tail -60 /tmp/base.log; exit 1; }
+          grep '^test result' /tmp/base.log
+          bad=0
+          without() {
+            cp "$1" /tmp/kept.rs
+            python3 /tmp/put.py "$1" "$2" "$3" || { bad=1; return; }
+            if ! $T --no-run > /tmp/build.log 2>&1; then echo "DOES NOT COMPILE: $3"; tail -30 /tmp/build.log; bad=1
+            elif $T -- source_matrix:: > /tmp/one.log 2>&1; then echo "NOT CAUGHT: $3"; bad=1
+            elif grep -q '^test result: FAILED' /tmp/one.log; then echo "caught: $3"; grep -E '^test .* FAILED$' /tmp/one.log
+            else echo "NO RESULT: $3"; tail -30 /tmp/one.log; bad=1; fi
+            cp /tmp/kept.rs "$1"
+          }
+          without crates/vtop-cli/src/same_bytes.rs 'Some(theirs) if theirs.hash != mark.hash => return Some(false),' 'Some(theirs) if theirs.hash != mark.hash && false => return Some(false),'
+          without crates/vtop-cli/src/engine/owed.rs 'is_rewritten: self.owed.is_outdated(end)\n                || rows.any(' 'is_rewritten: false && rows.any('
+          exit $bad
