@@ -1,0 +1,421 @@
+//! A file is written over in place, and what it holds then begins with the same first
+//! page. Batches of what it held before are still in the ledger, not committed, when the
+//! engine starts. They say nothing about the new content: none of them may take the
+//! position past lines that no batch has archived.
+//!
+//! The markers of a spool have no hash of anything behind the first page, so for a spool
+//! only the order of the rows tells the two contents apart. Files and whole files are
+//! asked the same.
+
+use super::*;
+
+const LINE: usize = 100;
+
+/// An engine on an empty file, two lines to a batch.
+async fn two_to_a_batch(source: Source, tag: &str) -> Rig {
+    Rig::new(source, tag, &[APP], |cfg| {
+        // A whole file's read is one record.
+        cfg.batching.max_records = if source == Source::WholeFile { 1 } else { 2 };
+    })
+    .await
+}
+
+/// The first line is longer than the page that a fingerprint covers: what the file holds
+/// after it was written over begins with it too.
+async fn write_the_page(rig: &mut Rig) -> Vec<u8> {
+    rig.write_lines(APP, "page", 1, 4_100).await;
+    let page = std::fs::read(rig.path(APP)).unwrap();
+    assert!(page.len() > ContentFingerprint::MAX_LEN);
+    page
+}
+
+/// The rows in `state`, by the byte they begin at.
+async fn starts_of(rig: &Rig, state: BatchState) -> Vec<i128> {
+    let rows = rig.rows().await;
+    let rows = rows.iter().filter(|row| row.state == state);
+    let mut starts: Vec<i128> = rows
+        .map(|row| start_position(&row.progress_start))
+        .collect();
+    starts.sort_unstable();
+    starts
+}
+
+const NOT_COMMITTED: [LedgerWrite; 1_000] = [LedgerWrite::To(BatchState::SourceCommitted); 1_000];
+
+/// The ledger refused to record a batch as committed, and takes every write from now on.
+/// No pass comes back to that batch: its row is left as an engine leaves it that stops.
+async fn only_a_start_records_it(rig: &mut Rig, ledger: &FaultyLedger) {
+    rig.pass_until_none_is_under_way().await;
+    let left = std::mem::take(&mut rig.engine().unsettled);
+    assert_eq!(left.len(), 1, "the control");
+    ledger.armed.lock().unwrap().clear();
+}
+
+/// The lines that no object has, but for those of `gone`.
+async fn lost_but_for(rig: &Rig, gone: &str) -> Vec<String> {
+    let mut lost = rig.lines_lost().await;
+    lost.retain(|group| !group.starts_with(gone));
+    lost
+}
+
+/// The last batch of the old content failed. A start commits what was archived of the
+/// new content, and hands the failed range back, which begins higher.
+#[tokio::test]
+async fn a_failed_range_of_the_old_content_does_not_take_the_position_on() {
+    for source in [Source::SyslogSpool, Source::File, Source::WholeFile] {
+        let at = format!("{source:?}");
+        let mut rig = two_to_a_batch(source, "raised").await;
+        let page = write_the_page(&mut rig).await;
+        rig.write_lines(APP, "old", 5, LINE).await;
+        FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        for _ in 0..1_000 {
+            rig.store.refuse_once("-b4400-");
+        }
+        let is_whole = source == Source::WholeFile;
+        rig.passes_until("the old content is read", |rows| {
+            let are = |state| rows.iter().filter(|row| row.state == state).count();
+            if is_whole {
+                are(BatchState::Verified) > 0
+            } else {
+                are(BatchState::Verified) == 2 && are(BatchState::ReplayRequired) > 0
+            }
+        })
+        .await;
+        let begins_it = |row: &&BatchRecord| {
+            row.state == BatchState::Verified && start_position(&row.progress_start) == 0
+        };
+        let before = rig.rows().await.iter().filter(begins_it).count();
+
+        std::fs::write(rig.path(APP), &page).unwrap();
+        rig.write_lines(APP, "new", 1, LINE).await;
+        rig.passes_until("a batch of the new content is archived", |rows| {
+            rows.iter().filter(begins_it).count() > before
+        })
+        .await;
+        if !is_whole {
+            let failed = starts_of(&rig, BatchState::ReplayRequired).await;
+            assert!(failed.contains(&4_400), "{at}: {failed:?}");
+        }
+        rig.stop();
+        rig.store.refused.lock().unwrap().clear();
+        // Up to where the failed range begins, and no further.
+        rig.write_lines(APP, "later", 2, LINE).await;
+        rig.start().await;
+        rig.settle().await;
+        rig.write_lines(APP, "last", 4, LINE).await;
+        for start in ["the first start", "another start"] {
+            rig.settle().await;
+            // The end of the old content is gone with it.
+            let lost = lost_but_for(&rig, "old").await;
+            assert_eq!(lost, Vec::<String>::new(), "{at}, after {start}");
+            rig.stop();
+            rig.start().await;
+        }
+    }
+}
+
+/// Batches of the old content are VERIFIED and were not recorded as committed. The first
+/// start holds them back, as the first batch of the new content failed and is read again
+/// below them. The second start finds the new content committed, and commits them.
+/// If the ledger does not say which is older they are not committed past the position
+/// either. If the spool is still shorter at another start, they can be of nothing that
+/// it holds: they are recorded, and none is left for every start to look at.
+#[tokio::test]
+async fn a_verified_batch_of_the_old_content_does_not_take_the_position_on() {
+    for (source, answers, again) in [
+        (Source::SyslogSpool, true, false),
+        (Source::SyslogSpool, true, true),
+        (Source::SyslogSpool, false, false),
+        (Source::File, true, false),
+        (Source::WholeFile, true, false),
+    ] {
+        let at = format!("{source:?}, the ledger answers: {answers}, one more start: {again}");
+        let mut rig = two_to_a_batch(source, &format!("held-{answers}-{again}")).await;
+        let page = write_the_page(&mut rig).await;
+        rig.write_lines(APP, "old", 5, LINE).await;
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+
+        FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        rig.write_lines(APP, "grown", 6, LINE).await;
+        rig.passes_until("what was added is archived", |rows| {
+            let verified = rows.iter().filter(|row| row.state == BatchState::Verified);
+            verified.map(|row| end_position(&row.progress_end)).max() == Some(5_200)
+        })
+        .await;
+        rig.pass_until_none_is_under_way().await;
+
+        std::fs::write(rig.path(APP), &page).unwrap();
+        for _ in 0..1_000 {
+            rig.store.refuse_once("");
+        }
+        rig.write_lines(APP, "new", 2, LINE).await;
+        rig.passes_until("the first batch of the new content failed", |rows| {
+            rows.iter()
+                .any(|row| row.state == BatchState::ReplayRequired)
+        })
+        .await;
+        rig.stop();
+        rig.store.refused.lock().unwrap().clear();
+        rig.start().await;
+        rig.settle().await;
+        if source == Source::SyslogSpool {
+            let waits = starts_of(&rig, BatchState::Verified).await;
+            assert_eq!(waits, [4_600, 4_800, 5_000], "{at}: held back");
+        }
+        if again {
+            rig.stop();
+            rig.start().await;
+            let waits = starts_of(&rig, BatchState::Verified).await;
+            assert_eq!(waits, Vec::<i128>::new(), "{at}: the spool is shorter");
+        }
+        rig.stop();
+
+        rig.write_lines(APP, "later", 12, LINE).await;
+        let mut engine = rig.new_engine().await;
+        if !answers {
+            FaultyLedger::install(&mut engine, &[LedgerWrite::Order; 100]).await;
+        }
+        rig.recover(engine).await;
+        // "grown" is archived, and in no committed batch while those wait.
+        rig.settle().await;
+        let lost = lost_but_for(&rig, "grown").await;
+        assert_eq!(lost, Vec::<String>::new(), "{at}");
+        rig.stop();
+        rig.start().await;
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}, later");
+    }
+}
+
+/// A batch of the old content that begins with the file is VERIFIED and was not recorded
+/// as committed, and one of the new content begins there too and ends lower: it failed,
+/// or its object cannot be read at the start. The old one does not take the position
+/// past what follows the new one, whether or not a batch before both is committed.
+#[tokio::test]
+async fn a_batch_of_the_old_content_that_begins_with_the_file_waits_for_the_new_one() {
+    for (source, is_unread, is_twice) in [
+        (Source::SyslogSpool, false, false),
+        (Source::SyslogSpool, false, true),
+        (Source::SyslogSpool, true, false),
+        (Source::SyslogSpool, true, true),
+        (Source::File, false, false),
+        (Source::File, false, true),
+    ] {
+        let at = format!("{source:?}, unread: {is_unread}, written over twice: {is_twice}");
+        let tag = format!("from-the-first-{is_unread}-{is_twice}");
+        let mut rig = two_to_a_batch(source, &tag).await;
+        let page = write_the_page(&mut rig).await;
+        if is_twice {
+            rig.write_lines(APP, "first", 3, LINE).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+            std::fs::write(rig.path(APP), &page).unwrap();
+        }
+        FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        let is_verified = |end: i128| {
+            move |rows: &[BatchRecord]| {
+                rows.iter().any(|row| {
+                    row.state == BatchState::Verified
+                        && (
+                            start_position(&row.progress_start),
+                            end_position(&row.progress_end),
+                        ) == (0, end)
+                })
+            }
+        };
+        rig.write_lines(APP, "old", 1, LINE).await;
+        rig.passes_until("the old content is archived", is_verified(4_200))
+            .await;
+        rig.pass_until_none_is_under_way().await;
+
+        std::fs::write(rig.path(APP), &page).unwrap();
+        if !is_unread {
+            for _ in 0..1_000 {
+                rig.store.refuse_once("");
+            }
+        }
+        rig.write_lines(APP, "new", 1, LINE / 2).await;
+        if is_unread {
+            rig.passes_until("the new content is archived", is_verified(4_150))
+                .await;
+        } else {
+            rig.passes_until("the new content failed", |rows| {
+                rows.iter()
+                    .any(|row| row.state == BatchState::ReplayRequired)
+            })
+            .await;
+        }
+        let rows = rig.rows().await;
+        rig.stop();
+        rig.store.refused.lock().unwrap().clear();
+        // One line of it is across the end of the old batch.
+        rig.write_lines(APP, "later", 4, LINE).await;
+        if is_unread {
+            let row = rows
+                .iter()
+                .find(|row| end_position(&row.progress_end) == 4_150)
+                .unwrap();
+            let object = row.object_uri.clone().unwrap();
+            rig.store.silence(Silence::Forbidden, &object);
+        }
+        rig.start().await;
+        rig.settle().await;
+        rig.store.speak();
+        rig.settle().await;
+        rig.write_lines(APP, "last", 4, LINE).await;
+        for start in ["the first start", "another start"] {
+            rig.settle().await;
+            let lost = lost_but_for(&rig, "old").await;
+            assert_eq!(lost, Vec::<String>::new(), "{at}, after {start}");
+            rig.stop();
+            rig.start().await;
+        }
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}, later");
+    }
+}
+
+/// The object of a VERIFIED batch cannot be read, and one above it is committed. No start
+/// reads the source again for that: it would at each one, for as long as that goes on.
+#[tokio::test]
+async fn a_batch_that_cannot_be_read_does_not_have_its_source_read_at_every_start() {
+    for source in [Source::SyslogSpool, Source::File] {
+        let at = format!("{source:?}");
+        let mut rig = two_to_a_batch(source, "unread-below").await;
+        write_the_page(&mut rig).await;
+        rig.write_lines(APP, "first", 1, LINE).await;
+        rig.settle().await;
+        let ledger = FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        rig.write_lines(APP, "lower", 2, LINE).await;
+        let is_lower = |row: &&BatchRecord| start_position(&row.progress_start) == 4_200;
+        rig.passes_until("the lower one is archived", |rows| {
+            let lower = rows.iter().find(is_lower);
+            lower.is_some_and(|row| row.state == BatchState::Verified)
+        })
+        .await;
+        let rows = rig.rows().await;
+        let lower = rows.iter().find(is_lower).unwrap().clone();
+        only_a_start_records_it(&mut rig, &ledger).await;
+        rig.write_lines(APP, "upper", 2, LINE).await;
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, ["lower"], "{at}: the control");
+        let object = lower.object_uri.clone().unwrap();
+        rig.store.silence(Silence::Forbidden, &object);
+        let made = rig.rows().await.len();
+        for start in 1..=3 {
+            rig.stop();
+            rig.start().await;
+            rig.settle().await;
+            assert_eq!(rig.rows().await.len(), made, "{at}: start {start} read");
+        }
+        rig.store.speak();
+        rig.stop();
+        rig.start().await;
+        rig.settle().await;
+        rig.assert_once(&at).await;
+    }
+}
+
+/// A batch of the old content is VERIFIED, and one of the new content is committed. The
+/// spool is shorter than the old one was when the start looks at it, and longer once the
+/// start has asked the ledger about copies. The ledger does not answer that either, so
+/// the row is settled by a pass. Neither takes the position on.
+#[tokio::test]
+async fn a_spool_that_grows_while_it_is_judged_keeps_its_position() {
+    for source in [Source::SyslogSpool, Source::File] {
+        let at = format!("{source:?}");
+        let mut rig = two_to_a_batch(source, "grows-meanwhile").await;
+        let page = write_the_page(&mut rig).await;
+        rig.write_lines(APP, "first", 1, LINE).await;
+        rig.settle().await;
+        let ledger = FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        rig.write_lines(APP, "old", 2, LINE).await;
+        let is_old = |row: &&BatchRecord| start_position(&row.progress_start) == 4_200;
+        rig.passes_until("the old content is archived", |rows| {
+            let old = rows.iter().find(is_old);
+            old.is_some_and(|row| row.state == BatchState::Verified)
+        })
+        .await;
+        only_a_start_records_it(&mut rig, &ledger).await;
+
+        std::fs::write(rig.path(APP), &page).unwrap();
+        rig.write_lines(APP, "new", 1, LINE / 2).await;
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, ["old"], "{at}: the control");
+        rig.stop();
+
+        // Appended when the ledger refuses to answer.
+        let from = rig.written.len();
+        let path = rig.path(APP);
+        let before = std::fs::read(&path).unwrap();
+        rig.write_lines(APP, "later", 4, LINE).await;
+        assert!(rig.written.len() > from);
+        let grown = std::fs::read(&path).unwrap();
+        // The same file, cut to what it was.
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(before.len() as u64).unwrap();
+        let mut engine = rig.new_engine().await;
+        let rest = grown[before.len()..].to_vec();
+        let grow = move || {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(&rest).unwrap();
+        };
+        FaultyLedger::install_and(&mut engine, &[LedgerWrite::Copies], grow).await;
+        rig.recover(engine).await;
+        let len = std::fs::metadata(rig.path(APP)).unwrap().len();
+        assert_eq!(len, grown.len() as u64, "{at}: the control");
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+        rig.stop();
+        rig.start().await;
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}, later");
+    }
+}
+
+/// The source of a batch is committed, and the ledger refuses the row. The file is
+/// written over, a pass reads what it holds then, and it grows past the end of the batch
+/// before the row is written. The position stays in the new content.
+#[tokio::test]
+async fn a_row_that_is_written_later_does_not_take_the_position_on() {
+    for source in [Source::SyslogSpool, Source::File] {
+        let at = format!("{source:?}");
+        let mut rig = two_to_a_batch(source, "row-later").await;
+        let page = write_the_page(&mut rig).await;
+        rig.write_lines(APP, "first", 1, LINE).await;
+        rig.settle().await;
+        let ledger = FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        rig.write_lines(APP, "old", 2, LINE).await;
+        rig.passes_until("the old content is archived", |rows| {
+            let old = rows
+                .iter()
+                .find(|row| start_position(&row.progress_start) == 4_200);
+            old.is_some_and(|row| row.state == BatchState::Verified)
+        })
+        .await;
+        rig.pass_until_none_is_under_way().await;
+        // The ledger goes on refusing that row alone.
+        let left = std::mem::take(&mut rig.engine().unsettled);
+        assert_eq!(left.len(), 1, "{at}: the control");
+        ledger.armed.lock().unwrap().clear();
+        std::fs::write(rig.path(APP), &page).unwrap();
+        rig.write_lines(APP, "new", 1, LINE / 2).await;
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, ["old"], "{at}: the control");
+        // Past the end of the old batch, and no pass has read that yet.
+        rig.write_lines(APP, "later", 4, LINE).await;
+        let source_type = source.source_type();
+        let engine = rig.engine();
+        engine.unsettled = left;
+        let mut adapter = engine.adapters.remove(&source_type).unwrap();
+        let settling = engine.settle_verified(adapter.as_mut(), &source_type, 1);
+        Box::pin(settling).await;
+        engine.adapters.insert(source_type, adapter);
+        rig.settle().await;
+        assert_eq!(rig.lines_lost().await, Vec::<String>::new(), "{at}");
+    }
+}
