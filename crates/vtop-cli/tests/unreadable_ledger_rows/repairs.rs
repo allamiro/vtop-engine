@@ -445,10 +445,12 @@ fn what_a_wrong_repair_costs_of_a_spool() {
             (At::OpenLast, Wrong::Nothing, "none"),
             (At::OpenLast, Wrong::End(5), "none"),
             (At::OpenLast, Wrong::End(-5), "none"),
-            (At::OpenLast, Wrong::Start(5), "lost 20-24"),
+            // The spool is read on from where it is committed.
+            (At::OpenLast, Wrong::Start(5), "none"),
             (At::OpenLast, Wrong::Start(-5), "twice 15-19"),
             (At::OpenLast, Wrong::Name, "none"),
-            (At::OpenLast, Wrong::Inode, "none"),
+            // As a later file at that path would leave it, so the spool is read again.
+            (At::OpenLast, Wrong::Inode, "twice 0-19"),
             (At::OpenLast, Wrong::SourceType("file"), "none"),
             (At::OpenLast, Wrong::State("source_committed"), "lost 20-29"),
             (At::OpenLast, Wrong::Deleted, "none"),
@@ -569,12 +571,17 @@ fn costs_of_another_one(source: Source, at: At) -> [String; 2] {
 #[test]
 fn what_another_file_costs() {
     for source in [Source::File, Source::WholeFile, Source::SyslogSpool] {
+        // A spool that does not hold a later batch of its own is read again.
+        let of_the_other = match source {
+            Source::SyslogSpool => "twice 0-9",
+            _ => "none",
+        };
         check_the_costs_of_another_one(
             source,
             &[
                 (At::Committed, ["twice 20-29", "twice 0-9"]),
-                (At::OpenLast, ["none", "none"]),
-                (At::OpenBelow, ["lost 10-19", "none"]),
+                (At::OpenLast, ["none", of_the_other]),
+                (At::OpenBelow, ["lost 10-19", of_the_other]),
             ],
         );
     }

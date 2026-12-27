@@ -388,6 +388,12 @@ pub(crate) mod wrap {
         async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
             self.0.was_made_before(older, newer).await
         }
+        async fn written_order(
+            &self,
+            batch_ids: &[String],
+        ) -> Result<Option<std::collections::HashMap<String, i64>>, VtopError> {
+            self.0.written_order(batch_ids).await
+        }
         async fn newest_of_file(
             &self,
             source_type: SourceType,
@@ -456,6 +462,17 @@ pub(crate) mod wrap {
         ) -> Result<Vec<BatchRecord>, VtopError> {
             self.0
                 .committed_batches_of_path(source_type, path, below, limit)
+                .await
+        }
+        async fn superseded_batches_of_path(
+            &self,
+            source_type: SourceType,
+            path: &str,
+            below: Option<(&str, &str)>,
+            limit: u32,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0
+                .superseded_batches_of_path(source_type, path, below, limit)
                 .await
         }
         async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
