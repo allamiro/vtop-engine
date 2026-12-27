@@ -47,8 +47,9 @@ impl EveryByte {
     /// What a read recorded of every byte below `to`, or of more, and where that
     /// ends. The `digest`, with its end, or else a page that begins at byte 0 and
     /// reaches as far: the `tail` or the `first` one. Rows that were written before
-    /// v0.12.0 have no digest, nor has one of a range that was read again, and a
-    /// file that is no longer than a page is in it whole.
+    /// v0.12.0 have no digest, nor has one of a range that was read again before
+    /// v0.13.0, or below what was archived by then. A file that is no longer than a
+    /// page is in it whole.
     pub(crate) fn below(
         to: u64,
         digest: Option<(u64, PrefixDigest)>,

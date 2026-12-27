@@ -40,7 +40,8 @@ struct SpoolCursor {
     /// Which generation of the spool each handed-out range was read in.
     generations: continuity::Generations,
     /// `(inode, read_byte)` recorded when a replay validated and rewound this
-    /// cursor; valid only while `read_byte` is still where the rewind put it.
+    /// cursor; valid only while `read_byte` is still where the rewind put it, and
+    /// the path has no new spool.
     rewound_for: Option<(u64, u64)>,
 }
 
@@ -634,6 +635,7 @@ impl SyslogSpoolSource {
             );
             cursor.committed_byte = 0;
             cursor.confirmed_for = None;
+            cursor.rewound_for = None;
             cursor.read_byte = 0;
             cursor.generations.discontinuity();
             cursor.seen = Some(seen);
@@ -651,17 +653,20 @@ impl SyslogSpoolSource {
             start,
             end,
             seen,
+            born,
             discontinuity,
             cut: _,
             at_end,
         } = slice;
         let progress_start = Self::marker(path, &seen, start, start);
-        let progress_end = Self::timed_marker(path, &seen, start, end, &times);
+        let born = born.map(|at| at.to_rfc3339());
+        let progress_end = Self::timed_marker(path, &seen, start, end, &times).with_born(born);
         let cursor = self.cursors.entry(path.to_string()).or_default();
         if let Some(why) = discontinuity {
             tracing::warn!(path, previous_read_byte = cursor.read_byte, "{why}");
             cursor.committed_byte = 0;
             cursor.confirmed_for = None;
+            cursor.rewound_for = None;
             cursor.generations.discontinuity();
         }
         // As in `FileSource::apply_slice`.
@@ -786,6 +791,7 @@ impl SyslogSpoolSource {
             received_time_end: times.latest(),
             file_size: Some(seen.file_size),
             content_fingerprint: seen.content.clone(),
+            born: None,
         }
     }
 
@@ -875,6 +881,7 @@ impl SyslogSpoolSource {
             times,
             end,
             mut seen,
+            born,
             at_end,
             cut,
             ..
@@ -885,7 +892,8 @@ impl SyslogSpoolSource {
         seen.content = ContentFingerprint::of(&head);
         Ok(Some(ReadResult {
             progress_start: Self::marker(path, &seen, from, from),
-            progress_end: Self::timed_marker(path, &seen, from, end, &times),
+            progress_end: Self::timed_marker(path, &seen, from, end, &times)
+                .with_born(born.map(|at| at.to_rfc3339())),
             records,
             first_timestamp: None,
             last_timestamp: None,
@@ -972,7 +980,9 @@ impl SyslogSpoolSource {
         // a concurrent spool rotation (#127). The whole identity comes back,
         // not only the inode: what the read OBSERVED is what the next
         // cycle's skip decision must compare against (#101).
-        let seen = Self::seen_of(&reader.get_ref().get_ref().metadata().await?);
+        let file = reader.get_ref().get_ref();
+        let md = file.metadata().await?;
+        let seen = Self::seen_of(&md);
         if let (CutOutcome::None, Some(c)) = (&cut_outcome, cut) {
             if pos == c {
                 cut_outcome = CutOutcome::Reached(c);
@@ -986,6 +996,7 @@ impl SyslogSpoolSource {
             // A read that a limit stopped exactly at the end is at it too.
             at_end: no_more_lines || pos >= seen.file_size,
             seen,
+            born: continuity::born_beside(file, &md),
             discontinuity,
             cut: cut_outcome,
         })
@@ -1020,6 +1031,8 @@ struct SpoolSlice {
     /// Whether nothing complete was left in the spool after it.
     at_end: bool,
     seen: SpoolSeen,
+    /// When the spool was made.
+    born: Option<DateTime<Utc>>,
     discontinuity: Option<Discontinuity>,
     /// What became of the cut the read was given (#626).
     cut: CutOutcome,
@@ -1882,6 +1895,7 @@ mod tests {
             received_time_end: None,
             file_size: Some(5_000),
             content_fingerprint: first_page,
+            born: None,
         };
         assert_eq!(
             s.committed_through(&replacement),
@@ -1916,6 +1930,7 @@ mod tests {
                 received_time_end: None,
                 file_size: Some(100),
                 content_fingerprint: content,
+                born: None,
             };
         let mut s = SyslogSpoolSource::new(vec![path.clone()]);
         s.seed_committed_from(&path, 40, Some(inode), Some(100), fp(&bytes));
@@ -1976,6 +1991,7 @@ mod tests {
             received_time_end: None,
             file_size: Some(100),
             content_fingerprint: content.clone(),
+            born: None,
         };
         let mut s = SyslogSpoolSource::new(vec![path.clone()]);
         s.seed_committed_from(&path, 40, Some(inode), Some(100), content);
@@ -2736,6 +2752,7 @@ mod tests {
             received_time_end: None,
             file_size: None,
             content_fingerprint: None,
+            born: None,
         };
         spool.commit_progress(&recovered).await.unwrap();
 
@@ -3015,6 +3032,7 @@ mod tests {
             received_time_end: None,
             file_size: None,
             content_fingerprint: None,
+            born: None,
         };
         let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
         assert_eq!(spool.read_position(&marker(Some(inode))), None);
@@ -3032,6 +3050,65 @@ mod tests {
             .await
             .is_err());
         assert_eq!(fresh.read_position(&marker(Some(inode + 1))), None);
+    }
+
+    /// See `FileSource`'s test of the same name. The next spool at the path is
+    /// read up to the byte that the old one was put back to, or its read fails and
+    /// the cursor is at byte 0: neither is a position in the old one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rewind_does_not_speak_for_the_next_spool_at_the_path() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.log").to_string_lossy().into_owned();
+        let inode = || std::fs::metadata(&path).unwrap().ino();
+        for (start_byte, the_read_fails) in [(4, false), (0, true)] {
+            std::fs::write(&path, "aaa\nbbb\nccc\n").unwrap();
+            let marker = |inode: u64| ProgressMarker::SyslogSpool {
+                spool_id: "s".into(),
+                path: path.clone(),
+                inode: Some(inode),
+                start_byte,
+                end_byte: 8,
+                received_time_start: None,
+                received_time_end: None,
+                file_size: None,
+                content_fingerprint: None,
+                born: None,
+            };
+            let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+            let source = spool_source(&path);
+            let read = spool.read_batch_candidates(&source, 100, 1 << 20, Duration::ZERO);
+            assert_eq!(read.await.unwrap()[0].records.len(), 3);
+            let old = inode();
+            spool.replay_from_marker(&marker(old)).await.unwrap();
+            let at = i128::from(start_byte);
+            assert_eq!(spool.read_position(&marker(old)), Some(at), "the control");
+
+            // The old one stays, so that its inode number is not given again.
+            std::fs::rename(&path, dir.path().join(format!("old-{start_byte}"))).unwrap();
+            std::fs::write(&path, "new\n").unwrap();
+            let new = inode();
+            if the_read_fails {
+                let seen = SpoolSeen {
+                    inode: Some(new),
+                    file_size: 4,
+                    mtime: String::new(),
+                    content: None,
+                };
+                let why = Discontinuity::Rotated { from: old, to: new };
+                let failed = SpoolReadError {
+                    error: VtopError::Source("the read failed".into()),
+                    restart: Some(Box::new((why, seen))),
+                };
+                spool.apply_failed_read(&path, failed);
+            } else {
+                let read = spool.read_batch_candidates(&source, 100, 1 << 20, Duration::ZERO);
+                assert_eq!(read.await.unwrap()[0].records, vec![b"new".to_vec()]);
+            }
+            assert_eq!(spool.read_position(&marker(old)), None, "{start_byte}");
+            assert_eq!(spool.read_position(&marker(new)), Some(at), "{start_byte}");
+        }
     }
 
     // ---- replacement at the same inode (#578) -------------------------------
@@ -3212,6 +3289,7 @@ mod tests {
                 received_time_end: None,
                 file_size: Some(b.len() as u64),
                 content_fingerprint: ContentFingerprint::of(b.as_bytes()),
+                born: None,
             };
             spool.commit_progress(&recovered).await.unwrap();
             std::fs::OpenOptions::new()
@@ -3265,6 +3343,7 @@ mod tests {
                 received_time_end: None,
                 file_size: None,
                 content_fingerprint: None,
+                born: None,
             };
             spool.commit_progress(&recovered).await.unwrap();
 
@@ -3973,6 +4052,7 @@ mod tests {
                 mtime: String::new(),
                 content: None,
             },
+            born: None,
             discontinuity: None,
             cut: CutOutcome::None,
         };
