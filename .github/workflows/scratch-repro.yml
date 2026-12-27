@@ -1,0 +1,32 @@
+name: a rotated file with a crowd of later batches (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/crowded-*
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  both:
+    name: the change, and what it is based on
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal && rustup default stable
+    - name: the change
+      run: |
+        cp .github/scratch/repro.py /tmp/ && git checkout -q "$CHANGE" -- crates
+        python3 /tmp/repro.py . && cargo test -p vtop-cli --lib --no-default-features --locked a_range_whose_file_was_rotated_long_ago
+      env:
+        CHANGE: a2a805e7dc0e6a4d435426f19d794c090a97f1b6
+    - name: what it is based on
+      if: ${{ !cancelled() }}
+      run: |
+        git checkout -q bb8a65d27cb64b0cee8e7bf51d69eb218f3cf652 -- crates
+        python3 /tmp/repro.py . && cargo test -p vtop-cli --lib --no-default-features --locked a_range_whose_file_was_rotated_long_ago
