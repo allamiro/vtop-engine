@@ -108,9 +108,9 @@ code and the issues on 2026-12-09, and the data-safety counts and dates
 against the register on 2026-12-27, A3's engine soak against #726 on
 2026-12-21, what the lines say of B1 and B4 against the release gate on
 2026-12-24, and of A2 on 2026-12-26. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 20 rows
-found and fixed in pull requests, the most recent found on 2026-12-27 (#1356, in the file and
-syslog spool sources); before it, two found on 2026-12-26 (#1253, in the segment log
+[data-safety register](data-safety-register.md): 24 labelled issues and 21 rows
+found and fixed in pull requests, the two most recent found on 2026-12-27 (#1356, in the file and
+syslog spool sources, and #1360, in the syslog spool source); before them, two found on 2026-12-26 (#1253, in the segment log
 and the metadata log, and #1320, in the file source); before them, seven found on 2026-12-25 (#1197, in the
 Kafka source, #1208, in the file source, #1212, in the local directory backend, and #1220, #1234,
 #1239 and #1245, in broker replication); before them, two found on 2026-12-23 (#1175 and #1187, in the Kafka
@@ -118,8 +118,10 @@ source) and three on 2026-12-22 (#1091,
 in promotion, and #1134, in the engine's restart position, each fixed in part,
 and #1142, in broker replication and promotion);
 before them, #1030 on 2026-12-08 (in the file
-source) and #937 and #957 on 2026-11-23. Every one is fixed, ten in part, and the fixes of
-#1234, #1253, #1320 and #1356 are not released yet: with
+source) and #937 and #957 on 2026-11-23. Every one is fixed, eleven in part, and the fixes of
+#1234, #1253, #1320, #1356 and #1360 are not released yet: with
+#1360 a spool that cannot be opened while the engine starts can still lose lines
+([known limitations](limitations.md)); with
 #1356 a range that an earlier release skipped is not read again by v0.12.17; with
 #1320 the file is no longer deleted, but what was written after the engine had read past it is
 still not archived ([known limitations](limitations.md)); with
@@ -148,7 +150,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time, and shown on AWS S3 in one run only (v0.11.1); `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders; the 72-hour engine soak (`soak.yml`, `docs/SOAK_VALIDATION.md`: Kafka to the engine on a SQLite ledger to MinIO, with scheduled faults), which passed all 21 of its criteria on v0.12.0-rc.3 from 2026-12-11 to 2026-12-14 (#726).
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-27 in the file and syslog spool sources, in the register's last row; the engine's own most recent is the clock set back, found on 2026-12-22); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-27 in the syslog spool source, in the register's last row; the engine's own most recent is the clock set back, found on 2026-12-22); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** seven in the engine: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests, all fixed; #1134, a clock set back, found in a pull request, fixed in part. It reaches all three sources.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -173,7 +175,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview`: shares the file source's continuity code but has the thinnest evidence of the three sources.
 - **Tests and CI:** `crates/vtop-adapters/src/syslog_spool_source.rs`; the e2e smoke archives a seeded spool. No live test delivers through rsyslog or syslog-ng. The engine crash sweep's `sqlite-spool` leg kills the engine at every failpoint on a spool source.
 - **Open criteria:** a line whose time is RFC 3164 (no year or zone) gives the marker no time; A1, as for the file source. The crash sweep's spool leg, on SQLite, has no second fault and one batch in flight. Four more legs cover a store outage, a full disk, a PostgreSQL ledger, and two batches that fail in a store outage at the default width.
-- **Data-safety bugs:** five, shared with the file source: #558 and #578 labelled, #891 found in a pull request, all fixed; #1134 and #1356 found in pull requests, fixed in part.
+- **Data-safety bugs:** six, five of them shared with the file source: #558 and #578 labelled, #891 found in a pull request, all fixed; #1134 and #1356 found in pull requests, fixed in part. The spool source alone: #1360, found in a pull request, fixed in part.
 - **Docs:** `README.md` and `when-to-use.md` describe it as reading spool files a collector has written, and say data lost before the spool is out of reach.
 
 ### S3-compatible upload (`s3_native`)
