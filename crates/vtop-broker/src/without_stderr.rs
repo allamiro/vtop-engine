@@ -4,6 +4,7 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 const CHILD: &str = "VTOP_TEST_WITHOUT_STDERR";
 
@@ -37,4 +38,27 @@ pub(crate) fn child(test: &str, argument: &OsStr) -> Option<OsString> {
         "the test did not run: {stdout}"
     );
     None
+}
+
+/// In such a process: run `work` in a second thread and let the line it writes
+/// wait, as for a reader who does not read, until `done` holds. So `done` comes
+/// before the line. With the line first it never does, and only then the time
+/// limit counts.
+pub(crate) fn while_its_line_waits<T: Send>(
+    work: impl FnOnce() -> T + Send,
+    done: impl Fn() -> bool,
+) -> T {
+    std::thread::scope(|scope| {
+        // Taken in here: a panic releases it before the scope waits for `work`.
+        let stderr = std::io::stderr().lock();
+        let work = scope.spawn(work);
+        let until = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < until, "it waits for the line");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!work.is_finished(), "it wrote no line");
+        drop(stderr);
+        work.join().unwrap()
+    })
 }
