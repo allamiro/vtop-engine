@@ -92,11 +92,17 @@ impl Rig {
     }
 
     async fn start(&mut self) {
+        self.start_with(&[]).await;
+    }
+
+    /// Start with a ledger that refuses `refused`, each once.
+    async fn start_with(&mut self, refused: &[LedgerWrite]) {
         let streams = StreamsConfig { streams: vec![] };
         let mut engine = Box::pin(Engine::new(self.cfg.clone(), streams))
             .await
             .unwrap();
         engine.backend = self.store.clone();
+        FaultyLedger::install(&mut engine, refused).await;
         Box::pin(engine.recover()).await.unwrap();
         self.engine = Some(Box::new(engine));
     }
@@ -306,5 +312,92 @@ async fn a_file_is_not_deleted_before_its_first_range_is_archived() {
         for failed in [false, true] {
             is_archived_once(source, Before::Renamed, failed, true).await;
         }
+    }
+}
+
+/// A file was archived, and written over in place with the same first page and
+/// less after it. The first batch of that is VERIFIED and not recorded as
+/// committed when the engine stops, and the file grows past its old length. The
+/// position that the next start takes is of the old content.
+///
+/// `two`: the last batch of the old content is not recorded either. `silent`: the
+/// ledger does not answer when the start asks about the batch.
+async fn goes_on_after_its_verified_batch(source: Source, two: bool, silent: bool) {
+    let case = format!("{source:?}, two batches wait: {two}, no answer: {silent}");
+    let none = Vec::<String>::new();
+    let refused = [LedgerWrite::To(BatchState::SourceCommitted); 1_000];
+    let mut rig = Rig::new(source, false);
+    rig.cfg.batching.max_records = 1_000;
+    rig.start().await;
+    // 4,200 bytes, over the page a fingerprint covers.
+    rig.write("page", 210);
+    let page = std::fs::read(rig.path()).unwrap();
+    rig.settle().await;
+    if two {
+        FaultyLedger::install(rig.engine.as_mut().unwrap(), &refused).await;
+    }
+    rig.write("old", 4);
+    rig.settle().await;
+    if !two {
+        let control = [none.clone(), none.clone()];
+        assert_eq!(
+            rig.missing_and_twice().await,
+            control,
+            "{case}: the control"
+        );
+        FaultyLedger::install(rig.engine.as_mut().unwrap(), &refused).await;
+    }
+
+    std::fs::write(rig.path(), page).unwrap();
+    rig.write("fresh", 2);
+    rig.settle().await;
+    let rows = rig.rows().await;
+    let mut waiting: Vec<i128> = rows
+        .iter()
+        .filter(|row| row.state == BatchState::Verified)
+        .map(|row| end_position(&row.progress_end))
+        .collect();
+    waiting.sort_unstable();
+    let want: &[i128] = if two { &[4_240, 4_280] } else { &[4_240] };
+    assert_eq!(waiting, want, "{case}: {rows:?}");
+    rig.engine = None;
+
+    // From 4,240 to 4,440, over the 4,280 that were archived before.
+    rig.write("later", 10);
+    let refused: &[LedgerWrite] = if silent { &[LedgerWrite::Copies] } else { &[] };
+    for refused in [refused, &[]] {
+        rig.start_with(refused).await;
+        rig.settle().await;
+        let [missing, twice] = rig.missing_and_twice().await;
+        let rows = rig.rows().await;
+        assert_eq!(missing, none, "missing: {case}: {rows:?}");
+        // The page is in both contents.
+        let twice: Vec<_> = twice.iter().filter(|l| !l.starts_with("page")).collect();
+        assert!(twice.is_empty(), "twice: {case}: {twice:?}: {rows:?}");
+        rig.engine = None;
+    }
+}
+
+/// The spool first: it is the one that can lose lines here.
+const SOURCES: [Source; 3] = [Source::SyslogSpool, Source::File, Source::WholeFile];
+
+#[tokio::test]
+async fn a_rewritten_file_goes_on_after_its_verified_batch() {
+    for source in SOURCES {
+        goes_on_after_its_verified_batch(source, false, false).await;
+    }
+}
+
+#[tokio::test]
+async fn a_rewritten_file_goes_on_there_when_the_ledger_does_not_answer() {
+    for source in SOURCES {
+        goes_on_after_its_verified_batch(source, false, true).await;
+    }
+}
+
+#[tokio::test]
+async fn a_rewritten_file_goes_on_there_when_a_batch_of_the_old_content_waits_too() {
+    for source in SOURCES {
+        goes_on_after_its_verified_batch(source, true, false).await;
     }
 }
