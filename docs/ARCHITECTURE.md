@@ -618,6 +618,27 @@ What follows from that, in the engine:
     that was removed or changed since: that says nothing about the store. A file
     with a range that this engine reads again itself is not asked for before that
     range is archived.
+  - A range of the file failed, and was read again when the file had other bytes.
+    That read is archived, and the first bytes can be back in the file by now. Then
+    they are in the file only, and the digest of what is read after that is of them
+    too. So such a file is asked for also when this process archived all of it, and
+    is held against the digest that the re-read recorded, in one read of the file
+    beside the read passes, for however many ranges. If the bytes are others, or the
+    re-read recorded no digest, the file is kept (`not_archived` or `unprovable`). A
+    re-read below the position is known by its row, also after a restart. One
+    through the descriptor of a file that had left its path is known to the process
+    that made it; after a restart its row shows it if it has the end of the failed
+    batch and another digest, or no digest at all. The digest of the row at the end
+    of the file is compared in the same read: the file can have the bytes of the
+    re-read then and its first ones a moment later. If two of these batches end at
+    one byte and have different digests, the file is kept: it can hold the bytes of
+    one of them only. The digests of 131,072 batches are held for a file, which takes
+    5 MB. If more have to be compared, the file is kept as `unprovable`. After a re-read
+    through a descriptor that is every batch of the file. The files that wait for a read
+    of the ledger hold 524,288 together, and one more waits for a later round. An
+    answer does not count if a range was read again since the question. To record
+    that digest, a re-read goes on from the row that ends where it begins. This
+    costs a read of less than 64 KiB, and it needs `delete_after_commit`.
 
   The requests run beside the read passes, for four files at once with four
   requests each. There are two requests for a batch: 2,000 for a file of 1,000
@@ -641,18 +662,21 @@ What follows from that, in the engine:
   for as they come, so the memory it takes does not grow with the history of a
   file. A file with more names is kept until somebody removes it
   (`archive_unknown`), and so is one that is not found in eight reads. One with
-  more retired batches is kept until `engine.ledger_retention_days` prunes them,
-  or somebody removes it. The files of a round have no answer if more than 1,000 batches
+  more retired batches is kept until somebody removes it. The files of a round have no answer if more than 1,000 batches
   were created at one instant, which no engine writes. The rows that a scan saw
   are added up and compared with those that are read afterwards: if one was pruned
   in between, the file has no answer and is asked for again later. The same is done
   with the batches under the file's own path, if they are more than 500: they are
-  read once without a question to the store. Batches that
-  were pruned from the ledger
-  (`engine.ledger_retention_days`) are not known any more: the rows that are left
-  decide, there is always the newest one, and before the file is deleted a line in
-  the log (`archive_partly_asked`) names it and the part that was not asked for:
-  its batches were pruned, or it was never archived.
+  read once without a question to the store.
+
+  If the ledger has no committed batch of a part of the file in the end, the file is
+  kept, and counted as `unprovable`. The batch was pruned
+  (`engine.ledger_retention_days`), or it failed and its row was never written: the
+  ledger does not tell which. So a batch that keeps a file does not have to stay in
+  the ledger for that. One WARN (`archive_no_row`), at most once a minute, says how
+  many files these are, and the bytes of the first; at DEBUG each one is named. Such
+  a file is looked at again when more of it is archived, and at each start. A file of
+  one batch always has its row, because the newest row of a path is never pruned.
 - **A configured path that is a symbolic link is never deleted.** A rename
   moves the link, not its target: #631's delete removed the link, left the
   target, and dropped the cursor, so a writer still writing to the target
@@ -1184,7 +1208,8 @@ Limits, stated plainly:
     (under 64 KiB) and checks that they, after the row's chain value, give
     the row's digest; when they do not, or the row has none, that cursor
     records no digest until it reads the file from byte 0 again. A re-read
-    of a rotated file records none either. A file adopted by a running rename
+    of a rotated file, or of a range below the position, has one with
+    `delete_after_commit` only. A file adopted by a running rename
     carries its digest on if all that was read of it was committed by then,
     and else records none. With `delete_after_commit` a rewind to the committed
     end carries that end's digest on.
@@ -1341,8 +1366,7 @@ is compared with the digest that its row has, once, as in
 [section 7.2](#72-rotation-and-truncation-of-file-and-spool-sources). If they are
 the same, it is the range's file, whose clock was set back, and the range is read
 from it. A row written before v0.12.0 has no digest, and the row of a range that was
-itself read again often has none (with `delete_after_commit` it has one, unless later
-lines were archived first): there a page that begins at byte 0 and reaches to the end
+itself read again often has none (with `delete_after_commit` it mostly has one): there a page that begins at byte 0 and reaches to the end
 of the range is compared instead. If the bytes are others, or if there is neither, it
 is a new file with the inode of a deleted one, and
 the range is reported as missing: its ERROR line and its count

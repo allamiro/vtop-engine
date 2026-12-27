@@ -239,7 +239,7 @@ fn in_bytes(text: &str) -> Vec<u8> {
 /// the same objects are asked for. So many rows after each other have the same
 /// time.
 async fn the_answers_are_those_of_every_row(on: Ledger, of_one_instant: u32) {
-    let mut seen = [0; 6];
+    let mut seen = [0; 7];
     for seed in 0..HISTORIES {
         let (batches, files) = history(&mut Dice(seed));
         for (path, there) in files.iter().filter(|(_, there)| there.archived > 0) {
@@ -249,6 +249,7 @@ async fn the_answers_are_those_of_every_row(on: Ledger, of_one_instant: u32) {
                 path: name(path),
                 inode: 0,
                 end_byte: (there.archived * LETTER) as u64,
+                read_apart: 0,
             };
             std::fs::write(&question.path, in_bytes(&there.text)).unwrap();
             let own = std::fs::metadata(&question.path).unwrap().ino();
@@ -321,18 +322,31 @@ async fn the_answers_are_those_of_every_row(on: Ledger, of_one_instant: u32) {
                 seen[0] += 1;
                 continue;
             }
-            assert_eq!(found.answer, ArchiveAnswer::There, "{at}");
-            assert_eq!(found.not_asked, file.open.first().copied(), "{at}");
-            seen[1] += 1;
+            // The file is as every row recorded it, so only a digest that is not
+            // there can keep it.
+            if file.again.unknown().is_some() {
+                let is_kept = matches!(found.answer, ArchiveAnswer::Unproven(_));
+                assert!(is_kept, "{:?}, {at}", found.answer);
+                seen[6] += 1;
+                continue;
+            }
             seen[2] += usize::from(elsewhere);
-            seen[3] += usize::from(found.not_asked.is_some());
+            if let Some(&(from, to)) = file.open.first() {
+                assert_eq!(found.answer, ArchiveAnswer::NoRow { from, to }, "{at}");
+                seen[3] += 1;
+                continue;
+            }
+            assert_eq!(found.answer, ArchiveAnswer::There, "{at}");
+            seen[1] += 1;
         }
     }
-    let [unknown, there, elsewhere, partly, held, too_often] = seen;
-    println!("{unknown} unknown, {there} there, {elsewhere} with rows elsewhere, {partly} partly");
+    let [unknown, there, elsewhere, partly, held, too_often, unproven] = seen;
+    println!("{unknown} unknown, {there} there, {partly} partly, {elsewhere} with rows elsewhere");
     println!("{held} kept for a batch that is not archived, {too_often} of them without need");
-    assert!(unknown >= 3 && there >= 80 && elsewhere >= 25 && partly >= 15);
+    println!("{unproven} kept for a range that was read again");
+    assert!(unknown >= 3 && there >= 80 && elsewhere >= 25 && partly >= 20);
     assert!(held >= 10 && too_often * 4 <= held);
+    assert!(unproven >= 10);
 }
 
 #[tokio::test]

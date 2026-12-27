@@ -137,7 +137,8 @@ it, and is not in the archive. [What to do](troubleshooting.md).
 - **A file that a release before v0.12.0 archived a part of has no digest, and is never
   deleted.** Every such file that is still in the source directories is concerned: those that
   waited for their delete or were still being read at the upgrade from v0.11 or earlier, and,
-  if you turn `delete_after_commit` on only now, all that were archived before v0.12.0. Before
+  if you turn `delete_after_commit` on only now, all that were archived before v0.12.0. That
+  is so for files from before v0.7.0 as well, which earlier releases deleted. Before
   the upgrade, let the old release finish: wait until it has deleted what it archived. What is
   left after it: the WARN `nothing recorded a digest of the N bytes` names the first file, and
   INFO lines name the others. Copy each to a new name that a pattern matches, which archives it
@@ -146,6 +147,30 @@ it, and is not in the archive. [What to do](troubleshooting.md).
   an hour later, or after a restart. No alert covers these files, and they take up disk space:
   `vtop_file_delete_decisions_total{outcome="unprovable"}` counts them. A few files of v0.12
   have no digest either: those that were renamed while a batch of them was on its way.
+- **A file of which a range failed and was read again is compared with that read too.** The
+  file can have been changed by then and changed back since. The failed bytes are then in the
+  file only, and earlier releases deleted it. The WARN says `A range of it failed and was read
+  again`. For this the engine asks the store for the whole archive of such a file, and reads the
+  file one time more. If that takes more than an hour, the file is kept until the next start.
+- **Such a file from before the upgrade is kept until you remove it.** Earlier releases recorded no digest
+  for most of these reads, so nothing can be compared. Before the upgrade, let the old release
+  finish and delete what it archived. What is left after it is named once in each run of the
+  engine: `their row in the ledger has no digest to compare the file with`. Copy it to a new name
+  that a pattern matches, which archives it again, or remove it yourself once you have compared it
+  with the archive. It is counted as `unprovable`.
+- **A file is kept if the ledger has no row of a part of it.** Earlier releases deleted it, with an
+  INFO line `the store was not asked for a part of`. The part can be one that failed and never had a
+  row, and then the file is the only copy. If you set `engine.ledger_retention_days` or run `vtopctl
+  prune-ledger`, expect such files among those that were archived in more than one batch and not
+  deleted before the engine was started again, or of which a failed range was read again after the
+  file had left its path: a file that is written for longer than the retention, one that a process
+  holds open for so long, and all old files if you turn `delete_after_commit` on later. One WARN, at
+  most once a minute, says how many they are and names the first with its bytes: `the ledger has no
+  committed batch of a part of each`. They are counted as `unprovable`, and they take up disk space
+  until you remove them. [How to list all of them and be rid of them](troubleshooting.md). Do not go
+  by `vtopctl audit-coverage`: it does not judge what lies below the first range it has a row of,
+  and says `ok` also if those bytes were never archived. Without retention, and for a file of one
+  batch, nothing changes.
 - **A file whose times moved after it was read is compared too.** It is kept as before. If it
   holds what was archived the count stays `metadata_changed`, and the line now says so. If it
   does not, it is counted as `not_archived`. Such a file is not deleted, so it is read in full
