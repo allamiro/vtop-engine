@@ -1,0 +1,57 @@
+name: histories (throwaway)
+on:
+  push:
+    branches: ["scratch/rewritten-histories"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-histories
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+  RUST_BACKTRACE: 0
+jobs:
+  play:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {group: v0.12, spool: 6000, file: 0}
+          - {group: main, spool: 6000, file: 0}
+          - {group: files, spool: 0, file: 6000}
+    name: histories, ${{ matrix.group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: cp -r .github/scratch "$RUNNER_TEMP/scratch"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: play them
+        timeout-minutes: 110
+        run: python3 "$RUNNER_TEMP/scratch/compare.py" ${{ matrix.group }} ${{ matrix.spool }} ${{ matrix.file }}
+      - name: the shortest
+        if: ${{ !cancelled() }}
+        timeout-minutes: 50
+        run: python3 "$RUNNER_TEMP/scratch/compare.py" ${{ matrix.group }} --shorten 30
+  narrow:
+    needs: play
+    if: ${{ !cancelled() }}
+    name: the new rule, its own tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: git checkout -q --force --detach 939d29b0efbbeb73a996898e68399d5cfbcfa3b0
+      - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+      - run: cargo clippy -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --all-targets --locked -- -D warnings
+      - run: |
+          set -o pipefail
+          cargo test -p vtop-state -p vtop-adapters --no-default-features --lib --locked --no-fail-fast 2>&1 | tee a.log
+      - run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --lib --locked --no-fail-fast 2>&1 | tee b.log
