@@ -1,0 +1,94 @@
+name: scratch delete old rows (throwaway)
+on:
+  push:
+    branches: [scratch/delete-old-rows]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: It compiles
+        timeout-minutes: 45
+        run: cargo check -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked --keep-going
+      - name: The files that changed
+        if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-core -p vtop-state -p vtop-adapters --lib --locked --no-fail-fast
+      - if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --lib -- --nocapture archive_check source_matrix::deleted 2>&1 | tee lib.log
+          grep -E 'kept without a digest|kept for a batch' lib.log
+      - if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --test integration_delete_restart --locked --no-fail-fast 2>&1 | tee delete.log
+      - if: always()
+        run: cargo clippy -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked -- -D warnings
+      - name: Without each part its test fails
+        if: ${{ !cancelled() }}
+        timeout-minutes: 200
+        run: |
+          cat > /tmp/put.py <<'P'
+          import sys
+          p, a, b = sys.argv[1:]
+          s = open(p).read()
+          assert s.count(a) == 1, a
+          open(p, 'w').write(s.replace(a, b))
+          P
+          bad=0
+          without() {
+            echo "::group::$1: $2 ($6)"
+            cp "$1" /tmp/keep.rs
+            python3 /tmp/put.py "$1" "$2" "$3"
+            cargo test $5 --locked -- $6 2>&1 | tee /tmp/lost.log || true
+            cp /tmp/keep.rs "$1"
+            echo "::endgroup::"
+            if grep -q "test result: FAILED. 0 passed; $4 failed" /tmp/lost.log; then
+              echo "fails without: $2"
+            else
+              echo "NOT CAUGHT: $2"; bad=1
+            fi
+          }
+          without crates/vtop-cli/src/archive_check.rs 'let is_held = is_again || !range.is_dated;' 'let is_held = is_again;' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_is_held_to_what_each_batch_of_an_earlier'
+          without crates/vtop-cli/src/archive_check.rs 'let is_held = is_again || !range.is_dated;' 'let is_held = is_again;' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --test integration_delete_restart' 'a_file_written_over_after_an_earlier_release'
+          without crates/vtop-cli/src/archive_check.rs 'let is_held = is_again || !range.is_dated;' 'let is_held = is_again || range.is_dated || !range.is_dated;' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_is_held_to_what_each_batch_of_an_earlier'
+          without crates/vtop-cli/src/archive_check.rs 'let is_held = is_again || !range.is_dated;' 'let is_held = is_again;' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_with_too_many_batches_to_compare'
+          without crates/vtop-cli/src/archive_check.rs $'            ends.extend(self.last);\n' '' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_is_held_to_what_the_row_at_its_end'
+          without crates/vtop-cli/src/archive_check.rs 'if is_the_last && !self.is_any_again {' 'if is_the_last {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_of_one_batch_is_compared_by_the_delete'
+          without crates/vtop-cli/src/archive_check.rs 'if is_the_last && !self.is_any_again {' 'if false && is_the_last {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_of_one_batch_is_compared_by_the_delete'
+          without crates/vtop-cli/src/archive_check.rs '[(at, _)] if at == end)' '[(_, _)] if end == end)' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_of_one_batch_is_compared_by_the_delete'
+          without crates/vtop-cli/src/archive_check.rs 'let since = if file.again.is_any_again {' 'let since = if true || file.again.is_any_again {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_is_held_to_what_each_batch_of_an_earlier'
+          without crates/vtop-cli/src/archive_check.rs 'let why = if file.again.is_any_again {' 'let why = if true || file.again.is_any_again {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_with_too_many_batches_to_compare'
+          without crates/vtop-cli/src/archive_check.rs 'two[0].0 == two[1].0' 'two[0].0 == two[1].0 && two[0] == two[1]' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'a_file_is_held_to_what_the_row_at_its_end'
+          without crates/vtop-cli/src/archive_check.rs '} else if compared < STORE_ANSWER_HOLDS / 2 {' '} else if compared < STORE_ANSWER_HOLDS {' 1 '-p vtop-cli --no-default-features --features postgres,failpoints --lib' 'the_answer_of_the_store_holds_for_an_hour'
+          git diff --exit-code -- crates
+          exit $bad
