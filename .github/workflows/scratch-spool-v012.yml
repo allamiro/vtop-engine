@@ -1,0 +1,42 @@
+name: a spool written over goes on after its waiting batch, v0.12.x (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/spool-v012-*
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  quick:
+    name: clippy, the new tests, and without each part
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+    - run: cargo fmt --all --check
+    - if: ${{ !cancelled() }}
+      run: bash scripts/check-naming.sh
+    - if: ${{ !cancelled() }}
+      run: cargo clippy -p vtop-cli -p vtop-adapters --no-default-features --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      run: python3 .github/scratch/without.py
+  workspace:
+    name: the whole workspace, as in CI
+    needs: quick
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal -c clippy && rustup default stable
+    - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+    - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - if: ${{ !cancelled() }}
+      run: cargo test --workspace --locked --no-fail-fast
