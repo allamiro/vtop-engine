@@ -1907,18 +1907,42 @@ impl AdminClient {
         from_epoch: u64,
         limit: u16,
     ) -> TransportResult<AdminReadRangeTransitionsResponse> {
-        let frame = self
-            .round_trip(VtpmFrame {
-                kind: KIND_ADMIN_READ_RANGE_TRANSITIONS_REQ,
-                payload: AdminReadRangeTransitionsRequest {
-                    topic_uuid,
-                    range_uuid,
-                    from_epoch,
-                    limit,
-                }
-                .encode(),
-            })
-            .await?;
+        self.transitions_read(topic_uuid, range_uuid, from_epoch, limit, true)
+            .await
+    }
+
+    /// [`Self::read_range_transitions`], for a read besides the regular requests, as
+    /// [`Self::look_at_range_lease`] is for the lease.
+    pub async fn look_at_range_transitions(
+        &self,
+        topic_uuid: uuid::Uuid,
+        range_uuid: uuid::Uuid,
+        from_epoch: u64,
+        limit: u16,
+    ) -> TransportResult<AdminReadRangeTransitionsResponse> {
+        self.transitions_read(topic_uuid, range_uuid, from_epoch, limit, false)
+            .await
+    }
+
+    async fn transitions_read(
+        &self,
+        topic_uuid: uuid::Uuid,
+        range_uuid: uuid::Uuid,
+        from_epoch: u64,
+        limit: u16,
+        counts: bool,
+    ) -> TransportResult<AdminReadRangeTransitionsResponse> {
+        let request = VtpmFrame {
+            kind: KIND_ADMIN_READ_RANGE_TRANSITIONS_REQ,
+            payload: AdminReadRangeTransitionsRequest {
+                topic_uuid,
+                range_uuid,
+                from_epoch,
+                limit,
+            }
+            .encode(),
+        };
+        let (_, frame) = self.round_trip_counted(request, counts).await?;
         match frame.kind {
             KIND_ADMIN_READ_RANGE_TRANSITIONS_RESP => {
                 Ok(AdminReadRangeTransitionsResponse::decode(&frame.payload)?)

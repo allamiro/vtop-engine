@@ -24,8 +24,8 @@
 
 use crate::lease_agent::{
     virtual_clock, CandidateLocalView, Enough, EpochAnswer, KnownReplicas, LeaseAgent,
-    LeaseAgentConfig, LeaseMetadata, LeasePublisher, PeekedReplica, PromotionRefusals, QuorumProbe,
-    ReplicaPeek, BLIND_CAMPAIGN_FIRST,
+    LeaseAgentConfig, LeaseMetadata, LeasePublisher, LedGrant, PeekedReplica, PromotionRefusals,
+    QuorumProbe, ReplicaPeek, BLIND_CAMPAIGN_FIRST,
 };
 use crate::promotion::{fenced_lineage, ReplicaProbe};
 use std::io::Write;
@@ -64,6 +64,7 @@ mod used_epochs;
 
 const SEED: u64 = 0x5eed_0727;
 const DATA_DIR: &str = "/node";
+const BOOT: Uuid = Uuid::from_u128(0xB0);
 pub(crate) const TOPIC: Uuid = Uuid::from_u128(0x70);
 pub(crate) const RANGE: Uuid = Uuid::from_u128(0x71);
 /// Records every replica holds before the first failure.
@@ -110,6 +111,8 @@ pub(crate) struct Metadata {
     cut_off: AtomicBool,
     /// Whether promotions cannot be recorded, though leases are granted.
     records_nothing: AtomicBool,
+    /// Whether it answers no question about the grants it has made.
+    tells_no_grants: AtomicBool,
     /// Whether the next grant is applied and its answer lost, and the client
     /// tells the agent to make the request again.
     loses_a_grant: AtomicBool,
@@ -132,6 +135,7 @@ impl Metadata {
             applied: Mutex::default(),
             cut_off: AtomicBool::default(),
             records_nothing: AtomicBool::default(),
+            tells_no_grants: AtomicBool::default(),
             loses_a_grant: AtomicBool::default(),
             holds_back: tokio::sync::watch::Sender::new(None),
             grants_asked: Mutex::default(),
@@ -172,10 +176,15 @@ impl Metadata {
 
     /// Grant the free lease to `holder`, whether or not it is there to serve it.
     pub(crate) fn grant(&self, holder: Uuid) -> u64 {
+        self.grant_by_a_clock_ahead(holder, Duration::ZERO)
+    }
+
+    /// The same, asked for by a node whose clock is `ahead`.
+    fn grant_by_a_clock_ahead(&self, holder: Uuid, ahead: Duration) -> u64 {
         let (_, answer) = self.apply(&MetadataCommand::AcquireRangeLease {
             env: CommandEnvelope {
                 request_id: Uuid::new_v4(),
-                issued_at_ms: wall_ms(),
+                issued_at_ms: wall_ms() + ahead.as_millis() as i64,
             },
             topic_uuid: TOPIC,
             range_uuid: RANGE,
@@ -186,6 +195,29 @@ impl Metadata {
         match answer {
             MetadataResponse::LeaseGranted { fencing_epoch } => fencing_epoch,
             other => panic!("the lease was free: {other:?}"),
+        }
+    }
+
+    /// Renew the lease that `node` holds at `epoch` for a lease length, by a clock that
+    /// jumps ahead. Step by step: metadata renews no lease that has run out.
+    fn renewed_by_a_clock_ahead(&self, node: usize, epoch: u64) {
+        let lease = CONFIG.lease_duration;
+        for ahead in [lease / 2, lease, 3 * lease / 2] {
+            let (_, answer) = self.apply(&MetadataCommand::RenewRangeLease {
+                env: CommandEnvelope {
+                    request_id: Uuid::new_v4(),
+                    issued_at_ms: wall_ms() + ahead.as_millis() as i64,
+                },
+                topic_uuid: TOPIC,
+                range_uuid: RANGE,
+                holder_node_uuid: node_id(node),
+                expected_fencing_epoch: epoch,
+                lease_duration_ms: lease.as_millis() as u64,
+            });
+            assert!(
+                matches!(answer, MetadataResponse::LeaseGranted { .. }),
+                "{answer:?}"
+            );
         }
     }
 
@@ -314,6 +346,9 @@ impl LeaseMetadata for Metadata {
         from_epoch: u64,
         limit: u16,
     ) -> TransportResult<AdminReadRangeTransitionsResponse> {
+        if self.tells_no_grants.load(Ordering::SeqCst) {
+            return Err(TransportError::Closed);
+        }
         Ok(self.read(
             |state, read_at_applied_index| AdminReadRangeTransitionsResponse {
                 found: true,
@@ -633,6 +668,11 @@ struct Cluster {
     members: Vec<usize>,
     /// The `fencing_epoch` a node is configured with when it starts.
     configured_epoch: u64,
+    /// Where a node that starts writes down which grant it leads under. `None` if it
+    /// cannot lock its data directory.
+    led_grant_in: Option<&'static str>,
+    /// The boot id of the machine that a node starts on.
+    boot: Option<Uuid>,
     metadata: Arc<Metadata>,
     disks: [SimStorage; 3],
     replicas: Replicas,
@@ -702,6 +742,8 @@ impl Cluster {
             config,
             members: (0..3).collect(),
             configured_epoch: 0,
+            led_grant_in: Some(DATA_DIR),
+            boot: Some(BOOT),
             metadata: Metadata::with_the_range(),
             disks,
             replicas: Arc::default(),
@@ -752,7 +794,11 @@ impl Cluster {
             probe,
         )
         .expect("a valid lease configuration")
-        .with_refusal_counters(Arc::clone(&self.refusals[node]));
+        .with_refusal_counters(Arc::clone(&self.refusals[node]))
+        .with_led_grant(self.led_grant_in.map(|dir| {
+            let env = self.disks[node].env(SEED);
+            LedGrant::in_locked(&env, std::path::Path::new(dir), self.boot)
+        }));
         let (release, released) = tokio::sync::watch::channel(false);
         self.releases.push(release);
         self.agents[node] = Some(tokio::spawn(agent.run(released)));
