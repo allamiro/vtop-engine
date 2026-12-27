@@ -471,6 +471,35 @@ several for that inode, treat the range as lost. `vtopctl list-batches` does not
 decide it. `vtopctl --json list-batches --source <path>` has the `range` of each
 batch, with the inode, but only the audit puts the ranges together.
 
+If the ERROR line says `its file was written again`, the audit does not decide. It shows the
+range as archived, and what is archived is what a later read found there. The question is
+what the first read had found, and whether that is missing. With `delete_after_commit`, first
+copy the file to a name that no source pattern matches, because the engine can delete it while
+you compare (see below):
+
+1. Find the later batch. `vtopctl --json list-batches --source <path>` lists the newest first.
+   It is the one whose `state` is `source_committed`, with the same `inode` and the same
+   `end_byte` in its `range`, and a later `created_at` than the failed batch. If its
+   `start_byte` is above that of the failed batch, the range was read in other parts: take
+   the `source_committed` batches before it as well, down to the start of the failed range.
+   If there is no such batch, or a part is missing between them, the archive does not have
+   the range as it is in the file now: the later read can have failed too, and the engine
+   then tries it again. Keep the file, it can be the only copy, and look again later.
+2. For each of these batches take the object of its `object_uri`, decompress it, and compare
+   its lines with the bytes from its `start_byte` to its `end_byte` in the file (the command
+   below cuts them out). If they are the same, the archive has all that the file holds in this
+   place now. If they differ, the file was changed once more, and what it holds there now is
+   not in the archive. Keep the file, and archive it from a copy, as described below.
+3. Ask what writes the file. If it fills a file out of order, as a download in several
+   streams or a copy that sets the length first, the first read found NUL bytes where there
+   is data now, and nothing is missing. If it changes what it has written before, the first
+   content is not in the archive: take it from a copy of the file from before.
+
+The row of the failed batch stays open, and no command closes it. So the ERROR line comes back
+at every start and counts the range again. Once the file is removed, the line gives another
+reason (`nothing is at its path`); it is the same range if the path, the inode and the bytes
+are the same. Once you have judged it, that line needs nothing more for this range.
+
 The audit takes a file that was deleted and made again with the same inode number and
 the same first bytes (it compares up to 4,096) for one file, unless the new one was seen
 shorter than what had been read of the old one. If that can have happened, treat the range
@@ -490,7 +519,32 @@ What the audit reports for a range that is lost:
 With `delete_after_commit`, a file that is still at its path is not deleted then. It is
 counted in `vtop_file_delete_decisions_total{outcome="not_archived"}`, and a WARN line
 says `were given up, and no batch is known to hold them`, once for each start. What is
-left of the range can be in that file only.
+left of the range can be in that file only. The engine does not delete such a file while the
+range is marked as missing. One case takes the mark away: the file was written again, the later
+content of the same range failed too, and that one is archived after the range was given up. The
+file can then be deleted, so copy it before you compare. Nor does the engine compare the rest of
+such a file with the archive. So the three steps above are not enough to
+remove it: they judge the range, not the rest. To be rid of the file, have a copy of all of it
+archived first, while the engine runs:
+
+1. Wait until nothing writes to the file (`fuser <file>` names no process), and note its
+   `sha256sum`.
+2. Copy it to a name that no source pattern matches, on the same filesystem. Only without
+   `whole_file`: if the last line has no newline at its end, add one to the copy, because the
+   engine does not archive such a line. Note the size of the copy.
+3. Rename the copy with `mv` to a name that a pattern matches and that no file has had before.
+4. Wait until the copy is archived. `vtopctl --json list-batches --state source_committed
+   --source <new path>` then lists batches whose ranges begin at byte 0, follow each other
+   without a gap, and end at the size of the copy. That the copy is gone from its path is not
+   enough to go by. If the first batch does not begin at byte 0, or a part is missing, keep
+   the old file.
+5. Take the `sha256sum` of the old file again. If it is still the same, remove the old file. If
+   not, something wrote to it: begin again with another new name.
+
+The lines of the file that were archived before are then in the archive twice, under both names.
+In whole-file mode the copy is one more object with all of the file, and the older objects stay.
+The engine deletes the copy itself, as it does any archived file. If the first content of the
+range is missing, no copy of this file brings it back.
 
 **What to do.** Recover the range from another copy of the source data if one
 exists. For a file that was copied and truncated (`copytruncate`), that is the copy.
@@ -518,18 +572,31 @@ archived. And for that Kafka line at a start, only if
 `vtopctl audit-coverage` shows no `hole` for the range under the old topic's id and
 the log has no `the brokers do not agree` line for that topic. For a file,
 whole-file or syslog spool range named at a start, only if the audit shows it as
-archived, as described above.
+archived, as described above, and, if the line says `its file was written again`, the
+three steps show that nothing is missing.
 Otherwise never: a range is missing from the archive.
 
 ## VtopRecoveryLedgerWriteFailed
 
 **What it means.** At startup, recovery decided to re-read a range (a batch
 that failed, or one left unfinished by a crash) and the state store refused
-the write that records that decision. Recovery held the range instead of
-rewinding it. Nothing is lost: a held range holds back every `VERIFIED` range
-above it in its source unit, and a rewind above it starts at the held range,
-so the range is read again with the ranges above it. Those ranges are archived
-twice. The state store refusing writes is the problem to fix.
+the write that records that decision. The state store refusing writes is the
+problem to fix. What happens to the range depends on where it is:
+
+- Nothing above it was committed. Recovery held the range instead of
+  rewinding it. Nothing is lost: a held range holds back every `VERIFIED` range
+  above it in its source unit, and a rewind above it starts at the held range,
+  so the range is read again with the ranges above it. Those ranges are archived
+  twice.
+- Ranges above it are committed already (file, whole-file and syslog spool
+  sources). This process does not read the range again; the next start does,
+  if the file is still there. Until then the file can hold the only copy, so
+  keep it: do not remove it, and do not let a rotation remove it. With
+  `delete_after_commit` the engine does not delete it. The ERROR line says
+  `this process leaves it; the next start decides again`. If the file could
+  not be opened at this start either, the line is the one of the first case
+  (`The engine did not hand it back on its own`). So if in doubt,
+  keep the file, or the Kafka topic, until the range is archived.
 
 **What the engine already did.** It counted the range in
 `vtop_recovery_held_total{reason="ledger_write_failed"}` and logged an ERROR
@@ -547,7 +614,8 @@ series is not primed, so it exists only on an engine that held a range at its
 last start; the alert clears after a restart that holds nothing.
 
 **When it is safe to ignore.** Not while it fires: the next write the state
-store refuses may be a commit.
+store refuses may be a commit, and a range below what is committed waits for
+the restart.
 
 ## VtopMultipartSessionsPiling
 

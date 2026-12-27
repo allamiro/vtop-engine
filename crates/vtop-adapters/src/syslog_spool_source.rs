@@ -1645,7 +1645,7 @@ impl SourceAdapter for SyslogSpoolSource {
         let evidence = Evidence::of(start, end)?;
         Some(evidence.reach(
             std::iter::empty(),
-            None::<fn(&str, u64) -> std::io::Result<Vec<std::path::PathBuf>>>,
+            None::<fn(&str, u64) -> (Vec<std::path::PathBuf>, Option<std::io::Error>)>,
             Kind::Spool,
             &TelemetryFormat::Syslog,
             // A spool's markers have no ctime, so none is taken for a new one.
