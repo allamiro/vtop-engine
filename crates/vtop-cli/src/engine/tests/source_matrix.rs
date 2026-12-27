@@ -50,6 +50,7 @@ mod late;
 mod old_seed;
 mod owed;
 mod unreadable;
+mod written_over;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -236,6 +237,9 @@ scenarios! {
     /// The same as the first, and the file cannot be opened while the engine starts.
     RewrittenAndCommitNotRecordedAndUnreadable =>
         a_rewritten_file_not_recorded_as_committed_that_cannot_be_opened_at_the_start,
+    /// The same, and the engine is killed while the first batch of the new content is
+    /// on the wire. The file can be opened.
+    RewrittenAndKilled => a_rewritten_file_whose_first_batch_was_on_the_wire,
     /// A batch fails and its source grows before the range is read again.
     GrownBeforeReRead => a_failed_range_whose_source_grows_before_it_is_read_again,
     /// More is waiting than the engine may hold, and the store is stalled.
@@ -441,6 +445,8 @@ const ROUTINE: &[&str] = &[
     "is VERIFIED, but an earlier range of the same source failed",
     "is waiting for the source to commit past it",
     "not committing a VERIFIED range above a range of the same source",
+    "recovery: not committing a VERIFIED batch of syslog spool",
+    "the ledger did not say whether batch",
     "read does not continue the buffered window",
     // Of a range whose file cannot be opened now, or was committed past.
     "not given up: the engine tries again, at least once a minute",
@@ -826,14 +832,7 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                 Outcome::once().twice(&["second"]),
             ),
         },
-        LowerCommitNotRecorded => match source {
-            File | WholeFile | Kafka => Runs(Outcome::once()),
-            SyslogSpool => Repeats(
-                "a spool that was written over is not told apart, so the lower batch sets the \
-                 position back to its end",
-                Outcome::once().twice(&["second"]),
-            ),
-        },
+        LowerCommitNotRecorded => Runs(Outcome::once()),
         LowerCommitNotRecordedAndNoAnswer => match source {
             File | WholeFile | SyslogSpool => Repeats(
                 "not known to be older, the lower batch sets the position back to its end",
@@ -841,21 +840,11 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             ),
             Kafka => NotApplicable("it is not asked which row is older: the position only goes on"),
         },
-        LowerCommitNotRecordedAndStoreUnreadable => match source {
-            File | WholeFile | Kafka => Runs(
-                Outcome::once()
-                    .told(Told::WaitsForTheStore)
-                    .told(Told::KeyOfItsOwn),
-            ),
-            SyslogSpool => Repeats(
-                "a spool that was written over is not told apart, so it is read again from the \
-                 start of the lower batch",
-                Outcome::once()
-                    .twice(&["second"])
-                    .told(Told::WaitsForTheStore)
-                    .told(Told::KeyOfItsOwn),
-            ),
-        },
+        LowerCommitNotRecordedAndStoreUnreadable => Runs(
+            Outcome::once()
+                .told(Told::WaitsForTheStore)
+                .told(Told::KeyOfItsOwn),
+        ),
         // A commit moves the position only of a file it can open.
         LowerCommitNotRecordedAndUnreadable => match source {
             File | WholeFile | SyslogSpool => Runs(Outcome::once()),
@@ -877,10 +866,8 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                     told.twice(&["page", "fresh"]).told(Told::NotAsCut),
                 ),
                 WholeFile => Repeats(PAGE_IN_BOTH, told.twice(&["page", "fresh"])),
-                SyslogSpool if is_twice => Repeats(
-                    PAGE_IN_BOTH,
-                    told.twice(&["page", "fresh"]).told(Told::OtherBytes),
-                ),
+                // Read again from the start of the waiting batch, and as it was cut: the
+                // waiting row is closed as a copy.
                 SyslogSpool => Repeats(PAGE_IN_BOTH, told.twice(&["page"])),
                 Kafka => NotApplicable(NO_PATHS),
             }
@@ -895,20 +882,27 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             }
         }
         RewrittenAndCommitNotRecordedAndUnreadable => match source {
-            File | WholeFile => Repeats(
+            File | WholeFile | SyslogSpool => Repeats(
                 "the start could not find out that the file is another one, so what it read of it \
                  before is read again",
                 Outcome::once()
                     .twice(&["page", "fresh"])
                     .told(Told::ReadFromStart),
             ),
-            SyslogSpool => gap(
-                "a spool written over in place is read on from the position of the old content: \
-                 its rows have no hash of what lies behind the first page",
+            Kafka => NotApplicable(NO_PATHS),
+        },
+        RewrittenAndKilled => match source {
+            // The read that finds the other content does not stop at a recorded end.
+            File => Repeats(
+                PAGE_IN_BOTH,
                 Outcome::once()
-                    .lost_for_good(&["later (2 of 10)"])
                     .twice(&["page"])
-                    .told(Told::ReadFromStart),
+                    .told(Told::ReadFromStart)
+                    .told(Told::NotAsCut),
+            ),
+            WholeFile | SyslogSpool => Repeats(
+                PAGE_IN_BOTH,
+                Outcome::once().twice(&["page"]).told(Told::ReadFromStart),
             ),
             Kafka => NotApplicable(NO_PATHS),
         },
@@ -2023,9 +2017,11 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
         Scenario::RewrittenAndCommitNotRecorded
         | Scenario::RewrittenAndCommitNotRecordedAndUnreadable
         | Scenario::RewrittenAndNoAnswer
+        | Scenario::RewrittenAndKilled
         | Scenario::RewrittenAndTwoNotRecorded
         | Scenario::RewrittenAndStoreUnreadable
         | Scenario::RewrittenTwiceAndStoreUnreadable => {
+            let killed = fault && scenario == Scenario::RewrittenAndKilled;
             let is_unread = matches!(
                 scenario,
                 Scenario::RewrittenAndStoreUnreadable | Scenario::RewrittenTwiceAndStoreUnreadable
@@ -2034,7 +2030,13 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
                 scenario,
                 Scenario::RewrittenAndTwoNotRecorded | Scenario::RewrittenTwiceAndStoreUnreadable
             );
-            let mut rig = Rig::new(source, &tag, &[APP], none).await;
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| {
+                if scenario == Scenario::RewrittenAndKilled {
+                    // All of the new content, so that a pass seals it by itself.
+                    cfg.batching.max_records = if source == Source::WholeFile { 1 } else { 44 };
+                }
+            })
+            .await;
             // 4,200 bytes, over the page a fingerprint covers.
             rig.write_lines(APP, "page", 42, 100).await;
             let page = std::fs::read(rig.path(APP)).unwrap();
@@ -2053,21 +2055,28 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             assert_eq!(rig.lines_lost().await, lost);
             if fault {
                 std::fs::write(rig.path(APP), page).unwrap();
-                if !both {
+                if killed {
+                    rig.store.gate("");
+                } else if !both {
                     FaultyLedger::install(rig.engine(), &refused[..1]).await;
                 }
             }
             rig.write(APP, "fresh", 2).await;
+            let made = rig.rows().await.len();
             // The pass that commits it, and none after it.
             let verified = |rows: &[BatchRecord]| {
                 let last = rows.iter().max_by(|a, b| a.created_at.cmp(&b.created_at));
                 last.is_some_and(|row| {
                     rows.len() > 1
                         && end_position(&row.progress_end) == 4_240
-                        && row.state == BatchState::Verified
+                        && (row.state == BatchState::Verified) != killed
                 })
             };
             let source_type = source.source_type();
+            if killed {
+                rig.passes_until("it is on the wire", |rows| rows.len() > made)
+                    .await;
+            }
             for _ in 0..20 {
                 if !fault || verified(&rig.rows().await) {
                     break;
@@ -2083,10 +2092,11 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             let waiting = rows.iter().filter(|r| r.state == BatchState::Verified);
             assert_eq!(
                 waiting.count(),
-                usize::from(fault) + usize::from(fault && both),
+                usize::from(fault && !killed) + usize::from(fault && both),
                 "{rows:?}"
             );
             rig.stop();
+            rig.store.gates.lock().unwrap().clear();
             // From 4,240 to 4,440, over the 4,280 that were archived before.
             rig.write(APP, "later", 10).await;
             let mut engine = rig.new_engine().await;

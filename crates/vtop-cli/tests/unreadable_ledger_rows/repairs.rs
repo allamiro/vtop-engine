@@ -445,7 +445,8 @@ fn what_a_wrong_repair_costs_of_a_spool() {
             (At::OpenLast, Wrong::Nothing, "none"),
             (At::OpenLast, Wrong::End(5), "none"),
             (At::OpenLast, Wrong::End(-5), "none"),
-            (At::OpenLast, Wrong::Start(5), "lost 20-24"),
+            // The spool is read on from where it is committed.
+            (At::OpenLast, Wrong::Start(5), "none"),
             (At::OpenLast, Wrong::Start(-5), "twice 15-19"),
             (At::OpenLast, Wrong::Name, "none"),
             (At::OpenLast, Wrong::Inode, "none"),
