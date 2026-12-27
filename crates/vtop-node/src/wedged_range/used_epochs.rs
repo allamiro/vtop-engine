@@ -7,6 +7,9 @@
 use super::*;
 use std::path::Path;
 
+/// A node that is restarted while its own lease still runs.
+mod own_lease;
+
 const A: usize = 0;
 const B: usize = 1;
 const C: usize = 2;
@@ -106,6 +109,13 @@ impl Cluster {
 
     fn granted(&self) -> u64 {
         self.metadata.range().fencing_epoch
+    }
+
+    /// How long the lease still runs.
+    fn lease_ends_in(&self) -> Duration {
+        let lease = self.metadata.range().lease.expect("a lease");
+        let left = lease.expires_at_ms.expect("not an operator's") - wall_ms();
+        Duration::from_millis(u64::try_from(left).expect("it runs"))
     }
 
     /// The range stays without a leader, no epoch is taken for it, and the
@@ -752,8 +762,9 @@ async fn metadata_keeps_that_a_refused_node_had_no_history() {
 }
 
 /// A node that asked and was refused says so in metadata, and a later leader takes
-/// it for a verdict on the epoch. A node that found the grant when it started asked
-/// nobody, so it only counts the refusal, and metadata keeps no verdict.
+/// it for a verdict on the epoch. A node that found the grant when it started cannot
+/// speak for the process before it, so it only counts the refusal, and metadata keeps
+/// no verdict.
 #[tokio::test(start_paused = true)]
 async fn metadata_keeps_no_verdict_of_a_node_that_did_not_ask() {
     let _clock = virtual_clock::follow();
@@ -785,32 +796,54 @@ async fn metadata_keeps_no_verdict_of_a_node_that_did_not_ask() {
 }
 
 /// A node that is restarted within its own lease goes on under that grant only if
-/// it has not led under it: metadata records one promotion for an epoch. If it has
-/// led, it lets the lease run out, and asks and campaigns like any other.
+/// nobody can have led under it. If it has led itself, or if a follower has seen the
+/// epoch and the replicas cannot tell that apart, it takes the next one. The grants
+/// here are younger than a lease, so it waits for the old one to run out.
 #[tokio::test(start_paused = true)]
 async fn a_node_restarted_within_its_lease_does_not_lead_twice_under_one_epoch() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Before {
+        ItLed,
+        FollowersSawTheGrant,
+        NobodySawIt,
+    }
     let _clock = virtual_clock::follow();
-    for had_led in [true, false] {
+    for case in [
+        Before::ItLed,
+        Before::FollowersSawTheGrant,
+        Before::NobodySawIt,
+    ] {
         let mut cluster = Cluster::led_once().await;
         cluster.start_follower(B, 0);
         cluster.start_follower(C, 0);
         let mut before = FIRST;
-        if had_led {
+        if case == Before::ItLed {
             cluster.start(A);
             let led = cluster.leader_after(FIRST, SOON).await.expect("a leader");
             before = led.fencing_epoch;
             cluster.kill(A).await;
         } else {
+            tokio::time::sleep(CONFIG.poll_interval / 2).await;
             cluster.grant_to_the_unreachable(A);
         }
+        if case == Before::FollowersSawTheGrant {
+            tokio::time::sleep(CONFIG.poll_interval).await;
+        }
         assert_eq!(cluster.granted(), FIRST + 1, "precondition");
+        let is_seen = case != Before::NobodySawIt;
+        let seen = Some(FIRST + u64::from(is_seen));
+        assert_eq!(cluster.highest_epoch(B), seen, "precondition: {case:?}");
+        let ends = cluster.lease_ends_in();
         cluster.start(A);
+        let started = Instant::now();
         let led = cluster
             .leader_after(before, 2 * SOON)
             .await
             .expect("it leads again");
-        let expected = FIRST + 1 + u64::from(had_led);
-        assert_eq!((led.node, led.fencing_epoch), (A, expected));
+        let expected = FIRST + 1 + u64::from(is_seen);
+        assert_eq!((led.node, led.fencing_epoch), (A, expected), "{case:?}");
+        let waited = started.elapsed() >= ends;
+        assert_eq!(waited, is_seen, "{case:?}: after {:?}", started.elapsed());
         for node in [A, B, C] {
             cluster.kill(node).await;
         }

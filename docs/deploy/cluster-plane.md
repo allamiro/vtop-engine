@@ -216,10 +216,24 @@ the node asks again at most 7 seconds after the last time, with the defaults, un
 metadata answers. If the lease has run out by then, it asks for a new one.
 
 A leader that was recorded and is restarted within its lease is not in this
-position. As before, it serves nothing under the old epoch and lets the lease run
-out. After about two lease lengths, 30 seconds by default, a replica leads at a new
-epoch, and knows from the start how long that one runs
+position. It serves nothing under the old epoch, asks the other replicas which epochs
+they know, and takes a new one. It does that at once if metadata renewed the old lease
+a whole `lease_duration_ms` or more after it had granted it. If not, it renews nothing,
+and the range has a leader when the old lease has run out, 15 seconds later at most by
+default. So a node that crashes again and again takes one epoch for a lease length, and
+not one at every start. A node that was granted a lease and killed before it led does
+the same if a majority may know that epoch, and goes on under it if not. The new leader
+knows from the start how long its lease runs.
+
+**A range of one replica still waits for the old lease,** about two lease lengths, as
+every range did up to v0.12.x. The process before may be frozen and not gone. In a larger
+range the other replicas refuse it as soon as they know the new epoch. Here nobody does, and
+until its lease has run out it could still acknowledge records
 ([Troubleshooting](../operate/troubleshooting.md#a-range-without-a-leader-after-its-node-restarted)).
+
+**Run one process on a data directory.** Two of them spoil its log, and `vtop-node` takes no
+lock on it. On one host the second process stops at the ports that the first one holds, and
+says so. In another container or on another host nothing stops it.
 
 What this does not cover:
 

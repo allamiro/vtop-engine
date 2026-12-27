@@ -604,6 +604,39 @@ async fn a_leader_that_is_restarted_serves_as_soon_as_it_leads_again() {
     assert!((25..=40).contains(&shut), "{shut} s");
 }
 
+/// A range with one replica has nobody who would refuse the process before this one,
+/// should that be frozen and not gone. So the node never leads before its old lease has
+/// run out, however old the grant is.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_leader_of_one_replica_waits_for_the_end_of_its_old_lease() {
+    let _clock = virtual_clock::follow();
+    for led_for_s in [1, 40] {
+        let metadata = Answers::new([], Answer::AtOnce);
+        let mut before = Leader::start(&metadata);
+        before.runs_for(Duration::from_secs(led_for_s)).await;
+        assert!(before.serves() && before.epoch() == 1);
+        drop(before);
+        let lease = metadata.metadata.range().lease.expect("a lease");
+        let old_lease_ends_ms = lease.expires_at_ms.expect("not an operator's");
+        let mut leader = Leader::start(&metadata);
+        while wall_ms() < old_lease_ends_ms {
+            let leads = leader.broker.meta_fencing_epoch().published().1;
+            assert!(
+                !leads && !leader.serves(),
+                "led for {led_for_s} s: too early"
+            );
+            assert_eq!(metadata.epoch(), 1, "led for {led_for_s} s: too early");
+            leader.runs_for(SOON).await;
+        }
+        let give_up = Instant::now() + Duration::from_secs(60);
+        while !leader.serves() {
+            assert!(Instant::now() < give_up, "it never leads again");
+            leader.runs_for(SOON).await;
+        }
+        assert_eq!((leader.epoch(), metadata.epoch()), (2, 2));
+    }
+}
+
 /// An operator's grant has no deadline, also when metadata is gone for hours.
 /// Whether it comes after a lease that ends or before one makes no difference:
 /// each epoch has its own.

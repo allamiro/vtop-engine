@@ -24,6 +24,10 @@
 //! copy taken before it, so nothing there says that B led. Step 4's leader is
 //! granted B's epoch, passes it over as `lease_agent/used_epochs.rs` has it, and
 //! leads under the next one.
+//!
+//! The third shape is the second, and a candidate that died between a grant and its
+//! promotion finds that lease still running. It asks, and goes on under the grant if
+//! nobody can have followed its epoch.
 
 use super::*;
 use crate::lease_agent::{used_epoch, BrokerLeasePublisher, EpochAnswer, LeasePublisher};
@@ -136,6 +140,8 @@ struct World {
     /// The transition chain, one grant per epoch from 1 on.
     chain: Vec<vtop_meta::AdminTransitionView>,
     published: u64,
+    /// Whether a candidate can find a grant from before it died.
+    finds_its_grant: bool,
     producers: HashMap<String, Uuid>,
     /// What a producer was told, and what a reader was given, by offset.
     promised: Vec<(&'static str, u64, String)>,
@@ -151,6 +157,8 @@ pub(super) enum Shape {
     TwoFailovers,
     /// It is restored from a copy that lacks it.
     MetadataForgets,
+    /// The same, and a candidate that died finds its own grant when it is back.
+    OwnGrantStillRuns,
 }
 
 /// One run: what broke, and what the sweep derives its faults from.
@@ -179,6 +187,7 @@ impl World {
             epoch: 0,
             chain: Vec::new(),
             published: 0,
+            finds_its_grant: false,
             producers: HashMap::new(),
             promised: Vec::new(),
             history: ClientHistory::default(),
@@ -255,7 +264,14 @@ impl World {
         for _ in 0..2 {
             self.metas[node] = MetaFencingEpoch::new_inactive(0);
             let opened = self.follow(node);
-            if let (Ok(follower), Some(grant)) = (&opened, self.chain.last()) {
+            // It judges a grant of its own before it goes on under it.
+            let own_grant = |grant: &&vtop_meta::AdminTransitionView| {
+                self.finds_its_grant
+                    && grant.holder_to == node_id(node)
+                    && matches!(grant.outcome, vtop_meta::TransitionOutcome::Pending)
+            };
+            let newest = self.chain.last().filter(|grant| !own_grant(grant));
+            if let (Ok(follower), Some(grant)) = (&opened, newest) {
                 self.metas[node].observe_holder(grant.epoch_to, grant.holder_to);
                 follower.adopt_fencing_epoch(grant.epoch_to);
                 self.metas[node].set(grant.epoch_to);
@@ -367,8 +383,17 @@ impl World {
         used_epoch(&answers, REPLICATION_FACTOR, node_id(candidate))
     }
 
-    fn grant(&mut self, candidate: usize) -> u64 {
-        let epoch = self.next_epoch(candidate);
+    /// The epoch of the newest grant, if it is the candidate's, nobody led under it,
+    /// and nobody can have followed it.
+    fn own_grant(&self, candidate: usize, used: u64) -> Option<u64> {
+        let grant = self.chain.last().filter(|_| self.finds_its_grant)?;
+        let is_open = matches!(grant.outcome, vtop_meta::TransitionOutcome::Pending);
+        (is_open && grant.holder_to == node_id(candidate) && grant.epoch_to > used)
+            .then_some(grant.epoch_to)
+    }
+
+    /// Everybody who is up hears of the candidate's grant.
+    fn announce(&mut self, candidate: usize, epoch: u64) {
         for node in 0..3 {
             let Some(follower) = self.up(node) else {
                 continue;
@@ -381,19 +406,36 @@ impl World {
             self.metas[node].set(epoch);
             self.step();
         }
-        epoch
+    }
+
+    fn process(&self, node: usize) -> Option<std::sync::Weak<InProcessFollower>> {
+        self.up(node).map(|process| Arc::downgrade(&process))
     }
 
     fn still_follows(&self, node: usize, process: &Arc<InProcessFollower>) -> bool {
         self.up(node).is_some_and(|now| Arc::ptr_eq(&now, process))
     }
 
-    /// One election, and the leader it makes. False if nobody leads after it.
+    /// An election, and the leader it makes. False if nobody leads after it. If the
+    /// candidate died in it and its lease still runs, nobody else has a turn first.
     fn elect(&mut self, candidate: usize) -> bool {
+        let before = self.process(candidate);
+        if self.elect_once(candidate) {
+            return true;
+        }
+        let is_back = match (before, self.process(candidate)) {
+            (Some(before), Some(now)) => !before.ptr_eq(&now),
+            _ => false,
+        };
+        self.finds_its_grant && is_back && self.elect_once(candidate)
+    }
+
+    fn elect_once(&mut self, candidate: usize) -> bool {
         let Some(used) = self.used_epoch(candidate) else {
             self.note(format!("node {candidate} does not campaign"));
             return false;
         };
+        let own_grant = self.own_grant(candidate, used);
         let asked = self.up(candidate);
         while self.epoch < used {
             let epoch = self.next_epoch(candidate);
@@ -406,8 +448,18 @@ impl World {
                 return false;
             }
         }
-        drop(asked);
-        let epoch = self.grant(candidate);
+        let asked = asked.filter(|_| self.finds_its_grant);
+        let epoch = match own_grant {
+            Some(epoch) => {
+                self.note(format!("node {candidate} goes on under its grant {epoch}"));
+                epoch
+            }
+            None => self.next_epoch(candidate),
+        };
+        self.announce(candidate, epoch);
+        if asked.is_some_and(|own| !self.still_follows(candidate, &own)) {
+            return false;
+        }
         let Some(own) = self.up(candidate) else {
             return false;
         };
@@ -774,7 +826,8 @@ impl World {
         self.lead_one_of(&[B, C]);
         self.produce("x");
         self.kill_the_leader(B);
-        if shape == Shape::MetadataForgets {
+        self.finds_its_grant = shape == Shape::OwnGrantStillRuns;
+        if shape != Shape::TwoFailovers {
             (self.epoch, self.chain, self.published) = copy;
             self.note(format!("metadata is restored, and ends at {}", self.epoch));
         }
@@ -949,17 +1002,20 @@ pub(super) fn assert_reproduction(v2: bool) {
 pub(super) fn assert_sweep(shape: Shape, v2: bool) {
     let clean = run_with(shape, v2, Fault::None);
     clean.assert_logged("x refused", "B wrote nothing alone");
-    if shape == Shape::MetadataForgets {
+    if shape != Shape::TwoFailovers {
         clean.assert_logged("passes over 2", "no epoch was granted twice");
     }
     let deaths = (clean.first_step + 1..=clean.steps)
         .flat_map(|step| (0..3).map(move |node| Fault::ProcessDeath { node, step }));
     let faults = storage_faults(&clean.traces, clean.first_op);
     let mut runs = 0;
+    let mut went_on = 0;
     let mut failures = Vec::new();
     for fault in [Fault::None].into_iter().chain(faults).chain(deaths) {
         let found = run_with(shape, v2, fault);
         runs += 1;
+        let goes_on = |line: &String| line.contains("goes on under its grant");
+        went_on += u32::from(found.log.iter().any(goes_on));
         if found.violations.is_empty() {
             continue;
         }
@@ -974,9 +1030,14 @@ pub(super) fn assert_sweep(shape: Shape, v2: bool) {
         failures.push(found.report(&fault));
     }
     eprintln!(
-        "InheritedRecord {shape:?} {}: {runs} runs, {} failed",
+        "InheritedRecord {shape:?} {}: {runs} runs, {} failed, {went_on} with a grant found",
         format_name(v2),
         failures.len()
+    );
+    assert_eq!(
+        went_on > 0,
+        shape == Shape::OwnGrantStillRuns,
+        "the case is gone: {went_on} runs went on under a grant from before the crash"
     );
     assert!(
         failures.is_empty(),

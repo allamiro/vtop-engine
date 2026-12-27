@@ -2288,6 +2288,7 @@ could_lead_at() {
 refusals_of() {
   local refuses='refusing (promotion|to expose the boundary)'
   refuses+='|metadata granted this node an epoch that replicas of the range know already'
+  refuses+='|this node has a lease whose epoch may have been used'
   { grep -E "($refuses).* fencing_epoch=$2( |\$)" "$(candidate_log "$1")" || true; } \
     | sed -E 's/^.*vtop_node::lease_agent(::used_epochs)?: //'
 }
