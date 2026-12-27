@@ -476,6 +476,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         assert_ne!(
             name("e", "/var/log/app.log", &file(Some(1)), &digest),
@@ -549,6 +550,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         }
     }
 

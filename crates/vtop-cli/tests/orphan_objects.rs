@@ -69,6 +69,7 @@ fn report_of(rows: &[BatchRecord], options: &OrphanOptions) -> AuditReport {
         storage: None,
         storage_incomplete: None,
         orphans: coverage::orphans(rows, options),
+        allow_undecided: false,
     }
 }
 

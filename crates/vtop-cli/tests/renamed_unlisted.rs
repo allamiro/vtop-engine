@@ -19,6 +19,8 @@
 //!   renamed, and is archived from its start;
 //! - a ledger of v0.10.x or v0.11.x, whose rows have no digest of what was read,
 //!   and a file whose times say that it was made after that;
+//! - a range failed, its file was replaced by one with the same inode number and
+//!   the same pages, and the range of that one is archived: the first stays named;
 //! - with `--features failpoints`, the engine is killed while it archives the
 //!   rest of the renamed file, before and after the ledger has a row for it.
 #![cfg(unix)]
@@ -186,6 +188,16 @@ upload:
         })
     }
 
+    /// An archived file is deleted, once it is quiet for long enough: not here.
+    fn delete_after_commit(&self, whole_file: bool) {
+        let config = std::fs::read_to_string(&self.config).unwrap();
+        let key = format!("    whole_file: {whole_file}\n");
+        let with = format!("{key}    delete_after_commit: true\n");
+        let now = config.replace(&key, &with);
+        assert_ne!(now, config);
+        std::fs::write(&self.config, now).unwrap();
+    }
+
     fn vtopctl(&self) -> Command {
         let mut command = Command::new(tested_binary(env!("CARGO_BIN_EXE_vtopctl")));
         command
@@ -216,14 +228,51 @@ upload:
     }
 
     fn process_once(&self) -> Output {
-        let out = self
-            .vtopctl()
+        let out = self.process_once_or_fail();
+        assert!(out.status.success(), "{}", said(&out));
+        out
+    }
+
+    fn process_once_or_fail(&self) -> Output {
+        self.vtopctl()
             .args(["process-once", "--source", "file", "--config"])
             .arg(&self.config)
             .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", said(&out));
-        out
+            .unwrap()
+    }
+
+    fn audit(&self, options: &[&str]) -> Output {
+        self.vtopctl()
+            .args(["audit-coverage", "--config"])
+            .arg(&self.config)
+            .args(options)
+            .output()
+            .unwrap()
+    }
+
+    /// The store takes nothing: a file is in the place of each directory. Or it
+    /// does again, with all that it held.
+    fn store_is_away(&self, away: bool) {
+        let store = self.dir.path().join("store/telemetry-data");
+        let kept = self.dir.path().join("kept");
+        let _ = std::fs::create_dir(&kept);
+        let mut moved = 0;
+        for entry in std::fs::read_dir(if away { &store } else { &kept }).unwrap() {
+            let entry = entry.unwrap();
+            if !entry.file_type().unwrap().is_dir() {
+                continue;
+            }
+            let [there, here] = [&store, &kept].map(|dir| dir.join(entry.file_name()));
+            if away {
+                std::fs::rename(&there, &here).unwrap();
+                std::fs::write(&there, "").unwrap();
+            } else {
+                std::fs::remove_file(&there).unwrap();
+                std::fs::rename(&here, &there).unwrap();
+            }
+            moved += 1;
+        }
+        assert!(moved > 0, "nothing was archived before");
     }
 
     /// Rename the file to a name no pattern matches, as `logrotate` does.
@@ -283,6 +332,15 @@ upload:
         );
     }
 
+    /// No marker has this field.
+    fn forget(&self, field: &str) {
+        self.change_markers(
+            |column| format!("json_remove({column}, '$.{field}')"),
+            |column| format!("({column}::jsonb - '{field}')::text"),
+            "",
+        );
+    }
+
     /// The rows are as v0.11.x wrote them, of a file with this inode number whose
     /// ctime was `seen`. The batch of the last one failed, if one `has_failed`.
     fn left_by_v0_11(&self, inode: u64, seen: &str, has_failed: bool) {
@@ -292,13 +350,13 @@ upload:
             |column| {
                 format!(
                     "json_remove(json_set({column}, '$.inode', {inode}, '$.ctime', '{seen}'), \
-                     '$.prefix_digest')"
+                     '$.prefix_digest', '$.born')"
                 )
             },
             |column| {
                 format!(
                     "(jsonb_set(jsonb_set({column}::jsonb, '{{inode}}', '{inode}'), '{{ctime}}', \
-                     '\"{seen}\"') - 'prefix_digest')::text"
+                     '\"{seen}\"') - 'prefix_digest' - 'born')::text"
                 )
             },
             if has_failed { failed } else { "" },
@@ -307,6 +365,7 @@ upload:
             for marker in [&row.progress_start, &row.progress_end] {
                 assert_eq!(marker.ctime(), Some(seen), "{row:?}");
                 assert_eq!(marker.prefix_digest(), None, "{row:?}");
+                assert_eq!(marker.born(), None, "{row:?}");
             }
         }
     }
@@ -675,12 +734,7 @@ fn a_new_file_with_the_inode_of_a_deleted_one_is_archived_from_its_start(kind: L
                 return;
             };
             if delete {
-                let config = std::fs::read_to_string(&lab.config).unwrap();
-                let key = format!("    whole_file: {whole_file}\n");
-                let with = format!("{key}    delete_after_commit: true\n");
-                let now = config.replace(&key, &with);
-                assert_ne!(now, config);
-                std::fs::write(&lab.config, now).unwrap();
+                lab.delete_after_commit(whole_file);
             }
             write_lines(&lab.input, 0, lines);
             lab.process_once();
@@ -795,6 +849,141 @@ fn a_file_of_an_older_ledger_is_told_by_its_page(kind: LedgerKind) {
             let made_again = |said: &String| said.contains("file replaced at the same inode");
             let made_again = starts.iter().filter(|said| made_again(said)).count();
             assert_eq!(made_again, usize::from(now == Now::Long), "{case}");
+        }
+    }
+}
+
+/// The store was away and a range failed. The file is replaced while no engine
+/// runs: the new one has the old one's inode number, its first page and its page
+/// below the end of the range, and other lines in between. It fails too, and is
+/// archived once the store is back. That does not archive the range of the old
+/// file: its row stays open, the later starts name it, and the audit fails from
+/// then on. The start that archives the new file may not name it: it hands back
+/// what failed of the path from the lowest byte on, for both files at once.
+///
+/// The digests of the two rows tell, or else that the files were made at two
+/// times. Where the rows have neither, the engine closes the row and says so once,
+/// and the audit lists the range as undecided from then on.
+fn a_range_that_was_lost_with_its_file_stays_named(kind: LedgerKind) {
+    for whole_file in [false, true] {
+        for (has_digest, says_when, delete) in [
+            (true, true, false),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let name = format!("lost_{has_digest}_{says_when}_{delete}");
+            let Some(lab) = Lab::new(kind, &name, whole_file) else {
+                return;
+            };
+            if delete {
+                lab.delete_after_commit(whole_file);
+            }
+            let case = format!("whole_file {whole_file}, {name}");
+            write_lines(&lab.input, 0, READ);
+            lab.process_once();
+            let start = std::fs::metadata(&lab.input).unwrap().len();
+            if !has_digest {
+                // As an earlier release left it: what is read on has none either.
+                lab.forget("prefix_digest");
+            }
+            write_lines(&lab.input, READ, 2 * READ);
+            let end = std::fs::metadata(&lab.input).unwrap().len();
+            lab.store_is_away(true);
+            lab.process_once_or_fail();
+            let failed: Vec<_> = lab
+                .batches()
+                .into_iter()
+                .filter(|row| row.state != BatchState::SourceCommitted)
+                .collect();
+            assert!(!failed.is_empty(), "{case}: the control");
+            for row in &failed {
+                let marker = &row.progress_end;
+                assert_eq!(marker.prefix_digest().is_some(), has_digest, "{case}");
+                assert!(marker.born().is_some(), "{case}: the control");
+            }
+
+            let mut text = std::fs::read_to_string(&lab.input).unwrap();
+            for line in READ + 100..READ + 300 {
+                let other = format!("line-{:08}", line + 50_000);
+                text = text.replace(&format!("line-{line:08}"), &other);
+            }
+            std::fs::remove_file(&lab.input).unwrap();
+            // In another tick of the file system's clock.
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(&lab.input, text).unwrap();
+            let new = std::fs::metadata(&lab.input).unwrap();
+            assert_eq!(new.len(), end, "{case}: the control");
+            lab.archived_with_inode(new.ino());
+
+            let mut starts = vec![said(&lab.process_once_or_fail())];
+            lab.store_is_away(false);
+            starts.push(said(&lab.process_once()));
+            let archived = lab.archived();
+            let lost = missing(&archived, 2 * READ);
+            assert_eq!(lost, 200, "{case}: the control:\n{}", starts.concat());
+            let mut new_lines = READ + 50_100..READ + 50_300;
+            let is_there = new_lines.all(|line| archived.contains_key(&line));
+            assert!(is_there, "{case}: the new file:\n{}", starts.concat());
+            let rows = lab.batches();
+            let ends = |row: &&vtop_state::BatchRecord| {
+                row.progress_end.tail_fingerprint() == failed[0].progress_end.tail_fingerprint()
+            };
+            let mut later = rows.iter().filter(ends);
+            let is_archived = |row: &vtop_state::BatchRecord| {
+                row.state == BatchState::SourceCommitted
+                    && row.progress_end.content_fingerprint()
+                        == failed[0].progress_end.content_fingerprint()
+            };
+            assert!(
+                later.any(is_archived),
+                "{case}: with both pages, the control"
+            );
+            let range = format!("[{start}, {end})");
+            let kind = if has_digest { "hole" } else { "undecided" };
+            let audit = lab.audit(&[]);
+            let printed = said(&audit);
+            assert!(!audit.status.success(), "{case}:\n{printed}");
+            let is_listed = printed.contains(&format!("{kind} {range}"));
+            assert!(is_listed, "{case}:\n{printed}");
+            if !says_when {
+                lab.forget("born");
+            }
+            starts.push(said(&lab.process_once()));
+            starts.push(said(&lab.process_once()));
+
+            let all = format!("{case}:\n{}", starts.concat());
+            let is_told = has_digest || says_when;
+            for (nth, start) in starts.iter().enumerate() {
+                let is_named = start.contains("will not be re-read");
+                // Not asked of the start that archived the new file: see above.
+                if nth != 1 {
+                    assert_eq!(is_named, is_told || nth == 0, "start {nth}, {all}");
+                }
+                let closes = start.contains("is taken as archived, without proof");
+                assert_eq!(closes, !is_told && nth == 2, "start {nth}, {all}");
+            }
+            assert_eq!(lab.open_rows() > 0, is_told, "{all}");
+            let rows = lab.batches();
+            for row in rows.iter().filter(|_| !is_told) {
+                if failed.iter().any(|old| old.batch_id == row.batch_id) {
+                    let error = row.error_message.clone().unwrap_or_default();
+                    let why = "; closed without proof that its range is archived: batch ";
+                    let (first, _) = error.split_once(why).expect(&error);
+                    assert!(!first.is_empty(), "{error}, {all}");
+                }
+            }
+
+            for (options, passes) in [(&[][..], false), (&["--allow-undecided"][..], !has_digest)] {
+                let audit = lab.audit(options);
+                let printed = said(&audit);
+                let at = format!("{options:?}, {all}\n{printed}");
+                assert_eq!(audit.status.success(), passes, "{at}");
+                assert!(printed.contains(&format!("{kind} {range}")), "{at}");
+                let verdict = "coverage audit PASSED, 1 range undecided";
+                assert_eq!(printed.contains(verdict), passes, "{at}");
+            }
         }
     }
 }
@@ -943,6 +1132,7 @@ on_each_ledger!(
     a_running_engine_says_what_was_renamed_before_it_started,
     a_new_file_with_the_inode_of_a_deleted_one_is_archived_from_its_start,
     a_file_of_an_older_ledger_is_told_by_its_page,
+    a_range_that_was_lost_with_its_file_stays_named,
     #[cfg(feature = "failpoints")]
     killed_before_the_rest_has_a_row_the_next_start_names_the_file,
     #[cfg(feature = "failpoints")]
