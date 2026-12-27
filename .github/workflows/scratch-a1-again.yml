@@ -1,0 +1,71 @@
+name: scratch audit again (throwaway)
+on:
+  push:
+    branches: [scratch/audit-again]
+permissions:
+  contents: read
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: It compiles
+        timeout-minutes: 45
+        run: cargo check -p vtop-core -p vtop-state -p vtop-adapters -p vtop-cli --no-default-features --features vtop-cli/postgres,vtop-cli/failpoints --all-targets --locked --keep-going
+      - name: The files that changed
+        if: always()
+        run: |
+          set -o pipefail
+          cargo test -p vtop-core -p vtop-state -p vtop-adapters --lib --locked --no-fail-fast
+      - name: The audit, the check before a delete, and the table of the sources
+        if: always()
+        run: |
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --lib -- coverage:: same_bytes:: archive_check:: source_matrix::
+      - name: Over a start
+        if: always()
+        run: |
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --test integration_delete_restart --test renamed_unlisted --test stable_object_keys
+      - if: always()
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
+        if: always()
+        with:
+          tool: cargo-mutants
+      - name: Mutants of the check before a delete
+        if: ${{ !cancelled() }}
+        run: |
+          timeout 120m cargo mutants --package vtop-cli --no-default-features --features failpoints \
+            -f crates/vtop-cli/src/archive_check.rs --re 'ReadAgain|not_as_read|held_against_the_rows|KeptFiles|Asked::archived|two_reads|has_room_for|only_asked|no_room' \
+            --timeout 300 --no-shuffle -o check -- --lib archive_check:: | tail -30 || true
+          timeout 30m cargo mutants --package vtop-core -f crates/vtop-core/src/checksum.rs --re 'sha256_from_hex' \
+            --timeout 300 --no-shuffle -o hex -- --lib checksum:: | tail -30 || true
+          timeout 60m cargo mutants --package vtop-adapters -f crates/vtop-adapters/src/file_source/same_bytes.rs --re 'EveryEnd' \
+            --timeout 300 --no-shuffle -o ends -- --lib same_bytes:: | tail -30 || true
+          for of in check hex ends; do
+            echo "== $of missed"; cat $of/mutants.out/missed.txt; echo "== $of timeout"; cat $of/mutants.out/timeout.txt; echo "== $of unviable"; cat $of/mutants.out/unviable.txt; wc -l $of/mutants.out/caught.txt; test -s $of/mutants.out/caught.txt
+          done
