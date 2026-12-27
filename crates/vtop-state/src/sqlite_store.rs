@@ -1007,6 +1007,28 @@ const OPEN_ROWS_OF_SOURCE_SQL: &str = concat!(
       AND +source_type = ?3 ORDER BY created_at ASC"
 );
 
+/// [`StateStore::begun_again_since_the_last_commit`]. Two ranges and not `<>`,
+/// which no index answers. The newest committed row of the path is one entry of
+/// `idx_batches_commit_newest`, asked for once by its time and once by its place in
+/// the order the rows were written.
+const BEGUN_AGAIN_SQL: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    " FROM batches b WHERE (b.state < ?1 OR b.state > ?1) AND +b.source_type = ?2 \
+      AND json_extract(b.progress_start_json, '$.start_byte') = 0 \
+      AND json_extract(b.progress_end_json, '$.resume') IS NULL \
+      AND b.created_at > (SELECT c.created_at FROM batches c \
+        WHERE c.state = ?1 AND c.source_type = ?2 \
+          AND COALESCE(json_extract(c.progress_end_json, '$.path'), c.source_name) \
+            = COALESCE(json_extract(b.progress_end_json, '$.path'), b.source_name) \
+        ORDER BY c.created_at DESC, c.batch_id DESC LIMIT 1) \
+      AND b.rowid > (SELECT c.rowid FROM batches c \
+        WHERE c.state = ?1 AND c.source_type = ?2 \
+          AND COALESCE(json_extract(c.progress_end_json, '$.path'), c.source_name) \
+            = COALESCE(json_extract(b.progress_end_json, '$.path'), b.source_name) \
+        ORDER BY c.created_at DESC, c.batch_id DESC LIMIT 1)"
+);
+
 /// See [`StateStore::newest_created_at`]. Text order is time order
 /// (`canonical_created_at`). Read once per start: a pass over an index that
 /// holds the column, not over the rows.
@@ -1845,6 +1867,22 @@ impl StateStore for SqliteStateStore {
         rows.into_iter().map(row_to_record).collect()
     }
 
+    async fn begun_again_since_the_last_commit(
+        &self,
+        source_type: SourceType,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let rows = sqlx::query(BEGUN_AGAIN_SQL)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        let rows = rows.into_iter().map(row_to_record);
+        let mut rows = rows.collect::<Result<Vec<BatchRecord>, VtopError>>()?;
+        rows.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+        Ok(rows)
+    }
+
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.query_records(
             concat!(
@@ -2504,6 +2542,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The newest committed row of a path is a seek, and it is looked up only for a
+    /// row that is not committed.
+    #[tokio::test]
+    async fn the_last_commit_before_a_row_is_one_entry_of_its_index() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {BEGUN_AGAIN_SQL}");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind("syslog_spool")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        let plan: Vec<String> = rows.iter().map(|row| row.get("detail")).collect();
+        let is_seek = |line: &&String| {
+            line.contains("SEARCH c USING") && line.contains("idx_batches_commit_newest")
+        };
+        assert_eq!(plan.iter().filter(is_seek).count(), 2, "{plan:?}");
+        let reads_all = |line: &String| line.starts_with("SCAN") || line.contains("TEMP B-TREE");
+        assert!(!plan.iter().any(reads_all), "{plan:?}");
     }
 
     /// A start reads every open row at once, so one damaged row ends it. The

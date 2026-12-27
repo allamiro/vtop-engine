@@ -831,4 +831,70 @@ $fn$ LANGUAGE plpgsql;",
         let most = 2.0 * vtop_state::store::NEAREST_ROWS as f64;
         assert!(read.sum::<f64>() <= most, "{of:?}: {plan:#?}");
     }
+
+    // ---- 8. The last commit before a row that is not committed ----
+    // A start asks for it for each batch that began a spool and is not committed.
+    // It is one row of a long path, whether PostgreSQL has statistics of the path
+    // or not, and no other row of the path is read.
+    admin
+        .execute_raw(
+            "ALTER TABLE batches SET (autovacuum_enabled = false); \
+             INSERT INTO batches \
+             (batch_id, tenant, source_type, source_name, format, state, \
+              progress_start_json, progress_end_json, created_at, updated_at) \
+             SELECT 'spool-' || i, 'default', 'syslog_spool', '/long.spool', 'raw', 'batching', \
+                    marker, marker, to_char(i, 'FM0000000'), '' \
+               FROM generate_series(1, 100020) AS i, \
+                    (SELECT '{\"source_type\": \"syslog_spool\", \"spool_id\": \"s\", \
+                              \"path\": \"/long.spool\", \"inode\": 7, \"start_byte\": 0, \
+                              \"end_byte\": 10}' AS marker) AS m; \
+             UPDATE batches SET state = 'verified' \
+              WHERE source_name = '/long.spool' AND created_at <= '0100000'; \
+             UPDATE batches SET state = 'source_committed' \
+              WHERE source_name = '/long.spool' AND created_at <= '0100000';",
+        )
+        .await
+        .unwrap();
+    // The entries of the states that the rows had before, as autovacuum removes them.
+    // It takes no statistics.
+    admin.execute_raw("VACUUM batches").await.unwrap();
+    for statistics in [false, true] {
+        if statistics {
+            admin.execute_raw("ANALYZE batches").await.unwrap();
+        }
+        let of = vtop_core::types::SourceType::SyslogSpool;
+        let rows = store.begun_again_since_the_last_commit(of).await.unwrap();
+        let rows = rows.iter().filter(|row| row.source_name == "/long.spool");
+        let made: Vec<&str> = rows.map(|row| row.created_at.as_str()).collect();
+        let want: Vec<String> = (100_001..=100_020).map(|i| format!("{i:07}")).collect();
+        assert_eq!(made, want);
+        let plan = admin.work_of_begun_again().await.unwrap();
+        let (mut looks, mut read) = (0, 0.0);
+        let mut each = 1.0;
+        for line in &plan {
+            let rows_in = |text: &str| {
+                let rows = text.split(' ').next().unwrap_or_default();
+                rows.parse::<f64>().expect("a number of rows")
+            };
+            if let Some((step, work)) = line.split_once("actual rows=") {
+                let (_, loops) = work.split_once("loops=").expect("how often it ran");
+                each = rows_in(loops.trim_end_matches(')'));
+                if step.contains(" on batches c") {
+                    looks += 1;
+                    assert!(step.contains("idx_batches_commit_newest"), "{plan:#?}");
+                    assert!(rows_in(work) <= 1.0, "{plan:#?}");
+                }
+                assert!(!step.contains("Seq Scan"), "{plan:#?}");
+                read += rows_in(work) * each;
+            } else if let Some((_, left_out)) = line.split_once("Rows Removed by ") {
+                let (_, left_out) = left_out.split_once(": ").expect("how many");
+                read += rows_in(left_out) * each;
+            }
+        }
+        assert!(looks > 0, "{plan:#?}");
+        // The other checks leave some rows that are not committed.
+        assert!(read < 2_000.0, "{read} rows: {plan:#?}");
+    }
+    let again = "ALTER TABLE batches RESET (autovacuum_enabled)";
+    admin.execute_raw(again).await.unwrap();
 }

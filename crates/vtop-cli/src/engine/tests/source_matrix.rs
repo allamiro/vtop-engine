@@ -872,11 +872,13 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             // The read that finds the new file begins at byte 0 and does not stop
             // where the failed range ended. Here two lines are a batch, so the
             // same objects come of it.
-            File | SyslogSpool => Runs(
+            File => Runs(
                 Outcome::once()
                     .told(Told::ReadFromStart)
                     .told(Told::NotAsCut),
             ),
+            // The start knows the new spool by its failed batch.
+            SyslogSpool => Runs(Outcome::once().told(Told::ReadFromStart)),
             WholeFile => Repeats(
                 "the re-read of a whole file is not cut where the verified range started: it \
                  holds both",

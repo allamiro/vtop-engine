@@ -1234,6 +1234,13 @@ impl Engine {
             self.owed.push(window.clone(), rows, Vec::new(), false);
             return Ok(());
         }
+        // What is committed is of what the spool held before. None of the new
+        // content is, or the spool would not count as begun again: so it is read
+        // from byte 0 up to what is VERIFIED, and this range, wherever it is in
+        // the new content, is handed back whole.
+        if self.begun_again.contains_key(window.source()) {
+            return Ok(());
+        }
         // One that cannot be judged now is refused by the hand-back too, or
         // handed back whole.
         if let Some(Ok(judged)) = self.judge_window(window, verified).await? {
