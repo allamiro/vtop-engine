@@ -1,0 +1,58 @@
+name: scratch chaos 21 (throwaway)
+on:
+  push:
+    branches: [scratch/chaos-21]
+permissions:
+  contents: read
+jobs:
+  runs:
+    name: ${{ matrix.script }}, ${{ matrix.late }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [old, new]
+        late: [as it is, second one late]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 3
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: scripts/live-chaos/install-kafka-client.sh
+      - run: |
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+          cargo build --locked -p vtop-node --bin vtop-node
+          cargo build --locked -p vtop-cli --no-default-features --bin vtopctl
+      - name: Runs
+        env:
+          CHAOS_PROFILE: debug
+          CHAOS_SCENARIOS: "21"
+          SCRIPT: ${{ matrix.script }}
+          LATE: ${{ matrix.late }}
+        run: |
+          f=scripts/live-chaos/scenarios/21-kafka-two-partitions.sh
+          if [ "$SCRIPT" = old ]; then git show de72cb60573d0dcba257764a430f42bf37260952:$f > $f; fi
+          n=25
+          if [ "$LATE" = "second one late" ]; then
+            n=8
+            python3 - "$f" <<'P'
+          import sys
+          p = sys.argv[1]; t = open(p).read()
+          for mark in ('start_member "$OUT1" "$LOG1"\n', 'echo "$C0" >> "$WORKDIR/pids"\n'):
+              if t.count(mark) == 1:
+                  t = t.replace(mark, 'sleep 3\n' + mark if mark.startswith('start') else mark + 'sleep 3\n')
+                  break
+          else:
+              sys.exit("no place for the delay")
+          open(p, "w").write(t)
+          P
+            grep -n -A1 -B1 '^sleep 3' "$f"
+          fi
+          pass=0; bad=0
+          for i in $(seq $n); do
+            if CHAOS_WORKDIR=$RUNNER_TEMP/c/$i scripts/live-chaos/run-all.sh > /tmp/$i.log 2>&1; then pass=$((pass+1)); else bad=$((bad+1)); grep -E 'FAIL:' /tmp/$i.log | head -2; fi
+          done
+          tail -12 /tmp/1.log | cut -c1-200
+          echo "RESULT $SCRIPT, $LATE: $pass passed, $bad failed of $n"
+          if [ "$SCRIPT" = new ]; then [ "$bad" = 0 ]; elif [ "$LATE" = "second one late" ]; then [ "$pass" = 0 ]; fi
