@@ -2778,6 +2778,14 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
   **Upgrading to v0.13.0 (this change).** Nothing to do. If you kept the old directory of a
   rebuilt replica, you can now
   [find out whether it is still needed](operate/upgrades.md#old-directories-that-you-kept-of-a-rebuilt-replica).
+- **One Kafka broker that hangs no longer leaves the engine without an answer to who leads
+  the partitions.** It asks another broker of `bootstrap_servers` over a new connection, in
+  the same pass, and starts the partitions of the brokers that answer. List more than one
+  broker there. A WARN line says that a broker is up and does not answer. Under
+  `auto_offset_reset: latest` a first start whose answers take a second or longer now reads
+  what was written since it asked.
+
+  **Upgrading to v0.13.0 (this change).** Nothing to do.
 
 ---
 

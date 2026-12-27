@@ -319,7 +319,8 @@ resumes a partition is decided first (#614):
   partition's leader does not answer, the partition waits, and the others are
   read. The end its log had when it was first asked for is then found by the
   records' timestamps: a record that is older by its timestamp is skipped, and
-  the WARN line says so.
+  the WARN line says so. It is found that way too when the answers took a second
+  or longer.
 - **From `Offset::Stored`** — every other partition. librdkafka resolves it
   from the group's committed offset, or from `auto.offset.reset` when there is
   none. These are a fresh store, a partition with no committed batch yet, and,
