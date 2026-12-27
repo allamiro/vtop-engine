@@ -12,17 +12,27 @@
 //! One fact is shared across Kafka partitions: which topic id their topic and
 //! group read last ([`topics_read_last`]). The rows are sorted by unit first
 //! and by creation second, and [`audit_unit`] judges one unit after the other.
+//!
+//! A path and inode from which a range failed can be two files that had one
+//! inode number: it was read from byte 0 more than once, its rows name two times
+//! at which the file was made, or a failed and a committed row that end at one
+//! byte have different digests. To tell them apart takes the hashes the rows
+//! record, about 150 bytes a row, so they are kept for the rows of such files
+//! only ([`LedgerScan::files_to_tell_apart`]).
 
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use crate::same_bytes::{is_closed_without_proof, Evidence};
+
+mod readings;
 
 /// 128 bits of the BLAKE3 hash of `text`: stands for a batch id, an object
 /// key or a fingerprint where only equality is asked. Two different texts
 /// with one hash would hide a row from the audit; at 128 bits that takes in
 /// the order of 2^64 texts, and 64 bits would not be enough for a rule that
 /// drops evidence.
-pub(super) fn hash128(text: &str) -> u128 {
+pub(crate) fn hash128(text: &str) -> u128 {
     let hash = blake3::hash(text.as_bytes());
     let mut half = [0; 16];
     half.copy_from_slice(&hash.as_bytes()[..16]);
@@ -47,13 +57,16 @@ struct RowRange {
     /// that fingerprint covers; 0 and 0 when it has none (`has_content`).
     /// For Kafka the hash of the topic id, and 0.
     content: u128,
-    content_len: u64,
+    /// 32 bits of the hash of the digest of every byte below the end; 0 when it
+    /// has none. Two that differ are of two contents.
+    digest: u32,
+    content_len: u32,
     seconds: i64,
     read_order: u64,
     start: u64,
     end: u64,
     /// The size the read saw the file at. 0 when it recorded none: neither
-    /// says anything about a generation ([`Generation::place`]).
+    /// says anything about a generation ([`Generation::is_not_of`]).
     observed: u64,
     nanos: u32,
     unit: u32,
@@ -62,6 +75,11 @@ struct RowRange {
     name: u32,
     state: BatchState,
     has_content: bool,
+    /// The range lay below the file's committed position when it was read
+    /// ([`BatchRecord::resume`]). Not known of a row from a prune digest.
+    below_position: bool,
+    /// The engine closed the row without proof that the range is archived.
+    not_proven: bool,
 }
 
 impl RowRange {
@@ -94,33 +112,43 @@ struct Generation {
     /// SAME length can be compared, so each length is kept. At most one per
     /// length up to `ContentFingerprint::MAX_LEN`, whatever the number of
     /// rows.
-    content: BTreeMap<u64, u128>,
+    content: BTreeMap<u32, u128>,
 }
 
 impl Generation {
-    /// The generation (see [`Unit::File`]) of a read ending at `row.end`,
-    /// given the reads of the same path and inode before it: a file seen
-    /// smaller than this generation has already been read, or starting with
-    /// other bytes than an earlier read of the same length saw, is new
+    /// Whether `row` read other content than this generation (see
+    /// [`Unit::File`]), given the reads of the same path and inode before it: a
+    /// file seen smaller than this generation has already been read, or starting
+    /// with other bytes than an earlier read of the same length saw, is new
     /// content. A row without a fingerprint (written before #578) cannot
     /// show the second, nor a spool row of then the first: it stays in the
     /// generation it is in.
-    fn place(&mut self, row: &RowRange) -> u32 {
+    fn is_not_of(&self, row: &RowRange) -> bool {
         let shrank = row.observed > 0 && row.observed < self.read_to;
         let replaced = row.has_content
             && self
                 .content
                 .get(&row.content_len)
                 .is_some_and(|content| *content != row.content);
-        if shrank || replaced {
-            self.number += 1;
-            self.read_to = 0;
-            self.content.clear();
-        }
+        shrank || replaced
+    }
+
+    fn take(&mut self, row: &RowRange) {
         self.read_to = self.read_to.max(row.end);
         if row.has_content {
             self.content.insert(row.content_len, row.content);
         }
+    }
+
+    /// The generation of a read: this one, or the next.
+    fn place(&mut self, row: &RowRange) -> u32 {
+        if self.is_not_of(row) {
+            *self = Self {
+                number: self.number + 1,
+                ..Self::default()
+            };
+        }
+        self.take(row);
         self.number
     }
 }
@@ -264,6 +292,7 @@ fn audit_incarnations(
                 start: 0,
                 end: begins,
                 failed_batches: Vec::new(),
+                reason: None,
             };
             if reports.iter().any(|old| old.committed_through == begins) {
                 report.recreated_hole = Some(start);
@@ -276,11 +305,158 @@ fn audit_incarnations(
     reports
 }
 
+/// What a unit's rows are, as flags: a range of it was handed back.
+const HANDED_BACK: u8 = 1;
+/// One of its rows begins at byte 0.
+const FROM_THE_START: u8 = 2;
+/// More than one does.
+const FROM_THE_START_AGAIN: u8 = 4;
+/// A range of it was closed without proof that it is archived.
+const NOT_PROVEN: u8 = 8;
+/// Its files were made at more than one time.
+const MADE_AGAIN: u8 = 16;
+
+/// What the rows of a unit say of it together.
+#[derive(Clone, Copy, Default)]
+struct About {
+    flags: u8,
+    /// When its file was made, as a hash; 0 when no row says so.
+    born: u64,
+}
+
+impl About {
+    fn of(record: &BatchRecord, start: u64) -> Self {
+        let marker = &record.progress_end;
+        let mut flags = if start == 0 { FROM_THE_START } else { 0 };
+        if handed_back(record.state) {
+            flags |= HANDED_BACK;
+            if is_closed_without_proof(record) {
+                flags |= NOT_PROVEN;
+            }
+        }
+        // Half of the hash is enough: with a wrong one the rows are compared as
+        // if they did not say when their files were made.
+        let half = |at: &str| (hash128(at) as u64).max(1);
+        let born = marker.born().map_or(0, half);
+        Self { flags, born }
+    }
+
+    /// Of a unit with the rows of both.
+    fn and(self, other: Self) -> Self {
+        let mut flags = self.flags | other.flags;
+        if self.flags & other.flags & FROM_THE_START != 0 {
+            flags |= FROM_THE_START_AGAIN;
+        }
+        if self.born != 0 && other.born != 0 && self.born != other.born {
+            flags |= MADE_AGAIN;
+        }
+        let born = if self.born == 0 {
+            other.born
+        } else {
+            self.born
+        };
+        Self { flags, born }
+    }
+
+    /// Whether rows of another file may lie over a failed range of `unit`.
+    fn is_to_tell_apart(self, unit: &Unit) -> bool {
+        const OF_OTHERS: u8 = FROM_THE_START_AGAIN | MADE_AGAIN | NOT_PROVEN;
+        let may_be_others = self.flags & HANDED_BACK != 0 && self.flags & OF_OTHERS != 0;
+        unit.contiguous() && unit.judgeable() && may_be_others
+    }
+
+    /// Whether rows of what `unit` held before may lie over a range that it was read
+    /// on above, also if none failed. `rows` are all of it.
+    fn is_to_look_for_gaps(self, unit: &Unit, rows: &[RowRange]) -> bool {
+        let is_read_on = rows.first().is_some_and(|row| row.start > 0);
+        let is_read_again = self.flags & (FROM_THE_START_AGAIN | MADE_AGAIN) != 0
+            || is_read_on && self.flags & FROM_THE_START != 0;
+        unit.contiguous() && unit.judgeable() && is_read_again
+    }
+
+    /// Whether that is so if the first row of `unit` begins above byte 0. The
+    /// one that begins at byte 0 can then be of another file. A file has such
+    /// rows if it was renamed to the path, and is read on from where it was
+    /// archived under its old name, or if its first rows were pruned and their
+    /// digest is gone.
+    fn is_to_tell_apart_after_others(self, unit: &Unit) -> bool {
+        const BOTH: u8 = HANDED_BACK | FROM_THE_START;
+        unit.contiguous() && unit.judgeable() && self.flags & BOTH == BOTH
+    }
+}
+
+/// Those of `files` that have a row of `scans` that begins above byte 0 and is
+/// no newer than one that begins at byte 0.
+fn read_from_the_start_later<'u>(
+    scans: &[&RowRanges],
+    files: HashSet<&'u Unit>,
+) -> impl Iterator<Item = &'u Unit> {
+    type At = Option<(i64, u32)>;
+    // The first row above byte 0, and the last one at byte 0.
+    let mut rows_of: HashMap<&Unit, (At, At)> =
+        files.into_iter().map(|file| (file, (None, None))).collect();
+    for scan in scans {
+        let mut units: Vec<_> = scan.units.iter().collect();
+        units.sort_unstable_by_key(|(_, number)| **number);
+        for row in &scan.ranges {
+            let Some((above, at_0)) = rows_of.get_mut(units[row.unit as usize].0) else {
+                continue;
+            };
+            let created = (row.seconds, row.nanos);
+            if row.start == 0 {
+                *at_0 = (*at_0).max(Some(created));
+            } else {
+                *above = Some(above.map_or(created, |first| first.min(created)));
+            }
+        }
+    }
+    let is_later = |(above, at_0): (At, At)| above.is_some_and(|first| at_0 >= Some(first));
+    let found = rows_of.into_iter().filter(move |(_, rows)| is_later(*rows));
+    found.map(|(file, _)| file)
+}
+
+/// The files of `scans` from which a range failed that ends where a row with
+/// another digest does: every byte below the end is in it, so one of the two read
+/// other bytes.
+fn read_otherwise<'u>(scans: &[&'u RowRanges]) -> HashSet<&'u Unit> {
+    let mut failed: HashMap<(&Unit, u64), u32> = HashMap::new();
+    let mut found = HashSet::new();
+    for is_failed in [true, false] {
+        for scan in scans {
+            let mut units: Vec<_> = scan.units.iter().collect();
+            units.sort_unstable_by_key(|(_, number)| **number);
+            let rows = scan.ranges.iter().filter(|row| row.digest != 0);
+            for row in rows.filter(|row| handed_back(row.state) == is_failed) {
+                let (unit, _) = units[row.unit as usize];
+                if !unit.judgeable() {
+                    continue;
+                }
+                let end = (unit, row.end);
+                let known = if is_failed {
+                    Some(*failed.entry(end).or_insert(row.digest))
+                } else {
+                    failed.get(&end).copied()
+                };
+                if known.is_some_and(|digest| digest != row.digest) {
+                    found.insert(unit);
+                }
+            }
+        }
+    }
+    found
+}
+
 /// The rows as the verdict needs them.
 #[derive(Default)]
 struct RowRanges {
     /// Every unit a row names, at generation 0, with its number.
     units: HashMap<Unit, u32>,
+    /// What is known of each unit, by its number.
+    about: Vec<About>,
+    /// The files whose rows keep their evidence; `None` for all of them.
+    keep: Option<HashSet<Unit>>,
+    /// What the rows record of the bytes they read, by [`RowRange::read_order`].
+    evidence: HashMap<u64, Evidence>,
     ranges: Vec<RowRange>,
     stretches: Vec<Stretch>,
     /// The batch ids of the rows a report may name: all but the committed.
@@ -297,7 +473,11 @@ fn index(len: usize) -> u32 {
 impl RowRanges {
     fn unit(&mut self, unit: Unit) -> u32 {
         let next = index(self.units.len());
-        *self.units.entry(unit).or_insert(next)
+        let number = *self.units.entry(unit).or_insert(next);
+        if number == next {
+            self.about.push(About::default());
+        }
+        number
     }
 
     fn push(&mut self, record: &BatchRecord) {
@@ -310,6 +490,11 @@ impl RowRanges {
                 continue; // an empty read covers nothing
             }
             let (observed, content) = observed(record, &unit);
+            let keep = self.keep.as_ref();
+            if keep.is_none_or(|files| files.contains(&unit)) {
+                let evidence = Evidence::of(record, start, end);
+                self.evidence.extend(evidence.map(|of| (read_order, of)));
+            }
             let topic_id = topic_id(record).map(|id| {
                 let hash = hash128(id);
                 self.topic_ids.entry(hash).or_insert_with(|| id.to_owned());
@@ -321,22 +506,31 @@ impl RowRanges {
                 self.names.push(record.batch_id.clone());
                 index(self.names.len() - 1)
             };
+            let unit = self.unit(unit);
+            let digest = record.progress_end.prefix_digest();
+            let about = About::of(record, start);
+            let unit_so_far = &mut self.about[unit as usize];
+            *unit_so_far = unit_so_far.and(about);
             let row = RowRange {
                 content: content
                     .map(|content| hash128(&content.sha256))
                     .or(topic_id)
                     .unwrap_or(0),
-                content_len: content.map_or(0, |content| content.len),
+                digest: digest.map_or(0, |of| (hash128(&of.sha256) as u32).max(1)),
+                content_len: content
+                    .map_or(0, |content| u32::try_from(content.len).unwrap_or(u32::MAX)),
                 seconds: created.0,
                 read_order,
                 start,
                 end,
                 observed: observed.unwrap_or(0),
                 nanos: created.1,
-                unit: self.unit(unit),
+                unit,
                 name,
                 state: record.state,
                 has_content: content.is_some() || topic_id.is_some(),
+                below_position: record.resume.is_some(),
+                not_proven: about.flags & NOT_PROVEN != 0,
             };
             self.ranges.push(row);
         }
@@ -357,8 +551,21 @@ impl RowRanges {
 
     /// The verdict on every unit, in [`Unit`]'s order.
     fn judge(self) -> Vec<UnitReport> {
+        self.judge_with(leave_undecided)
+    }
+
+    /// The same, with `no_row` told of the ranges that no row is of, and of the report
+    /// of the content they are in, if it has one.
+    fn judge_with(
+        self,
+        mut no_row: impl FnMut(Option<&mut UnitReport>, &[(u64, u64)]),
+    ) -> Vec<UnitReport> {
+        let otherwise: HashSet<Unit> = read_otherwise(&[&self]).into_iter().cloned().collect();
         let Self {
             units,
+            about,
+            keep,
+            evidence,
             mut ranges,
             mut stretches,
             mut names,
@@ -386,29 +593,73 @@ impl RowRanges {
         stretches.sort_unstable_by_key(|stretch| (stretch.unit, stretch.order));
 
         let read_last = topics_read_last(&units, &ranges);
-        let mut ranges = ranges.into_iter().peekable();
+        let mut rest = &ranges[..];
         let mut stretches = stretches.into_iter().peekable();
         let mut reports = Vec::new();
-        for (at, (unit, _)) in units.iter().enumerate() {
+        for (at, (unit, number)) in units.iter().enumerate() {
             let at = index(at);
+            let (rows, others) = rest.split_at(rest.partition_point(|row| row.unit == at));
+            rest = others;
+            let about = about[*number as usize];
+            let maybe_others = about.is_to_tell_apart(unit)
+                || rows.first().is_some_and(|row| row.start > 0)
+                    && about.is_to_tell_apart_after_others(unit);
+            let apart = (maybe_others || otherwise.contains(unit)).then(|| {
+                // Not kept of a file that became one of these between two scans.
+                let is_kept = keep.as_ref().is_none_or(|files| files.contains(unit));
+                readings::tell_apart(rows, is_kept.then_some(&evidence))
+            });
+            // By generation: what is undecided of it.
+            let mut undecided: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
+            for range in apart.iter().flat_map(|apart| &apart.undecided) {
+                let row = &rows[range.row];
+                undecided.entry(range.generation).or_default().push(Row {
+                    batch_id: names[row.name as usize].clone(),
+                    state: row.state,
+                    start: range.start,
+                    end: range.end,
+                    reason: None,
+                });
+            }
+            // By row, and then by generation: what the file was read on above.
+            let mut passed_over: HashMap<usize, Vec<(u64, u64)>> = HashMap::new();
+            if about.is_to_look_for_gaps(unit, rows) {
+                for (row, start, end) in readings::passed_over(rows) {
+                    passed_over.entry(row).or_default().push((start, end));
+                }
+            }
+            let mut without_a_row: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+            let archived = apart.iter().flat_map(|apart| &apart.in_another_content);
+            let archived: HashSet<usize> = archived.copied().collect();
+            let written_again = apart.iter().flat_map(|apart| &apart.written_again);
+            let written_again: HashMap<usize, HoleReason> = written_again.copied().collect();
+            let mut rows = rows.iter().enumerate().peekable();
             let mut generation = Generation::default();
             let mut incarnations = Incarnations::default();
             let mut found: BTreeMap<u32, GenerationRows> = BTreeMap::new();
+            // By generation: the failed ranges that rows of another content archived.
+            let mut elsewhere: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
+            let mut begun = HashSet::new();
             loop {
                 // A stretch belongs to the generation its file is in once the
                 // window's own range has been placed.
                 let stretch = stretches.next_if(|stretch| stretch.unit == at);
-                while let Some(row) = ranges.next_if(|row| {
-                    row.unit == at
-                        && stretch
-                            .as_ref()
-                            .is_none_or(|stretch| row.order() <= stretch.order)
+                while let Some((nth, row)) = rows.next_if(|(_, row)| {
+                    stretch
+                        .as_ref()
+                        .is_none_or(|stretch| row.order() <= stretch.order)
                 }) {
-                    let number = if unit.contiguous() {
-                        generation.place(&row)
+                    let number = if let Some(apart) = &apart {
+                        generation.number = apart.generations[nth];
+                        generation.number
+                    } else if unit.contiguous() {
+                        generation.place(row)
                     } else {
-                        incarnations.place(&row)
+                        incarnations.place(row)
                     };
+                    if let Some(ranges) = passed_over.remove(&nth) {
+                        without_a_row.entry(number).or_default().extend(ranges);
+                    }
                     let (rows, unproven) = found.entry(number).or_default();
                     // A later generation is new content from byte 0, so its
                     // start below its first read is not old history:
@@ -416,8 +667,22 @@ impl RowRanges {
                     // resumed at the old offset by a release before #564, or
                     // a same-inode replacement resumed there by one before
                     // #578, looks like this).
-                    if unit.contiguous() && number > 0 && row.start > 0 && rows.is_empty() {
+                    let is_first = begun.insert(number);
+                    if unit.contiguous() && number > 0 && row.start > 0 && is_first {
                         unproven.push((0, row.start));
+                    }
+                    // Archived, though by a row of another content. So it is no hole,
+                    // and it does not hold what other rows of its own content read
+                    // there: a longer one that failed as well is still named.
+                    if archived.contains(&nth) {
+                        elsewhere.entry(number).or_default().push(Row {
+                            batch_id: String::new(),
+                            state: BatchState::SourceCommitted,
+                            start: row.start,
+                            end: row.end,
+                            reason: None,
+                        });
+                        continue;
                     }
                     rows.push(Row {
                         batch_id: if row.state == BatchState::SourceCommitted {
@@ -428,6 +693,7 @@ impl RowRanges {
                         state: row.state,
                         start: row.start,
                         end: row.end,
+                        reason: written_again.get(&nth).copied(),
                     });
                 }
                 let Some(stretch) = stretch else { break };
@@ -452,9 +718,32 @@ impl RowRanges {
                     }
                 }
             }
+            let newest = found.keys().next_back().copied();
+            let several = unit.contiguous() && found.len() > 1;
             for (number, (rows, unproven)) in found {
                 let unit = unit.clone().at_generation(number);
-                let mut report = audit_unit(unit, rows, &unproven);
+                let mut report = if several {
+                    audit_content(unit, rows, &unproven, Some(number) != newest)
+                } else {
+                    audit_unit(unit, rows, &unproven)
+                };
+                if let Some((report, rows)) = report.as_mut().zip(undecided.get(&number)) {
+                    let ranges = spans(rows.iter());
+                    report.undecided = ranges.iter().map(|span| span.hole(0, u64::MAX)).collect();
+                }
+                if let Some((report, rows)) = report.as_mut().zip(elsewhere.get(&number)) {
+                    let elsewhere = spans(rows.iter());
+                    leave_out(&mut report.unexplained_holes, &elsewhere);
+                    leave_out(&mut report.unproven, &elsewhere);
+                }
+                if let Some(ranges) = without_a_row.get(&number) {
+                    no_row(report.as_mut(), ranges);
+                }
+                if let Some(report) = report.as_mut() {
+                    let elsewhere = elsewhere.get(&number).into_iter().flatten();
+                    let elsewhere = elsewhere.map(|row| row.start).min();
+                    report.not_judged_below = report.first_byte_known(elsewhere);
+                }
                 // Of a topic with one id, named where a range of it failed.
                 if let Some(report) = report.as_mut().filter(|r| !r.failed_holes.is_empty()) {
                     if let Some(id) = incarnations.ids.first() {
@@ -469,9 +758,57 @@ impl RowRanges {
     }
 }
 
+/// Add `ranges`, of which the ledger has no row, to what is undecided in `report`, but
+/// for the parts that a line of it names already which fails the audit as well. Nothing
+/// is taken out of `report`, so this rule makes no audit pass. A window that spans two
+/// files may have read such a range, in the ledger of a release that let one: that is
+/// not told apart.
+///
+/// Without a report nothing is said. Nothing of that content is committed then, and none
+/// of its rows is lost: they wait to be read again, or are archived with another
+/// content. That says nothing of a range between them. It can be lost, and it is named
+/// once something above it is committed.
+fn leave_undecided(report: Option<&mut UnitReport>, ranges: &[(u64, u64)]) {
+    let Some(report) = report else { return };
+    let said = report.failed_holes.iter().chain(&report.unexplained_holes);
+    let said = said.chain(&report.undecided);
+    let said: Vec<(u64, u64)> = said.map(|hole| (hole.start, hole.end)).collect();
+    for range in ranges {
+        let left = readings::without(*range, said.clone()).into_iter();
+        report.undecided.extend(left.map(|(start, end)| Hole {
+            start,
+            end,
+            failed_batches: Vec::new(),
+            reason: Some(HoleReason::NoRow),
+        }));
+    }
+    report.undecided.sort_by_key(|hole| hole.start);
+}
+
+/// Take what `archived` holds out of `holes`.
+fn leave_out(holes: &mut Vec<Hole>, archived: &[Span]) {
+    let left = |hole: Hole| {
+        let pieces = uncovered(hole.start, hole.end, archived).into_iter();
+        pieces.map(move |(start, end)| Hole {
+            start,
+            end,
+            ..hole.clone()
+        })
+    };
+    *holes = std::mem::take(holes).into_iter().flat_map(left).collect();
+}
+
 /// Audit a set of ledger rows. A `batch_id` that appears twice (a digested row
 /// whose deletion did not happen) is counted once, first occurrence wins.
 pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> {
+    audit_with(records, leave_undecided)
+}
+
+/// The same, by [`RowRanges::judge_with`].
+pub(super) fn audit_with(
+    records: impl IntoIterator<Item = BatchRecord>,
+    no_row: impl FnMut(Option<&mut UnitReport>, &[(u64, u64)]),
+) -> Vec<UnitReport> {
     let mut seen = HashSet::new();
     let mut rows = RowRanges::default();
     for record in records {
@@ -479,7 +816,7 @@ pub fn audit(records: impl IntoIterator<Item = BatchRecord>) -> Vec<UnitReport> 
             rows.push(&record);
         }
     }
-    rows.judge()
+    rows.judge_with(no_row)
 }
 
 /// A handed-back row that recorded an object.
@@ -632,6 +969,40 @@ pub(super) struct LedgerScan {
 }
 
 impl LedgerScan {
+    /// A scan that keeps the hashes of the rows of `files` only.
+    pub(super) fn of_files(files: HashSet<Unit>) -> Self {
+        Self {
+            rows: RowRanges {
+                keep: Some(files),
+                ..RowRanges::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// The files whose rows the verdict has to compare by their hashes, over the
+    /// ledger rows given so far and `digested`. A row that is in both counts
+    /// twice here, which can name a file too many and none too few.
+    pub(super) fn files_to_tell_apart(&self, digested: &[BatchRecord]) -> HashSet<Unit> {
+        let mut pruned = Self::of_files(HashSet::new()).rows;
+        for row in digested {
+            pruned.push(row);
+        }
+        let about = |rows: &RowRanges, unit: &Unit| {
+            let number = rows.units.get(unit);
+            number.map_or_else(About::default, |number| rows.about[*number as usize])
+        };
+        let units = || self.rows.units.keys().chain(pruned.units.keys());
+        let both = |unit: &Unit| about(&self.rows, unit).and(about(&pruned, unit));
+        let of_others = units().filter(|unit| both(unit).is_to_tell_apart(unit));
+        let scans = [&self.rows, &pruned];
+        let after_others = units().filter(|unit| both(unit).is_to_tell_apart_after_others(unit));
+        let after_others = read_from_the_start_later(&scans, after_others.collect());
+        let otherwise = read_otherwise(&scans);
+        let files = of_others.chain(after_others).chain(otherwise);
+        files.cloned().collect()
+    }
+
     pub(super) fn ledger_row(&mut self, record: &BatchRecord) {
         let ids = if record.state == BatchState::SourceCommitted {
             &mut self.committed

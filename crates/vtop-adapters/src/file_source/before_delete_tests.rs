@@ -1127,6 +1127,88 @@ async fn a_file_read_again_from_between_two_batches_keeps_its_digest() {
     }
 }
 
+/// Without the delete the rows of a range that is read again have a digest too:
+/// it is what shows that the range which failed is archived. And nothing is kept
+/// of a file once all that was read of it is committed.
+#[tokio::test]
+async fn without_the_delete_a_range_read_again_has_a_digest_and_nothing_stays() {
+    for (mode, whole) in MODES {
+        for before_the_first in [false, true] {
+            for failed in 0..4 {
+                let case = format!("{mode}, {before_the_first}, {failed}");
+                let mut log = Log::new(whole, false);
+                log.write(0, &start());
+                if before_the_first {
+                    log.pass().await.unwrap();
+                    assert!(log.fs.cursors[&log.at()].digests().is_empty(), "{case}");
+                }
+                let mut reads = Vec::new();
+                for _ in 0..4 {
+                    log.write(log.len(), &end());
+                    reads.push(log.read().await.remove(0));
+                }
+                log.fs
+                    .replay_from_marker(&reads[failed].progress_start)
+                    .await
+                    .unwrap();
+                let kept = log.fs.cursors[&log.at()].digests().len();
+                // From the committed point it goes on with the cursor's own.
+                assert_eq!(kept > 0, failed > 0, "{case}");
+                let again = log.read().await;
+                for read in &again {
+                    let digest = read.progress_end.prefix_digest();
+                    assert!(digest.is_some(), "{case}");
+                }
+                let last = again.last().unwrap().progress_end.clone();
+                assert_eq!(
+                    last.prefix_digest(),
+                    reads[3].progress_end.prefix_digest(),
+                    "{case}: of the same bytes"
+                );
+                for read in &reads[..failed] {
+                    log.fs.commit_progress(&read.progress_end).await.unwrap();
+                    // None of what is below the committed point is kept.
+                    let ProgressMarker::File { end_byte, .. } = &read.progress_end else {
+                        panic!("{case}: {read:?}");
+                    };
+                    let first = log.fs.cursors[&log.at()].digests().first();
+                    assert_eq!(first.map(|(at, _)| at), Some(end_byte), "{case}");
+                }
+                log.fs.commit_progress(&last).await.unwrap();
+                assert!(log.fs.cursors[&log.at()].digests().is_empty(), "{case}");
+                log.passes().await;
+                assert!(log.fs.cursors[&log.at()].digests().is_empty(), "{case}");
+                assert!(log.is_there(), "{case}");
+            }
+        }
+    }
+}
+
+/// Without the delete, a start commits a batch that was VERIFIED when the engine
+/// stopped, before it has read the file. Only that row knows the digest of what is
+/// below, and what is read next has one because of it.
+#[tokio::test]
+async fn without_the_delete_a_batch_committed_by_a_start_hands_its_digest_on() {
+    for (mode, whole) in MODES {
+        let mut log = Log::new(whole, false);
+        log.write(0, &start());
+        let verified = log.read().await.remove(0).progress_end;
+        log.fs = Log::source(&log.dir, whole, false);
+        log.fs.commit_progress(&verified).await.unwrap();
+        let from = log.len();
+        log.write(from, &end());
+        let reads = log.read().await;
+        let begins = reads[0].progress_start.range_token();
+        assert_eq!(begins, format!("b{from}-{from}"), "{mode}");
+        let after = reads.last().unwrap().progress_end.prefix_digest().cloned();
+        assert!(after.is_some(), "{mode}");
+        // As a read of all of it from byte 0 has it.
+        log.fs = Log::source(&log.dir, whole, false);
+        let all = log.read().await.pop().unwrap();
+        assert_eq!(after.as_ref(), all.progress_end.prefix_digest(), "{mode}");
+    }
+}
+
 /// The digests a cursor keeps: that of the committed point, and of each read
 /// after it that is not read again.
 #[test]

@@ -30,7 +30,8 @@
 //!   which occupy offsets but carry no records, so it is reported apart and
 //!   is not a failure.
 //! - **pending**: failed or in-flight ranges at or above the last committed
-//!   point - the source will read them again, so they are not holes yet.
+//!   point - the source will read them again, so they are not holes yet -
+//!   and in-flight ones below it.
 //!   Not where a Kafka topic was deleted and recreated since: a failed range
 //!   of the old topic is a failed hole wherever it is, because nothing can
 //!   read it again. A retired first batch counts even if the replacement
@@ -71,8 +72,9 @@ use vtop_state::{BatchRecord, StateStore};
 use crate::report::JsonRows;
 
 mod ledger_scan;
+pub(crate) use ledger_scan::hash128;
+use ledger_scan::LedgerScan;
 pub use ledger_scan::{audit, orphans};
-use ledger_scan::{hash128, LedgerScan};
 
 /// One source unit: the scope within which committed ranges must tile.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -485,6 +487,48 @@ pub struct Hole {
     /// overlap the hole: ranges that were handed back and never archived
     /// again. Empty when nothing in the ledger names the hole.
     pub failed_batches: Vec<String>,
+    /// What else the ledger says of it. Absent for a range that no later row of
+    /// the path and inode number covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<HoleReason>,
+}
+
+/// Why a range is a hole or undecided although other rows cover it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleReason {
+    /// The file was written again after the range was read, or replaced by one
+    /// with its inode number, and the later rows are of what it held then. The
+    /// hashes are of all bytes below an end, so the change can lie below the range.
+    WrittenAgain,
+    /// The same, and bytes below the range were changed for certain. Its own can
+    /// have been changed as well.
+    WrittenAgainBelow,
+    /// No row is of it, and the file was read on above it. Of an undecided range only.
+    NoRow,
+}
+
+impl HoleReason {
+    /// That of a hole over `rows`: none if one of them is of a range that nothing
+    /// covers.
+    fn of(rows: &[&Row]) -> Option<Self> {
+        rows.iter().map(|row| row.reason).min().flatten()
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            HoleReason::WrittenAgain => {
+                "Bytes of the range may be missing, or only bytes below it were changed"
+            }
+            HoleReason::WrittenAgainBelow => {
+                "Bytes below the range were changed, and bytes of the range may be missing as well"
+            }
+            HoleReason::NoRow => {
+                "the file was read on above this range, and the ledger has no row of that read \
+                 for it; a row that covers it is of another read"
+            }
+        }
+    }
 }
 
 /// A range at or above the unit's last committed point that has not been
@@ -523,8 +567,22 @@ pub struct UnitReport {
     /// beginning went on there. A finding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recreated_hole: Option<Hole>,
+    /// Ranges of a file or spool that failed, under committed ranges that may be
+    /// of another file: one with the same path, inode number and first bytes.
+    /// The ledger does not say which, so they are not counted as covered. And ranges
+    /// that no row is of, under rows of what the file held before
+    /// ([`HoleReason::NoRow`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub undecided: Vec<Hole>,
     /// Bytes/offsets archived more than once.
     pub duplicated: u64,
+    /// Of a file or spool, if that is not byte 0: the first byte that a row of it has, or
+    /// that a line of this report names.
+    /// Nothing is known of those below. That is right for a file that was read under
+    /// another name before, but a first batch that failed and never had a row looks the
+    /// same. No finding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_judged_below: Option<u64>,
     /// Why the unit was not judged (its holes are then not looked for), or
     /// `None` when it was.
     pub not_judged: Option<&'static str>,
@@ -542,7 +600,9 @@ impl UnitReport {
             pending: Vec::new(),
             unproven: Vec::new(),
             recreated_hole: None,
+            undecided: Vec::new(),
             duplicated: 0,
+            not_judged_below: None,
             not_judged: None,
             unit,
         }
@@ -550,12 +610,26 @@ impl UnitReport {
 
     /// Whether this unit shows lost data: a failed range never re-archived,
     /// (for contiguous sources) a stretch nothing archived, or the start of a
-    /// recreated Kafka topic.
+    /// recreated Kafka topic. An undecided range is none: it may be archived.
     pub fn has_findings(&self) -> bool {
         self.not_judged.is_none()
             && (!self.failed_holes.is_empty()
                 || self.recreated_hole.is_some()
                 || (self.unit.contiguous() && !self.unexplained_holes.is_empty()))
+    }
+
+    /// What [`UnitReport::not_judged_below`] is to be. `elsewhere` is where the first
+    /// range begins that is archived with rows of another content: no line names it.
+    fn first_byte_known(&self, elsewhere: Option<u64>) -> Option<u64> {
+        if !self.unit.contiguous() || self.not_judged.is_some() {
+            return None;
+        }
+        let holes = self.failed_holes.iter().chain(&self.unproven);
+        let ranges = holes.chain(&self.undecided).map(|hole| hole.start);
+        let ranges = ranges.chain(self.pending.iter().map(|range| range.start));
+        let committed = (self.committed > 0).then_some(self.audited_from);
+        let first = ranges.chain(committed).chain(elsewhere).min();
+        first.filter(|first| *first > 0)
     }
 }
 
@@ -566,6 +640,8 @@ struct Row {
     state: BatchState,
     start: u64,
     end: u64,
+    /// Of a failed row: [`Hole::reason`].
+    reason: Option<HoleReason>,
 }
 
 /// Rows merged into disjoint spans, sorted, each with the rows it came from.
@@ -573,6 +649,24 @@ struct Span<'a> {
     start: u64,
     end: u64,
     rows: Vec<&'a Row>,
+}
+
+impl Span<'_> {
+    /// The part of the span within `start..end`, with the rows it came from.
+    fn hole(&self, start: u64, end: u64) -> Hole {
+        let mut failed_batches: Vec<String> = Vec::new();
+        for row in &self.rows {
+            if !failed_batches.contains(&row.batch_id) {
+                failed_batches.push(row.batch_id.clone());
+            }
+        }
+        Hole {
+            start: self.start.max(start),
+            end: self.end.min(end),
+            failed_batches,
+            reason: None,
+        }
+    }
 }
 
 fn spans<'a>(rows: impl Iterator<Item = &'a Row>) -> Vec<Span<'a>> {
@@ -619,6 +713,21 @@ fn uncovered(start: u64, end: u64, spans: &[Span]) -> Vec<(u64, u64)> {
     pieces
 }
 
+/// The rows of `in_flight` within `[start, end)`.
+fn pending_within(in_flight: &[Span], start: u64, end: u64) -> Vec<Pending> {
+    let rows = overlapping(in_flight, start, end)
+        .iter()
+        .flat_map(|span| &span.rows);
+    rows.filter(|row| row.start < end && row.end > start)
+        .map(|row| Pending {
+            batch_id: row.batch_id.clone(),
+            state: row.state,
+            start: row.start.max(start),
+            end: row.end.min(end),
+        })
+        .collect()
+}
+
 /// A range handed back to its source: FAILED, REPLAY_REQUIRED, or retired as
 /// SUPERSEDED once the source committed past it (#567). The audit names any
 /// of them in a hole no committed range covers.
@@ -660,6 +769,7 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
                     start,
                     end,
                     failed_batches: Vec::new(),
+                    reason: None,
                 });
             }
         }
@@ -692,7 +802,9 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
         pending: Vec::new(),
         unproven: Vec::new(),
         recreated_hole: None,
+        undecided: Vec::new(),
         duplicated,
+        not_judged_below: None,
         not_judged: None,
         unit,
     };
@@ -713,7 +825,14 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
             start: span.start,
             end: span.end.min(audited_from),
             failed_batches: span.rows.iter().map(|row| row.batch_id.clone()).collect(),
+            reason: HoleReason::of(&span.rows),
         });
+    }
+    // ...and what a row in flight names there: it is not committed yet.
+    for (start, end) in uncovered(0, audited_from, &failed) {
+        report
+            .pending
+            .extend(pending_within(&in_flight, start, end));
     }
     // ...and what a rotation window cannot place (see `rotation_unproven`),
     // outside the stretch the audit judges anyway and not covered by any
@@ -733,6 +852,7 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
                         start,
                         end,
                         failed_batches: Vec::new(),
+                        reason: None,
                     });
                 }
             }
@@ -754,26 +874,18 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
                 start: span.start.max(start),
                 end: span.end.min(end),
                 failed_batches: span.rows.iter().map(|row| row.batch_id.clone()).collect(),
+                reason: HoleReason::of(&span.rows),
             });
         }
         for (piece_start, piece_end) in uncovered(start, end, &failed) {
-            for span in overlapping(&in_flight, piece_start, piece_end) {
-                for row in &span.rows {
-                    if row.start < piece_end && row.end > piece_start {
-                        report.pending.push(Pending {
-                            batch_id: row.batch_id.clone(),
-                            state: row.state,
-                            start: row.start.max(piece_start),
-                            end: row.end.min(piece_end),
-                        });
-                    }
-                }
-            }
+            let pending = pending_within(&in_flight, piece_start, piece_end);
+            report.pending.extend(pending);
             for (hole_start, hole_end) in uncovered(piece_start, piece_end, &in_flight) {
                 report.unexplained_holes.push(Hole {
                     start: hole_start,
                     end: hole_end,
                     failed_batches: Vec::new(),
+                    reason: None,
                 });
             }
         }
@@ -783,6 +895,40 @@ fn audit_unit(unit: Unit, rows: Vec<Row>, unproven: &[(u64, u64)]) -> Option<Uni
         .first()
         .map_or(audited_from, |hole| hole.start.min(audited_from));
     report_tail(&mut report, &rows);
+    Some(report)
+}
+
+/// [`audit_unit`] of one of several contents that a path and inode had, one
+/// after the other. A range that nothing will read again is a hole also where
+/// nothing of the content was archived. If the content was `replaced` by the
+/// next one, that is every failed range.
+fn audit_content(
+    unit: Unit,
+    mut rows: Vec<Row>,
+    unproven: &[(u64, u64)],
+    replaced: bool,
+) -> Option<UnitReport> {
+    if !unit.judgeable() {
+        return audit_unit(unit, rows, unproven);
+    }
+    for row in rows
+        .iter_mut()
+        .filter(|row| replaced && handed_back(row.state))
+    {
+        row.state = BatchState::Superseded;
+    }
+    let committed = |row: &Row| row.state == BatchState::SourceCommitted;
+    if rows.iter().any(committed) {
+        return audit_unit(unit, rows, unproven);
+    }
+    let mut report = UnitReport::nothing_committed(unit.clone());
+    report_tail(&mut report, &rows);
+    if report.failed_holes.is_empty() {
+        return audit_unit(unit, rows, unproven);
+    }
+    if let Some(stretches) = audit_unit(unit, rows, unproven) {
+        report.unproven = stretches.unproven;
+    }
     Some(report)
 }
 
@@ -802,6 +948,7 @@ fn report_tail(report: &mut UnitReport, rows: &[Row]) {
             start: span.start.max(committed_through),
             end: span.end,
             failed_batches: span.rows.iter().map(|row| row.batch_id.clone()).collect(),
+            reason: HoleReason::of(&span.rows),
         }));
     report.pending.extend(
         rows.iter()
@@ -1497,7 +1644,10 @@ impl StorageCheck {
 /// [`StorageCheck`] finds what goes there.
 ///
 /// The ledger is one statement, so one instant, whatever an engine beside the
-/// audit writes meanwhile. The digests are read after it: a prune writes its
+/// audit writes meanwhile. It is read a second time if files have to be told
+/// apart by the hashes in their rows ([`LedgerScan::files_to_tell_apart`]). A
+/// file that has to be only since then has none, and its range is undecided in
+/// this audit. The digests are read after it: a prune writes its
 /// digest before it deletes, so a row that left the ledger after that instant
 /// is in the ledger's rows, and one that left before it is in a digest.
 pub async fn audit_ledger(
@@ -1505,24 +1655,43 @@ pub async fn audit_ledger(
     digest_dir: &Path,
     options: &OrphanOptions,
 ) -> Result<(AuditReport, StorageCheck), VtopError> {
-    let mut scan = LedgerScan::default();
+    let mut scan = scan_ledger(store, HashSet::new()).await?;
+    let mut digests = Digests::read(digest_dir)?;
+    // Nearly always none: a file from which a range failed, and whose rows can
+    // be of two files.
+    let files = scan.files_to_tell_apart(&digests.rows);
+    if !files.is_empty() {
+        // Only one scan is held at a time, and only the second is judged, with
+        // digests that were read after it.
+        drop((scan, digests));
+        scan = scan_ledger(store, files).await?;
+        digests = Digests::read(digest_dir)?;
+    }
+    Ok(judge(scan, digests, options))
+}
+
+/// The whole ledger, with the hashes that the rows of `files` record.
+async fn scan_ledger(
+    store: &dyn StateStore,
+    files: HashSet<Unit>,
+) -> Result<LedgerScan, VtopError> {
+    let mut scan = LedgerScan::of_files(files);
     store
         .for_each_batch(&mut |row| {
             scan.ledger_row(&row);
             Ok(())
         })
         .await?;
-    judge(scan, digest_dir, options)
+    Ok(scan)
 }
 
 /// The second half of [`audit_ledger`]: `scan` holds the whole ledger, and
-/// the statement it was read with is closed.
+/// the statement it was read with is closed. `digests` were read after that.
 fn judge(
     scan: LedgerScan,
-    digest_dir: &Path,
+    digests: Digests,
     options: &OrphanOptions,
-) -> Result<(AuditReport, StorageCheck), VtopError> {
-    let digests = Digests::read(digest_dir)?;
+) -> (AuditReport, StorageCheck) {
     let ledger_rows = scan.ledger_rows();
     let (units, orphans, committed) = scan.finish(&digests.rows, options);
     let report = AuditReport {
@@ -1533,8 +1702,9 @@ fn judge(
         storage: None,
         storage_incomplete: None,
         orphans,
+        allow_undecided: false,
     };
-    Ok((report, StorageCheck { digests, committed }))
+    (report, StorageCheck { digests, committed })
 }
 
 // ---- Output ---------------------------------------------------------------
@@ -1555,11 +1725,22 @@ pub struct AuditReport {
     /// Objects failed attempts left that no committed row names (#774).
     /// Informational: never part of [`AuditReport::passed`].
     pub orphans: OrphanReport,
+    /// Whether the audit passes with undecided ranges. They are listed and
+    /// counted all the same.
+    #[serde(skip)]
+    pub allow_undecided: bool,
 }
 
 impl AuditReport {
     pub fn passed(&self) -> bool {
-        self.complete() && !self.has_findings()
+        self.complete()
+            && !self.has_findings()
+            && (self.allow_undecided || self.undecided_ranges() == 0)
+    }
+
+    /// Failed ranges of which the ledger cannot say whether they are archived.
+    pub fn undecided_ranges(&self) -> usize {
+        self.units.iter().map(|unit| unit.undecided.len()).sum()
     }
 
     /// Whether everything the audit was asked to check was checked.
@@ -1583,12 +1764,18 @@ impl AuditReport {
 
     /// The report's last line. What was found stays found when the check
     /// stopped after it.
-    pub fn verdict(&self) -> &'static str {
-        match (self.has_findings(), self.complete()) {
-            (true, _) => "coverage audit FAILED",
-            (false, false) => "coverage audit INCOMPLETE",
-            (false, true) => "coverage audit PASSED",
-        }
+    pub fn verdict(&self) -> String {
+        let verdict = match (self.has_findings(), self.complete()) {
+            (true, _) => "FAILED".to_owned(),
+            (false, false) => "INCOMPLETE".to_owned(),
+            (false, true) => match self.undecided_ranges() {
+                0 => "PASSED".to_owned(),
+                _ if !self.allow_undecided => "UNDECIDED".to_owned(),
+                1 => "PASSED, 1 range undecided".to_owned(),
+                ranges => format!("PASSED, {ranges} ranges undecided"),
+            },
+        };
+        format!("coverage audit {verdict}")
     }
 
     /// The report as text, a line at a time: one line or more per source
@@ -1617,7 +1804,7 @@ impl AuditReport {
                 (Some(_), _) => "skip",
                 (None, true) => "FAIL",
                 // The start of a recreated topic is not judged.
-                (None, false) if recreated => "part",
+                (None, false) if recreated || !unit.undecided.is_empty() => "part",
                 (None, false) => "ok",
             };
             out(format!(
@@ -1631,12 +1818,50 @@ impl AuditReport {
             if let Some(why) = unit.not_judged {
                 out(format!("     not judged: {why}"))?;
             }
+            if let Some(first) = unit.not_judged_below {
+                out(format!(
+                    "     not judged [0, {first}): the ledger has no row of these bytes for this \
+                     file. They can be archived under a name the file had before, or by rows that \
+                     were pruned and whose digest was not found, or not at all"
+                ))?;
+            }
             for hole in &unit.failed_holes {
+                if let Some(reason) = hole.reason {
+                    out(format!(
+                        "     hole [{}, {}): failed ({}), and what later rows have there is not \
+                         shown to be the same: the file was written again after the range was \
+                         first read, or replaced by one with the same inode number. {} (runbook \
+                         VtopSourceReplayRefused)",
+                        hole.start,
+                        hole.end,
+                        hole.failed_batches.join(", "),
+                        reason.text()
+                    ))?;
+                    continue;
+                }
                 out(format!(
                     "     hole [{}, {}): failed and never re-archived ({})",
                     hole.start,
                     hole.end,
                     hole.failed_batches.join(", ")
+                ))?;
+            }
+            for range in &unit.undecided {
+                if let Some(reason) = range.reason {
+                    out(format!(
+                        "     undecided [{}, {}): {}",
+                        range.start,
+                        range.end,
+                        reason.text()
+                    ))?;
+                    continue;
+                }
+                out(format!(
+                    "     undecided [{}, {}): failed ({}); later rows cover it, but the ledger \
+                     cannot show that they are of the same file",
+                    range.start,
+                    range.end,
+                    range.failed_batches.join(", ")
                 ))?;
             }
             for hole in &unit.unexplained_holes {
@@ -1721,7 +1946,7 @@ impl AuditReport {
                 stop.checked, stop.of, stop.error
             ))?;
         }
-        out(self.verdict().into())
+        out(self.verdict())
     }
 
     /// [`Self::write_lines`], collected.
@@ -1815,7 +2040,7 @@ impl AuditReport {
     /// textfile collector: counts by source type, never by path (paths are
     /// unbounded and would make the series count grow with the archive).
     pub fn prometheus_text(&self, now_unix: i64) -> String {
-        let mut by_type: BTreeMap<&str, [u64; 6]> = BTreeMap::new();
+        let mut by_type: BTreeMap<&str, [u64; 7]> = BTreeMap::new();
         for unit in &self.units {
             let counts = by_type.entry(unit.unit.source_type().as_str()).or_default();
             counts[0] += unit.failed_holes.len() as u64;
@@ -1824,10 +2049,11 @@ impl AuditReport {
             counts[3] += unit.duplicated;
             counts[4] += 1;
             counts[5] += unit.unproven.len() as u64;
+            counts[6] += unit.undecided.len() as u64;
         }
         let types: Vec<_> = by_type.into_iter().collect();
         let mut out = String::new();
-        let families: [(&str, &str, usize); 6] = [
+        let families: [(&str, &str, usize); 7] = [
             (
                 "vtop_coverage_audit_failed_holes",
                 "Ranges that failed and no later committed range covers (lost data)",
@@ -1840,7 +2066,7 @@ impl AuditReport {
             ),
             (
                 "vtop_coverage_audit_pending_ranges",
-                "Failed or in-flight ranges above the committed point, to be read again",
+                "Ranges of batches on their way, and failed ranges above the committed point, to be read again",
                 2,
             ),
             (
@@ -1853,6 +2079,11 @@ impl AuditReport {
                 "vtop_coverage_audit_unproven_ranges",
                 "Stretches of files around a mid-window rotation that the ledger cannot place (not findings)",
                 5,
+            ),
+            (
+                "vtop_coverage_audit_undecided_ranges",
+                "Ranges of files and spools that failed or have no row, under rows that may be of another file: look for them in the archive",
+                6,
             ),
         ];
         for (name, help, index) in families {
@@ -1907,7 +2138,8 @@ impl AuditReport {
         );
         out.push_str(&format!("vtop_coverage_audit_storage_findings {storage}\n"));
         out.push_str(
-            "# HELP vtop_coverage_audit_passed 1 if the audit found no lost data\n\
+            "# HELP vtop_coverage_audit_passed 1 if the audit found no lost data and left no range \
+             undecided that was not allowed\n\
              # TYPE vtop_coverage_audit_passed gauge\n",
         );
         out.push_str(&format!(
@@ -1945,6 +2177,8 @@ pub fn write_textfile(path: &Path, text: &str) -> Result<(), VtopError> {
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
+mod same_file_tests;
+#[cfg(test)]
 mod scan_tests;
 
 #[cfg(test)]
@@ -1966,6 +2200,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         }
     }
 
@@ -1990,6 +2225,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         row(id, state, marker(start), marker(end))
     }
@@ -2061,7 +2297,8 @@ mod tests {
             vec![Hole {
                 start: 15,
                 end: 20,
-                failed_batches: vec![]
+                failed_batches: vec![],
+                reason: None,
             }]
         );
         assert_eq!(unit.pending.len(), 1);
@@ -2107,6 +2344,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             row(id, Committed, marker(start), marker(start))
         };
@@ -2170,7 +2408,8 @@ mod tests {
             vec![Hole {
                 start: 0,
                 end: 20,
-                failed_batches: Vec::new()
+                failed_batches: Vec::new(),
+                reason: None,
             }]
         );
         assert!(new.unexplained_holes.is_empty() && new.failed_holes.is_empty());
@@ -2203,6 +2442,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: OrphanReport::default(),
+            allow_undecided: false,
         }
         .lines();
         assert!(
@@ -2528,7 +2768,8 @@ mod tests {
             vec![Hole {
                 start: 10,
                 end: 20,
-                failed_batches: vec!["lost".into()]
+                failed_batches: vec!["lost".into()],
+                reason: None,
             }]
         );
     }
@@ -2560,6 +2801,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: OrphanReport::default(),
+            allow_undecided: false,
         }
         .lines()
         .join("\n")
@@ -2581,7 +2823,8 @@ mod tests {
             Some(Hole {
                 start: 0,
                 end: 60,
-                failed_batches: vec![]
+                failed_batches: vec![],
+                reason: None,
             })
         );
         assert!(units[1].has_findings());
@@ -2623,6 +2866,7 @@ mod tests {
                 start,
                 end,
                 failed_batches,
+                reason: None,
             }]
         };
         for state in [Failed, ReplayRequired, Superseded] {
@@ -2802,6 +3046,7 @@ mod tests {
                 start: 0,
                 end: 10,
                 failed_batches: vec![retired.batch_id.clone()],
+                reason: None,
             }]
         );
         assert!(printed(&units).contains("hole [0, 10): failed and never re-archived"));
@@ -2842,7 +3087,8 @@ mod tests {
                     vec![Hole {
                         start: 10,
                         end: 20,
-                        failed_batches: vec![failed.batch_id.clone()]
+                        failed_batches: vec![failed.batch_id.clone()],
+                        reason: None,
                     }],
                     "{units:?}"
                 );
@@ -2925,7 +3171,8 @@ mod tests {
             vec![Hole {
                 start: 10,
                 end: 20,
-                failed_batches: vec!["retired".into()]
+                failed_batches: vec!["retired".into()],
+                reason: None,
             }],
             "{under:?}"
         );
@@ -2947,7 +3194,8 @@ mod tests {
             vec![Hole {
                 start: 10,
                 end: 20,
-                failed_batches: vec!["retired".into()]
+                failed_batches: vec!["retired".into()],
+                reason: None,
             }],
             "{above:?}"
         );
@@ -2964,7 +3212,8 @@ mod tests {
             vec![Hole {
                 start: 10,
                 end: 30,
-                failed_batches: vec!["r1".into(), "r2".into()]
+                failed_batches: vec!["r1".into(), "r2".into()],
+                reason: None,
             }],
             "{overlapping:?}"
         );
@@ -3314,6 +3563,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: OrphanReport::default(),
+            allow_undecided: false,
         };
         let text = report.prometheus_text(1_700_000_000);
         for line in [
@@ -3531,6 +3781,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: orphaned,
+            allow_undecided: false,
         };
         assert!(report.passed(), "an orphan is not lost data");
         let lines = report.lines().join("\n");
@@ -3568,6 +3819,7 @@ mod tests {
                     after: None,
                 },
             ),
+            allow_undecided: false,
         };
         let text = report.prometheus_text(1);
         for line in [
@@ -3597,6 +3849,7 @@ mod tests {
             storage: None,
             storage_incomplete: None,
             orphans: kafka_only,
+            allow_undecided: false,
         }
         .prometheus_text(1);
         assert!(
@@ -3634,6 +3887,7 @@ mod tests {
                     received_time_end: None,
                     file_size: size,
                     content_fingerprint: content.clone(),
+                    born: None,
                 }
             } else {
                 ProgressMarker::File {
@@ -3647,6 +3901,7 @@ mod tests {
                     tail_fingerprint: None,
                     ctime: None,
                     prefix_digest: None,
+                    born: None,
                 }
             }
         };

@@ -119,7 +119,14 @@ pub enum Command {
     /// committed ranges must tile each Kafka partition, file and spool file,
     /// and a range that failed must have been archived again since. Reads
     /// the ledger and the digests `prune-ledger` wrote for the rows it
-    /// deleted. Exits non-zero when it finds lost data.
+    /// deleted. Exits non-zero when it finds lost data, and when it finds a
+    /// range of which the ledger cannot say whether it is archived
+    /// (`undecided`). A range can also be undecided, or a gap, that is archived
+    /// under a name the file had before: the runbook says how to tell. Nothing
+    /// is judged below the first range that has a row. For what a file or spool
+    /// held first it prints `not judged [0, N)`. If the first batch of later
+    /// content was lost without a row, it prints `unproven`, or nothing if no
+    /// row shows that the content changed. It passes in all three cases.
     AuditCoverage {
         #[arg(long)]
         config: PathBuf,
@@ -132,6 +139,12 @@ pub enum Command {
         /// manifest is present at its recorded size (one HEAD each).
         #[arg(long)]
         check_storage: bool,
+        /// Pass although ranges are undecided: a range of a file or spool that
+        /// failed, under later rows that may be of another file with the same
+        /// inode number and first bytes. They are listed and counted as
+        /// without the flag. Look for them in the archive first.
+        #[arg(long)]
+        allow_undecided: bool,
         /// Also write the results as a Prometheus text file (for a node
         /// exporter's textfile collector).
         #[arg(long)]
@@ -1176,6 +1189,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
             config,
             digest_dir,
             check_storage,
+            allow_undecided,
             metrics_file,
             orphans_limit,
             orphans_after,
@@ -1203,6 +1217,7 @@ async fn run_command(cli: &Cli) -> Result<(), VtopError> {
                 },
             )
             .await?;
+            report.allow_undecided = *allow_undecided;
             if *check_storage {
                 let checked = storage
                     .run(
