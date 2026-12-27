@@ -334,6 +334,73 @@ async fn a_new_file_at_the_old_path_is_read_from_its_start() {
     }
 }
 
+/// The same when a range of the new file is handed back before that file is read
+/// at a start: what is committed of the old one does not cover it, and the read
+/// that follows begins at byte 0. The three differ in one thing each: a line
+/// between the pages, one in the last page, and the length, of which an old row
+/// says nothing. What is committed of the file itself covers the range.
+#[tokio::test]
+async fn a_range_of_a_new_file_is_handed_back_whatever_is_committed_of_the_old_one() {
+    let long = long();
+    let from = long.len() as u64;
+    let others = |line: &str| long.replace(line, &line.to_uppercase()) + "more\n";
+    for (mode, whole) in MODES {
+        for (what, new) in [
+            ("a line between the pages", Some(others("line 700\n"))),
+            ("a line in the last page", Some(others("line 1499\n"))),
+            (
+                "the length",
+                Some(long.split_inclusive('\n').take(700).collect()),
+            ),
+            ("nothing", Some(others(""))),
+            ("nothing, the file itself", None),
+        ] {
+            let case = format!("{mode}, another by {what}");
+            let logs = Logs::new(whole, false);
+            let mut row = row_of(&logs.archived(&mut logs.source(), &long).await);
+            let at = logs.at("a.log");
+            if let Some(new) = &new {
+                row.archived.inode = Some(logs.deleted_and_new("a.log", new));
+            } else {
+                rename(&at, &at, "more\n");
+            }
+            match what {
+                "a line in the last page" => row.ctime = None,
+                "the length" => {
+                    row.archived.tail = None;
+                    (row.observed_size, row.prefix, row.ctime) = (Some(0), None, None);
+                }
+                _ => {}
+            }
+            // The range is the second line, or the whole file.
+            let mut reader = logs.source();
+            let sources = reader.discover_sources().await.unwrap();
+            let mut range = None;
+            for _ in 0..if whole { 1 } else { 2 } {
+                let read = reader
+                    .read_batch_candidates(&sources[0], 1, 1 << 20, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .remove(0);
+                range = Some(read.progress_start);
+            }
+            let range = range.unwrap();
+            let start = if whole { 0 } else { "line 0\n".len() as u64 };
+            assert_eq!(range_of(&range), (at.clone(), start, start), "{case}");
+
+            let (mut fs, _) = logs.start(&row).await;
+            fs.replay_from_marker(&range).await.unwrap();
+            let is_committed = what.starts_with("nothing");
+            let goes_on = if is_committed { from } else { start };
+            let position = fs.read_position(&range);
+            assert_eq!(position, Some(i128::from(goes_on)), "{case}");
+            let len = std::fs::metadata(&at).unwrap().len();
+            let read = (at, if is_committed { from } else { 0 }, len);
+            assert_eq!(ranges(&mut fs).await, [read], "{case}");
+        }
+    }
+}
+
 /// The file itself at its path, whose times say that it is a new one: it was
 /// made while the clock was ahead, read after that was set back, and changed
 /// once it had passed that time again. It is read on if it has the bytes that

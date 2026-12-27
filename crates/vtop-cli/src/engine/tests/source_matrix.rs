@@ -46,6 +46,7 @@
 use super::*;
 
 mod deleted;
+mod old_seed;
 mod owed;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -223,6 +224,10 @@ scenarios! {
     /// A batch fails, its range is handed back, and the source is deleted and
     /// made again under its name, longer than it was, before it is read again.
     ReplacedAfterHandBack => a_failed_range_whose_source_is_deleted_and_made_again,
+    /// The source is replaced while the engine is stopped. The next engine is
+    /// killed with the first range of the new one on the wire and the second
+    /// VERIFIED, so the newest committed row is still of the old one.
+    FirstRangeOpenAtStart => the_first_range_of_a_new_source_open_at_a_start,
     /// The rest of a file that was renamed to a name no pattern matches: a
     /// failed range of it has been read again and archived, and the engine is
     /// restarted before it has read what follows.
@@ -353,6 +358,7 @@ const ROUTINE: &[&str] = &[
     "committed batch belongs to a",
     "is VERIFIED, but an earlier range of the same source failed",
     "is waiting for the source to commit past it",
+    "not committing a VERIFIED range above a range of the same source",
     "read does not continue the buffered window",
     // Of a range whose file cannot be opened now, or was committed past.
     "not given up: the engine tries again, at least once a minute",
@@ -808,6 +814,22 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
                     .told(Told::TopicMadeAgain)
                     .then_refused(1),
             ),
+        },
+        FirstRangeOpenAtStart => match source {
+            // The read that finds the new file begins at byte 0 and does not stop
+            // where the failed range ended. Here two lines are a batch, so the
+            // same objects come of it.
+            File | SyslogSpool => Runs(
+                Outcome::once()
+                    .told(Told::ReadFromStart)
+                    .told(Told::NotAsCut),
+            ),
+            WholeFile => Repeats(
+                "the re-read of a whole file is not cut where the verified range started: it \
+                 holds both",
+                Outcome::once().twice(&["upper"]).told(Told::ReadFromStart),
+            ),
+            Kafka => Runs(Outcome::once().told(Told::TopicMadeAgain)),
         },
         RestOfRotatedAfterRestart => match source {
             File => Runs(Outcome::once().told(Told::ReadFromStart)),
@@ -1839,6 +1861,48 @@ async fn observe(source: Source, scenario: Scenario, fault: bool) -> Outcome {
             if source == Source::Kafka && fault {
                 rig.passes_until_logged("id changed").await;
             }
+            rig.outcome().await
+        }
+        Scenario::FirstRangeOpenAtStart => {
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| {
+                // A whole file's read is one record.
+                cfg.batching.max_records = if source == Source::WholeFile { 1 } else { 2 };
+            })
+            .await;
+            rig.write(APP, "archived", 5).await;
+            rig.settle().await;
+            assert_eq!(rig.lines_lost().await, Vec::<String>::new());
+            let before = rig.rows().await.len();
+            rig.stop();
+            if fault {
+                if source == Source::Kafka {
+                    rig.delete(APP).await;
+                } else {
+                    std::fs::write(rig.path(APP), "").unwrap();
+                }
+                rig.store.gate(match source {
+                    Source::File | Source::WholeFile | Source::SyslogSpool => "-b0-",
+                    Source::Kafka => "-p0-0-",
+                });
+            }
+            rig.write(APP, "lower", 2).await;
+            rig.start().await;
+            rig.passes_until("the first range is sealed", |rows| rows.len() == before + 1)
+                .await;
+            rig.write(APP, "upper", 2).await;
+            rig.passes_until("the second range is verified", |rows| {
+                let verified = rows.iter().any(|row| row.state == BatchState::Verified);
+                rows.len() == before + 2 && (verified || !fault)
+            })
+            .await;
+            if !fault {
+                rig.settle().await;
+            }
+            rig.stop();
+            rig.store.gates.lock().unwrap().clear();
+            // Longer than the old one was: its length does not tell them apart.
+            rig.write(APP, "later", 2).await;
+            rig.start().await;
             rig.outcome().await
         }
         Scenario::RestOfRotatedAfterRestart => {

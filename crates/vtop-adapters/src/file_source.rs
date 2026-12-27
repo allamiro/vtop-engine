@@ -6227,6 +6227,52 @@ impl FileSource {
         }
     }
 
+    /// The byte that a range beginning at `start`, of the file now at `path`, is
+    /// not read again below: what is committed of that file.
+    ///
+    /// The cursor's committed byte is that only when the cursor is of that file.
+    /// After a start it can be of the one before it: the seed is the newest
+    /// committed row of the path, and the file now there may have none yet. That
+    /// is judged as a read judges it ([`Self::read_slice`]), and nothing is
+    /// changed: the next read finds the same. An error is "could not find out".
+    fn replay_floor(&self, path: &str, start: u64) -> std::io::Result<u64> {
+        let Some(cursor) = self.cursors.get(path) else {
+            return Ok(0);
+        };
+        let committed = cursor.committed_byte;
+        let seen = cursor.seen.as_ref().map(FileIdentity::observed);
+        let Some(seen) = seen.filter(|_| committed > start) else {
+            return Ok(committed);
+        };
+        let tail = seen.tail.as_ref();
+        let mut file = continuity::open_regular(Path::new(path))?;
+        let (metadata, head, at_tail) =
+            continuity::look_at(&mut file, tail.map(|tail| (tail.end, tail.fingerprint.len)))?;
+        let inode = inode_of(&metadata);
+        if continuity::check(Some(&seen), inode, metadata.len(), &head, committed).is_some()
+            || continuity::check_tail(Some(&seen), &at_tail).is_some()
+        {
+            return Ok(0);
+        }
+        // While a descriptor is held on a file, its inode is not given to another.
+        if self
+            .held
+            .get(path)
+            .is_some_and(|held| Some(held.inode) == inode)
+        {
+            return Ok(committed);
+        }
+        let digest = PrefixState::reaching(cursor.prefix.as_ref(), committed);
+        let read = ReadOf {
+            path,
+            seen: seen.ctime,
+            begins: (seen.ctime, committed),
+            below: EveryByte::below(committed, digest, tail, seen.content.as_ref()),
+        };
+        let born = self.new_files.born_after(&file, &read)?;
+        Ok(if born.is_some() { 0 } else { committed })
+    }
+
     /// Read one file from `start`, honouring the budgets. Pure with respect to
     /// the adapter (no `&self`): takes everything it needs by value so many
     /// files can be read CONCURRENTLY in one pass (#96 B2) — each file's
@@ -8509,7 +8555,7 @@ impl SourceAdapter for FileSource {
                 Ok((md, head, tail)) => (inode_of(&md), md.len(), head, tail, None),
                 Err(error) => (None, 0, Vec::new(), Vec::new(), Some(error)),
             };
-        let refusal = 'refusal: {
+        let mut refusal = 'refusal: {
             // Not "truncated": nothing was found out about the file.
             if let Some(error) = unknown {
                 break 'refusal Some(VtopError::Source(format!(
@@ -8586,6 +8632,18 @@ impl SourceAdapter for FileSource {
                 ))),
             }
         };
+        let mut floor = 0;
+        if refusal.is_none() {
+            match self.replay_floor(path, *start_byte) {
+                Ok(byte) => floor = byte,
+                Err(error) => {
+                    refusal = Some(VtopError::Source(format!(
+                        "cannot replay file {path} at byte {start_byte}: it cannot be opened or \
+                         read now: {error}"
+                    )));
+                }
+            }
+        }
         if let Some(refusal) = refusal {
             // The file at the path is not the range's, but the range's file
             // may still be reachable - through a descriptor kept on it, or
@@ -8610,7 +8668,15 @@ impl SourceAdapter for FileSource {
             return Err(refusal);
         }
         let c = self.cursors.entry(path.clone()).or_default();
-        c.read_byte = (*start_byte).max(c.committed_byte);
+        c.read_byte = (*start_byte).max(floor);
+        if floor < c.committed_byte {
+            // The next read has to find that out as well, from this position:
+            // it then begins at byte 0. A row can say less of the length than
+            // its own end does.
+            if let Some(seen) = c.seen.as_mut() {
+                seen.file_size = seen.file_size.max(c.committed_byte);
+            }
+        }
         c.set_rewound_for(current_inode.map(|inode| (inode, c.read_byte)));
         c.take_up_digest();
         // These bytes will be handed out again, with fresh records.

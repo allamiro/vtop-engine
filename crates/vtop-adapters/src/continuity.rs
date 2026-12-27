@@ -554,13 +554,21 @@ pub(crate) fn look(
     path: &std::path::Path,
     tail: Option<(u64, u64)>,
 ) -> std::io::Result<(std::fs::Metadata, Vec<u8>, Vec<u8>)> {
+    look_at(&mut open_regular(path)?, tail)
+}
+
+/// [`look`], through a descriptor that was just opened.
+#[allow(clippy::type_complexity)]
+pub(crate) fn look_at(
+    file: &mut std::fs::File,
+    tail: Option<(u64, u64)>,
+) -> std::io::Result<(std::fs::Metadata, Vec<u8>, Vec<u8>)> {
     use std::io::{Seek, SeekFrom};
-    let mut file = open_regular(path)?;
     let metadata = file.metadata()?;
     #[cfg(test)]
     faults::check(inode_of(&metadata).unwrap_or_default())?;
     let mut head = Vec::with_capacity(ContentFingerprint::MAX_LEN);
-    (&mut file)
+    (&mut *file)
         .take(ContentFingerprint::MAX_LEN as u64)
         .read_to_end(&mut head)?;
     let mut bytes = Vec::new();

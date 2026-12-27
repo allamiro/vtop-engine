@@ -1578,8 +1578,26 @@ impl SourceAdapter for SyslogSpoolSource {
                 "cannot replay syslog spool {path}: file identity changed (rotation/replacement)"
             )));
         }
+        let head = continuity::read_head(&mut file).await?;
         let c = self.cursors.entry(path.clone()).or_default();
-        let replay_byte = (*start_byte).max(c.committed_byte);
+        // What is committed counts only when it is of this spool. After a start
+        // the cursor can be of the one before it: the seed is the newest
+        // committed row of the path, and this spool may have none yet. Judged as
+        // the next read judges it, which then begins at byte 0.
+        let is_of_another = c.committed_byte > *start_byte
+            && c.seen.as_mut().is_some_and(|seen| {
+                let (inode, len) = (current_inode, metadata.len());
+                let of = Some(seen.observed());
+                let found = continuity::check(of.as_ref(), inode, len, &head, c.committed_byte);
+                if found.is_some() {
+                    // From this position it has to find that out as well. A row
+                    // can say less of the length than its own end does.
+                    seen.file_size = seen.file_size.max(c.committed_byte);
+                }
+                found.is_some()
+            });
+        let floor = if is_of_another { 0 } else { c.committed_byte };
+        let replay_byte = (*start_byte).max(floor);
         if replay_byte > metadata.len() {
             return Err(VtopError::Source(format!(
                 "cannot replay syslog spool {path} at byte {replay_byte}: file length is {} (truncated)",
@@ -1588,7 +1606,6 @@ impl SourceAdapter for SyslogSpoolSource {
         }
         // The same inode, other first bytes: replaced in place (#578).
         if let Some(content) = marker_content {
-            let head = continuity::read_head(&mut file).await?;
             if !content.matches_head(&head) {
                 return Err(VtopError::Source(format!(
                     "cannot replay syslog spool {path}: its first {} bytes are not the ones \
@@ -2410,6 +2427,52 @@ mod tests {
             panic!("expected syslog-spool marker");
         };
         assert_eq!(inode, None);
+    }
+
+    /// A range of a spool is handed back at a start whose newest row is of the
+    /// content before, which was longer. That row says nothing of the length, as
+    /// an old one does not. What is committed of that content does not cover the
+    /// range, and the next read begins at byte 0. What is committed of the spool
+    /// itself covers it.
+    #[tokio::test]
+    async fn a_range_of_a_new_spool_is_handed_back_whatever_is_committed_of_the_old_one() {
+        for (committed, goes_on, read_from) in [(100, 6, 0), (13, 13, 13)] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("spool.log").display().to_string();
+            std::fs::write(&path, "first\nsecond\nthird\n").unwrap();
+            let inode = inode_of(&std::fs::metadata(&path).unwrap());
+            let source = DiscoveredSource {
+                source_type: SourceType::SyslogSpool,
+                source_name: path.clone(),
+                format: TelemetryFormat::Syslog,
+            };
+            let spool = || SyslogSpoolSource::new(vec![path.clone()]);
+            let mut reader = spool();
+            let mut range = None;
+            for _ in 0..2 {
+                let read = reader
+                    .read_batch_candidates(&source, 1, 1 << 20, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .remove(0);
+                range = Some(read.progress_start);
+            }
+            let range = range.unwrap();
+
+            let mut spool = spool();
+            spool.seed_committed_from(&path, committed, inode, Some(0), None);
+            spool.replay_from_marker(&range).await.unwrap();
+            assert_eq!(spool.read_position(&range), Some(goes_on), "{committed}");
+            let read = spool
+                .read_batch_candidates(&source, 10, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap()
+                .remove(0);
+            let ProgressMarker::SyslogSpool { start_byte, .. } = read.progress_start else {
+                panic!("expected syslog-spool marker");
+            };
+            assert_eq!(start_byte, read_from, "{committed}");
+        }
     }
 
     fn seen(inode: Option<u64>, file_size: u64, mtime: &str) -> SpoolSeen {
