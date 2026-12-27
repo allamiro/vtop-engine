@@ -2336,6 +2336,30 @@ pub async fn committed_batches_of_a_path_are_read_a_page_at_a_time(store: &dyn S
         }
         assert_eq!(found, ["of-4", "of-3", "of-2", "of-1"], "pages of {limit}");
     }
+    // The same of the closed ones, which are not among those.
+    for id in ["of-1", "of-3"] {
+        let mut row = store.get_batch(id).await.unwrap().unwrap();
+        row.batch_id = format!("closed-{id}");
+        row.state = BatchState::Batching;
+        store.save_batch_state(&row).await.unwrap();
+        for state in [BatchState::Failed, BatchState::Superseded] {
+            let patch = BatchPatch::default();
+            let to = store.update_batch_state(&row.batch_id, state, &patch);
+            to.await.unwrap();
+        }
+    }
+    let of = SourceType::File;
+    let all = store.superseded_batches_of_path(of.clone(), "/of.log", None, 100);
+    let all = all.await.unwrap();
+    let ids: Vec<&str> = all.iter().map(|row| row.batch_id.as_str()).collect();
+    assert_eq!(ids, ["closed-of-3", "closed-of-1"]);
+    let below = Some((all[0].created_at.as_str(), all[0].batch_id.as_str()));
+    for (below, is) in [(None, "closed-of-3"), (below, "closed-of-1")] {
+        let page = store.superseded_batches_of_path(of.clone(), "/of.log", below, 1);
+        let page = page.await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].batch_id, is);
+    }
 }
 
 /// #77: recovery seeds byte-offset cursors from a store-side aggregate, so

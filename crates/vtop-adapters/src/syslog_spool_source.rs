@@ -706,6 +706,51 @@ impl SyslogSpoolSource {
         }
     }
 
+    /// Whether the spool at the path of `marker` can be the one that the range was
+    /// read from, by all that a commit looks at: if not, its commit does not move the
+    /// position. `None` if the spool cannot be opened now.
+    pub fn can_be_of(&self, marker: &ProgressMarker) -> Option<bool> {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode,
+            end_byte,
+            content_fingerprint,
+            ..
+        } = marker
+        else {
+            return Some(false);
+        };
+        let path = Path::new(path);
+        let Some((metadata, head, now_born)) = continuity::probe_with_birth(path) else {
+            let found = std::fs::metadata(path);
+            let gone = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            return gone.then_some(false);
+        };
+        let born = marker.born().and_then(recorded_ctime);
+        let is_other = continuity::is_other_birth(born, now_born);
+        let current = (inode_of(&metadata), metadata.len());
+        let page = content_fingerprint.as_ref();
+        let is_current =
+            continuity::commit_is_current(*inode, page, current.0, current.1, &head, *end_byte);
+        Some(!is_other && is_current)
+    }
+
+    /// Up to where the spool at `path` is committed.
+    pub fn committed_byte(&self, path: &str) -> u64 {
+        self.cursors.get(path).map_or(0, |c| c.committed_byte)
+    }
+
+    /// Read the spool at `path` from `to` on, below the position that was seeded: it
+    /// was written over after that position was committed, and the first batch of what
+    /// it holds now begins at `to` and is not committed. Its first page, its inode
+    /// number and its length need not show that.
+    pub fn go_back(&mut self, path: &str, to: u64) {
+        if let Some(cursor) = self.cursors.get_mut(path) {
+            cursor.committed_byte = to;
+            cursor.read_byte = to;
+        }
+    }
+
     /// When the spool of [`Self::seed_committed_from`] was made, if its row says
     /// so: a new spool with the inode number, the first page and the length of
     /// the old one is then not taken for that one. Before v0.13.0 no row did.
@@ -1775,6 +1820,10 @@ impl SourceAdapter for SyslogSpoolSource {
                 )));
             }
         }
+        // It only goes back. A failed range can be of what the spool held before it
+        // was written over with the same first page. What is between the position and
+        // that range is in no object then, and nothing else would read it.
+        let replay_byte = replay_byte.min(c.read_byte);
         c.read_byte = replay_byte;
         c.rewound_for = current_inode.map(|inode| (inode, replay_byte));
         c.generations.reissue_from(replay_byte);
@@ -3211,6 +3260,7 @@ mod tests {
         };
         let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
         assert_eq!(spool.read_position(&marker(Some(inode))), None);
+        assert_eq!(read_on(&mut spool, &path).await[0].records.len(), 3);
         spool
             .replay_from_marker(&marker(Some(inode)))
             .await
@@ -3585,6 +3635,35 @@ mod tests {
         let page = content_fingerprint.clone();
         spool.seed_committed_from(path, *end_byte, *inode, *file_size, page);
         spool.seed_birth(path, end.born().and_then(recorded_ctime));
+    }
+
+    /// A batch of what the spool held before fails once the spool was written over and
+    /// read from its start. Its range begins above what was read of the new content,
+    /// and the spool has grown over that since. The lines between are read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_range_handed_back_does_not_take_the_position_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.log").to_string_lossy().into_owned();
+        std::fs::write(&path, long_spool(400, 'a')).unwrap();
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        read_on(&mut spool, &path).await;
+        append(&path, "<13>the last batch\n");
+        let last = read_on(&mut spool, &path).await.remove(0);
+        assert_eq!(spool.read_position(&last.progress_start), Some(5_219));
+
+        std::fs::write(&path, long_spool(360, 'b')).unwrap();
+        assert_eq!(read_on(&mut spool, &path).await[0].records.len(), 360);
+        append(&path, &long_spool(450, 'b')[360 * 13..]);
+        let start = &last.progress_start;
+        spool.replay_from_marker(start).await.unwrap();
+        assert_eq!(spool.read_position(start), Some(360 * 13));
+        assert_eq!(read_on(&mut spool, &path).await[0].records.len(), 90);
+
+        // Below the position it goes back, as always.
+        spool.replay_from_marker(start).await.unwrap();
+        assert_eq!(spool.read_position(start), Some(5_200));
+        assert_eq!(read_on(&mut spool, &path).await[0].records.len(), 50);
     }
 
     /// The spool is replaced by one with its inode number, its first page and its

@@ -349,6 +349,26 @@ async fn committed_rows_of(
     Ok(rows)
 }
 
+/// The default of [`StateStore::committed_batches_of_path`] and of
+/// [`StateStore::superseded_batches_of_path`]: a page of `rows`, those of a state, a
+/// source type and a path.
+fn page_of_batches(
+    mut rows: Vec<BatchRecord>,
+    (state, source_type, path): (BatchState, SourceType, &str),
+    below: Option<(&str, &str)>,
+    limit: u32,
+) -> Vec<BatchRecord> {
+    rows.retain(|row| {
+        row.state == state
+            && row.source_type == source_type
+            && marker_path(row) == path
+            && below.is_none_or(|below| (&*row.created_at, &*row.batch_id) < below)
+    });
+    rows.sort_by(|a, b| (&b.created_at, &b.batch_id).cmp(&(&a.created_at, &a.batch_id)));
+    rows.truncate(limit as usize);
+    rows
+}
+
 /// A durable, replay-safe ledger of batch state transitions.
 ///
 /// The method set is deliberately small and matches exactly what the engine
@@ -898,16 +918,32 @@ pub trait StateStore: Send + Sync {
         below: Option<(&str, &str)>,
         limit: u32,
     ) -> Result<Vec<BatchRecord>, VtopError> {
-        let mut rows = self.list_batches().await?;
-        rows.retain(|row| {
-            row.state == BatchState::SourceCommitted
-                && row.source_type == source_type
-                && marker_path(row) == path
-                && below.is_none_or(|below| (&*row.created_at, &*row.batch_id) < below)
-        });
-        rows.sort_by(|a, b| (&b.created_at, &b.batch_id).cmp(&(&a.created_at, &a.batch_id)));
-        rows.truncate(limit as usize);
-        Ok(rows)
+        let of = (BatchState::SourceCommitted, source_type, path);
+        Ok(page_of_batches(
+            self.list_batches().await?,
+            of,
+            below,
+            limit,
+        ))
+    }
+
+    /// The `SUPERSEDED` rows of one file or spool path, as
+    /// [`StateStore::committed_batches_of_path`] gives the committed ones. A row that
+    /// was closed still says that its range was read, and when.
+    async fn superseded_batches_of_path(
+        &self,
+        source_type: SourceType,
+        path: &str,
+        below: Option<(&str, &str)>,
+        limit: u32,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        let of = (BatchState::Superseded, source_type, path);
+        Ok(page_of_batches(
+            self.list_batches().await?,
+            of,
+            below,
+            limit,
+        ))
     }
 
     /// Whether the row `older` was made before `newer`, by every order that the
