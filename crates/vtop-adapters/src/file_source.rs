@@ -4239,6 +4239,42 @@ impl FileSource {
         }
     }
 
+    /// The byte that a range beginning at `start`, of the file now at `path`, is
+    /// not read again below: what is committed of that file.
+    ///
+    /// The cursor's committed byte is that only when the cursor is of that file.
+    /// After a start it can be of the one before it: the seed is the newest
+    /// committed row of the path, and the file now there may have none yet. That
+    /// is judged as a read judges it ([`Self::read_slice`]), and nothing is
+    /// changed: the next read finds the same. A file that cannot be read now
+    /// proves nothing: its range is read from its start, which skips no byte.
+    fn replay_floor(&self, path: &str, start: u64) -> u64 {
+        let Some(cursor) = self.cursors.get(path) else {
+            return 0;
+        };
+        let committed = cursor.committed_byte;
+        let seen = cursor.seen.as_ref().map(FileIdentity::observed);
+        let Some(seen) = seen.filter(|_| committed > start) else {
+            return committed;
+        };
+        let tail = seen
+            .tail
+            .as_ref()
+            .map(|tail| (tail.end, tail.fingerprint.len));
+        let is_of_it = continuity::probe_with_tail(Path::new(path), tail).is_some_and(
+            |(metadata, head, at_tail)| {
+                let (inode, len) = (inode_of(&metadata), metadata.len());
+                continuity::check(Some(&seen), inode, len, &head, committed).is_none()
+                    && continuity::check_tail(Some(&seen), &at_tail).is_none()
+            },
+        );
+        if is_of_it {
+            committed
+        } else {
+            0
+        }
+    }
+
     /// Read one file from `start`, honouring the budgets. Pure with respect to
     /// the adapter (no `&self`): takes everything it needs by value so many
     /// files can be read CONCURRENTLY in one pass (#96 B2) — each file's
@@ -6225,8 +6261,17 @@ impl SourceAdapter for FileSource {
             }
             return Err(refusal);
         }
+        let floor = self.replay_floor(path, *start_byte);
         let c = self.cursors.entry(path.clone()).or_default();
-        c.read_byte = (*start_byte).max(c.committed_byte);
+        c.read_byte = (*start_byte).max(floor);
+        if floor < c.committed_byte {
+            // The next read has to find that out as well, from this position:
+            // it then begins at byte 0. A row can say less of the length than
+            // its own end does.
+            if let Some(seen) = c.seen.as_mut() {
+                seen.file_size = seen.file_size.max(c.committed_byte);
+            }
+        }
         c.rewound_for = current_inode.map(|inode| (inode, c.read_byte));
         // These bytes will be handed out again, with fresh records.
         c.generations.reissue_from(c.read_byte);
@@ -7292,6 +7337,73 @@ mod tests {
             .unwrap();
         assert_eq!(reads2.len(), 1);
         assert_eq!(reads2[0].records, vec![b"two".to_vec(), b"three".to_vec()]);
+    }
+
+    /// A range of a file is handed back at a start whose newest row is of the
+    /// content before it, at the same inode and with the same first page. What
+    /// is committed of that content does not cover the range, and the next read
+    /// begins at byte 0. The two differ in the last page, or in the length alone,
+    /// of which an old row says nothing. What is committed of the file itself
+    /// covers the range.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_range_of_a_new_file_is_handed_back_whatever_is_committed_of_the_old_one() {
+        let old: String = (0..1_500).map(|n| format!("line {n}\n")).collect();
+        let committed = old.len() as u64;
+        for (what, new) in [
+            (
+                "the last page",
+                old.replace("line 1499\n", "LINE 1499\n") + "more\n",
+            ),
+            ("the length", old.split_inclusive('\n').take(700).collect()),
+            ("nothing", old.clone() + "more\n"),
+        ] {
+            let mut f = tempfile::NamedTempFile::new().unwrap();
+            f.write_all(new.as_bytes()).unwrap();
+            let path = f.path().to_string_lossy().into_owned();
+            let source = || FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+            // The range is the second line.
+            let mut reader = source();
+            let mut range = None;
+            for _ in 0..2 {
+                let read = reader
+                    .read_batch_candidates(&src(&path), 1, 1 << 20, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .remove(0);
+                range = Some(read.progress_start);
+            }
+            let range = range.unwrap();
+
+            let page = |bytes: &str| ContentFingerprint::of(bytes.as_bytes());
+            let below = &old[old.len() - ContentFingerprint::MAX_LEN..];
+            let has_length = what != "the length";
+            let mut fs = source();
+            fs.seed_committed_from(
+                &path,
+                committed,
+                inode_of(&f.as_file().metadata().unwrap()),
+                Some(if has_length { committed } else { 0 }),
+                page(&old[..ContentFingerprint::MAX_LEN]),
+                page(below).filter(|_| has_length),
+            );
+            fs.replay_from_marker(&range).await.unwrap();
+            let (goes_on, read_from) = match what {
+                "nothing" => (committed, committed),
+                _ => ("line 0\n".len() as u64, 0),
+            };
+            let position = fs.read_position(&range);
+            assert_eq!(position, Some(i128::from(goes_on)), "{what}");
+            let read = fs
+                .read_batch_candidates(&src(&path), 10_000, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap()
+                .remove(0);
+            let ProgressMarker::File { start_byte, .. } = read.progress_start else {
+                panic!("expected file marker");
+            };
+            assert_eq!(start_byte, read_from, "{what}");
+        }
     }
 
     /// #567 (review, Codex): a file rewritten in place with the same first
