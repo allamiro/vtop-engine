@@ -32,7 +32,7 @@ use vtop_core::types::{
     ContentFingerprint, PrefixDigest, ProgressMarker, SourceType, TelemetryFormat,
 };
 
-pub use same_bytes::{FirstPage, SameBytes};
+pub use same_bytes::{EndsHeld, EveryEnd, FirstPage, SameBytes};
 
 /// Per-file read/commit cursor.
 #[derive(Debug, Clone, Default)]
@@ -105,6 +105,9 @@ struct Rare {
     /// With [`FileCursor::archived_before`], what the store said last; `None`
     /// before it was asked.
     store_answer: Option<StoreAnswer>,
+    /// A WARN has said that the file is kept because of a range of it that was
+    /// read again. Cleared as `handed_on` is.
+    said_to_be_kept: bool,
     /// The digest of every byte below the committed point and below the end of
     /// each read after it, by position. What failed is read again from one of
     /// these, and the cursor's digest is of more by then: it goes on from this
@@ -173,7 +176,10 @@ impl FileCursor {
         self.set_stopped_short(false);
         self.archived_before = false;
         self.set_store_answer(None);
-        self.set_rare(false, |rare| rare.digests.clear());
+        self.set_rare(false, |rare| {
+            rare.said_to_be_kept = false;
+            rare.digests.clear();
+        });
     }
 
     fn digests(&self) -> &[(u64, SeededDigest)] {
@@ -267,6 +273,7 @@ impl FileCursor {
             && rare.settled.is_none()
             && !rare.stopped_short
             && rare.store_answer.is_none()
+            && !rare.said_to_be_kept
             && rare.digests.is_empty()
         {
             self.rare = None;
@@ -359,6 +366,41 @@ impl PrefixState {
     fn digest_at(state: Option<&Self>, end: u64) -> Option<PrefixDigest> {
         match state {
             Some(Self::Hashed(chain)) if chain.pos() == end => Some(chain.digest()),
+            _ => None,
+        }
+    }
+
+    /// What a row recorded of the bytes below `at`, for a read that starts there.
+    fn seeded(at: u64, digest: &PrefixDigest) -> Option<Self> {
+        let digest = SeededDigest::of(digest)?;
+        Some(Self::Seeded { at, digest })
+    }
+
+    /// The chain of the bytes below `start` to go on from in `file`. A seed is
+    /// proven first, by the bytes after the last whole block below it.
+    async fn carried_on(
+        state: Option<Self>,
+        file: &mut tokio::fs::File,
+        start: u64,
+    ) -> Option<Self> {
+        match state {
+            Some(Self::Hashed(chain)) if chain.pos() == start => Some(Self::Hashed(chain)),
+            Some(Self::Seeded { at, digest }) if at == start => {
+                let from = PrefixChain::block_start(at);
+                let bytes = continuity::read_ending_at(file, at, at - from).await.ok()?;
+                PrefixChain::resume(&digest.recorded(), at, &bytes).map(Self::Hashed)
+            }
+            _ => None,
+        }
+    }
+
+    /// The chain carried on over what `slice` read, if it stands where that begins.
+    fn over(state: Option<Self>, slice: &SliceRead) -> Option<Self> {
+        match state {
+            Some(Self::Hashed(mut chain)) if chain.pos() == slice.start => {
+                carry_prefix(&mut chain, &slice.records, !slice.verbatim);
+                Some(Self::Hashed(chain))
+            }
             _ => None,
         }
     }
@@ -558,6 +600,9 @@ pub struct ArchiveQuestion {
     pub inode: u64,
     /// The file's length, all of which is committed.
     pub end_byte: u64,
+    /// How many times a range of it was read again in this process, and not by its
+    /// cursor ([`FileSource::read_apart`]).
+    pub read_apart: u32,
 }
 
 /// The answer to an [`ArchiveQuestion`].
@@ -567,6 +612,14 @@ pub enum ArchiveAnswer {
     There,
     /// It does not. In words, what is wrong with which one.
     Missing(String),
+    /// The file does not hold what was archived of it: a range that failed was read
+    /// again, and had other bytes then. In words, where.
+    OtherBytes(String),
+    /// Nothing shows whether it does. In words, of which range.
+    Unproven(String),
+    /// The ledger has no committed row of the bytes `from` to `to` of it, the first
+    /// such part. The store has what the other rows name.
+    NoRow { from: u64, to: u64 },
     /// It did not say for each of them.
     Unknown,
     /// It was not asked, or not for all of them: it gave no answer for too many
@@ -1804,6 +1857,9 @@ pub struct FileSource {
     /// ([`Self::holders_of`]): a pass that reads thousands of new files looks
     /// each one up instead of scanning every cursor for each (#748).
     holders: Option<HashMap<u64, Vec<String>>>,
+    /// The files, by inode, of which a range was read again, and not by their cursor
+    /// ([`Self::read_apart`]), and how many times.
+    apart: HashMap<u64, u32>,
     /// How many files the next read pass may read (#736), set by the engine
     /// before each pass ([`Self::limit_next_pass`]) and used up by it. `None`
     /// reads every file that has something new, as before.
@@ -2554,6 +2610,7 @@ impl FileSource {
             refused_cuts: Vec::new(),
             departed: std::collections::VecDeque::new(),
             holders: None,
+            apart: HashMap::new(),
             pass_limit: None,
             pass_resume: None,
             pass_continuing: std::collections::HashSet::new(),
@@ -3558,10 +3615,12 @@ impl FileSource {
                     return None;
                 }
                 let since = cursor.ask_since(candidate.since)?;
+                let inode = candidate.inode?;
                 let question = ArchiveQuestion {
                     path: path.clone(),
-                    inode: candidate.inode?,
+                    inode,
                     end_byte: candidate.end_byte,
+                    read_apart: self.times_read_apart(inode),
                 };
                 let waits = self.waits_for_a_range(path, question.inode);
                 (!waits).then_some((since, question))
@@ -3590,6 +3649,9 @@ impl FileSource {
             .delete_quiet
             .clamp(Duration::from_secs(1), Duration::from_secs(60));
         let path = asked.path.as_str();
+        if self.times_read_apart(asked.inode) != asked.read_apart {
+            return; // a range of it was read again since it was asked for
+        }
         // Another file is at the path by now, or no delete is due any more.
         let Some(cursor) = self.cursors.get_mut(path).filter(|cursor| {
             let candidate = cursor.delete_candidate();
@@ -3603,7 +3665,10 @@ impl FileSource {
         cursor.set_store_answer(Some(match &answer {
             // What was committed since it was asked for, this process did.
             ArchiveAnswer::There => StoreAnswer::There(began),
-            ArchiveAnswer::Missing(_) => StoreAnswer::AskAgain {
+            ArchiveAnswer::Missing(_)
+            | ArchiveAnswer::OtherBytes(_)
+            | ArchiveAnswer::Unproven(_)
+            | ArchiveAnswer::NoRow { .. } => StoreAnswer::AskAgain {
                 from: now,
                 pause: Duration::ZERO,
             },
@@ -3624,9 +3689,52 @@ impl FileSource {
                 }
             }
         }));
+        let outcome = match answer {
+            ArchiveAnswer::OtherBytes(_) => "not_archived",
+            _ => "unprovable",
+        };
         match answer {
             ArchiveAnswer::There | ArchiveAnswer::Skipped => {}
             ArchiveAnswer::Unknown => count_delete_decision("archive_unknown"),
+            ArchiveAnswer::OtherBytes(what) | ArchiveAnswer::Unproven(what) => {
+                cursor.set_delete_candidate(None);
+                let mut was_said = false;
+                cursor.set_rare(true, |rare| {
+                    was_said = std::mem::replace(&mut rare.said_to_be_kept, true);
+                });
+                self.notify(
+                    outcome,
+                    if was_said {
+                        tracing::Level::DEBUG
+                    } else {
+                        tracing::Level::WARN
+                    },
+                    path,
+                    Some(asked.inode),
+                    asked.end_byte,
+                    format!(
+                        "not deleting {path}: {what}. So it can be the only copy of some bytes and \
+                         is KEPT. Copy it to a new name that a source pattern matches, which \
+                         archives it again, and remove this one after that. The engine says this \
+                         once in each run"
+                    ),
+                );
+            }
+            // The engine says how many files these are.
+            ArchiveAnswer::NoRow { from, to } => {
+                cursor.set_delete_candidate(None);
+                self.notify(
+                    outcome,
+                    tracing::Level::DEBUG,
+                    path,
+                    Some(asked.inode),
+                    asked.end_byte,
+                    format!(
+                        "not deleting {path}: the ledger has no committed batch of its bytes \
+                         {from} to {to}, so nothing shows that they are archived, and it is KEPT"
+                    ),
+                );
+            }
             ArchiveAnswer::Missing(what) => {
                 cursor.set_delete_candidate(None);
                 let since = self.missing_named_since;
@@ -3862,6 +3970,9 @@ impl FileSource {
                 self.held.remove(path);
                 if let Some(inode) = inode {
                     self.settle_deleted(path, inode, archived);
+                    if candidate.nlink == Some(1) {
+                        self.apart.remove(&inode);
+                    }
                 }
                 if let Some(OpenedAtUnlink {
                     aside,
@@ -5096,6 +5207,7 @@ impl FileSource {
                 read_byte: slice.end,
                 drained: slice.records.is_empty(),
             });
+            rotated.below = PrefixState::reaching(slice.prefix.as_ref(), slice.end);
             rotated.held.read_end = rotated.held.read_end.max(slice.end);
             rotated.held.seen_len(slice.identity.file_size);
             if let Some(tail) = slice.identity.pages.tail() {
@@ -5178,12 +5290,15 @@ impl FileSource {
             read_byte,
             drained: false,
         };
+        self.read_apart(held.inode);
         self.rotated
             .push(RotatedFile::new(path, held, Some(replay)).followed(read_byte));
     }
 
     /// Whole lines of an open file from `from`, at most up to `to`, for
-    /// [`crate::lost_range`]. `None` when no line ends there.
+    /// [`crate::lost_range`]. `None` when no line ends there. `below` is the digest
+    /// of the bytes below `from`, as they were read: the range has one if the file
+    /// still ends in them there.
     pub(crate) async fn read_lines_of(
         file: tokio::fs::File,
         path: &str,
@@ -5191,6 +5306,7 @@ impl FileSource {
         to: u64,
         max_records: usize,
         max_bytes: usize,
+        below: Option<&PrefixDigest>,
     ) -> Result<Option<ReadResult>, VtopError> {
         let md = file.metadata().await?;
         let read = RotatedRead {
@@ -5201,6 +5317,7 @@ impl FileSource {
             tail: None,
             cut: Some(to),
             start: from,
+            prefix: below.and_then(|digest| PrefixState::seeded(from, digest)),
             file,
         };
         let slice = Self::read_rotated(read, path, max_records, max_bytes, false).await?;
@@ -5213,16 +5330,20 @@ impl FileSource {
 
     /// The bytes `from..to` of an open file as they are, at most `max_bytes`
     /// of them, for [`crate::lost_range`]. `None` when it does not hold them.
+    /// `below` as for [`Self::read_lines_of`].
     pub(crate) async fn read_bytes_of(
         mut file: tokio::fs::File,
         path: &str,
         from: u64,
         to: u64,
         max_bytes: usize,
+        below: Option<&PrefixDigest>,
     ) -> Result<Option<ReadResult>, VtopError> {
         let len = to.saturating_sub(from).min(max_bytes as u64);
         let head = continuity::read_head(&mut file).await?;
         let below_len = from.min(ContentFingerprint::MAX_LEN as u64);
+        let prefix = below.and_then(|digest| PrefixState::seeded(from, digest));
+        let prefix = PrefixState::carried_on(prefix, &mut file, from).await;
         let below = continuity::read_ending_at(&mut file, from, below_len).await?;
         file.seek(std::io::SeekFrom::Start(from)).await?;
         let mut data = Vec::new();
@@ -5236,22 +5357,63 @@ impl FileSource {
         let tail = continuity::Tail::at(end, tail_of_read(&below, &records, false));
         identity.pages =
             continuity::Pages::new(ContentFingerprint::of(&head).as_ref(), tail.as_ref());
-        Ok(Some(Self::result_of(
-            path,
-            SliceRead {
-                records,
-                start: from,
-                end,
-                at_end: end >= identity.file_size,
-                verbatim: true,
-                identity,
-                discontinuity: None,
-                descriptor: None,
-                start_tail: continuity::Tail::at(from, ContentFingerprint::of_tail(&below)),
-                cut: CutOutcome::Reached(to),
-                prefix: None,
-            },
-        )))
+        let mut slice = SliceRead {
+            records,
+            start: from,
+            end,
+            at_end: end >= identity.file_size,
+            verbatim: true,
+            identity,
+            discontinuity: None,
+            descriptor: None,
+            start_tail: continuity::Tail::at(from, ContentFingerprint::of_tail(&below)),
+            cut: CutOutcome::Reached(to),
+            prefix: None,
+        };
+        slice.prefix = PrefixState::over(prefix, &slice);
+        Ok(Some(Self::result_of(path, slice)))
+    }
+
+    /// What `path`'s cursor knows of the bytes of the file `inode` below `at`, for
+    /// a read of it through a descriptor. Known only with `delete_after_commit`.
+    fn below_of(&self, path: &str, inode: u64, at: u64) -> Option<PrefixState> {
+        if !self.delete_after_commit {
+            return None;
+        }
+        if at == 0 {
+            return Some(PrefixState::Hashed(PrefixChain::new()));
+        }
+        let cursor = self.cursors.get(path)?;
+        if cursor.seen.as_ref()?.inode != Some(inode) {
+            return None;
+        }
+        let known = cursor.digests().iter().find(|(end, _)| *end == at);
+        known.map(|(at, digest)| PrefixState::Seeded {
+            at: *at,
+            digest: *digest,
+        })
+    }
+
+    /// A range of the file `inode` is read again, and not by its cursor. The
+    /// digest that the cursor carries on is of the first read of it, so it says
+    /// nothing of what is archived. Before the file is deleted, its committed rows
+    /// are held against its bytes ([`Self::archives_to_ask`]), wherever it is by
+    /// then.
+    pub fn read_apart(&mut self, inode: u64) {
+        if !self.delete_after_commit {
+            return;
+        }
+        *self.apart.entry(inode).or_default() += 1;
+        for cursor in self.cursors.values_mut() {
+            if cursor.seen.as_ref().and_then(|seen| seen.inode) == Some(inode) {
+                cursor.archived_before = true;
+                cursor.set_store_answer(None);
+            }
+        }
+    }
+
+    fn times_read_apart(&self, inode: u64) -> u32 {
+        self.apart.get(&inode).copied().unwrap_or_default()
     }
 
     /// What the engine sees of a read no cursor made.
@@ -5270,7 +5432,8 @@ impl FileSource {
                 slice.start,
                 slice.end,
                 slice.identity.pages.tail().as_ref(),
-            ),
+            )
+            .with_prefix_digest(PrefixState::digest_at(slice.prefix.as_ref(), slice.end)),
             records: slice.records,
             first_timestamp: None,
             last_timestamp: None,
@@ -5327,6 +5490,7 @@ impl FileSource {
         // exactly as a read of the path takes it.
         let below_len = read.start.min(ContentFingerprint::MAX_LEN as u64);
         let below = continuity::read_ending_at(&mut file, read.start, below_len).await?;
+        let prefix = PrefixState::carried_on(read.prefix, &mut file, read.start).await;
         let mut slice = Self::read_opened(
             file,
             path,
@@ -5345,6 +5509,7 @@ impl FileSource {
             tail_of_read(&below, &slice.records, !slice.verbatim),
         );
         slice.identity.pages = continuity::Pages::new(content.as_ref(), tail.as_ref());
+        slice.prefix = PrefixState::over(prefix, &slice);
         Ok(slice)
     }
 
@@ -5396,6 +5561,7 @@ impl FileSource {
             if held.judge(content, min_len, start, tail.as_ref())? {
                 held.seen_len(*size_when_read);
                 self.rotated[i].rewind(start);
+                self.read_from_there(i);
                 return Ok(true);
             }
             self.rotated.remove(i);
@@ -5414,6 +5580,7 @@ impl FileSource {
                 let mut rotated = RotatedFile::new(path, held, None).followed(from);
                 rotated.rewind(start);
                 self.rotated.push(rotated);
+                self.read_from_there(self.rotated.len() - 1);
                 return Ok(true);
             }
         }
@@ -5461,7 +5628,20 @@ impl FileSource {
         }
         rotated.rewind(start);
         self.rotated.push(rotated);
+        self.read_from_there(self.rotated.len() - 1);
         Ok(true)
+    }
+
+    /// The rotated file `i` was rewound: note what is known of the bytes below.
+    fn read_from_there(&mut self, i: usize) {
+        let rotated = &self.rotated[i];
+        let Some(at) = rotated.replay.map(|replay| replay.read_byte) else {
+            return;
+        };
+        let inode = rotated.held.inode;
+        let below = self.below_of(&rotated.path, inode, at);
+        self.rotated[i].below = PrefixState::reaching(below.as_ref(), at);
+        self.read_apart(inode);
     }
 
     /// The source paths with a rotated file's range being re-read (#621), for
@@ -6198,6 +6378,10 @@ impl FileSource {
                     tail: rotated.held.tail.clone(),
                     cut: self.next_cut_of(path, rotated.held.inode, start),
                     start,
+                    prefix: rotated
+                        .below
+                        .as_ref()
+                        .and_then(|(at, digest)| PrefixState::seeded(*at, digest)),
                 })
             })
             .collect();
@@ -6210,6 +6394,7 @@ impl FileSource {
                 tail: held.tail.clone(),
                 cut: self.next_cut_of(path, held.inode, start.max(held.committed)),
                 start: start.max(held.committed),
+                prefix: self.below_of(path, held.inode, start.max(held.committed)),
             })
         });
         let cut = self.next_cut(path, start);
@@ -6672,19 +6857,7 @@ impl FileSource {
             _ if discontinuity.is_some() || start == 0 => {
                 Some(PrefixState::Hashed(PrefixChain::new()))
             }
-            Some(PrefixState::Hashed(chain)) if chain.pos() == start => {
-                Some(PrefixState::Hashed(chain))
-            }
-            Some(PrefixState::Seeded { at, digest }) if at == start => {
-                let from = PrefixChain::block_start(at);
-                match continuity::read_ending_at(&mut file, at, at - from).await {
-                    Ok(bytes) => {
-                        PrefixChain::resume(&digest.recorded(), at, &bytes).map(PrefixState::Hashed)
-                    }
-                    Err(_) => None,
-                }
-            }
-            _ => None,
+            prefix => PrefixState::carried_on(prefix, &mut file, start).await,
         };
         Self::read_opened(
             file,
@@ -6727,13 +6900,7 @@ impl FileSource {
             slice.identity.pages = continuity::Pages::new(content.as_ref(), tail.as_ref());
             // And the digest of every byte below the end is carried on over
             // the same bytes, where the chain stands (#748).
-            slice.prefix = match prefix {
-                Some(PrefixState::Hashed(mut chain)) if chain.pos() == slice.start => {
-                    carry_prefix(&mut chain, &slice.records, !slice.verbatim);
-                    Some(PrefixState::Hashed(chain))
-                }
-                _ => None,
-            };
+            slice.prefix = PrefixState::over(prefix, &slice);
             slice
         })
         .map_err(|error| SliceError { error, restart })
@@ -7477,6 +7644,8 @@ struct RotatedRead {
     /// The recorded end of the window it rebuilds (#626).
     cut: Option<u64>,
     start: u64,
+    /// What is known of the bytes below `start`, as they were read before.
+    prefix: Option<PrefixState>,
 }
 
 impl RotatedRead {
@@ -8730,10 +8899,12 @@ impl SourceAdapter for FileSource {
                     // has it open then; until then it is kept, and read as
                     // usual.
                     let untouched = candidate.touched.is_none();
-                    self.cursors
-                        .entry(path.clone())
-                        .or_default()
-                        .set_delete_candidate(Some(candidate));
+                    let is_apart = |inode| self.apart.contains_key(&inode);
+                    let is_apart = candidate.inode.is_some_and(is_apart);
+                    let cursor = self.cursors.entry(path.clone()).or_default();
+                    // The cursor can have left the file since, and come back.
+                    cursor.archived_before |= is_apart;
+                    cursor.set_delete_candidate(Some(candidate));
                     if !self.delete_quiet.is_zero() && untouched {
                         tracing::debug!(
                             path,
@@ -13861,6 +14032,7 @@ mod tests {
             path: path.clone(),
             inode: row.inode.unwrap(),
             end_byte: 8,
+            read_apart: 0,
         };
 
         let mut fs = restarted_over(&path, &row);
@@ -13937,6 +14109,93 @@ mod tests {
         read_and_commit(&mut fs, &path).await;
         assert!(Path::new(&path).exists(), "deleted on an old answer");
         assert_eq!(fs.archives_to_ask(9), asked, "it is asked again");
+    }
+
+    /// This process archived all of the file, and a range of it was not read by its
+    /// cursor. The file is not deleted before it was held against the ledger, also
+    /// when the cursor was at another file meanwhile. An answer to a question from
+    /// before that does not count.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_file_of_which_a_range_was_read_apart_is_asked_for() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log").to_string_lossy().into_owned();
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let mut fs = deleting(&[&path], Duration::ZERO);
+        let read = read_one(&mut fs, &path).await;
+        fs.read_apart(inode);
+        fs.cursors.get_mut(&path).unwrap().leave_file();
+        fs.commit_progress(&read[0].progress_end).await.unwrap();
+        assert!(Path::new(&path).exists(), "deleted before it was asked for");
+        let mut times = 1;
+        let question = |end_byte, read_apart| ArchiveQuestion {
+            path: path.clone(),
+            inode,
+            end_byte,
+            read_apart,
+        };
+        assert_eq!(fs.archives_to_ask(9), [question(8, times)]);
+        fs.archive_answered(&question(8, 0), ArchiveAnswer::There, Instant::now());
+        assert_eq!(fs.archives_to_ask(9), [question(8, times)], "an old answer");
+        // Read again once more, while it is asked for and after the answer.
+        for is_answered in [false, true] {
+            let asked = fs.archives_to_ask(9).remove(0);
+            if is_answered {
+                fs.archive_answered(&asked, ArchiveAnswer::There, Instant::now());
+                assert!(fs.archives_to_ask(9).is_empty(), "it has its answer");
+            }
+            fs.read_apart(inode);
+            times += 1;
+            if !is_answered {
+                fs.archive_answered(&asked, ArchiveAnswer::There, Instant::now());
+            }
+            assert_eq!(fs.archives_to_ask(9), [question(8, times)], "an old answer");
+        }
+        let asked = |end_byte| question(end_byte, times);
+
+        // Kept, and looked at again once more of it is archived.
+        let mut end = 8;
+        for (answer, outcome) in [
+            (
+                ArchiveAnswer::OtherBytes("its first 4 bytes".into()),
+                "not_archived",
+            ),
+            (ArchiveAnswer::Unproven("bytes 0 to 4".into()), "unprovable"),
+            (ArchiveAnswer::NoRow { from: 0, to: 4 }, "unprovable"),
+            (
+                ArchiveAnswer::Missing("s3://b/x does not exist".into()),
+                "archive_missing",
+            ),
+        ] {
+            let counted = decisions(outcome);
+            fs.archive_answered(&asked(end), answer, Instant::now());
+            assert!(decisions(outcome) > counted, "{outcome}");
+            assert!(fs.archives_to_ask(9).is_empty(), "{outcome}");
+            read_and_commit(&mut fs, &path).await;
+            assert!(Path::new(&path).exists(), "{outcome}");
+            append(&path, "more");
+            end += 5;
+            read_and_commit(&mut fs, &path).await;
+            assert_eq!(fs.archives_to_ask(9), [asked(end)], "{outcome}");
+        }
+        for said in [
+            "its first 4 bytes. So it can be the only copy",
+            "no committed batch of its bytes 0 to 4,",
+            "is KEPT",
+        ] {
+            assert!(notice(&fs, said), "{said}");
+        }
+        fs.archive_answered(&asked(end), ArchiveAnswer::There, Instant::now());
+        read_and_commit(&mut fs, &path).await;
+        assert!(!Path::new(&path).exists(), "it holds what was archived");
+        assert!(fs.apart.is_empty(), "its inode can be of the next file");
+
+        // Nothing is noted where nothing is deleted.
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+        fs.read_apart(inode);
+        assert!(fs.apart.is_empty());
     }
 
     /// The store has all the ledger names, and says so for an hour. A range of
@@ -16660,54 +16919,67 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_rotated_file_being_re_read_is_not_deleted_under_its_own_name_until_done() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("app.log").to_string_lossy().into_owned();
-        let rotated = format!("{path}.1");
-        std::fs::write(&path, "old 1\nold 2\n").unwrap();
-        let mut fs = FileSource::new(
-            vec![path.clone(), rotated.clone()],
-            TelemetryFormat::Raw,
-            true,
-        )
-        .with_delete_quiet_period(Duration::ZERO);
-        let first = read_all_one(&mut fs, &path).await;
-        std::fs::rename(&path, &rotated).unwrap();
-        std::fs::write(&path, "new 1\n").unwrap();
-        fs.replay_from_marker(&first[0].progress_start)
-            .await
-            .expect("re-read through the held descriptor");
+        for has_all in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.log").to_string_lossy().into_owned();
+            let rotated = format!("{path}.1");
+            std::fs::write(&path, "old 1\nold 2\n").unwrap();
+            let mut fs = FileSource::new(
+                vec![path.clone(), rotated.clone()],
+                TelemetryFormat::Raw,
+                true,
+            )
+            .with_delete_quiet_period(Duration::ZERO);
+            let first = read_all_one(&mut fs, &path).await;
+            std::fs::rename(&path, &rotated).unwrap();
+            std::fs::write(&path, "new 1\n").unwrap();
+            fs.replay_from_marker(&first[0].progress_start)
+                .await
+                .expect("re-read through the held descriptor");
 
-        // app.log.1 as a source of its own: read, committed, due at once.
-        let own = read_all_one(&mut fs, &rotated).await;
-        assert_eq!(lines(&own), ["old 1", "old 2"]);
-        fs.commit_progress(&own[0].progress_end).await.unwrap();
-        assert!(
-            Path::new(&rotated).exists(),
-            "deleted while a re-read of app.log's range still needed it"
-        );
-        assert!(
-            notice(
-                &fs,
-                &format!("not deleting {rotated}: it is open elsewhere")
-            ),
-            "{:?}",
-            fs.notices
-        );
+            // app.log.1 as a source of its own: read, committed, due at once.
+            let own = read_all_one(&mut fs, &rotated).await;
+            assert_eq!(lines(&own), ["old 1", "old 2"]);
+            fs.commit_progress(&own[0].progress_end).await.unwrap();
+            // A range of it is read apart, so the archive is asked for first.
+            assert_eq!(fs.archives_to_ask(9).len(), 1);
+            if has_all {
+                the_store_has_all(&mut fs);
+            } else {
+                for asked in fs.archives_to_ask(9) {
+                    let answer = ArchiveAnswer::Missing("s3://b/x does not exist".into());
+                    fs.archive_answered(&asked, answer, Instant::now());
+                }
+            }
+            fs.read_batch_candidates(&src(&rotated), 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            assert!(
+                Path::new(&rotated).exists(),
+                "deleted while a re-read of app.log's range still needed it"
+            );
+            let kept_for = if has_all {
+                "it is open elsewhere"
+            } else {
+                "the ledger has all its 12 bytes as archived, but s3://b/x does not exist"
+            };
+            let kept_for = format!("not deleting {rotated}: {kept_for}");
+            assert!(notice(&fs, &kept_for), "{:?}", fs.notices);
 
-        let again = read_all_one(&mut fs, &path).await;
-        assert_eq!(lines(&again), ["old 1", "old 2"], "the re-read is whole");
-        fs.commit_progress(&again[0].progress_end).await.unwrap();
-        let next = read_all_one(&mut fs, &path).await;
-        assert_eq!(lines(&next), ["new 1"]);
-        fs.commit_progress(&next[0].progress_end).await.unwrap();
-        assert!(fs.rotated.is_empty(), "the re-read's descriptor is let go");
-        fs.read_batch_candidates(&src(&rotated), 100, 1 << 20, Duration::ZERO)
-            .await
-            .unwrap();
-        assert!(
-            !Path::new(&rotated).exists(),
-            "and then the rotated file goes"
-        );
+            let again = read_all_one(&mut fs, &path).await;
+            assert_eq!(lines(&again), ["old 1", "old 2"], "the re-read is whole");
+            fs.commit_progress(&again[0].progress_end).await.unwrap();
+            let next = read_all_one(&mut fs, &path).await;
+            assert_eq!(lines(&next), ["new 1"]);
+            fs.commit_progress(&next[0].progress_end).await.unwrap();
+            assert!(fs.rotated.is_empty(), "the re-read's descriptor is let go");
+            fs.read_batch_candidates(&src(&rotated), 100, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            // With all of it in the store the rotated file goes. If not, it can be the only
+            // copy.
+            assert_eq!(Path::new(&rotated).exists(), !has_all);
+        }
     }
 
     /// #620: a fixed header longer than one page. Every file that starts with
@@ -18403,6 +18675,7 @@ mod tests {
                 tail: None,
                 cut: None,
                 start,
+                prefix: None,
             };
         let reread = |read: RotatedRead| async move {
             FileSource::read_rotated(read, "/app.log", 1000, 1 << 20, false).await

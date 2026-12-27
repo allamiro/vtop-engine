@@ -629,7 +629,11 @@ async fn a_file_reached_by_its_descriptor_is_known_after_that_is_closed() {
         } else {
             (10, 1 << 20)
         };
-        let part = file.read(0, len, records, bytes).await.unwrap().unwrap();
+        let part = file
+            .read(0, len, records, bytes, None)
+            .await
+            .unwrap()
+            .unwrap();
         let ProgressMarker::File { end_byte, .. } = &part.progress_end else {
             panic!("a file marker");
         };
@@ -642,7 +646,7 @@ async fn a_file_reached_by_its_descriptor_is_known_after_that_is_closed() {
         assert!(is_gone, "{mode}: the control: {reached:?}");
 
         assert!(file.holds(&range.0, &range.1).unwrap(), "{mode}");
-        let rest = file.read(*end_byte, len, 10_000, 1 << 20).await;
+        let rest = file.read(*end_byte, len, 10_000, 1 << 20, None).await;
         let rest = rest.unwrap().unwrap();
         let all = [part.records.concat(), rest.records.concat()].concat();
         let read = if whole {
@@ -855,7 +859,7 @@ async fn a_part_of_a_reached_file_is_read_on_its_own() {
         let file = same(&run.fs, &range).await;
         assert_eq!(file.source().source_name, at);
 
-        let part = file.read(4, 14, 100, 1 << 20).await.unwrap().unwrap();
+        let part = file.read(4, 14, 100, 1 << 20, None).await.unwrap().unwrap();
         assert_eq!(
             part.records.concat(),
             if whole {
@@ -885,19 +889,23 @@ async fn a_part_of_a_reached_file_is_read_on_its_own() {
         assert!(file.holds(from, to).unwrap(), "{mode}: its own row");
 
         if whole {
-            let some = file.read(4, 14, 100, 4).await.unwrap().unwrap();
+            let some = file.read(4, 14, 100, 4, None).await.unwrap().unwrap();
             assert_eq!(some.records, [b"two\n"], "as much as asked for");
         } else {
-            let some = file.read(4, 14, 1, 1 << 20).await.unwrap().unwrap();
+            let some = file.read(4, 14, 1, 1 << 20, None).await.unwrap().unwrap();
             assert_eq!(some.records, [b"two"], "as much as asked for");
             // A line that crosses the end is not how the range ended.
-            let inside = file.read(4, 12, 100, 1 << 20).await.unwrap();
+            let inside = file.read(4, 12, 100, 1 << 20, None).await.unwrap();
             assert!(inside.is_none(), "{inside:?}");
         }
-        let last = file.read(14, 19, 100, 1 << 20).await.unwrap().unwrap();
+        let last = file
+            .read(14, 19, 100, 1 << 20, None)
+            .await
+            .unwrap()
+            .unwrap();
         let four = if whole { &b"four\n"[..] } else { b"four" };
         assert_eq!(last.records, [four], "{mode}: to the end of the file");
-        let beyond = file.read(14, 99, 100, 1 << 20).await.unwrap();
+        let beyond = file.read(14, 99, 100, 1 << 20, None).await.unwrap();
         assert!(beyond.is_none(), "{mode}: the file ends before");
         assert!(run.pass().await.is_empty(), "{mode}: the cursor stays");
 

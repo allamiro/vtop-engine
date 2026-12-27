@@ -28,6 +28,7 @@ impl OneFile {
             inode: std::fs::metadata(&path).unwrap().ino(),
             end_byte: text.len() as u64,
             path,
+            read_apart: 0,
         };
         Self {
             _dir: dir,
@@ -78,14 +79,22 @@ impl OneFile {
         Search::of(file, Arc::default())
     }
 
-    /// How often the ledger is read for it.
-    async fn scans(&self) -> usize {
+    /// A round, and the answers it gives.
+    fn round(&self) -> (Round, UnboundedReceiver<Answered>) {
+        let (answers, said) = unbounded_channel();
         let round = Round {
             store: self.store.clone(),
             backend: self.bucket.clone(),
-            answers: unbounded_channel().0,
+            answers,
             unanswered: AtomicUsize::new(0),
+            ends_waiting: AtomicUsize::new(0),
         };
+        (round, said)
+    }
+
+    /// How often the ledger is read for it.
+    async fn scans(&self) -> usize {
+        let (round, _) = self.round();
         let file = Asked::new(self.question.clone(), &Unfinished::default());
         let left = round.under_its_name(file).await.expect("not covered");
         round.under_other_names(vec![left], &Arc::default()).await
@@ -124,7 +133,6 @@ async fn a_long_history_is_read_a_page_at_a_time() {
 
     let (found, requests) = file.said().await;
     assert_eq!(found.answer, ArchiveAnswer::There);
-    assert_eq!(found.not_asked, None);
     assert_eq!(requests, 2 * BATCHES as usize);
     let first = "s3://b/log-00000.log";
     file.bucket.sizes.lock().unwrap().remove(first);
@@ -224,6 +232,70 @@ async fn a_file_archived_under_too_many_names_is_kept() {
     }
 }
 
+/// A range of the file was read again, so the digest of every batch of it is held. With
+/// as many batches as are held it is compared with all of them. With more it is kept,
+/// and none is held any more.
+#[tokio::test]
+async fn a_file_with_too_many_batches_to_compare_is_kept() {
+    for batches in MOST_ENDS..=MOST_ENDS + 2 {
+        let file = OneFile::new(vec![b'a'; batches]).await;
+        let mut asked = Asked::new(file.question.clone(), &Unfinished::default());
+        let mut chain = PrefixChain::new();
+        for start in 0..batches as u64 {
+            chain.update(b"a");
+            let digest = chain.digest().sha256;
+            let range = Range {
+                path: &file.question.path,
+                inode: Some(file.question.inode),
+                start,
+                end: start + 1,
+                digest: Some(&digest),
+            };
+            asked.again.add(&range, true, start + 1 == batches as u64);
+        }
+        let (round, _) = file.round();
+        let found = round.not_as_read(&mut asked).await.unwrap();
+        assert_eq!(asked.again.ends.capacity(), 0, "of {batches}");
+        if batches == MOST_ENDS {
+            assert_eq!(found, None);
+            continue;
+        }
+        let Some(ArchiveAnswer::Unproven(why)) = &found else {
+            panic!("{found:?}");
+        };
+        assert!(why.contains("more than 131072 batches"), "{why}");
+    }
+}
+
+/// The files that wait for a scan of the ledger hold what was found of them. If that is
+/// too much, one more has no answer in this round, and is asked for again later.
+#[tokio::test]
+async fn the_files_that_wait_for_a_scan_hold_so_many_batches_together() {
+    let mut file = OneFile::new(vec![b'a'; 20]).await;
+    file.question.read_apart = 1;
+    let path = file.question.path.clone();
+    file.commit(&path, 0, 1, (10, 20), &file.text).await;
+    for others in [MOST_ENDS_WAITING - 1, MOST_ENDS_WAITING] {
+        let (round, mut said) = file.round();
+        round.ends_waiting.store(others, Ordering::Relaxed);
+        let asked = Asked::new(file.question.clone(), &Unfinished::default());
+        let left = round.under_its_name(asked).await;
+        let waiting = || round.ends_waiting.load(Ordering::Relaxed);
+        assert_eq!(waiting(), MOST_ENDS_WAITING);
+        if others < MOST_ENDS_WAITING {
+            let search = Search::of(left.expect("not covered"), Arc::default());
+            assert!(round.look(search, &Seen::new()).await.is_none());
+            assert_eq!(waiting(), others, "it does not wait any more");
+            continue;
+        }
+        assert!(left.is_none());
+        let answer = said.try_recv().unwrap();
+        assert_eq!(answer.answer, ArchiveAnswer::Unknown);
+        let why = answer.why.unwrap().to_string();
+        assert!(why.contains("too many batches to look for"), "{why}");
+    }
+}
+
 /// The name that is one too many has nothing to ask for in its newest row. But
 /// that row shows an older one, which has no page, to be of the file.
 #[tokio::test]
@@ -243,8 +315,11 @@ async fn a_name_that_was_left_out_can_be_that_of_a_row_without_a_page() {
         file.commit(&path, 0, 90, (100, 200), &file.text).await;
         let (found, _) = file.said().await;
         if names < most {
-            assert_eq!(found.answer, ArchiveAnswer::There, "{:?}", found.why);
-            assert_eq!(found.not_asked, None);
+            // It is found, and has nothing that the file could be held to.
+            let ArchiveAnswer::Unproven(why) = &found.answer else {
+                panic!("{:?}: {:?}", found.answer, found.why);
+            };
+            assert!(why.contains("bytes 0 to 100 of it"), "{why}");
             continue;
         }
         assert_eq!(found.answer, ArchiveAnswer::Unknown);
@@ -283,8 +358,8 @@ async fn a_copy_is_found_among_many_texts_of_the_same_length() {
 }
 
 /// The first rows of a file are gone, and batches of what the file held at other
-/// times were retired. One more scan looks at them. None is of its bytes, so the
-/// answer stands. With more than are held it is not known.
+/// times were retired. One more scan looks at them. None is of its bytes, so it is
+/// kept for the rows that are gone. With more than are held there is no answer.
 #[tokio::test]
 async fn too_many_retired_batches_leave_no_answer() {
     let text = |n: u32| [vec![b'a'; 5_000], n.to_be_bytes().to_vec()].concat();
@@ -296,8 +371,9 @@ async fn too_many_retired_batches_leave_no_answer() {
         if n > MOST_RETIRED as u32 {
             assert_eq!(file.scans().await, 2);
             let (found, _) = file.said().await;
-            assert_eq!(found.answer, ArchiveAnswer::There, "{:?}", found.why);
-            assert_eq!(found.not_asked, Some((0, end - 4)));
+            let to = end - 4;
+            let expected = ArchiveAnswer::NoRow { from: 0, to };
+            assert_eq!(found.answer, expected, "{:?}", found.why);
         }
         let text = text(n);
         let inode = Some(file.question.inode);
@@ -329,8 +405,11 @@ async fn names_that_nothing_shows_to_be_of_the_file_are_not_noted() {
     commit(&*file.store, &file.bucket, "/log", inode, 98, (100, 200)).await;
     file.commit("/log", 0, 99, (200, 300), &file.text).await;
     let (found, requests) = file.said().await;
-    assert_eq!(found.answer, ArchiveAnswer::There, "{:?}", found.why);
-    assert_eq!((found.not_asked, requests), (Some((0, 100)), 4));
+    let ArchiveAnswer::Unproven(why) = &found.answer else {
+        panic!("{:?}: {:?}", found.answer, found.why);
+    };
+    assert!(why.contains("bytes 100 to 200 of it"), "{why}");
+    assert_eq!(requests, 4);
 }
 
 /// So many names that a page of one has fewer rows than there are. The rows are
@@ -351,7 +430,7 @@ async fn many_names_are_read_page_by_page_in_the_order_of_the_ledger() {
     }
     let (found, requests) = file.said().await;
     assert_eq!(found.answer, ArchiveAnswer::There, "{:?}", found.why);
-    assert_eq!((found.not_asked, requests), (None, 2 * RANGES as usize));
+    assert_eq!(requests, 2 * RANGES as usize);
     let uris = file.bucket.uris.lock().unwrap();
     let number = |uri: &String| -> u32 {
         let (name, _) = uri.rsplit_once('.').unwrap();
@@ -366,13 +445,7 @@ async fn many_names_are_read_page_by_page_in_the_order_of_the_ledger() {
 /// another file is committed that was made before that scan. Then `gone` rows are
 /// pruned as the engine prunes them, or a batch is made and committed.
 async fn said_after_a_prune(file: &OneFile, is_later: bool, gone: Option<u64>) -> Answered {
-    let (answers, mut said) = unbounded_channel();
-    let round = Round {
-        store: file.store.clone(),
-        backend: file.bucket.clone(),
-        answers,
-        unanswered: AtomicUsize::new(0),
-    };
+    let (round, mut said) = file.round();
     let left = round
         .under_its_name(Asked::new(file.question.clone(), &Unfinished::default()))
         .await;
@@ -525,6 +598,10 @@ async fn a_row_that_is_pruned_while_it_is_looked_for_leaves_no_answer(on: &Ledge
         ),
     ];
     for (what, rows, first, is_later, gone) in cases {
+        // No row begins below that: the copy is kept for these bytes then.
+        let begins = rows.iter().filter(|row| std::ptr::eq(row.3, text));
+        let begins = begins.map(|row| row.2 .0).min().unwrap();
+        assert_eq!(begins > 0, what.ends_with("something else later"), "{what}");
         for gone in [None, Some(gone)] {
             let file = OneFile::on(on, text.clone()).await;
             let path = file.question.path.clone();
@@ -542,6 +619,10 @@ async fn a_row_that_is_pruned_while_it_is_looked_for_leaves_no_answer(on: &Ledge
                 assert!(why.contains("were pruned from the ledger"), "{what}: {why}");
             } else if first == Superseded {
                 assert!(found.held.is_some(), "{what}: {why}");
+            } else if begins > 0 {
+                let (from, to) = (0, begins);
+                let expected = ArchiveAnswer::NoRow { from, to };
+                assert_eq!(found.answer, expected, "{what}: {why}");
             } else {
                 assert_eq!(found.answer, ArchiveAnswer::There, "{what}: {why}");
             }
@@ -578,7 +659,6 @@ async fn a_row_of_its_own_path_that_is_pruned_meanwhile_leaves_no_answer(on: &Le
             assert!(why.contains("were pruned from the ledger"), "{why}");
         } else {
             assert_eq!(found.answer, ArchiveAnswer::There, "its own path: {why}");
-            assert_eq!(found.not_asked, None);
         }
     }
 }
@@ -620,7 +700,6 @@ async fn what_becomes_of_the_batches_of_other_files_changes_no_answer() {
     let found = said_after_a_prune(&file, true, Some(1)).await;
     let why = found.why.map(|why| why.to_string());
     assert_eq!(found.answer, ArchiveAnswer::There, "{why:?}");
-    assert_eq!(found.not_asked, None);
 }
 
 /// Rows of one instant come from the ledger in any order. None is passed over,
@@ -638,7 +717,7 @@ async fn no_row_of_one_instant_is_passed_over(on: Ledger) {
         }
         let (found, requests) = file.said().await;
         assert_eq!(found.answer, ArchiveAnswer::There, "{order:?}");
-        assert_eq!((found.not_asked, requests), (None, 6), "{order:?}");
+        assert_eq!(requests, 6, "{order:?}");
     }
     // The original of a copy was renamed. Its first batch comes from the ledger
     // before the one the copy was read on from, or after it.
@@ -657,7 +736,7 @@ async fn no_row_of_one_instant_is_passed_over(on: Ledger) {
         }
         let (found, requests) = file.said().await;
         assert_eq!(found.answer, ArchiveAnswer::There, "{rows:?}");
-        assert_eq!((found.not_asked, requests), (None, 6), "{rows:?}");
+        assert_eq!(requests, 6, "{rows:?}");
     }
     // More rows that a copy can have been read on from than one scan holds.
     let text = |n: u32| [vec![b'a'; 5_000], n.to_be_bytes().to_vec()].concat();
@@ -669,7 +748,7 @@ async fn no_row_of_one_instant_is_passed_over(on: Ledger) {
         }
         let (found, requests) = file.said().await;
         assert_eq!(found.answer, ArchiveAnswer::There, "{is_it}");
-        assert_eq!((found.not_asked, requests), (None, 2), "{is_it}");
+        assert_eq!(requests, 2, "{is_it}");
     }
 }
 

@@ -1309,6 +1309,7 @@ copy, until you have acted.
 | Log line | What happened | What the archive has |
 |---|---|---|
 | `are not the ones that were archived` | A part was written after the engine had read it: a download in several streams, a copy that sets the length first, late writes over a network, or a rewrite | NUL bytes or the old bytes in that part |
+| `A range of it failed and was read again`, after that | The file was changed between the two reads of that range, and changed back since | What the file held in between |
 | Any other | A failed range of the file was given up ([VtopSourceReplayRefused](#vtopsourcereplayrefused)) | Nothing of that range |
 
 **What to do.** Wait until nothing writes to the file any more. Copy it to a new name that
@@ -1323,7 +1324,8 @@ copy.
 
 **What this alert does not cover.** A file can also stay because the engine cannot tell. It is
 then counted in `vtop_file_delete_decisions_total` as `unprovable` (there is no digest to compare
-it with, as for a file that a release before v0.12.0 archived a part of), or as
+it with, as for a file that a release before v0.12.0 archived a part of, or that a release before
+v0.13.0 read a failed range of again; or the ledger has no row of a part of it any more), or as
 `metadata_changed` (something touched it; from v0.13.0 on the line says whether it was compared
 and is the same. Only that line, with the store asked for the file's archive before, says that the
 file can go). After a restart a file is compared only once the store has said that it has all that
