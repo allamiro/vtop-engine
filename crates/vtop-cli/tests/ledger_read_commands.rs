@@ -389,7 +389,7 @@ enum Read {
     /// An error: exit status 1 and this text.
     Refused(String),
     /// A value of another type than the column's: a panic with this text,
-    /// exit status 101.
+    /// which its line shows when asked to, and exit status 101.
     Panicked(String),
 }
 
@@ -465,7 +465,8 @@ async fn a_row_with_any_unreadable_column_fails_each_command_as_before() {
             &["--json", "scrub"],
         ] {
             let case = format!("{args:?} with {column} = {value}");
-            let out = ledger.run(args);
+            let mut command = ledger.command(args);
+            let out = command.env("VTOP_PANIC_MESSAGE", "1").output().unwrap();
             let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
             match &expected {
                 Read::Rows => {
@@ -485,10 +486,21 @@ async fn a_row_with_any_unreadable_column_fails_each_command_as_before() {
                 }
                 Read::Panicked(message) => {
                     assert_eq!(out.status.code(), Some(101), "{case}: {stderr}");
-                    assert!(
-                        stderr.contains(message),
-                        "{case}: expected {message:?} in {stderr}"
-                    );
+                    let lines: Vec<_> = stderr
+                        .lines()
+                        .filter(|line| line.contains("a thread panicked"))
+                        .collect();
+                    let [line] = lines[..] else {
+                        panic!("{case}: not one line of a panic in {stderr}");
+                    };
+                    if args.contains(&"--json") {
+                        let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                        assert_eq!(line["fields"]["panic_message"], **message, "{case}");
+                    } else {
+                        // The quotes at both ends make it the whole message.
+                        let shown = format!(" panic_message={message:?}");
+                        assert!(line.contains(&shown), "{case}: expected {shown} in {line}");
+                    }
                     assert_eq!(stdout, "", "{case}: printed from an unreadable ledger");
                 }
             }

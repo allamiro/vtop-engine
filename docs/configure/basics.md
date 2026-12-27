@@ -63,6 +63,8 @@ are in the [security model §3](../SECURITY_MODEL.md#3-credential-handling).
 | `VTOP_METRICS_TLS_CLIENT_CA` | With the pair above, require scrapers to present a certificate under this CA. |
 | `RUST_LOG` | Log filter. Wins over `--log-level` and `engine.log_level`. |
 | `VTOP_LOG_FORMAT` | `json` for JSON log lines (as does `--json`). |
+| `VTOP_PANIC_MESSAGE` | `1` shows a panic's message in [its log line](../operate/logs-and-auditing.md#logs), without secrets and cut. |
+| `RUST_BACKTRACE` | `1` adds a line with the backtrace of a panic, `full` one with every frame. |
 | `VTOP_AUDIT_LOG` | Append audit records (#694) to this JSONL file, as well as the log stream. A set but unwritable path stops the command or node at startup, naming it. See [Auditing](../operate/auditing.md). |
 | `VTOP_CONFIG` | Container image only: the config path the entrypoint passes to `vtopctl`. Default `/app/examples/config.yaml`. |
 

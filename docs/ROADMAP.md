@@ -2747,6 +2747,12 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     so far: put that name into `upload.bucket` and nothing else changes.
     `vtopctl validate` with the new release tells you before the upgrade.
   - **Upper case and `_`** still work, with a warning.
+- **A panic is one line in the format of the log.**
+
+  **Upgrading to v0.13.0 (this change).** What looks for `panicked at` in the
+  logs has to look for `a thread panicked`, or for the target `vtop::panic`. The
+  panic's message is there only with `VTOP_PANIC_MESSAGE=1`. With
+  `RUST_BACKTRACE=1` the backtrace is one more line, no longer many.
 - **Two bounds on the connections one client holds.** On the metadata peer and
   admin listeners, and on the observability endpoint (`/metrics`, `/healthz`,
   `/readyz`) of a node and the engine.

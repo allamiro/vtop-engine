@@ -103,6 +103,8 @@ class EveryTestAsks(unittest.TestCase):
         # Through support/ledger.rs, directly, and from the other crate.
         for name in ("ledger_read_memory", "audit_trail", "certificates_end"):
             self.assertIn(name, linux)
+        # `collect` holds a program by its name, whichever crate it is of.
+        self.assertEqual(len(linux), len(set(linux)), linux)
         # Tests of the library alone.
         self.assertNotIn("integration_scrub", linux)
         darwin, left_out = suite.targets(REPO, "darwin")

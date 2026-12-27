@@ -332,6 +332,9 @@ codes into a container's captured stderr corrupts every downstream parser — a
 `level=~"WARN"` filter then matches nothing because the field names are wrapped
 in escape sequences.
 
+A panic is one line in the same format, with the target `vtop::panic`. See
+[Logs and auditing](operate/logs-and-auditing.md#logs).
+
 ## Audit records
 
 A metadata node writes the audit records of the cluster plane (#694): the

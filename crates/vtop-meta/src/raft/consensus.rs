@@ -813,8 +813,8 @@ impl OpenraftConsensus {
             // The core's task owns the sender: it reports how it stopped
             // before it ends, unless it panicked.
             if metrics.changed().await.is_err() {
-                return "the Raft task ended without giving a reason; its panic message is in \
-                        this node's log"
+                return "the Raft task ended without giving a reason; if it panicked, the log \
+                        line with the target vtop::panic says where"
                     .to_owned();
             }
         }

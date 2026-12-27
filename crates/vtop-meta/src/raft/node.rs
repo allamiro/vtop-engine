@@ -394,6 +394,35 @@ mod tests {
         acknowledged
     }
 
+    /// The line of a panic leaves its text out, so the reason points at that
+    /// line and does not promise the text.
+    #[tokio::test]
+    async fn a_raft_core_that_panics_is_a_reason_that_points_at_the_line_of_the_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = start_meta_node(
+            &Env::real(),
+            dir.path(),
+            Uuid::from_u128(7),
+            1,
+            PeerDirectory::new(),
+            None,
+            MetaNodeTimers::default(),
+        )
+        .await
+        .unwrap();
+        node.consensus
+            .raft()
+            .external_request(|_| panic!("the text of this panic"));
+        let why = tokio::time::timeout(Duration::from_secs(20), node.consensus.stopped())
+            .await
+            .expect("the end of the core is noticed");
+        assert_eq!(
+            why,
+            "the Raft task ended without giving a reason; if it panicked, the log line with \
+             the target vtop::panic says where"
+        );
+    }
+
     /// Each piece takes 300 ms. With openraft's 200 ms the leader never sent the
     /// second one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

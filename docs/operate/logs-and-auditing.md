@@ -14,6 +14,8 @@ until the reader goes on ([VtopEngineNotCycling](runbooks.md#vtopenginenotcyclin
 |---|---|
 | `VTOP_LOG_FORMAT=json`, or `--json` | One JSON object per line, for a log pipeline. Otherwise human-readable text, also one line each: a control character in a value, such as a line break in a file name, is written as `\n` or `\u{1b}`. |
 | `RUST_LOG` | The log filter. Wins over `--log-level`, which wins over `engine.log_level` (default `INFO`). |
+| `VTOP_PANIC_MESSAGE=1` | A panic's line has the panic's message too, see below. |
+| `RUST_BACKTRACE=1` | A panic leaves a second line with its backtrace, see below. |
 
 Each step of a batch logs an event with its `batch_id`: `format_detected`,
 `object_uploaded`, `manifest_uploaded`, `verification_passed` and
@@ -43,6 +45,25 @@ How to read the levels:
 | `INFO` | A normal state change: startup settings, a batch committed, recovery's summary. |
 | `WARN` | Degraded but safe. The engine refused, held back, retried or fell back, and no data is at risk. |
 | `ERROR` | Data is at risk, or you must act: a batch failed verification, or a range cannot be read again. |
+
+A panic is a defect of this program. It leaves one line, at `ERROR` and with the target
+`vtop::panic`, whatever `RUST_LOG` says: `a thread panicked`, then the thread, the file and
+the line. Before the log is set up the line begins with `error: ` instead. Please report it.
+The panic's message is left out, because it can hold text from outside. With
+`VTOP_PANIC_MESSAGE=1` in the environment the line has it as `panic_message`: without
+secrets, with its line breaks escaped, and cut to 1 KiB.
+
+With `RUST_BACKTRACE=1` a second line follows, `the backtrace of that panic`. Its field
+`backtrace` has the functions and their places in the code, separated by ` | ` and cut
+so that the line stays below 12 KiB, and no message. The released binaries are stripped,
+so `1` shows `<unknown>` for our own code there. `full` has every frame with its
+address. An address names no function by itself, and all of them move with each start of
+the process: within one release only the distances between those of our own code stay
+the same. So report the whole line, with the version and the platform.
+
+A later line about the task that ended can still quote the panic's message, escaped, and so
+does `RaftCore exited`, a line of the Raft library's own at `INFO`. A stack overflow, and a
+panic during another panic, end the process with a raw line of Rust's own.
 
 Batch ids, paths, topics and offsets appear in log fields, never in metric
 labels, so the logs are where you find *which* batch a counter counted.

@@ -1399,7 +1399,7 @@ fn redact_json(value: serde_json::Value) -> serde_json::Value {
 /// make one line unbounded.
 pub const MAX_VALUE_BYTES: usize = 1024;
 
-fn clip(value: &str) -> String {
+pub(crate) fn clip(value: &str) -> String {
     if value.len() <= MAX_VALUE_BYTES {
         return value.to_owned();
     }

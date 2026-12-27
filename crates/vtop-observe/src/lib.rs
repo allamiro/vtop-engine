@@ -18,6 +18,7 @@
 //!   running". This is what replaces log-grep readiness in the chaos harness.
 //! * [`logging`] — one definition of `VTOP_LOG_FORMAT=json`, so node logs and
 //!   engine logs land in Loki with the same shape.
+//! * [`panics`] — a panic as one line in the format of the log.
 //! * [`audit`] — the audit trail (#694): one versioned record of every
 //!   command that changes state, on the `vtop::audit` target and an optional
 //!   append-only file.
@@ -38,6 +39,7 @@ pub mod certificates;
 pub mod logging;
 pub mod one_line;
 pub mod otel;
+pub mod panics;
 pub mod readiness;
 pub mod renewal;
 pub mod server;
