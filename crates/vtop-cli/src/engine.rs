@@ -11,7 +11,7 @@
 //! crash-recoverable, and `commit_progress` is invoked on the source adapter
 //! only after the batch reaches `VERIFIED`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,7 +27,7 @@ use vtop_adapters::file_source::{
 use vtop_adapters::warn_limit::{Said, WarnLimiter};
 #[cfg(feature = "kafka")]
 use vtop_adapters::KafkaSource;
-use vtop_adapters::{FileSource, SyslogSpoolSource};
+use vtop_adapters::{FileSource, SpoolNow, SyslogSpoolSource};
 use vtop_core::batch::{AdaptiveBatcher, BatchLimits, SealReason, TelemetryBatch};
 use vtop_core::compression::compress_batch;
 use vtop_core::config::{ResolvedStateStore, StreamConfig, StreamsConfig, VtopConfig};
@@ -5224,8 +5224,9 @@ impl Engine {
                     end,
                     suppressed,
                     "a VERIFIED range {start}..{end} of {} is waiting for the source to commit past it; \
-                     a range below it is still being read again. It is committed automatically once that \
-                     has happened; nothing to do unless this repeats for hours",
+                     what is below it is still being read again, or was not read that far yet. It is \
+                     committed automatically once that has happened; nothing to do unless this repeats \
+                     for hours",
                     rec.source_name,
                 );
             }
@@ -5298,8 +5299,9 @@ impl Engine {
         // file waiting for `delete_after_commit`) sees the commit it expects.
         //
         // Not for a range below what is committed of its file: the source is
-        // past it. Nor for one that its source is not on any more.
-        let moved = if rec.resume.is_some() || way == late::Way::InTheLedger {
+        // past it. Nor for one that its source is not on any more, or was told of.
+        let is_done = row.source_is_done || way == late::Way::InTheLedger;
+        let moved = if rec.resume.is_some() || is_done {
             Ok(())
         } else {
             adapter.commit_progress(&rec.progress_end).await
@@ -6866,11 +6868,9 @@ impl Engine {
                             // after a restart. Keep going so the batches
                             // after it still commit.
                             tracing::error!(batch_id, error = %e, "commit failed after verify");
-                            self.unsettled.push(Unsettled::commit_failed(
-                                &batch_id,
-                                source_type,
-                                window.source(),
-                            ));
+                            let source = window.source();
+                            let left = Unsettled::commit_failed(&batch_id, source_type, source);
+                            self.unsettled.push(left.with_its_source_done(false));
                             first_err.get_or_insert(e);
                         }
                     }
@@ -7972,6 +7972,12 @@ impl Engine {
         // decision could not be recorded holds it back too, though nothing
         // rewinds for it (#639).
         self.commit_waits.clear();
+        let of: Vec<&BatchRecord> = verified.iter().map(|(rec, _)| rec).collect();
+        let spools = rows_of_spools(&*self.store, &of).await;
+        if let Err(e) = &spools {
+            tracing::warn!(error = %e, "recovery could not read from the ledger which batches of its syslog spools were made later than the VERIFIED ones: {e}. Those stay VERIFIED until the engine has read past them; nothing to do");
+        }
+        let spools = spools.unwrap_or_default();
         for (rec, recheck) in verified {
             let commit_span = spans::recovery_commit(&recovery_span, &rec, recheck.as_str());
             // Its object was just checked. An earlier attempt at the range
@@ -7980,11 +7986,10 @@ impl Engine {
                 .archived(&rec.progress_start, &rec.progress_end);
             // A range below what is committed of its file moves no position, so
             // it has nothing to wait for.
-            if rec.resume.is_none()
+            let is_held = rec.resume.is_none()
                 && rewinds.holds_back(&rec.progress_start)
-                && !self.source_replaced(&rec)
-            {
-                spans::decide(&commit_span, "held_back");
+                && !self.source_replaced(&rec);
+            if is_held {
                 tracing::warn!(
                     batch_id = %rec.batch_id,
                     "recovery: not committing a VERIFIED range above a range of the same source that is \
@@ -7992,6 +7997,13 @@ impl Engine {
                      release wrote it, or its object could not be read back); it stays VERIFIED, and is \
                      committed once what is below it is committed; nothing to do"
                 );
+            }
+            let place = match is_held {
+                true => Place::Waits,
+                false => self.place_of_spool(&rec, &spools).await,
+            };
+            if place == Place::Waits {
+                spans::decide(&commit_span, "held_back");
                 summary.still_pending += 1;
                 let at_hold = self
                     .adapters
@@ -8021,7 +8033,8 @@ impl Engine {
                 continue;
             }
             let committed_before = summary.committed;
-            self.commit_recovered(&rec, recheck, &mut summary).await?;
+            self.commit_recovered(&rec, recheck, place, &mut summary)
+                .await?;
             if summary.committed > committed_before {
                 spans::decide(&commit_span, "committed");
             } else {
@@ -8751,16 +8764,26 @@ impl Engine {
     /// a spool held before it was written over: a pass would read on from there,
     /// and what is between the range and that position would be in no object.
     /// So the source is read again from the start of the range, unless the
-    /// position would stay for a commit too ([`stays_at`]). A partition of a topic
-    /// is not written over.
+    /// position would stay for a commit too ([`stays_at`], and for a spool
+    /// [`is_older_than_committed`]): it would be at each start until the object can be
+    /// read. A partition of a topic is not written over.
     async fn set_back_for_unread(&mut self, rec: &BatchRecord) {
         if rec.resume.is_some() || !owed::is_judged(&rec.source_type) {
             return;
         }
         let adapter = self.adapters.get(&rec.source_type);
         let through = adapter.and_then(|adapter| committed_beyond(&**adapter, rec));
+        if through.is_none() {
+            return;
+        }
         // Without an answer it is set back: a duplicate at most.
-        if through.is_none() || matches!(stays_at(&*self.store, rec, through).await, Ok(true)) {
+        let stays = match &rec.progress_end {
+            ProgressMarker::SyslogSpool { path, .. } => {
+                is_older_or_said(&*self.store, rec, path).await == Some(true)
+            }
+            _ => matches!(stays_at(&*self.store, rec, through).await, Ok(true)),
+        };
+        if stays {
             return;
         }
         let Some(adapter) = self.adapters.get_mut(&rec.source_type) else {
@@ -8786,12 +8809,89 @@ impl Engine {
         );
     }
 
+    /// Where the source goes when `rec`, a batch that a start found VERIFIED, is
+    /// committed, if it is of a spool. No marker tells what a spool holds from what it
+    /// held before it was written over with the same first page. The order in which the
+    /// rows were made does.
+    ///
+    /// The position goes on only over a batch that begins at or below it and is newer
+    /// than the committed one it is from. Any other batch above it waits. If it is of
+    /// what the spool holds, it is read again as it was cut and names the object it has.
+    /// So does one that the spool was written over after: a later batch, one of `rows`,
+    /// begins below its end ([`is_begun_again`]).
+    async fn place_of_spool(&mut self, rec: &BatchRecord, rows: &RowsOfSpools) -> Place {
+        let (
+            ProgressMarker::SyslogSpool {
+                path, start_byte, ..
+            },
+            ProgressMarker::SyslogSpool { end_byte, .. },
+            None,
+        ) = (&rec.progress_start, &rec.progress_end, &rec.resume)
+        else {
+            return Place::OfRange;
+        };
+        let adapter = self.adapters.get_mut(&rec.source_type);
+        let spools = adapter.and_then(|a| a.as_any_mut().downcast_mut::<SyslogSpoolSource>());
+        let Some(spools) = spools else {
+            return Place::OfRange;
+        };
+        // Of a spool that was replaced or cut: the position does not go to the end of
+        // the range. Not left to the commit to find out: a spool that is shorter now can
+        // have grown past that by then. One that is gone can be back at the next start,
+        // for example with its disk, and is judged as one that cannot be opened.
+        let now = SyslogSpoolSource::now_at(&rec.progress_end);
+        let at = spools.committed_byte(&rec.progress_end);
+        let is_older = is_older_or_said(&*self.store, rec, path).await;
+        if now == SpoolNow::Other {
+            // The position is of what the spool held too, unless it is from a later
+            // batch.
+            return match is_older {
+                Some(true) => Place::Stays,
+                _ => Place::FromTheStart,
+            };
+        }
+        if *end_byte <= at {
+            // The position is of the later of the two. If that is not known, it goes
+            // back, which can archive lines twice.
+            return match is_older {
+                Some(true) => Place::Stays,
+                _ => Place::OfRange,
+            };
+        }
+        let why = match is_older {
+            Some(false) if *start_byte <= at => {
+                if !is_begun_again(rec, rows.get(path)) {
+                    return Place::OfRange;
+                }
+                "a later batch begins below its end, or the ledger does not show that none does"
+            }
+            Some(false) => "no batch shows that what is between is archived",
+            // The spool cannot be opened. This batch does not set the next position.
+            Some(true) if now != SpoolNow::Same => return Place::Stays,
+            Some(true) => "the batch was made before the last one committed",
+            None => {
+                "the ledger does not show whether the batch was made after the last one committed"
+            }
+        };
+        tracing::warn!(
+            batch_id = %rec.batch_id,
+            path = %path,
+            position = at,
+            "recovery: not committing a VERIFIED batch of syslog spool {path}, bytes {start_byte} to \
+             {end_byte}, yet: the engine goes on from byte {at}, and {why}. The batch can be of what \
+             the spool held before it was written over. So the engine reads on from byte {at}, and \
+             commits the batch once it is past it; nothing to do"
+        );
+        Place::Waits
+    }
+
     /// Commit the source progress of a VERIFIED batch that was just re-checked
     /// against storage, and record it.
     async fn commit_recovered(
         &mut self,
         rec: &BatchRecord,
         recheck: Recheck,
+        place: Place,
         summary: &mut RecoverySummary,
     ) -> Result<(), VtopError> {
         // The same check as `settle_one`'s: a crash between a rebuild's
@@ -8804,6 +8904,7 @@ impl Engine {
         // range: its position can be of what a spool held before it was written
         // over. A pass would read on from there and commit past what is between
         // the two, before it settles the row, and nothing would read that again.
+        // For a spool the order of the rows decides that (`place_of_spool`).
         let adapter = self.adapters.get(&rec.source_type);
         let through = adapter.and_then(|adapter| committed_beyond(&**adapter, rec));
         let looked = async {
@@ -8815,7 +8916,7 @@ impl Engine {
         if let Err(e) = &looked {
             tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not check whether a VERIFIED range is already committed; it stays VERIFIED and is settled by a later pass");
         }
-        let stays = matches!(looked, Ok((_, true)));
+        let mut stays = place != Place::OfRange || matches!(looked, Ok((_, true)));
         let adapter = self.adapters.get(&rec.source_type);
         if adapter.is_some_and(|adapter| {
             self.commits_have_waited(adapter.as_ref(), self.commit_waits_in_recovery)
@@ -8844,6 +8945,13 @@ impl Engine {
                 None if !stays => adapter.commit_progress(&range).await,
                 _ => Ok(()),
             };
+            // Also if it was cut or replaced since it was looked at.
+            let is_spool = rec.source_type == SourceType::SyslogSpool && rec.resume.is_none();
+            let is_other = || SyslogSpoolSource::now_at(&rec.progress_end) == SpoolNow::Other;
+            if place == Place::FromTheStart || (is_spool && !stays && is_other()) {
+                read_from_the_start(adapter.as_mut(), &rec.progress_end);
+                stays = true;
+            }
             if moved.is_ok() {
                 self.failed_ranges
                     .committed_row(&**adapter, &rec.progress_end);
@@ -8853,8 +8961,8 @@ impl Engine {
             match (moved, &looked) {
                 (Ok(()), Err(_)) => {
                     summary.still_pending += 1;
-                    self.unsettled
-                        .push(Unsettled::recovered_commit_failed(rec, recheck));
+                    let left = Unsettled::recovered_commit_failed(rec, recheck);
+                    self.unsettled.push(left.with_its_source_done(stays));
                 }
                 (Ok(()), Ok((Some(copy), _))) => {
                     failpoints::hit(failpoints::AFTER_SOURCE_COMMIT_BEFORE_LEDGER);
@@ -8864,8 +8972,8 @@ impl Engine {
                         Err(e) => {
                             tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not retire a VERIFIED range that is already committed; it stays as it is and is settled by a later pass");
                             summary.still_pending += 1;
-                            self.unsettled
-                                .push(Unsettled::recovered_commit_failed(rec, recheck));
+                            let left = Unsettled::recovered_commit_failed(rec, recheck);
+                            self.unsettled.push(left.with_its_source_done(stays));
                         }
                     }
                 }
@@ -8968,6 +9076,7 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let rewritten = rewritten_spools(self.store.as_ref(), &spool_cursors).await?;
         // Where the ledger's two orders of its rows name different ends
         // (#714), for one word about all of them.
         let mut disagreements: Vec<Disagreement> = Vec::new();
@@ -9068,6 +9177,20 @@ impl Engine {
                     );
                     let born = c.observed_born.as_deref().and_then(recorded_ctime);
                     ss.seed_birth(&c.path, born);
+                }
+                for back in rewritten {
+                    let (path, committed, to) = (back.path, back.committed, back.to);
+                    tracing::info!(
+                        event = "spool_read_from_a_lower_byte",
+                        path = %path,
+                        committed,
+                        to,
+                        "syslog spool {path} is archived up to byte {committed}, and a batch of it \
+                         that is not committed and may be a later one begins at byte {to}: the spool \
+                         was written over in between, or read again. The engine goes on from byte \
+                         {to}, so that it skips no line; some can be archived twice"
+                    );
+                    ss.go_back(&path, to);
                 }
             }
         }
@@ -10097,9 +10220,21 @@ struct Unsettled {
     /// class the ledger holds for the row, and by this only for a row with
     /// none (#664).
     recheck: Option<Recheck>,
+    /// Its source was committed, or is to stay where it is: what is left is the write
+    /// to the ledger ([`Self::with_its_source_done`]).
+    source_is_done: bool,
 }
 
 impl Unsettled {
+    /// The ledger refused the row, after its source was committed, or `stays` where it
+    /// is. A spool is not committed a second time: it can have been written over since,
+    /// with the same first page, and have grown past the end of the range. Its position
+    /// would go there, and what is below it was not read. A file is told by its bytes.
+    fn with_its_source_done(mut self, stays: bool) -> Self {
+        self.source_is_done = stays || self.source_type == SourceType::SyslogSpool;
+        self
+    }
+
     fn held_back(rec: &BatchRecord, committed_at_hold: Option<i128>, recheck: Recheck) -> Self {
         Self {
             batch_id: rec.batch_id.clone(),
@@ -10109,6 +10244,7 @@ impl Unsettled {
             committed_at_hold,
             count_verified: true,
             recheck: Some(recheck),
+            source_is_done: false,
         }
     }
 
@@ -10122,6 +10258,7 @@ impl Unsettled {
             committed_at_hold: None,
             count_verified: true,
             recheck: Some(recheck),
+            source_is_done: false,
         }
     }
 
@@ -10142,6 +10279,7 @@ impl Unsettled {
             committed_at_hold,
             count_verified: false,
             recheck: None,
+            source_is_done: false,
         }
     }
 
@@ -10155,6 +10293,7 @@ impl Unsettled {
             committed_at_hold: None,
             count_verified: false,
             recheck: None,
+            source_is_done: false,
         }
     }
 }
@@ -10663,10 +10802,7 @@ async fn set_back_to(
 /// ledger cannot tell which is older, or the newest row of the file is not among
 /// the last 10,000 of its path, the source is set back.
 ///
-/// A spool is always set back. Its marker does not hold the last bytes of its
-/// range, as a file's does, so a spool that was written over with the same first
-/// page is not told apart from what it was (`committed_through`), and what is
-/// between the two rows can be in no object.
+/// Not asked of a spool, see [`Engine::place_of_spool`].
 async fn stays_at(
     store: &dyn StateStore,
     rec: &BatchRecord,
@@ -10702,6 +10838,279 @@ async fn stays_at(
         below = last.map(|row| (row.created_at.clone(), row.batch_id.clone()));
     }
     Ok(false)
+}
+
+/// What the commit of a batch that a start found VERIFIED does to the position of its
+/// spool ([`Engine::place_of_spool`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// It goes to the end of the range, on or back.
+    OfRange,
+    /// It stays where it is.
+    Stays,
+    /// It goes to byte 0: the spool holds something else by now.
+    FromTheStart,
+    /// It stays, and the batch is not committed before the source is past it.
+    Waits,
+}
+
+/// A start found that the spool of `marker` does not hold that range any more. What it
+/// holds is read from byte 0. The lines of it that are archived already are archived
+/// again; from the position on, those before it would be in no object.
+fn read_from_the_start(adapter: &mut dyn SourceAdapter, marker: &ProgressMarker) {
+    let spools = adapter.as_any_mut().downcast_mut::<SyslogSpoolSource>();
+    let (Some(spools), ProgressMarker::SyslogSpool { path, end_byte, .. }) = (spools, marker)
+    else {
+        return;
+    };
+    tracing::info!(
+        event = "spool_read_from_its_start",
+        path = %path,
+        "syslog spool {path} does not hold an archived batch any more that ends at byte \
+         {end_byte}: it was cut, written over or replaced. The engine reads it from its start"
+    );
+    spools.go_back(path, 0);
+}
+
+/// Whether `row`, of the spool at `path`, was made before the batch that the position
+/// of that spool is from. `None` if the ledger does not show it, and no if nothing of
+/// the path is committed.
+///
+/// A committed batch that says it was read below the position ([`BatchRecord::resume`])
+/// set none, however new it is.
+async fn is_older_than_committed(
+    store: &dyn StateStore,
+    row: &BatchRecord,
+    path: &str,
+) -> Result<Option<bool>, VtopError> {
+    let mut below: Option<(String, String)> = None;
+    for _ in 0..100 {
+        let from = below.as_ref().map(|(at, id)| (at.as_str(), id.as_str()));
+        // The newest one says it, but for a spool with ranges read again below it.
+        let page = if below.is_none() { 1 } else { 100 };
+        let rows = store
+            .committed_batches_of_path(SourceType::SyslogSpool, path, from, page)
+            .await?;
+        if let Some(newest) = rows.iter().find(|committed| committed.resume.is_none()) {
+            let (row, newest) = (&row.batch_id, &newest.batch_id);
+            if store.was_made_before(row, newest).await? {
+                return Ok(Some(true));
+            }
+            let is_newer = store.was_made_before(newest, row).await?;
+            return Ok(is_newer.then_some(false));
+        }
+        if rows.is_empty() && below.is_none() {
+            return Ok(Some(false));
+        }
+        if rows.len() < page as usize {
+            break;
+        }
+        let last = rows.last();
+        below = last.map(|row| (row.created_at.clone(), row.batch_id.clone()));
+    }
+    Ok(None)
+}
+
+/// [`is_older_than_committed`], and `None` as well if the ledger does not answer. The
+/// log says that.
+async fn is_older_or_said(store: &dyn StateStore, row: &BatchRecord, path: &str) -> Option<bool> {
+    match is_older_than_committed(store, row, path).await {
+        Ok(is_older) => is_older,
+        Err(e) => {
+            tracing::warn!(
+                batch_id = %row.batch_id,
+                path,
+                error = %e,
+                "the ledger did not say whether batch {} of syslog spool {path} was made before the \
+                 last one committed: {e}. It is taken for a later one, so that no line is skipped; \
+                 some can be archived twice",
+                row.batch_id
+            );
+            None
+        }
+    }
+}
+
+/// A row of a spool, for [`is_begun_again`].
+#[derive(Debug)]
+struct RowOfSpool {
+    batch_id: String,
+    created_at: String,
+    unit: String,
+    start: i128,
+    end: i128,
+    /// Rows with one number were made in their order in the list. Of two with other
+    /// numbers the ledger does not show which was made first.
+    run: usize,
+}
+
+/// By path, the oldest first.
+type RowsOfSpools = HashMap<String, Vec<RowOfSpool>>;
+
+/// Of the spools of `verified`, VERIFIED batches that a start may commit, the rows that
+/// are not committed, whichever engine they are of, and those that were closed since the
+/// oldest of `verified` was made. A row that was closed because another one holds its
+/// bytes still shows that the spool was read from there. Not the rows of ranges that were
+/// read below the position on purpose ([`BatchRecord::resume`]).
+async fn rows_of_spools(
+    store: &dyn StateStore,
+    verified: &[&BatchRecord],
+) -> Result<RowsOfSpools, VtopError> {
+    // When the oldest and the newest of `verified` were made.
+    let mut spans: HashMap<&str, (&str, &str)> = HashMap::new();
+    for rec in verified.iter().filter(|rec| rec.resume.is_none()) {
+        if let ProgressMarker::SyslogSpool { path, .. } = &rec.progress_end {
+            let at = rec.created_at.as_str();
+            let span = spans.entry(path).or_insert((at, at));
+            *span = (span.0.min(at), span.1.max(at));
+        }
+    }
+    let mut found = RowsOfSpools::new();
+    if spans.is_empty() {
+        return Ok(found);
+    }
+    let mut keep = |row: BatchRecord| {
+        let ProgressMarker::SyslogSpool { path, .. } = &row.progress_end else {
+            return;
+        };
+        if spans.contains_key(path.as_str()) && row.resume.is_none() {
+            found.entry(path.clone()).or_default().push(RowOfSpool {
+                unit: unit_key(&row.progress_end),
+                start: start_position(&row.progress_start),
+                end: end_position(&row.progress_end),
+                batch_id: row.batch_id,
+                created_at: row.created_at,
+                run: 0,
+            });
+        }
+    };
+    let open = store.list_incomplete_batches_of(SourceType::SyslogSpool);
+    open.await?.into_iter().for_each(&mut keep);
+    for (path, (oldest, _)) in &spans {
+        const PAGE: u32 = 100;
+        let mut below: Option<(String, String)> = None;
+        loop {
+            let from = below.as_ref().map(|(at, id)| (at.as_str(), id.as_str()));
+            let rows = store
+                .superseded_batches_of_path(SourceType::SyslogSpool, path, from, PAGE)
+                .await?;
+            let last = rows.last().filter(|_| rows.len() == PAGE as usize);
+            let last = last.filter(|row| row.created_at.as_str() >= *oldest);
+            below = last.map(|row| (row.created_at.clone(), row.batch_id.clone()));
+            rows.into_iter()
+                .filter(|row| row.created_at.as_str() >= *oldest)
+                .for_each(&mut keep);
+            if below.is_none() {
+                break;
+            }
+        }
+    }
+    for (path, rows) in &mut found {
+        rows.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+        // What is newer than every one of `verified` is later, whatever its number.
+        let (_, newest) = spans[path.as_str()];
+        let to = rows.partition_point(|row| row.created_at.as_str() <= newest);
+        let ids: Vec<String> = rows[..to].iter().map(|row| row.batch_id.clone()).collect();
+        let written = store.written_order(&ids).await?;
+        // As [`StateStore::was_made_before`] has it, of each and the one before it.
+        let is_before = |older: &RowOfSpool, newer: &RowOfSpool| {
+            older.created_at < newer.created_at
+                && written.as_ref().is_none_or(|written| {
+                    let of = (written.get(&older.batch_id), written.get(&newer.batch_id));
+                    matches!(of, (Some(older), Some(newer)) if older < newer)
+                })
+        };
+        for at in 1..to {
+            let is_in_order = is_before(&rows[at - 1], &rows[at]);
+            rows[at].run = rows[at - 1].run + usize::from(!is_in_order);
+        }
+    }
+    Ok(found)
+}
+
+/// Whether one of `rows`, those of the spool of `rec`, begins below the end of `rec` and is
+/// not known to have been made before it. An engine reads on from the end of a batch, so
+/// the spool was written over between the two, or `rec` was read once more. What is
+/// between the ends of the two would be passed over, and may be in no batch. In what state
+/// the other row is does not matter: a VERIFIED one can fail to set the position back, and
+/// one that is closed says no less of the spool.
+///
+/// Not one that begins where `rec` does and ends no lower: it has all of that, and is
+/// archived on its own ([`Engine::owe_what_is_passed`]) if it is not closed. A try at a
+/// range that a VERIFIED batch holds is one.
+fn is_begun_again(rec: &BatchRecord, rows: Option<&Vec<RowOfSpool>>) -> bool {
+    let own = rows.and_then(|rows| {
+        let at = rows.iter().position(|row| row.batch_id == rec.batch_id)?;
+        Some((rows, at))
+    });
+    // The ledger did not say.
+    let Some((rows, own_at)) = own else {
+        return true;
+    };
+    let own = &rows[own_at];
+    rows.iter().enumerate().any(|(at, row)| {
+        let is_older = at < own_at && row.run == own.run;
+        let has_all = row.start == own.start && row.end >= own.end;
+        at != own_at && !is_older && !has_all && row.start < own.end && row.unit == own.unit
+    })
+}
+
+/// A spool that a start reads from below its position ([`rewritten_spools`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SetBack {
+    path: String,
+    /// Up to where it is committed.
+    committed: u64,
+    /// Where the engine goes on.
+    to: u64,
+}
+
+/// The spools that were written over after their position was committed, as far as the
+/// ledger shows it. Each is read from the first batch of what it holds now.
+///
+/// The engine reads on from a position and not below it. So a row that begins below it,
+/// and was made after the row it is from, is of other content. The marker of a spool has
+/// the first page only and no digest, so nothing else tells the two apart when the first
+/// pages are the same and the spool has grown past the position since: what is between
+/// the end of that batch and the position was in no object.
+///
+/// A row that was read below the position on purpose says so ([`BatchRecord::resume`]).
+/// One that is known to be older is of what is committed. Where the ledger cannot tell
+/// which is older the spool is read again, which can archive lines twice and loses none.
+async fn rewritten_spools(
+    store: &dyn StateStore,
+    positions: &[vtop_state::CommittedCursor],
+) -> Result<Vec<SetBack>, VtopError> {
+    let positions: HashMap<&str, _> = positions.iter().map(|at| (&*at.path, at)).collect();
+    let mut found: BTreeMap<String, SetBack> = BTreeMap::new();
+    let rows = store.list_incomplete_batches_of(SourceType::SyslogSpool);
+    for row in rows.await? {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode: Some(inode),
+            start_byte,
+            ..
+        } = &row.progress_start
+        else {
+            continue;
+        };
+        let Some(position) = positions.get(path.as_str()) else {
+            continue;
+        };
+        let (start, committed) = (*start_byte, position.end_byte);
+        if position.inode != Some(*inode) || start >= committed || row.resume.is_some() {
+            continue;
+        }
+        if is_older_or_said(store, &row, path).await != Some(true) {
+            let back = found.entry(path.clone()).or_insert_with(|| SetBack {
+                path: path.clone(),
+                committed,
+                to: start,
+            });
+            back.to = start.min(back.to);
+        }
+    }
+    Ok(found.into_values().collect())
 }
 
 /// The files, by path and inode, with an open row that begins below every byte
@@ -11269,6 +11678,8 @@ mod tests {
     mod source_matrix;
 
     mod kept_position;
+
+    mod rewritten_spool;
 
     /// #559: a buffered window spans several reads; its event-time range is
     /// the earliest and latest of theirs, not the first read's start and the
@@ -16921,6 +17332,9 @@ mod tests {
         only_part: std::sync::atomic::AtomicBool,
         /// It says of all the rows it finds that they are a part.
         as_part: std::sync::atomic::AtomicBool,
+        /// It orders two rows by their times alone, as PostgreSQL does: for a row
+        /// that a test wrote last and dated back.
+        by_time: std::sync::atomic::AtomicBool,
         /// It hands over the rows from before the failure as well, which the real
         /// one leaves out.
         of_any_time: std::sync::atomic::AtomicBool,
@@ -16971,6 +17385,7 @@ mod tests {
                 only_no: Default::default(),
                 only_part: Default::default(),
                 as_part: Default::default(),
+                by_time: Default::default(),
                 of_any_time: Default::default(),
                 rows_over: Default::default(),
                 after_newest: Default::default(),
@@ -17063,7 +17478,22 @@ mod tests {
         }
         async fn was_made_before(&self, older: &str, newer: &str) -> Result<bool, VtopError> {
             self.refuse(LedgerWrite::Order)?;
+            if self.by_time.load(std::sync::atomic::Ordering::Relaxed) {
+                let rows = (self.get_batch(older).await?, self.get_batch(newer).await?);
+                let rows = rows.0.zip(rows.1);
+                return Ok(rows.is_some_and(|(older, newer)| older.created_at < newer.created_at));
+            }
             self.inner.was_made_before(older, newer).await
+        }
+        async fn written_order(
+            &self,
+            batch_ids: &[String],
+        ) -> Result<Option<HashMap<String, i64>>, VtopError> {
+            self.refuse(LedgerWrite::Order)?;
+            if self.by_time.load(std::sync::atomic::Ordering::Relaxed) {
+                return Ok(None);
+            }
+            self.inner.written_order(batch_ids).await
         }
         async fn committed_batches_with_digest(
             &self,

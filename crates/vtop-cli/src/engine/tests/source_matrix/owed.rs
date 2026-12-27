@@ -2966,6 +2966,7 @@ async fn a_range_is_said_to_be_read_again_only_where_it_is() {
         let mut engine = rig.new_engine().await;
         let ledger = FaultyLedger::install(&mut engine, &[]).await;
         ledger.as_part.store(true, Relaxed);
+        ledger.by_time.store(true, Relaxed);
         rig.recover(engine).await;
         let alone = rig.engine().archived_since(&failed).await.unwrap();
         assert_eq!(alone, Archived::NotKnown, "{at}: the control");
