@@ -771,8 +771,10 @@ async fn the_first_batch_fails_again(committed: bool, under_way: bool) {
     let rows = rig.rows().await;
     let of = SourceType::SyslogSpool;
     let engine = rig.engine.as_ref().unwrap();
-    let begun = engine.store.begun_again_since_the_last_commit(of);
-    assert!(begun.await.unwrap().is_empty(), "{case}: {rows:#?}");
+    let mut since = engine.store.rows_since_the_last_commit(of).await.unwrap();
+    // With no commit it is every row.
+    since.retain(|_| committed);
+    assert!(since.is_empty(), "{case}: {rows:#?}");
     let is_first = |row: &&BatchRecord| start_position(&row.progress_start) == 0;
     let tried = rows.iter().filter(is_first).count();
     assert!(committed || tried > 1, "{case}: {rows:#?}");

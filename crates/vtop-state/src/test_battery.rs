@@ -100,7 +100,7 @@ pub async fn run_all(store: &dyn StateStore) {
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
     the_newest_object_uris_are_the_committed_ones_of_a_bucket(store).await;
-    the_rows_that_began_a_path_again_are_told(store).await;
+    the_rows_since_the_last_commit_of_a_path_are_told(store).await;
     // Last: it claims every claimable row on the shared store.
     a_superseded_row_is_terminal_and_never_recovery_work(store).await;
 }
@@ -1726,7 +1726,7 @@ async fn lists_incomplete_and_failed(store: &dyn StateStore) {
 /// oldest first, closed or not. Not a row as old as the last commit, not one of
 /// another source type, and every row of a path that has no commit. A row is of
 /// the path its marker names. Public for the trait's default.
-pub async fn the_rows_that_began_a_path_again_are_told(store: &dyn StateStore) {
+pub async fn the_rows_since_the_last_commit_of_a_path_are_told(store: &dyn StateStore) {
     use BatchState::{ReplayRequired, SourceCommitted, Superseded, Verified};
     let spool = SourceType::SyslogSpool;
     let path = "/since.log";
@@ -1777,14 +1777,20 @@ pub async fn the_rows_that_began_a_path_again_are_told(store: &dyn StateStore) {
             store.update_batch_state(id, state, &patch).await.unwrap();
         }
     }
-    let rows = store.begun_again_since_the_last_commit(spool).await;
+    let rows = store.rows_since_the_last_commit(spool).await;
     let rows = rows.unwrap();
     let ids: Vec<&str> = rows
         .iter()
         .map(|row| row.batch_id.as_str())
         .filter(|id| id.starts_with("since-"))
         .collect();
-    let want = ["since-failed", "since-closed", "since-verified"];
+    let want = [
+        "since-alone",
+        "since-failed",
+        "since-closed",
+        "since-verified",
+        "since-above",
+    ];
     assert_eq!(ids, want);
     let closed = rows.iter().find(|row| row.batch_id == "since-closed");
     assert_eq!(closed.map(|row| row.state), Some(Superseded));

@@ -941,26 +941,25 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                                AND b.tid = r.tid \
              WHERE r.rn = 1";
 
-/// [`StateStore::begun_again_since_the_last_commit`]. Two ranges and not `<>`,
+/// [`StateStore::rows_since_the_last_commit`]. Two ranges and not `<>`,
 /// which no index answers. The newest committed row of the path is one entry of
 /// `idx_batches_commit_newest`, asked for once by its time and once by its place in
 /// the order the rows were written.
-const BEGUN_AGAIN_SQL: &str = concat!(
+const SINCE_THE_LAST_COMMIT_SQL: &str = concat!(
     "SELECT ",
     batch_columns!(),
     " FROM batches b WHERE (b.state < ?1 OR b.state > ?1) AND +b.source_type = ?2 \
-      AND json_extract(b.progress_start_json, '$.start_byte') = 0 \
       AND json_extract(b.progress_end_json, '$.resume') IS NULL \
-      AND b.created_at > (SELECT c.created_at FROM batches c \
+      AND b.created_at > COALESCE((SELECT c.created_at FROM batches c \
         WHERE c.state = ?1 AND c.source_type = ?2 \
           AND COALESCE(json_extract(c.progress_end_json, '$.path'), c.source_name) \
             = COALESCE(json_extract(b.progress_end_json, '$.path'), b.source_name) \
-        ORDER BY c.created_at DESC, c.batch_id DESC LIMIT 1) \
-      AND b.rowid > (SELECT c.rowid FROM batches c \
+        ORDER BY c.created_at DESC, c.batch_id DESC LIMIT 1), '') \
+      AND b.rowid > COALESCE((SELECT c.rowid FROM batches c \
         WHERE c.state = ?1 AND c.source_type = ?2 \
           AND COALESCE(json_extract(c.progress_end_json, '$.path'), c.source_name) \
             = COALESCE(json_extract(b.progress_end_json, '$.path'), b.source_name) \
-        ORDER BY c.created_at DESC, c.batch_id DESC LIMIT 1)"
+        ORDER BY c.created_at DESC, c.batch_id DESC LIMIT 1), 0)"
 );
 
 /// See [`StateStore::newest_created_at`]. Text order is time order
@@ -1477,11 +1476,11 @@ impl StateStore for SqliteStateStore {
         rows.into_iter().map(row_to_record).collect()
     }
 
-    async fn begun_again_since_the_last_commit(
+    async fn rows_since_the_last_commit(
         &self,
         source_type: SourceType,
     ) -> Result<Vec<BatchRecord>, VtopError> {
-        let rows = sqlx::query(BEGUN_AGAIN_SQL)
+        let rows = sqlx::query(SINCE_THE_LAST_COMMIT_SQL)
             .bind(BatchState::SourceCommitted.as_str())
             .bind(source_type.as_str())
             .fetch_all(&self.pool)
@@ -2118,7 +2117,7 @@ mod tests {
     #[tokio::test]
     async fn the_last_commit_before_a_row_is_one_entry_of_its_index() {
         let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
-        let sql = format!("EXPLAIN QUERY PLAN {BEGUN_AGAIN_SQL}");
+        let sql = format!("EXPLAIN QUERY PLAN {SINCE_THE_LAST_COMMIT_SQL}");
         let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(BatchState::SourceCommitted.as_str())
             .bind("syslog_spool")

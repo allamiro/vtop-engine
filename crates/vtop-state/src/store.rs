@@ -135,15 +135,6 @@ pub(crate) fn canonical_created_at(s: &str) -> String {
         .unwrap_or_else(|_| s.to_owned())
 }
 
-/// Whether a batch that begins at `start` begins at byte 0 of its file.
-fn begins_its_file(start: &ProgressMarker) -> bool {
-    use ProgressMarker::{File, SyslogSpool};
-    matches!(
-        start,
-        File { start_byte: 0, .. } | SyslogSpool { start_byte: 0, .. }
-    )
-}
-
 /// The path a row's marker names; its source name for a marker without one.
 fn marker_path(row: &BatchRecord) -> &str {
     match &row.progress_end {
@@ -414,22 +405,18 @@ pub trait StateStore: Send + Sync {
     /// (`SOURCE_COMMITTED`, `SUPERSEDED`) — the recovery work-list.
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
 
-    /// The rows of `source_type` that begin at byte 0, are not committed, and were
-    /// created after the newest `SOURCE_COMMITTED` row of their path, the oldest
-    /// first, closed ones (`SUPERSEDED`) with them. The path is the one in the row's
-    /// marker, as in [`StateStore::committed_cursors`]. A path with no committed row
-    /// has none.
-    ///
-    /// Such a row says that the engine found the spool replaced or written over
-    /// after that commit, and began it again: a range is never handed back below
-    /// what is committed of the same content.
+    /// The rows of `source_type` that are not committed and were created after the
+    /// newest `SOURCE_COMMITTED` row of their path, the oldest first, closed ones
+    /// (`SUPERSEDED`) with them. The path is the one in the row's marker, as in
+    /// [`StateStore::committed_cursors`]. Of a path with no committed row it is
+    /// every row.
     ///
     /// SQLite also keeps the order in which the rows were written. A row that is
     /// newer by its time and older by that order is left out: a release before
     /// v0.12.7 wrote such rows after the clock was set back.
     ///
     /// The default filters [`StateStore::list_batches`].
-    async fn begun_again_since_the_last_commit(
+    async fn rows_since_the_last_commit(
         &self,
         source_type: SourceType,
     ) -> Result<Vec<BatchRecord>, VtopError> {
@@ -446,10 +433,9 @@ pub trait StateStore: Send + Sync {
         }
         rows.retain(|row| {
             row.state != BatchState::SourceCommitted
-                && begins_its_file(&row.progress_start)
                 && newest
                     .get(marker_path(row))
-                    .is_some_and(|at| row.created_at > *at)
+                    .is_none_or(|at| row.created_at > *at)
         });
         rows.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
         Ok(rows)
@@ -782,12 +768,12 @@ mod tests {
         }
     }
 
-    /// The default `begun_again_since_the_last_commit` answers as the SQL stores
+    /// The default `rows_since_the_last_commit` answers as the SQL stores
     /// do.
     #[tokio::test]
-    async fn the_default_begun_again_since_the_last_commit_answers_like_the_sql_stores() {
+    async fn the_default_rows_since_the_last_commit_answers_like_the_sql_stores() {
         let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
-        crate::test_battery::the_rows_that_began_a_path_again_are_told(&store).await;
+        crate::test_battery::the_rows_since_the_last_commit_of_a_path_are_told(&store).await;
     }
 
     /// The default `committed_batches_with_digest` (#986), the answer of any

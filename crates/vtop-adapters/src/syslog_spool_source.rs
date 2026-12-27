@@ -566,17 +566,6 @@ impl SyslogSpoolSource {
         }
     }
 
-    /// The next commit moves the cursor of the spool at `path`, also to below what
-    /// this process has committed of it. For a start, which commits the oldest
-    /// range first: a later one can be of what the spool holds since it was written
-    /// over with the same first page, and no marker tells the two apart. Nothing
-    /// was read yet, so all it can cost is a range that is archived twice.
-    pub fn forget_confirmed(&mut self, path: &str) {
-        if let Some(cursor) = self.cursors.get_mut(path) {
-            cursor.confirmed_for = None;
-        }
-    }
-
     /// A read failed after finding the spool replaced or truncated: restart the
     /// cursor on the new content as a successful read would
     /// (`FileSource::apply_failed_read`).
@@ -1513,7 +1502,9 @@ impl SourceAdapter for SyslogSpoolSource {
                 found.is_some()
             });
         let floor = if is_of_another { 0 } else { c.committed_byte };
-        let replay_byte = (*start_byte).max(floor);
+        // Never above where the spool is read on: what is between the two is not
+        // archived, and this range is read on the way.
+        let replay_byte = (*start_byte).max(floor).min(c.read_byte);
         if replay_byte > metadata.len() {
             return Err(VtopError::Source(format!(
                 "cannot replay syslog spool {path} at byte {replay_byte}: file length is {} (truncated)",

@@ -491,21 +491,23 @@ What follows from that, in the engine:
   has the inode and the offset only. File markers also record, since #620,
   the fingerprint of the page that ends at their `end_byte`, so the seed
   catches a rewrite that kept the first page as well (below).
-- **A spool that was begun again is seeded at byte 0.** A spool marker has no
-  fingerprint of its last page, so a spool that was written over in place with
-  the same first page, and is as long as before again, is not told from the
-  old one by its seed. But a running engine that found it shorter began it
-  again at byte 0, and the ledger can show that: a batch that begins at byte 0,
-  is not committed, and was created after the newest committed one of the path
-  (`StateStore::begun_again_since_the_last_commit`). Nothing of the same
-  content is handed back below what is committed of it, so the committed row is
-  of the old content. The start then seeds the spool at byte 0 with the
-  identity that batch recorded, and what is `VERIFIED` of the new content moves
-  the position up again. A `VERIFIED` batch that is older than the new beginning
-  is recorded as committed and moves nothing. If the batch at byte 0 is closed
-  (an earlier release closed it, by the position of the old content), its range
-  is held: nothing above it is committed or read before it. The first commit of
-  the new content ends all of this. What no batch in the ledger shows is in the
+- **A spool is read on only where the ledger shows that it goes on.** A spool
+  marker has no fingerprint of its last page, so a spool that was written over in
+  place with the same first page, and is as long as before again, is not told
+  from the old one by its seed. The rows that were made after its newest
+  committed one (`StateStore::rows_since_the_last_commit`) tell more, and the
+  start reads them in the order in which they were made (`spool_start.rs`):
+  - One that begins below the committed end says that the running engine found the
+    spool begun again: nothing of the same content is handed back below what is
+    committed of it. The spool is then seeded at byte 0.
+  - A `VERIFIED` one that begins right where the spool goes on is committed, and
+    moves the position to its end. One that begins above that waits, and what is
+    below it is read first.
+  - A row that is older than the newest committed one can be of the old content. If
+    it is `VERIFIED` it is recorded as committed, and never moves the position. If
+    it failed, its range is read on the way, or not at all.
+
+  Where the rows leave a doubt, a range is read twice. What no row shows is in the
   [known limitations](reference/limitations.md).
 - **The bytes below the read position are evidence too** (#620). Every file
   read fingerprints the page (at most 4 KiB) that ends where it stopped,

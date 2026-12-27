@@ -733,12 +733,12 @@ $fn$ LANGUAGE plpgsql;",
             admin.execute_raw("ANALYZE batches").await.unwrap();
         }
         let of = vtop_core::types::SourceType::SyslogSpool;
-        let rows = store.begun_again_since_the_last_commit(of).await.unwrap();
+        let rows = store.rows_since_the_last_commit(of).await.unwrap();
         let rows = rows.iter().filter(|row| row.source_name == "/long.spool");
         let made: Vec<&str> = rows.map(|row| row.created_at.as_str()).collect();
         let want: Vec<String> = (100_001..=100_020).map(|i| format!("{i:07}")).collect();
         assert_eq!(made, want);
-        let plan = admin.work_of_begun_again().await.unwrap();
+        let plan = admin.work_of_rows_since_the_last_commit().await.unwrap();
         let (mut looks, mut read) = (0, 0.0);
         let mut each = 1.0;
         for line in &plan {
