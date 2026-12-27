@@ -1,0 +1,24 @@
+name: a rotated file with a crowd of later batches (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/crowded-*
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  main:
+    name: a second engine during a start, on main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal && rustup default stable
+    - run: |
+        cp .github/scratch/second.py /tmp/ && git checkout -q bb8a65d27cb64b0cee8e7bf51d69eb218f3cf652 -- crates
+        python3 /tmp/second.py && cargo test -p vtop-cli --lib --no-default-features --locked a_batch_that_another_engine_commits -- --nocapture
