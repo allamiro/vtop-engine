@@ -1,0 +1,200 @@
+# Scratch only: how long the tests of the Kafka mutation legs take, and whether the shorter set catches as much.
+name: kafka mutation time try
+on:
+  push:
+    branches: [try/kafka-mutation-time]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        with:
+          tool: cargo-mutants
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - name: clippy
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy --locked -p vtop-adapters --features kafka --all-targets -- -D warnings
+          cargo clippy --locked -p vtop-core -p vtop-cli --all-targets -- -D warnings
+      - name: The metrics page
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p vtop-cli --test integration_metrics_endpoint
+      - name: The slowest test alone, with and without the plain words, and with its rule broken
+        run: python3 scripts/try/still-fails.py
+      - name: How many mutants the four legs share
+        if: ${{ !cancelled() }}
+        run: cargo mutants --list --package vtop-adapters --features kafka --file crates/vtop-adapters/src/kafka_source.rs | wc -l
+      - name: The slowest tests of a leg
+        if: ${{ !cancelled() }}
+        env:
+          RUSTC_BOOTSTRAP: "1"
+        run: |
+          cargo test --locked -p vtop-adapters --features kafka --lib -- --skip file_source:: --skip syslog_spool_source:: --test-threads 8 -Z unstable-options --report-time > /tmp/times.txt 2>&1 || true
+          grep 'test result' /tmp/times.txt
+          grep -E '^test .* <[0-9.]+s>' /tmp/times.txt | sed -E 's/^test (.*) \.\.\. .*<([0-9.]+)s>/\2 \1/' | sort -rn | head -25
+      - name: A sample of the mutants, as a leg runs them
+        if: ${{ !cancelled() }}
+        env:
+          TEST_ARGS: "--lib -- --skip file_source:: --skip syslog_spool_source:: --test-threads 8"
+        run: |
+          # shellcheck disable=SC2086
+          cargo mutants --package vtop-adapters --features kafka --file crates/vtop-adapters/src/kafka_source.rs \
+            --shard 7/24 --sharding round-robin --timeout 300 --no-shuffle --jobs 2 ${TEST_ARGS:+-- $TEST_ARGS} | tail -40 || true
+          python3 scripts/mutants-gate.py --report-only --outcomes mutants.out/outcomes.json
+          python3 scripts/try/mutant-times.py mutants.out/outcomes.json
+          # Two at once must neither run into the limit nor break a test: compared by name with the run of one at a time.
+          head -100 mutants.out/timeout.txt mutants.out/missed.txt mutants.out/caught.txt
+          cp -R mutants.out /tmp/short
+      - name: Those it missed, with every test
+        if: ${{ !cancelled() }}
+        run: |
+          python3 - <<'P' > /tmp/args
+          import re
+          for line in open("/tmp/short/missed.txt"):
+              print("--re\n^" + re.sub(r"([][\\.^$*+?{}|()])", r"\\\1", line.rstrip("\n")) + "$")
+          P
+          mapfile -t args < /tmp/args
+          echo "$(( ${#args[@]} / 2 )) missed"
+          test "${#args[@]}" -gt 0
+          cargo mutants --package vtop-adapters --features kafka --file crates/vtop-adapters/src/kafka_source.rs \
+            "${args[@]}" --timeout 300 --no-shuffle --jobs 2 | tail -40 || true
+          python3 scripts/mutants-gate.py --report-only --outcomes mutants.out/outcomes.json
+          python3 scripts/try/mutant-times.py mutants.out/outcomes.json
+
+  kafka-integration:
+    name: live broker, ${{ matrix.what }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - what: the code that is taken out ends the test when it is reached
+            patch: probe
+          - what: without that code
+            patch: removed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    services:
+      kafka:
+        image: apache/kafka:4.3.1
+        ports:
+          - 9092:9092
+        env:
+          KAFKA_NODE_ID: 1
+          KAFKA_PROCESS_ROLES: broker,controller
+          KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+          KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+          KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+          KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+          KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+          KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+          KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+          KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+        options: >-
+          --health-cmd "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"
+          --health-interval 10s
+          --health-timeout 10s
+          --health-retries 12
+          --health-start-period 20s
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Change the code
+        run: git apply --index scripts/try/${{ matrix.patch }}.patch
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Install librdkafka build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+      # Seed a topic with real records. The tests assert a NON-EMPTY read, so an
+      # empty topic would make them fail rather than pass vacuously.
+      - name: Seed the it_events topic
+        run: |
+          set -euo pipefail
+          cid=$(docker ps --filter "ancestor=apache/kafka:4.3.1" --format '{{.ID}}' | head -1)
+          docker exec "$cid" /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 \
+            --create --if-not-exists --topic it_events --partitions 1 --replication-factor 1
+          bash docker/seed-events.sh cef 40 \
+            | docker exec -i "$cid" /opt/kafka/bin/kafka-console-producer.sh \
+                --bootstrap-server localhost:9092 --topic it_events
+          docker exec "$cid" /opt/kafka/bin/kafka-get-offsets.sh \
+            --bootstrap-server localhost:9092 --topic it_events
+
+          # Warm up the group coordinator before the tests run. The adapter
+          # assigns Offset::Stored, which asks the broker for the consumer
+          # group's committed offsets; that needs the group coordinator and the
+          # __consumer_offsets topic, which a FRESH broker creates only lazily on
+          # the first group operation. Until it exists, consumers get
+          # "NotCoordinator" and every read fails. Consuming once under a
+          # throwaway group forces it into existence.
+          #
+          # This is why the job failed on its first run but passed locally: a
+          # long-lived local broker already had __consumer_offsets.
+          docker exec "$cid" /opt/kafka/bin/kafka-console-consumer.sh \
+            --bootstrap-server localhost:9092 --topic it_events \
+            --group ci-warmup --from-beginning --max-messages 1 --timeout-ms 30000
+          docker exec "$cid" /opt/kafka/bin/kafka-consumer-groups.sh \
+            --bootstrap-server localhost:9092 --list
+
+      - name: Format, clippy and the metrics page
+        if: ${{ !cancelled() && matrix.patch == 'removed' }}
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p vtop-adapters --features kafka --all-targets -- -D warnings
+          cargo clippy --locked -p vtop-core -p vtop-cli --all-targets -- -D warnings
+          cargo test --locked -p vtop-cli --test integration_metrics_endpoint
+
+      - name: Every test of the adapters
+        if: ${{ !cancelled() }}
+        run: |
+          cargo test --locked -p vtop-adapters --features kafka --lib > /tmp/all.txt 2>&1 || failed=1
+          grep -E '^test result|^test .* FAILED|TAKEN OUT' /tmp/all.txt
+          if [ -n "${failed:-}" ]; then tail -80 /tmp/all.txt; exit 1; fi
+
+      - name: Run live-broker integration tests
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --test integration_kafka_to_minio -- --ignored 2>&1 | tee /tmp/live.txt
+          if grep "TAKEN OUT" /tmp/live.txt; then exit 1; fi
+
+      # The Kafka column of the table that puts every source through the same
+      # faults (crates/vtop-cli/src/engine/tests/source_matrix.rs). The other
+      # sources' columns run with the workspace tests.
+      - name: The Kafka column of the every-source table
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_KAFKA: localhost:9092
+        run: |
+          set -o pipefail
+          cargo test -p vtop-cli --lib -- source_matrix --ignored --nocapture 2>&1 | tee /tmp/column.txt
+          if grep "TAKEN OUT" /tmp/column.txt; then exit 1; fi
+          # A filter that matches nothing passes too.
+          grep -q "^test result: ok. 1 passed" /tmp/column.txt

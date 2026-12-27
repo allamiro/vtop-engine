@@ -1,0 +1,750 @@
+diff --git a/crates/vtop-adapters/src/kafka_source.rs b/crates/vtop-adapters/src/kafka_source.rs
+index 30b48418a..71a5193b3 100644
+--- a/crates/vtop-adapters/src/kafka_source.rs
++++ b/crates/vtop-adapters/src/kafka_source.rs
+@@ -685,10 +685,6 @@ impl PartitionLiveness {
+         self.end_baseline.contains_key(key)
+     }
+ 
+-    fn baseline(&self, key: &(String, i32)) -> Option<i64> {
+-        self.end_baseline.get(key).copied()
+-    }
+-
+     /// The offset a due partition would read next: `next` when it is known,
+     /// otherwise the end-of-log baseline the start lookup established. With
+     /// neither, nothing is known and nothing is decided: the lookup is tried
+@@ -835,7 +831,6 @@ struct StallReport {
+     lag: u64,
+     idle_passes: u32,
+     idle_secs: u64,
+-    recovery: Recovery,
+ }
+ 
+ /// What a stall check did about one stalled partition, for its log line.
+@@ -843,12 +838,10 @@ struct StallReport {
+ enum StallOutcome {
+     Reassigned,
+     Rebuilt,
+-    RebuildDeferred,
+ }
+ 
+ impl StallOutcome {
+-    /// Logged once the outcome is known, so a deferred rebuild never reads
+-    /// as a recovery (review of #644).
++    /// Logged once the outcome is known (review of #644).
+     fn message(self) -> &'static str {
+         match self {
+             StallOutcome::Reassigned => {
+@@ -859,11 +852,6 @@ impl StallOutcome {
+                 "kafka consumer rebuilt after stall: a re-assign did not bring this partition \
+                  back and no record has arrived since, so a new consumer reads it (#623)"
+             }
+-            StallOutcome::RebuildDeferred => {
+-                "kafka partition still stalled; its consumer rebuild is deferred because where a \
+-                 partition assigned at the end of the log started could not be established, and \
+-                 is tried again at the next check (#623)"
+-            }
+         }
+     }
+ }
+@@ -1969,24 +1957,10 @@ pub struct KafkaSource {
+     /// engine appeared to stall for minutes at ~0% CPU. A topic's partition
+     /// count changes rarely, so cache it and re-check on the TTL.
+     partitions: PartitionCache,
+-    /// Partitions assigned at `Offset::Stored` under `latest` that have not
+-    /// delivered and hold no position of their own, with the wall-clock time
+-    /// (ms since the epoch) of the assign that first put them there. Any later
+-    /// assign of one must pin it where it started, found from this time, or
+-    /// `Offset::Stored` resolves at the beginning of the log, if the group has
+-    /// nothing: `latest` is not left to the client, which would take the NEW
+-    /// end and skip what arrived since (#675 follow-up, `pin_latest_starts`). Kept per partition, not as the
+-    /// last assign's time, because a partition whose pin is deferred misses
+-    /// the assigns in between.
+-    stored_since: HashMap<(String, i32), i64>,
+-    /// Partitions whose pin could not be established, and when it may be
+-    /// asked again: left out of the assignment until then, never assigned at
+-    /// `Offset::Stored`.
+-    pin_deferred: HashMap<(String, i32), Instant>,
+-    /// Partitions whose group answered with a committed offset while they
+-    /// waited at `Offset::Stored`: that resolves to the commit, so they need
+-    /// no pin and are not asked about again (review of #675). The broker's
+-    /// offset is never taken as a position here (#614).
++    /// Partitions under `latest` whose group has a committed offset. They are
++    /// assigned at `Offset::Stored`, which resolves to it, and are not asked
++    /// about again (review of #675). The broker's offset is never taken as a
++    /// position here (#614).
+     has_commit: HashSet<(String, i32)>,
+     /// Partitions left out of the assignment because their start could not be
+     /// established (review of #675): see `LeftOut`.
+@@ -2117,8 +2091,6 @@ impl KafkaSource {
+             assignments: 0,
+             stall_reassigns: 0,
+             partitions: PartitionCache::default(),
+-            stored_since: HashMap::new(),
+-            pin_deferred: HashMap::new(),
+             has_commit: HashSet::new(),
+             born_deferred: HashMap::new(),
+             starts: BTreeMap::new(),
+@@ -3289,8 +3261,6 @@ impl KafkaSource {
+         self.seen.retain(other);
+         self.unreadable.retain(other);
+         self.open_transactions.forget(other);
+-        self.stored_since.retain(|key, _| other(key));
+-        self.pin_deferred.retain(|key, _| other(key));
+         self.has_commit.retain(|key| other(key));
+         self.born_deferred.retain(|key, _| other(key));
+         self.starts.retain(|key, _| other(key));
+@@ -3336,17 +3306,8 @@ impl KafkaSource {
+         // A consumer that knew the old topic can hold its leader epochs,
+         // which are higher than a new topic's, and ignores the new leaders.
+         let stale = due.iter().any(|t| !self.switching[t].fresh_consumer);
+-        if stale && !self.rebuild_consumer_after_stall() {
+-            for topic in &due {
+-                self.defer_switch(
+-                    topic,
+-                    now,
+-                    "where another partition starts is not known yet",
+-                );
+-            }
+-            return;
+-        }
+         if stale {
++            self.rebuild_consumer();
+             for switch in self.switching.values_mut() {
+                 switch.fresh_consumer = true;
+             }
+@@ -3996,7 +3957,7 @@ impl KafkaSource {
+     /// watermark. A stalled partition is logged and its fetcher alone is
+     /// restarted (`reassign_stalled`); if that did not help and no record has
+     /// arrived since, the next stall at the same high watermark rebuilds the
+-    /// consumer (`rebuild_consumer_after_stall`), and after that the
++    /// consumer (`rebuild_consumer`), and after that the
+     /// partition is left alone until a record arrives. At most once per
+     /// interval.
+     /// Never fails the pass: a broker that does not answer leaves things as
+@@ -4128,8 +4089,6 @@ impl KafkaSource {
+                     self.stall_reassigns += 1;
+                     stalled.push(key.clone());
+                 }
+-                // Counted only once the rebuild happens: a deferred one must
+-                // not use up the partition's last recovery at this watermark.
+                 Recovery::RebuildConsumer => rebuild.push((key.clone(), high)),
+             }
+             reports.push(StallReport {
+@@ -4139,11 +4098,11 @@ impl KafkaSource {
+                 lag,
+                 idle_passes,
+                 idle_secs: idle_for.as_secs(),
+-                recovery,
+             });
+         }
+-        let rebuilt = !rebuild.is_empty() && self.rebuild_consumer_after_stall();
++        let rebuilt = !rebuild.is_empty();
+         if rebuilt {
++            self.rebuild_consumer();
+             for (key, high) in &rebuild {
+                 self.liveness.note_reassigned(key, *high);
+                 self.stall_reassigns += 1;
+@@ -4160,12 +4119,11 @@ impl KafkaSource {
+                 lag,
+                 idle_passes,
+                 idle_secs,
+-                recovery,
+             } = report;
+-            let outcome = match (rebuilt, recovery) {
+-                (true, _) => StallOutcome::Rebuilt,
+-                (false, Recovery::Reassign) => StallOutcome::Reassigned,
+-                (false, Recovery::RebuildConsumer) => StallOutcome::RebuildDeferred,
++            let outcome = if rebuilt {
++                StallOutcome::Rebuilt
++            } else {
++                StallOutcome::Reassigned
+             };
+             tracing::warn!(
+                 topic = %key.0,
+@@ -4185,13 +4143,9 @@ impl KafkaSource {
+ 
+     /// Restart the fetchers of `stalled` partitions ALONE (review of #644):
+     /// unassign them and assign them again at their own position. A whole
+-    /// re-assign would restart every fetcher, and resolve every partition
+-    /// still at `Offset::Stored` again - for `latest`, not where its first
+-    /// assign put it. Should the
+-    /// consumer refuse the incremental calls, the whole assignment is renewed
+-    /// on the next pass instead, once every partition waiting at the end of
+-    /// the log is pinned where it started (`pin_latest_starts`, #675); when
+-    /// that cannot be established the assignment is kept for the next check.
++    /// re-assign would restart every fetcher. Should the consumer refuse the
++    /// incremental calls, the whole assignment is renewed on the next pass
++    /// instead.
+     fn reassign_stalled(&mut self, stalled: &[(String, i32)]) {
+         let positions: Vec<((String, i32), Offset)> = stalled
+             .iter()
+@@ -4240,28 +4194,13 @@ impl KafkaSource {
+                     };
+                 }
+             }
+-            // A whole re-assign resolves every partition still at
+-            // `Offset::Stored` again, so those that started at the end of the
+-            // log are pinned first (#675). Without a pin they would be read
+-            // from the beginning of the log.
+             Err(e) => {
+-                let assigned = self.assigned.clone();
+-                if self.pin_latest_starts(&assigned).is_empty() {
+-                    tracing::warn!(
+-                        error = %e,
+-                        "kafka could not re-assign the stalled partitions alone; renewing the \
+-                         whole assignment instead (#623)"
+-                    );
+-                    self.assigned.clear();
+-                } else {
+-                    tracing::warn!(
+-                        error = %e,
+-                        "kafka could not re-assign the stalled partitions alone, and where a \
+-                         partition assigned at the end of the log started could not be \
+-                         established, so the assignment is kept; the next check rebuilds the \
+-                         consumer (#623, #675)"
+-                    );
+-                }
++                tracing::warn!(
++                    error = %e,
++                    "kafka could not re-assign the stalled partitions alone; renewing the \
++                     whole assignment instead (#623)"
++                );
++                self.assigned.clear();
+             }
+         }
+     }
+@@ -4269,23 +4208,10 @@ impl KafkaSource {
+     /// Drop the consumer and build a new one on the next pass, as a restart
+     /// would (#623): a re-assign of the stalled partition did not bring it
+     /// back, and no record has arrived since. Every position this process
+-    /// holds survives in its cursors. A partition still waiting on
+-    /// `Offset::Stored` under `latest`, with nothing committed, is first
+-    /// pinned where it started, so the new consumer does not resolve it
+-    /// elsewhere (review of #644). When that start cannot be
+-    /// established - the group or the broker does not answer - the rebuild
+-    /// waits for a later check and the consumer is kept: a failed lookup is
+-    /// not permission to discard the assignment. Returns whether it rebuilt.
+-    fn rebuild_consumer_after_stall(&mut self) -> bool {
+-        let assigned = self.assigned.clone();
+-        if !self.pin_latest_starts(&assigned).is_empty() {
+-            tracing::warn!(
+-                "kafka consumer rebuild deferred: where a partition assigned at the end of the \
+-                 log started could not be established, and a new consumer would read its log \
+-                 from the start; asked again at the next check (#623)"
+-            );
+-            return false;
+-        }
++    /// holds survives in its cursors, and a partition still at
++    /// `Offset::Stored` has an offset of the group to begin at, or begins as
++    /// `earliest` does.
++    fn rebuild_consumer(&mut self) {
+         self.consumer = None;
+         self.assigned.clear();
+         self.delivered.clear();
+@@ -4317,63 +4243,6 @@ impl KafkaSource {
+         at.map_or(Offset::Stored, Offset::Offset)
+     }
+ 
+-    /// Before anything assigns partitions again (a whole re-assign, a rebuilt
+-    /// consumer): pin each of `candidates` that is still waiting on
+-    /// `Offset::Stored` under `latest` - assigned there before, nothing
+-    /// delivered, no position of its own - where it started. Assigned at
+-    /// `Offset::Stored` again, it would not resolve there, but at the
+-    /// beginning of the log (review of #644; #675).
+-    ///
+-    /// Only `candidates` are pinned: a partition leaving the assignment (its
+-    /// topic deleted, say) needs no start, and asking the broker about it
+-    /// would only fail (#675 follow-up). Returns the partitions whose start
+-    /// could not be established; each is asked again no sooner than
+-    /// `STALL_CHECK_INTERVAL` later. The caller logs what it does about them.
+-    fn pin_latest_starts(&mut self, candidates: &[(String, i32)]) -> Vec<(String, i32)> {
+-        if !resets_to_latest(&self.cfg.auto_offset_reset) {
+-            return Vec::new();
+-        }
+-        let now = Instant::now();
+-        let waiting: Vec<(String, i32)> = candidates
+-            .iter()
+-            .filter(|key| {
+-                self.stored_since.contains_key(*key)
+-                    && !self.delivered.contains_key(*key)
+-                    && self.cursors.get(*key).is_none_or(|c| {
+-                        c.last_read_offset.is_none() && c.committed_offset.is_none()
+-                    })
+-            })
+-            .cloned()
+-            .collect();
+-        let (due, mut unpinned): (Vec<_>, Vec<_>) = waiting
+-            .into_iter()
+-            .partition(|key| self.pin_deferred.get(key).is_none_or(|at| now >= *at));
+-        if due.is_empty() {
+-            return unpinned;
+-        }
+-        let (pins, unresolved) = self.latest_starts(&due);
+-        for (key, start) in pins {
+-            tracing::info!(
+-                topic = %key.0,
+-                partition = key.1,
+-                offset = start,
+-                "kafka partition still waiting at the end of the log is pinned where it \
+-                 started before it is assigned again, so what arrived since is read, not \
+-                 skipped (#675)"
+-            );
+-            count_partition_event("pinned_before_renewal");
+-            self.pin_deferred.remove(&key);
+-            self.stored_since.remove(&key);
+-            self.cursors.entry(key).or_default().committed_offset = Some(start);
+-        }
+-        for key in unresolved {
+-            self.pin_deferred
+-                .insert(key.clone(), now + STALL_CHECK_INTERVAL);
+-            unpinned.push(key);
+-        }
+-        unpinned
+-    }
+-
+     /// Pin each partition in `unkept` - it delivered records this pass, none
+     /// of which were kept, starting at the given offset - there, unless it
+     /// already holds a position (a read head, a commit, a rewind or the
+@@ -4885,71 +4754,6 @@ impl KafkaSource {
+             .map_err(|e| e.to_string())
+     }
+ 
+-    /// Where each of `waiting` (assigned, `latest`, nothing delivered or held
+-    /// in its cursor) started, for pinning before it is assigned again (review
+-    /// of #644). An end-of-log baseline the stall check already established is
+-    /// used as it is; otherwise the group is asked, and for a partition with
+-    /// nothing committed, the broker for the first offset since the assign
+-    /// that put it at `Offset::Stored` (the end of the log when there is
+-    /// none). A partition with a commit needs no pin - `Offset::Stored`
+-    /// resolves to that commit - and stops counting as waiting, so it is not
+-    /// asked about again (#675 follow-up). Returns the pins, and the
+-    /// partitions whose start could not be established.
+-    fn latest_starts(
+-        &mut self,
+-        waiting: &[(String, i32)],
+-    ) -> (Vec<(PartitionKey, i64)>, Vec<PartitionKey>) {
+-        let mut pins = Vec::new();
+-        let mut unknown = Vec::new();
+-        for key in waiting {
+-            match self.liveness.baseline(key) {
+-                Some(start) => pins.push((key.clone(), start)),
+-                None => unknown.push(key.clone()),
+-            }
+-        }
+-        if unknown.is_empty() {
+-            return (pins, Vec::new());
+-        }
+-        let Some(answers) = self.group_committed_answers(&unknown) else {
+-            return (pins, unknown);
+-        };
+-        let mut uncommitted = Vec::new();
+-        let mut unresolved = Vec::new();
+-        for key in unknown {
+-            match answers.get(&key) {
+-                Some(Some(_committed)) => {
+-                    self.stored_since.remove(&key);
+-                    self.has_commit.insert(key);
+-                }
+-                Some(None) => uncommitted.push(key),
+-                None => unresolved.push(key),
+-            }
+-        }
+-        if uncommitted.is_empty() {
+-            return (pins, unresolved);
+-        }
+-        let Some(consumer) = self.consumer.as_ref() else {
+-            unresolved.extend(uncommitted);
+-            return (pins, unresolved);
+-        };
+-        let fallback = self.liveness.assigned_at_ms;
+-        let stored_since = &self.stored_since;
+-        let since = |key: &(String, i32)| {
+-            end_start_lookup_time(stored_since.get(key).copied().unwrap_or(fallback))
+-        };
+-        for (key, start) in end_of_log_starts_each(
+-            &uncommitted,
+-            |keys| list_offsets(consumer, keys, Offset::End),
+-            |keys| offsets_at_time(consumer, keys, since),
+-        ) {
+-            match start {
+-                Some(start) => pins.push((key, start)),
+-                None => unresolved.push(key),
+-            }
+-        }
+-        (pins, unresolved)
+-    }
+-
+     /// TEST SEAM (#623): how many stall recoveries this adapter has made, so
+     /// a live test can act in the gap right after one is decided.
+     #[doc(hidden)]
+@@ -5109,10 +4913,8 @@ impl KafkaSource {
+         // must not lose where its waiting partitions started.
+         let now = Instant::now();
+         let mut known: HashSet<String> = self
+-            .stored_since
+-            .keys()
+-            .chain(self.pin_deferred.keys())
+-            .chain(self.has_commit.iter())
++            .has_commit
++            .iter()
+             .chain(self.born_deferred.keys())
+             .chain(self.starts.keys())
+             .chain(self.group_stood.keys())
+@@ -5129,8 +4931,6 @@ impl KafkaSource {
+         self.gone_since
+             .retain(|_, since| now.saturating_duration_since(*since) < PARTITION_CACHE_TTL);
+         let keep = |topic: &str| live.contains(topic) || self.gone_since.contains_key(topic);
+-        self.stored_since.retain(|(topic, _), _| keep(topic));
+-        self.pin_deferred.retain(|(topic, _), _| keep(topic));
+         self.has_commit.retain(|(topic, _)| keep(topic));
+         self.said_not_kept.retain(|topic, _| keep(topic));
+         self.born_deferred.retain(|(topic, _), _| keep(topic));
+@@ -6098,48 +5898,12 @@ impl SourceAdapter for KafkaSource {
+             0
+         };
+ 
+-        // A whole re-assign assigns every partition still at `Offset::Stored`
+-        // again; under `latest`, one assigned there before that has not
+-        // delivered would resolve at the beginning of the log (#675
+-        // follow-up). Pin those first. A partition whose start cannot be
+-        // established is left out of the assignment, never assigned at
+-        // `Offset::Stored`, and asked again shortly; every other partition is
+-        // assigned and read. Once it is left out, the set without it matches
+-        // the assignment, so later passes keep their fetchers warm.
++        // A partition that nothing was read of yet: at the group's offset, by its
++        // number (`where_the_group_stood`).
+         if self.assigned != assignment_set {
+-            let unpinned = self.pin_latest_starts(&assignment_set);
+-            let now = Instant::now();
+-            for key in &unpinned {
+-                count_partition_event("start_deferred");
+-                let subject = format!("pin:{}:{}", key.0, key.1);
+-                if let Some(suppressed) = self.warnings.allow(&subject, now) {
+-                    tracing::warn!(
+-                        topic = %key.0,
+-                        partition = key.1,
+-                        suppressed,
+-                        retry_secs = STALL_CHECK_INTERVAL.as_secs(),
+-                        "kafka partition still waiting at the end of the log is left out of \
+-                         the assignment: where it started could not be established (the group \
+-                         coordinator or the partition's leader did not answer for it), and \
+-                         assigning it without that would read its log from the start. Asked again \
+-                         after retry_secs; nothing is skipped, and every other partition is \
+-                         read. Check the partition's leader and the group coordinator if this \
+-                         repeats (#675)"
+-                    );
+-                }
+-            }
+-            if !unpinned.is_empty() {
+-                desired.retain(|(topic, p, _)| !unpinned.contains(&(topic.clone(), *p)));
+-                assignment_set.retain(|key| !unpinned.contains(key));
+-            }
+             for (topic, p, off) in &mut desired {
+                 if matches!(off, Offset::Stored) {
+-                    let key = (topic.clone(), *p);
+-                    let cursor = self.cursors.get(&key);
+-                    *off = match cursor.and_then(|c| c.committed_offset) {
+-                        Some(pin) => Offset::Offset(pin),
+-                        None => self.where_the_group_stood(&key),
+-                    };
++                    *off = self.where_the_group_stood(&(topic.clone(), *p));
+                 }
+             }
+         }
+@@ -6256,18 +6020,6 @@ impl SourceAdapter for KafkaSource {
+                 VtopError::Source(format!("assign ({} topics): {e}", sources.len()))
+             })?;
+             self.liveness.on_assign(&assignment_set);
+-            // Under `latest`, where each partition assigned at
+-            // `Offset::Stored` started: any later assign must pin it there.
+-            if resets_to_latest(&self.cfg.auto_offset_reset) {
+-                for (topic, p, off) in &desired {
+-                    let key = (topic.clone(), *p);
+-                    if matches!(off, Offset::Stored) && !self.has_commit.contains(&key) {
+-                        self.stored_since
+-                            .entry(key)
+-                            .or_insert(self.liveness.assigned_at_ms);
+-                    }
+-                }
+-            }
+             self.assigned = assignment_set;
+             self.delivered.clear();
+             // Where the client begins these is asked before the first poll:
+@@ -6625,10 +6377,6 @@ impl SourceAdapter for KafkaSource {
+         self.pin_unkept_deliveries(unkept);
+         let progressed: std::collections::HashSet<(usize, i32)> =
+             delivered_local.keys().copied().collect();
+-        for &(idx, p) in &progressed {
+-            self.stored_since
+-                .remove(&(sources[idx].source_name.clone(), p));
+-        }
+         for ((idx, p), next) in delivered_local {
+             let key = (sources[idx].source_name.clone(), p);
+             self.seen.insert(key.clone());
+@@ -7607,122 +7355,33 @@ mod tests {
+         );
+     }
+ 
+-    /// Review of #644: only an outcome that restarted something says so. A
+-    /// deferred rebuild must not read as a recovery.
+-    #[test]
+-    fn a_deferred_rebuild_is_not_logged_as_a_recovery() {
+-        let deferred = StallOutcome::RebuildDeferred.message();
+-        assert!(!deferred.contains("restarted") && !deferred.contains("re-assigned"));
+-        assert!(deferred.contains("deferred"));
+-        assert_ne!(
+-            StallOutcome::Reassigned.message(),
+-            StallOutcome::Rebuilt.message()
+-        );
+-    }
+-
+-    fn latest_source_assigned_to(keys: &[(String, i32)]) -> KafkaSource {
++    fn latest_source() -> KafkaSource {
+         let mut cfg = cfg();
+         cfg.auto_offset_reset = "latest".into();
+-        let mut src = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+-        src.assigned = keys.to_vec();
+-        src.stored_since = keys.iter().map(|key| (key.clone(), 0)).collect();
+-        src
+-    }
+-
+-    /// Review of #644: a rebuild drops the consumer, and every partition
+-    /// still at `Offset::Stored` resolves again on the new one - under
+-    /// `latest`, not where it started. One that has not delivered must be
+-    /// pinned where it started first; when that cannot be established (here
+-    /// no broker answers), the rebuild waits for a later check instead of
+-    /// discarding the assignment.
+-    #[test]
+-    fn a_rebuild_waits_while_a_latest_start_cannot_be_established() {
+-        let waiting = tp("t", 0);
+-        let mut src = latest_source_assigned_to(std::slice::from_ref(&waiting));
+-        let rebuilt = src.rebuild_consumer_after_stall();
+-        assert!(!rebuilt, "the rebuild must wait");
+-        assert_eq!(
+-            src.assigned,
+-            vec![waiting.clone()],
+-            "the assignment is kept for a later check"
+-        );
+-        assert!(
+-            src.cursors
+-                .get(&waiting)
+-                .and_then(|c| c.committed_offset)
+-                .is_none(),
+-            "nothing is pinned from a lookup that failed"
+-        );
++        KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap()
+     }
+ 
+-    /// #675, review: when the consumer refuses the incremental re-assign of a
+-    /// stalled partition, the fallback renews the whole assignment. Another
+-    /// partition still waiting at the end of the log (`latest`, nothing
+-    /// delivered) must be pinned where it started first; at `Offset::Stored`
+-    /// it would resolve elsewhere. When the client took the new end, it skipped
+-    /// what arrived since: the #675 CI failure (victim 10 of 10, quiet 0 of 3).
+-    /// A consumer with no assignment refuses the incremental unassign.
++    /// When the consumer refuses the incremental re-assign of a stalled
++    /// partition, the whole assignment is renewed on the next pass. A consumer
++    /// with no assignment refuses the incremental unassign.
+     #[test]
+-    fn a_whole_reassign_after_a_refused_incremental_one_pins_a_latest_partition() {
++    fn a_refused_incremental_reassign_renews_the_whole_assignment() {
+         let quiet = tp("q", 0);
+         let victim = tp("v", 0);
+-        let mut src = latest_source_assigned_to(&[quiet.clone(), victim.clone()]);
++        let mut src = KafkaSource::new(cfg(), TelemetryFormat::Cef).unwrap();
++        src.assigned = vec![quiet, victim.clone()];
+         src.consumer().expect("consumer");
+         src.cursors
+             .entry(victim.clone())
+             .or_default()
+-            .committed_offset = Some(0);
+-        src.liveness.note_baseline(&quiet, 0);
++            .committed_offset = Some(7);
+         src.reassign_stalled(std::slice::from_ref(&victim));
+         assert!(src.assigned.is_empty(), "the whole assignment is renewed");
+         assert_eq!(
+-            src.cursors.get(&quiet).and_then(|c| c.committed_offset),
+-            Some(0),
+-            "the waiting partition is pinned where it started"
+-        );
+-    }
+-
+-    /// #675, review: when that start cannot be established either (here no
+-    /// broker answers), the assignment is kept rather than renewed unpinned;
+-    /// the next check escalates to a rebuild, which asks again.
+-    #[test]
+-    fn a_refused_incremental_reassign_keeps_the_assignment_while_a_start_is_unknown() {
+-        let quiet = tp("q", 0);
+-        let victim = tp("v", 0);
+-        let assigned = vec![quiet.clone(), victim.clone()];
+-        let mut src = latest_source_assigned_to(&assigned);
+-        src.consumer().expect("consumer");
+-        src.cursors
+-            .entry(victim.clone())
+-            .or_default()
+-            .committed_offset = Some(0);
+-        src.reassign_stalled(std::slice::from_ref(&victim));
+-        assert_eq!(src.assigned, assigned, "the assignment is kept");
+-        assert!(
+-            src.cursors
+-                .get(&quiet)
+-                .and_then(|c| c.committed_offset)
+-                .is_none(),
+-            "nothing is pinned from a lookup that failed"
+-        );
+-    }
+-
+-    /// Review of #644: a start the stall check already established (an
+-    /// end-of-log baseline, recorded only after the group answered that
+-    /// nothing is committed) is used as it is, without asking the broker
+-    /// again, and the rebuild goes ahead with the partition pinned there.
+-    #[test]
+-    fn a_rebuild_pins_a_latest_partition_at_its_established_baseline() {
+-        let waiting = tp("t", 0);
+-        let mut src = latest_source_assigned_to(std::slice::from_ref(&waiting));
+-        src.liveness.note_baseline(&waiting, 42);
+-        let rebuilt = src.rebuild_consumer_after_stall();
+-        assert!(rebuilt);
+-        assert_eq!(
+-            src.cursors.get(&waiting).and_then(|c| c.committed_offset),
+-            Some(42)
++            src.cursors.get(&victim).and_then(|c| c.committed_offset),
++            Some(7),
++            "it goes on from its own position"
+         );
+-        assert!(src.assigned.is_empty() && src.consumer.is_none());
+     }
+ 
+     /// Review of #644: a partition assigned at `Offset::Stored` with nothing
+@@ -11306,7 +10965,7 @@ mod tests {
+     fn warning_subjects_of_dead_topics_are_dropped() {
+         let mut limiter = WarnLimiter::default();
+         let t0 = Instant::now();
+-        for subject in ["none:dead", "pin:dead:0", "none:live", "renewal"] {
++        for subject in ["none:dead", "start:dead:0", "none:live", "renewal"] {
+             limiter.allow(subject, t0);
+         }
+         limiter.retain_topics(&["live"].into_iter().collect());
+@@ -11315,49 +10974,6 @@ mod tests {
+         assert_eq!(kept, vec!["none:live", "renewal"]);
+     }
+ 
+-    /// Review of #675: only partitions that stay assigned are pinned before a
+-    /// renewal. One leaving the assignment (its topic deleted) is not asked
+-    /// about - asking would only fail, and before this a failure stopped
+-    /// every pass. One whose start cannot be established (here no broker
+-    /// answers) is returned to be left out, warned about once, and not asked
+-    /// about again until `STALL_CHECK_INTERVAL` has passed.
+-    #[test]
+-    fn a_pin_is_asked_only_for_partitions_that_stay_and_is_backed_off() {
+-        let quiet = tp("q", 0);
+-        let gone = tp("gone", 0);
+-        let mut src = latest_source_assigned_to(&[quiet.clone(), gone.clone()]);
+-        src.consumer().expect("consumer");
+-
+-        let ((first, again, asked_again_in), lines) = logged(|| {
+-            // `gone` waited too, but is not among the partitions assigned next.
+-            let first = src.pin_latest_starts(std::slice::from_ref(&quiet));
+-            let started = Instant::now();
+-            let again = src.pin_latest_starts(std::slice::from_ref(&quiet));
+-            (first, again, started.elapsed())
+-        });
+-        assert_eq!(first, vec![quiet.clone()], "no start: left out");
+-        assert_eq!(again, vec![quiet.clone()], "still left out");
+-        assert!(
+-            !src.pin_deferred.contains_key(&gone),
+-            "a partition leaving the assignment is not asked about"
+-        );
+-        assert!(
+-            asked_again_in < Duration::from_secs(1),
+-            "not asked again within the back-off (took {asked_again_in:?})"
+-        );
+-        assert!(
+-            lines.iter().all(|l| !l.contains("left out")),
+-            "the caller says what it does about it, not the pin: {lines:#?}"
+-        );
+-        assert!(
+-            src.cursors
+-                .get(&quiet)
+-                .and_then(|c| c.committed_offset)
+-                .is_none(),
+-            "nothing is pinned from a lookup that failed"
+-        );
+-    }
+-
+     /// Review of #675: a partition born after this process read its topic,
+     /// whose start cannot be established, is not assigned (never at
+     /// `Offset::Stored`, which under `latest` would skip what it holds) and
+@@ -11366,7 +10982,7 @@ mod tests {
+     #[test]
+     fn a_new_partition_whose_start_is_unknown_waits_and_earliest_needs_none() {
+         let key = tp("n", 1);
+-        let mut src = latest_source_assigned_to(&[]);
++        let mut src = latest_source();
+         src.consumer().expect("consumer");
+         src.partitions.born.insert(key.clone());
+         let (starts, lines) =
+@@ -12199,7 +11815,7 @@ mod tests {
+     /// that already holds a position keeps it.
+     #[test]
+     fn a_partition_whose_records_were_all_rejected_is_pinned_at_the_first() {
+-        let mut src = latest_source_assigned_to(&[]);
++        let mut src = latest_source();
+         src.cursors
+             .entry(tp("read", 0))
+             .or_default()
+diff --git a/crates/vtop-cli/tests/integration_metrics_endpoint.rs b/crates/vtop-cli/tests/integration_metrics_endpoint.rs
+index 28f6a9192..0545845a1 100644
+--- a/crates/vtop-cli/tests/integration_metrics_endpoint.rs
++++ b/crates/vtop-cli/tests/integration_metrics_endpoint.rs
+@@ -42,13 +42,12 @@ const DASHBOARD_METRICS: [&str; 12] = [
+ 
+ /// The `event` values of `vtop_kafka_partition_events_total` (#675), as the
+ /// Kafka source counts them.
+-const KAFKA_PARTITION_EVENTS: [&str; 11] = [
++const KAFKA_PARTITION_EVENTS: [&str; 10] = [
+     "no_partitions",
+     "lookup_failed",
+     "grew",
+     "new_partition_from_beginning",
+     "start_deferred",
+-    "pinned_before_renewal",
+     "recreated_or_truncated",
+     "not_kept_null",
+     "not_kept_newline",
+diff --git a/crates/vtop-core/src/telemetry.rs b/crates/vtop-core/src/telemetry.rs
+index 0c87b7365..0dd1fbfd7 100644
+--- a/crates/vtop-core/src/telemetry.rs
++++ b/crates/vtop-core/src/telemetry.rs
+@@ -453,7 +453,7 @@ pub struct Metrics {
+     /// the source did about them (#675), by `event`: `no_partitions` (a topic
+     /// listed without partitions), `lookup_failed`, `grew`,
+     /// `new_partition_from_beginning`, `start_deferred` (where a partition
+-    /// starts could not be established; asked again), `pinned_before_renewal`,
++    /// starts could not be established; asked again),
+     /// `not_listed` (a topic the brokers no longer list) and
+     /// `recreated_or_truncated`. The last one is the one to alert on: the
+     /// ledger cannot tell a recreated topic from the old one. And, once per
+@@ -736,7 +736,7 @@ impl Metrics {
+         )?;
+         let kafka_partition_events_total = cv(
+             "kafka_partition_events_total",
+-            "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, pinned_before_renewal, not_listed, recreated_or_truncated; and, once per topic, what its records have that the archive does not keep: not_kept_null, not_kept_newline, not_kept_key, not_kept_headers",
++            "Kafka partition-list changes seen while reading and what the source did (see logs for topic/partition): no_partitions, lookup_failed, grew, new_partition_from_beginning, start_deferred, not_listed, recreated_or_truncated; and, once per topic, what its records have that the archive does not keep: not_kept_null, not_kept_newline, not_kept_key, not_kept_headers",
+             vec!["event"],
+         )?;
+         let kafka_longest_wait_seconds = IntGauge::with_opts(Opts::new(
+diff --git a/observability/README.md b/observability/README.md
+index b207ad4c5..f187252e8 100644
+--- a/observability/README.md
++++ b/observability/README.md
+@@ -99,7 +99,7 @@ GET /readyz    readiness
+ | `vtop_retention_lost_records_total{tenant,source_type}` | counter | Records the broker's retention removed before the engine read them — **never archived; any increase is an incident** (#98, #454). Charted on the engine dashboard's retention-loss row; the one provisioned alert fires on it. See [retention loss](#retention-loss). |
+ | `vtop_source_replay_refused_total{tenant,source_type}` | counter | A failed range its source could not hand back for re-reading, so it is **missing from the archive** (#621). For a file, that is a range whose file cannot be proven reachable: truncated or replaced in place, or rotated away and then removed, compressed, copied by `copytruncate`, or truncated before its re-read. A file that is there and cannot be opened or read is counted after five minutes, and that range is still tried, and archived when the file can be read. Primed at zero like the read-error counter; recovery counts it again at every restart while the row stays incomplete. The path is in the ERROR line beside it. |
+ | `vtop_kafka_longest_wait_seconds` | gauge | For how long the engine has read nothing of the Kafka partition that has waited longest although it holds records; 0 when none waits. One number for the engine, without a label. It is looked at once a minute while passes are made, so it can be a minute low, and it stands still while reading is stopped. Past ten minutes the WARN line `kafka partitions are still waiting` names the partitions with their lag, at most ten and once a minute. `VtopKafkaPartitionWaiting` fires above 30 minutes. Under `auto_offset_reset: latest` a partition counts once it is known where it begins |
+-| `vtop_kafka_partition_events_total{event}` | counter | Kafka partition-list changes seen while reading, and what the source did (#675): `no_partitions` (asked again next pass), `lookup_failed` (last known list served), `grew`, `new_partition_from_beginning` (also a partition that a start under `latest` finds without an offset in a topic the group has read before), `start_deferred` (asked again; counted per attempt, at most once per partition every 10s), `pinned_before_renewal`, `unreadable` (a partition whose next batch cannot be read, once for each try; `VtopKafkaPartitionUnreadable` fires on it), `open_transaction` (a partition that a transaction has been seen to hold up for over 20 minutes, counted every 5 minutes; `VtopKafkaTransactionOpen` fires on it), `not_listed` (once per topic that the brokers no longer list for a minute; `VtopKafkaTopicNotListed` fires on it), and `recreated_or_truncated`; and, once per topic, what its records have that the archive does not keep: `not_kept_null`, `not_kept_newline`, `not_kept_key`, `not_kept_headers`. **`VtopKafkaTopicRecreated` fires on `recreated_or_truncated`**: the ledger cannot tell a recreated topic from the old one, so an operator must check what was archived. The topic and partition are in the log line beside it. |
++| `vtop_kafka_partition_events_total{event}` | counter | Kafka partition-list changes seen while reading, and what the source did (#675): `no_partitions` (asked again next pass), `lookup_failed` (last known list served), `grew`, `new_partition_from_beginning` (also a partition that a start under `latest` finds without an offset in a topic the group has read before), `start_deferred` (asked again; counted per attempt, at most once per partition every 10s), `unreadable` (a partition whose next batch cannot be read, once for each try; `VtopKafkaPartitionUnreadable` fires on it), `open_transaction` (a partition that a transaction has been seen to hold up for over 20 minutes, counted every 5 minutes; `VtopKafkaTransactionOpen` fires on it), `not_listed` (once per topic that the brokers no longer list for a minute; `VtopKafkaTopicNotListed` fires on it), and `recreated_or_truncated`; and, once per topic, what its records have that the archive does not keep: `not_kept_null`, `not_kept_newline`, `not_kept_key`, `not_kept_headers`. **`VtopKafkaTopicRecreated` fires on `recreated_or_truncated`**: the ledger cannot tell a recreated topic from the old one, so an operator must check what was archived. The topic and partition are in the log line beside it. |
+ | `vtop_upload_throttled_total{stage}` | counter | The store asking for less concurrency, not more retries (#102) |
+ | `vtop_upload_width` | gauge | Uploads in flight this cycle: the configured width, or the adaptive controller's (#102) |
+ | `vtop_bucket_versioning_paused` | gauge | Buckets the engine stopped writing to because they no longer keep object versions while `upload.require_object_versioning` is set: a PUT returned no version to pin, or the store said versioning is not enabled (suspended under a running engine). Nothing in such a bucket commits; the engine checks its versioning 5 s later, then on a backoff doubling to 60 s, and resumes when it is enabled. The bucket is in the ERROR `bucket_versioning_paused` line. The shipped rule `VtopBucketVersioningPaused` pages when it stays above zero for 5 minutes. |

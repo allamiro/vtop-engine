@@ -1,0 +1,15 @@
+diff --git a/crates/vtop-adapters/src/kafka_source.rs b/crates/vtop-adapters/src/kafka_source.rs
+index 30b48418a..7a9b07be6 100644
+--- a/crates/vtop-adapters/src/kafka_source.rs
++++ b/crates/vtop-adapters/src/kafka_source.rs
+@@ -6262,9 +6262,7 @@ impl SourceAdapter for KafkaSource {
+                 for (topic, p, off) in &desired {
+                     let key = (topic.clone(), *p);
+                     if matches!(off, Offset::Stored) && !self.has_commit.contains(&key) {
+-                        self.stored_since
+-                            .entry(key)
+-                            .or_insert(self.liveness.assigned_at_ms);
++                        panic!("TAKEN OUT: {key:?} waits without an offset of the group");
+                     }
+                 }
+             }
