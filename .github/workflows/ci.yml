@@ -681,6 +681,15 @@ jobs:
       - name: Release build carries no failpoint
         run: bash scripts/check-failpoints-absent.sh --binary target/release/vtopctl
 
+      # `strip` in [profile.release] keeps the names of the functions, for a
+      # backtrace. This is how the symbol of vtopctl's `main` spells it.
+      - name: Release build keeps the names of its functions
+        run: |
+          if ! nm target/release/vtopctl | grep -F 7vtopctl4main; then
+            echo "::error::target/release/vtopctl has no symbol for vtopctl::main: is \`strip\` in [profile.release] still \"debuginfo\"?"
+            exit 1
+          fi
+
       - name: Save the build cache (main only)
         if: github.ref == 'refs/heads/main' && steps.cache.outputs.hit != 'true'
         uses: ./.github/actions/build-cache-save

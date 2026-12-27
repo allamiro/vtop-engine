@@ -54,12 +54,13 @@ The panic's message is left out, because it can hold text from outside. With
 secrets, with its line breaks escaped, and cut to 1 KiB.
 
 With `RUST_BACKTRACE=1` a second line follows, `the backtrace of that panic`. Its field
-`backtrace` has the functions and their places in the code, separated by ` | ` and cut
-so that the line stays below 12 KiB, and no message. The released binaries are stripped,
-so `1` shows `<unknown>` for our own code there. `full` has every frame with its
-address. An address names no function by itself, and all of them move with each start of
-the process: within one release only the distances between those of our own code stay
-the same. So report the whole line, with the version and the platform.
+`backtrace` has the functions, separated by ` | ` and cut so that the line stays below
+12 KiB, and no message. From v0.13.0 on the released binaries keep the names of their
+functions, so `1` names them; earlier ones show `<unknown>` for our own code. File and
+line are there only in a build with debug info. `full` has every frame with its address.
+All addresses move with each start of the process: within one release only the distances
+between those of our own code stay the same. So report the whole line, with the version
+and the platform.
 
 A later line about the task that ended says `it panicked` and points here. Only
 `RaftCore exited`, a line of the Raft library's own at `INFO`, still quotes the message,
