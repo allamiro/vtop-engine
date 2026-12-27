@@ -1886,6 +1886,9 @@ pub struct KafkaSource {
     /// first record. `delivered` counts from then on. `None`: the group has no
     /// offset there. No entry: the coordinator has not said.
     stored_at: HashMap<(String, i32), Option<i64>>,
+    /// The same, with the topic's id then: where a later assign puts them
+    /// (`group_stood_at`).
+    group_stood: HashMap<(String, i32), (i64, String)>,
     /// Where the log of a partition without a position began at the first look,
     /// but under `latest`. If the group lost its offset, where the ledger ends:
     /// what is below was archived. Only to count what retention removes before
@@ -2094,6 +2097,7 @@ impl KafkaSource {
             begun_over: HashMap::new(),
             past_markers: HashMap::new(),
             stored_at: HashMap::new(),
+            group_stood: HashMap::new(),
             log_began: HashMap::new(),
             waiting: crate::waiting::Waiting::default(),
             unreadable: Default::default(),
@@ -2207,7 +2211,7 @@ impl KafkaSource {
         let mut from_start = HashSet::new();
         let latest = resets_to_latest(&self.cfg.auto_offset_reset);
         for (key, at) in answers {
-            self.stored_at.insert(key.clone(), at);
+            self.note_group_stands_at(&key, at);
             if let Some(at) = at {
                 next.insert(key, at);
             } else if !latest {
@@ -3280,6 +3284,7 @@ impl KafkaSource {
         self.begun_over.retain(|key, _| other(key));
         self.past_markers.retain(|key, _| other(key));
         self.stored_at.retain(|key, _| other(key));
+        self.group_stood.retain(|key, _| other(key));
         self.log_began.retain(|key, _| other(key));
         self.seen.retain(other);
         self.unreadable.retain(other);
@@ -4082,7 +4087,7 @@ impl KafkaSource {
                 continue;
             }
             let resolved = next_read_offset(
-                delivered,
+                delivered.or_else(|| self.group_stood_at(key)),
                 committed.get(key).copied(),
                 lows.get(key).copied(),
                 reset_to_earliest,
@@ -4198,7 +4203,7 @@ impl KafkaSource {
                 ) {
                     (Some(read), _) => Offset::Offset(read + 1),
                     (None, Some(committed)) => Offset::Offset(committed),
-                    (None, None) => Offset::Stored,
+                    (None, None) => self.where_the_group_stood(key),
                 };
                 (key.clone(), at)
             })
@@ -4286,6 +4291,30 @@ impl KafkaSource {
         self.delivered.clear();
         self.paused.clear();
         true
+    }
+
+    /// The group has `at` for `key`, a partition of which nothing was read yet.
+    fn note_group_stands_at(&mut self, key: &(String, i32), at: Option<i64>) {
+        self.stored_at.insert(key.clone(), at);
+        if let (Some(at), Some(id)) = (at, self.topic_id_of(&key.0)) {
+            self.group_stood.insert(key.clone(), (at, id));
+        }
+    }
+
+    /// The offset that the group had for `key`: it can have expired since. Not
+    /// without the topic's id, or with another one: the topic can have been
+    /// created again, and what its log has below the number would be skipped.
+    fn group_stood_at(&self, key: &(String, i32)) -> Option<i64> {
+        let (at, of) = self.group_stood.get(key)?;
+        (self.topic_ids.current(&key.0) == Some(of.as_str())).then_some(*at)
+    }
+
+    /// Where `key`, of which nothing was read yet, is assigned: at the group's
+    /// offset, by its number if that is known. The client looks `Offset::Stored`
+    /// up at every assign, and begins at the oldest record once it has expired.
+    fn where_the_group_stood(&self, key: &(String, i32)) -> Offset {
+        let at = self.group_stood_at(key);
+        at.map_or(Offset::Stored, Offset::Offset)
     }
 
     /// Before anything assigns partitions again (a whole re-assign, a rebuilt
@@ -4408,6 +4437,8 @@ impl KafkaSource {
         let (mut beginning, mut end, mut held_start) = (Vec::new(), Vec::new(), Vec::new());
         let coordinator = "the group coordinator did not say what offset the group has";
         for key in keys {
+            // Said before, and expired since.
+            let stood = self.group_stood_at(&key);
             match group.get(&key) {
                 None => self.wait_for_start(&key, asked, coordinator),
                 Some(_) if recreated.contains(&key.0) => beginning.push(key),
@@ -4417,12 +4448,13 @@ impl KafkaSource {
                     self.unproven.insert(key.clone());
                     held_start.push(key);
                 }
-                Some(Some(held)) => {
+                Some(held) if held.is_some() || stood.is_some() => {
+                    let at = held.as_ref().map(|held| held.at).or(stood);
                     if self.partitions.is_born(&key) {
                         tracing::info!(
                             topic = %key.0,
                             partition = key.1,
-                            offset = held.at,
+                            offset = at,
                             "kafka partition added after this consumer began reading its topic \
                              is assigned from the group's committed offset (#675)"
                         );
@@ -4430,10 +4462,11 @@ impl KafkaSource {
                     self.born_deferred.remove(&key);
                     self.partitions.settle_born(&key);
                     self.has_commit.insert(key.clone());
+                    self.note_group_stands_at(&key, at);
                     starts.push((key, Offset::Stored));
                 }
-                Some(None) if self.partitions.is_born(&key) => beginning.push(key),
-                Some(None) => match self.read_before(&key.0, &group) {
+                Some(_) if self.partitions.is_born(&key) => beginning.push(key),
+                Some(_) => match self.read_before(&key.0, &group) {
                     Some(true) => beginning.push(key),
                     Some(false) => {
                         self.first_read.insert(key.0.clone());
@@ -5082,6 +5115,7 @@ impl KafkaSource {
             .chain(self.has_commit.iter())
             .chain(self.born_deferred.keys())
             .chain(self.starts.keys())
+            .chain(self.group_stood.keys())
             .map(|(topic, _)| topic.clone())
             .collect();
         known.extend(self.gone_since.keys().cloned());
@@ -5101,6 +5135,7 @@ impl KafkaSource {
         self.said_not_kept.retain(|topic, _| keep(topic));
         self.born_deferred.retain(|(topic, _), _| keep(topic));
         self.starts.retain(|(topic, _), _| keep(topic));
+        self.group_stood.retain(|(topic, _), _| keep(topic));
         // The loss bookmark tracks a broker-side fact, so it lives exactly as
         // long as the broker-side subject: a topic absent from live metadata
         // can never report that gap again, and a topic recreated under the
@@ -6099,13 +6134,12 @@ impl SourceAdapter for KafkaSource {
             }
             for (topic, p, off) in &mut desired {
                 if matches!(off, Offset::Stored) {
-                    if let Some(pin) = self
-                        .cursors
-                        .get(&(topic.clone(), *p))
-                        .and_then(|c| c.committed_offset)
-                    {
-                        *off = Offset::Offset(pin);
-                    }
+                    let key = (topic.clone(), *p);
+                    let cursor = self.cursors.get(&key);
+                    *off = match cursor.and_then(|c| c.committed_offset) {
+                        Some(pin) => Offset::Offset(pin),
+                        None => self.where_the_group_stood(&key),
+                    };
                 }
             }
         }
@@ -11476,6 +11510,128 @@ mod tests {
             let range = offsets_of(Some("inc-1"), 2, 4);
             src.replay_from_marker(&range).await.unwrap();
             assert_eq!(src.position(&tp("t", 0)), Some(from), "{held:?}");
+        }
+    }
+
+    /// The offsets that one pass reads of each partition of `t`.
+    async fn pass_over_t(src: &mut KafkaSource) -> Vec<(i32, i64)> {
+        let topic = DiscoveredSource {
+            source_type: SourceType::Kafka,
+            source_name: "t".into(),
+            format: TelemetryFormat::Raw,
+        };
+        let wait = Duration::from_millis(500);
+        let pass = src.read_all_batch_candidates(std::slice::from_ref(&topic), 1000, 1 << 20, wait);
+        let reads = pass.await.unwrap().outcomes.into_iter();
+        let reads = reads.flat_map(|o| o.result.unwrap());
+        reads
+            .filter(|read| !read.is_empty())
+            .flat_map(|read| match (read.progress_start, read.progress_end) {
+                (
+                    ProgressMarker::Kafka {
+                        partition,
+                        start_offset,
+                        ..
+                    },
+                    ProgressMarker::Kafka { end_offset, .. },
+                ) => (start_offset..=end_offset).map(move |at| (partition, at)),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A source that stands at the group's offset, 5, the end of both logs. The
+    /// ledger has nothing of them, and three records come to each now.
+    async fn at_the_groups_offset(reset: &str, id: Option<&str>) -> (UnderLatest, KafkaSource) {
+        let mut broker = UnderLatest::new();
+        broker.cfg.auto_offset_reset = reset.into();
+        let mut src = broker.source(id);
+        let keys = [tp("t", 0), tp("t", 1)];
+        for key in &keys {
+            src.advance_group_offset(key, 5);
+        }
+        for _ in 0..30 {
+            // The coordinator can need a moment to come up.
+            src.last_retention_check = None;
+            assert_eq!(pass_over_t(&mut src).await, []);
+            if keys.iter().all(|key| src.stored_at.contains_key(key)) {
+                break;
+            }
+        }
+        broker.produce(3);
+        (broker, src)
+    }
+
+    /// The group has no offset any more, and both partitions are assigned again:
+    /// they have to be read from `first` on.
+    async fn reads_on_from(first: i64, mut src: KafkaSource) {
+        // A group that never had an offset, in place of one that has lost it.
+        src.cfg.consumer_group = "expired".into();
+        src.consumer = None;
+        src.assigned.clear();
+        let mut read = BTreeSet::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline && !(read.contains(&(0, 7)) && read.contains(&(1, 7))) {
+            read.extend(pass_over_t(&mut src).await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let on = |partition| (first..8).map(move |at| (partition, at));
+        let since: BTreeSet<(i32, i64)> = on(0).chain(on(1)).collect();
+        assert_eq!(read, since);
+    }
+
+    /// The group has an offset, set by hand say, and the ledger nothing. The
+    /// offset expires before a record has come: nothing below it is read, and
+    /// what came since is.
+    #[tokio::test]
+    async fn a_group_offset_that_expires_is_kept_under_earliest() {
+        let (_broker, src) = at_the_groups_offset("earliest", Some("inc-1")).await;
+        reads_on_from(5, src).await;
+    }
+
+    #[tokio::test]
+    async fn a_group_offset_that_expires_is_kept_under_latest() {
+        let (_broker, src) = at_the_groups_offset("latest", Some("inc-1")).await;
+        reads_on_from(5, src).await;
+    }
+
+    /// And the brokers do not list the topic for a moment.
+    #[tokio::test]
+    async fn a_group_offset_that_expires_is_kept_while_the_topic_is_not_listed() {
+        let (_broker, mut src) = at_the_groups_offset("latest", Some("inc-1")).await;
+        src.prune_partition_cache(&[]);
+        src.prune_partition_cache(&["t".into()]);
+        src.partitions.observe("t", &[], Instant::now());
+        reads_on_from(5, src).await;
+    }
+
+    /// The topic is created again, and its new log is longer than the old number
+    /// already. All of it is read: with ids because they differ, and without
+    /// them because nothing shows it, so that the group is asked again.
+    #[tokio::test]
+    async fn a_topic_created_again_is_not_read_from_the_old_group_offset() {
+        for reset in ["earliest", "latest"] {
+            for id in [None, Some("inc-1")] {
+                let (_broker, mut src) = at_the_groups_offset(reset, id).await;
+                if id.is_some() {
+                    let now = HashMap::from([("t".to_owned(), Some("inc-2".to_owned()))]);
+                    // Asked for, and once more before the new log is read.
+                    src.scripted_ids.extend([now.clone(), now]);
+                    src.topic_ids.asked = None;
+                }
+                reads_on_from(0, src).await;
+            }
+        }
+    }
+
+    /// A partition that stalls before its first record is assigned again alone,
+    /// at the group's offset too.
+    #[tokio::test]
+    async fn a_stalled_partition_is_assigned_again_at_the_groups_offset() {
+        for reset in ["earliest", "latest"] {
+            let (_broker, mut src) = at_the_groups_offset(reset, Some("inc-1")).await;
+            src.reassign_stalled(&[tp("t", 0)]);
+            assert_eq!(src.delivered.get(&tp("t", 0)), Some(&5), "{reset}");
         }
     }
 
