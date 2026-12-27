@@ -6,6 +6,11 @@
 # topology elects, is assigned one partition each, and each member reads only
 # the records produced to its partition — byte-exact, no overlap.
 #
+# The records are produced once each member has one partition. A member that is
+# alone in the group gets both, and rightly so: with the records there before, the
+# first member could read all of them and leave before the second had joined, and
+# the second then got both partitions too.
+#
 # Standalone: the criterion is the assignment, not a durable cursor. Commits
 # are refused by name (no metadata plane), as scenario 19; the members still
 # read and exit clean. The coordinator election and the assignment covering
@@ -96,51 +101,88 @@ awk -v n="$RECORDS" 'BEGIN {
 
 KCAT_DEBUG=()
 [[ -n "${CHAOS_KCAT_DEBUG:-}" ]] && KCAT_DEBUG=(-d "$CHAOS_KCAT_DEBUG")
+
+OUT0="$WORKDIR/kafka-out-0.txt"
+OUT1="$WORKDIR/kafka-out-1.txt"
+LOG0="$WORKDIR/logs/kcat-consume-0.log"
+LOG1="$WORKDIR/logs/kcat-consume-1.log"
+start_member() { # <out> <log>
+  "$KCAT" -G "$GROUP" -b "$BOOT" -u \
+    -X auto.offset.reset=earliest -X enable.auto.commit=true -X auto.commit.interval.ms=500 \
+    -X session.timeout.ms=10000 \
+    -K: -f '%k:%s\n' ${KCAT_DEBUG[@]+"${KCAT_DEBUG[@]}"} "$TOPIC" > "$1" 2> "$2" &
+  MEMBER=$!
+  echo "$MEMBER" >> "$WORKDIR/pids"
+}
+# What the group gave a member last, if it was one partition: its number.
+one_partition_of() { # <log>
+  grep -E 'rebalanced .*(assigned|revoked): ' "$1" | tail -1 \
+    | sed -nE "s/.* assigned: $TOPIC \[([01])\]\$/\1/p"
+}
+require_member() { # <n> <pid> <log>
+  kill -0 "$2" 2>/dev/null || fail "consumer $1 ended before it was stopped: $(tail -8 "$3")"
+}
+
+start_member "$OUT0" "$LOG0"
+C0=$MEMBER
+start_member "$OUT1" "$LOG1"
+C1=$MEMBER
+
+part0="" part1=""
+deadline=$((SECONDS + 10#$PROGRESS_TIMEOUT_SECONDS * 3))
+until [[ -n "$part0" && -n "$part1" && "$part0" != "$part1" ]]; do
+  require_member 0 "$C0" "$LOG0"
+  require_member 1 "$C1" "$LOG1"
+  [[ $SECONDS -lt $deadline ]] \
+    || fail "the two members were not given one partition each; consumer 0: $(tail -3 "$LOG0" | tr '\n' ' '); consumer 1: $(tail -3 "$LOG1" | tr '\n' ' ')"
+  sleep 0.2
+  part0="$(one_partition_of "$LOG0" || true)"
+  part1="$(one_partition_of "$LOG1" || true)"
+done
+log "consumer 0 assigned [$part0], consumer 1 assigned [$part1]"
+
 "$KCAT" -P -b "$BOOT" -t "$TOPIC" -p 0 -K: -X acks=all \
   ${KCAT_DEBUG[@]+"${KCAT_DEBUG[@]}"} < "$INPUT0" > "$WORKDIR/logs/kcat-produce-p0.log" 2>&1 \
   || fail "produce to partition 0 failed: $(tail -3 "$WORKDIR/logs/kcat-produce-p0.log")"
 "$KCAT" -P -b "$BOOT" -t "$TOPIC" -p 1 -K: -X acks=all \
   ${KCAT_DEBUG[@]+"${KCAT_DEBUG[@]}"} < "$INPUT1" > "$WORKDIR/logs/kcat-produce-p1.log" 2>&1 \
   || fail "produce to partition 1 failed: $(tail -3 "$WORKDIR/logs/kcat-produce-p1.log")"
+# And no more than that. The members are stopped once they have read as many, so
+# they would not see one that came later.
+for p in 0 1; do
+  held="$("$KCAT" -Q -b "$BOOT" -t "$TOPIC:$p:-1" 2>/dev/null | awk '{ print $NF }' || true)"
+  [[ "$held" == "$RECORDS" ]] || fail "partition $p holds '$held' records after $RECORDS were produced to it"
+done
 log "$RECORDS records produced to each partition"
 
-OUT0="$WORKDIR/kafka-out-0.txt"
-OUT1="$WORKDIR/kafka-out-1.txt"
-LOG0="$WORKDIR/logs/kcat-consume-0.log"
-LOG1="$WORKDIR/logs/kcat-consume-1.log"
-set +e
-timeout "$((10#$PROGRESS_TIMEOUT_SECONDS * 3))" "$KCAT" -G "$GROUP" -b "$BOOT" \
-  -X auto.offset.reset=earliest -X enable.auto.commit=true -X auto.commit.interval.ms=500 \
-  -X session.timeout.ms=10000 \
-  -e -K: -f '%k:%s\n' ${KCAT_DEBUG[@]+"${KCAT_DEBUG[@]}"} "$TOPIC" > "$OUT0" 2> "$LOG0" &
-C0=$!
-echo "$C0" >> "$WORKDIR/pids"
-timeout "$((10#$PROGRESS_TIMEOUT_SECONDS * 3))" "$KCAT" -G "$GROUP" -b "$BOOT" \
-  -X auto.offset.reset=earliest -X enable.auto.commit=true -X auto.commit.interval.ms=500 \
-  -X session.timeout.ms=10000 \
-  -e -K: -f '%k:%s\n' ${KCAT_DEBUG[@]+"${KCAT_DEBUG[@]}"} "$TOPIC" > "$OUT1" 2> "$LOG1" &
-C1=$!
-echo "$C1" >> "$WORKDIR/pids"
-wait "$C0"
-E0=$?
-wait "$C1"
-E1=$?
-set -e
+# Each reads until it has as many records as its partition holds.
+lines_of() { wc -l < "$1" | tr -d ' '; }
+deadline=$((SECONDS + 10#$PROGRESS_TIMEOUT_SECONDS * 3))
+until [[ "$(lines_of "$OUT0")" -ge "$RECORDS" && "$(lines_of "$OUT1")" -ge "$RECORDS" ]]; do
+  require_member 0 "$C0" "$LOG0"
+  require_member 1 "$C1" "$LOG1"
+  [[ $SECONDS -lt $deadline ]] \
+    || fail "consumer 0 (partition $part0) read $(lines_of "$OUT0") records and consumer 1 (partition $part1) $(lines_of "$OUT1"), not $RECORDS each"
+  sleep 0.2
+done
+# Before either is stopped: the other one then rightly gets its partition too.
+[[ "$(one_partition_of "$LOG0" || true)" == "$part0" && "$(one_partition_of "$LOG1" || true)" == "$part1" ]] \
+  || fail "the partitions changed hands while the members read; consumer 0: $(tail -3 "$LOG0" | tr '\n' ' '); consumer 1: $(tail -3 "$LOG1" | tr '\n' ' ')"
+# Both at once, so that neither reads what the other one had.
+E0=0 E1=0
+kill -TERM "$C0" "$C1"
+deadline=$((SECONDS + 10#$STOP_TIMEOUT_SECONDS * 3))
+while kill -0 "$C0" 2>/dev/null || kill -0 "$C1" 2>/dev/null; do
+  [[ $SECONDS -lt $deadline ]] || fail "a consumer did not end after SIGTERM: $(tail -3 "$LOG0" "$LOG1" | tr '\n' ' ')"
+  sleep 0.2
+done
+wait "$C0" || E0=$?
+wait "$C1" || E1=$?
 [[ $E0 -eq 0 ]] || fail "consumer 0 exited $E0: $(tail -8 "$LOG0")"
 [[ $E1 -eq 0 ]] || fail "consumer 1 exited $E1: $(tail -8 "$LOG1")"
 
-assign0="$(grep -E "assigned: $TOPIC \[[01]\]" "$LOG0" | tail -1 || true)"
-assign1="$(grep -E "assigned: $TOPIC \[[01]\]" "$LOG1" | tail -1 || true)"
-[[ -n "$assign0" ]] || fail "consumer 0 was not assigned a partition: $(grep -m 5 -i 'rebalanc\|assign\|error' "$LOG0" | tr '\n' ' ')"
-[[ -n "$assign1" ]] || fail "consumer 1 was not assigned a partition: $(grep -m 5 -i 'rebalanc\|assign\|error' "$LOG1" | tr '\n' ' ')"
-part0="$(printf '%s' "$assign0" | sed -n 's/.*\[\(.\).*/\1/p')"
-part1="$(printf '%s' "$assign1" | sed -n 's/.*\[\(.\).*/\1/p')"
-[[ "$part0" != "$part1" ]] \
-  || fail "both members were assigned partition $part0; each must get exactly one"
-log "consumer 0 assigned [$part0], consumer 1 assigned [$part1]"
-
-got0="$(wc -l < "$OUT0" | tr -d ' ')"
-got1="$(wc -l < "$OUT1" | tr -d ' ')"
+got0="$(lines_of "$OUT0")"
+got1="$(lines_of "$OUT1")"
 [[ "$got0" -eq "$RECORDS" ]] || fail "consumer 0 (partition $part0) read $got0 records, not $RECORDS"
 [[ "$got1" -eq "$RECORDS" ]] || fail "consumer 1 (partition $part1) read $got1 records, not $RECORDS"
 
@@ -152,9 +194,8 @@ else
   diff -u "$INPUT0" "$OUT1" >/dev/null || fail "consumer 1 did not read partition 0 byte-exact"
 fi
 
-if sort "$OUT0" "$OUT1" | uniq -d | grep -q .; then
-  fail "a record was read by both members"
-fi
+TWICE="$(sort "$OUT0" "$OUT1" | uniq -d)"
+[[ -z "$TWICE" ]] || fail "a record was read by both members: ${TWICE%%$'\n'*}"
 
 log "two members, two partitions, one each; each read $RECORDS records byte-exact"
 log "scenario 21 passed"
