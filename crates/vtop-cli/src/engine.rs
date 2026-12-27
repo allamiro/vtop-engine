@@ -3495,6 +3495,10 @@ pub struct Engine {
     /// sessions for the replay now, so a long-running engine sweeps every
     /// [`Engine::multipart_sweep_interval`], not only at startup.
     last_multipart_sweep: Option<std::time::Instant>,
+    /// The spools that were replaced or written over since their last committed
+    /// batch, by path, each with the last batch that began at byte 0 of it
+    /// ([`StateStore::begun_again_since_the_last_commit`]). As of the start.
+    begun_again: HashMap<String, BatchRecord>,
     /// VERIFIED rows this process holds and has not committed (#624): held
     /// back by recovery above a range of the same unit that is being read
     /// again, or whose source commit failed. Each is re-checked after every
@@ -4159,6 +4163,7 @@ impl Engine {
             failure_streak: 0,
             last_ledger_prune: None,
             last_multipart_sweep: None,
+            begun_again: HashMap::new(),
             unsettled: Vec::new(),
             recorded: RecordedWindows::default(),
             failed_ranges: FailedRanges::default(),
@@ -4774,7 +4779,13 @@ impl Engine {
         // committed it through the same end already, so this moves nothing,
         // and the adapter's own bookkeeping (a window's earlier ranges, a
         // file waiting for `delete_after_commit`) sees the commit it expects.
-        if let Err(e) = adapter.commit_progress(&rec.progress_end).await {
+        //
+        // Not for a range of what a spool held before.
+        let moved = match self.is_of_the_content_before(&rec) {
+            true => Ok(()),
+            false => adapter.commit_progress(&rec.progress_end).await,
+        };
+        if let Err(e) = moved {
             tracing::warn!(batch_id = %rec.batch_id, error = %e, "source commit still failing; retried after the next pass");
             return false;
         }
@@ -6545,6 +6556,15 @@ impl Engine {
         // start per source unit and applying it once after the scan reads from
         // the first byte that is not archived, whatever order the rows came in.
         let mut rewinds = RewindPlan::default();
+        // A batch that began a spool again and is closed is not in `incomplete`, and
+        // is not archived: an earlier release closed it by the position of the old
+        // content. Held, it keeps what is open above it from moving the position
+        // past it.
+        for begun in self.begun_again.values() {
+            if begun.state == BatchState::Superseded {
+                rewinds.hold(&begun.progress_start);
+            }
+        }
         // VERIFIED rows that still check out against storage. Their source
         // commits wait until every replay decision is known (see below).
         let mut verified: Vec<(BatchRecord, Recheck)> = Vec::new();
@@ -6844,11 +6864,11 @@ impl Engine {
                 rewind_start,
                 held_start,
                 "recovery is rewinding {source_name} to {held_start}, not {rewind_start}: a range below \
-                 it, starting at {held_start}, is held (its replay decision could not be recorded, or a \
-                 newer release wrote it; see the line logged for it above). The engine reads both ranges \
-                 again from the held start (some ranges may be archived twice; none is skipped), and no \
-                 VERIFIED range above the held one is committed. Fix what that line names; a later start \
-                 resolves the old rows"
+                 it, starting at {held_start}, is held (its replay decision could not be recorded, a newer \
+                 release wrote it, or it was closed for what its spool held before; see the line logged \
+                 for it above). The engine reads both ranges again from the held start (some ranges may \
+                 be archived twice; none is skipped), and no VERIFIED range above the held one is \
+                 committed. Fix what that line names; a later start resolves the old rows"
             );
         }
         for marker in rewinds.markers() {
@@ -6904,9 +6924,9 @@ impl Engine {
                 tracing::warn!(
                     batch_id = %rec.batch_id,
                     "recovery: not committing a VERIFIED range above a range of the same source that is \
-                     being read again or is held (its replay decision could not be recorded, or a newer \
-                     release wrote it); it stays VERIFIED, and is committed once the source has committed \
-                     past it; nothing to do"
+                     being read again or is held (its replay decision could not be recorded, a newer \
+                     release wrote it, or it was closed for what its spool held before); it stays \
+                     VERIFIED, and is committed once the source has committed past it; nothing to do"
                 );
                 summary.still_pending += 1;
                 let at_hold = self
@@ -7101,6 +7121,18 @@ impl Engine {
         mx.source_replay_refused_total
             .with_label_values(&[tenant.as_str(), source_type.as_str()])
             .inc();
+    }
+
+    /// Whether `rec` is of what a spool held before it was replaced or written
+    /// over. Its commit does not move the position: that is of what the spool
+    /// holds since, and no marker tells the two apart when the first page is the
+    /// same.
+    fn is_of_the_content_before(&self, rec: &BatchRecord) -> bool {
+        let ProgressMarker::SyslogSpool { path, .. } = &rec.progress_end else {
+            return false;
+        };
+        let begun = self.begun_again.get(path);
+        begun.is_some_and(|begun| rec.created_at < begun.created_at)
     }
 
     /// Whether `rec`'s source has committed past the end of its range, in the
@@ -7411,6 +7443,8 @@ impl Engine {
         if let Err(e) = &copy {
             tracing::error!(batch_id = %rec.batch_id, error = %e, "recovery could not check whether a VERIFIED range is already committed; it stays VERIFIED and is settled by a later pass");
         }
+        // A batch of what a spool held before it was written over moves nothing.
+        let is_before = self.is_of_the_content_before(rec);
         if let Some(adapter) = self.adapters.get_mut(&rec.source_type) {
             failpoints::hit(failpoints::BEFORE_SOURCE_COMMIT);
             if let ProgressMarker::SyslogSpool { path, .. } = &rec.progress_end {
@@ -7419,7 +7453,11 @@ impl Engine {
                     spools.forget_confirmed(path);
                 }
             }
-            match (adapter.commit_progress(&rec.progress_end).await, &copy) {
+            let moved = match is_before {
+                true => Ok(()),
+                false => adapter.commit_progress(&rec.progress_end).await,
+            };
+            match (moved, &copy) {
                 (Ok(()), Err(_)) => {
                     summary.still_pending += 1;
                     self.unsettled
@@ -7610,10 +7648,46 @@ impl Engine {
                 }
             }
         }
+        // A running engine that finds a spool replaced or truncated reads it from
+        // byte 0. If it stopped before a batch of that was committed, the newest
+        // committed row is still of the old content, and the first page of the two
+        // can be the same. So the start goes on from byte 0 as well, and what is
+        // VERIFIED of the new content moves the position up again.
+        self.begun_again.clear();
+        if !spool_cursors.is_empty() {
+            let of = SourceType::SyslogSpool;
+            for row in self.store.begun_again_since_the_last_commit(of).await? {
+                if let ProgressMarker::SyslogSpool { path, .. } = &row.progress_end {
+                    self.begun_again.insert(path.clone(), row);
+                }
+            }
+        }
         if let Some(a) = self.adapters.get_mut(&SourceType::SyslogSpool) {
             if let Some(ss) = a.as_any_mut().downcast_mut::<SyslogSpoolSource>() {
                 for c in spool_cursors {
                     disagreements.extend(Disagreement::of_file(&c));
+                    let begun = self.begun_again.get(&c.path).map(|row| &row.progress_end);
+                    if let Some(ProgressMarker::SyslogSpool {
+                        inode,
+                        file_size,
+                        content_fingerprint,
+                        ..
+                    }) = begun
+                    {
+                        tracing::info!(
+                            path = c.path,
+                            committed_byte = c.end_byte,
+                            "syslog spool {} was replaced or written over after its last committed \
+                             batch, which ends at byte {}, and no batch of what it holds since is \
+                             committed. It is read from its start, but for what is VERIFIED of it; \
+                             nothing to do",
+                            c.path,
+                            c.end_byte
+                        );
+                        let content = content_fingerprint.clone();
+                        ss.seed_committed_from(&c.path, 0, *inode, *file_size, content);
+                        continue;
+                    }
                     ss.seed_committed_from(
                         &c.path,
                         c.end_byte,

@@ -216,6 +216,18 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn begun_again_since_the_last_commit(
+        &self,
+        source_type: SourceType,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        self.within(
+            "begun_again_since_the_last_commit",
+            self.scan,
+            self.inner.begun_again_since_the_last_commit(source_type),
+        )
+        .await
+    }
+
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.within(
             "list_failed_batches",
