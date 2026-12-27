@@ -82,6 +82,8 @@ struct Rare {
     /// `(inode, read_byte)` recorded when a replay rewound this cursor: which
     /// file the rewound position belongs to, valid only while `read_byte` is
     /// still where the rewind put it (a later read supersedes it with `seen`).
+    /// Cleared as `handed_on` is: a new file at the path is read from byte 0,
+    /// where the rewind of the old one can have put the cursor.
     rewound_for: Option<(u64, u64)>,
     /// A committed range that covers the whole file, waiting out the quiet
     /// period before `delete_after_commit` may remove it (#619). Boxed again:
@@ -111,8 +113,11 @@ struct Rare {
     /// The digest of every byte below the committed point and below the end of
     /// each read after it, by position. What failed is read again from one of
     /// these, and the cursor's digest is of more by then: it goes on from this
-    /// one. Else the file would have none any more, and none is deleted without
-    /// one. Kept only with `delete_after_commit`.
+    /// one. Else the file would have none any more. None is deleted without
+    /// one, and it is what shows that a range which failed is archived by a
+    /// later row. With `delete_after_commit` they are kept for as long as the
+    /// file is; without it only while something above the committed point is
+    /// read and not committed ([`FileCursor::drop_digests_if_settled`]).
     digests: Vec<(u64, SeededDigest)>,
 }
 
@@ -176,6 +181,7 @@ impl FileCursor {
         self.set_stopped_short(false);
         self.archived_before = false;
         self.set_store_answer(None);
+        self.set_rewound_for(None);
         self.set_rare(false, |rare| {
             rare.said_to_be_kept = false;
             rare.digests.clear();
@@ -203,6 +209,15 @@ impl FileCursor {
                 rare.digests.remove(1);
             }
         });
+    }
+
+    /// Nothing above the committed point is read, or it is read again from
+    /// there: the cursor's own digest is all that is needed. Without
+    /// `delete_after_commit` every file ever archived would keep some else.
+    fn drop_digests_if_settled(&mut self) {
+        if self.read_byte <= self.committed_byte {
+            self.set_rare(false, |rare| rare.digests = Vec::new());
+        }
     }
 
     /// Everything below `at` is committed, and `digest` is of that. Nothing
@@ -4528,6 +4543,7 @@ impl FileSource {
                 .map(|tail| tail.fingerprint.clone()),
             ctime: id.ctime.map(|at| at.to_rfc3339()),
             prefix_digest: None,
+            born: None,
         }
     }
 
@@ -4550,6 +4566,7 @@ impl FileSource {
             end,
             verbatim,
             identity,
+            born,
             discontinuity,
             descriptor,
             start_tail,
@@ -4641,6 +4658,12 @@ impl FileSource {
                     cursor.note_committed_digest(at, Some(digest));
                 }
             }
+        } else if cursor.digests().is_empty() && end > start {
+            // What this read is taken of, should it be read again.
+            let below = PrefixState::seed_at(cursor.prefix.as_ref(), start);
+            cursor.note_committed_digest(start, below);
+        }
+        if self.delete_after_commit || end > start {
             let digest = prefix_digest.as_ref().and_then(SeededDigest::of);
             cursor.note_digest(start, end, digest);
         }
@@ -4665,7 +4688,8 @@ impl FileSource {
                 end,
                 identity.pages.tail().as_ref(),
             )
-            .with_prefix_digest(prefix_digest),
+            .with_prefix_digest(prefix_digest)
+            .with_born(born.map(|at| at.to_rfc3339())),
             records,
             first_timestamp: None,
             last_timestamp: None,
@@ -5351,7 +5375,8 @@ impl FileSource {
         if data.is_empty() || (data.len() as u64) < len {
             return Ok(None);
         }
-        let mut identity = Self::identity_of(&file.metadata().await?);
+        let md = file.metadata().await?;
+        let (mut identity, born) = (Self::identity_of(&md), continuity::born_beside(&file, &md));
         let end = from + len;
         let records = vec![data];
         let tail = continuity::Tail::at(end, tail_of_read(&below, &records, false));
@@ -5364,6 +5389,7 @@ impl FileSource {
             at_end: end >= identity.file_size,
             verbatim: true,
             identity,
+            born,
             discontinuity: None,
             descriptor: None,
             start_tail: continuity::Tail::at(from, ContentFingerprint::of_tail(&below)),
@@ -5375,7 +5401,8 @@ impl FileSource {
     }
 
     /// What `path`'s cursor knows of the bytes of the file `inode` below `at`, for
-    /// a read of it through a descriptor. Known only with `delete_after_commit`.
+    /// a read of it through a descriptor. Asked only with `delete_after_commit`: the
+    /// digest is for the check before a delete.
     fn below_of(&self, path: &str, inode: u64, at: u64) -> Option<PrefixState> {
         if !self.delete_after_commit {
             return None;
@@ -5433,7 +5460,8 @@ impl FileSource {
                 slice.end,
                 slice.identity.pages.tail().as_ref(),
             )
-            .with_prefix_digest(PrefixState::digest_at(slice.prefix.as_ref(), slice.end)),
+            .with_prefix_digest(PrefixState::digest_at(slice.prefix.as_ref(), slice.end))
+            .with_born(slice.born.map(|at| at.to_rfc3339())),
             records: slice.records,
             first_timestamp: None,
             last_timestamp: None,
@@ -5790,6 +5818,7 @@ impl FileSource {
             tail_fingerprint: at.tail,
             ctime: seen.map(|seen| seen.to_rfc3339()),
             prefix_digest: prefix,
+            born: None,
         };
         self.resumed.insert(path.to_string(), marker);
     }
@@ -6296,6 +6325,15 @@ impl FileSource {
     pub fn fail_rereads(&mut self, reads: usize, hold_for: Duration) {
         self.rereads_to_fail = reads;
         self.hold_for = hold_for;
+    }
+
+    /// For tests in other crates: no digest of what was read before is kept, as
+    /// after more reads than the source keeps them of.
+    #[doc(hidden)]
+    pub fn forget_digests(&mut self) {
+        for cursor in self.cursors.values_mut() {
+            cursor.set_rare(false, |rare| rare.digests.clear());
+        }
     }
 
     /// For tests in other crates: keep at most `files` descriptors.
@@ -6947,7 +6985,8 @@ impl FileSource {
             } else {
                 vec![data]
             };
-            let identity = Self::identity_of(&file.metadata().await?);
+            let md = file.metadata().await?;
+            let identity = Self::identity_of(&md);
             // A whole file is one record: it cannot stop inside a file, so a
             // recorded window of it is not rebuilt as cut (#626).
             let cut = match cut {
@@ -6964,6 +7003,7 @@ impl FileSource {
                 at_end: end >= identity.file_size,
                 verbatim: true,
                 identity,
+                born: continuity::born_beside(&file, &md),
                 discontinuity,
                 descriptor: None,
                 start_tail: None,
@@ -7060,7 +7100,9 @@ impl FileSource {
         }
         // fstat on the descriptor we READ from — the same file even if the
         // path was rotated away mid-read (#65).
-        let identity = Self::identity_of(&reader.get_ref().get_ref().metadata().await?);
+        let file = reader.get_ref().get_ref();
+        let md = file.metadata().await?;
+        let identity = Self::identity_of(&md);
         if let (CutOutcome::None, Some(c)) = (&cut_outcome, cut) {
             if pos == c {
                 cut_outcome = CutOutcome::Reached(c);
@@ -7074,6 +7116,7 @@ impl FileSource {
             at_end: no_more_lines || pos >= identity.file_size,
             verbatim: false,
             identity,
+            born: continuity::born_beside(file, &md),
             discontinuity,
             descriptor: None,
             start_tail: None,
@@ -7546,6 +7589,9 @@ struct SliceRead {
     verbatim: bool,
     /// The identity the read observed, from the open descriptor.
     identity: FileIdentity,
+    /// When the file was made. Not as text: a pass keeps one of these for each
+    /// file it opens.
+    born: Option<DateTime<Utc>>,
     /// Set when the read position could not be applied to the file found at
     /// the path, and the read restarted at byte 0.
     discontinuity: Option<Discontinuity>,
@@ -8654,10 +8700,8 @@ impl SourceAdapter for FileSource {
                 return Ok(());
             }
             c.committed_byte = *end_byte;
-            if self.delete_after_commit {
-                let digest = marker.prefix_digest().and_then(SeededDigest::of);
-                c.note_committed_digest(*end_byte, digest);
-            }
+            let digest = marker.prefix_digest().and_then(SeededDigest::of);
+            c.note_committed_digest(*end_byte, digest);
             c.confirmed_for = crate::continuity::ConfirmedFile::of(
                 *marker_inode,
                 marker_content.as_ref(),
@@ -8682,6 +8726,9 @@ impl SourceAdapter for FileSource {
                 c.read_byte = *end_byte;
             }
             c.take_up_digest();
+            if !self.delete_after_commit {
+                c.drop_digests_if_settled();
+            }
             if recovered {
                 // Whatever its end, a recovered commit judged current
                 // describes the file now at the path, and the seed may
@@ -9022,7 +9069,7 @@ impl SourceAdapter for FileSource {
                      new file with the inode number of the old one, the range is not in it. If it \
                      is the same file, as after its clock was set back or on overlayfs, the range \
                      can be archived with the rest of it, and `vtopctl audit-coverage` shows \
-                     whether it is. The audit cannot tell the two apart"
+                     whether it is, or lists it as undecided"
                 ))),
                 Err(error) => Some(VtopError::Source(format!(
                     "cannot replay file {path} at byte {start_byte}: it cannot be opened or read \
@@ -9077,6 +9124,9 @@ impl SourceAdapter for FileSource {
         }
         c.set_rewound_for(current_inode.map(|inode| (inode, c.read_byte)));
         c.take_up_digest();
+        if !self.delete_after_commit {
+            c.drop_digests_if_settled();
+        }
         // These bytes will be handed out again, with fresh records.
         c.generations.reissue_from(c.read_byte);
         tracing::warn!(
@@ -10500,6 +10550,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         assert_eq!(
             fs.committed_through(&replacement),
@@ -10540,6 +10591,7 @@ mod tests {
             tail_fingerprint: tail,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         let whole = fp(&bytes);
@@ -10664,6 +10716,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         fs.seed_committed_from(&path, 40, Some(inode), Some(100), content, None);
@@ -10860,6 +10913,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
+            born: None,
         };
         let range = ReplayRange {
             start: marker(0, 0),
@@ -11091,6 +11145,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         fs.commit_progress(&marker).await.unwrap();
         assert!(
@@ -12150,6 +12205,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         std::fs::write(&path, "z\n").unwrap();
         let err = fs
@@ -12489,6 +12545,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         fs.commit_progress(&recovered).await.unwrap();
 
@@ -12532,6 +12589,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         fs.commit_progress(&recovered).await.unwrap();
 
@@ -12621,6 +12679,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
         // Nothing replayed or read yet: no identity, so nothing to report for a
@@ -12885,6 +12944,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             fs.commit_progress(&recovered).await.unwrap();
             std::fs::OpenOptions::new()
@@ -12945,6 +13005,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             fs.commit_progress(&recovered).await.unwrap();
 
@@ -14221,6 +14282,7 @@ mod tests {
                 tail_fingerprint: None,
                 ctime: None,
                 prefix_digest: None,
+                born: None,
             };
             fs.keep_for_range(&marker(0), &marker(4), given_up);
             read_and_commit(&mut fs, &path).await;
@@ -18178,6 +18240,7 @@ mod tests {
             tail_fingerprint: None,
             ctime: None,
             prefix_digest: None,
+            born: None,
         };
         let range = ReplayRange {
             start: marker(0),
@@ -18530,6 +18593,7 @@ mod tests {
                 ctime: None,
                 pages: continuity::Pages::default(),
             },
+            born: None,
             discontinuity: None,
             start_tail: None,
             descriptor: None,
@@ -18641,6 +18705,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: page,
             tail_fingerprint: ContentFingerprint::of_tail(b"one\ntwo\n"),
+            born: None,
         };
         assert!(fs.replay_rotated(&marker).unwrap());
         assert_eq!(fs.rotated.len(), 2, "the other file's record is left alone");
@@ -19267,6 +19332,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
+            born: None,
         };
         fs.commit_progress(&marker).await.unwrap();
         let seen = fs.cursors[&path].seen.as_ref().unwrap();
@@ -19702,6 +19768,7 @@ mod tests {
             prefix_digest: None,
             content_fingerprint: None,
             tail_fingerprint: None,
+            born: None,
         }
     }
 
@@ -19797,6 +19864,43 @@ mod tests {
         // While the head is where the rewind left it, the rewound file counts.
         fs.cursors.get_mut("/a").unwrap().read_byte = 5;
         assert_eq!(fs.read_position(&marker_at("/a", 0, 5, Some(41))), Some(5));
+    }
+
+    /// The first range of a file was handed back, so the cursor was put back to
+    /// byte 0. Then the path has a new file, which is read from byte 0 too: that
+    /// is not the old one's range.
+    #[test]
+    fn a_rewind_does_not_speak_for_the_next_file_at_the_path() {
+        let seen = |inode| FileIdentity {
+            inode: Some(inode),
+            file_size: 9,
+            mtime: None,
+            ctime: None,
+            pages: continuity::Pages::default(),
+        };
+        let why = Discontinuity::Rotated { from: 41, to: 42 };
+        for the_read_fails in [false, true] {
+            let mut fs = FileSource::new(vec![], TelemetryFormat::Raw, false);
+            let mut cursor = FileCursor {
+                seen: Some(seen(41)),
+                ..FileCursor::default()
+            };
+            cursor.set_rewound_for(Some((41, 0)));
+            fs.cursors.insert("/a".to_owned(), cursor);
+            let of = |inode| marker_at("/a", 0, 0, Some(inode));
+            assert_eq!(fs.read_position(&of(41)), Some(0), "the control");
+            if the_read_fails {
+                let failed = SliceError {
+                    error: VtopError::Source("the read failed".into()),
+                    restart: Some(Box::new((why, seen(42)))),
+                };
+                fs.apply_failed_read("/a", failed);
+            } else {
+                fs.start_on("/a", why, seen(42));
+            }
+            assert_eq!(fs.read_position(&of(41)), None, "{the_read_fails}");
+            assert_eq!(fs.read_position(&of(42)), Some(0), "{the_read_fails}");
+        }
     }
 
     /// Which replays are bound to the end of the window that failed: a range

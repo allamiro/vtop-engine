@@ -2231,6 +2231,7 @@ mod tests {
             tail_fingerprint: below(end_byte).and_then(ContentFingerprint::of_tail),
             ctime: None,
             prefix_digest: digest(end_byte),
+            born: None,
         };
         let at = created_at(at);
         BatchRecord {
