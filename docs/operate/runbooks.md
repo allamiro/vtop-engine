@@ -1143,7 +1143,8 @@ the log:
   short, or the broker did not give the id (brokers before Kafka 2.8, or a principal
   that may not describe the topic; a WARN line `could not ask the broker for topic
   ids` says so when the request fails). The engine keeps its position. If the new log is shorter
-  than that, Kafka answers out of range and `auto_offset_reset` applies. If it is
+  than that, Kafka answers out of range and `auto_offset_reset` applies (with `latest`,
+  what the new log holds is skipped, in every release before v0.13.0). If it is
   as long or longer, **the records below the position are skipped without an
   error**.
 
