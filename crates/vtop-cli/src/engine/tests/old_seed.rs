@@ -805,6 +805,148 @@ async fn the_last_line_does_not_wait_for_a_range_that_the_spool_does_not_hold() 
     }
 }
 
+/// When the engine finds that the spool was written over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// It cannot be opened at the start, and can be opened after it.
+    OnceItCanBeOpened,
+    /// It was moved away before the start, and is moved back after it.
+    OnceItIsThere,
+    /// The engine runs.
+    WhileItRuns,
+}
+
+/// The same, but no start can tell that the spool does not hold the range: only the first
+/// read of the new content can. Two batches of the old content failed, and one before
+/// them is committed. The new content ends within the range of the first, or within that
+/// of the second. No line of it is skipped, and none waits.
+async fn the_new_lines_are_archived_when(source: Source, seen: Seen) {
+    use std::os::unix::fs::PermissionsExt;
+    for lines in [2, 4] {
+        let mut rig = Rig::new(source, false);
+        rig.start().await;
+        let page = format!("{:x<4099}\n", "page ");
+        std::fs::write(rig.path(), &page).unwrap();
+        rig.write("first", 1);
+        rig.settle().await;
+        assert!(rig.has(0, &[BatchState::SourceCommitted]).await);
+        for _ in 0..1_000 {
+            rig.store.refuse_once("-b4120-");
+            rig.store.refuse_once("-b4160-");
+        }
+        rig.write("old", 6);
+        for start in [4_120, 4_160] {
+            let failed = [BatchState::Failed, BatchState::ReplayRequired];
+            rig.until(start, &failed).await;
+        }
+        let mode = |rig: &Rig, mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(rig.path(), mode).unwrap();
+        };
+        if seen != Seen::WhileItRuns {
+            rig.engine = None;
+        }
+        if seen == Seen::OnceItIsThere {
+            let away = tempfile::tempdir().unwrap();
+            let aside = away.path().join("aside");
+            std::fs::rename(rig.path(), &aside).unwrap();
+            rig.start().await;
+            rig.settle().await;
+            std::fs::rename(&aside, rig.path()).unwrap();
+        }
+        std::fs::write(rig.path(), &page).unwrap();
+        rig.write("new", lines);
+        if seen == Seen::OnceItCanBeOpened {
+            mode(&rig, 0o000);
+            rig.start().await;
+            rig.settle().await;
+            mode(&rig, 0o644);
+        }
+        rig.store.refused.lock().unwrap().clear();
+        rig.settle().await;
+        let [missing, _] = rig.missing_and_twice().await;
+        let missing: Vec<_> = missing.iter().filter(|l| l.starts_with("new")).collect();
+        assert!(
+            missing.is_empty(),
+            "{source:?}, {seen:?}, {lines} lines: {missing:?}: {:?}",
+            rig.rows().await
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_new_lines_are_archived_when_the_spool_cannot_be_opened_at_the_start() {
+    the_new_lines_are_archived_when(Source::SyslogSpool, Seen::OnceItCanBeOpened).await;
+}
+
+#[tokio::test]
+async fn the_new_lines_are_archived_when_there_is_no_spool_at_the_start() {
+    the_new_lines_are_archived_when(Source::SyslogSpool, Seen::OnceItIsThere).await;
+}
+
+#[tokio::test]
+async fn the_new_lines_are_archived_when_a_spool_is_written_over_while_the_engine_runs() {
+    the_new_lines_are_archived_when(Source::SyslogSpool, Seen::WhileItRuns).await;
+}
+
+/// A file goes on from its last lines, which tell it apart at a start.
+#[tokio::test]
+async fn the_new_lines_are_archived_when_a_file_is_written_over() {
+    for seen in [
+        Seen::OnceItCanBeOpened,
+        Seen::OnceItIsThere,
+        Seen::WhileItRuns,
+    ] {
+        the_new_lines_are_archived_when(Source::File, seen).await;
+    }
+}
+
+/// The first batch of the spool is archived and not recorded as committed, and the one after
+/// it failed. The spool is written over and still holds the ranges of both. It is shorter
+/// than it was when the second was read, and only that shows it. The start commits the
+/// first, and does not go on from its end. With no commit before, or one of what the spool
+/// held before both.
+#[tokio::test]
+async fn a_spool_shorter_than_at_its_last_batch_is_read_from_its_start() {
+    for committed in [false, true] {
+        let mut rig = Rig::new(Source::SyslogSpool, false);
+        let page = format!("{:x<4099}\n", "page ");
+        std::fs::write(rig.path(), &page).unwrap();
+        if committed {
+            rig.start().await;
+            rig.write("before", 5);
+            rig.settle().await;
+            assert!(rig.has(0, &[BatchState::SourceCommitted]).await);
+            std::fs::write(rig.path(), &page).unwrap();
+        }
+        rig.write("first", 1);
+        let refused = [LedgerWrite::To(BatchState::SourceCommitted); 1_000];
+        rig.start_with(&refused).await;
+        for _ in 0..1_000 {
+            rig.store.refuse_once("-b4120-");
+        }
+        rig.until(0, &[BatchState::Verified]).await;
+        // The third of them is in no batch.
+        rig.write("old", 3);
+        let failed = [BatchState::Failed, BatchState::ReplayRequired];
+        rig.until(4_120, &failed).await;
+        rig.engine = None;
+        rig.store.refused.lock().unwrap().clear();
+
+        std::fs::write(rig.path(), &page).unwrap();
+        rig.write("new", 3);
+        rig.start().await;
+        rig.settle().await;
+        let [missing, _] = rig.missing_and_twice().await;
+        let missing: Vec<_> = missing.iter().filter(|l| l.starts_with("new")).collect();
+        assert!(
+            missing.is_empty(),
+            "a commit before: {committed}: {missing:?}: {:?}",
+            rig.rows().await
+        );
+    }
+}
+
 /// What a start finds at the path of a spool whose last batch is VERIFIED.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Finds {
