@@ -1,0 +1,17 @@
+name: patience (throwaway)
+on:
+  push:
+    branches: ["scratch/patience*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  play:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: cp -r .github/scratch "$RUNNER_TEMP/scratch"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python3 "$RUNNER_TEMP/scratch/patience.py"
