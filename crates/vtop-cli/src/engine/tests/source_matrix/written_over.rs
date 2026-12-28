@@ -618,6 +618,88 @@ async fn the_last_line_does_not_wait_for_a_range_that_the_file_does_not_hold() {
     }
 }
 
+/// When the engine finds that the file was written over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// The file cannot be opened at the start, and can be opened after it.
+    OnceItCanBeOpened,
+    /// There is no file at the start, and it is written after it.
+    OnceItIsThere,
+    /// The engine runs.
+    WhileItRuns,
+}
+
+/// The same, but no start can tell that the file does not hold the range: only the first
+/// read of the new content can.
+async fn the_last_line_does_not_wait_when(seen: Seen) {
+    use std::os::unix::fs::PermissionsExt;
+    for source in [Source::SyslogSpool, Source::File] {
+        let at = format!("{source:?}, {seen:?}");
+        let mut rig = two_to_a_batch(source, &format!("last-line-{seen:?}")).await;
+        let page = write_the_page(&mut rig).await;
+        rig.write_lines(APP, "first", 1, LINE).await;
+        rig.settle().await;
+        let ledger = FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        for _ in 0..1_000 {
+            rig.store.refuse_once("-b4200-");
+            rig.store.refuse_once("-b4400-");
+        }
+        rig.write_lines(APP, "old", 6, LINE).await;
+        rig.passes_until("two batches failed", |rows| {
+            [4_200, 4_400].iter().all(|start| {
+                rows.iter().any(|row| {
+                    start_position(&row.progress_start) == *start
+                        && [BatchState::Failed, BatchState::ReplayRequired].contains(&row.state)
+                })
+            })
+        })
+        .await;
+        let mode = |rig: &Rig, mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(rig.path(APP), mode).unwrap();
+        };
+        if seen != Seen::WhileItRuns {
+            rig.stop();
+        }
+        if seen == Seen::OnceItIsThere {
+            std::fs::remove_file(rig.path(APP)).unwrap();
+            rig.start().await;
+            rig.settle().await;
+        }
+        std::fs::write(rig.path(APP), &page).unwrap();
+        // The last of them begins the range of the second batch.
+        rig.write_lines(APP, "new", 4, LINE).await;
+        if seen == Seen::OnceItCanBeOpened {
+            mode(&rig, 0o000);
+            rig.start().await;
+            rig.settle().await;
+            mode(&rig, 0o644);
+        }
+        rig.store.refused.lock().unwrap().clear();
+        ledger.armed.lock().unwrap().clear();
+        rig.settle().await;
+        // Nothing has the lines of the batches that failed.
+        let lost = lost_but_for(&rig, "old").await;
+        assert_eq!(lost, Vec::<String>::new(), "{at}");
+        rig.stop();
+    }
+}
+
+#[tokio::test]
+async fn the_last_line_does_not_wait_when_the_file_cannot_be_opened_at_the_start() {
+    the_last_line_does_not_wait_when(Seen::OnceItCanBeOpened).await;
+}
+
+#[tokio::test]
+async fn the_last_line_does_not_wait_when_there_is_no_file_at_the_start() {
+    the_last_line_does_not_wait_when(Seen::OnceItIsThere).await;
+}
+
+#[tokio::test]
+async fn the_last_line_does_not_wait_when_the_file_is_written_over_while_the_engine_runs() {
+    the_last_line_does_not_wait_when(Seen::WhileItRuns).await;
+}
+
 /// What became of the last batch of the old content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Last {
