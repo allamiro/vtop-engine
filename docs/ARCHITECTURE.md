@@ -491,6 +491,24 @@ What follows from that, in the engine:
   has the inode and the offset only. File markers also record, since #620,
   the fingerprint of the page that ends at their `end_byte`, so the seed
   catches a rewrite that kept the first page as well (below).
+- **A spool is read on only where the ledger shows that it goes on.** A spool
+  marker has no fingerprint of its last page, so a spool that was written over in
+  place with the same first page, and is as long as before again, is not told
+  from the old one by its seed. The rows that were made after its newest
+  committed one (`StateStore::rows_since_the_last_commit`) tell more, and the
+  start reads them in the order in which they were made (`spool_start.rs`):
+  - One that begins below the committed end says that the running engine found the
+    spool begun again: nothing of the same content is handed back below what is
+    committed of it. The spool is then seeded at byte 0.
+  - A `VERIFIED` one that begins right where the spool goes on is committed, and
+    moves the position to its end. One that begins above that waits, and what is
+    below it is read first.
+  - A row that is older than the newest committed one can be of the old content. If
+    it is `VERIFIED` it is recorded as committed, and never moves the position. If
+    it failed, its range is read on the way, or not at all.
+
+  Where the rows leave a doubt, a range is read twice. What no row shows is in the
+  [known limitations](reference/limitations.md).
 - **The bytes below the read position are evidence too** (#620). Every file
   read fingerprints the page (at most 4 KiB) that ends where it stopped,
   from the bytes it consumed, and the next read - and a seed after a

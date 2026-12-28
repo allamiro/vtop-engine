@@ -382,19 +382,25 @@ pub trait StateStore: Send + Sync {
         &self,
         under: Option<&str>,
         limit: u32,
-    ) -> Result<Vec<String>, VtopError> {
-        let rows = self.list_batches().await?.into_iter();
-        Ok(rows
-            .filter(|row| row.state == BatchState::SourceCommitted)
-            .filter_map(|row| row.object_uri)
-            .filter(|uri| under.is_none_or(|under| uri.starts_with(under)))
-            .take(limit as usize)
-            .collect())
-    }
+    ) -> Result<Vec<String>, VtopError>;
 
     /// Batches that have entered the store but reached neither terminal state
     /// (`SOURCE_COMMITTED`, `SUPERSEDED`) — the recovery work-list.
     async fn list_incomplete_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
+
+    /// The rows of `source_type` that are not committed and were created after the
+    /// newest `SOURCE_COMMITTED` row of their path, the oldest first, closed ones
+    /// (`SUPERSEDED`) with them. The path is the one in the row's marker, as in
+    /// [`StateStore::committed_cursors`]. Of a path with no committed row it is
+    /// every row.
+    ///
+    /// SQLite also keeps the order in which the rows were written. A row that is
+    /// newer by its time and older by that order is left out: a release before
+    /// v0.12.7 wrote such rows after the clock was set back.
+    async fn rows_since_the_last_commit(
+        &self,
+        source_type: SourceType,
+    ) -> Result<Vec<BatchRecord>, VtopError>;
 
     /// Batches in the `FAILED` terminal state.
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError>;
@@ -408,29 +414,14 @@ pub trait StateStore: Send + Sync {
     /// committed rows over one range naming two objects, and every record of
     /// the range archived twice (the `verification-failed` DR drill). Only
     /// rows that waited are asked about (held back, or left by recovery), so
-    /// this is not on the pipeline's path.
-    ///
-    /// The default filters [`StateStore::list_batches`], which is right for
-    /// any store and reads the whole ledger; the SQL stores answer it with
-    /// one query on the `(source_type, source_name)` index.
+    /// this is not on the pipeline's path. The stores answer it with one query on
+    /// the `(source_type, source_name)` index.
     async fn committed_batches_with_digest(
         &self,
         source_type: SourceType,
         source_name: &str,
         object_sha256: &str,
-    ) -> Result<Vec<BatchRecord>, VtopError> {
-        Ok(self
-            .list_batches()
-            .await?
-            .into_iter()
-            .filter(|b| {
-                b.state == BatchState::SourceCommitted
-                    && b.source_type == source_type
-                    && b.source_name == source_name
-                    && b.object_sha256.as_deref() == Some(object_sha256)
-            })
-            .collect())
-    }
+    ) -> Result<Vec<BatchRecord>, VtopError>;
 
     /// Mark a batch `FAILED` with an error message (legal from any state).
     async fn mark_failed(&self, batch_id: &str, message: &str) -> Result<(), VtopError>;
@@ -678,6 +669,29 @@ mod tests {
         ) -> Result<(), VtopError> {
             self.0.for_each_file_range(source_type, paths, visit).await
         }
+        async fn newest_object_uris(
+            &self,
+            under: Option<&str>,
+            limit: u32,
+        ) -> Result<Vec<String>, VtopError> {
+            self.0.newest_object_uris(under, limit).await
+        }
+        async fn rows_since_the_last_commit(
+            &self,
+            source_type: SourceType,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0.rows_since_the_last_commit(source_type).await
+        }
+        async fn committed_batches_with_digest(
+            &self,
+            source_type: SourceType,
+            source_name: &str,
+            object_sha256: &str,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            self.0
+                .committed_batches_with_digest(source_type, source_name, object_sha256)
+                .await
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             self.0.list_batches().await
         }
@@ -721,19 +735,6 @@ mod tests {
         ) -> Result<u64, VtopError> {
             self.0.prune_listed(older_than, batch_ids).await
         }
-    }
-
-    /// The default `committed_batches_with_digest` (#986), the answer of any
-    /// store without its own query, finds the same rows the SQL stores'
-    /// query does: both SQL stores override it, so the battery run against
-    /// them never reached the default's filter.
-    #[tokio::test]
-    async fn the_default_committed_batches_with_digest_filters_like_the_sql_stores() {
-        let store = Defaults(SqliteStateStore::connect("sqlite::memory:").await.unwrap());
-        crate::test_battery::committed_batches_with_digest_are_the_committed_rows_of_one_source(
-            &store,
-        )
-        .await;
     }
 
     /// A store with no audit table refuses an audit read by name instead of

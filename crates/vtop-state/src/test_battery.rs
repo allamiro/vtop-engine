@@ -100,6 +100,7 @@ pub async fn run_all(store: &dyn StateStore) {
     the_seal_instant_is_written_with_the_row_and_read_back_by_every_read(store).await;
     committed_batches_with_digest_are_the_committed_rows_of_one_source(store).await;
     the_newest_object_uris_are_the_committed_ones_of_a_bucket(store).await;
+    the_rows_since_the_last_commit_of_a_path_are_told(store).await;
     // Last: it claims every claimable row on the shared store.
     a_superseded_row_is_terminal_and_never_recovery_work(store).await;
 }
@@ -1721,13 +1722,86 @@ async fn lists_incomplete_and_failed(store: &dyn StateStore) {
     assert!(fail_ids.contains(&"fail-1"));
 }
 
+/// What is not committed and newer than every committed row of its path, the
+/// oldest first, closed or not. Not a row as old as the last commit, not one of
+/// another source type, and every row of a path that has no commit. A row is of
+/// the path its marker names.
+async fn the_rows_since_the_last_commit_of_a_path_are_told(store: &dyn StateStore) {
+    use BatchState::{ReplayRequired, SourceCommitted, Superseded, Verified};
+    let spool = SourceType::SyslogSpool;
+    let path = "/since.log";
+    // The path, the first byte, the second it was made in, and its state.
+    for (id, of, path, start_byte, second, to) in [
+        ("since-old", &spool, path, 0, 1, None),
+        ("since-1", &spool, path, 0, 2, Some(SourceCommitted)),
+        ("since-same", &spool, path, 0, 3, None),
+        ("since-2", &spool, path, 5, 3, Some(SourceCommitted)),
+        ("since-closed", &spool, path, 0, 5, Some(Superseded)),
+        ("since-failed", &spool, path, 0, 4, Some(ReplayRequired)),
+        ("since-verified", &spool, path, 0, 6, Some(Verified)),
+        ("since-above", &spool, path, 5, 7, None),
+        ("since-alone", &spool, "/alone.log", 0, 1, None),
+        ("since-file", &SourceType::File, path, 0, 8, None),
+    ] {
+        let mut row = sample_record(id);
+        let marker = ProgressMarker::SyslogSpool {
+            spool_id: "since".into(),
+            path: path.into(),
+            inode: Some(7),
+            start_byte,
+            end_byte: 10,
+            received_time_start: None,
+            received_time_end: None,
+            file_size: Some(10),
+            content_fingerprint: None,
+        };
+        row.source_type = of.clone();
+        row.source_name = "another name".into();
+        row.progress_start = marker.clone();
+        row.progress_end = marker;
+        row.created_at = format!("2026-01-01T00:00:{second:02}.000000000+00:00");
+        store.save_batch_state(&row).await.unwrap();
+        if matches!(to, Some(ReplayRequired | Superseded)) {
+            store.mark_failed(id, "a test").await.unwrap();
+        }
+        let steps: Vec<BatchState> = match to {
+            None => Vec::new(),
+            Some(to @ (ReplayRequired | Superseded)) => vec![to],
+            Some(to) => {
+                let until = LEGAL_WALK.iter().position(|state| *state == to).unwrap();
+                LEGAL_WALK[..=until].to_vec()
+            }
+        };
+        for state in steps {
+            let patch = BatchPatch::default();
+            store.update_batch_state(id, state, &patch).await.unwrap();
+        }
+    }
+    let rows = store.rows_since_the_last_commit(spool).await;
+    let rows = rows.unwrap();
+    let ids: Vec<&str> = rows
+        .iter()
+        .map(|row| row.batch_id.as_str())
+        .filter(|id| id.starts_with("since-"))
+        .collect();
+    let want = [
+        "since-alone",
+        "since-failed",
+        "since-closed",
+        "since-verified",
+        "since-above",
+    ];
+    assert_eq!(ids, want);
+    let closed = rows.iter().find(|row| row.batch_id == "since-closed");
+    assert_eq!(closed.map(|row| row.state), Some(Superseded));
+}
+
 /// The rows the engine checks before it commits a VERIFIED row that waited
 /// (the `verification-failed` DR drill): the COMMITTED rows of one source
 /// whose object has one digest. Not a row that is only VERIFIED (it has not
 /// committed anything), not a row of another source or source type, and not
-/// a row with another digest or none. Public so `store.rs` runs it against
-/// the trait's default as well, which neither SQL store uses.
-pub async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
+/// a row with another digest or none.
+async fn committed_batches_with_digest_are_the_committed_rows_of_one_source(
     store: &dyn StateStore,
 ) {
     // A file row carries a file marker; a Kafka row keeps the sample's.

@@ -216,6 +216,18 @@ impl StateStore for DeadlineStore {
         .await
     }
 
+    async fn rows_since_the_last_commit(
+        &self,
+        source_type: SourceType,
+    ) -> Result<Vec<BatchRecord>, VtopError> {
+        self.within(
+            "rows_since_the_last_commit",
+            self.scan,
+            self.inner.rows_since_the_last_commit(source_type),
+        )
+        .await
+    }
+
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
         self.within(
             "list_failed_batches",
@@ -409,6 +421,27 @@ mod tests {
         ) -> Result<(), VtopError> {
             never!()
         }
+        async fn newest_object_uris(
+            &self,
+            _: Option<&str>,
+            _: u32,
+        ) -> Result<Vec<String>, VtopError> {
+            never!()
+        }
+        async fn rows_since_the_last_commit(
+            &self,
+            _: SourceType,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            never!()
+        }
+        async fn committed_batches_with_digest(
+            &self,
+            _: SourceType,
+            _: &str,
+            _: &str,
+        ) -> Result<Vec<BatchRecord>, VtopError> {
+            never!()
+        }
         async fn list_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
             never!()
         }
@@ -513,6 +546,12 @@ mod tests {
             "list_incomplete_batches",
         );
         expired(store.list_failed_batches().await, "list_failed_batches");
+        expired(
+            store
+                .rows_since_the_last_commit(SourceType::SyslogSpool)
+                .await,
+            "rows_since_the_last_commit",
+        );
         expired(
             store
                 .committed_batches_with_digest(SourceType::File, "/a.log", "aa")
