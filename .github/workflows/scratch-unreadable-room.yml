@@ -1,0 +1,40 @@
+name: room for the other sources (throwaway)
+on:
+  push:
+    branches: ["scratch/unreadable-room"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-unreadable-room
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  room:
+    name: ${{ matrix.side }}
+    strategy:
+      fail-fast: false
+      matrix:
+        side: ["with the limit", "without the limit"]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: the tests of the waiting batches
+        run: |
+          set -o pipefail
+          F=crates/vtop-cli/src/engine/late.rs
+          if [ "${{ matrix.side }}" = "without the limit" ]; then
+            [ "$(grep -c 'rows.truncate(left.min(ROWS_OF_ONE_SOURCE));' $F)" = 1 ]
+            sed -i 's/rows.truncate(left.min(ROWS_OF_ONE_SOURCE));/rows.truncate(left);/' $F
+          fi
+          cargo test -p vtop-cli --features failpoints --lib --locked --no-fail-fast -- late:: 2>&1 | tee out.log || true
+          T=engine::late::tests::a_file_with_many_rows_leaves_room_for_the_others
+          if [ "${{ matrix.side }}" = "without the limit" ]; then
+            grep -q "^test $T ... FAILED" out.log
+          else
+            grep -q "^test $T ... ok" out.log && ! grep -q '\.\.\. FAILED' out.log && grep -q '^test result: ok' out.log
+          fi
