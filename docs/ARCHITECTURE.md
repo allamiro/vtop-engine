@@ -491,6 +491,39 @@ What follows from that, in the engine:
   has the inode and the offset only. File markers also record, since #620,
   the fingerprint of the page that ends at their `end_byte`, so the seed
   catches a rewrite that kept the first page as well (below).
+- **A spool is read on only where the ledger shows that it goes on.** A spool
+  marker has no fingerprint of its last page, so a spool that was written over in
+  place with the same first page, and is as long as before again, is not told
+  from the old one by its seed. The rows that were made after its newest
+  committed one (`StateStore::rows_since_the_last_commit`) tell more, and the
+  start reads them in the order in which they were made (`spool_start.rs`):
+  - One that begins below the committed end says that the spool was begun again:
+    a running engine hands nothing of the same content back below what is committed
+    of it. The spool is then seeded at byte 0. A start of v0.12.16 or older could
+    set the position back, so a row of such a release can say so of a spool that
+    only grew: it is then read twice.
+  - A `VERIFIED` one that begins right where the spool goes on is committed, and
+    moves the position to its end. One that begins above that waits, and what is
+    below it is read first.
+  - A row that is older than the newest committed one can be of the old content. If
+    it is `VERIFIED` it is recorded as committed, and never moves the position. If
+    it failed, its range is read on the way, or not at all.
+  - A row that is newer by its time or by the order in which SQLite keeps the rows,
+    and not by both, can be of either content. A release before v0.12.7 wrote such
+    rows after the clock was set back. If it begins below the committed end the spool
+    is read from byte 0, and every `VERIFIED` row since the last commit waits.
+    PostgreSQL keeps no second order: there a start goes by the time.
+  - If the spool at the path does not hold the range of a row any more, the
+    committed end and the rows before that one are of what it held before as well,
+    and what is there now is read from byte 0. That holds for a failed or a closed row too, but not for one that
+    is older than the newest committed one or than the new beginning. What is
+    `VERIFIED` of them is committed then. If the spool cannot be opened, the row
+    waits. If there is none at the path, only a row that begins right where the
+    spool goes on is committed. One above that waits until the spool is back, as
+    what is below it is not archived.
+
+  Where the rows leave a doubt, a range is read twice. What no row shows is in the
+  [known limitations](reference/limitations.md).
 - **The bytes below the read position are evidence too** (#620). Every file
   read fingerprints the page (at most 4 KiB) that ends where it stopped,
   from the bytes it consumed, and the next read - and a seed after a
