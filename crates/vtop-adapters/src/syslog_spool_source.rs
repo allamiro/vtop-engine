@@ -78,6 +78,36 @@ impl SpoolCursor {
         Some(observed)
     }
 
+    /// `range` was read from this spool, which was at least as long as it says then. A
+    /// start that could not open the spool knows only how long it was at the last commit.
+    /// If it is shorter than this at the next read, it was written over.
+    ///
+    /// Not once this process has read the spool: it saw then how long it was, and the
+    /// range can be of what the spool held before that.
+    fn was_as_long_as(&mut self, range: &ProgressMarker) {
+        let ProgressMarker::SyslogSpool {
+            inode,
+            end_byte,
+            file_size,
+            ..
+        } = range
+        else {
+            return;
+        };
+        let trusts_births = self.trusts_births();
+        let born = range.born().and_then(recorded_ctime);
+        // Only what a read saw has a time.
+        let Some(seen) = self.seen.as_mut().filter(|seen| seen.mtime.is_empty()) else {
+            return;
+        };
+        let is_of_another = inode.is_some() && seen.inode.is_some() && *inode != seen.inode;
+        if is_of_another || (trusts_births && continuity::is_other_birth(seen.born, born)) {
+            return;
+        }
+        let len = file_size.unwrap_or(0).max(*end_byte);
+        seen.file_size = seen.file_size.max(len);
+    }
+
     /// A read of this spool that ended at `end` returned `records`.
     fn keep_last_line(&mut self, records: &[Vec<u8>], end: u64) {
         let Some(line) = records.last() else {
@@ -723,6 +753,29 @@ impl SyslogSpoolSource {
         }
     }
 
+    /// A read found the spool `size` bytes long. What a spool holds is only added to, so
+    /// a window that ends above that is of what it held before it was written over, and
+    /// no read rebuilds it. Lines held for its end would wait until the spool is as long.
+    fn refuse_cuts_above(&mut self, path: &str, size: u64) {
+        let Some(cuts) = self.cuts.get_mut(path) else {
+            return;
+        };
+        let above = cuts.split_off(&size.saturating_add(1));
+        if cuts.is_empty() {
+            self.cuts.remove(path);
+        }
+        for (end, (start, _)) in above {
+            self.refused_cuts.push(RefusedCut {
+                path: path.to_string(),
+                partition: None,
+                start,
+                end,
+                reason: "the spool is shorter than the recorded end of the range",
+                gone: false,
+            });
+        }
+    }
+
     /// Read on from a cut a read stopped at, in the same pass, within what is
     /// left of the budgets (#626; as `FileSource::read_on_after_cuts`) and of
     /// `room`, the bytes a bounded pass has left (#736).
@@ -959,7 +1012,9 @@ impl SyslogSpoolSource {
         cursor.read_byte = end;
         // What the read ACTUALLY observed, not what a stat saw before it.
         cursor.count_births(path, discontinuity, &seen);
+        let size = seen.file_size;
         cursor.seen = Some(seen);
+        self.refuse_cuts_above(path, size);
         ReadResult {
             progress_start,
             progress_end,
@@ -1945,6 +2000,7 @@ impl SourceAdapter for SyslogSpoolSource {
         c.read_byte = replay_byte;
         c.rewound_for = current_inode.map(|inode| (inode, replay_byte));
         c.generations.reissue_from(replay_byte);
+        c.was_as_long_as(marker);
         Ok(())
     }
 
@@ -2092,6 +2148,9 @@ impl SourceAdapter for SyslogSpoolSource {
                 cuts.insert(*end_byte, (*start_byte, *inode));
                 if cuts.len() > MAX_CUTS_PER_SPOOL {
                     cuts.pop_first();
+                }
+                if let Some(cursor) = self.cursors.get_mut(path) {
+                    cursor.was_as_long_as(&range.end);
                 }
                 true
             })
@@ -4698,6 +4757,119 @@ mod tests {
         assert_eq!(lines(&report, 1), [4]);
         assert_eq!(lines(&report, 2), [3, 4], "the window as recorded, first");
         assert!(s.take_refused_cuts().is_empty());
+    }
+
+    /// A start knows how long the spool was at the last commit, and could not open it. A
+    /// range that was read later, and is handed back or is to be stopped at, says that it
+    /// was longer: it is shorter now, so it was written over, and is read from its start.
+    #[tokio::test]
+    async fn a_range_shows_that_a_spool_is_shorter_than_it_was() {
+        for is_handed_back in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let page = format!("{:x<4099}\n", "page ");
+            let path = spools_in(dir.path(), "f", 1, |_| format!("{page}a1\n"));
+            let mut s = SyslogSpoolSource::new(vec![]);
+            let first = pass(&mut s, &path, None, 1 << 20).await;
+            let committed = first.outcomes[0].result.as_ref().unwrap()[0]
+                .progress_end
+                .clone();
+            append(&path[0], "a2\na3\na4\n");
+            let later = pass(&mut s, &path, None, 1 << 20).await;
+            let later = &later.outcomes[0].result.as_ref().unwrap()[0];
+
+            let ProgressMarker::SyslogSpool {
+                inode,
+                end_byte,
+                file_size,
+                content_fingerprint,
+                ..
+            } = committed
+            else {
+                panic!("a spool marker");
+            };
+            assert_eq!((end_byte, file_size), (4_103, Some(4_103)));
+            let mut s = SyslogSpoolSource::new(vec![]);
+            s.seed_committed_from(&path[0], end_byte, inode, file_size, content_fingerprint);
+            std::fs::write(&path[0], format!("{page}b1\nb2\n")).unwrap();
+            if is_handed_back {
+                s.replay_from_marker(&later.progress_start).await.unwrap();
+            } else {
+                let range = ReplayRange {
+                    start: later.progress_start.clone(),
+                    end: later.progress_end.clone(),
+                };
+                assert_eq!(s.bound_replays(&[range]), [true]);
+            }
+            let read = pass(&mut s, &path, None, 1 << 20).await;
+            let read = &read.outcomes[0].result.as_ref().unwrap()[0];
+            assert_eq!(
+                read.records[1..],
+                [b"b1".to_vec(), b"b2".to_vec()],
+                "handed back: {is_handed_back}"
+            );
+        }
+    }
+
+    /// The spool was written over, and what it holds now was read. A range of what it held
+    /// before that is handed back then does not have it read from its start once more.
+    #[tokio::test]
+    async fn a_range_of_the_old_content_does_not_have_the_new_read_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = format!("{:x<4099}\n", "page ");
+        let path = spools_in(dir.path(), "f", 1, |_| format!("{page}a1\n"));
+        let mut s = SyslogSpoolSource::new(vec![]);
+        pass(&mut s, &path, None, 1 << 20).await;
+        append(&path[0], "a2\na3\na4\n");
+        let old = pass(&mut s, &path, None, 1 << 20).await;
+        let old = &old.outcomes[0].result.as_ref().unwrap()[0];
+        std::fs::write(&path[0], format!("{page}b1\nb2\n")).unwrap();
+        let new = pass(&mut s, &path, None, 1 << 20).await;
+        assert_eq!(new.outcomes[0].result.as_ref().unwrap()[0].records.len(), 3);
+        s.replay_from_marker(&old.progress_start).await.unwrap();
+        let again = pass(&mut s, &path, None, 1 << 20).await;
+        let again = &again.outcomes[0].result.as_ref().unwrap()[0];
+        assert_eq!(again.records, [b"b2".to_vec()]);
+    }
+
+    /// The spool was written over and is shorter. The ranges that end above its length are
+    /// of what it held before, and all are refused at the first read, not only the one
+    /// that read was given. The one that it can hold is kept.
+    #[tokio::test]
+    async fn ranges_that_end_above_a_shorter_spool_are_all_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = spools_in(dir.path(), "f", 1, |_| "a1\na2\na3\na4\na5\n".into());
+        let mut s = SyslogSpoolSource::new(vec![]);
+        let first = pass(&mut s, &path, None, 1 << 20).await;
+        let read = &first.outcomes[0].result.as_ref().unwrap()[0];
+        let range = |from: u64, to: u64| {
+            let mut range = ReplayRange {
+                start: read.progress_start.clone(),
+                end: read.progress_end.clone(),
+            };
+            for marker in [&mut range.start, &mut range.end] {
+                if let ProgressMarker::SyslogSpool {
+                    start_byte,
+                    end_byte,
+                    ..
+                } = marker
+                {
+                    (*start_byte, *end_byte) = (from, to);
+                }
+            }
+            range
+        };
+        s.replay_from_marker(&read.progress_start).await.unwrap();
+        let ranges = [range(0, 3), range(3, 6), range(6, 12), range(12, 15)];
+        assert_eq!(s.bound_replays(&ranges), [true; 4]);
+        // Refused at the first read: the range that begins at the start of the spool was
+        // cut in what it held before.
+        std::fs::write(&path[0], "b1\nb2\nb3\n").unwrap();
+        pass(&mut s, &path, None, 1 << 20).await;
+        let refused = s.take_refused_cuts();
+        let refused: Vec<_> = refused.iter().map(|cut| (cut.start, cut.end)).collect();
+        assert_eq!(refused, [(0, 3), (6, 12), (12, 15)]);
+        let kept: Vec<_> = s.cuts.values().flat_map(|cuts| cuts.keys()).collect();
+        assert_eq!(kept, [&6]);
     }
 
     /// A spool left for a later pass that is replaced, cut short or gone when
