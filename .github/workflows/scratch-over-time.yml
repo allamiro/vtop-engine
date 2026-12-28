@@ -1,0 +1,168 @@
+name: time of what is committed over a range (throwaway)
+'on':
+  push:
+    branches:
+    - scratch/over-time-*
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  sqlite:
+    name: time on one machine, plain main and the change, SQLite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      LONG_ROWS: '2000000'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+    - name: one question, new and old
+      env:
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+      run: 'set -euo pipefail
+
+        python3 .github/scratch/measure.py
+
+        lscpu | grep ''Model name''; free -m | head -2; df -h . | tail -1
+
+        cargo test --release -p vtop-state --features postgres,test-support --locked --lib -- --ignored --nocapture --test-threads=1 measure_ | grep -E ''rows:|test result|panicked''
+
+        git checkout -q -- crates
+
+        '
+    - name: starts, SQLite, with the change
+      if: ${{ !cancelled() }}
+      env:
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        CARGO_TARGET_DIR: ${{ github.workspace }}/../target-change
+        FAILED: yes:0,yes:0,yes:3,no:3,yes:100,yes:1000,no:100,no:1000
+      run: 'set -euo pipefail
+
+        s=$PWD/.github/scratch; git log --oneline -1 HEAD~1
+
+        git checkout -q -- crates
+
+        python3 $s/measure_start.py
+
+        cargo test --release -p vtop-cli --no-default-features --features postgres --lib --locked -- --ignored --nocapture --test-threads=1 measure_a_start | grep -E ''START|test result|panicked|error''
+
+        '
+    - name: starts, SQLite, without it
+      if: ${{ !cancelled() }}
+      env:
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        CARGO_TARGET_DIR: ${{ github.workspace }}/../target-base
+        FAILED: yes:0,yes:0,yes:3,no:3
+        BASE: '1'
+      run: 'set -euo pipefail
+
+        [ -d ../base ] || git worktree add -q ../base HEAD~2
+
+        s=$PWD/.github/scratch; cd ../base; git log --oneline -1
+
+        git checkout -q -- crates
+
+        python3 $s/measure_start.py
+
+        cargo test --release -p vtop-cli --no-default-features --features postgres --lib --locked -- --ignored --nocapture --test-threads=1 measure_a_start | grep -E ''START|test result|panicked|error''
+
+        '
+  postgres:
+    name: time on one machine, plain main and the change, PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    services:
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+        - 5432:5432
+        options: --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop" --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+      LONG_ROWS: '2000000'
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        fetch-depth: 0
+    - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+    - name: one question, new and old
+      env:
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+      run: 'set -euo pipefail
+
+        python3 .github/scratch/measure.py
+
+        lscpu | grep ''Model name''; free -m | head -2; df -h . | tail -1
+
+        cargo test --release -p vtop-state --features postgres,test-support --locked --test pg_battery -- --ignored --nocapture --test-threads=1 measure_ | grep -E ''rows:|test result|panicked''
+
+        git checkout -q -- crates
+
+        '
+    - name: starts, PostgreSQL, with the change
+      if: ${{ !cancelled() }}
+      env:
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        CARGO_TARGET_DIR: ${{ github.workspace }}/../target-change
+        FAILED: yes:0,yes:0,yes:3,no:3,yes:100,yes:1000,no:100,no:1000
+      run: 'set -euo pipefail
+
+        s=$PWD/.github/scratch; git log --oneline -1 HEAD~1
+
+        git checkout -q -- crates
+
+        python3 $s/table_on_postgres.py
+
+        python3 $s/measure_start.py
+
+        cargo test --release -p vtop-cli --no-default-features --features postgres --lib --locked -- --ignored --nocapture --test-threads=1 measure_a_start | grep -E ''START|test result|panicked|error''
+
+        '
+    - name: starts, PostgreSQL, without it
+      if: ${{ !cancelled() }}
+      env:
+        VTOP_TEST_PG_EXEC: docker exec -i ${{ job.services.postgres.id }}
+        CARGO_TARGET_DIR: ${{ github.workspace }}/../target-base
+        FAILED: yes:0,yes:0,yes:3,no:3
+        BASE: '1'
+      run: 'set -euo pipefail
+
+        [ -d ../base ] || git worktree add -q ../base HEAD~2
+
+        s=$PWD/.github/scratch; cd ../base; git log --oneline -1
+
+        git checkout -q -- crates
+
+        python3 $s/table_on_postgres.py
+
+        python3 $s/measure_start.py
+
+        cargo test --release -p vtop-cli --no-default-features --features postgres --lib --locked -- --ignored --nocapture --test-threads=1 measure_a_start | grep -E ''START|test result|panicked|error''
+
+        '
