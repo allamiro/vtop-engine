@@ -1,0 +1,155 @@
+name: spools that were made again or written over (throwaway)
+on:
+  push:
+    branches: ["scratch/spool-main-*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: 0
+jobs:
+  compiles:
+    name: format, names and clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 5
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: bash scripts/check-naming.sh
+      - &libs
+        if: ${{ !cancelled() }}
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-cli --features postgres,failpoints --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-cli --no-default-features --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo clippy -p vtop-state --features postgres,test-support --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null || { echo "$patch no longer applies"; exit 1; }
+          done
+  library:
+    name: the vtop-cli library on ${{ matrix.ledger }}, ${{ matrix.what }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ledger: [SQLite, PostgreSQL]
+        what: [the table of sources, the rest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    services: &postgres
+      postgres:
+        image: postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      KAFKA_IMAGE: apache/kafka:4.4.0@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+      KAFKA_BROKER_NAME: vtop-kafka-broker
+      KAFKA_ADVERTISED_HOST: localhost
+      VTOP_TEST_KAFKA: localhost:9092
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+    steps:
+      - *checkout
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - *libs
+      - run: bash scripts/kafka-broker.sh up "$KAFKA_IMAGE" plain && bash scripts/kafka-broker.sh seed
+      - run: bash scripts/kafka-broker.sh client-env - | tee -a "$GITHUB_ENV"
+      - name: its tests
+        env:
+          LEDGER: ${{ matrix.ledger }}
+          WHAT: ${{ matrix.what }}
+        run: |
+          set -o pipefail
+          skip=(--skip tests::measure --skip write_fuzz_seeds)
+          if [ "$LEDGER" = PostgreSQL ]; then
+            python3 .github/scratch/table_on_postgres.py
+            # These two damage a row of the SQLite file by hand, so they cannot run with
+            # the ledger swapped. They pass in the job on SQLite.
+            skip+=(--skip a_stop_does_not_deny_a_row_when_the_ledger_cannot_be_read --skip a_row_that_becomes_unreadable_holds_up_no_other_file)
+          fi
+          # Both halves together are every test: the one has the name, the other skips it.
+          if [ "$WHAT" = "the rest" ]; then of=(--skip source_matrix); else of=(source_matrix); fi
+          cargo test -p vtop-cli --features postgres,failpoints --lib --locked --no-fail-fast -- "${of[@]}" --include-ignored "${skip[@]}" --nocapture > tests.log 2>&1 || { grep -E '\.\.\. FAILED|panicked|^error|^test result' -A12 tests.log | tail -400; exit 1; }
+          grep -E '^test result' tests.log
+          echo "PostgreSQL databases: $(grep -c 'matrix ledger: PostgreSQL' tests.log)"
+  state:
+    name: the ledgers, with PostgreSQL ${{ matrix.version }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {version: 18, image: "postgres:18@sha256:b9f6b8ff03b62f3cfd9d9ba3fe56226a9991c79d3fb46fd46536263bf02be553"}
+          - {version: 15, image: "postgres:15"}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env: &server
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+      VTOP_TEST_PG_EXEC: docker exec -i pg
+    steps:
+      - *checkout
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - &start
+        name: a server
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run -d --name pg -e POSTGRES_USER=vtop -e POSTGRES_PASSWORD=vtop -e POSTGRES_DB=vtop -p 5432:5432 "$IMAGE"
+          for _ in $(seq 60); do docker exec pg pg_isready -h 127.0.0.1 -U vtop -d vtop && exit 0; sleep 1; done
+          docker logs pg; exit 1
+      - name: every test of vtop-state, on SQLite and on this server
+        run: |
+          set -o pipefail
+          cargo test -p vtop-state --features postgres,test-support --locked --no-fail-fast 2>&1 | tee ledger.log
+          grep -q 'test postgres_backend_passes_battery_and_enforces_invariant_at_db ... ok' ledger.log
+          ! grep -q 'not set; skipping the Postgres backend' ledger.log
+      - name: a power loss, whose test has a ledger of its own
+        if: ${{ !cancelled() && matrix.version == 18 }}
+        run: cargo test -p vtop-cli --no-default-features --features postgres,failpoints --test ledger_power_loss --locked
+  sources:
+    name: the sources, and what vtop-core has
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - *libs
+      - run: cargo test -p vtop-core -p vtop-adapters --lib --locked --no-fail-fast
+  binary:
+    name: the real binary, ${{ matrix.test }}
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [renamed_unlisted, stable_object_keys]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    services: *postgres
+    env:
+      VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+      TEST: ${{ matrix.test }}
+    steps:
+      - *checkout
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          set -o pipefail
+          cargo test -p vtop-cli --no-default-features --features postgres,failpoints --locked --no-fail-fast --test "$TEST" 2>&1 | tee binary.log
+          ! grep -q 'not set; skipping' binary.log
+          if [ "$TEST" = renamed_unlisted ]; then grep -q 'test result: ok. 20 passed' binary.log; fi
