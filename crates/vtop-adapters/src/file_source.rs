@@ -2057,7 +2057,7 @@ pub struct RefusedCut {
     pub end: u64,
     /// Why, for the operator.
     pub reason: &'static str,
-    /// Whether the source no longer has the range, or a part of it.
+    /// Whether the source may no longer have the range, or a part of it.
     pub gone: bool,
 }
 
@@ -4684,6 +4684,7 @@ impl FileSource {
         // back here: held, it counts among `held` instead.
         let descriptor = descriptor.map(|kept| kept.file);
         self.hold(path, descriptor, &identity, start, end);
+        self.refuse_cuts_above(path, &identity);
         ReadResult {
             progress_start: Self::marker_from(path, &identity, start, start, start_tail.as_ref()),
             progress_end: Self::marker_from(
@@ -6235,6 +6236,35 @@ impl FileSource {
                     });
                 }
             }
+        }
+    }
+
+    /// A read found the file at `path` as `found`. What a file holds is only added to, so
+    /// a window of this file that ends above its length is of what it held before it was
+    /// written over, and no read rebuilds it. Lines held for its end would wait until the
+    /// file is as long. The windows of a file that left the path are not this read's.
+    fn refuse_cuts_above(&mut self, path: &str, found: &FileIdentity) {
+        let Some(cuts) = self.cuts.get_mut(path) else {
+            return;
+        };
+        let refused = &mut self.refused_cuts;
+        cuts.retain(|end, cut| {
+            let is_of_it = cut.inode.is_none() || cut.inode == found.inode;
+            if *end <= found.file_size || !is_of_it {
+                return true;
+            }
+            refused.push(RefusedCut {
+                path: path.to_string(),
+                partition: None,
+                start: cut.start,
+                end: *end,
+                reason: "the file is shorter than the recorded end of the range",
+                gone: true,
+            });
+            false
+        });
+        if cuts.is_empty() {
+            self.cuts.remove(path);
         }
     }
 
@@ -10873,6 +10903,63 @@ mod tests {
         };
         assert_eq!((*cut, *start_byte), (9, 9));
         assert!(fs.take_refused_cuts().is_empty());
+    }
+
+    /// The file was written over and is shorter. The ranges that end above its length are
+    /// of what it held before, and all are refused at the first read, not only the one
+    /// that read was given. The one that it can hold is kept, and so is the one of
+    /// another file, which left the path.
+    #[tokio::test]
+    async fn ranges_that_end_above_a_shorter_file_are_all_refused() {
+        let f = write_log(&["a1", "a2", "a3", "a4", "a5"]);
+        let path = f.path().to_string_lossy().into_owned();
+        let mut fs = FileSource::new(vec![path.clone()], TelemetryFormat::Raw, false);
+        let first = fs
+            .read_batch_candidates(&src(&path), 10, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let read = &first[0];
+        let range = |from: u64, to: u64, other: bool| {
+            let mut range = ReplayRange {
+                start: read.progress_start.clone(),
+                end: read.progress_end.clone(),
+            };
+            for marker in [&mut range.start, &mut range.end] {
+                if let ProgressMarker::File {
+                    start_byte,
+                    end_byte,
+                    inode,
+                    ..
+                } = marker
+                {
+                    (*start_byte, *end_byte) = (from, to);
+                    if other {
+                        *inode = inode.map(|inode| inode + 1);
+                    }
+                }
+            }
+            range
+        };
+        fs.replay_from_marker(&read.progress_start).await.unwrap();
+        let ranges = [
+            range(0, 3, false),
+            range(3, 6, false),
+            range(6, 12, false),
+            range(12, 15, false),
+            range(15, 18, true),
+        ];
+        assert_eq!(fs.bound_replays(&ranges), [true; 5]);
+        std::fs::write(&path, "b1\nb2\nb3\n").unwrap();
+        fs.read_batch_candidates(&src(&path), 10, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        let refused = fs.take_refused_cuts();
+        let refused = refused.iter().map(|cut| (cut.start, cut.end, cut.gone));
+        let refused: Vec<_> = refused.collect();
+        // The first can still be in a file that left the path.
+        assert_eq!(refused, [(0, 3, false), (6, 12, true), (12, 15, true)]);
+        let kept: Vec<_> = fs.cuts.values().flat_map(|cuts| cuts.keys()).collect();
+        assert_eq!(kept, [&6, &18]);
     }
 
     /// #626: a line that crosses the recorded end means the bytes are not the
