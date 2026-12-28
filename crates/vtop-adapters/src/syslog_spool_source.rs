@@ -67,6 +67,20 @@ impl SpoolSeen {
     }
 }
 
+/// What is at the path of a range that was read from a spool
+/// ([`SyslogSpoolSource::now_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpoolNow {
+    /// The spool can be the one that the range was read from.
+    Same,
+    /// It is another one, or was cut or written over.
+    Other,
+    /// It cannot be opened or read, so it can be any of the two.
+    Closed,
+    /// Nothing is there.
+    Gone,
+}
+
 pub struct SyslogSpoolSource {
     paths: Vec<String>,
     /// What the last discovery could not look up, and why. A sync Mutex
@@ -566,15 +580,45 @@ impl SyslogSpoolSource {
         }
     }
 
-    /// The next commit moves the cursor of the spool at `path`, also to below what
-    /// this process has committed of it. For a start, which commits the oldest
-    /// range first: a later one can be of what the spool holds since it was written
-    /// over with the same first page, and no marker tells the two apart. Nothing
-    /// was read yet, so all it can cost is a range that is archived twice.
-    pub fn forget_confirmed(&mut self, path: &str) {
-        if let Some(cursor) = self.cursors.get_mut(path) {
-            cursor.confirmed_for = None;
+    /// What is at the path of `marker` now, by all that a commit of it looks at.
+    pub fn now_at(marker: &ProgressMarker) -> SpoolNow {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode,
+            end_byte,
+            content_fingerprint,
+            ..
+        } = marker
+        else {
+            return SpoolNow::Other;
+        };
+        let path = Path::new(path);
+        let Some((metadata, head)) = continuity::probe(path) else {
+            let found = std::fs::metadata(path);
+            let is_gone = found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            return if is_gone {
+                SpoolNow::Gone
+            } else {
+                SpoolNow::Closed
+            };
+        };
+        let (now, len) = (inode_of(&metadata), metadata.len());
+        let page = content_fingerprint.as_ref();
+        if continuity::commit_is_current(*inode, page, now, len, &head, *end_byte) {
+            SpoolNow::Same
+        } else {
+            SpoolNow::Other
         }
+    }
+
+    /// Whether the spool of `marker` is committed up to where the range ends, and
+    /// no further.
+    pub fn is_committed_to(&self, marker: &ProgressMarker) -> bool {
+        let ProgressMarker::SyslogSpool { path, end_byte, .. } = marker else {
+            return false;
+        };
+        let cursor = self.cursors.get(path);
+        cursor.is_some_and(|cursor| cursor.committed_byte == *end_byte)
     }
 
     /// A read failed after finding the spool replaced or truncated: restart the
@@ -1513,7 +1557,9 @@ impl SourceAdapter for SyslogSpoolSource {
                 found.is_some()
             });
         let floor = if is_of_another { 0 } else { c.committed_byte };
-        let replay_byte = (*start_byte).max(floor);
+        // Never above where the spool is read on: what is between the two is not
+        // archived, and this range is read on the way.
+        let replay_byte = (*start_byte).max(floor).min(c.read_byte);
         if replay_byte > metadata.len() {
             return Err(VtopError::Source(format!(
                 "cannot replay syslog spool {path} at byte {replay_byte}: file length is {} (truncated)",
@@ -2168,6 +2214,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("identity changed"));
+    }
+
+    /// A start reads the spool from byte 0, and a range above that is handed back.
+    /// Its first line is reached on the way: nothing below it is passed over.
+    #[tokio::test]
+    async fn a_range_above_the_read_position_does_not_move_it_on() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "first").unwrap();
+        writeln!(f, "second").unwrap();
+        f.flush().unwrap();
+        let path = f.path().to_string_lossy().into_owned();
+        let mut before = SyslogSpoolSource::new(vec![path.clone()]);
+        let mut reads = Vec::new();
+        for _ in 0..2 {
+            let read = before
+                .read_batch_candidates(&spool_source(&path), 1, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            reads.extend(read);
+        }
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        spool.seed_committed(&path, 0);
+        let upper = &reads[1].progress_start;
+        spool.replay_from_marker(upper).await.unwrap();
+        let read = spool
+            .read_batch_candidates(&spool_source(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(read[0].progress_start, reads[0].progress_start);
     }
 
     /// Two ranges of one spool handed back in one call, in either order,
@@ -2852,6 +2927,11 @@ mod tests {
         };
         let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
         assert_eq!(spool.read_position(&marker(Some(inode))), None);
+        let read = spool
+            .read_batch_candidates(&spool_source(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(read[0].records.len(), 3);
         spool
             .replay_from_marker(&marker(Some(inode)))
             .await
