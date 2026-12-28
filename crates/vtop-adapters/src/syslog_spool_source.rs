@@ -566,14 +566,27 @@ impl SyslogSpoolSource {
         }
     }
 
-    /// The next commit moves the cursor of the spool at `path`, also to below what
-    /// this process has committed of it. For a start, which commits the oldest
-    /// range first: a later one can be of what the spool holds since it was written
-    /// over with the same first page, and no marker tells the two apart. Nothing
-    /// was read yet, so all it can cost is a range that is archived twice.
-    pub fn forget_confirmed(&mut self, path: &str) {
-        if let Some(cursor) = self.cursors.get_mut(path) {
-            cursor.confirmed_for = None;
+    /// A start committed the batch of `marker`. If the spool could not be opened,
+    /// or holds something else by now, `commit_progress` has left the position
+    /// where it was, below a batch that the ledger has as committed. The position
+    /// is then seeded from the batch, as the next start would seed it from the
+    /// ledger: the next read goes on there only in the spool the batch is of.
+    pub fn go_on_from(&mut self, marker: &ProgressMarker) {
+        let ProgressMarker::SyslogSpool {
+            path,
+            end_byte,
+            inode,
+            file_size,
+            content_fingerprint,
+            ..
+        } = marker
+        else {
+            return;
+        };
+        let at = self.cursors.get(path).map(|cursor| cursor.committed_byte);
+        if at != Some(*end_byte) {
+            let content = content_fingerprint.clone();
+            self.seed_committed_from(path, *end_byte, *inode, *file_size, content);
         }
     }
 
@@ -1513,7 +1526,9 @@ impl SourceAdapter for SyslogSpoolSource {
                 found.is_some()
             });
         let floor = if is_of_another { 0 } else { c.committed_byte };
-        let replay_byte = (*start_byte).max(floor);
+        // Never above where the spool is read on: what is between the two is not
+        // archived, and this range is read on the way.
+        let replay_byte = (*start_byte).max(floor).min(c.read_byte);
         if replay_byte > metadata.len() {
             return Err(VtopError::Source(format!(
                 "cannot replay syslog spool {path} at byte {replay_byte}: file length is {} (truncated)",
@@ -2168,6 +2183,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("identity changed"));
+    }
+
+    /// A start reads the spool from byte 0, and a range above that is handed back.
+    /// Its first line is reached on the way: nothing below it is passed over.
+    #[tokio::test]
+    async fn a_range_above_the_read_position_does_not_move_it_on() {
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(f, "first").unwrap();
+        writeln!(f, "second").unwrap();
+        f.flush().unwrap();
+        let path = f.path().to_string_lossy().into_owned();
+        let mut before = SyslogSpoolSource::new(vec![path.clone()]);
+        let mut reads = Vec::new();
+        for _ in 0..2 {
+            let read = before
+                .read_batch_candidates(&spool_source(&path), 1, 1 << 20, Duration::ZERO)
+                .await
+                .unwrap();
+            reads.extend(read);
+        }
+        let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+        spool.seed_committed(&path, 0);
+        let upper = &reads[1].progress_start;
+        spool.replay_from_marker(upper).await.unwrap();
+        let read = spool
+            .read_batch_candidates(&spool_source(&path), 100, 1 << 20, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(read[0].progress_start, reads[0].progress_start);
     }
 
     /// Two ranges of one spool handed back in one call, in either order,

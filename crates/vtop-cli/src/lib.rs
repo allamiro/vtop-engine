@@ -26,6 +26,7 @@ pub mod row_stamps;
 pub mod scrub;
 pub mod segment_tools;
 mod spans;
+mod spool_start;
 pub mod testkit;
 pub mod tier_tools;
 mod verification_mode;
