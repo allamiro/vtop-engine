@@ -7185,7 +7185,7 @@ impl Engine {
             if let Some(window) = self.recorded.unbind(&source, partition, start, end) {
                 let (tenant, format) = self.replay_labels(source_type, &source);
                 let labels = [tenant.as_str(), source_type.as_str(), format];
-                if gone && self.late.holds(&window) {
+                if gone && (window.above_replay || self.late.holds(&window)) {
                     crate::rebuild::note_gone_and_held(&window, &why, labels);
                     continue;
                 }
@@ -9134,6 +9134,8 @@ impl Engine {
                 && !(is_it == Some(true) && is_file_there(&mut looks, row) == Some(false))
         })
         .await?;
+        let has = |path: &str, len| looks.has(path, len);
+        let longest = longest_since(self.store.as_ref(), &spool_cursors, has).await?;
         // Where the ledger's two orders of its rows name different ends
         // (#714), for one word about all of them.
         let mut disagreements: Vec<Disagreement> = Vec::new();
@@ -9252,6 +9254,9 @@ impl Engine {
                          {to}, so that it skips no line; some can be archived twice"
                     );
                     ss.go_back(&path, to);
+                }
+                for end in &longest {
+                    ss.was_as_long_as(end);
                 }
             }
         }
@@ -11225,6 +11230,77 @@ async fn rewritten_spools(
         }
     }
     Ok(found.into_values().collect())
+}
+
+/// The ends of open batches that say that a spool was longer than its last commit does, and
+/// than it is known to be now (`has`). A spool only grows. If the engine finds it shorter
+/// when it reads it, it was written over since. A start that cannot open the spool would
+/// read on from the position otherwise, if the new content is longer than it was at the
+/// commit, and skip what is below. No row need be of the new content.
+///
+/// A row that is known to be older than what is committed says nothing: the spool can have
+/// been written over before that commit. Nor does one that is known to be older than the
+/// last batch that begins at byte 0, for the same reason. A spool with no commit yet is
+/// asked too: this start can commit a batch of it and read on from there.
+async fn longest_since(
+    store: &dyn StateStore,
+    positions: &[vtop_state::CommittedCursor],
+    mut has: impl FnMut(&str, u64) -> bool,
+) -> Result<Vec<ProgressMarker>, VtopError> {
+    let positions = positions.iter().map(|at| ((&*at.path, at.inode), at));
+    let positions: HashMap<(&str, Option<u64>), _> = positions.collect();
+    let rows = store.list_incomplete_batches_of(SourceType::SyslogSpool);
+    let rows = rows.await?;
+    // By the path, the inode number and the time it was made.
+    type Spool<'a> = (&'a str, u64, Option<&'a str>);
+    let mut of_spools: BTreeMap<Spool, Vec<&BatchRecord>> = BTreeMap::new();
+    for row in &rows {
+        if let ProgressMarker::SyslogSpool {
+            path,
+            inode: Some(inode),
+            ..
+        } = &row.progress_end
+        {
+            let spool = (path.as_str(), *inode, row.progress_end.born());
+            of_spools.entry(spool).or_default().push(row);
+        }
+    }
+    let mut found = Vec::new();
+    for ((path, inode, born), mut rows) in of_spools {
+        rows.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+        let begins = |row: &&&BatchRecord| start_position(&row.progress_start) == 0;
+        let first = rows.iter().rfind(begins).copied();
+        let position = positions.get(&(path, Some(inode))).filter(|at| {
+            let both = at.observed_born.as_deref().zip(born);
+            both.is_none_or(|(at, born)| at == born)
+        });
+        let mut known = position.map_or(0, |at| at.observed_size.unwrap_or(0).max(at.end_byte));
+        for row in rows {
+            let ProgressMarker::SyslogSpool {
+                end_byte,
+                file_size,
+                ..
+            } = &row.progress_end
+            else {
+                continue;
+            };
+            let len = file_size.unwrap_or(0).max(*end_byte);
+            if len <= known || has(path, len) {
+                continue;
+            }
+            if let Some(first) = first.filter(|first| first.batch_id != row.batch_id) {
+                let made_before = store.was_made_before(&row.batch_id, &first.batch_id);
+                if made_before.await? {
+                    continue;
+                }
+            }
+            if is_older_or_said(store, row, path).await != Some(true) {
+                known = len;
+                found.push(row.progress_end.clone());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The files, by path and inode, with an open row that begins below every byte
