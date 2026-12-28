@@ -1422,14 +1422,17 @@ async fn kafka_rows_an_earlier_release_misordered(ledger: LedgerKind) {
 /// steps back, file B is archived further than A ended, and the file now at the
 /// path has A's inode number and first page, and nothing of it is archived. Its
 /// lines before A's end must be read: neither end is a place to resume it at.
+/// The birth time in the rows of a spool says so on both ledgers; an earlier
+/// release did not record it.
 async fn an_inode_number_used_again(ledger: LedgerKind) {
     let same = Same {
         first_page: true,
         page_at_old_end: false,
     };
-    for (name, kind) in [
-        ("inode_file", SourceType::File),
-        ("inode_spool", SourceType::SyslogSpool),
+    for (name, kind, born) in [
+        ("inode_file", SourceType::File, false),
+        ("inode_spool", SourceType::SyslogSpool, false),
+        ("inode_spool_born", SourceType::SyslogSpool, true),
     ] {
         let Some(lab) = Lab::new(ledger, kind.clone(), name).await else {
             return;
@@ -1461,6 +1464,8 @@ async fn an_inode_number_used_again(ledger: LedgerKind) {
             lab.ledger
                 .forget(&["tail_fingerprint", "prefix_digest", "ctime", "born"])
                 .await;
+        } else if !born {
+            lab.ledger.forget(&["born"]).await;
         }
         lab.ledger.as_v0_12_6_stamped_it().await;
         let source = lab.input.to_string_lossy().into_owned();
@@ -1482,6 +1487,10 @@ async fn an_inode_number_used_again(ledger: LedgerKind) {
         let said = logs.take("ledger_order_disagrees").len();
         let outcome = lab.outcome(same);
         eprintln!("OUTCOME {ledger:?} {name}: {outcome:?}, {said} WARN");
+        if born {
+            assert_eq!(outcome, Outcome::Once, "{name}");
+            continue;
+        }
         if let LedgerKind::Sqlite = ledger {
             assert_eq!((outcome, said), (Outcome::Once, 1), "{name}");
             continue;

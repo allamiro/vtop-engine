@@ -63,6 +63,16 @@ pub enum Discontinuity {
     /// A new file at the same inode, `born` after the cursor's last read of the
     /// old one, with the same bytes in both places ([`crate::new_file`]).
     Remade { born: DateTime<Utc> },
+    /// The same inode, no shorter, the same first bytes, but made at another
+    /// time than the file the cursor last read. Of a spool: its rows have no
+    /// hash of what lies behind the first page.
+    MadeAgain {
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        /// It has not the line that was read last where that was: it is another
+        /// file, whatever the times are worth.
+        has_other_bytes: bool,
+    },
 }
 
 impl std::fmt::Display for Discontinuity {
@@ -96,6 +106,11 @@ impl std::fmt::Display for Discontinuity {
                 "file replaced at the same inode (made at {born}, after the last read of the old \
                  one, whose first and last bytes it has); the new file is read from byte 0"
             ),
+            Discontinuity::MadeAgain { from, to, .. } => write!(
+                f,
+                "file replaced at the same inode (this one was made at {to}, the one that was read \
+                 at {from}, and their first bytes are the same); the new file is read from byte 0"
+            ),
         }
     }
 }
@@ -116,6 +131,8 @@ pub struct Observed {
     pub tail: Option<Tail>,
     /// Its ctime at that read, for [`made_after`]. The spool source keeps none.
     pub ctime: Option<DateTime<Utc>>,
+    /// When it was made, for [`made_again`]. The file source keeps none.
+    pub born: Option<DateTime<Utc>>,
 }
 
 /// The fingerprint of the bytes that end at `end` (#620): what a read saw
@@ -274,6 +291,28 @@ pub fn check(
     None
 }
 
+/// Whether two files with one inode number were made at different times. False
+/// when one of the times is not known.
+pub(crate) fn is_other_birth(one: Option<DateTime<Utc>>, other: Option<DateTime<Utc>>) -> bool {
+    one.zip(other).is_some_and(|(one, other)| one != other)
+}
+
+/// The test of a spool that [`check`] cannot make: a new file with the inode
+/// number and the first page of the old one, and no shorter. `born` is when the
+/// file that is open now was made. The bytes are for the caller to compare
+/// ([`check_tail`]).
+pub(crate) fn made_again(
+    last_seen: Option<&Observed>,
+    born: Option<DateTime<Utc>>,
+) -> Option<Discontinuity> {
+    let (from, to) = (last_seen?.born?, born?);
+    (from != to).then_some(Discontinuity::MadeAgain {
+        from,
+        to,
+        has_other_bytes: false,
+    })
+}
+
 /// The test [`check`] cannot make (#620): a rewrite that kept the first page.
 /// `current_tail` is what the file now holds where the cursor's [`Tail`] was
 /// taken, read through the descriptor the next read uses
@@ -426,6 +465,17 @@ pub(crate) fn born_beside(file: &tokio::fs::File, md: &std::fs::Metadata) -> Opt
 /// Some filesystems give the time 0 in place of saying that they have none.
 fn is_a_birth(at: &DateTime<Utc>) -> bool {
     at.timestamp() > 0
+}
+
+/// When the file of `md` was made, as far as that says it. It does not in a
+/// release built for musl: there the standard library does not ask.
+pub(crate) fn born_of(md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
+    #[cfg(test)]
+    if NO_BIRTH_TIME.get() {
+        return None;
+    }
+    let born = md.created().ok().and_then(in_utc);
+    born.filter(|at| at.timestamp() > 0)
 }
 
 /// Not `Metadata::created`: the standard library asks the kernel only when it
@@ -582,6 +632,17 @@ pub fn probe_with_tail(
     tail: Option<(u64, u64)>,
 ) -> Option<(std::fs::Metadata, Vec<u8>, Vec<u8>)> {
     look(path, tail).ok()
+}
+
+/// [`probe`], with when the file was made.
+#[allow(clippy::type_complexity)]
+pub(crate) fn probe_with_birth(
+    path: &std::path::Path,
+) -> Option<(std::fs::Metadata, Vec<u8>, Option<DateTime<Utc>>)> {
+    let file = open_regular(path).ok()?;
+    let md = file.metadata().ok()?;
+    let head = read_at_most(&file, 0, ContentFingerprint::MAX_LEN as u64).ok()?;
+    Some((md, head, born(&file).filter(|at| at.timestamp() > 0)))
 }
 
 /// [`probe_with_tail`], with the error that kept it from finding out.
@@ -1096,6 +1157,7 @@ mod tests {
             content: None,
             tail: None,
             ctime: None,
+            born: None,
         })
     }
 
@@ -1139,6 +1201,7 @@ mod tests {
             content: ContentFingerprint::of(head),
             tail: None,
             ctime: None,
+            born: None,
         }
     }
 
@@ -1209,6 +1272,7 @@ mod tests {
             content: ContentFingerprint::of(&old),
             tail: Tail::at(end, Some(tail.clone())),
             ctime: None,
+            born: None,
         };
         let below = |file: &[u8]| -> Vec<u8> {
             let end = (end as usize).min(file.len());
