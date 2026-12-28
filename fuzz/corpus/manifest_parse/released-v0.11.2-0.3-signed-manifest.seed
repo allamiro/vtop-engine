@@ -1,0 +1,41 @@
+{
+  "protocol": "VTOP",
+  "version": "0.3",
+  "batch_id": "vtop-20261210T094608Z-_out_run_work-0_3-signed_input_log-b0-37-b4347d42",
+  "tenant": "default",
+  "source_type": "file",
+  "source_name": "/out/run/work-0.3-signed/input.log",
+  "format": "raw",
+  "compression": "none",
+  "record_count": 1,
+  "first_timestamp": null,
+  "last_timestamp": null,
+  "source_progress": {
+    "source_type": "file",
+    "path": "/out/run/work-0.3-signed/input.log",
+    "inode": 8279396,
+    "start_byte": 0,
+    "end_byte": 37,
+    "file_size": 37,
+    "mtime": "2026-12-10T09:46:08.508656622+00:00"
+  },
+  "object": {
+    "uri": "s3://telemetry-data/tenant=default/source=_out_run_work-0.3-signed_input.log/format=raw/year=2026/month=12/day=10/hour=09/vtop-compat-manifest-_out_run_work-0_3-signed_input_log-b0-37-i8279396-bee37616e1067d0916e8af91a1e117e6.raw",
+    "size_bytes": 37,
+    "checksum_algorithm": "sha256",
+    "checksum": "bee37616e1067d0916e8af91a1e117e653243180267788c8becbfd3f549aba03"
+  },
+  "manifest": {
+    "uri": "s3://telemetry-data/tenant=default/source=_out_run_work-0.3-signed_input.log/format=raw/year=2026/month=12/day=10/hour=09/vtop-20261210T094608Z-_out_run_work-0_3-signed_input_log-b0-37-b4347d42.manifest.json",
+    "sha256": "ae5268e9b42884608f8ca5909864b89d916083faaa290187b693ea46764c6269",
+    "mac": "a025dbd9ee00850a392d2fdcefd66d5ae60600a17fa8f175c3e85cef535f269c"
+  },
+  "partitioning": {
+    "path_template": "tenant={tenant}/source={source}/format={format}/year={yyyy}/month={mm}/day={dd}/hour={hh}/",
+    "resolved_prefix": "tenant=default/source=_out_run_work-0.3-signed_input.log/format=raw/year=2026/month=12/day=10/hour=09"
+  },
+  "upload_backend": "localfs",
+  "state": "manifest_uploaded",
+  "verification_status": "not_verified",
+  "created_at": "2026-12-10T09:46:08.519364006+00:00"
+}

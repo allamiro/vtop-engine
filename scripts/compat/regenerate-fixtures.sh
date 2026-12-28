@@ -7,6 +7,9 @@
 #       state.db                 the SQLite ledger, checkpointed
 #       app.log                  the input file the ledger's markers name
 #       ledger-digests/*.jsonl   the digest prune-ledger wrote
+#       audit.jsonl              the audit file (a release with `audit`)
+#       scrub.cursor             a scrub's cursor inside a pass (a release
+#                                with `scrub`)
 #       PROVENANCE               tag, asset, its SHA-256 from the release's
 #                                SHA256SUMS, command, input, and each file's
 #                                SHA-256 (scripts/compat/check_provenance.py)
@@ -57,7 +60,7 @@ mkdir -p "$scratch/out"
 chmod 0777 "$scratch/out"
 docker run --rm --hostname compat-fixture \
   --cpus=2 --memory=2g \
-  -e USER=compat -e HOME=/tmp \
+  -e USER=compat -e HOME=/tmp -e LEDGER_SCENARIO_NODE_FILES=1 \
   -v "$bindir:/bin-under-test:ro" \
   -v "$here/ledger-scenario.sh:/ledger-scenario.sh:ro" \
   -v "$scratch/out:/out" \
@@ -90,6 +93,9 @@ rm -rf "$dest"
 mkdir -p "$dest/ledger-digests"
 cp "$run/state.db" "$run/app.log" "$dest/"
 cp "$run"/state.db.ledger-digests/ledger-digest-*.jsonl "$dest/ledger-digests/"
+for f in audit.jsonl scrub.cursor; do
+  if [[ -f "$run/$f" ]]; then cp "$run/$f" "$dest/"; fi
+done
 
 # A name or a host of the person who ran this must not be in a committed file.
 if LC_ALL=C grep -rl -a -e "$(id -un)" -e "$(hostname)" "$dest" > /dev/null 2>&1; then
@@ -107,7 +113,8 @@ fi
   echo "command: >-"
   echo "  scripts/compat/ledger-scenario.sh /bin-under-test/vtopctl: process-once --source file"
   echo "  (good store, failing store twice, good store), prune-ledger --older-than-days 0"
-  echo "  --limit 1, process-once with a failing store, then a WAL checkpoint"
+  echo "  --limit 1, process-once with a failing store, scrub --cursor-file --limit 1 where"
+  echo "  the release has it, then a WAL checkpoint; VTOP_AUDIT_LOG names audit.jsonl"
   echo "input: >-"
   echo "  app.log in this directory: eleven lines, appended between the runs"
   echo "files:"

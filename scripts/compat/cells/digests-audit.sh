@@ -1,18 +1,24 @@
 #!/usr/bin/env bash
-# The digests-audit cell (#743): the prune digest and the audit trail across a
-# release and this build. ledger-scenario.sh makes both: `prune-ledger`
-# writes a digest (a copy of the ledger's schema that outlives the ledger)
-# and, from v0.10.0 on, two `audit_events` rows.
+# The digests-audit cell (#743): the prune digest, the audit trail and the
+# scrub cursor across a release and this build. ledger-scenario.sh makes them:
+# `prune-ledger` writes a digest (a copy of the ledger's schema that outlives
+# the ledger) and, from v0.10.0 on, two `audit_events` rows and the same
+# records in the audit file, and a scrub stopped after one batch leaves its
+# cursor.
 #
 #   upgrade  the released vtopctl writes them; this build's `audit-coverage`
 #            and `scrub` read the digest and `audit verify` and `audit list`
-#            read the audit chain;
+#            read the audit chain, `audit list --file` reads the audit file,
+#            and `scrub --cursor-file` finishes the pass;
 #   forward  this build writes them; the released vtopctl reads the digest
 #            (`audit-coverage`, and `scrub` where the release has it) and
-#            the chain (`audit verify` and `audit list`, where it has them).
+#            the chain and the audit file (`audit`, where it has it), and
+#            finishes the pass from the cursor.
 #
-# A command a release does not have is skipped for it, not failed: the cell
-# runs what that release can. Every command that runs must exit 0, report
+# What a release has is decided by its tag: `scrub` from v0.8.0, `audit` from
+# v0.10.0. A step an older release cannot take is left out. This build has both
+# commands, whatever the release, or the cell fails; it does not pass with less
+# checked. Every command that runs must exit 0, report
 # PASSED, and the audit list must show the prune; or, where expected.yaml says
 # `refuse`, the first command that fails must print the message and leave the
 # ledger exactly as it was.
@@ -31,6 +37,12 @@ case "$EXPECT" in
   pass | refuse) ;;
   *) fail "the digests-audit cell expects pass or refuse, not $EXPECT" ;;
 esac
+for command in scrub audit; do
+  has_command "$HEAD" "$command" || fail "this build has no $command command"
+done
+release_has_scrub="" release_has_audit=""
+if at_least v0.8.0; then release_has_scrub=1; fi
+if at_least v0.10.0; then release_has_audit=1; fi
 DIR="$WORKDIR/ledger"
 rm -rf "$DIR"
 mkdir -p "$WORKDIR"
@@ -41,7 +53,7 @@ case "$DIRECTION" in
   *) fail "no direction $DIRECTION" ;;
 esac
 
-(umask 022 && "$here/../ledger-scenario.sh" "$writer" "$DIR") > /dev/null 2> "$WORKDIR/scenario.log" \
+(umask 022 && LEDGER_SCENARIO_NODE_FILES=1 "$here/../ledger-scenario.sh" "$writer" "$DIR") > /dev/null 2> "$WORKDIR/scenario.log" \
   || { cat "$WORKDIR/scenario.log" >&2; fail "the writer could not make the ledger and its digest"; }
 if [[ "$DIRECTION" == upgrade ]]; then
   adopt_ledger "$HEAD" "$DIR"
@@ -84,16 +96,37 @@ if [[ -z "$refused" ]]; then
   grep -qE "from [1-9][0-9]* digest file" "$WORKDIR/logs/reader-audit-coverage.log" \
     || { cat "$WORKDIR/logs/reader-audit-coverage.log" >&2; fail "audit-coverage did not read the digest"; }
 fi
-if has_command "$reader" scrub; then
+if [[ "$DIRECTION" == upgrade || -n "$release_has_scrub" ]]; then
   step reader-scrub 'scrub PASSED' "$reader" scrub --config "$DIR/good.yaml"
 fi
 # The audit chain exists from v0.10.0, so it needs a writer and a reader that
 # both have it.
-if has_command "$writer" audit && has_command "$reader" audit; then
+if [[ -n "$release_has_audit" ]]; then
   step reader-audit-verify 'verdict: PASSED' "$reader" audit verify --config "$DIR/good.yaml"
   step reader-audit-list 'ledger\.prune' "$reader" audit list --config "$DIR/good.yaml"
+  [[ -s "$DIR/audit.jsonl" ]] || fail "the writer wrote no audit file"
+  step reader-audit-file 'ledger\.prune' "$reader" audit list --file "$DIR/audit.jsonl"
 else
-  log "no audit chain on one side (it starts with v0.10.0): not checked"
+  log "the release has no audit chain (it starts with v0.10.0): not checked"
+fi
+
+# The scrub cursor exists from v0.8.0. The reader resumes after the batch the
+# writer stopped at and finishes the writer's pass.
+if [[ -n "$release_has_scrub" ]]; then
+  cursor="$DIR/scrub.cursor"
+  [[ -s "$cursor" ]] || fail "the writer left no scrub cursor"
+  after="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["after"])' "$cursor")"
+  step reader-scrub-cursor "\"resumed_after\": ?\"$after\"" \
+    "$reader" --json scrub --config "$DIR/good.yaml" --cursor-file "$cursor"
+  if [[ -z "$refused" ]]; then
+    python3 -I - "$cursor" << 'PY' || fail "the reader did not finish the writer's pass: $(cat "$cursor")"
+import json, sys
+cursor = json.load(open(sys.argv[1]))
+sys.exit(0 if cursor["after"] is None and cursor["passes_completed"] == 1 else 1)
+PY
+  fi
+else
+  log "the release has no scrub (it starts with v0.8.0): the cursor is not checked"
 fi
 
 case "$EXPECT" in
