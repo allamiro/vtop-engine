@@ -13,7 +13,7 @@
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     parse_content_fingerprint, BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset,
-    FileRange, FileRangeColumns, VerificationClass,
+    FileRange, FileRangeColumns, RowsSinceCommit, VerificationClass,
 };
 use crate::store::{FileRangeVisitor, StateStore};
 use async_trait::async_trait;
@@ -941,6 +941,43 @@ const COMMITTED_KAFKA_OFFSETS_SQL: &str =
                                AND b.tid = r.tid \
              WHERE r.rn = 1";
 
+/// A column of the newest committed row of the path of `b`: one entry of
+/// `idx_batches_commit_newest`.
+macro_rules! of_the_last_commit {
+    ($column:literal, $of_none:literal) => {
+        concat!(
+            "COALESCE((SELECT c.",
+            $column,
+            " FROM batches c WHERE c.state = ?1 AND c.source_type = ?2 \
+              AND COALESCE(json_extract(c.progress_end_json, '$.path'), c.source_name) \
+                = COALESCE(json_extract(b.progress_end_json, '$.path'), b.source_name) \
+              ORDER BY c.created_at DESC, c.batch_id DESC LIMIT 1), ",
+            $of_none,
+            ")"
+        )
+    };
+}
+
+/// [`StateStore::rows_since_the_last_commit`]. Two ranges and not `<>`,
+/// which no index answers. The newest committed row is asked for by its time and by
+/// its place in the order the rows were written.
+const SINCE_THE_LAST_COMMIT_SQL: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    ", b.created_at > ",
+    of_the_last_commit!("created_at", "''"),
+    " AND b.rowid > ",
+    of_the_last_commit!("rowid", "0"),
+    " AS is_newer \
+     FROM batches b WHERE (b.state < ?1 OR b.state > ?1) AND +b.source_type = ?2 \
+      AND json_extract(b.progress_end_json, '$.resume') IS NULL \
+      AND (b.created_at > ",
+    of_the_last_commit!("created_at", "''"),
+    " OR b.rowid > ",
+    of_the_last_commit!("rowid", "0"),
+    ")"
+);
+
 /// See [`StateStore::newest_created_at`]. Text order is time order
 /// (`canonical_created_at`). Read once per start: a pass over an index that
 /// holds the column, not over the rows.
@@ -1453,6 +1490,31 @@ impl StateStore for SqliteStateStore {
         .await
         .map_err(map_sqlx)?;
         rows.into_iter().map(row_to_record).collect()
+    }
+
+    async fn rows_since_the_last_commit(
+        &self,
+        source_type: SourceType,
+    ) -> Result<RowsSinceCommit, VtopError> {
+        let rows = sqlx::query(SINCE_THE_LAST_COMMIT_SQL)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .fetch_all(&self.pool)
+            .await
+            .map_err(map_sqlx)?;
+        let mut since = RowsSinceCommit::default();
+        for row in rows {
+            let is_newer: bool = row.get("is_newer");
+            let list = match is_newer {
+                true => &mut since.newer,
+                false => &mut since.unclear,
+            };
+            list.push(row_to_record(row)?);
+        }
+        for rows in [&mut since.newer, &mut since.unclear] {
+            rows.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+        }
+        Ok(since)
     }
 
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
@@ -2073,6 +2135,65 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// SQLite keeps the order in which the rows were written as well. A row that is
+    /// newer than the last commit in one order only is told apart from the others.
+    #[tokio::test]
+    async fn a_row_that_is_newer_in_one_order_only_is_unclear() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        // The second each was made in, in the order they are written.
+        for (id, second, committed) in [
+            ("before", 1, false),
+            ("ahead", 9, false),
+            ("committed", 5, true),
+            ("set-back", 3, false),
+            ("after", 7, false),
+        ] {
+            let mut row = crate::test_battery::sample_record(id);
+            row.source_type = SourceType::SyslogSpool;
+            row.created_at = format!("2026-01-01T00:00:{second:02}.000000000+00:00");
+            store.save_batch_state(&row).await.unwrap();
+            if committed {
+                store
+                    .execute_raw(
+                        "UPDATE batches SET state = 'verified'; \
+                         UPDATE batches SET state = 'source_committed' \
+                          WHERE batch_id = 'committed'",
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let since = store.rows_since_the_last_commit(SourceType::SyslogSpool);
+        let since = since.await.unwrap();
+        let ids = |rows: &[BatchRecord]| {
+            let ids = rows.iter().map(|row| row.batch_id.clone());
+            ids.collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&since.newer), ["after"]);
+        assert_eq!(ids(&since.unclear), ["set-back", "ahead"]);
+    }
+
+    /// The newest committed row of a path is a seek, and it is looked up only for a
+    /// row that is not committed.
+    #[tokio::test]
+    async fn the_last_commit_before_a_row_is_one_entry_of_its_index() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {SINCE_THE_LAST_COMMIT_SQL}");
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind("syslog_spool")
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        let plan: Vec<String> = rows.iter().map(|row| row.get("detail")).collect();
+        let is_seek = |line: &&String| {
+            line.contains("SEARCH c USING") && line.contains("idx_batches_commit_newest")
+        };
+        assert_eq!(plan.iter().filter(is_seek).count(), 4, "{plan:?}");
+        let reads_all = |line: &String| line.starts_with("SCAN") || line.contains("TEMP B-TREE");
+        assert!(!plan.iter().any(reads_all), "{plan:?}");
     }
 
     /// The ledger is moved away under a running process, and its pools open a
