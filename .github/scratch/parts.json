@@ -1,0 +1,1 @@
+[[["a range of the other source at the path is not judged", "crates/vtop-cli/src/rebuild.rs", "window.source() == source && window.start.source_type() == *source_type", "window.source() == source && (window.start.source_type() == *source_type || !source.is_empty())", "-p vtop-cli --no-default-features --lib", "the_failed_windows_of_a_path_are_found_and_forgotten_one_by_one"]]]
