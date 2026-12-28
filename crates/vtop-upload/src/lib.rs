@@ -14,6 +14,7 @@ pub mod localfs_backend;
 pub mod minio_backend;
 pub mod mock;
 pub mod multipart;
+mod progress;
 pub mod s3_native;
 pub mod s3cmd_backend;
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub use multipart::{
     abort_session, cleanup_abandoned, upload_resumable, upload_resumable_with_report,
     MultipartFence, MultipartReport, MultipartUploadConfig, PartBackoff,
 };
+pub use progress::unless_idle;
 
 use std::sync::Arc;
 use vtop_core::config::UploadConfig;

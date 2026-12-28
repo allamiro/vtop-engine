@@ -27,6 +27,7 @@
 //! Kafka has no part in this. A partition is handed back by setting a number,
 //! which the broker is not asked about ([`SourceAdapter::reach_range`]).
 
+use super::shown::{is_held_by, Shown};
 use super::*;
 use crate::failed_ranges::without;
 use crate::same_bytes::Evidence;
@@ -365,8 +366,10 @@ impl Default for OwedRanges {
 }
 
 impl OwedRanges {
-    pub(super) fn count(&self, source_type: &SourceType) -> usize {
-        self.of(source_type).count()
+    /// Those of `late` are not counted: a VERIFIED batch holds them.
+    pub(super) fn count(&self, source_type: &SourceType, late: &late::LateRows) -> usize {
+        let owed = self.of(source_type);
+        owed.filter(|owed| !late.holds(&owed.window)).count()
     }
 
     fn of<'a>(&'a self, source_type: &'a SourceType) -> impl Iterator<Item = &'a Owed> {
@@ -422,7 +425,7 @@ impl OwedRanges {
     /// and an earlier one held other bytes. What was archived since can have no
     /// digest. Without this row the next start would take that for the range of
     /// the earlier one, and close its row without a word.
-    fn shows_another(&self, end: &ProgressMarker) -> bool {
+    pub(super) fn shows_another(&self, end: &ProgressMarker) -> bool {
         let last = self.last_read.get(&file_end(end));
         last.is_some_and(|last| last.is_other && has_same_bytes(&last.end, end))
     }
@@ -692,6 +695,55 @@ impl OwedRanges {
         }
     }
 
+    /// The VERIFIED batch of `window` waits for the object store, and its file
+    /// is there but was not handed back. It is read again once it can be, as
+    /// long as the batch is open.
+    pub(super) fn await_the_file(&mut self, window: RecordedWindow) {
+        let rows = window.batch_id.iter().cloned().collect();
+        self.push(window, rows, Vec::new(), false);
+    }
+
+    /// The batch of `window`, one of `late`, is committed: nothing is owed any
+    /// more of its source that the rows of `late` hold, of which this is still
+    /// one. The windows taken out, whose file may be kept for them.
+    pub(super) fn archived_late(
+        &mut self,
+        window: &RecordedWindow,
+        late: &late::LateRows,
+    ) -> Vec<RecordedWindow> {
+        let is_held =
+            |of: &RecordedWindow| same_content(&of.start, &window.start) && late.holds(of);
+        self.handed_back.retain(|owed| !is_held(&owed.window));
+        let mut held = Vec::new();
+        self.ranges.retain(|owed| {
+            let keep = !is_held(&owed.window);
+            if !keep {
+                held.push(owed.window.clone());
+            }
+            keep
+        });
+        for window in &held {
+            self.rows.remove(window);
+        }
+        held
+    }
+
+    /// A range of the content of `window` that starts below it, is not archived,
+    /// and is held by no VERIFIED row of `late`.
+    pub(super) fn open_below(
+        &self,
+        window: &RecordedWindow,
+        late: &late::LateRows,
+    ) -> Option<&RecordedWindow> {
+        let from = start_position(&window.start);
+        let ranges = self.ranges.iter().chain(self.handed_back.values());
+        ranges.map(|owed| &owed.window).find(|of| {
+            start_position(&of.start) < from
+                && same_content(&of.start, &window.start)
+                && !late.holds(of)
+        })
+    }
+
     /// Let no pass that is not forced try what is owed so far.
     #[cfg(test)]
     pub(super) fn put_off(&mut self) {
@@ -730,8 +782,14 @@ impl OwedRanges {
         &mut kept.next().expect("a file is kept").file
     }
 
-    /// Take out what is due of `source_type`, all of it when `force`d.
-    fn take_due(&mut self, source_type: &SourceType, force: bool) -> Vec<Owed> {
+    /// Take out what is due of `source_type`, all of it when `force`d. What the
+    /// last reads found is kept for the rows of `late` too.
+    fn take_due(
+        &mut self,
+        source_type: &SourceType,
+        force: bool,
+        late: &late::LateRows,
+    ) -> Vec<Owed> {
         let now = Instant::now();
         let mut due = Vec::new();
         let mut left = Vec::new();
@@ -739,6 +797,7 @@ impl OwedRanges {
             let owed = self.ranges.iter().chain(self.handed_back.values());
             let windows = owed.map(|owed| &owed.window);
             let windows = windows.chain(self.closing.values().map(|closing| &closing.window));
+            let windows = windows.chain(late.windows());
             let ends: std::collections::HashSet<FileEnd> =
                 windows.map(|window| file_end(&window.end)).collect();
             self.last_read.retain(|of, _| ends.contains(of));
@@ -791,7 +850,8 @@ impl OwedRanges {
 }
 
 /// Whether the ledger alone shows that a range is archived.
-enum Archived {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Archived {
     Yes(Proof),
     No,
 }
@@ -843,6 +903,21 @@ fn failed_at(window: &RecordedWindow, row: Option<&BatchRecord>) -> (String, Str
             let sealed = window.sealed_at.map(|at| at.to_rfc3339());
             (sealed.unwrap_or_default(), String::new())
         }
+    }
+}
+
+/// The range of `window`, whose row is `row`, if it has one, and [`failed_at`].
+fn shown_of<'a>(
+    window: &'a RecordedWindow,
+    row: Option<&'a BatchRecord>,
+    failed: &'a (String, String),
+) -> Shown<'a> {
+    Shown {
+        start: &window.start,
+        end: &window.end,
+        digest: row.and_then(|row| row.object_sha256.as_deref()),
+        at: (&failed.0, &failed.1),
+        is_apart: row.is_some_and(|row| row.resume.is_some()),
     }
 }
 
@@ -918,12 +993,23 @@ pub(super) fn is_read_again(adapter: &dyn SourceAdapter, window: &RecordedWindow
 /// Why a row's range is taken for archived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Proof {
-    /// Committed rows hold the bytes that the row read.
+    /// Committed rows, or VERIFIED ones, hold the bytes that the row read.
     Shown,
-    /// Later committed batches have the range, this one among them, and the same
+    /// Later batches have the range, this one among them, and the same
     /// first page or the same page below the end. The bytes in between are not
     /// known to be the same.
     Pages(String),
+}
+
+impl Proof {
+    /// The batch that is named where a row is closed and nothing proves that its
+    /// range is archived.
+    pub(super) fn not_proven_by(&self) -> Option<&str> {
+        match self {
+            Self::Shown => None,
+            Self::Pages(by) => Some(by.as_str()),
+        }
+    }
 }
 
 /// What an operator reads of a range of which only this is known.
@@ -937,6 +1023,41 @@ pub(super) fn is_archived(is_shown: bool) -> &'static str {
     } else {
         "is taken as archived, without proof"
     }
+}
+
+/// `rec` was closed for the batch `by`, which has its range as far as the pages of
+/// both tell.
+pub(super) fn say_without_proof(rec: &BatchRecord, by: &str) {
+    let window = RecordedWindow::from_row(rec);
+    tracing::warn!(
+        batch_id = %rec.batch_id,
+        archived_by = by,
+        source = window.source(),
+        range = %window.range(),
+        "failed range {} of {} is taken as archived, without proof: batch {by} of the \
+         same path and inode number has it, alone or with other later ones. What the rows \
+         record of the first bytes of the file and of those before the end of the range \
+         does not differ, but that is not all of the range. If the file was replaced by \
+         another one with the same inode number, the range is not archived: look for its \
+         lines in the objects of those later batches. \
+         `vtopctl audit-coverage` lists the range as undecided",
+        window.range(),
+        window.source()
+    );
+}
+
+/// Whether `row` is open and did not reach VERIFIED.
+fn is_failed(row: &BatchRecord) -> bool {
+    !row.state.is_terminal() && row.state != BatchState::Verified
+}
+
+/// What holds the range of a failed row ([`Engine::is_shown_archived`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    Committed,
+    /// With a VERIFIED row that waits for the object store ([`late`]). The file
+    /// is kept for that one.
+    Verified,
 }
 
 /// What an operator reads of the next chance, after this process, of a range
@@ -984,7 +1105,7 @@ pub(super) async fn reach(
     adapter.reach_range(&window.start, &window.end).await
 }
 
-fn list_names_once(adapter: &mut dyn SourceAdapter, once: bool) {
+pub(super) fn list_names_once(adapter: &mut dyn SourceAdapter, once: bool) {
     if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
         files.list_names_once(once);
     }
@@ -1020,6 +1141,15 @@ impl Engine {
         let unreadable = match reach(adapter, window, false).await {
             Some(Reached::Same(_)) => None,
             Some(Reached::Unopenable(why)) => Some(why.to_string()),
+            // A re-read of what a VERIFIED batch holds: that one decides.
+            _ if self.late.holds(window) => {
+                tracing::debug!(
+                    source = window.source(),
+                    range = %window.range(),
+                    "a range that a VERIFIED batch holds cannot be read again; the batch waits for the object store"
+                );
+                return true;
+            }
             Some(Reached::Gone) => {
                 // Reported, and looked for all the same: the mount it is on
                 // may be away.
@@ -1133,33 +1263,18 @@ impl Engine {
         summary.still_pending += 1;
     }
 
-    /// Recovery: close `rec` for the committed batch `by`, which has its range
-    /// and its two pages, and say so: in the log now, and in the row for the
-    /// audit, which would else take the range for archived.
-    async fn retire_without_proof(
+    /// Recovery: close `rec` for the batch `by`, which has its range and its two
+    /// pages, and say so: in the log now, and in the row for the audit, which would
+    /// else take the range for archived.
+    pub(super) async fn retire_without_proof(
         &mut self,
         rec: &BatchRecord,
         by: &str,
         row: &tracing::Span,
         summary: &mut RecoverySummary,
     ) {
-        let window = RecordedWindow::from_row(rec);
         if self.retire(rec, Some(by), row, summary).await {
-            tracing::warn!(
-                batch_id = %rec.batch_id,
-                archived_by = by,
-                source = window.source(),
-                range = %window.range(),
-                "failed range {} of {} is taken as archived, without proof: batch {by} of the \
-                 same path and inode number has it, alone or with other later ones. What the rows \
-                 record of the first bytes of the file and of those before the end of the range \
-                 does not differ, but that is not all of the range. If the file was replaced by \
-                 another one with the same inode number, the range is not archived: look for its \
-                 lines in the objects of those later batches. \
-                 `vtopctl audit-coverage` lists the range as undecided",
-                window.range(),
-                window.source()
-            );
+            say_without_proof(rec, by);
         }
     }
 
@@ -1222,8 +1337,60 @@ impl Engine {
     /// neither the pages nor the birth time count any more: the file was written
     /// again. The same digest at the same end does, and the same object always:
     /// it has the bytes of the range and no others.
-    async fn archived_since(&self, rec: &BatchRecord) -> Result<Archived, VtopError> {
-        let (start, end) = (&rec.progress_start, &rec.progress_end);
+    pub(super) async fn archived_since(&self, rec: &BatchRecord) -> Result<Archived, VtopError> {
+        let committed = self.committed_over(rec).await?;
+        Ok(committed.map_or(Archived::No, |rows| self.archived_by(rec, &rows)))
+    }
+
+    /// The same with `verified` ones, which are not committed yet, by the rule of
+    /// [`is_held_by`].
+    pub(super) async fn archived_with(
+        &self,
+        rec: &BatchRecord,
+        verified: &[BatchRecord],
+    ) -> Result<Archived, VtopError> {
+        let Some(committed) = self.committed_over(rec).await? else {
+            return Ok(Archived::No);
+        };
+        let alone = self.archived_by(rec, &committed);
+        if verified.is_empty() || matches!(alone, Archived::Yes(Proof::Shown)) {
+            return Ok(alone);
+        }
+        let of = Shown::of(rec);
+        let rows = || committed.iter().chain(verified);
+        let is_rewritten = self.owed.is_outdated(&rec.progress_end)
+            || rows().any(|row| found_other_bytes(row, &rec.progress_end, of.at));
+        let rows = rows().filter(|row| row.batch_id != rec.batch_id);
+        let rows = rows.map(|row| (row, Shown::of(row)));
+        // An older one counts only while it waits. Once it is committed, the file can
+        // have been written anew with the lines it had.
+        let rows = rows.filter(|(row, by)| by.at > of.at || row.state == BatchState::Verified);
+        let by: Vec<Shown<'_>> = rows.map(|(_, by)| by).collect();
+        Ok(match (is_held_by(of, &by, is_rewritten), alone) {
+            // What the committed ones show without the VERIFIED ones stays.
+            (Some(Proof::Pages(_)) | None, Archived::Yes(proof)) => Archived::Yes(proof),
+            (Some(proof), _) => Archived::Yes(proof),
+            (None, Archived::No) => Archived::No,
+        })
+    }
+
+    /// Whether committed rows that were written after `rec` hold its range and are
+    /// proven to have its bytes. Neither the pages nor the birth time of the file
+    /// are enough ([`Shown::is_proven_by`]).
+    pub(super) async fn proven_archived_since(&self, rec: &BatchRecord) -> Result<bool, VtopError> {
+        let committed = self.committed_over(rec).await?.unwrap_or_default();
+        let of = Shown::of(rec);
+        let rows = committed.iter().map(Shown::of);
+        let by: Vec<Shown<'_>> = rows.filter(|by| by.at > of.at).collect();
+        Ok(is_held_by(of, &by, true).is_some())
+    }
+
+    /// The committed rows of the inode of `rec` that have some of its range. `None`
+    /// for a partition, and for a row that names no inode.
+    async fn committed_over(
+        &self,
+        rec: &BatchRecord,
+    ) -> Result<Option<Vec<BatchRecord>>, VtopError> {
         let (ProgressMarker::File {
             path,
             inode: Some(inode),
@@ -1235,28 +1402,35 @@ impl Engine {
             inode: Some(inode),
             start_byte,
             ..
-        }) = start
+        }) = &rec.progress_start
         else {
-            return Ok(Archived::No);
+            return Ok(None);
         };
-        let range = (start_position(start), end_position(end));
-        let to = u64::try_from(range.1).unwrap_or_default();
-        let Some(bytes) = Evidence::of(rec, *start_byte, to) else {
-            return Ok(Archived::No);
-        };
-        let failed = (rec.created_at.as_str(), rec.batch_id.as_str());
+        let to = u64::try_from(end_position(&rec.progress_end)).unwrap_or_default();
         let committed = self
             .store
             .committed_over(rec.source_type.clone(), path, *inode, *start_byte..to)
             .await?;
-        let mut rows = committed.over.iter();
+        Ok(Some(committed.over))
+    }
+
+    /// The rule of [`Self::archived_since`], for the rows `committed`.
+    fn archived_by(&self, rec: &BatchRecord, committed: &[BatchRecord]) -> Archived {
+        let end = &rec.progress_end;
+        let range = (start_position(&rec.progress_start), end_position(end));
+        let unsigned = |at: i128| u64::try_from(at).unwrap_or_default();
+        let Some(bytes) = Evidence::of(rec, unsigned(range.0), unsigned(range.1)) else {
+            return Archived::No;
+        };
+        let failed = (rec.created_at.as_str(), rec.batch_id.as_str());
+        let mut rows = committed.iter();
         let is_rewritten =
             self.owed.is_outdated(end) || rows.any(|row| found_other_bytes(row, end, failed));
         let tail = end.tail_fingerprint();
         // What no row holds that proves to be of the same bytes.
         let mut not_shown = vec![range];
         let mut later = Vec::new();
-        for row in &committed.over {
+        for row in committed {
             let of = (
                 start_position(&row.progress_start),
                 end_position(&row.progress_end),
@@ -1264,7 +1438,6 @@ impl Engine {
             if (&row.created_at, &row.batch_id) <= (&rec.created_at, &rec.batch_id) {
                 continue;
             }
-            let unsigned = |at: i128| u64::try_from(at).unwrap_or_default();
             let Some(evidence) = Evidence::of(row, unsigned(of.0), unsigned(of.1)) else {
                 continue;
             };
@@ -1293,13 +1466,13 @@ impl Engine {
         let is_spool = tail.is_none();
         let of_one_file = later.iter().filter(|row| row.same_birth == Some(true));
         if not_shown.is_empty() || by_pages(of_one_file, range, is_spool).is_some() {
-            return Ok(Archived::Yes(Proof::Shown));
+            return Archived::Yes(Proof::Shown);
         }
         let maybe = later.iter().filter(|row| row.same_birth != Some(false));
-        Ok(match by_pages(maybe, range, is_spool) {
+        match by_pages(maybe, range, is_spool) {
             Some(by) => Archived::Yes(Proof::Pages(by.to_owned())),
             None => Archived::No,
-        })
+        }
     }
 
     /// Recovery: `rec`'s source is committed past it. Retired when committed
@@ -1447,8 +1620,8 @@ impl Engine {
             None => None,
         };
         let failed = failed_at(window, row.as_ref());
-        let range = (&window.start, &window.end);
-        let judged = self.judge(&file, range, (&failed.0, &failed.1), verified);
+        let of = shown_of(window, row.as_ref(), &failed);
+        let judged = self.judge(&file, of, verified);
         Ok(Some(judged.await?))
     }
 
@@ -1587,11 +1760,24 @@ impl Engine {
             tracing::warn!(path, error = %e, "could not look up the failed ranges of a file whose re-read stopped; the next start reads them again");
         }
         let (mut owed, mut said) = (false, false);
+        // Ranges that a VERIFIED batch holds, which waits for the object store,
+        // and ones that the source says it reads on from, which none holds.
+        let (mut held, mut read_on) = (false, false);
+        // Nothing that failed is open. What was handed back is what such batches
+        // hold: the rows of the tries at it are closed.
+        if ranges.missing.is_empty() && ranges.by_pages.is_empty() && ranges.error.is_none() {
+            held = self.late.of(&source_type).any(|of| of.source() == path);
+        }
         // Given up now: counted before, or not.
         let (mut counted, mut uncounted) = (false, false);
         let mut next_start = after_a_restart(&[String::new()]);
         for (window, rows) in ranges.missing {
             if is_read_again(adapter, &window) {
+                if self.late.holds(&window) {
+                    held = true;
+                } else {
+                    read_on = true;
+                }
                 continue;
             }
             let found = if rows.is_empty() {
@@ -1616,6 +1802,10 @@ impl Engine {
                     said |= earlier.is_some_and(|earlier| earlier.came_back);
                     self.owed.push(window, rows, Vec::new(), false);
                     owed = true;
+                }
+                _ if self.late.holds(&window) => {
+                    self.owed.handed_back.remove(&window);
+                    held = true;
                 }
                 _ => {
                     keep_file(adapter, &window, true);
@@ -1664,7 +1854,7 @@ impl Engine {
                  once a minute{next_start}"
             );
         }
-        if uncounted || !(owed || counted) {
+        if uncounted || !(owed || counted || (held && !read_on)) {
             self.count_refused_replay_of(&source_type, path);
         }
     }
@@ -1802,12 +1992,12 @@ impl Engine {
         );
     }
 
-    /// Which part of the range `start`..`end` of `file` is not archived. A row
-    /// counts as archiving it when it was created after `failed` (when and
-    /// under which id the range's own row was) and `file` proves it: a row of
-    /// an earlier content of the same inode shows nothing about this one. Nor
-    /// does any after a read that found other bytes up to the same end, unless
-    /// its digest shows that these were there again.
+    /// Which part of the range `of` of `file` is not archived. A row counts as
+    /// archiving it when it was written after it, or is VERIFIED
+    /// ([`Shown::is_followed_by`]), and `file` proves it: a row of an earlier
+    /// content of the same inode shows nothing about this one. Nor does any after
+    /// a read that found other bytes up to the same end, unless its digest shows
+    /// that these were there again.
     /// `verified` are rows whose objects are verified and not committed yet, of any
     /// file: `file` holds none of another path or inode.
     ///
@@ -1816,10 +2006,10 @@ impl Engine {
     async fn judge(
         &self,
         file: &RangeFile,
-        (start, end): (&ProgressMarker, &ProgressMarker),
-        failed: (&str, &str),
+        of: Shown<'_>,
         verified: &[BatchRecord],
     ) -> Result<std::io::Result<Judged>, VtopError> {
+        let (start, end) = (of.start, of.end);
         let (ProgressMarker::File { path, inode, .. }
         | ProgressMarker::SyslogSpool { path, inode, .. }) = start
         else {
@@ -1839,7 +2029,7 @@ impl Engine {
         let mut rows = committed.over.iter().chain(verified);
         let mut judged = Judged {
             is_rewritten: self.owed.is_outdated(end)
-                || rows.any(|row| found_other_bytes(row, end, failed)),
+                || rows.any(|row| found_other_bytes(row, end, of.at)),
             ..Judged::default()
         };
         let resumed = match file.resumed() {
@@ -1868,20 +2058,19 @@ impl Engine {
         }
         for (rows, is_committed) in [(committed.over.as_slice(), true), (verified, false)] {
             for row in rows {
-                let written = (row.created_at.as_str(), row.batch_id.as_str());
-                if missing.is_empty() || written <= failed {
+                if missing.is_empty() || !of.is_followed_by(row) {
                     continue;
                 }
-                let of = (&row.progress_start, &row.progress_end);
-                let is_at_end = end_position(of.1) == range.1;
-                if judged.is_rewritten && !(is_at_end && has_same_bytes(of.1, end)) {
+                let by = (&row.progress_start, &row.progress_end);
+                let is_at_end = end_position(by.1) == range.1;
+                if judged.is_rewritten && !(is_at_end && has_same_bytes(by.1, end)) {
                     continue;
                 }
-                let left = without(&missing, (start_position(of.0), end_position(of.1)));
+                let left = without(&missing, (start_position(by.0), end_position(by.1)));
                 if left == missing {
                     continue;
                 }
-                match file.holds(of.0, of.1) {
+                match file.holds(by.0, by.1) {
                     Ok(true) => {
                         missing = left;
                         judged.by_verified |= !is_committed;
@@ -1925,7 +2114,7 @@ impl Engine {
         // by names that were listed before ([`reach`]).
         list_names_once(adapter, true);
         Box::pin(self.close_archived_again(adapter, source_type, force)).await;
-        let due = self.owed.take_due(source_type, force);
+        let due = self.owed.take_due(source_type, force, &self.late);
         if due.is_empty() {
             list_names_once(adapter, false);
             return outcomes;
@@ -2065,13 +2254,22 @@ impl Engine {
 
     /// Whether nothing is left to do for the rows of `closing`: they are closed
     /// now, or are not this engine's any more, or their file is gone for good.
-    /// The error is the ledger's.
+    /// The ledger is asked first, which knows more than a file that is gone, and
+    /// then the file. The error is the ledger's.
     async fn close_if_archived(
         &self,
         adapter: &mut dyn SourceAdapter,
         closing: &mut Closing,
     ) -> Result<bool, VtopError> {
         let window = closing.window.clone();
+        let rows = self.attempts(&closing.rows).await?;
+        if let Some(holds) = self.is_shown_archived(&rows).await? {
+            self.close_rows(&window, &rows, None, closing).await?;
+            if holds == Holds::Committed {
+                self.release(adapter, &window);
+            }
+            return Ok(true);
+        }
         let gone_for = closing.gone_since.map(|since| since.elapsed());
         let was_gone = gone_for.is_some_and(|gone_for| gone_for < self.owed.gone_for);
         let file = match reach(adapter, &window, was_gone).await {
@@ -2087,10 +2285,9 @@ impl Engine {
             Some(Reached::Other { .. }) | None => return Ok(true),
         };
         closing.gone_since = None;
-        let rows = self.attempts(&closing.rows).await?;
         let failed = failed_at(&window, rows.last());
-        let range = (&window.start, &window.end);
-        let judged = self.judge(&file, range, (&failed.0, &failed.1), &[]);
+        let of = shown_of(&window, rows.last(), &failed);
+        let judged = self.judge(&file, of, &[]);
         match judged.await? {
             Ok(judged) if judged.is_archived() => {}
             // The rows stay open where the file was written again since: the
@@ -2106,17 +2303,122 @@ impl Engine {
                 return Ok(false);
             }
         }
-        let open = rows.iter().filter(|row| !row.state.is_terminal());
-        for row in open.filter(|row| !self.owed.stays_open(row, is_archived(true))) {
-            match self.retire_superseded(row).await {
+        self.close_rows(&window, &rows, None, closing).await?;
+        // `delete_after_commit` recognises no file under a new name, so it has
+        // no part in this. What says that the file is still needed is taken back
+        // only here, where all of the range is archived.
+        self.release(adapter, &window);
+        Ok(true)
+    }
+
+    /// `rec` waited for the object store, is good and is about to be committed.
+    /// Close the later tries that it holds first, alone or with others that wait:
+    /// once it is committed, it is an older row that shows nothing of them
+    /// ([`super::shown`]), and the next start would call their ranges lost. One
+    /// that only the pages say it of is marked, as at a start. Those that it does
+    /// not hold stay open. The ranges whose rows were closed. An
+    /// error is the ledger's, and then `rec` has to wait.
+    pub(super) async fn close_tries_held_by(
+        &mut self,
+        rec: &BatchRecord,
+    ) -> Result<Vec<RecordedWindow>, VtopError> {
+        let ids = self.late.tries_over(rec);
+        let mut closed = Vec::new();
+        if ids.is_empty() {
+            return Ok(closed);
+        }
+        let tries = self.store.batches_by_ids(&ids).await?;
+        for row in tries.iter().filter(|row| is_failed(row)) {
+            let rows = std::slice::from_ref(row);
+            let not_proven_by = match self.how_held(row).await? {
+                Some((_, Proof::Shown)) => None,
+                Some((Holds::Verified, Proof::Pages(by))) => Some(by),
+                // The committed ones show as much of it afterwards.
+                Some((Holds::Committed, Proof::Pages(_))) | None => continue,
+            };
+            let window = RecordedWindow::from_row(row);
+            self.owed
+                .close_when_archived(&window, vec![row.batch_id.clone()]);
+            let Some(mut closing) = self.owed.closing.remove(&window) else {
+                continue;
+            };
+            let result = self
+                .close_rows(&window, rows, not_proven_by.as_deref(), &mut closing)
+                .await;
+            if result.is_ok() {
+                closing.rows.retain(|id| *id != row.batch_id);
+            }
+            if !closing.rows.is_empty() {
+                self.owed.closing.insert(&window, closing);
+            }
+            result?;
+            closed.push(window);
+        }
+        Ok(closed)
+    }
+
+    /// Whether the ledger alone shows that the range of each of `rows` that is
+    /// open is archived, and by what. `None` when it does not, or only by the
+    /// pages, or when none is open.
+    async fn is_shown_archived(&self, rows: &[BatchRecord]) -> Result<Option<Holds>, VtopError> {
+        let mut shown = None;
+        for row in rows.iter().filter(|row| is_failed(row)) {
+            shown = match self.how_held(row).await? {
+                Some((Holds::Committed, Proof::Shown)) => shown.or(Some(Holds::Committed)),
+                Some((Holds::Verified, Proof::Shown)) => Some(Holds::Verified),
+                Some((_, Proof::Pages(_))) | None => return Ok(None),
+            };
+        }
+        Ok(shown)
+    }
+
+    /// What of the ledger holds the range of the failed `row`, and how that is
+    /// known.
+    async fn how_held(&self, row: &BatchRecord) -> Result<Option<(Holds, Proof)>, VtopError> {
+        let mut row = row.clone();
+        if let Some(end) = self.late.end_by_another_try(&row) {
+            row.progress_end = end.clone();
+        }
+        let alone = self.archived_since(&row).await?;
+        if alone == Archived::Yes(Proof::Shown) {
+            return Ok(Some((Holds::Committed, Proof::Shown)));
+        }
+        let held = self.archived_with(&row, &self.late.beside(&row)).await?;
+        Ok(match (held, alone) {
+            (Archived::Yes(Proof::Shown), _) => Some((Holds::Verified, Proof::Shown)),
+            (_, Archived::Yes(proof)) => Some((Holds::Committed, proof)),
+            (Archived::Yes(proof), Archived::No) => Some((Holds::Verified, proof)),
+            (Archived::No, Archived::No) => None,
+        })
+    }
+
+    /// Close those of `rows` that are open. All of their range `window` is
+    /// archived, or a VERIFIED batch that waits holds it: `not_proven_by` when
+    /// only the pages say so, of this batch and others.
+    async fn close_rows(
+        &self,
+        window: &RecordedWindow,
+        rows: &[BatchRecord],
+        not_proven_by: Option<&str>,
+        closing: &mut Closing,
+    ) -> Result<(), VtopError> {
+        let open = rows.iter().filter(|row| is_failed(row));
+        let why = is_archived(not_proven_by.is_none());
+        for row in open.filter(|row| !self.owed.stays_open(row, why)) {
+            let patch = patch_of_retired(row, not_proven_by);
+            match self.write_superseded(row, &patch).await {
                 Ok(()) => {
                     count_superseded(row);
+                    if let Some(by) = not_proven_by {
+                        say_without_proof(row, by);
+                        continue;
+                    }
                     tracing::info!(
                         batch_id = %row.batch_id,
                         source = window.source(),
                         range = %window.range(),
-                        "a failed range is archived, its first bytes or all of it under the name \
-                         its file had before; its row is SUPERSEDED"
+                        "a failed range is archived by other batches, or held by a VERIFIED one \
+                         that waits for the object store; its row is SUPERSEDED"
                     );
                 }
                 Err(e) if is_lost_claim(&e) => tracing::warn!(
@@ -2151,11 +2453,7 @@ impl Engine {
                 }
             }
         }
-        // `delete_after_commit` recognises no file under a new name, so it has
-        // no part in this. What says that the file is still needed is taken back
-        // only here, where all of the range is archived.
-        release_file(adapter, &window);
-        Ok(true)
+        Ok(())
     }
 
     async fn try_owed(
@@ -2171,7 +2469,7 @@ impl Engine {
         let rows = self.attempts(&owed.rows).await?;
         let is_open = rows.len() < owed.rows.len() || rows.iter().any(|r| !r.state.is_terminal());
         if !is_open && !rows.is_empty() {
-            release_file(adapter, &window);
+            self.release(adapter, &window);
             return Ok(Tried::Done);
         }
         let file = match owed.reach(adapter, self.owed.gone_for).await {
@@ -2180,6 +2478,8 @@ impl Engine {
                 self.still_owed(owed, &e);
                 return Ok(Tried::Failed);
             }
+            // A VERIFIED batch holds it and waits for the object store.
+            _ if self.late.holds(&window) => return Ok(Tried::Done),
             Some(Reached::Gone) => {
                 self.report_owed(owed, &"nothing is at its path");
                 if owed.since.elapsed() < self.owed.gone_for {
@@ -2227,9 +2527,8 @@ impl Engine {
             .max();
         let verified: Vec<BatchRecord> = verified.into_iter().map(|(_, row)| row).collect();
         let failed = failed_at(&window, rows.last());
-        let failed = (failed.0.as_str(), failed.1.as_str());
-        let range = (&window.start, &window.end);
-        let judged = match self.judge(&file, range, failed, &verified).await? {
+        let of = shown_of(&window, rows.last(), &failed);
+        let judged = match self.judge(&file, of, &verified).await? {
             Ok(judged) => judged,
             Err(e) => {
                 self.still_owed(owed, &e);
@@ -2240,7 +2539,7 @@ impl Engine {
             if judged.by_verified {
                 return Ok(Tried::Waits);
             }
-            say_archived(adapter, &window);
+            self.say_archived(adapter, &window);
             return Ok(Tried::Done);
         }
         if judged.is_rewritten {
@@ -2264,7 +2563,8 @@ impl Engine {
             }
             let mut gaps = judged.below.iter().peekable();
             while let Some(&gap) = gaps.next() {
-                let below = self.digest_below(&window, gap.0, failed).await?;
+                let at = (failed.0.as_str(), failed.1.as_str());
+                let below = self.digest_below(&window, gap.0, at).await?;
                 let gap = (gap, below);
                 let archived = self.archive_gap(owed, &file, gap, resume, until, outcomes);
                 match Box::pin(archived).await? {
@@ -2284,7 +2584,7 @@ impl Engine {
         // The source reads what is left of it.
         owed.file = None;
         if judged.above.is_empty() {
-            say_archived(adapter, &window);
+            self.say_archived(adapter, &window);
             return Ok(Tried::Done);
         }
         if owed.came_back {
@@ -2335,7 +2635,7 @@ impl Engine {
             }
             self.bound_windows(adapter, windows);
         }
-        release_file(adapter, &window);
+        self.release(adapter, &window);
         Ok(Tried::HandedBack)
     }
 
@@ -2507,6 +2807,7 @@ impl Engine {
             below = read.progress_end.prefix_digest().cloned();
             let found_other = end_position(&read.progress_end) == end_position(&owed.window.end)
                 && has_other_bytes(&read.progress_end, &owed.window.end);
+            let of = (read.progress_start.clone(), read.progress_end.clone());
             let step = self.archive_below(file.source(), read, rebuild, resume);
             let step = Box::pin(step).await?;
             let verified = match step {
@@ -2522,6 +2823,7 @@ impl Engine {
                 Ok(outcome) => {
                     self.cycle_had_commit = true;
                     self.cycle_had_data = true;
+                    self.late.archived_again(&of.0, &of.1);
                     self.owed.look_at_closing(resume);
                     outcomes.push(outcome);
                     self.owed.part_archived(owed, file);
@@ -2566,7 +2868,8 @@ impl Engine {
             .as_ref()
             .and_then(|window| window.sealed_at)
             .unwrap_or(queued_at);
-        let owned = self.owned_pipeline();
+        let mut owned = self.owned_pipeline();
+        owned.is_covered = self.late.covers(&read.progress_start, &read.progress_end);
         let pipeline = owned.pipeline();
         let _slot = acquire_upload_slot(&self.upload_slots, &self.upload_slots_debt).await;
         let recorded = pipeline
@@ -2595,7 +2898,10 @@ impl Engine {
     /// A try did not get to the range: reported once the file has refused for
     /// [`OwedRanges::report_after`].
     fn still_owed(&self, owed: &mut Owed, error: &dyn std::fmt::Display) {
-        if owed.since.elapsed() >= self.owed.report_after && !owed.reported {
+        if owed.since.elapsed() >= self.owed.report_after
+            && !owed.reported
+            && !self.late.holds(&owed.window)
+        {
             self.count_refused_replay(&owed.window.start.source_type(), &owed.window.start);
             owed.reported = true;
             tracing::error!(
@@ -2621,8 +2927,12 @@ impl Engine {
         );
     }
 
-    /// The file of `owed` is another one by now, or has other content.
+    /// The file of `owed` is another one by now, or has other content. Nothing is
+    /// given up of a range that a VERIFIED batch holds.
     fn give_up(&self, adapter: &mut dyn SourceAdapter, owed: &mut Owed, why: &str) -> Tried {
+        if self.late.holds(&owed.window) {
+            return Tried::Done;
+        }
         if owed.reported {
             say_given_up(&owed.window, &why);
         }
@@ -2631,8 +2941,23 @@ impl Engine {
         Tried::Done
     }
 
+    /// All of the owed range `window` is archived. Its row stays open, as the one
+    /// of any range that was read again: the next start finds the range archived,
+    /// and retires it.
+    fn say_archived(&self, adapter: &mut dyn SourceAdapter, window: &RecordedWindow) {
+        self.release(adapter, window);
+        tracing::info!(
+            source = window.source(),
+            range = %window.range(),
+            "a failed range is archived after all"
+        );
+    }
+
     /// An owed range turned out to be gone: counted and named once.
     fn report_owed(&self, owed: &mut Owed, why: &dyn std::fmt::Display) {
+        if self.late.holds(&owed.window) {
+            return;
+        }
         if !std::mem::replace(&mut owed.reported, true) {
             let window = &owed.window;
             self.report_not_read_again(&window.start.source_type(), &window.start, window, why);
@@ -2678,18 +3003,6 @@ pub(super) fn release_file(adapter: &mut dyn SourceAdapter, window: &RecordedWin
     if let Some(files) = adapter.as_any_mut().downcast_mut::<FileSource>() {
         files.release_for_range(&window.start, &window.end);
     }
-}
-
-/// All of the owed range `window` is archived. Its row stays open, as the one of
-/// any range that was read again: the next start finds the range archived, and
-/// retires it.
-fn say_archived(adapter: &mut dyn SourceAdapter, window: &RecordedWindow) {
-    release_file(adapter, window);
-    tracing::info!(
-        source = window.source(),
-        range = %window.range(),
-        "a failed range is archived after all"
-    );
 }
 
 #[cfg(test)]
@@ -2765,9 +3078,10 @@ mod tests {
     #[test]
     fn a_range_that_is_owed_anew_during_its_own_try_is_owed_once() {
         let mut ranges = OwedRanges::default();
+        let late = late::LateRows::default();
         let range = window("the same");
         ranges.push(range.clone(), vec!["a".into()], Vec::new(), true);
-        let mut tried = ranges.take_due(&SourceType::File, true).remove(0);
+        let mut tried = ranges.take_due(&SourceType::File, true, &late).remove(0);
         assert!(!ranges.holds(&range), "the control");
         tried.found_other = true;
         ranges.push(range.clone(), vec!["b".into()], Vec::new(), false);
@@ -2776,7 +3090,7 @@ mod tests {
         let mut rows = ranges.rows.get(&range).unwrap().clone();
         rows.sort();
         assert_eq!(rows, ["a", "b"], "a row is forgotten");
-        assert_eq!(ranges.count(&SourceType::File), 1, "owed twice");
+        assert_eq!(ranges.count(&SourceType::File, &late), 1, "owed twice");
         assert!(ranges.ranges[0].reported, "it would be counted again");
         assert!(ranges.ranges[0].found_other, "it would not be named");
     }
@@ -2786,14 +3100,19 @@ mod tests {
     #[test]
     fn a_range_with_rows_that_is_not_listed_is_listed_again() {
         let mut ranges = OwedRanges::default();
+        let late = late::LateRows::default();
         let range = window("the same");
         ranges.push(range.clone(), vec!["a".into()], Vec::new(), true);
-        let tried = ranges.take_due(&SourceType::File, true).remove(0);
+        let tried = ranges.take_due(&SourceType::File, true, &late).remove(0);
         ranges.rows.insert(&range, vec!["b".into()]);
-        assert_eq!(ranges.count(&SourceType::File), 0, "the control");
+        assert_eq!(ranges.count(&SourceType::File, &late), 0, "the control");
         ranges.put_back(tried);
 
-        assert_eq!(ranges.count(&SourceType::File), 1, "the range is forgotten");
+        assert_eq!(
+            ranges.count(&SourceType::File, &late),
+            1,
+            "the range is forgotten"
+        );
         let mut rows = ranges.rows.get(&range).unwrap().clone();
         rows.sort();
         assert_eq!(rows, ["a", "b"]);

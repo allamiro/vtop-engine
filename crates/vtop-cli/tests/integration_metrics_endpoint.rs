@@ -576,7 +576,7 @@ fn the_recovery_hold_counters_are_exported() {
     let text = populated();
     assert_eq!(
         telemetry::RECOVERY_HOLD_REASONS,
-        ["ledger_write_failed", "newer_manifest"]
+        ["ledger_write_failed", "newer_manifest", "store_unreadable"]
     );
     for reason in telemetry::RECOVERY_HOLD_REASONS {
         let series = format!(

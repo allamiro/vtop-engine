@@ -81,7 +81,18 @@ impl Evidence {
     /// The evidence of `record`, which read `start..end` of the file its end
     /// marker names. `None` for Kafka.
     pub(crate) fn of(record: &BatchRecord, start: u64, end: u64) -> Option<Self> {
-        let marker = &record.progress_end;
+        let object = record.object_sha256.as_deref();
+        Self::of_read(&record.progress_end, object, start, end)
+    }
+
+    /// The same of a read of `start..end` that `marker` is the end of, and of its
+    /// object with the digest `object`.
+    pub(crate) fn of_read(
+        marker: &ProgressMarker,
+        object: Option<&str>,
+        start: u64,
+        end: u64,
+    ) -> Option<Self> {
         if matches!(marker, ProgressMarker::Kafka { .. }) {
             return None;
         }
@@ -106,8 +117,7 @@ impl Evidence {
                 below.map(|digest| mark(Of::All, end, &digest.sha256)),
                 last.map(|page| mark(Of::LastPage, end, &page.sha256)),
             ],
-            object: crate::rebuild::recorded_digest(record.object_sha256.as_deref())
-                .map(|digest| hash128(&digest)),
+            object: crate::rebuild::recorded_digest(object).map(|digest| hash128(&digest)),
             born: marker.born().map(hash128),
         })
     }
