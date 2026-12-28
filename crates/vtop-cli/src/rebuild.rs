@@ -623,8 +623,8 @@ pub(crate) fn note_refused(
             "range {range} of {source} (batch {earlier}) failed, and is gone before it could be \
              read again: {why}. What the source still has of it is read. The rest is missing from \
              the archive, unless the failed attempt had stored its object: no ledger row counts \
-             that one, and `vtopctl audit-coverage` shows the range as a hole ({suppressed} more \
-             like this suppressed since the last notice)"
+             that one. `vtopctl audit-coverage` shows the range as a hole, unless the source has \
+             other bytes there by now ({suppressed} more like this suppressed since the last notice)"
         );
         return;
     }
@@ -656,7 +656,7 @@ pub(crate) fn note_gone_and_held(window: &RecordedWindow, why: &str, labels: [&s
         range,
         reason = why,
         "range {range} of {source} cannot be read again: {why}. A VERIFIED batch holds it and \
-         waits for the object store, which decides: the batch is committed if its object is good"
+         is committed if its object is good"
     );
 }
 
