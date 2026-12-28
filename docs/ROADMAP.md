@@ -2798,6 +2798,28 @@ On `main` for v0.13.0 (merged after v0.12.0 was tagged):
     [the runbook](operate/runbooks.md#vtopledgerrowunreadable) says how to put it right.
   - **A new alert,** `VtopLedgerRowUnreadable`, for a row that a running engine meets.
 
+- **A multipart session file that cannot be used is kept, and holds nothing up
+  (#743).** The file in `engine.work_dir` is the only record of an incomplete
+  upload's id. Any failure to read it, a process out of file descriptors
+  included, started a new upload in its place: the parts already sent were sent
+  again, and the old ones stayed at the store until a bucket lifecycle rule
+  removed them. Now a read error that passes by itself fails the batch, and the
+  replay resumes the upload. Any other file that this release cannot use is
+  renamed and kept for the abandoned-session sweep, and the object goes on with
+  a new upload. That includes a session that names another upload, or a newer
+  release's: with a role that may not abort uploads, its batch failed on every
+  replay and held its file or Kafka partition. No archived data was affected.
+
+  **Upgrading to v0.13.0 (this change).**
+  - **Files named `<id>.<why>.multipart.json` can stay in the work directory.**
+    Each is the only record of an upload that nothing goes on with. Every sweep
+    looks at them, aborts the uploads it can and deletes their files. With a
+    role that may never abort uploads, or a file that cannot be read, the file
+    stays. It is small and holds nothing up, but only the bucket's lifecycle
+    rule then removes the upload's parts, so keep that rule
+    ([PRODUCTION_HA.md](PRODUCTION_HA.md) §7.6).
+  - Nothing to configure.
+
 ---
 
 - **A leader stops by itself when its lease was not renewed in time (#727).** Only

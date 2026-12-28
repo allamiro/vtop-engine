@@ -329,7 +329,9 @@ jobs:
   #
   # Run 51501188769: with three shards the jobs took 206, 132 and 149
   # minutes. With five (run 51542567041) they took 78 to 122 minutes, setup
-  # included. Keep the 200-minute job limit.
+  # included. By run 52055822059 the file and its tests had grown to 1379
+  # mutants, and two of the five shards were cancelled at 200 minutes with 251
+  # and 258 of their 276 done: hence eight. Keep the 200-minute job limit.
   mutants:
     name: mutation (${{ matrix.gate && 'gated' || matrix.gated_by && 'shard' || 'report only' }}) ${{ matrix.leg || matrix.package }}
     runs-on: ubuntu-24.04
@@ -356,33 +358,52 @@ jobs:
           # job mutants-file-source: a shard has only a part of its score.
           - package: vtop-adapters
             leg: vtop-adapters-continuity
-            files: crates/vtop-adapters/src/continuity.rs crates/vtop-adapters/src/rotated.rs
-            gate: >-
-              crates/vtop-adapters/src/continuity.rs=0.91
-              crates/vtop-adapters/src/rotated.rs=0.92
+            files: crates/vtop-adapters/src/continuity.rs
+            gate: crates/vtop-adapters/src/continuity.rs=0.91
+          # A leg of its own since run 52099802559: with continuity.rs the two
+          # took 187 and 191 minutes, and then were cancelled at 200.
+          - package: vtop-adapters
+            leg: vtop-adapters-rotated
+            files: crates/vtop-adapters/src/rotated.rs
+            gate: crates/vtop-adapters/src/rotated.rs=0.92
           - package: vtop-adapters
             leg: vtop-adapters-file-source-0
-            shard: 0/5
+            shard: 0/8
             gated_by: mutants-file-source
             files: crates/vtop-adapters/src/file_source.rs
           - package: vtop-adapters
             leg: vtop-adapters-file-source-1
-            shard: 1/5
+            shard: 1/8
             gated_by: mutants-file-source
             files: crates/vtop-adapters/src/file_source.rs
           - package: vtop-adapters
             leg: vtop-adapters-file-source-2
-            shard: 2/5
+            shard: 2/8
             gated_by: mutants-file-source
             files: crates/vtop-adapters/src/file_source.rs
           - package: vtop-adapters
             leg: vtop-adapters-file-source-3
-            shard: 3/5
+            shard: 3/8
             gated_by: mutants-file-source
             files: crates/vtop-adapters/src/file_source.rs
           - package: vtop-adapters
             leg: vtop-adapters-file-source-4
-            shard: 4/5
+            shard: 4/8
+            gated_by: mutants-file-source
+            files: crates/vtop-adapters/src/file_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-file-source-5
+            shard: 5/8
+            gated_by: mutants-file-source
+            files: crates/vtop-adapters/src/file_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-file-source-6
+            shard: 6/8
+            gated_by: mutants-file-source
+            files: crates/vtop-adapters/src/file_source.rs
+          - package: vtop-adapters
+            leg: vtop-adapters-file-source-7
+            shard: 7/8
             gated_by: mutants-file-source
             files: crates/vtop-adapters/src/file_source.rs
           # What the file source does with a renamed file. Report only until a

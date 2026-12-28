@@ -904,7 +904,8 @@ impl<'a> Pipeline<'a> {
     ///
     /// Aborted otherwise, as every failed upload was before #668: under a
     /// per-attempt key nothing will ever name the session again, and a
-    /// session the upload refused to resume cannot be continued.
+    /// session the upload could not go on with is no use to a replay. (One the
+    /// upload could not use at all it has set aside itself, and gone on.)
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is a fact the decision or its notice needs; a struct would \
@@ -922,6 +923,22 @@ impl<'a> Pipeline<'a> {
     ) {
         let cause = multipart::redact_urls(&error.to_string());
         let abandon = self.config.upload.multipart_abandon_after_secs;
+        if report.session_in_the_way {
+            // Neither resumed nor aborted: `cause` says why, and what to do.
+            if let Some(mx) = telemetry::metrics() {
+                mx.multipart_sessions_total
+                    .with_label_values(&["kept_after_failure"])
+                    .inc();
+            }
+            tracing::warn!(
+                event = "multipart_session_kept",
+                batch_id,
+                key = object_uri,
+                error = %cause,
+                "{cause}; the batch was marked failed and will be replayed"
+            );
+            return;
+        }
         if report.session_left && key_is_derived && !fence.content_digest_hex.is_empty() {
             if let Some(mx) = telemetry::metrics() {
                 mx.multipart_sessions_total
@@ -969,9 +986,10 @@ impl<'a> Pipeline<'a> {
                 key = object_uri,
                 reason = why,
                 error = %multipart::redact_urls(&abort_err.to_string()),
-                "could not abort the failed multipart upload of {object_uri} ({}); the \
-                 abandoned-session sweep aborts it after upload.multipart_abandon_after_secs \
-                 ({abandon} s); nothing to do unless this repeats",
+                "could not abort the failed multipart upload of {object_uri} ({}); its session is \
+                 kept, and the abandoned-session sweep tries again after \
+                 upload.multipart_abandon_after_secs ({abandon} s); nothing to do unless this \
+                 repeats",
                 multipart::redact_urls(&abort_err.to_string())
             ),
         }
@@ -14073,6 +14091,71 @@ mod tests {
         assert!(
             !path.exists(),
             "an abandoned session was kept once its upload ended"
+        );
+    }
+
+    /// #743: a session file that the failed upload could not read just then is
+    /// neither aborted nor deleted by the engine: the replay resumes it.
+    #[tokio::test]
+    async fn a_session_in_the_way_is_kept_for_the_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        let cfg = file_config(
+            work.to_str().unwrap(),
+            "sqlite::memory:",
+            vec![dir.path().join("*.log").to_string_lossy().into_owned()],
+            "mock",
+        );
+        let mut engine = Engine::new(cfg.clone(), StreamsConfig { streams: vec![] })
+            .await
+            .unwrap();
+        let backend = Arc::new(vtop_upload::MockBackend::new().with_part_fault(
+            2,
+            vtop_upload::PartFault::Reset,
+            1,
+        ));
+        engine.backend = backend.clone();
+        let mut mp_cfg = MultipartUploadConfig::from_upload(&cfg.upload, work.clone());
+        mp_cfg.part_size_bytes = 1_000;
+        mp_cfg.part_attempts = 1;
+        let data = vec![7_u8; 3_000];
+        let file = dir.path().join("object");
+        std::fs::write(&file, &data).unwrap();
+        let digest = vtop_core::checksum::sha256_bytes(&data);
+        let fence = MultipartFence {
+            expected_segment_generation: 0,
+            fencing_epoch: 0,
+            content_digest_hex: digest.clone(),
+            content_digest_algorithm: "sha256".into(),
+            byte_length: 3_000,
+        };
+        let uri = "s3://telemetry-data/in-the-way.raw";
+        let error = multipart::upload_resumable(
+            backend.as_ref(),
+            &mp_cfg,
+            &file,
+            uri,
+            Some(ObjectChecksum::new("sha256", &digest)),
+            fence.clone(),
+        )
+        .await
+        .expect_err("part 2 fails");
+        let path = work.join(multipart::session_file_name(uri, &fence));
+        assert!(path.exists());
+
+        let report = multipart::MultipartReport {
+            session_in_the_way: true,
+            ..Default::default()
+        };
+        engine
+            .pipeline()
+            .settle_failed_multipart("batch", uri, true, &fence, &report, &error, &work)
+            .await;
+        assert!(path.exists(), "the session was deleted");
+        assert_eq!(
+            backend.pending_multipart_count(),
+            1,
+            "its upload was aborted"
         );
     }
 

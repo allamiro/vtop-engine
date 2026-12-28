@@ -1005,6 +1005,15 @@ engine runs. A sweep that fails is a `multipart_sweep_failed` event.
 **What to check.** `multipart_sweep_failed` events and their errors; whether
 the credentials may abort multipart uploads; the bucket's lifecycle rule for
 incomplete multipart uploads ([PRODUCTION_HA.md](../PRODUCTION_HA.md) §7.6).
+Then the events that name a session file. None of them loses data, and each
+says what to do:
+
+| Event | What happened | What you do |
+|---|---|---|
+| `multipart_session_kept` | The upload failed and its batch is replayed. The session is resumed, unless the message says that its file could not be read or renamed; then the batch fails until it can be | Nothing, unless it repeats. Then check the link to the store or, for the file, what the message names: the limit of open files, memory, the directory's owner and permissions |
+| `multipart_session_set_aside` | This release cannot use the file. It is kept under the name in the message, and the object went on with a new upload | Nothing for the object. If the file cannot be read, find out why. A newer release's file is that release's to clean up |
+| `multipart_session_unreadable` | The file was damaged and a new upload took its place; or, once per sweep, how many files the sweep could not read and kept | Keep the bucket's lifecycle rule. Once it has ended the uploads, the files can be deleted |
+| `multipart_abort_failed` | The store refused to abort an upload. Its session is kept for the next sweep, unless the upload had just begun and holds no parts | If it repeats, allow the role `s3:AbortMultipartUpload`, or leave the parts to the lifecycle rule |
 
 **What to do.** Fix the sweep's permissions or the store error it reports, and
 keep a lifecycle rule that aborts incomplete uploads a little after the
