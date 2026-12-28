@@ -1,0 +1,36 @@
+name: a delete while a range is handed back (throwaway)
+'on':
+  push:
+    branches: ['scratch/delete-early-*']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  linux:
+    name: ${{ matrix.what }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [with the change, the test alone]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - run: rustup toolchain install stable --profile minimal && rustup default stable
+    - name: with the change
+      if: matrix.what == 'with the change'
+      run: |
+        git apply .github/scratch/fix.patch
+        cargo test --locked -p vtop-cli --lib -- source_matrix::owed source_matrix::late source_matrix::deleted
+        cargo test --locked -p vtop-cli --test audit_trail
+    - name: the test alone, which has to fail
+      if: matrix.what == 'the test alone'
+      run: |
+        git apply .github/scratch/tests.patch
+        # What the unit test asks of `committed` needs the change.
+        sed -i 's/let archived = owed.committed(\(.*\));$/owed.committed(\1);/; /let ends: Vec<_> = archived/d; /assert_eq!(ends, \[&second\]/d' crates/vtop-cli/src/engine/tests/source_matrix/owed.rs
+        cargo test --locked -p vtop-cli --lib --no-run
+        if cargo test --locked -p vtop-cli --lib -- a_range_whose_re_read_fails_is_archived 2>&1 | tee out.txt; then echo "it passes"; fi
+        grep -q 'a delete was tried' out.txt

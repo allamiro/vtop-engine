@@ -1,0 +1,174 @@
+diff --git a/crates/vtop-cli/src/engine.rs b/crates/vtop-cli/src/engine.rs
+index e2a8f45be..46def6a0a 100644
+--- a/crates/vtop-cli/src/engine.rs
++++ b/crates/vtop-cli/src/engine.rs
+@@ -5386,7 +5386,9 @@ impl Engine {
+             // more: it does not show that what is below it was read again.
+             self.owed.look_at_closing(&rec.progress_end);
+         } else {
+-            self.owed.committed(&rec.progress_end);
++            for window in self.owed.committed(&rec.progress_end) {
++                self.release(adapter, &window);
++            }
+         }
+         Box::pin(self.close_archived_again(adapter, &rec.source_type, false)).await;
+     }
+@@ -6804,7 +6806,9 @@ impl Engine {
+                                 if !adapter.source_replaced(&window.end) {
+                                     let through = end_position(&window.end);
+                                     self.failed_ranges.committed(&window.end, through);
+-                                    self.owed.committed(&window.end);
++                                    for window in self.owed.committed(&window.end) {
++                                        self.release(adapter, &window);
++                                    }
+                                     let closing =
+                                         self.close_archived_again(adapter, source_type, false);
+                                     Box::pin(closing).await;
+diff --git a/crates/vtop-cli/src/engine/owed.rs b/crates/vtop-cli/src/engine/owed.rs
+index b3db8c877..1e800e0bd 100644
+--- a/crates/vtop-cli/src/engine/owed.rs
++++ b/crates/vtop-cli/src/engine/owed.rs
+@@ -694,14 +694,23 @@ impl OwedRanges {
+ 
+     /// A batch that ends at `end` was committed: what of its file ends there or
+     /// below was read again. But for a range that had other bytes: its file was
+-    /// written again since, and the next try says so.
+-    pub(super) fn committed(&mut self, end: &ProgressMarker) {
++    /// written again since, and the next try says so. The ranges that were read
++    /// again, whose file was kept for them until now.
++    #[must_use]
++    pub(super) fn committed(&mut self, end: &ProgressMarker) -> Vec<RecordedWindow> {
+         let through = end_position(end);
+         self.put_back_others(end);
++        let mut archived = Vec::new();
+         self.handed_back.retain(|owed| {
+-            end_position(&owed.window.end) > through || !same_content(&owed.window.end, end)
++            let keep =
++                end_position(&owed.window.end) > through || !same_content(&owed.window.end, end);
++            if !keep {
++                archived.push(owed.window.clone());
++            }
++            keep
+         });
+         self.look_at_closing(end);
++        archived
+     }
+ 
+     /// More of the file of `of` is archived: maybe all of a range whose rows
+@@ -758,15 +767,16 @@ impl OwedRanges {
+     ) -> Vec<RecordedWindow> {
+         let is_held =
+             |of: &RecordedWindow| same_content(&of.start, &window.start) && late.holds(of);
+-        self.handed_back.retain(|owed| !is_held(&owed.window));
+         let mut held = Vec::new();
+-        self.ranges.retain(|owed| {
++        let mut keep = |owed: &Owed| {
+             let keep = !is_held(&owed.window);
+             if !keep {
+                 held.push(owed.window.clone());
+             }
+             keep
+-        });
++        };
++        self.handed_back.retain(&mut keep);
++        self.ranges.retain(&mut keep);
+         for window in &held {
+             self.rows.remove(window);
+         }
+@@ -1276,6 +1286,7 @@ impl Engine {
+                     range = %window.range(),
+                     "a range that a VERIFIED batch holds cannot be read again; the batch waits for the object store"
+                 );
++                self.release(adapter, window);
+                 return true;
+             }
+             Some(Reached::Gone) => {
+@@ -2001,6 +2012,8 @@ impl Engine {
+                 }
+                 _ if self.late.holds(&window) => {
+                     self.owed.handed_back.remove(&window);
++                    // Its file is kept for that batch.
++                    self.release(adapter, &window);
+                     held = true;
+                 }
+                 _ => {
+@@ -2932,7 +2945,9 @@ impl Engine {
+         if !is_reached {
+             return Ok(Tried::Failed);
+         }
+-        self.release(adapter, &window);
++        // Its file is kept until a commit covers the range
++        // ([`OwedRanges::committed`]): the read can fail once more, and a delete
++        // of the file under another name can be due before that.
+         Ok(Tried::HandedBack)
+     }
+ 
+diff --git a/crates/vtop-cli/src/engine/tests/source_matrix/owed.rs b/crates/vtop-cli/src/engine/tests/source_matrix/owed.rs
+index eccf3065f..8fcf1bd0f 100644
+--- a/crates/vtop-cli/src/engine/tests/source_matrix/owed.rs
++++ b/crates/vtop-cli/src/engine/tests/source_matrix/owed.rs
+@@ -1386,6 +1386,12 @@ async fn a_range_whose_re_read_fails_is_archived_without_a_restart() {
+                 }
+             };
+             let mut rig = Rig::new(source, tag, &[pattern], adjust).await;
++            // The rig's own log begins at WARN.
++            let (logs, _capturing) = CapturedLogs::start_at(tracing::Level::INFO);
++            let times = |phrase: &str| {
++                let lines = logs.lines();
++                lines.iter().filter(|line| line.contains(phrase)).count()
++            };
+             rig.write(APP, "failed", 2).await;
+             let path = rig.path(APP);
+             rig.fail_batches(1, Some(Box::new(move || rotate(&path))))
+@@ -1410,16 +1416,19 @@ async fn a_range_whose_re_read_fails_is_archived_without_a_restart() {
+                 }
+                 assert!(pass < 20, "{at}: not archived under its new name");
+             }
+-            // A forced pass hands the range back, and then our own descriptor
+-            // on the file stops the delete. Between two tries there is none, and
+-            // it is the owed range that does.
+             for _ in 0..5 {
+                 let _ = rig.pass(false).await;
+                 assert!(rig.path("app.log.1").exists(), "{at}: deleted too early");
+                 assert_eq!(rig.engine().ranges_owed(&SourceType::File), 1, "{at}");
+             }
+-            let said = |line: &String| line.contains("could not re-read a failed range");
+-            assert!(rig.logs.lines().iter().any(said), "{at}: it failed");
++            // It is the owed range that keeps the file, also while it is handed
++            // back. Where the system can say that a file is open, our own
++            // descriptor would stop the delete too, but none was tried.
++            assert_eq!(times("not deleting"), 0, "{at}: a delete was tried");
++            assert!(
++                times("could not re-read a failed range") > 0,
++                "{at}: it failed"
++            );
+             rig.files().unwrap().fail_rereads(0, Duration::ZERO);
+             rig.settle().await;
+             assert_eq!(rig.engine().ranges_owed(&SourceType::File), 0, "{at}");
+@@ -2685,7 +2694,9 @@ fn a_batch_that_fails_late_is_not_the_last_read() {
+             };
+             owed.await_reread(window, Vec::new());
+         }
+-        owed.committed(&first.clone().with_prefix_digest(None));
++        let archived = owed.committed(&first.clone().with_prefix_digest(None));
++        let ends: Vec<_> = archived.iter().map(|window| &window.end).collect();
++        assert_eq!(ends, [&second], "late: {late}: its file is let go");
+         let count = owed.count(&SourceType::File, &LateRows::default());
+         assert_eq!(count, 1, "late: {late}: the first");
+     }
+diff --git a/crates/vtop-cli/tests/audit_trail.rs b/crates/vtop-cli/tests/audit_trail.rs
+index ee059dd58..1582b06b8 100644
+--- a/crates/vtop-cli/tests/audit_trail.rs
++++ b/crates/vtop-cli/tests/audit_trail.rs
+@@ -498,6 +498,11 @@ async fn a_dead_log_stream_refuses_a_ledger_command_only_when_no_sink_has_its_at
+ /// An audit file that takes nothing refuses the command, also when the log
+ /// stream takes nothing either and the ledger's table has the attempt.
+ #[cfg(unix)]
++#[cfg_attr(
++    target_os = "macos",
++    ignore = "macOS compares the limit with the position of the descriptor, which is 0 before the \
++              first append, so that one is written past the limit and only the next one fails"
++)]
+ #[tokio::test]
+ async fn an_audit_file_that_takes_nothing_refuses_a_ledger_command_whatever_the_log_does() {
+     use std::os::unix::fs::OpenOptionsExt;
