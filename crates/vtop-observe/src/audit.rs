@@ -2053,7 +2053,7 @@ mod tests {
                     let json = event.to_json();
                     assert!(
                         !json.contains(leaked),
-                        "{action} param {name} leaked {leaked:?}: {json}"
+                        "redaction failure: secret-shaped content found in audit event JSON"
                     );
                 }
             }
