@@ -1,0 +1,36 @@
+name: histories (throwaway)
+on:
+  push:
+    branches: ["scratch/rewritten-histories*"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-histories
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+  RUST_BACKTRACE: 0
+jobs:
+  play:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [v0.12, main, third]
+        part: [0, 1, 2]
+    name: histories, ${{ matrix.group }}, part ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: cp -r .github/scratch "$RUNNER_TEMP/scratch"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: play them
+        timeout-minutes: 110
+        run: python3 "$RUNNER_TEMP/scratch/compare.py" ${{ matrix.group }} 2000 0 ${{ matrix.part }}
+      - name: the shortest
+        if: ${{ !cancelled() }}
+        timeout-minutes: 50
+        run: python3 "$RUNNER_TEMP/scratch/compare.py" ${{ matrix.group }} --shorten 30
