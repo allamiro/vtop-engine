@@ -7699,8 +7699,13 @@ impl Engine {
         let mut looks = SpoolLooks::default();
         self.spool_starts.clear();
         let mut begun_again: HashMap<String, ProgressMarker> = HashMap::new();
+        let inodes = spool_cursors.iter().map(|c| (c.path.clone(), c.inode));
+        let inodes: HashMap<String, Option<u64>> = inodes.collect();
+        let mut longest: HashMap<String, u64> = HashMap::new();
         for (path, rows) in since {
             let end = ends.get(&path).copied();
+            let inode = inodes.get(&path).copied().flatten();
+            longest.insert(path.clone(), crate::spool_start::longest(&rows, inode));
             let (start, again) = SpoolStart::of(end, &rows, |row| {
                 looks.now_at(&row.progress_end) == SpoolNow::Other
             });
@@ -7741,6 +7746,9 @@ impl Engine {
                         c.observed_size,
                         c.content_fingerprint,
                     );
+                    if let Some(len) = longest.get(&c.path) {
+                        ss.was_as_long_as(&c.path, *len);
+                    }
                 }
             }
         }

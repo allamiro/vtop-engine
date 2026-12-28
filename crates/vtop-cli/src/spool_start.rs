@@ -30,6 +30,7 @@
 use crate::engine::{end_position, start_position};
 use std::collections::{HashMap, HashSet};
 use vtop_adapters::SpoolNow;
+use vtop_core::types::ProgressMarker;
 use vtop_state::{BatchRecord, RowsSinceCommit};
 
 /// What a start does with a `VERIFIED` batch of a spool.
@@ -65,6 +66,23 @@ pub(crate) struct SpoolStart {
     over: Option<usize>,
     /// It does not hold one of the unclear ones any more.
     is_over: bool,
+}
+
+/// How long the spool with this `inode` number was after its last commit, at least, by the
+/// rows made since. A spool only grows: one that is shorter when the engine reads it was
+/// written over since that commit. A start that cannot open the spool sees it only so.
+pub(crate) fn longest(rows: &RowsSinceCommit, inode: Option<u64>) -> u64 {
+    let since = rows.newer.iter().chain(&rows.unclear);
+    let lengths = since.filter_map(|row| match &row.progress_end {
+        ProgressMarker::SyslogSpool {
+            inode: of,
+            end_byte,
+            file_size,
+            ..
+        } if of.is_some() && *of == inode => Some(file_size.unwrap_or(0).max(*end_byte)),
+        _ => None,
+    });
+    lengths.max().unwrap_or(0)
 }
 
 impl SpoolStart {
@@ -147,7 +165,6 @@ mod tests {
     use super::Place::{Apart, GoesOn, IsOver, Waits};
     use super::SpoolNow::{Closed, Gone, Other, Same};
     use super::*;
-    use vtop_core::types::ProgressMarker;
 
     /// Rows with these ranges, in the order they were made.
     fn rows(ranges: &[(u64, u64)]) -> Vec<BatchRecord> {
@@ -169,6 +186,21 @@ mod tests {
             row
         };
         ranges.iter().enumerate().map(row).collect()
+    }
+
+    #[test]
+    fn the_rows_since_the_last_commit_tell_how_long_the_spool_was() {
+        let of = |newer: &[(u64, u64)], unclear: &[(u64, u64)]| RowsSinceCommit {
+            newer: rows(newer),
+            unclear: rows(unclear),
+        };
+        // It was 100 bytes long when these were read.
+        assert_eq!(longest(&of(&[(0, 50)], &[]), Some(7)), 100);
+        assert_eq!(longest(&of(&[], &[(0, 50)]), Some(7)), 100);
+        assert_eq!(longest(&of(&[(0, 50), (50, 120)], &[]), Some(7)), 120);
+        assert_eq!(longest(&of(&[], &[]), Some(7)), 0);
+        assert_eq!(longest(&of(&[(0, 50)], &[]), Some(8)), 0, "another file");
+        assert_eq!(longest(&of(&[(0, 50)], &[]), None), 0, "not known");
     }
 
     fn starts_at(row: &BatchRecord) -> i128 {
