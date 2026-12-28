@@ -360,6 +360,18 @@ pub struct CommittedCursor {
     pub passed_over: Option<u64>,
 }
 
+/// What [`StateStore::rows_since_the_last_commit`](crate::StateStore::rows_since_the_last_commit)
+/// finds, each list the oldest first.
+#[derive(Debug, Clone, Default)]
+pub struct RowsSinceCommit {
+    /// Made after the newest committed row of their path.
+    pub newer: Vec<BatchRecord>,
+    /// Made after it by their time, or by the order in which the rows were written,
+    /// and not by both. A release before v0.12.7 wrote such rows after the clock was
+    /// set back. Empty on PostgreSQL, which does not keep the second order.
+    pub unclear: Vec<BatchRecord>,
+}
+
 /// What a row says of the file its batch was read from
 /// ([`crate::StateStore::for_each_file_range`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

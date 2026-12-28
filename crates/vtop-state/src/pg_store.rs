@@ -29,7 +29,7 @@
 use crate::audit::{AuditInsert, AuditRow};
 use crate::models::{
     BatchPatch, BatchRecord, CommittedCursor, CommittedKafkaOffset, FileRange, FileRangeColumns,
-    VerificationClass,
+    RowsSinceCommit, VerificationClass,
 };
 use crate::store::{FileRangeVisitor, StateStore};
 use async_trait::async_trait;
@@ -526,6 +526,22 @@ impl PgStateStore {
         .await
     }
 
+    /// What PostgreSQL did to answer
+    /// [`StateStore::rows_since_the_last_commit`] about spools: its plan, with
+    /// the rows that each step read. TEST-ONLY.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn work_of_rows_since_the_last_commit(&self) -> Result<Vec<String>, VtopError> {
+        let sql = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) {SINCE_THE_LAST_COMMIT_SQL}");
+        let read = self.pool.begin_with(BEGIN_BY_INDEX);
+        let mut read = read.await.map_err(map_sqlx)?;
+        let lines = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(SourceType::SyslogSpool.as_str())
+            .fetch_all(&mut *read)
+            .await;
+        lines.map_err(map_sqlx)
+    }
+
     /// Execute a raw SQL string against the pool. TEST-ONLY: the battery uses it
     /// to reset the table and to exercise the invariant trigger by writing an
     /// illegal transition straight to the DB (bypassing `update_batch_state`).
@@ -653,6 +669,30 @@ const FILE_RANGES_SQL: &str = "SELECT source_name, state, \
         progress_end_json::jsonb ->> 'prefix_digest' AS prefix \
      FROM batches WHERE source_type = $1 AND source_name = ANY($2) \
      ORDER BY created_at DESC, batch_id DESC";
+
+/// Begins a read of one snapshot in which PostgreSQL takes the indexes that these
+/// questions are asked for. Without statistics of a path it took another one for
+/// the newest row, read every row of the path and sorted them, or read the whole
+/// table. The settings end with the transaction.
+const BEGIN_BY_INDEX: &str = "\
+    BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY; \
+    SET LOCAL enable_sort = off; SET LOCAL enable_seqscan = off";
+
+/// [`StateStore::rows_since_the_last_commit`]: see the SQLite statement.
+/// PostgreSQL does not keep the order in which the rows were written. The source
+/// type is compared as an expression, so that its index is not taken for the open
+/// rows: it has every row of every spool.
+const SINCE_THE_LAST_COMMIT_SQL: &str = concat!(
+    "SELECT ",
+    batch_columns!(),
+    " FROM batches b WHERE (b.state < $1 OR b.state > $1) AND b.source_type || '' = $2 \
+      AND b.progress_end_json::jsonb ->> 'resume' IS NULL \
+      AND b.created_at > COALESCE((SELECT c.created_at FROM batches c \
+        WHERE c.state = $1 AND c.source_type = $2 \
+          AND COALESCE(c.progress_end_json::jsonb ->> 'path', c.source_name) \
+            = COALESCE(b.progress_end_json::jsonb ->> 'path', b.source_name) \
+        ORDER BY c.created_at DESC, c.batch_id DESC LIMIT 1), '')"
+);
 
 #[async_trait]
 impl StateStore for PgStateStore {
@@ -1142,6 +1182,28 @@ impl StateStore for PgStateStore {
         .await
         .map_err(map_sqlx)?;
         rows.into_iter().map(row_to_record).collect()
+    }
+
+    async fn rows_since_the_last_commit(
+        &self,
+        source_type: SourceType,
+    ) -> Result<RowsSinceCommit, VtopError> {
+        let read = self.pool.begin_with(BEGIN_BY_INDEX);
+        let mut read = read.await.map_err(map_sqlx)?;
+        let rows = sqlx::query(SINCE_THE_LAST_COMMIT_SQL)
+            .bind(BatchState::SourceCommitted.as_str())
+            .bind(source_type.as_str())
+            .fetch_all(&mut *read)
+            .await
+            .map_err(map_sqlx)?;
+        read.rollback().await.map_err(map_sqlx)?;
+        let rows = rows.into_iter().map(row_to_record);
+        let mut newer = rows.collect::<Result<Vec<BatchRecord>, VtopError>>()?;
+        newer.sort_by(|a, b| (&a.created_at, &a.batch_id).cmp(&(&b.created_at, &b.batch_id)));
+        Ok(RowsSinceCommit {
+            newer,
+            unclear: Vec::new(),
+        })
     }
 
     async fn list_failed_batches(&self) -> Result<Vec<BatchRecord>, VtopError> {
