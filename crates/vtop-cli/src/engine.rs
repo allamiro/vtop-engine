@@ -9134,6 +9134,10 @@ impl Engine {
                 && !(is_it == Some(true) && is_file_there(&mut looks, row) == Some(false))
         })
         .await?;
+        let longest = longest_since(self.store.as_ref(), &spool_cursors, |path, len| {
+            looks.has(path, len)
+        })
+        .await?;
         // Where the ledger's two orders of its rows name different ends
         // (#714), for one word about all of them.
         let mut disagreements: Vec<Disagreement> = Vec::new();
@@ -9252,6 +9256,9 @@ impl Engine {
                          {to}, so that it skips no line; some can be archived twice"
                     );
                     ss.go_back(&path, to);
+                }
+                for (path, len) in longest {
+                    ss.was_as_long_as(&path, len);
                 }
             }
         }
@@ -11225,6 +11232,59 @@ async fn rewritten_spools(
         }
     }
     Ok(found.into_values().collect())
+}
+
+/// How long each spool was after its last commit, by the rows of the batches that are not
+/// committed, for those that were longer then than that commit says and are not known to be
+/// as long now (`has`). A spool only grows. If the engine finds it shorter when it reads it,
+/// it was written over since that commit. A start that cannot open the spool would read on
+/// from the position otherwise, if the new content is longer than it was at the commit, and
+/// skip what is below. No row need be of the new content.
+///
+/// A row that is known to be older than what is committed says nothing: the spool can have
+/// been written over before that commit. Nor does one of another file.
+async fn longest_since(
+    store: &dyn StateStore,
+    positions: &[vtop_state::CommittedCursor],
+    mut has: impl FnMut(&str, u64) -> bool,
+) -> Result<BTreeMap<String, u64>, VtopError> {
+    let mut found: BTreeMap<String, u64> = BTreeMap::new();
+    if positions.is_empty() {
+        return Ok(found);
+    }
+    let positions: HashMap<&str, _> = positions.iter().map(|at| (&*at.path, at)).collect();
+    let rows = store.list_incomplete_batches_of(SourceType::SyslogSpool);
+    for row in rows.await? {
+        let ProgressMarker::SyslogSpool {
+            path,
+            inode: Some(inode),
+            end_byte,
+            file_size,
+            ..
+        } = &row.progress_end
+        else {
+            continue;
+        };
+        let Some(position) = positions.get(path.as_str()) else {
+            continue;
+        };
+        let of_the_row = row.progress_end.born().and_then(recorded_ctime);
+        let born = position.observed_born.as_deref().and_then(recorded_ctime);
+        let is_other_birth = of_the_row.zip(born).is_some_and(|(row, at)| row != at);
+        if position.inode != Some(*inode) || is_other_birth {
+            continue;
+        }
+        let len = file_size.unwrap_or(0).max(*end_byte);
+        let known = position.observed_size.unwrap_or(0).max(position.end_byte);
+        let known = known.max(found.get(path).copied().unwrap_or(0));
+        if len <= known || has(path, len) {
+            continue;
+        }
+        if is_older_or_said(store, &row, path).await != Some(true) {
+            found.insert(path.clone(), len);
+        }
+    }
+    Ok(found)
 }
 
 /// The files, by path and inode, with an open row that begins below every byte
