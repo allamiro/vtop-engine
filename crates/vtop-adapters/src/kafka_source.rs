@@ -2136,6 +2136,7 @@ impl KafkaSource {
                     start: u64::try_from(start).unwrap_or_default(),
                     end: u64::try_from(end + 1).unwrap_or_default(),
                     reason: "the partition's log no longer holds the range (retention or compaction moved past it)",
+                    gone: false,
                 });
             }
             if cuts.is_empty() {
@@ -2615,6 +2616,7 @@ impl KafkaSource {
                     reason:
                         "the topic was deleted and recreated, or its log was cut short, and the \
                              range went with it",
+                    gone: false,
                 });
             }
         }
@@ -5357,6 +5359,7 @@ impl SourceAdapter for KafkaSource {
                     start: u64::try_from(start).unwrap_or_default(),
                     end: u64::try_from(until + 1).unwrap_or_default(),
                     reason: "the partition's log no longer holds the range (retention or compaction moved past it)",
+                    gone: false,
                 });
             }
         }
