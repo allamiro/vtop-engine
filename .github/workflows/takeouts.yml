@@ -1,0 +1,21 @@
+name: take-outs (throwaway)
+on:
+  push:
+    branches: ["scratch/takeouts-*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 1
+jobs:
+  out:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [0, 1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python3 -u .github/scratch/run.py ${{ matrix.group }}
