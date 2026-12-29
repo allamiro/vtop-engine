@@ -173,12 +173,14 @@ every mutant the tests missed. A pull request that changes the nightly
 workflow runs every gated leg in full; of a report-only leg it lists the
 mutants and builds the tests.
 
-For `vtop-adapters`, `continuity.rs` and `rotated.rs` have a leg each, and
-eight legs run an eighth of the mutants of `file_source.rs` each
-(cargo-mutants' `--shard k/8 --sharding round-robin`). A shard only reports
-its score. When the legs are done, the job `mutation (gated) vtop-adapters-file-source` puts
-all eight outcomes together and gates the file on its score over all of them,
-with the threshold in the table. It refuses unless every mutant that
+For `vtop-adapters`, `rotated.rs` has a leg, three legs run a third of the
+mutants of `continuity.rs` each, and twelve a twelfth of those of
+`file_source.rs` (cargo-mutants' `--shard k/12 --sharding round-robin`). A shard
+only reports its score. When the legs are done, the jobs
+`mutation (gated) vtop-adapters-continuity` and
+`mutation (gated) vtop-adapters-file-source` each put the outcomes of their
+shards together and gate the file on its score over all of them, with the
+threshold in the table. It refuses unless every mutant that
 `cargo mutants --list` prints for the file was tested exactly once
 (`scripts/mutants-gate.py --all-mutants`), so a missing or unfinished shard
 fails the night.
@@ -191,9 +193,11 @@ minutes each and scored 0.928: 842 of the 907 viable mutants were caught, 52
 survived and 13 timed out.
 
 By 27 December 2026 the file had 1379 mutants, and two of five shards were
-cancelled at the 200-minute limit with 251 and 258 of their 276 done. It runs
-as eight shards since. `continuity.rs` and `rotated.rs` were one leg until it
-was cancelled at the same limit that day.
+cancelled at the 200-minute limit with 251 and 258 of their 276 done. It ran
+as eight shards after that. `continuity.rs` and `rotated.rs` were one leg until it
+was cancelled at the same limit that day. In run 52447997442
+of 29 December 2026 the eight shards took 105 to 175 minutes, and `continuity.rs`
+181, so there are twelve and three since.
 
 The three files of `vtop-state` run as shards too, six of them, and the job
 `mutation (gated) vtop-state` gates each file on its score over all six. They
