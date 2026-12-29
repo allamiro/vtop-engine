@@ -195,6 +195,13 @@ cancelled at the 200-minute limit with 251 and 258 of their 276 done. It runs
 as eight shards since. `continuity.rs` and `rotated.rs` were one leg until it
 was cancelled at the same limit that day.
 
+The three files of `vtop-state` run as shards too, six of them, and the job
+`mutation (gated) vtop-state` gates each file on its score over all six. They
+were one leg, which took 88 to 129 minutes from 26 to 28 December 2026. Then the
+crate's tests were given thousands of questions about a ledger with many
+histories. One pass of the tests took 44 and 51 seconds instead of 10 to 16 in
+the next two runs, and the leg was cancelled at the limit in both.
+
 The original `vtop-adapters` campaign left 17 of 626 mutants alive, with
 none excluded. Examples include
 a bound on an elapsed time (`<` for `<=`), a value assigned that was already
