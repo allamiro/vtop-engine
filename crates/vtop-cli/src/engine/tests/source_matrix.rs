@@ -2620,8 +2620,17 @@ impl Rig {
             let _ = Box::pin(self.engine().run_source(source_type.clone(), false)).await;
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        let states: Vec<_> = self.rows().await.iter().map(|r| r.state).collect();
-        panic!("{what}: not after 500 passes, the rows are {states:?}");
+        let mut seen = std::collections::BTreeMap::<String, u32>::new();
+        for r in self.rows().await {
+            let key = format!("{:?} {}..{}", r.state, start_position(&r.progress_start), end_position(&r.progress_end));
+            *seen.entry(key).or_default() += 1;
+        }
+        let lines = self.logs.lines();
+        for line in lines.iter().take(12).chain(lines.iter().rev().take(14).collect::<Vec<_>>().into_iter().rev()) {
+            println!("LOG {line}");
+        }
+        println!("SOURCE {:?} QUEUE {:?}", self.source, self.engine().inflight.values().flatten().map(|w| (start_position(&w.window.start), end_position(&w.window.end), w.superseded, w.not_read_again)).collect::<Vec<_>>());
+        panic!("{what}: not after 500 passes, the rows are {seen:?}");
     }
 
     /// Forced passes until the engine logs `phrase`, for two minutes.
