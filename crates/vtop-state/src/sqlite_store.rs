@@ -4567,6 +4567,67 @@ mod tests {
         (newest, over)
     }
 
+    async fn the_reference_as_it_was(
+        store: &SqliteStateStore,
+        (source_type, path, inode): (&SourceType, &str, u64),
+        range: std::ops::Range<u64>,
+    ) -> test_battery::OfTheWholePath {
+        const OF_FILE: &str = "state = ?1 AND source_type = ?2 \
+             AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3 \
+             AND CAST(progress_end_json -> '$.inode' AS TEXT) = ?4";
+        let mut answers = Vec::new();
+        for only in [
+            format!("{OF_FILE} AND ?5 < ?6 ORDER BY created_at DESC, batch_id DESC LIMIT 1"),
+            format!("{OF_FILE} AND ?5 < ?6 ORDER BY +rowid DESC LIMIT 1"),
+            format!(
+                "{OF_FILE} \
+                 AND CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) > ?5 \
+                 AND CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) < ?6 \
+                 ORDER BY created_at, batch_id"
+            ),
+        ] {
+            let sql = format!("SELECT {} FROM batches WHERE {only}", batch_columns!());
+            let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(BatchState::SourceCommitted.as_str())
+                .bind(source_type.as_str())
+                .bind(path)
+                .bind(inode.to_string())
+                .bind(i64::try_from(range.start).unwrap())
+                .bind(i64::try_from(range.end).unwrap())
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+            let rows = rows.into_iter().map(|row| row_to_record(row).unwrap());
+            answers.push(rows.collect::<Vec<_>>());
+        }
+        let over = answers.pop().unwrap();
+        let mut newest = answers.concat();
+        newest.dedup_by(|a, b| a.batch_id == b.batch_id);
+        (newest, over)
+    }
+
+    #[tokio::test]
+    async fn scratch_the_two_references_answer_alike() {
+        let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        test_battery::write_the_histories(&store).await;
+        store.execute_raw(test_battery::COMMIT_THE_HISTORIES).await.unwrap();
+        read_the_whole_path_once(&store).await;
+        let (mut asked, mut newest, mut over) = (0, 0, 0);
+        for ask in test_battery::questions_of_the_histories() {
+            let of = (&ask.source_type, ask.path.as_str(), ask.inode);
+            for range in [ask.range.clone(), 0..ask.range.start + 1] {
+                let was = the_reference_as_it_was(&store, of, range.clone()).await;
+                let is = committed_over_from_the_whole_path(&store, of, range).await;
+                assert_eq!(format!("{was:#?}"), format!("{is:#?}"), "{ask:?}");
+                asked += 1;
+                newest += u32::from(!is.0.is_empty());
+                over += u32::from(!is.1.is_empty());
+            }
+        }
+        println!("RESULT alike: {asked} asked, {newest} with a newest row, {over} with rows over the range");
+        assert!(asked == 8640 && newest > 1000 && over > 1000);
+    }
+
     /// Many histories, among them ones with gaps, overlaps, renamed files,
     /// inodes that were used again and clocks that were set back: the answer is
     /// that of the queries that read the whole path.
