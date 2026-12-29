@@ -1021,6 +1021,75 @@ async fn the_first_batch_of_the_new_content_is_read_again_beside_a_failed_old_on
     }
 }
 
+/// Both contents begin with the same lines, and the source reads the range of the failed old
+/// batch again. The batch of the new content that begins at the same byte is read again
+/// with it then. If it fails as well, the source must not go back a second time: while the
+/// store refuses each upload, nothing above that range would be read.
+#[tokio::test]
+async fn a_second_batch_from_the_same_byte_does_not_send_the_source_back_again() {
+    let none = Vec::<String>::new();
+    for source in [Source::File, Source::SyslogSpool] {
+        let at = format!("{source:?}");
+        let mut rig = Rig::new(source, false);
+        rig.cfg.batching.max_records = 2;
+        rig.start().await;
+        // The page is a record too.
+        std::fs::write(rig.path(), format!("{:x<4099}\n", "page ")).unwrap();
+        rig.write("both", 1);
+        let both = std::fs::read(rig.path()).unwrap();
+        let old = rig.store.gate("-b0-");
+        rig.write("old", 1);
+        passes_until(&mut rig, "the old batch", |rows| begin_at_zero(rows) == 1).await;
+        until_held(&old).await;
+
+        rig.store.gates.lock().unwrap().clear();
+        let new = rig.store.gate("-b0-");
+        std::fs::write(rig.path(), &both).unwrap();
+        passes_until(&mut rig, "the new batch", |rows| begin_at_zero(rows) == 2).await;
+        until_held(&new).await;
+        // As long as the old content was: a file refuses the old range before that.
+        rig.write("new", 1);
+
+        rig.store.gates.lock().unwrap().clear();
+        let again = rig.store.gate("-b0-");
+        fail_and_pass(&mut rig, "-b0-", &old, 1).await;
+        until_held(&again).await;
+        let queue = rig.engine.as_ref().unwrap().inflight.values().flatten();
+        let from_zero = queue.filter(|batch| start_position(&batch.window.start) == 0);
+        let marks: Vec<_> = from_zero.map(|batch| batch.superseded).collect();
+        assert_eq!(marks, [true, false], "{at}: {:?}", rig.rows().await);
+
+        let read = begin_at_zero(&rig.rows().await);
+        fail_and_pass(&mut rig, "-b0-", &new, 2).await;
+        // What is above is read while that range is still on its way.
+        let rows = rig.rows().await.len();
+        rig.write("new", 2);
+        passes_until(&mut rig, "the next batch", |now| now.len() > rows).await;
+        let rows = rig.rows().await;
+        assert_eq!(begin_at_zero(&rows), read, "{at}: {rows:?}");
+
+        again.add_permits(1_000);
+        rig.settle().await;
+        let rows = rig.rows().await;
+        let [missing, twice] = rig.missing_and_twice().await;
+        let is_old = |line: &String| line.starts_with("old");
+        assert!(missing.iter().all(is_old), "{at}: {missing:?}: {rows:?}");
+        assert_eq!(twice, none, "{at}, twice: {rows:?}");
+    }
+}
+
+/// Passes until the rows are as `done` wants them.
+async fn passes_until(rig: &mut Rig, what: &str, done: impl Fn(&[BatchRecord]) -> bool) {
+    for _ in 0..500 {
+        if done(&rig.rows().await) {
+            return;
+        }
+        rig.pass(false).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("{what}: not after 500 passes: {:?}", rig.rows().await);
+}
+
 fn begin_at_zero(rows: &[BatchRecord]) -> usize {
     let starts = rows.iter().map(|row| start_position(&row.progress_start));
     starts.filter(|start| *start == 0).count()
