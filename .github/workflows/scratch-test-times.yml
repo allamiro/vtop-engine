@@ -1,0 +1,33 @@
+name: test times (throwaway)
+on:
+  push:
+    branches: ["scratch/test-times-*"]
+permissions:
+  contents: read
+jobs:
+  profile:
+    name: profile, ${{ matrix.test }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [sqlite_answers_what_is_committed_over_a_range, sqlite_finds_the_row_written_last_in_both_ways]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: |
+          sudo apt-get update; sudo apt-get install -y linux-tools-common linux-tools-azure "linux-tools-$(uname -r)" || true
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - run: cargo test --package vtop-state --lib --no-run
+      - name: Sections
+        run: cargo test --package vtop-state --lib ${{ matrix.test }} -- --nocapture | grep -E "RESULT|test result"
+      - name: Profile
+        run: |
+          bin=$(find target/debug -type f -name 'vtop_state-*' -perm -u+x | head -1)
+          perf record -o /tmp/p.data -F 199 -e cpu-clock --call-graph fp "$bin" ${{ matrix.test }} > /dev/null 2>&1 || true
+          echo "RESULT == by library"; perf report -i /tmp/p.data --no-children -s dso --stdio 2>/dev/null | grep -v '^#' | grep '%' | head -6 | sed 's/^/RESULT /'
+          echo "RESULT == self"; perf report -i /tmp/p.data --no-children -g none -s symbol --stdio 2>/dev/null | grep '%' | head -45 | cut -c1-150 | sed 's/^/RESULT /'
+          echo "RESULT == with callees"; perf report -i /tmp/p.data --children -g none -s symbol --stdio 2>/dev/null | grep '%' | grep -E "sqlx|vtop|sqlite3|fmt" | head -60 | cut -c1-170 | sed 's/^/RESULT /'

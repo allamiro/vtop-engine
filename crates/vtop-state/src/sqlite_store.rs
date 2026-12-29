@@ -4560,14 +4560,20 @@ mod tests {
     #[tokio::test]
     async fn sqlite_answers_what_is_committed_over_a_range_as_the_whole_path_does() {
         let store = SqliteStateStore::connect("sqlite::memory:").await.unwrap();
+        let mut at = std::time::Instant::now();
+        let mut spent = [std::time::Duration::ZERO; 7];
+        macro_rules! lap { ($i:expr) => { spent[$i] += at.elapsed(); at = std::time::Instant::now(); } }
         test_battery::write_the_histories(&store).await;
         let commit = test_battery::COMMIT_THE_HISTORIES;
         store.execute_raw(commit).await.unwrap();
         let mut seen = test_battery::AnswersSeen::default();
         let mut parts = test_battery::PartsSeen::default();
+        lap!(0);
         for ask in test_battery::questions_of_the_histories() {
+            lap!(6);
             let of = (&ask.source_type, ask.path.as_str(), ask.inode);
             let whole = committed_over_from_the_whole_path(&store, of, ask.range.clone()).await;
+            lap!(1);
             let answer = store.committed_over_within(
                 ask.source_type.clone(),
                 &ask.path,
@@ -4577,10 +4583,17 @@ mod tests {
                 test_battery::LOW_LIMITS,
             );
             parts.compare(&ask, &answer.await.unwrap(), &whole);
+            lap!(2);
             parts.compare_newest(&store, &ask, &whole).await;
+            lap!(3);
             let below = 0..ask.range.start + 1;
             let (_, below) = committed_over_from_the_whole_path(&store, of, below).await;
+            lap!(4);
             seen.compare(&store, &ask, whole, !below.is_empty()).await;
+            lap!(5);
+        }
+        for (what, took) in ["write", "whole path", "low limits", "compare_newest", "below", "compare", "questions"].iter().zip(spent) {
+            println!("RESULT section {what}: {:.1} s", took.as_secs_f64());
         }
         seen.check(true);
         parts.check();
