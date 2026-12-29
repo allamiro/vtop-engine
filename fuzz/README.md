@@ -183,6 +183,13 @@ with the threshold in the table. It refuses unless every mutant that
 (`scripts/mutants-gate.py --all-mutants`), so a missing or unfinished shard
 fails the night.
 
+The three files of `vtop-state` run the same way, as six shards, and the job
+`mutation (gated) vtop-state` gates each file on its score over all six. They
+were one leg of 88 to 129 minutes until the crate's tests were given thousands
+of questions about a ledger with many histories. One pass of the tests then
+took 34 to 66 seconds instead of 12 to 16, and the leg was cancelled at the
+200-minute limit twice on 28 December 2026.
+
 A trial with three file shards took 206, 132 and 149 minutes. The 996
 mutants included 89 that did not compile. Of the 907 viable ones, 834 were
 caught, 59 survived and 14 timed out. That score of 0.919515 missed the
