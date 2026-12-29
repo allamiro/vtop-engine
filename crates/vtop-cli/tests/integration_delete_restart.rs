@@ -62,7 +62,9 @@ async fn a_rewrite_that_sets_the_mtime_back_while_the_engine_is_down_is_kept_aft
     assert!(input.exists());
 
     // While the engine is down: a same-length rewrite between the two
-    // pages, with the mtime set back to the one the batch read.
+    // pages, with the mtime set back to the one the batch read. Past a tick of
+    // the clock for file times (1 to 10 ms on many systems), so the ctime moves.
+    std::thread::sleep(std::time::Duration::from_millis(50));
     let mtime = std::fs::metadata(&input).unwrap().modified().unwrap();
     {
         let mut f = std::fs::OpenOptions::new()
