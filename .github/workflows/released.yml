@@ -1,0 +1,16 @@
+name: the new test on released code (throwaway)
+on:
+  push:
+    branches: ["scratch/released-*"]
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: |
+          cargo test -p vtop-cli --no-default-features --features failpoints --lib --locked --no-fail-fast -- released_ 2>&1 | tee t.log | cut -c1-600
+          grep -E "^test .*released_|^error" t.log | sed 's/^/RESULT /'
