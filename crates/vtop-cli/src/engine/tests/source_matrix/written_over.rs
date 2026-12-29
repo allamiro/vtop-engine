@@ -333,10 +333,24 @@ async fn a_closed_batch_of_the_new_content_holds_the_old_ones_back() {
                 rig.store.refuse_once("");
             }
         }
+        // The first batch of the new content does not fail before the second is read: the
+        // source would go back to byte 0 for it, on a fast machine at each pass.
+        let first = rig.store.gate("-b0-");
+        let begin_at_the_second = |rows: &[BatchRecord]| {
+            let starts = rows.iter().map(|row| start_position(&row.progress_start));
+            starts.filter(|start| *start == 2_000).count()
+        };
+        let known = begin_at_the_second(&rig.rows().await);
         std::fs::write(rig.path(APP), &page).unwrap();
         if is_store_away {
             rig.start().await;
         }
+        rig.passes_until("the second batch of the new content is read", |rows| {
+            begin_at_the_second(rows) > known
+        })
+        .await;
+        rig.store.gates.lock().unwrap().clear();
+        first.add_permits(1_000);
         let failed = [
             BatchState::Failed,
             BatchState::ReplayRequired,
