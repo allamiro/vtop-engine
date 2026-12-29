@@ -1,0 +1,67 @@
+name: vtop-state mutants in parts (throwaway)
+on:
+  push:
+    branches: ["scratch/mutation-*"]
+permissions:
+  contents: read
+env:
+  FILES: --file crates/vtop-state/src/store.rs --file crates/vtop-state/src/fence.rs --file crates/vtop-state/src/sqlite_store.rs
+jobs:
+  part:
+    name: part ${{ matrix.k }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix: {k: [0, 1, 2, 3, 4, 5, 6, 7]}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-mutants
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          # shellcheck disable=SC2086
+          cargo mutants --package vtop-state $FILES --shard ${{ matrix.k }}/8 --sharding round-robin --timeout 300 --no-shuffle | tail -40 || true
+          # shellcheck disable=SC2086
+          cargo mutants --package vtop-state $FILES --colors never --list > mutants.out/all-mutants.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: part-${{ matrix.k }}
+          path: |
+            mutants.out/outcomes.json
+            mutants.out/all-mutants.txt
+  gate:
+    needs: part
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {pattern: part-*, path: parts}
+      - run: |
+          python3 - <<'P'
+          import glob, json
+          n = t = b = 0
+          for f in sorted(glob.glob("parts/*/outcomes.json")):
+              for o in json.load(open(f))["outcomes"]:
+                  d = sum(p["duration"] for p in o["phase_results"])
+                  if o["scenario"] == "Baseline":
+                      print("RESULT", f, "baseline", [(p["phase"], round(p["duration"])) for p in o["phase_results"]])
+                  else:
+                      n += 1; t += d
+          print("RESULT", n, "mutants,", round(t / 60), "minutes in one job, without setup")
+          P
+          o=""; for f in parts/*/outcomes.json; do o="$o --outcomes $f"; done
+          # shellcheck disable=SC2086
+          python3 scripts/mutants-gate.py $o --all-mutants parts/part-0/all-mutants.txt \
+            --file-min-score crates/vtop-state/src/store.rs=0.87 \
+            --file-min-score crates/vtop-state/src/fence.rs=0.89 \
+            --file-min-score crates/vtop-state/src/sqlite_store.rs=0.89 | sed 's/^/RESULT /'
+          exit "${PIPESTATUS[0]}"
