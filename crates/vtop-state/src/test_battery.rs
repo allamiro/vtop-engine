@@ -2221,6 +2221,13 @@ pub async fn the_older_of_two_rows_is_told_by_the_ledger(store: &dyn StateStore)
         let told = store.was_made_before(older, newer).await.unwrap();
         assert_eq!(told, is_before, "{older} before {newer}");
     }
+    // The same for all of them at once, where more than the time is kept.
+    let ids = ["made-3", "made-1", "made-gone", "made-2"].map(str::to_owned);
+    if let Some(order) = store.written_order(&ids).await.unwrap() {
+        assert_eq!(order.len(), 3, "{order:?}");
+        let is_rising = order["made-1"] < order["made-2"] && order["made-2"] < order["made-3"];
+        assert!(is_rising, "{order:?}");
+    }
 }
 
 /// The committed rows of one path, the newest first, each once whatever the
@@ -2335,6 +2342,30 @@ pub async fn committed_batches_of_a_path_are_read_a_page_at_a_time(store: &dyn S
             assert!(found.len() < 8, "the pages do not end: {found:?}");
         }
         assert_eq!(found, ["of-4", "of-3", "of-2", "of-1"], "pages of {limit}");
+    }
+    // The same of the closed ones, which are not among those.
+    for id in ["of-1", "of-3"] {
+        let mut row = store.get_batch(id).await.unwrap().unwrap();
+        row.batch_id = format!("closed-{id}");
+        row.state = BatchState::Batching;
+        store.save_batch_state(&row).await.unwrap();
+        for state in [BatchState::Failed, BatchState::Superseded] {
+            let patch = BatchPatch::default();
+            let to = store.update_batch_state(&row.batch_id, state, &patch);
+            to.await.unwrap();
+        }
+    }
+    let of = SourceType::File;
+    let all = store.superseded_batches_of_path(of.clone(), "/of.log", None, 100);
+    let all = all.await.unwrap();
+    let ids: Vec<&str> = all.iter().map(|row| row.batch_id.as_str()).collect();
+    assert_eq!(ids, ["closed-of-3", "closed-of-1"]);
+    let below = Some((all[0].created_at.as_str(), all[0].batch_id.as_str()));
+    for (below, is) in [(None, "closed-of-3"), (below, "closed-of-1")] {
+        let page = store.superseded_batches_of_path(of.clone(), "/of.log", below, 1);
+        let page = page.await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].batch_id, is);
     }
 }
 
