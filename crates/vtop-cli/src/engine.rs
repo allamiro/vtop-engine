@@ -3587,8 +3587,8 @@ struct InFlight {
     window: Box<RecordedWindow>,
     /// The window's uncompressed bytes, held in memory until it settles.
     bytes: usize,
-    /// A window of the same unit sealed BEFORE this one did not reach
-    /// VERIFIED and was handed back: this window's range is read again, so it
+    /// A window of the same unit sealed BEFORE this one, which begins below
+    /// it, did not reach VERIFIED and was handed back: this window's range is read again, so it
     /// must not commit. If it verifies it is held, as an in-cycle hold was
     /// (#626 PR 2); if it fails, it hands nothing back (the rewind below it
     /// covers it).
@@ -5829,7 +5829,12 @@ impl Engine {
             let content = generation_of(&queue[i].window.start);
             let failed_at = start_position(&queue[i].window.start);
             for later in queue.iter_mut().skip(i + 1) {
+                // Only what begins above the failed window is read again with
+                // it. One that was read later and does not begin above it is of
+                // what the file holds since it was written over, also where
+                // nothing else shows that: it keeps its own rewind.
                 if later.unit == unit
+                    && start_position(&later.window.start) > failed_at
                     && !proven_other(
                         content.as_ref(),
                         generation_of(&later.window.start).as_ref(),
@@ -5839,7 +5844,9 @@ impl Engine {
                     // cut where it was and sealed at its instant, so if it
                     // verifies (and is held) the re-read names its object
                     // instead of cutting the range again under new keys.
-                    if !later.superseded && start_position(&later.window.start) > failed_at {
+                    // Or superseded by one whose rewind was refused: this
+                    // failure hands it back after all, or refuses it again.
+                    if !later.superseded || later.not_read_again {
                         let mut window = (*later.window).clone();
                         window.above_replay = true;
                         if let Some(Ok(VerifyStep::Verified(v))) = &later.result {
@@ -5848,6 +5855,7 @@ impl Engine {
                         read_again.push(window);
                     }
                     later.superseded = true;
+                    later.not_read_again = false;
                 }
             }
             let entry = &mut queue[i];
