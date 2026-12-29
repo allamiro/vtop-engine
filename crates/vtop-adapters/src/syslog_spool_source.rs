@@ -1030,7 +1030,8 @@ impl SyslogSpoolSource {
         if let Ok(lines) = self.open_lines.get_mut() {
             lines.read(path, at_end, end, seen.file_size);
         }
-        cursor.generations.issue(start, end);
+        let saw = seen.file_size.to_string();
+        cursor.generations.issue(start, end, &saw);
         cursor.read_byte = end;
         // What the read ACTUALLY observed, not what a stat saw before it.
         cursor.count_births(path, discontinuity, &seen);
@@ -1864,7 +1865,11 @@ impl SourceAdapter for SyslogSpoolSource {
         let born = marker.born().and_then(recorded_ctime);
         let cursor = self.cursors.entry(path.clone()).or_default();
         let is_other = cursor.trusts_births() && continuity::is_other_birth(born, current_born);
-        let generation = cursor.generations.settle(*start_byte, *end_byte);
+        let generation = cursor.generations.settle(
+            *start_byte,
+            *end_byte,
+            &marker_file_size.unwrap_or(0).to_string(),
+        );
         if generation != continuity::Settled::Stale
             && !is_other
             && continuity::commit_is_current(
