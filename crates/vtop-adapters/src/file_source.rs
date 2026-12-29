@@ -16122,6 +16122,14 @@ mod tests {
         fs
     }
 
+    /// Past a tick of the clock that files are stamped with. On many systems it
+    /// moves every 1 to 10 ms only, so a chmod right after a write and a commit
+    /// can leave the ctime as it was.
+    #[cfg(unix)]
+    fn next_file_time() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
     /// After the quiet period, a read pass: where a due delete runs.
     async fn pass_after(fs: &mut FileSource, path: &str, quiet: Duration) -> Vec<ReadResult> {
         std::thread::sleep(quiet * 2);
@@ -17865,6 +17873,7 @@ mod tests {
         std::fs::write(&path, "one\ntwo\n").unwrap();
         let quiet = Duration::from_millis(50);
         let mut fs = committed(&path, quiet).await;
+        next_file_time();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
         pass_after(&mut fs, &path, quiet).await;
         assert_eq!(
@@ -17904,6 +17913,7 @@ mod tests {
         };
         let touched = make("touched.log");
         let mut fs = committed(&touched, quiet).await;
+        next_file_time();
         std::fs::set_permissions(&touched, std::fs::Permissions::from_mode(0o640)).unwrap();
         pass_after(&mut fs, &touched, quiet).await;
         assert!(
