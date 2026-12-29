@@ -5423,7 +5423,9 @@ impl Engine {
             // more: it does not show that what is below it was read again.
             self.owed.look_at_closing(&rec.progress_end);
         } else {
-            self.owed.committed(&rec.progress_end);
+            for window in self.owed.committed(&rec.progress_end) {
+                self.release(adapter, &window);
+            }
         }
         Box::pin(self.close_archived_again(adapter, &rec.source_type, false)).await;
     }
@@ -6901,7 +6903,9 @@ impl Engine {
                                 if !adapter.source_replaced(&window.end) {
                                     let through = end_position(&window.end);
                                     self.failed_ranges.committed(&window.end, through);
-                                    self.owed.committed(&window.end);
+                                    for window in self.owed.committed(&window.end) {
+                                        self.release(adapter, &window);
+                                    }
                                     let closing =
                                         self.close_archived_again(adapter, source_type, false);
                                     Box::pin(closing).await;

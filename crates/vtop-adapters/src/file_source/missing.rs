@@ -92,6 +92,12 @@ impl FileSource {
         }
     }
 
+    /// For tests in other crates: how many ranges keep their files.
+    #[doc(hidden)]
+    pub fn ranges_kept_for(&self) -> usize {
+        self.missing.0.values().map(Vec::len).sum()
+    }
+
     /// Whether a range of the file `inode` at `path` is to be read again. The
     /// store need not be asked for the file before: no answer could delete it,
     /// and each that says so puts the next question off for longer.

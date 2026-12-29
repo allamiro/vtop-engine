@@ -8,7 +8,7 @@
 
 use super::*;
 use crate::engine::late::Holders;
-use crate::engine::owed::{Archived, Proof};
+use crate::engine::owed::{keep_file, Archived, LetGo, Lost, Proof};
 use std::sync::atomic::Ordering::Relaxed;
 
 const FILES: [Source; 3] = [Source::File, Source::WholeFile, Source::SyslogSpool];
@@ -2032,6 +2032,69 @@ async fn a_running_engine_does_not_delete_the_file_of_a_batch_that_waits() {
                 rig.assert_once(&at).await;
                 assert_eq!(rig.refused(), 0, "{at}");
             }
+        }
+    }
+}
+
+/// A part of what a waiting batch holds was handed back, and its file is gone
+/// from its path when it is read again. The file is kept for the batch, and not
+/// for that part as well, which nothing would let go of later.
+#[tokio::test]
+async fn a_file_is_kept_for_the_batch_that_waits_alone() {
+    for source in [Source::File, Source::WholeFile] {
+        for how in ["refused", "stops", "replaced"] {
+            let at = format!("{source:?}, {how}");
+            let tag = format!("late-kept-{how}");
+            let mut rig = Rig::new(source, &tag, &[APP], |cfg| {
+                owed::deleting(cfg);
+                in_pairs(source)(cfg);
+            })
+            .await;
+            let first = Box::pin(rig.end_before_the_commit(&["first"], None)).await;
+            let uri = first[0].object_uri.clone().unwrap();
+            rig.store.silence(Silence::Forbidden, &uri);
+            rig.start().await;
+            assert_eq!(rig.waiting(), 1, "{at}");
+            // It is read again, so its source has nothing of it left to read.
+            let gate = rig.store.gate("");
+            rig.passes_until(&at, |rows| rows.len() == 2).await;
+            let mut part = RecordedWindow::from_row(&first[0]);
+            if let ProgressMarker::File { end_byte, .. } = &mut part.end {
+                *end_byte -= 1;
+            }
+            let path = rig.path(APP);
+            std::fs::rename(&path, rig.dir.path().join("elsewhere")).unwrap();
+            let engine = rig.engine();
+            let mut adapter = engine.adapters.remove(&SourceType::File).unwrap();
+            let kept = |adapter: &mut dyn SourceAdapter| {
+                let files = adapter.as_any_mut().downcast_mut::<FileSource>();
+                files.unwrap().ranges_kept_for()
+            };
+            let before = kept(adapter.as_mut());
+            keep_file(adapter.as_mut(), &part, false);
+            engine.owed.await_reread(part.clone(), Vec::new());
+            assert_eq!(kept(adapter.as_mut()), before + 1, "{at}: the control");
+            match how {
+                "refused" => {
+                    let owed = engine.owe(adapter.as_mut(), &part, Vec::new(), &how, false);
+                    assert!(owed.await, "{at}: the batch holds it");
+                }
+                "stops" => {
+                    let name = path.display().to_string();
+                    engine.owe_refused_reread(adapter.as_mut(), &name).await;
+                }
+                _ => {
+                    let lost = Lost {
+                        window: part.clone(),
+                        is_gone: true,
+                    };
+                    let left = engine.let_go_of(adapter.as_mut(), &lost).await;
+                    assert!(left == LetGo::Held, "{at}: the batch holds it");
+                }
+            }
+            assert_eq!(kept(adapter.as_mut()), before, "{at}");
+            engine.adapters.insert(SourceType::File, adapter);
+            gate.add_permits(1_000_000);
         }
     }
 }

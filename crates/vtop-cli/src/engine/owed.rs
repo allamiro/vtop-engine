@@ -747,14 +747,23 @@ impl OwedRanges {
 
     /// A batch that ends at `end` was committed: what of its file ends there or
     /// below was read again. But for a range that had other bytes: its file was
-    /// written again since, and the next try says so.
-    pub(super) fn committed(&mut self, end: &ProgressMarker) {
+    /// written again since, and the next try says so. The ranges that were read
+    /// again, whose file was kept for them until now.
+    #[must_use]
+    pub(super) fn committed(&mut self, end: &ProgressMarker) -> Vec<RecordedWindow> {
         let through = end_position(end);
         self.put_back_others(end);
+        let mut archived = Vec::new();
         self.handed_back.retain(|owed| {
-            end_position(&owed.window.end) > through || !same_content(&owed.window.end, end)
+            let keep =
+                end_position(&owed.window.end) > through || !same_content(&owed.window.end, end);
+            if !keep {
+                archived.push(owed.window.clone());
+            }
+            keep
         });
         self.look_at_closing(end);
+        archived
     }
 
     /// More of the file of `of` is archived: maybe all of a range whose rows
@@ -811,15 +820,16 @@ impl OwedRanges {
     ) -> Vec<RecordedWindow> {
         let is_held =
             |of: &RecordedWindow| same_content(&of.start, &window.start) && late.holds(of);
-        self.handed_back.retain(|owed| !is_held(&owed.window));
         let mut held = Vec::new();
-        self.ranges.retain(|owed| {
+        let mut keep = |owed: &Owed| {
             let keep = !is_held(&owed.window);
             if !keep {
                 held.push(owed.window.clone());
             }
             keep
-        });
+        };
+        self.handed_back.retain(&mut keep);
+        self.ranges.retain(&mut keep);
         for window in &held {
             self.rows.remove(window);
         }
@@ -1353,6 +1363,7 @@ impl Engine {
                     range = %window.range(),
                     "a range that a VERIFIED batch holds cannot be read again; the batch waits for the object store"
                 );
+                self.release(adapter, window);
                 return true;
             }
             Some(Reached::Gone) => {
@@ -2085,6 +2096,8 @@ impl Engine {
                 }
                 _ if self.late.holds(&window) => {
                     self.owed.handed_back.remove(&window);
+                    // Its file is kept for that batch.
+                    self.release(adapter, &window);
                     held = true;
                 }
                 _ => {
@@ -3017,7 +3030,9 @@ impl Engine {
         if !is_reached {
             return Ok(Tried::Failed);
         }
-        self.release(adapter, &window);
+        // Its file is kept until a commit covers the range
+        // ([`OwedRanges::committed`]): the read can fail once more, and a delete
+        // of the file under another name can be due before that.
         Ok(Tried::HandedBack)
     }
 
@@ -3407,7 +3422,7 @@ fn say_given_up(window: &RecordedWindow, why: &dyn std::fmt::Display) {
 pub(super) struct Lost {
     pub(super) window: RecordedWindow,
     /// Nothing is at its path. Else another file is, or other content.
-    is_gone: bool,
+    pub(super) is_gone: bool,
 }
 
 /// Of `windows`, failed ranges of one path, those that are neither in the file
@@ -3540,6 +3555,8 @@ impl Engine {
         self.recorded.forget_only(&lost.window);
         let earlier = self.owed.handed_back.remove(&lost.window);
         if self.late.holds(&lost.window) {
+            // Its file is kept for that batch.
+            self.release(adapter, &lost.window);
             return LetGo::Held;
         }
         self.not_found(adapter, &lost.window, Vec::new(), lost.is_gone)
