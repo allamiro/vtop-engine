@@ -3588,10 +3588,10 @@ struct InFlight {
     /// The window's uncompressed bytes, held in memory until it settles.
     bytes: usize,
     /// A window of the same unit sealed BEFORE this one did not reach
-    /// VERIFIED and was handed back: this window's range is read again, so it
-    /// must not commit. If it verifies it is held, as an in-cycle hold was
-    /// (#626 PR 2); if it fails, it hands nothing back (the rewind below it
-    /// covers it).
+    /// VERIFIED and was handed back, and this window begins above it: this
+    /// window's range is read again, so it must not commit. If it verifies it
+    /// is held, as an in-cycle hold was (#626 PR 2); if it fails, it hands
+    /// nothing back (the rewind below it covers it).
     superseded: bool,
     /// Superseded, and the rewind below it was refused: nothing reads its
     /// range again, so if it fails too, that is reported as its own loss.
@@ -4798,10 +4798,16 @@ impl Engine {
         // file waiting for `delete_after_commit`) sees the commit it expects.
         //
         // Not for one of a spool that a start left: that start has moved the
-        // spool for it, or must not, and it can be written over since.
-        let moved = match rec.source_type == SourceType::SyslogSpool && row.recheck.is_some() {
-            true => Ok(()),
-            false => adapter.commit_progress(&rec.progress_end).await,
+        // spool for it, or must not, and it can be written over since. Nor for
+        // one that the ledger did not take in this process: its spool was
+        // committed for it. The spool no longer knows by now that the range is
+        // of what it held before it was written over with the same first page.
+        // It would go to the end of that range, past lines that were not read.
+        let is_spool = rec.source_type == SourceType::SyslogSpool;
+        let moved = if is_spool && (row.recheck.is_some() || !row.held_back) {
+            Ok(())
+        } else {
+            adapter.commit_progress(&rec.progress_end).await
         };
         if let Err(e) = moved {
             tracing::warn!(batch_id = %rec.batch_id, error = %e, "source commit still failing; retried after the next pass");
@@ -5755,15 +5761,18 @@ impl Engine {
     ///   for all of its batches: the Kafka frontier and a file's restart seed
     ///   (the newest committed row) only ever move forward.
     /// - A batch that does not reach VERIFIED hands its range back to its
-    ///   source at once, before the next read, and every later window of the
-    ///   same unit is SUPERSEDED: it may still be uploading, but the source
-    ///   reads its range again, so it must not commit. A superseded window
+    ///   source at once, before the next read, and the later windows of the
+    ///   same unit are SUPERSEDED: they may still be uploading, but the source
+    ///   reads their ranges again, so they must not commit. If one of them
+    ///   does not begin above it, the source went back: then those from that
+    ///   one on are not, if the source refuses to read the range again. A
+    ///   superseded window
     ///   that verifies is held, as an in-cycle hold was (#626 PR 2), and
     ///   settles once the re-read has committed through its end; one that
     ///   fails hands nothing back, because the rewind below it already covers
     ///   it, and handing back its higher start would move the read head
-    ///   forward over the range below. Only the lowest failed start of a
-    ///   unit is ever rewound to.
+    ///   forward over the range below. The next read of a unit begins at its
+    ///   lowest failed start.
     ///
     /// Do NOT bail on the first error: batches that verified must still be
     /// committed; the first error is reported after.
@@ -5828,30 +5837,16 @@ impl Engine {
             let unit = queue[i].unit.clone();
             let content = generation_of(&queue[i].window.start);
             let failed_at = start_position(&queue[i].window.start);
-            for later in queue.iter_mut().skip(i + 1) {
-                if later.unit == unit
-                    && !proven_other(
-                        content.as_ref(),
-                        generation_of(&later.window.start).as_ref(),
-                    )
-                {
-                    // Recorded once, when first superseded: its re-read is
-                    // cut where it was and sealed at its instant, so if it
-                    // verifies (and is held) the re-read names its object
-                    // instead of cutting the range again under new keys.
-                    if !later.superseded && start_position(&later.window.start) > failed_at {
-                        let mut window = (*later.window).clone();
-                        window.above_replay = true;
-                        if let Some(Ok(VerifyStep::Verified(v))) = &later.result {
-                            window.batch_id = Some(v.batch_id.clone());
-                        }
-                        read_again.push(window);
-                    }
-                    later.superseded = true;
-                }
-            }
+            // Up to where the source went back to this window's start or below
+            // it. That is so where a file was written over, also where nothing
+            // else shows that. All that was read from there on follows on that
+            // window, not on this one: each keeps its own rewind, unless the
+            // source takes this range back all the same.
+            let mut went_back = queue.iter().skip(i + 1);
+            let went_back = went_back.position(|later| {
+                later.unit == unit && start_position(&later.window.start) <= failed_at
+            });
             let entry = &mut queue[i];
-            rewinds.push(entry.window.start.clone());
             if let Some(Ok(VerifyStep::Finished(outcome))) = &entry.result {
                 // The digest of an object this attempt uploaded, as the
                 // ledger recorded it: the object a rebuild of the window
@@ -5881,8 +5876,56 @@ impl Engine {
             // whether the ledger holds a row is unknown, and re-reading the
             // range costs a duplicate at worst where skipping it costs the
             // data (#627). Remembered from memory.
-            handed_back.push((*entry.window).clone());
-            self.recorded.remember((*entry.window).clone());
+            let window = (*entry.window).clone();
+            // The rewind of a window from there on can take the place of this
+            // one's below, and then the source is not asked about this range.
+            // So it is asked now: if the file does not hold it any more, it is
+            // named, with those that were to be read again with it.
+            let mut refused = None;
+            let mut last = went_back.map_or(queue.len(), |n| i + 1 + n);
+            if went_back.is_some() && *source_type != SourceType::Kafka {
+                let start = std::slice::from_ref(&window.start);
+                match adapter.replay_from_markers(start).await.pop() {
+                    Some(Err(e)) => refused = Some(e),
+                    // It is read again from here on, whatever it holds now:
+                    // all that was read above, too.
+                    _ => last = queue.len(),
+                }
+            }
+            let mut with_it = Vec::new();
+            for later in queue.iter_mut().take(last).skip(i + 1) {
+                let other = generation_of(&later.window.start);
+                if later.unit != unit
+                    || start_position(&later.window.start) <= failed_at
+                    || proven_other(content.as_ref(), other.as_ref())
+                {
+                    continue;
+                }
+                // Recorded once, when first superseded: its re-read is
+                // cut where it was and sealed at its instant, so if it
+                // verifies (and is held) the re-read names its object
+                // instead of cutting the range again under new keys.
+                if !later.superseded {
+                    let mut window = (*later.window).clone();
+                    window.above_replay = true;
+                    if let Some(Ok(VerifyStep::Verified(v))) = &later.result {
+                        window.batch_id = Some(v.batch_id.clone());
+                    }
+                    with_it.push(window);
+                }
+                later.superseded = true;
+                later.not_read_again = refused.is_some();
+            }
+            if let Some(e) = refused {
+                self.cycle_had_failure = true;
+                self.report_not_read_again(source_type, &window.start, &window, &e);
+                first_err.get_or_insert(e);
+                continue;
+            }
+            rewinds.push(window.start.clone());
+            read_again.append(&mut with_it);
+            handed_back.push(window.clone());
+            self.recorded.remember(window);
         }
 
         // Then commits, from the front only.
