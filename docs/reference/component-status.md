@@ -105,14 +105,21 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register for v0.12.16. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 14 rows found and
-fixed in pull requests, the most recent found on 2026-12-25 (#1208, in the file source, #1212, in the
+against the register on 2026-12-29. "Data-safety bugs" counts the rows of the
+[data-safety register](data-safety-register.md): 24 labelled issues and 19 rows found and
+fixed in pull requests, the most recent found on 2026-12-29 (#1387, in the syslog spool source, and #1389,
+in the engine, the file source and the syslog spool source); before them, #1356 and #1360 on
+2026-12-27 (in the file and syslog spool sources, and in the syslog spool source), #1253 on 2026-12-26
+(in the segment log and the metadata log) and five on 2026-12-25 (#1208, in the file source, #1212, in the
 local directory backend, and #1220, #1239 and #1245, in broker replication);
 before it, #1189 on 2026-12-24 and #1174 on 2026-12-23 (both in the Kafka source) and two found on
 2026-12-22 (#1134, in the engine's restart position, and #1142, in broker replication
 and promotion); before them, #1030 on 2026-12-08 (in the file source) and #937 and #957
-on 2026-11-23. Every one is fixed, #1245, #1212, #1208, #1189 and #1134 in part. With #1245 what an
+on 2026-11-23. Every one is fixed, #1389, #1387, #1360, #1356, #1253, #1245, #1212, #1208, #1189 and #1134 in part, and
+the fixes of the first five are not released yet. With #1389 and #1356 what an earlier release skipped is not
+read again. With #1387 and #1360 a spool can still lose lines if the ledger has nothing that shows that it was
+written over. With #1253 entries in an earlier file of the metadata log whose sync failed on an older release
+are not covered. With #1245 what an
 earlier release filed under the wrong epoch stays until the followers are rebuilt. With #1212 a disk
 that is missing at an engine's first start is not noticed. With #1208 a
 copy of a file that began again with the same bytes can still be resumed too high. With #1189 a broker that
@@ -123,6 +130,7 @@ is fixed unless a replica's disk was replaced or restored from an older copy. #1
 found on 2026-12-22 in promotion and fixed in part in v0.12.3, is not in these counts:
 its row is in the [register on
 `main`](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/data-safety-register.md).
+So are those of seven bugs that releases of v0.12 keep: #1228, #1233, #1234, #1320, #1364, #1365 and #1383.
 A component's are listed on its *Data-safety bugs*
 line, and they hold its *Open criteria* open only through A1, the quiet period
 counted from the most recent of them. An *Open criteria* line names only open
@@ -133,8 +141,8 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time or on real stores beyond MinIO, Kafka and SQLite; `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders.
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-25 in the file source, the local directory backend and broker replication, in the register's last five rows; the engine's own most recent is the clock set back, found on 2026-12-22); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); A3 engine soak, whose 72-hour run passed on AWS (21 of 21 checks) but whose record is not yet committed to the repository; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
-- **Data-safety bugs:** seven in the engine: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests, all fixed; #1134, a clock set back, found in a pull request, fixed in part. It reaches all three sources.
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2026-12-29 in the engine, the file source and the syslog spool source, in the register's last row); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); A3 engine soak, whose 72-hour run passed on AWS (21 of 21 checks) but whose record is not yet committed to the repository; deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Data-safety bugs:** eight in the engine: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests, all fixed; #1134, a clock set back, and #1389, two contents of one file that both fail, found in pull requests, fixed in part. #1134 reaches all three sources, #1389 files and spools.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
 ### Kafka source
@@ -147,10 +155,10 @@ IDs (A1, B1 and so on) are those of #714.
 
 ### File source
 
-- **Why:** `preview`: the source with the most data-safety bugs (ten register rows, four of them, #558, #578, #891 and #1134, shared with the spool source), all fixed, #1134 and #1208 in part; the crash sweep reaches it (A2).
+- **Why:** `preview`: the source with the most data-safety bugs (twelve register rows, six of them, #558, #578, #891, #1134, #1356 and #1389, shared with the spool source), all fixed, #1134, #1208, #1356 and #1389 in part; the crash sweep reaches it (A2).
 - **Tests and CI:** `crates/vtop-adapters/src/file_source.rs` and `continuity.rs`; `tests/integration_file_to_minio.rs`; the `file source (macOS)` job; the e2e smoke. `delete_after_commit` is off by default and keeps a file whenever it cannot prove nothing else holds it.
-- **Open criteria:** A1 (the quiet period, as for the engine; this source's most recent is a range that a `copytruncate` copy still held, found on 2026-12-25; the source-side residuals are listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
-- **Data-safety bugs:** ten: #65, #558, #578, #619, #620 and #621 labelled, #891 and #1030 found in pull requests, all fixed; #1134 and #1208 found in pull requests, fixed in part.
+- **Open criteria:** A1 (the quiet period, as for the engine; this source's most recent is that a failed batch of what a file held before could hide one of what it holds now, found on 2026-12-29; the source-side residuals are listed in `limitations.md`). The crash sweep has a file leg (A2 is met), and B4 is met in the release gate (the platform nightly's three legs, macOS x86_64 included, ran green on 2026-12-09).
+- **Data-safety bugs:** twelve: #65, #558, #578, #619, #620 and #621 labelled, #891 and #1030 found in pull requests, all fixed; #1134, #1208, #1356 and #1389 found in pull requests, fixed in part.
 - **Docs:** `limitations.md` and `ROADMAP.md` list the known residuals.
 
 ### Syslog spool source
@@ -158,7 +166,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview`: shares the file source's continuity code but has the thinnest evidence of the three sources.
 - **Tests and CI:** `crates/vtop-adapters/src/syslog_spool_source.rs`; the e2e smoke archives a seeded spool. No live test delivers through rsyslog or syslog-ng. The engine crash sweep's `sqlite-spool` leg kills the engine at every failpoint on a spool source.
 - **Open criteria:** a line whose time is RFC 3164 (no year or zone) gives the marker no time; A1, as for the file source. The crash sweep has a spool leg (A2 is met).
-- **Data-safety bugs:** four, shared with the file source: #558 and #578 labelled, #891 found in a pull request, all fixed; #1134 found in a pull request, fixed in part.
+- **Data-safety bugs:** eight, six of them shared with the file source: #558 and #578 labelled, #891 found in a pull request, all fixed; #1134, #1356 and #1389 found in pull requests, fixed in part. The spool source alone: #1360 and #1387, found in pull requests, fixed in part.
 - **Docs:** `README.md` and `when-to-use.md` describe it as reading spool files a collector has written, and say data lost before the spool is out of reach.
 
 ### S3-compatible upload (`s3_native`)
@@ -253,7 +261,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview` at both stages: Raft metadata with deterministic crash sweeps, live scenarios and a history checker, but without a soak, and its first 24-hour campaign saw metadata-leader elections stall (fixed since, and not yet shown by a full campaign).
 - **Tests and CI:** `crates/vtop-meta/tests` (`raft_three_node`, `storage_crash_sweep`, `recovery_e2e`, `state_machine_matrix`, `codec_golden`); live-chaos scenarios 01 to 03, 06, 08, 22 (rolling upgrade); fuzz targets `meta_storage_files`, `vtpm_frame`.
 - **Open criteria:** A3 7-day soak (#727); A4 (partial: the first 24-hour campaign found 0 history violations in 8,945 runs, but 3 runs failed on metadata-leader elections that stalled; PR #991 fixes both causes, and no full 24-hour campaign has run with the fix); D1 external review (#730); its formats are `evolving` and unfrozen in the inventory, to be classified when 1.0 is frozen (C1, #743).
-- **Data-safety bugs:** one, fixed: #657.
+- **Data-safety bugs:** two: #657 labelled and fixed; #1253, shared with the replicated broker, found in a pull request, fixed in part.
 - **Docs:** `deploy/cluster-plane.md` carries a prototype warning.
 
 ### Data node (`vtop-node`)
@@ -269,7 +277,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `preview` at both stages: quorum replication with fenced epochs and the segment log (`vtop-log`), with the most crash-sweep coverage in the repository, and the most bugs.
 - **Tests and CI:** `crates/vtop-broker/tests` (`quorum_replication`, `replica_fencing`, `divergence_truncation`, `sealed_segment_transfer`, the committed-floor, kept-dispute, epoch-journal and group-commit crash sweeps); `crates/vtop-log/tests` (`sim_crash_sweep`, `startup_crash_matrix`); the `loom model (group commit)` job; live-chaos scenarios 04, 05, 05b; `live-chaos-group-commit.yml`, the live-chaos scenarios that produce through a data node run with group commit on (nightly, on dispatch, and on a pull request that changes the lane, the harness or the group commit and data node code, #752).
 - **Open criteria:** A3, A4, D1; segment format v2 is evolving.
-- **Data-safety bugs:** eleven: #261, #264, #315, #553, #635 and #640 labelled, #937, #957, #1220 and #1239 found in pull requests, all fixed; #1245 found in a pull request, fixed in part.
+- **Data-safety bugs:** twelve: #261, #264, #315, #553, #635 and #640 labelled, #937, #957, #1220 and #1239 found in pull requests, all fixed; #1245 found in a pull request, fixed in part; #1253, shared with the metadata plane, found in a pull request, fixed for the segment log.
 - **Docs:** `LIVE_CHAOS_VALIDATION.md`.
 
 ### Kafka gateway
