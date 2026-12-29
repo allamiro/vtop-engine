@@ -124,6 +124,64 @@ async fn a_spool_is_read_from_the_first_batch_that_was_begun_below_its_position(
     );
 }
 
+/// The rows say how long the spool was after its last commit. One that is older than that
+/// commit does not: the spool may have been written over between the two, and would be
+/// archived a second time. Nor does one that is older than the last batch that begins the
+/// spool, or no longer than what is there.
+#[tokio::test]
+async fn a_batch_made_after_the_last_commit_tells_how_long_the_spool_was() {
+    let archived = || (row(PATH, Some(1), 100..200, 5), true);
+    let failed = |inode, range, at| (row(PATH, Some(inode), range, at), false);
+    let longest = |rows: Vec<(BatchRecord, bool)>, now: u64| async move {
+        let store = ledger_of(&rows).await;
+        let found = longest_since(&*store, |_, len| now >= len);
+        let ends = found.await.unwrap();
+        ends.iter().map(end_position).max()
+    };
+    let newer = || failed(1, 200..300, 6);
+    assert_eq!(longest(vec![archived(), newer()], 0).await, Some(300));
+    assert_eq!(longest(vec![archived(), newer()], 299).await, Some(300));
+    assert_eq!(longest(vec![archived(), newer()], 300).await, None, "it is");
+    let two = vec![archived(), newer(), failed(1, 300..400, 7)];
+    assert_eq!(longest(two, 0).await, Some(400), "the longest");
+    let older = vec![failed(1, 200..300, 4), archived()];
+    assert_eq!(longest(older, 0).await, None, "older than the commit");
+    let unclear = vec![archived(), failed(1, 200..300, 4)];
+    assert_eq!(
+        longest(unclear, 0).await,
+        Some(300),
+        "not known to be older"
+    );
+    let other = vec![archived(), failed(2, 100..150, 6)];
+    assert_eq!(
+        longest(other, 0).await,
+        Some(150),
+        "another file, by its own"
+    );
+    // This start can commit the one that begins the spool.
+    let none_committed = vec![failed(1, 0..100, 5), newer()];
+    assert_eq!(longest(none_committed, 0).await, Some(300));
+    let begun_again = vec![archived(), newer(), failed(1, 0..250, 7)];
+    assert_eq!(longest(begun_again, 0).await, Some(250), "older than that");
+    // This start can commit a batch that says less than the last commit.
+    let below = vec![archived(), failed(1, 0..50, 6)];
+    assert_eq!(longest(below, 0).await, Some(50));
+
+    let born = |(row, committed): (BatchRecord, bool), second: u32| {
+        let at = Some(format!("2026-01-01T00:00:{second:02}+00:00"));
+        let progress_end = row.progress_end.clone().with_born(at);
+        let row = BatchRecord {
+            progress_end,
+            ..row
+        };
+        (row, committed)
+    };
+    let again = vec![born(archived(), 1), born(failed(1, 100..150, 6), 2)];
+    assert_eq!(longest(again, 0).await, Some(150), "made at another time");
+    let one = vec![born(archived(), 1), born(newer(), 1)];
+    assert_eq!(longest(one, 0).await, Some(300));
+}
+
 #[tokio::test]
 async fn a_spool_is_read_on_from_its_position_for_any_other_batch() {
     let archived = || (row(PATH, Some(1), 100..200, 5), true);

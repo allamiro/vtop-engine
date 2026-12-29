@@ -618,6 +618,153 @@ async fn the_last_line_does_not_wait_for_a_range_that_the_file_does_not_hold() {
     }
 }
 
+/// When the engine finds that the file was written over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// The file cannot be opened at the start, and can be opened after it.
+    OnceItCanBeOpened,
+    /// It was moved away before the start, and is moved back after it.
+    OnceItIsThere,
+    /// The engine runs.
+    WhileItRuns,
+}
+
+/// The same, but no start can tell that the file does not hold the range: only the first
+/// read of the new content can.
+///
+/// The new content ends within the range of the first batch that failed, or within that of
+/// the second.
+async fn the_last_line_does_not_wait_when(seen: Seen) {
+    use std::os::unix::fs::PermissionsExt;
+    let sources = [Source::SyslogSpool, Source::File];
+    for (source, lines) in sources.into_iter().flat_map(|s| [(s, 2), (s, 4)]) {
+        let at = format!("{source:?}, {seen:?}, {lines} lines");
+        let tag = format!("last-line-{seen:?}-{lines}");
+        let mut rig = two_to_a_batch(source, &tag).await;
+        let page = write_the_page(&mut rig).await;
+        rig.write_lines(APP, "first", 1, LINE).await;
+        rig.settle().await;
+        let ledger = FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        for _ in 0..1_000 {
+            rig.store.refuse_once("-b4200-");
+            rig.store.refuse_once("-b4400-");
+        }
+        rig.write_lines(APP, "old", 6, LINE).await;
+        rig.passes_until("two batches failed", |rows| {
+            [4_200, 4_400].iter().all(|start| {
+                rows.iter().any(|row| {
+                    start_position(&row.progress_start) == *start
+                        && [BatchState::Failed, BatchState::ReplayRequired].contains(&row.state)
+                })
+            })
+        })
+        .await;
+        let mode = |rig: &Rig, mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(rig.path(APP), mode).unwrap();
+        };
+        if seen != Seen::WhileItRuns {
+            rig.stop();
+        }
+        if seen == Seen::OnceItIsThere {
+            let away = tempfile::tempdir().unwrap();
+            let aside = away.path().join("aside");
+            std::fs::rename(rig.path(APP), &aside).unwrap();
+            rig.start().await;
+            rig.settle().await;
+            std::fs::rename(&aside, rig.path(APP)).unwrap();
+        }
+        std::fs::write(rig.path(APP), &page).unwrap();
+        rig.write_lines(APP, "new", lines, LINE).await;
+        if seen == Seen::OnceItCanBeOpened {
+            mode(&rig, 0o000);
+            rig.start().await;
+            rig.settle().await;
+            mode(&rig, 0o644);
+        }
+        rig.store.refused.lock().unwrap().clear();
+        ledger.armed.lock().unwrap().clear();
+        rig.settle().await;
+        // Nothing has the lines of the batches that failed.
+        let lost = lost_but_for(&rig, "old").await;
+        assert_eq!(lost, Vec::<String>::new(), "{at}");
+        rig.stop();
+    }
+}
+
+#[tokio::test]
+async fn the_last_line_does_not_wait_when_the_file_cannot_be_opened_at_the_start() {
+    the_last_line_does_not_wait_when(Seen::OnceItCanBeOpened).await;
+}
+
+#[tokio::test]
+async fn the_last_line_does_not_wait_when_there_is_no_file_at_the_start() {
+    the_last_line_does_not_wait_when(Seen::OnceItIsThere).await;
+}
+
+#[tokio::test]
+async fn the_last_line_does_not_wait_when_the_file_is_written_over_while_the_engine_runs() {
+    the_last_line_does_not_wait_when(Seen::WhileItRuns).await;
+}
+
+/// The first batch of the file is archived and not recorded as committed, and the one after
+/// it failed. The file is written over and still holds the ranges of both. It is shorter
+/// than it was when the second was read, and only that shows it. The start commits the
+/// first, and does not go on from its end. With no commit before, or one of what the file
+/// held before both.
+#[tokio::test]
+async fn a_file_shorter_than_at_its_last_batch_is_read_from_its_start() {
+    for (source, committed) in [
+        (Source::SyslogSpool, false),
+        (Source::SyslogSpool, true),
+        (Source::File, false),
+        (Source::File, true),
+    ] {
+        let at = format!("{source:?}, a commit before: {committed}");
+        let mut rig = two_to_a_batch(source, &format!("shorter-{committed}")).await;
+        let page = write_the_page(&mut rig).await;
+        if committed {
+            rig.write_lines(APP, "before", 5, LINE).await;
+            rig.settle().await;
+            std::fs::write(rig.path(APP), &page).unwrap();
+        }
+        FaultyLedger::install(rig.engine(), &NOT_COMMITTED).await;
+        for _ in 0..1_000 {
+            rig.store.refuse_once("-b4200-");
+        }
+        rig.write_lines(APP, "first", 1, LINE).await;
+        let has = |rows: &[BatchRecord], start, states: &[BatchState]| {
+            let is = |row: &BatchRecord| start_position(&row.progress_start) == start;
+            rows.iter()
+                .any(|row| is(row) && states.contains(&row.state))
+        };
+        rig.passes_until("the first batch is archived", |rows| {
+            has(rows, 0, &[BatchState::Verified])
+        })
+        .await;
+        // The third of them is in no batch.
+        rig.write_lines(APP, "old", 3, LINE).await;
+        rig.passes_until("the next one failed", |rows| {
+            has(
+                rows,
+                4_200,
+                &[BatchState::Failed, BatchState::ReplayRequired],
+            )
+        })
+        .await;
+        rig.stop();
+        rig.store.refused.lock().unwrap().clear();
+
+        std::fs::write(rig.path(APP), &page).unwrap();
+        rig.write_lines(APP, "new", 3, LINE).await;
+        rig.start().await;
+        rig.settle().await;
+        let lost = lost_but_for(&rig, "old").await;
+        assert_eq!(lost, Vec::<String>::new(), "{at}");
+        rig.stop();
+    }
+}
+
 /// What became of the last batch of the old content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Last {
