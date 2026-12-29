@@ -1,0 +1,24 @@
+name: scratch query
+on:
+  push:
+    branches: ['scratch/pg-clock-query']
+permissions: {contents: read}
+jobs:
+  query:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy: {matrix: {pg: ['15', '18']}}
+    services:
+      db:
+        image: postgres:${{ matrix.pg }}
+        env: {POSTGRES_PASSWORD: x}
+        ports: ['5432:5432']
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    env: {PGHOST: localhost, PGUSER: postgres, PGPASSWORD: x}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: |
+          psql -v ON_ERROR_STOP=1 -f setup.sql -f t.sql
+          psql -v ON_ERROR_STOP=1 -f q.sql
+          psql -v ON_ERROR_STOP=1 -At -F'|' -f q.sql | cut -d'|' -f1,2 > got.txt
+          diff want.txt got.txt
