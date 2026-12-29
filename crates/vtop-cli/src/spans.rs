@@ -299,7 +299,7 @@ mod tests {
             .with_env_filter(EnvFilter::new(level))
             .with_writer(std::io::sink)
             .finish();
-        tracing::subscriber::set_default(subscriber)
+        crate::otel::tests::subscribe(subscriber)
     }
 
     /// #683: with trace export off, the subscriber is the log output alone,
@@ -322,5 +322,17 @@ mod tests {
         let _guard = logs_at("debug");
         let trace = BatchTrace::start("file", "app", 3);
         assert!(!trace.is_disabled());
+    }
+
+    /// `logs_at` gets a span that a thread without a subscriber, as another
+    /// test's is, reached first.
+    #[test]
+    fn a_span_first_reached_by_another_thread_is_created() {
+        fn span_is_created() -> bool {
+            !tracing::debug_span!("reached by two threads").is_disabled()
+        }
+        let _guard = logs_at("debug");
+        assert!(!std::thread::spawn(span_is_created).join().unwrap());
+        assert!(span_is_created());
     }
 }
