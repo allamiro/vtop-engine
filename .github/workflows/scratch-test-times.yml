@@ -1,0 +1,67 @@
+name: test times (throwaway)
+on:
+  push:
+    branches: ["scratch/test-times-*"]
+permissions:
+  contents: read
+jobs:
+  alike:
+    if: contains(github.ref, 'both')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: cargo test --package vtop-state --lib scratch_the_two -- --nocapture
+  clippy:
+    if: ${{ !contains(github.ref, 'both') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+      - run: cargo fmt --all --check && cargo clippy --package vtop-state --all-targets --all-features --locked -- -D warnings
+  times:
+    if: ${{ !contains(github.ref, 'both') }}
+    name: ${{ matrix.package }} ${{ matrix.features }}, ${{ matrix.variant }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {package: vtop-state, variant: as-it-is}
+    env:
+      P: ${{ matrix.package }}
+      F: ${{ matrix.features }}
+      RUSTC_BOOTSTRAP: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - if: matrix.variant == 'sqlite-optimized'
+        run: printf '\n[profile.dev.package.libsqlite3-sys]\nopt-level = 3\n' >> Cargo.toml
+      - name: Build
+        run: |
+          s=$(date +%s); cargo test --package "$P" ${F:+--features "$F"} --no-run
+          echo "RESULT build $(( $(date +%s) - s )) s"
+      - name: Three runs as cargo-mutants makes them
+        run: |
+          for i in 1 2 3; do s=$(date +%s); cargo test --package "$P" ${F:+--features "$F"} > /tmp/out-$i.txt 2>&1 || { tail -50 /tmp/out-$i.txt; exit 1; }
+            echo "RESULT run $i $(( $(date +%s) - s )) s"; done
+          grep -E "Running|test result|Doc-tests" /tmp/out-3.txt | sed 's/^/RESULT /'
+      - name: Time of each test
+        run: |
+          cargo test --package "$P" ${F:+--features "$F"} -- -Z unstable-options --report-time > /tmp/times.txt 2>&1
+          grep -E "^test .* ok <" /tmp/times.txt | sed -E 's/^test (.*) \.\.\. ok <([0-9.]+)s>/\2 \1/' | sort -rn > /tmp/sorted.txt
+          awk '{t+=$1} END {print "RESULT sum of all tests", t, "s in", NR}' /tmp/sorted.txt
+          head -30 /tmp/sorted.txt | sed 's/^/RESULT slow /'
