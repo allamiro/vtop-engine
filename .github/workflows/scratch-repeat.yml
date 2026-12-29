@@ -1,0 +1,37 @@
+name: one test many times (throwaway)
+on:
+  push:
+    branches: ["scratch/repeat-*"]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    name: ${{ matrix.load }}, ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [calm, loaded]
+        part: [0, 1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo test --package vtop-cli --lib --bins --no-run 2>&1 | tee /tmp/build.txt | tail -5
+      - name: Repeat for ten minutes
+        working-directory: crates/vtop-cli
+        run: |
+          T=a_closed_batch_of_the_new_content_holds_the_old_ones_back
+          for b in $(grep -oE 'target/debug/[^)]*' /tmp/build.txt); do "../../$b" --list 2>/dev/null | grep -q "$T" && bin="../../$b" && break; done
+          echo "RESULT binary $bin"
+          at=1; [ "${{ matrix.load }}" = loaded ] && at=12
+          end=$(( $(date +%s) + 600 )); mkdir -p /tmp/o
+          worker() { n=0; while [ "$(date +%s)" -lt "$end" ]; do n=$((n+1)); if "$bin" "$T" --nocapture > "/tmp/o/$1-$n" 2>&1; then rm "/tmp/o/$1-$n"; echo ok; else echo "FAILED $1-$n"; fi; done; }
+          for w in $(seq "$at"); do worker "$w" > "/tmp/w-$w" & done; wait
+          echo "RESULT ${{ matrix.load }}: $(cat /tmp/w-* | grep -c ok) ok, $(cat /tmp/w-* | grep -c FAILED) failed"
+          for f in $(find /tmp/o -type f | head -6); do grep -A1 "panicked at" "$f" | cut -c1-900 | sed 's/^/RESULT   /'; done
