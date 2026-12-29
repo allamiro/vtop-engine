@@ -105,7 +105,7 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register on 2026-12-29. "Data-safety bugs" counts the rows of the
+against the register for v0.12.17. "Data-safety bugs" counts the rows of the
 [data-safety register](data-safety-register.md): 24 labelled issues and 19 rows found and
 fixed in pull requests, the most recent found on 2026-12-29 (#1387, in the syslog spool source, and #1389,
 in the engine, the file source and the syslog spool source); before them, #1356 and #1360 on
@@ -115,8 +115,8 @@ local directory backend, and #1220, #1239 and #1245, in broker replication);
 before it, #1189 on 2026-12-24 and #1174 on 2026-12-23 (both in the Kafka source) and two found on
 2026-12-22 (#1134, in the engine's restart position, and #1142, in broker replication
 and promotion); before them, #1030 on 2026-12-08 (in the file source) and #937 and #957
-on 2026-11-23. Every one is fixed, #1389, #1387, #1360, #1356, #1253, #1245, #1212, #1208, #1189 and #1134 in part, and
-the fixes of the first five are not released yet. With #1389 and #1356 what an earlier release skipped is not
+on 2026-11-23. Every one is fixed, #1389, #1387, #1360, #1356, #1253, #1245, #1212, #1208, #1189 and #1134 in part.
+With #1389 and #1356 what an earlier release skipped is not
 read again. With #1387 and #1360 a spool can still lose lines if the ledger has nothing that shows that it was
 written over. With #1253 entries in an earlier file of the metadata log whose sync failed on an older release
 are not covered. With #1245 what an

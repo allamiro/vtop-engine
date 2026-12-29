@@ -433,11 +433,11 @@ persistence:
 # strand pods on modest clusters. Raise data-plane throughput deployments.
 #
 # The memory limit has to grow with the metadata state. By an estimate (16 times
-# the snapshot, not measured) 2Gi is used up when vtop_meta_snapshot_bytes is at
-# about 128 MiB: 1Gi for 64 MiB, 2Gi for 128, 4Gi for 256, 8Gi for 512. With too
-# little the pod is OOMKilled again and again while it catches up. In the
-# separated mode set deployment.meta.resources; here add the share of the data
-# role. Copy the whole block there, not only the memory: it takes the place of
+# the snapshot; in one run on one machine the peak was 12 times) 2Gi is used up
+# when vtop_meta_snapshot_bytes is at about 128 MiB: 1Gi for 64 MiB, 2Gi for
+# 128, 4Gi for 256, 8Gi for 512. With too little the pod is OOMKilled again and
+# again while it catches up. In the separated mode set deployment.meta.resources;
+# here add the share of the data role. Copy the whole block there, not only the memory: it takes the place of
 # this one, and nothing is merged.
 resources:
   requests:

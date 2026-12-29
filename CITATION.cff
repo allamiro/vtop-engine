@@ -12,8 +12,8 @@ authors:
 repository-code: "https://github.com/allamiro/vtop-engine"
 url: "https://github.com/allamiro/vtop-engine"
 license: AGPL-3.0-only
-version: "0.12.16"
-date-released: "2026-12-26"
+version: "0.12.17"
+date-released: "2026-12-30"
 keywords:
   - telemetry
   - object storage
