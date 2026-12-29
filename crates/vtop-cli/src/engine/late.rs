@@ -1812,6 +1812,30 @@ mod tests {
         assert!(owed.open_below(&above, &late).is_some());
     }
 
+    /// A batch that waited is committed. What it holds is let go of, whether it
+    /// was still to be handed back to its source or was being read again.
+    #[test]
+    fn a_waiting_batch_lets_go_of_what_it_held() {
+        let mut late = LateRows::default();
+        for (id, from, to) in [("batch", 0, 10), ("above", 10, 20)] {
+            late.push(&row(id, "/a", from, to), None);
+        }
+        let of = |id: &str, from, to| {
+            let mut window = RecordedWindow::from_row(&row(id, "/a", from, to));
+            window.batch_id = Some(id.to_owned());
+            window
+        };
+        let (owed_part, read_part) = (of("batch", 0, 4), of("batch", 4, 10));
+        let mut owed = owed::OwedRanges::default();
+        owed.await_the_file(owed_part.clone());
+        owed.await_reread(read_part.clone(), Vec::new());
+        owed.await_reread(of("none", 20, 30), Vec::new());
+        let held = owed.archived_late(&late.rows[0].window.clone(), &late);
+        let mut ends: Vec<_> = held.iter().map(|w| end_position(&w.end)).collect();
+        ends.sort_unstable();
+        assert_eq!(ends, [4, 10]);
+    }
+
     /// Records of a partition were committed over the range of a batch that waits.
     /// They are its records only if both have the same topic id.
     #[test]

@@ -1357,6 +1357,37 @@ async fn a_file_is_not_deleted_before_a_range_left_behind_is_archived() {
     }
 }
 
+/// An owed range is read again, and the ledger does not take its commit in that
+/// pass. A later pass writes it, and the file is not kept any longer.
+#[tokio::test]
+async fn a_file_is_deleted_when_the_commit_of_its_owed_range_is_written_later() {
+    if no_mode_stops_us() {
+        return;
+    }
+    for source in [Source::File, Source::WholeFile] {
+        let mut rig = Rig::new(source, "owed-commit-later", &[APP], deleting).await;
+        let src = rig.path(APP).parent().unwrap().to_owned();
+        rig.hold_no_file();
+        rig.write(APP, "failed", 2).await;
+        let closed = src.clone();
+        rig.fail_batches(1, Some(Box::new(move || lock_out(&closed))))
+            .await;
+        assert_eq!(rig.engine().ranges_owed(&SourceType::File), 1, "{source:?}");
+        let_in(&src);
+        let commit = LedgerWrite::To(BatchState::SourceCommitted);
+        // The pass tries once more at its end.
+        FaultyLedger::install(rig.engine(), &[commit, commit]).await;
+        let _ = rig.pass(true).await;
+        rig.row_of(0, BatchState::Verified).await;
+        assert!(rig.path(APP).exists(), "{source:?}: not committed yet");
+        rig.settle().await;
+        rig.assert_once("committed later").await;
+        let kept = rig.files().unwrap().ranges_kept_for();
+        assert_eq!(kept, 0, "{source:?}");
+        assert!(!rig.path(APP).exists(), "{source:?}: archived, and deleted");
+    }
+}
+
 /// The bytes of the range are no longer what they were, and the first page is:
 /// what is left of them is in this file only, so it stays.
 #[tokio::test]
@@ -1424,6 +1455,12 @@ async fn a_range_whose_re_read_fails_is_archived_without_a_restart() {
                 }
             };
             let mut rig = Rig::new(source, tag, &[pattern], adjust).await;
+            // The rig's own log begins at WARN.
+            let (logs, _capturing) = CapturedLogs::start_at(tracing::Level::INFO);
+            let times = |phrase: &str| {
+                let lines = logs.lines();
+                lines.iter().filter(|line| line.contains(phrase)).count()
+            };
             rig.write(APP, "failed", 2).await;
             let path = rig.path(APP);
             rig.fail_batches(1, Some(Box::new(move || rotate(&path))))
@@ -1448,16 +1485,19 @@ async fn a_range_whose_re_read_fails_is_archived_without_a_restart() {
                 }
                 assert!(pass < 20, "{at}: not archived under its new name");
             }
-            // A forced pass hands the range back, and then our own descriptor
-            // on the file stops the delete. Between two tries there is none, and
-            // it is the owed range that does.
             for _ in 0..5 {
                 let _ = rig.pass(false).await;
                 assert!(rig.path("app.log.1").exists(), "{at}: deleted too early");
                 assert_eq!(rig.engine().ranges_owed(&SourceType::File), 1, "{at}");
             }
-            let said = |line: &String| line.contains("could not re-read a failed range");
-            assert!(rig.logs.lines().iter().any(said), "{at}: it failed");
+            // It is the owed range that keeps the file, also while it is handed
+            // back. Where the system can say that a file is open, our own
+            // descriptor would stop the delete too, but none was tried.
+            assert_eq!(times("not deleting"), 0, "{at}: a delete was tried");
+            assert!(
+                times("could not re-read a failed range") > 0,
+                "{at}: it failed"
+            );
             rig.files().unwrap().fail_rereads(0, Duration::ZERO);
             rig.settle().await;
             assert_eq!(rig.engine().ranges_owed(&SourceType::File), 0, "{at}");
@@ -2723,7 +2763,9 @@ fn a_batch_that_fails_late_is_not_the_last_read() {
             };
             owed.await_reread(window, Vec::new());
         }
-        owed.committed(&first.clone().with_prefix_digest(None));
+        let archived = owed.committed(&first.clone().with_prefix_digest(None));
+        let ends: Vec<_> = archived.iter().map(|window| &window.end).collect();
+        assert_eq!(ends, [&second], "late: {late}: its file is let go");
         let count = owed.count(&SourceType::File, &LateRows::default());
         assert_eq!(count, 1, "late: {late}: the first");
     }
