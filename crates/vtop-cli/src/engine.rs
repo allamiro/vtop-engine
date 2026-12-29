@@ -6722,7 +6722,12 @@ impl Engine {
             let content = generation_of(&queue[i].window.start);
             let failed_at = start_position(&queue[i].window.start);
             for later in queue.iter_mut().skip(i + 1) {
+                // Only what begins above the failed window is read again with
+                // it. One that was read later and does not begin above it is of
+                // what the file holds since it was written over, also where
+                // nothing else shows that: it keeps its own rewind.
                 if later.unit == unit
+                    && start_position(&later.window.start) > failed_at
                     && !proven_other(
                         content.as_ref(),
                         generation_of(&later.window.start).as_ref(),
@@ -6732,7 +6737,7 @@ impl Engine {
                     // cut where it was and sealed at its instant, so if it
                     // verifies (and is held) the re-read names its object
                     // instead of cutting the range again under new keys.
-                    if !later.superseded && start_position(&later.window.start) > failed_at {
+                    if !later.superseded {
                         let mut window = (*later.window).clone();
                         window.above_replay = true;
                         if let Some(Ok(VerifyStep::Verified(v))) = &later.result {

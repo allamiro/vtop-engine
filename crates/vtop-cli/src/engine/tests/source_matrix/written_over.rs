@@ -707,6 +707,121 @@ async fn the_last_line_does_not_wait_when_the_file_is_written_over_while_the_eng
     the_last_line_does_not_wait_when(Seen::WhileItRuns).await;
 }
 
+/// A batch of the old content is on its way to the store when the file is written over, and
+/// one of the new content follows it, which begins at the same byte or below. Both fail.
+/// The new one is not read again with the old one, so it is handed back by itself.
+///
+/// `paged`: both contents begin with the same first page. Otherwise both are shorter than
+/// that, and what a marker says of the first bytes cannot be compared. `committed`: the
+/// batch of the old content has a commit below it, or is the first of the file.
+/// `together`: the engine hears of both in one pass, or of the old one first.
+#[tokio::test]
+async fn the_first_batch_of_the_new_content_is_read_again_beside_a_failed_old_one() {
+    let none = Vec::<String>::new();
+    for source in [Source::SyslogSpool, Source::File, Source::WholeFile] {
+        for (paged, committed, together) in cases_of_eight() {
+            // Each read of a whole file is one record from its first byte.
+            if source == Source::WholeFile && committed {
+                continue;
+            }
+            let at = format!(
+                "{source:?}, the same page: {paged}, a commit below: {committed}, \
+                 together: {together}"
+            );
+            let tag = format!("beside-{paged}-{committed}-{together}");
+            let mut rig = two_to_a_batch(source, &tag).await;
+            let page = if paged {
+                write_the_page(&mut rig).await
+            } else {
+                Vec::new()
+            };
+            // The page is a record too.
+            let two = 2 - usize::from(paged);
+            if committed {
+                rig.write_lines(APP, "first", two, LINE).await;
+                rig.settle().await;
+                assert_eq!(rig.lines_lost().await, none, "{at}");
+            }
+            let from = if committed {
+                std::fs::metadata(rig.path(APP)).unwrap().len()
+            } else {
+                0
+            };
+            let part = format!("-b{from}-");
+            let old = rig.store.gate(&part);
+            // One line more than a batch if it is the first: the new content is shorter.
+            let lines = if committed { 2 } else { two + 1 };
+            rig.write_lines(APP, "old", lines, LINE).await;
+            let is_on_its_way = |row: &BatchRecord| {
+                start_position(&row.progress_start) == i128::from(from)
+                    && row.state == BatchState::Checksummed
+            };
+            rig.passes_until("the old batch is on its way", |rows| {
+                rows.iter().any(is_on_its_way)
+            })
+            .await;
+            // Until it waits for the gate.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            rig.store.gates.lock().unwrap().clear();
+            let new = rig.store.gate("-b0-");
+
+            std::fs::write(rig.path(APP), &page).unwrap();
+            rig.write_lines(APP, "new", two, LINE).await;
+            let known = rig.rows().await.len();
+            rig.passes_until("the new batch is on its way", |rows| rows.len() > known)
+                .await;
+            let rows = rig.rows().await;
+            assert_eq!(rows.len(), known + 1, "{at}: {rows:?}");
+            let begins = start_position(&rows[known].progress_start);
+            assert_eq!(begins, 0, "{at}: {rows:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            rig.store.refuse_once(&part);
+            old.add_permits(1_000);
+            until_failed(&rig, 1, &at).await;
+            if !together {
+                for _ in 0..3 {
+                    rig.pass_unforced().await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            rig.store.refuse_once("-b0-");
+            new.add_permits(1_000);
+            until_failed(&rig, 2, &at).await;
+            rig.settle().await;
+            let lost = lost_but_for(&rig, "old").await;
+            assert_eq!(lost, none, "{at}: {:?}", rig.rows().await);
+            let twice = rig.groups(|copies| copies > 1).await;
+            let is_new = |group: &String| group.starts_with("new");
+            assert!(!twice.iter().any(is_new), "{at}, twice: {twice:?}");
+            rig.stop();
+        }
+    }
+}
+
+/// All answers to three questions.
+fn cases_of_eight() -> impl Iterator<Item = (bool, bool, bool)> {
+    (0..8).map(|n| (n & 1 == 1, n & 2 == 2, n & 4 == 4))
+}
+
+/// Wait, without a pass, until so many batches have failed.
+async fn until_failed(rig: &Rig, batches: usize, at: &str) {
+    for _ in 0..500 {
+        let rows = rig.rows().await;
+        let failed = [BatchState::Failed, BatchState::ReplayRequired];
+        if rows
+            .iter()
+            .filter(|row| failed.contains(&row.state))
+            .count()
+            >= batches
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    panic!("{at}: no {batches} failed batches: {:?}", rig.rows().await);
+}
+
 /// The first batch of the file is archived and not recorded as committed, and the one after
 /// it failed. The file is written over and still holds the ranges of both. It is shorter
 /// than it was when the second was read, and only that shows it. The start commits the
