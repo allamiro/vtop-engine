@@ -789,7 +789,8 @@ impl SyslogSpoolSource {
         } else {
             self.read_in_part.insert(path.to_string());
         }
-        cursor.generations.issue(start, end);
+        let saw = seen.file_size.to_string();
+        cursor.generations.issue(start, end, &saw);
         cursor.read_byte = end;
         // What the read ACTUALLY observed, not what a stat saw before it.
         let size = seen.file_size;
@@ -1554,7 +1555,11 @@ impl SourceAdapter for SyslogSpoolSource {
             .entry(path.clone())
             .or_default()
             .generations
-            .settle(*start_byte, *end_byte);
+            .settle(
+                *start_byte,
+                *end_byte,
+                &marker_file_size.unwrap_or(0).to_string(),
+            );
         if generation != continuity::Settled::Stale
             && continuity::commit_is_current(
                 *marker_inode,

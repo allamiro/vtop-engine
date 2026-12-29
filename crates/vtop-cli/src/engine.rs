@@ -3588,8 +3588,8 @@ struct InFlight {
     /// The window's uncompressed bytes, held in memory until it settles.
     bytes: usize,
     /// A window of the same unit sealed BEFORE this one did not reach
-    /// VERIFIED and was handed back, and this window begins above it: this
-    /// window's range is read again, so it must not commit. If it verifies it
+    /// VERIFIED and was handed back, and this window begins there or above:
+    /// its range is read again, so it must not commit. If it verifies it
     /// is held, as an in-cycle hold was (#626 PR 2); if it fails, it hands
     /// nothing back (the rewind below it covers it).
     superseded: bool,
@@ -5765,8 +5765,9 @@ impl Engine {
     ///   same unit are SUPERSEDED: they may still be uploading, but the source
     ///   reads their ranges again, so they must not commit. If one of them
     ///   does not begin above it, the source went back: then those from that
-    ///   one on are not, if the source refuses to read the range again. A
-    ///   superseded window
+    ///   one on are not, if the source refuses to read the range again. Kafka
+    ///   is not asked: there those from the first one that begins below it on
+    ///   are not. A superseded window
     ///   that verifies is held, as an in-cycle hold was (#626 PR 2), and
     ///   settles once the re-read has committed through its end; one that
     ///   fails hands nothing back, because the rewind below it already covers
@@ -5842,9 +5843,13 @@ impl Engine {
             // else shows that. All that was read from there on follows on that
             // window, not on this one: each keeps its own rewind, unless the
             // source takes this range back all the same.
+            // Kafka is not asked below, so there one that begins where this one
+            // does is taken for a second read of it.
+            let is_asked = *source_type != SourceType::Kafka;
             let mut went_back = queue.iter().skip(i + 1);
             let went_back = went_back.position(|later| {
-                later.unit == unit && start_position(&later.window.start) <= failed_at
+                let start = start_position(&later.window.start);
+                later.unit == unit && (start < failed_at || (is_asked && start == failed_at))
             });
             let entry = &mut queue[i];
             if let Some(Ok(VerifyStep::Finished(outcome))) = &entry.result {
@@ -5883,20 +5888,24 @@ impl Engine {
             // named, with those that were to be read again with it.
             let mut refused = None;
             let mut last = went_back.map_or(queue.len(), |n| i + 1 + n);
-            if went_back.is_some() && *source_type != SourceType::Kafka {
+            if went_back.is_some() && is_asked {
                 let start = std::slice::from_ref(&window.start);
                 match adapter.replay_from_markers(start).await.pop() {
                     Some(Err(e)) => refused = Some(e),
                     // It is read again from here on, whatever it holds now:
-                    // all that was read above, too.
+                    // all that was read there or above, too.
                     _ => last = queue.len(),
                 }
             }
             let mut with_it = Vec::new();
             for later in queue.iter_mut().take(last).skip(i + 1) {
                 let other = generation_of(&later.window.start);
+                // One that begins where this one does is read again with it. Its
+                // own rewind would send the source back there each time it fails,
+                // and while it does, nothing above it would be read.
+                let start = start_position(&later.window.start);
                 if later.unit != unit
-                    || start_position(&later.window.start) <= failed_at
+                    || start < failed_at
                     || proven_other(content.as_ref(), other.as_ref())
                 {
                     continue;
@@ -5905,7 +5914,7 @@ impl Engine {
                 // cut where it was and sealed at its instant, so if it
                 // verifies (and is held) the re-read names its object
                 // instead of cutting the range again under new keys.
-                if !later.superseded {
+                if !later.superseded && start > failed_at {
                     let mut window = (*later.window).clone();
                     window.above_replay = true;
                     if let Some(Ok(VerifyStep::Verified(v))) = &later.result {
