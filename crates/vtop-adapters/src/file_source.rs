@@ -218,6 +218,13 @@ fn ctime_text(md: &std::fs::Metadata) -> Option<String> {
     Some(at.to_rfc3339())
 }
 
+/// What a marker says of the file at its read ([`continuity::Generations`]).
+fn seen_by(file_size: u64, mtime: &str, ctime: Option<&str>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&(file_size, mtime, ctime), &mut hasher);
+    std::hash::Hasher::finish(&hasher)
+}
+
 /// A marker's ctime as `(seconds, nanoseconds)`, to compare with
 /// [`ctime_of`]: compared as an instant, not as text. `None` when it does
 /// not parse.
@@ -2731,7 +2738,12 @@ impl FileSource {
         } else {
             self.read_in_part.insert(path.to_string());
         }
-        cursor.generations.issue(start, end);
+        let saw = seen_by(
+            identity.file_size,
+            &identity.mtime,
+            identity.ctime.as_deref(),
+        );
+        cursor.generations.issue(start, end, saw);
         cursor.read_byte = end;
         // The digest of every byte below the read's end, when the cursor
         // knows them all (#748); the read carried it on, or restarted it at
@@ -5923,7 +5935,11 @@ impl SourceAdapter for FileSource {
             .entry(path.clone())
             .or_default()
             .generations
-            .settle(*start_byte, *end_byte);
+            .settle(
+                *start_byte,
+                *end_byte,
+                seen_by(*marker_file_size, marker_mtime, marker_ctime.as_deref()),
+            );
         let still_current = generation != continuity::Settled::Stale
             && continuity::commit_is_current(
                 *marker_inode,
