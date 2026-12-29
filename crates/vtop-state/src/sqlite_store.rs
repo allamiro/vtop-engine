@@ -4411,6 +4411,7 @@ mod tests {
         test_battery::write_the_histories(&store).await;
         let commit = test_battery::COMMIT_THE_HISTORIES;
         store.execute_raw(commit).await.unwrap();
+        read_the_whole_path_once(&store).await;
         // Always in the index, always among the rows written since, and in the one
         // or the other by how many they are. The histories have 1,440 rows.
         let ways = [0, i64::MAX, 700].map(|most| FewWritten {
@@ -4513,28 +4514,40 @@ mod tests {
         assert_eq!(newest[1].batch_id, "set-back");
     }
 
+    /// Every row of the ledger, with its path, its inode and its range read from
+    /// the JSON once, for `committed_over_from_the_whole_path`. Read again for each
+    /// of its questions, that took most of the time of this crate's tests, which
+    /// the mutation run needs once for each mutant. The table has no index.
+    async fn read_the_whole_path_once(store: &SqliteStateStore) {
+        let sql = format!(
+            "CREATE TABLE whole_path AS SELECT rowid AS written, {}, \
+             COALESCE(json_extract(progress_end_json, '$.path'), source_name) AS of_path, \
+             CAST(progress_end_json -> '$.inode' AS TEXT) AS of_inode, \
+             CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) AS from_byte, \
+             CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) AS to_byte \
+             FROM batches",
+            batch_columns!()
+        );
+        let made = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&store.pool);
+        made.await.unwrap();
+    }
+
     /// The answer of the queries that read every row of the path, before they
-    /// were cut down to a part of it.
+    /// were cut down to a part of it. As the ledger was at
+    /// `read_the_whole_path_once`.
     async fn committed_over_from_the_whole_path(
         store: &SqliteStateStore,
         (source_type, path, inode): (&SourceType, &str, u64),
         range: std::ops::Range<u64>,
     ) -> test_battery::OfTheWholePath {
-        const OF_FILE: &str = "state = ?1 AND source_type = ?2 \
-             AND COALESCE(json_extract(progress_end_json, '$.path'), source_name) = ?3 \
-             AND CAST(progress_end_json -> '$.inode' AS TEXT) = ?4";
+        const OF_FILE: &str = "state = ?1 AND source_type = ?2 AND of_path = ?3 AND of_inode = ?4";
         let mut answers = Vec::new();
         for only in [
             format!("{OF_FILE} AND ?5 < ?6 ORDER BY created_at DESC, batch_id DESC LIMIT 1"),
-            format!("{OF_FILE} AND ?5 < ?6 ORDER BY +rowid DESC LIMIT 1"),
-            format!(
-                "{OF_FILE} \
-                 AND CAST(json_extract(progress_end_json, '$.end_byte') AS INTEGER) > ?5 \
-                 AND CAST(json_extract(progress_start_json, '$.start_byte') AS INTEGER) < ?6 \
-                 ORDER BY created_at, batch_id"
-            ),
+            format!("{OF_FILE} AND ?5 < ?6 ORDER BY written DESC LIMIT 1"),
+            format!("{OF_FILE} AND to_byte > ?5 AND from_byte < ?6 ORDER BY created_at, batch_id"),
         ] {
-            let sql = format!("SELECT {} FROM batches WHERE {only}", batch_columns!());
+            let sql = format!("SELECT {} FROM whole_path WHERE {only}", batch_columns!());
             let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
                 .bind(BatchState::SourceCommitted.as_str())
                 .bind(source_type.as_str())
@@ -4563,6 +4576,7 @@ mod tests {
         test_battery::write_the_histories(&store).await;
         let commit = test_battery::COMMIT_THE_HISTORIES;
         store.execute_raw(commit).await.unwrap();
+        read_the_whole_path_once(&store).await;
         let mut seen = test_battery::AnswersSeen::default();
         let mut parts = test_battery::PartsSeen::default();
         for ask in test_battery::questions_of_the_histories() {
