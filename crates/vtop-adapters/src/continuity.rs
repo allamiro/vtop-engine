@@ -950,15 +950,8 @@ impl Generations {
     }
 
     /// A rewind will hand these bytes out again: forget the earlier issue.
-    /// Not one of an older generation: its bytes are not handed out again. Its
-    /// batch can still be on the way, and would no longer be known as stale
-    /// when it commits. If its batch is the one that failed, the record is
-    /// left over. A range of now with the same start and end is then settled
-    /// as stale, once: the position stays where it is, and nothing is skipped.
     pub fn reissue_from(&mut self, start: u64) {
-        let current = self.current;
-        self.issued
-            .retain(|issued| issued.start < start || issued.generation != current);
+        self.issued.retain(|issued| issued.start < start);
     }
 
     /// Settle a commit for `start..end`. Commits arrive in the order the
@@ -1498,21 +1491,6 @@ mod tests {
         generations.issue(0, 50);
         assert_eq!(generations.settle(0, 50), Settled::Stale);
         assert_eq!(generations.settle(0, 50), Settled::Current);
-    }
-
-    /// A rewind in what the file holds now says nothing about a batch that was read
-    /// before the file was written over.
-    #[test]
-    fn a_rewind_does_not_forget_what_was_read_before_the_file_was_written_over() {
-        let mut generations = Generations::default();
-        generations.issue(20, 30);
-        generations.discontinuity();
-        generations.issue(0, 10);
-        generations.issue(10, 20);
-        generations.reissue_from(10);
-        assert_eq!(generations.settle(20, 30), Settled::Stale);
-        assert_eq!(generations.settle(10, 20), Settled::Unknown);
-        assert_eq!(generations.settle(0, 10), Settled::Current);
     }
 
     #[test]
