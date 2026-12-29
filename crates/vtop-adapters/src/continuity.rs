@@ -908,6 +908,8 @@ pub struct Generations {
 struct Issued {
     start: u64,
     end: u64,
+    /// What the read saw of the file, for telling two reads of one range apart.
+    seen: u64,
     generation: u64,
 }
 
@@ -934,8 +936,10 @@ impl Generations {
         self.current += 1;
     }
 
-    /// A range was handed to the engine, read in the current generation.
-    pub fn issue(&mut self, start: u64, end: u64) {
+    /// A range was handed to the engine, read in the current generation. `seen`
+    /// stands for what the range's marker says of the file: its length and, if
+    /// the source records them, its times.
+    pub fn issue(&mut self, start: u64, end: u64, seen: u64) {
         if end <= start {
             return;
         }
@@ -945,16 +949,34 @@ impl Generations {
         self.issued.push_back(Issued {
             start,
             end,
+            seen,
             generation: self.current,
         });
     }
 
     /// A rewind will hand these bytes out again: forget the earlier issue.
+    /// Not one of an older generation: its bytes are not handed out again. Its
+    /// batch can still be on the way, and would no longer be known as stale
+    /// when it commits. If its batch is the one that failed, the record is
+    /// left over. A range of now with the same start and end is told from it by
+    /// what the read saw. If that is the same too, it is settled as stale, once:
+    /// the position stays where it is, and nothing is skipped.
     pub fn reissue_from(&mut self, start: u64) {
-        self.issued.retain(|issued| issued.start < start);
+        let current = self.current;
+        self.issued
+            .retain(|issued| issued.start < start || issued.generation != current);
+        self.free_if_empty();
     }
 
-    /// Settle a commit for `start..end`. Commits arrive in the order the
+    /// Most files have nothing on its way, and there can be very many of them.
+    fn free_if_empty(&mut self) {
+        if self.issued.is_empty() {
+            self.issued = std::collections::VecDeque::new();
+        }
+    }
+
+    /// Settle a commit for `start..end`, by the record with the same `seen`. If
+    /// there is none, or more than one: commits arrive in the order the
     /// windows were read, so the OLDEST matching record is the one being
     /// committed; if the same range exists in two generations, the older one
     /// is taken first, which errs towards a duplicate rather than a skip.
@@ -969,12 +991,11 @@ impl Generations {
     /// one, and nothing will settle it by name. An OLDER generation's records
     /// stay: a window read before the truncation can still commit after one
     /// read since, and must find its record to be judged stale.
-    pub fn settle(&mut self, start: u64, end: u64) -> Settled {
-        let Some(at) = self
-            .issued
-            .iter()
-            .position(|issued| issued.start == start && issued.end == end)
-        else {
+    pub fn settle(&mut self, start: u64, end: u64, seen: u64) -> Settled {
+        let is_of = |issued: &Issued| issued.start == start && issued.end == end;
+        let mut records = self.issued.iter();
+        let same = records.position(|issued| is_of(issued) && issued.seen == seen);
+        let Some(at) = same.or_else(|| self.issued.iter().position(is_of)) else {
             return Settled::Unknown;
         };
         let issued = self.issued.remove(at).expect("position found above");
@@ -983,6 +1004,7 @@ impl Generations {
             before += 1;
             before > at || other.generation != issued.generation
         });
+        self.free_if_empty();
         if issued.generation == self.current {
             Settled::Current
         } else {
@@ -1433,18 +1455,18 @@ mod tests {
     #[test]
     fn a_range_from_before_a_truncation_is_stale_however_the_file_looks_now() {
         let mut generations = Generations::default();
-        generations.issue(0, 100);
+        generations.issue(0, 100, 0);
         // copytruncate: the cursor restarts on the new content.
         generations.discontinuity();
-        generations.issue(0, 40);
+        generations.issue(0, 40, 0);
         // The old range finishes uploading after the file has regrown past it.
         // It is commit_is_current by inode and length; the record says stale.
         assert!(commit_is_current(Some(7), Some(7), 5_000, 100));
-        assert_eq!(generations.settle(0, 100), Settled::Stale);
+        assert_eq!(generations.settle(0, 100, 0), Settled::Stale);
         // The new content's range is current.
-        assert_eq!(generations.settle(0, 40), Settled::Current);
+        assert_eq!(generations.settle(0, 40, 0), Settled::Current);
         // Settled once: a repeat is unknown, not current.
-        assert_eq!(generations.settle(0, 40), Settled::Unknown);
+        assert_eq!(generations.settle(0, 40, 0), Settled::Unknown);
     }
 
     /// Review of #564: a window of several reads commits only its last range.
@@ -1455,16 +1477,16 @@ mod tests {
     fn a_window_of_several_reads_retires_all_of_them() {
         let mut generations = Generations::default();
         // One window: three reads, committed by the last one's range.
-        generations.issue(0, 50);
-        generations.issue(50, 80);
-        generations.issue(80, 100);
-        assert_eq!(generations.settle(80, 100), Settled::Current);
+        generations.issue(0, 50, 0);
+        generations.issue(50, 80, 0);
+        generations.issue(80, 100, 0);
+        assert_eq!(generations.settle(80, 100, 0), Settled::Current);
         // copytruncate, and the new content's first read is byte for byte the
         // same range as the old window's first read.
         generations.discontinuity();
-        generations.issue(0, 50);
+        generations.issue(0, 50, 0);
         assert_eq!(
-            generations.settle(0, 50),
+            generations.settle(0, 50, 0),
             Settled::Current,
             "matched the old window's leftover first range"
         );
@@ -1476,39 +1498,69 @@ mod tests {
     #[test]
     fn a_newer_commit_does_not_retire_an_older_generations_record() {
         let mut generations = Generations::default();
-        generations.issue(0, 100);
+        generations.issue(0, 100, 0);
         generations.discontinuity();
-        generations.issue(0, 40);
-        assert_eq!(generations.settle(0, 40), Settled::Current);
-        assert_eq!(generations.settle(0, 100), Settled::Stale);
+        generations.issue(0, 40, 0);
+        assert_eq!(generations.settle(0, 40, 0), Settled::Current);
+        assert_eq!(generations.settle(0, 100, 0), Settled::Stale);
     }
 
     #[test]
     fn the_same_range_in_two_generations_settles_oldest_first() {
         let mut generations = Generations::default();
-        generations.issue(0, 50);
+        generations.issue(0, 50, 0);
         generations.discontinuity();
-        generations.issue(0, 50);
-        assert_eq!(generations.settle(0, 50), Settled::Stale);
-        assert_eq!(generations.settle(0, 50), Settled::Current);
+        generations.issue(0, 50, 0);
+        assert_eq!(generations.settle(0, 50, 0), Settled::Stale);
+        assert_eq!(generations.settle(0, 50, 0), Settled::Current);
+    }
+
+    /// A failed batch leaves its record when the source goes back in a file that was
+    /// written over. The next read can have the same range.
+    #[test]
+    fn two_reads_of_one_range_are_told_apart_by_what_they_saw() {
+        let mut generations = Generations::default();
+        generations.issue(0, 50, 1);
+        generations.discontinuity();
+        generations.issue(0, 50, 2);
+        generations.reissue_from(0);
+        generations.issue(0, 50, 2);
+        assert_eq!(generations.settle(0, 50, 2), Settled::Current);
+        assert_eq!(generations.settle(0, 50, 1), Settled::Stale);
+    }
+
+    /// A rewind in what the file holds now says nothing about a batch that was read
+    /// before the file was written over.
+    #[test]
+    fn a_rewind_does_not_forget_what_was_read_before_the_file_was_written_over() {
+        let mut generations = Generations::default();
+        generations.issue(20, 30, 0);
+        generations.discontinuity();
+        generations.issue(0, 10, 0);
+        generations.issue(10, 20, 0);
+        generations.reissue_from(10);
+        assert_eq!(generations.settle(20, 30, 0), Settled::Stale);
+        assert_eq!(generations.settle(10, 20, 0), Settled::Unknown);
+        assert_eq!(generations.settle(0, 10, 0), Settled::Current);
     }
 
     #[test]
     fn a_replayed_range_is_forgotten_and_the_record_is_bounded() {
         let mut generations = Generations::default();
-        generations.issue(0, 10);
-        generations.issue(10, 20);
+        generations.issue(0, 10, 0);
+        generations.issue(10, 20, 0);
         generations.reissue_from(10);
-        assert_eq!(generations.settle(10, 20), Settled::Unknown);
-        assert_eq!(generations.settle(0, 10), Settled::Current);
+        assert_eq!(generations.settle(10, 20, 0), Settled::Unknown);
+        assert_eq!(generations.settle(0, 10, 0), Settled::Current);
         for i in 0..(MAX_ISSUED as u64 + 10) {
-            generations.issue(i * 10, i * 10 + 5);
+            generations.issue(i * 10, i * 10 + 5, 0);
         }
-        assert_eq!(generations.settle(0, 5), Settled::Unknown, "evicted");
+        assert_eq!(generations.settle(0, 5, 0), Settled::Unknown, "evicted");
         assert_eq!(
             generations.settle(
                 (MAX_ISSUED as u64 + 9) * 10,
-                (MAX_ISSUED as u64 + 9) * 10 + 5
+                (MAX_ISSUED as u64 + 9) * 10 + 5,
+                0
             ),
             Settled::Current
         );
@@ -1520,29 +1572,29 @@ mod tests {
     #[test]
     fn settling_a_range_retires_those_before_it_and_keeps_those_after_it() {
         let mut generations = Generations::default();
-        generations.issue(0, 50);
-        generations.issue(50, 80);
-        generations.issue(80, 100);
-        generations.issue(100, 120);
+        generations.issue(0, 50, 0);
+        generations.issue(50, 80, 0);
+        generations.issue(80, 100, 0);
+        generations.issue(100, 120, 0);
         // The third range is committed: the window it closed is retired with
         // it, the range read after it is not.
-        assert_eq!(generations.settle(80, 100), Settled::Current);
-        assert_eq!(generations.settle(0, 50), Settled::Unknown, "retired");
+        assert_eq!(generations.settle(80, 100, 0), Settled::Current);
+        assert_eq!(generations.settle(0, 50, 0), Settled::Unknown, "retired");
         assert_eq!(
-            generations.settle(50, 80),
+            generations.settle(50, 80, 0),
             Settled::Unknown,
             "the range read just before it is retired as well"
         );
-        assert_eq!(generations.settle(100, 120), Settled::Current);
+        assert_eq!(generations.settle(100, 120, 0), Settled::Current);
 
         // The first range of a window: everything after it is kept.
         let mut generations = Generations::default();
-        generations.issue(0, 10);
-        generations.issue(10, 20);
-        generations.issue(20, 30);
-        assert_eq!(generations.settle(0, 10), Settled::Current);
-        assert_eq!(generations.settle(10, 20), Settled::Current);
-        assert_eq!(generations.settle(20, 30), Settled::Current);
+        generations.issue(0, 10, 0);
+        generations.issue(10, 20, 0);
+        generations.issue(20, 30, 0);
+        assert_eq!(generations.settle(0, 10, 0), Settled::Current);
+        assert_eq!(generations.settle(10, 20, 0), Settled::Current);
+        assert_eq!(generations.settle(20, 30, 0), Settled::Current);
     }
 
     /// Run `work` on its own thread and fail the test, instead of hanging it,
