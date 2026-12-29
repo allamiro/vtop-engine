@@ -1,0 +1,8 @@
+spool s a4 fc pA a4 fG a2 pH r4 fA fc x a12 sL fc
+spool s a4 fc pA a4 fG a2 pH r4 fA fc x a12 s fc
+spool s a4 fc pA a4 fG a2 pH r4 fA fc x a12 sL fG s fG
+spool s a4 fG a3 fA pH r2 fA fO x a12 sC pC
+spool s a4 fG a3 fA pH r2 fA fO x a12 s pC
+spool s a4 fG a3 fA pH r2 fA fO x a12 sC fG
+spool s a4 fG a3 fA pH r2 fA fO x a12 sC pC s fG
+spool s a4 fG a3 fA pH r2 fA fO x a12 sL fG
