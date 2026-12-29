@@ -1,0 +1,66 @@
+name: three versions side by side (throwaway)
+on:
+  push:
+    branches: ["scratch/side-*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: build ${{ matrix.v }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      matrix:
+        include:
+          - {v: main, sha: f7f8c5f3a8a2bd368033878f541a37d58ccc3381}
+          - {v: branch, sha: 3ecf3f9c4e1240dc1ce5ba148ea2d5f48f1b4976}
+          - {v: fixed, sha: 3a9d411146fa6eb25c5b1064446b16478c5e0813}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          cargo test --package vtop-cli --lib --no-run 2>&1 | tee /tmp/build.txt | tail -3
+          mkdir out; cp "$(grep -oE 'target/debug/[^)]*' /tmp/build.txt | head -1)" out/${{ matrix.v }}
+          strip --strip-debug out/${{ matrix.v }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bin-${{ matrix.v }}
+          path: out
+          retention-days: 2
+  run:
+    name: machine ${{ matrix.m }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        m: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 3a9d411146fa6eb25c5b1064446b16478c5e0813
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bin-*
+          path: bin
+          merge-multiple: true
+      - name: In turn, for eight minutes
+        working-directory: crates/vtop-cli
+        run: |
+          chmod +x ../../bin/*; mkdir -p /tmp/o
+          T=a_closed_batch_of_the_new_content_holds_the_old_ones_back
+          end=$(( $(date +%s) + 480 )); n=0
+          while [ "$(date +%s)" -lt "$end" ]; do n=$((n+1))
+            for v in main branch fixed; do
+              if ../../bin/$v "$T" --nocapture > "/tmp/o/$v" 2>&1 && grep -q "1 passed" "/tmp/o/$v"; then echo "$v ok"; else echo "$v FAILED"; cp "/tmp/o/$v" "/tmp/o/$v.bad"; fi >> /tmp/all
+            done; done
+          echo "RESULT machine ${{ matrix.m }} $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2): $(sort /tmp/all | uniq -c | tr '\n' ';')"
+          for v in main branch fixed; do [ -f "/tmp/o/$v.bad" ] && grep -A1 "panicked at" "/tmp/o/$v.bad" | tail -1 | cut -c1-300 | sed "s/^/RESULT   $v: /"; done; true
