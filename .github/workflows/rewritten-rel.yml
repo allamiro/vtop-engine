@@ -1,0 +1,58 @@
+name: rewritten spool, v0.12 (throwaway)
+on:
+  push:
+    branches: ["scratch/rewritten-spool-0.12"]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-rewritten-rel
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 0
+jobs:
+  whole:
+    name: the whole workspace as in CI, and PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_INCREMENTAL: 0
+    services:
+      postgres:
+        image: postgres:16@sha256:63e83b5a3dc36a917dccb76fe1bd2ac51f1ec9c1deb47ff20d4f04233bf6eae9
+        env:
+          POSTGRES_USER: vtop
+          POSTGRES_PASSWORD: vtop
+          POSTGRES_DB: vtop
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -p 5432 -U vtop -d vtop"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 3
+      - run: git checkout -q --detach HEAD~1 && git log --oneline -2
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: bash scripts/check-naming.sh
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy -p vtop-state -p vtop-cli --features vtop-cli/postgres,vtop-cli/failpoints,vtop-state/postgres,vtop-state/test-support --all-targets --locked -- -D warnings
+      - name: the store on both ledgers
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+          VTOP_TEST_POSTGRES_RUNTIME: postgres://vtop_runtime_test:vtop-runtime-test@localhost:5432/vtop
+        run: cargo test -p vtop-state --features postgres,test-support --locked --no-fail-fast
+      - name: the engine's library with PostgreSQL and failpoints
+        if: ${{ !cancelled() }}
+        env:
+          VTOP_TEST_POSTGRES: postgres://vtop:vtop@localhost:5432/vtop
+        run: cargo test -p vtop-cli --features postgres,failpoints --lib --locked --no-fail-fast
+      - name: the whole workspace
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked --no-fail-fast
