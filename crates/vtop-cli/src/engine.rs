@@ -10597,6 +10597,8 @@ mod tests {
         );
     }
 
+    mod old_seed;
+
     /// A mock store whose object puts can be held at a gate, and refused
     /// once, by a piece of the object key (a range token such as `b0-14`):
     /// several batches of one file are then in flight at once, and settle in
