@@ -30,6 +30,7 @@
 use crate::engine::{end_position, start_position};
 use std::collections::{HashMap, HashSet};
 use vtop_adapters::SpoolNow;
+use vtop_core::types::ProgressMarker;
 use vtop_state::{BatchRecord, RowsSinceCommit};
 
 /// What a start does with a `VERIFIED` batch of a spool.
@@ -65,6 +66,19 @@ pub(crate) struct SpoolStart {
     over: Option<usize>,
     /// It does not hold one of the unclear ones any more.
     is_over: bool,
+}
+
+/// The ends of the batches that say how long a spool was since its last commit. A spool
+/// only grows: one that is shorter when the engine reads it was written over since. A start
+/// that cannot open the spool sees it only so.
+///
+/// Not those before the last one that begins at byte 0: the spool can have been written
+/// over between the two.
+pub(crate) fn told_the_length(rows: &RowsSinceCommit) -> impl Iterator<Item = &ProgressMarker> {
+    let begins = |row: &BatchRecord| start_position(&row.progress_start) == 0;
+    let first = rows.newer.iter().rposition(begins).unwrap_or(0);
+    let since = rows.newer[first..].iter().chain(&rows.unclear);
+    since.map(|row| &row.progress_end)
 }
 
 impl SpoolStart {
@@ -147,7 +161,6 @@ mod tests {
     use super::Place::{Apart, GoesOn, IsOver, Waits};
     use super::SpoolNow::{Closed, Gone, Other, Same};
     use super::*;
-    use vtop_core::types::ProgressMarker;
 
     /// Rows with these ranges, in the order they were made.
     fn rows(ranges: &[(u64, u64)]) -> Vec<BatchRecord> {
@@ -169,6 +182,23 @@ mod tests {
             row
         };
         ranges.iter().enumerate().map(row).collect()
+    }
+
+    #[test]
+    fn the_rows_since_the_last_commit_tell_how_long_the_spool_was() {
+        let of = |newer: &[(u64, u64)], unclear: &[(u64, u64)]| {
+            let rows = RowsSinceCommit {
+                newer: rows(newer),
+                unclear: rows(unclear),
+            };
+            let ends = told_the_length(&rows).map(end_position);
+            ends.collect::<Vec<_>>()
+        };
+        assert_eq!(of(&[(10, 50), (50, 90)], &[(90, 95)]), [50, 90, 95]);
+        // The spool was begun again after the first two.
+        let again = [(0, 50), (50, 90), (0, 40), (40, 60)];
+        assert_eq!(of(&again, &[]), [40, 60]);
+        assert_eq!(of(&[], &[(0, 50), (50, 90)]), [50, 90]);
     }
 
     fn starts_at(row: &BatchRecord) -> i128 {
