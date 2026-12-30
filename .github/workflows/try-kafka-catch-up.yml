@@ -2,7 +2,7 @@
 name: kafka catch up try
 on:
   push:
-    branches: ["try/kafka-catch-up-2"]
+    branches: ["try/kafka-catch-up-3"]
 permissions:
   contents: read
 env:
@@ -40,14 +40,11 @@ jobs:
             cp /tmp/target/release/vtopctl "/tmp/bin/$1"
           }
           set -o pipefail
-          build main HEAD~1
-          build main-last HEAD~1 last
-          build main-both HEAD~1 both
-          build v012 09e8ab28e6039d6fd382b4f9bf99fdcc4f6c9bce
-          build v012-last 09e8ab28e6039d6fd382b4f9bf99fdcc4f6c9bce last
-          build v012-both 09e8ab28e6039d6fd382b4f9bf99fdcc4f6c9bce both
+          git fetch -q origin try/kafka-catch-up-3-code
+          build main b63fb82e0f7898b69ca253dcc135d63754c6a21c~1
+          build new b63fb82e0f7898b69ca253dcc135d63754c6a21c
           sha256sum /tmp/bin/*
-          test "$(sha256sum /tmp/bin/* | cut -d' ' -f1 | sort -u | wc -l)" = 6
+          test "$(sha256sum /tmp/bin/* | cut -d' ' -f1 | sort -u | wc -l)" = 2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: engines
@@ -63,88 +60,69 @@ jobs:
       max-parallel: 5
       matrix:
         include:
-          - name: one topic of three partitions
+          - name: small batches
             script: small.py
             cases: |
               s1-main main
-              s1-main-last main-last
-              s1-main-both main-both
-              s1-v012 v012
-              s1-v012-last v012-last
-              s1-v012-both v012-both
+              s1-new new
               s2-main main
-              s2-main-last main-last
-              s2-main-both main-both
-              s2-v012 v012
-              s2-v012-last v012-last
-              s2-v012-both v012-both
+              s2-new new
               s3-main main
-              s3-main-last main-last
-              s3-main-both main-both
-              s3-v012 v012
-              s3-v012-last v012-last
-              s3-v012-both v012-both
+              s3-new new
+              i1-main main --partitions 1 --records 120000
+              i1-new new --partitions 1 --records 120000
+              i2-main main --partitions 1 --records 120000
+              i2-new new --partitions 1 --records 120000
+              b1-main main --max-records 100000 --max-bytes 800000
+              b1-new new --max-records 100000 --max-bytes 800000
+              b2-main main --max-records 100000 --max-bytes 800000
+              b2-new new --max-records 100000 --max-bytes 800000
           - name: after two outages of the store
             script: small.py
             cases: |
               o1-main main --outages 5-25,30-50 --most 240
-              o1-main-last main-last --outages 5-25,30-50 --most 240
-              o1-main-both main-both --outages 5-25,30-50 --most 240
-              o1-v012 v012 --outages 5-25,30-50 --most 240
-              o1-v012-last v012-last --outages 5-25,30-50 --most 240
-              o1-v012-both v012-both --outages 5-25,30-50 --most 240
+              o1-new new --outages 5-25,30-50 --most 240
               o2-main main --outages 5-25,30-50 --most 240
-              o2-main-last main-last --outages 5-25,30-50 --most 240
-              o2-main-both main-both --outages 5-25,30-50 --most 240
-              o2-v012 v012 --outages 5-25,30-50 --most 240
-              o2-v012-last v012-last --outages 5-25,30-50 --most 240
-              o2-v012-both v012-both --outages 5-25,30-50 --most 240
+              o2-new new --outages 5-25,30-50 --most 240
+              o3-main main --outages 5-25,30-50 --most 240
+              o3-new new --outages 5-25,30-50 --most 240
+              o4-main main --outages 5-25,30-50 --most 240
+              o4-new new --outages 5-25,30-50 --most 240
           - name: two topics with a backlog
             script: small.py
             cases: |
               t1-main main --topics 2 --records 30000
-              t1-main-last main-last --topics 2 --records 30000
-              t1-main-both main-both --topics 2 --records 30000
-              t1-v012 v012 --topics 2 --records 30000
-              t1-v012-last v012-last --topics 2 --records 30000
-              t1-v012-both v012-both --topics 2 --records 30000
+              t1-new new --topics 2 --records 30000
               t2-main main --topics 2 --records 30000
-              t2-main-last main-last --topics 2 --records 30000
-              t2-main-both main-both --topics 2 --records 30000
-              t2-v012 v012 --topics 2 --records 30000
-              t2-v012-last v012-last --topics 2 --records 30000
-              t2-v012-both v012-both --topics 2 --records 30000
+              t2-new new --topics 2 --records 30000
               t3-main main --topics 2 --records 30000
-              t3-main-last main-last --topics 2 --records 30000
-              t3-main-both main-both --topics 2 --records 30000
-              t3-v012 v012 --topics 2 --records 30000
-              t3-v012-last v012-last --topics 2 --records 30000
-              t3-v012-both v012-both --topics 2 --records 30000
-          - name: one partition and the default limits
+              t3-new new --topics 2 --records 30000
+              u1-main main --topics 2 --max-records 10000 --idle-ms 2000 --records 150000
+              u1-new new --topics 2 --max-records 10000 --idle-ms 2000 --records 150000
+              u2-main main --topics 2 --max-records 10000 --idle-ms 2000 --records 150000
+              u2-new new --topics 2 --max-records 10000 --idle-ms 2000 --records 150000
+          - name: the default limits
             script: small.py
             cases: |
-              i-main main --partitions 1 --records 120000
-              i-main-last main-last --partitions 1 --records 120000
-              i-main-both main-both --partitions 1 --records 120000
               d1-main main --max-records 10000 --idle-ms 2000 --records 300000
-              d1-main-last main-last --max-records 10000 --idle-ms 2000 --records 300000
-              d1-main-both main-both --max-records 10000 --idle-ms 2000 --records 300000
-              d1-v012 v012 --max-records 10000 --idle-ms 2000 --records 300000
-              d1-v012-last v012-last --max-records 10000 --idle-ms 2000 --records 300000
-              d1-v012-both v012-both --max-records 10000 --idle-ms 2000 --records 300000
+              d1-new new --max-records 10000 --idle-ms 2000 --records 300000
               d2-main main --max-records 10000 --idle-ms 2000 --records 300000
-              d2-main-last main-last --max-records 10000 --idle-ms 2000 --records 300000
-              d2-main-both main-both --max-records 10000 --idle-ms 2000 --records 300000
-              d2-v012 v012 --max-records 10000 --idle-ms 2000 --records 300000
-              d2-v012-last v012-last --max-records 10000 --idle-ms 2000 --records 300000
-              d2-v012-both v012-both --max-records 10000 --idle-ms 2000 --records 300000
+              d2-new new --max-records 10000 --idle-ms 2000 --records 300000
+              d3-main main --max-records 10000 --idle-ms 2000 --records 300000
+              d3-new new --max-records 10000 --idle-ms 2000 --records 300000
+              w1-main main --partitions 24 --max-records 10000 --idle-ms 2000 --records 40000
+              w1-new new --partitions 24 --max-records 10000 --idle-ms 2000 --records 40000
+              w2-main main --partitions 24 --max-records 10000 --idle-ms 2000 --records 40000
+              w2-new new --partitions 24 --max-records 10000 --idle-ms 2000 --records 40000
           - name: memory with many partitions
             script: starve.py
             cases: |
-              m-main main --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
-              m-main-last main-last --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
-              m-v012 v012 --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
-              m-v012-last v012-last --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
+              m1-main main --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
+              m1-new new --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
+              m2-main main --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
+              m2-new new --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
+              m3-main main --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
+              m3-new new --kind one-topic --answer-mib 50 --record 10240 --keep 6000 --max-bytes 104857600 --age 60 --least 150 --most 150
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

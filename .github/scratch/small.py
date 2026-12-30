@@ -4,7 +4,7 @@ from confluent_kafka import Producer
 from confluent_kafka.admin import AdminClient, NewTopic
 a = argparse.ArgumentParser()
 a.add_argument("--name"); a.add_argument("--engine"); a.add_argument("--partitions", type=int, default=3)
-a.add_argument("--topics", type=int, default=1); a.add_argument("--records", type=int, default=60000, help="in each partition")
+a.add_argument("--max-bytes", type=int, default=32 << 20); a.add_argument("--topics", type=int, default=1); a.add_argument("--records", type=int, default=60000, help="in each partition")
 a.add_argument("--max-records", type=int, default=1000); a.add_argument("--idle-ms", type=int, default=100)
 a.add_argument("--outages", default=""); a.add_argument("--most", type=int, default=150); a.add_argument("--debug", action="store_true")
 a = a.parse_args()
@@ -29,7 +29,7 @@ open(f"{root}/config.yaml", "w").write(f"""engine:
   name: {a.name}
   state_store: 'sqlite://{root}/state.db'
   work_dir: '{root}/work'
-batching: {{max_records: {a.max_records}, idle_poll_interval_ms: {a.idle_ms}, max_bytes: {32 << 20}, max_concurrent_batches: 8, max_batch_age_seconds: 60}}
+batching: {{max_records: {a.max_records}, idle_poll_interval_ms: {a.idle_ms}, max_bytes: {a.max_bytes}, max_concurrent_batches: 8, max_batch_age_seconds: 60}}
 compression: {{type: gzip, level: 6}}
 checksum: {{algorithm: sha256}}
 sources:

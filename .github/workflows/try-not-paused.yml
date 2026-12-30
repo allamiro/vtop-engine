@@ -1,0 +1,60 @@
+name: kafka not paused try
+on:
+  push:
+    branches: ["try/kafka-catch-up-3"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+jobs:
+  proof:
+    name: tests and take-outs (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: try/kafka-catch-up-3-code
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - name: Format and clippy
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check && cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+      - name: The new tests, ten times, and all of the adapters
+        run: |
+          set -euo pipefail
+          for _ in 1 2 3 4 5 6 7 8 9 10; do cargo test -q -p vtop-adapters --lib --locked -- the_topic_that_ends_a_pass the_buffers_of_all_partitions; done
+          cargo test -p vtop-cli --lib --locked -- the_kafka_source_has_the_room max_concurrency_tuning upload_width
+          cargo test -p vtop-adapters --lib --locked
+      - name: Without each part of the rule a test fails
+        run: |
+          set -euo pipefail
+          cat > /tmp/cut.py <<'P'
+          import sys
+          path, old, new = sys.argv[1:]
+          text = open(path).read()
+          assert text.count(old) == 1, (text.count(old), old)
+          open(path, "w").write(text.replace(old, new))
+          P
+          failed=0
+          cut() { # name, package, test, file, old, new
+            python3 /tmp/cut.py "$4" "$5" "$6"
+            cargo test -p "$2" --lib --locked --no-run 2>&1 | tail -3
+            if cargo test -p "$2" --lib --locked -- "$3" > /tmp/out 2>&1; then echo "NOT CAUGHT $1"; failed=1; else echo "caught $1"; grep -m2 -E 'panicked|left:|right:' /tmp/out || true; fi
+            git checkout -q -- "$4"
+          }
+          K=crates/vtop-adapters/src/kafka_source.rs; E=crates/vtop-cli/src/engine.rs; T=the_topic_that_ends_a_pass
+          cut "always paused" vtop-adapters $T $K ' && !paused[idx] && !goes_on {' ' && !paused[idx] {'
+          cut "not only the topic that ends the pass" vtop-adapters $T $K 'let goes_on = ends' 'let goes_on = true'
+          cut "one byte" vtop-adapters $T $K '<= room_for_buffers;' '< room_for_buffers;'
+          cut "without the records' own cost" vtop-adapters the_buffers_of_all $K 'saturating_add(usage.records * 64)' 'saturating_add(0)'
+          cut "one topic counts" vtop-adapters the_buffers_of_all $K 'buffer.saturating_mul(partitions.len())' 'buffer'
+          cut "the engine gives no room" vtop-cli the_kafka_source_has_the_room $E 'configured_width(&config).saturating_mul(config.batching.max_bytes),' '0,'
+          exit $failed
