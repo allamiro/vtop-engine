@@ -1,7 +1,10 @@
 //! Three-node deterministic openraft harness over the vtop-meta adapter.
 //!
 //! Disk: each node owns a [`SimStorage`] + seeded [`Env`].
-//! Network: in-process router; partitions drop RPCs as `Unreachable`.
+//! Network: in-process router; partitions drop RPCs as `Unreachable`. What gets
+//! through goes in at the door of a running node (`RaftPeerHandler`), and the
+//! vote in each answer is judged, as `TlsRaftNetwork` does it. A message given
+//! to openraft directly would not be judged at all.
 //! Time: paused-clock tokio (`start_paused`) + `enable_tick/elect/heartbeat =
 //! false` so elections and commits advance only via explicit triggers.
 //! In-process RPCs are `tokio::spawn`'d so the current-thread runtime can
@@ -25,10 +28,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
 use vtop_log::sim::SimStorage;
+use vtop_meta::raft::network::{
+    append_from_wire, append_to_wire, install_from_wire, install_to_wire, vote_req_to_wire,
+    vote_resp_from_wire,
+};
 use vtop_meta::raft::{
     MetaRaftLogStore, MetaRaftStateMachine, MetaRaftStore, MetaRaftTypeConfig, NodeId,
+    RaftPeerHandler,
 };
 use vtop_meta::storage::hardstate::HardState;
+use vtop_meta::transport::{PeerAppendResponse, PeerRpcHandler};
 use vtop_meta::{
     CommandEnvelope, MetaKey, MetaLogConfig, MetaNodeId, MetaStorage, MetaStorageConfig, MetaValue,
     MetadataCommand, MetadataResponse, NodeState,
@@ -49,7 +58,7 @@ struct Router {
 }
 
 struct RouterInner {
-    nodes: BTreeMap<NodeId, MemRaft>,
+    nodes: BTreeMap<NodeId, Arc<RaftPeerHandler>>,
     /// Directed blocks: (from, to) means `from` cannot send to `to`.
     blocked: HashSet<(NodeId, NodeId)>,
     /// Seeded counter for deterministic delivery sequencing.
@@ -84,9 +93,10 @@ impl Router {
         }
     }
 
-    fn register(&self, id: NodeId, raft: MemRaft) {
+    fn register(&self, id: NodeId, raft: MemRaft, store: &MetaRaftStore) {
+        let door = Arc::new(RaftPeerHandler::new(id, raft, store));
         let mut guard = self.inner.lock().unwrap();
-        guard.nodes.insert(id, raft);
+        guard.nodes.insert(id, door);
     }
 
     fn unregister(&self, id: NodeId) {
@@ -121,7 +131,7 @@ impl Router {
         self.inner.lock().unwrap().muted_leaders.remove(&id);
     }
 
-    fn raft(&self, id: NodeId) -> Option<MemRaft> {
+    fn door(&self, id: NodeId) -> Option<Arc<RaftPeerHandler>> {
         self.inner.lock().unwrap().nodes.get(&id).cloned()
     }
 
@@ -216,15 +226,32 @@ impl NetworkClient {
         )))
     }
 
-    fn target_raft(&self) -> Result<MemRaft, RPCError<NodeId, EmptyNode, RaftError<NodeId>>> {
+    fn target_door(
+        &self,
+    ) -> Result<Arc<RaftPeerHandler>, RPCError<NodeId, EmptyNode, RaftError<NodeId>>> {
         let _ = self.router.note_delivery();
         if self.router.is_blocked(self.source, self.target) {
             return Err(self.unreachable());
         }
         self.router
-            .raft(self.target)
+            .door(self.target)
             .ok_or_else(|| self.unreachable())
     }
+
+    /// The vote in an answer, as the node that asked judges it.
+    fn judge_answer(&self, asked: &HardState, vote: &HardState) -> Result<(), String> {
+        let own = self
+            .router
+            .door(self.source)
+            .ok_or("the node that asked is gone")?;
+        own.judge_answer(asked, vote)
+            .map_err(|refusal| refusal.to_string())
+    }
+}
+
+/// No answer that can be used.
+fn failed(error: impl std::fmt::Display) -> Unreachable {
+    Unreachable::new(&io::Error::other(error.to_string()))
 }
 
 impl RaftNetwork<MetaRaftTypeConfig> for NetworkClient {
@@ -240,7 +267,7 @@ impl RaftNetwork<MetaRaftTypeConfig> for NetworkClient {
         mut rpc: AppendEntriesRequest<MetaRaftTypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, EmptyNode, RaftError<NodeId>>> {
-        let raft = self.target_raft()?;
+        let door = self.target_door()?;
         let target = self.target;
         let ceiling = self.router.inner.lock().unwrap().commit_ceiling;
         if ceiling.is_some() && rpc.leader_commit > ceiling {
@@ -259,16 +286,18 @@ impl RaftNetwork<MetaRaftTypeConfig> for NetworkClient {
         if self.router.undecodable_for(target, &rpc.entries).is_some() {
             return Err(self.unreachable());
         }
+        let request = append_to_wire(&rpc).map_err(failed)?;
+        let asked = request.vote;
         // Spawn so the caller (leader raft core) can yield on current_thread;
         // otherwise in-process RPC deadlocks waiting for the follower core.
-        tokio::spawn(async move { raft.append_entries(rpc).await })
+        let response = tokio::spawn(async move { door.handle_append(request).await })
             .await
-            .map_err(|e| {
-                RPCError::Unreachable(Unreachable::new(&io::Error::other(format!(
-                    "append join: {e}"
-                ))))
-            })?
-            .map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(target, e)))
+            .map_err(failed)?
+            .map_err(failed)?;
+        if let PeerAppendResponse::HigherVote(vote) = &response {
+            self.judge_answer(&asked, vote).map_err(failed)?;
+        }
+        Ok(append_from_wire(response).map_err(failed)?)
     }
 
     async fn vote(
@@ -276,16 +305,15 @@ impl RaftNetwork<MetaRaftTypeConfig> for NetworkClient {
         rpc: VoteRequest<NodeId>,
         _option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, EmptyNode, RaftError<NodeId>>> {
-        let raft = self.target_raft()?;
-        let target = self.target;
-        tokio::spawn(async move { raft.vote(rpc).await })
+        let door = self.target_door()?;
+        let request = vote_req_to_wire(&rpc).map_err(failed)?;
+        let asked = request.vote;
+        let response = tokio::spawn(async move { door.handle_vote(request).await })
             .await
-            .map_err(|e| {
-                RPCError::Unreachable(Unreachable::new(&io::Error::other(format!(
-                    "vote join: {e}"
-                ))))
-            })?
-            .map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(target, e)))
+            .map_err(failed)?
+            .map_err(failed)?;
+        self.judge_answer(&asked, &response.vote).map_err(failed)?;
+        Ok(vote_resp_from_wire(response).map_err(failed)?)
     }
 
     async fn install_snapshot(
@@ -306,21 +334,20 @@ impl RaftNetwork<MetaRaftTypeConfig> for NetworkClient {
                 ),
             ))));
         }
-        let raft = self.router.raft(self.target).ok_or_else(|| {
+        let door = self.router.door(self.target).ok_or_else(|| {
             RPCError::Unreachable(Unreachable::new(&io::Error::new(
                 io::ErrorKind::NotFound,
                 "target gone",
             )))
         })?;
-        let target = self.target;
-        tokio::spawn(async move { raft.install_snapshot(rpc).await })
+        let request = install_to_wire(&rpc).map_err(failed)?;
+        let asked = request.vote;
+        let response = tokio::spawn(async move { door.handle_install(request).await })
             .await
-            .map_err(|e| {
-                RPCError::Unreachable(Unreachable::new(&io::Error::other(format!(
-                    "snapshot join: {e}"
-                ))))
-            })?
-            .map_err(|e| RPCError::RemoteError(openraft::error::RemoteError::new(target, e)))
+            .map_err(failed)?
+            .map_err(failed)?;
+        self.judge_answer(&asked, &response.vote).map_err(failed)?;
+        Ok(install_from_wire(response).map_err(failed)?)
     }
 }
 
@@ -661,7 +688,7 @@ async fn spawn_node_on(
     let raft = Raft::new(id, config, network, log_store, state_machine)
         .await
         .map_err(|e| e.to_string())?;
-    router.register(id, raft.clone());
+    router.register(id, raft.clone(), &store);
     Ok(NodeHandle {
         raft,
         store,

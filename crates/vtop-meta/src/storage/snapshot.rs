@@ -34,6 +34,20 @@ const MAX_MEMBERSHIP_BLOCK_BYTES: usize = 64 * 1024;
 /// above 256 MiB is refused by those releases, so there is no way back to one
 /// while the state is that large.
 const MAX_SNAPSHOT_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// The most a whole snapshot file can have: the payload, the membership, and the
+/// small fields around them.
+pub(crate) const MAX_SNAPSHOT_FILE_BYTES: usize =
+    MAX_SNAPSHOT_PAYLOAD_BYTES as usize + MAX_MEMBERSHIP_BLOCK_BYTES + 1024;
+
+/// The last entry that a snapshot from another node may end at, at `clock`
+/// milliseconds since 1970. Half of all numbers are left for the entries after
+/// it, and no group gets here by itself.
+///
+/// It goes up by a million entries a second, faster than a group writes. So a
+/// group whose snapshot ended here goes on: its next one is accepted as well.
+pub(crate) fn last_snapshot_index(clock: u64) -> u64 {
+    (1_u64 << 63).saturating_add(clock.saturating_mul(1_000))
+}
 
 #[cfg(not(test))]
 fn max_payload_bytes() -> u64 {

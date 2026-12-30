@@ -4,7 +4,7 @@ use crate::raft::convert::{
     entry_to_meta, hard_state_to_vote, map_store_err, meta_to_entry, sto_err_vote, to_meta_index,
     to_raft_index, vote_to_hard_state,
 };
-use crate::raft::store::MetaRaftStore;
+use crate::raft::store::{report_newer_level_refusal, MetaRaftStore};
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
 use openraft::storage::{LogFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::{Entry, LogId, OptionalSend, StorageError, Vote};
@@ -126,9 +126,14 @@ impl RaftLogStorage<MetaRaftTypeConfig> for MetaRaftLogStore {
     }
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
-        let mut guard = self.store.lock();
         let hard = vote_to_hard_state(vote);
+        self.store
+            .votes
+            .judge_save(&hard)
+            .map_err(|refusal| sto_err_vote(format!("the vote is not saved: {refusal}")))?;
+        let mut guard = self.store.lock();
         guard.storage.save_hard_state(hard).map_err(sto_err_vote)?;
+        self.store.votes.saved(&hard);
         Ok(())
     }
 
@@ -180,7 +185,15 @@ impl RaftLogStorage<MetaRaftTypeConfig> for MetaRaftLogStore {
                 .storage
                 .ensure_raft_applied_frontier()
                 .map_err(map_store_err)?;
-            guard.storage.append(&meta_entries)
+            // An entry that this build cannot apply is refused before it is in
+            // the log (#743).
+            match guard.storage.refuse_raise_above_this_build(&meta_entries) {
+                Ok(()) => guard.storage.append(&meta_entries),
+                Err(error) => {
+                    report_newer_level_refusal("an entry from the leader", &guard.data_dir, &error);
+                    Err(error)
+                }
+            }
         };
         match result {
             Ok(()) => {
@@ -257,5 +270,34 @@ impl RaftLogStorage<MetaRaftTypeConfig> for MetaRaftLogStore {
         // still advanced above so readers honor the logical frontier, and
         // `install_snapshot` saves it.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use uuid::Uuid;
+    use vtop_log::sim::SimStorage;
+
+    /// A term that no message and no election of this node can have brought does
+    /// not get to the disk.
+    #[tokio::test]
+    async fn a_vote_is_judged_again_before_it_is_saved() {
+        let sim = SimStorage::new();
+        sim.create_dir_all(Path::new("/meta"));
+        let cluster = Uuid::from_u128(0x7e12);
+        let store = MetaRaftStore::open_in(&sim.env(0x7e12), "/meta", cluster).unwrap();
+        let mut log = MetaRaftLogStore::new(store);
+        log.save_vote(&Vote::new(1, 1)).await.unwrap();
+        let error = log.save_vote(&Vote::new(3, 1)).await.unwrap_err();
+        assert!(
+            error.to_string().contains("the vote is not saved"),
+            "{error}"
+        );
+        assert_eq!(log.read_vote().await.unwrap(), Some(Vote::new(1, 1)));
+        // The next election is.
+        log.save_vote(&Vote::new(2, 1)).await.unwrap();
+        assert_eq!(log.read_vote().await.unwrap(), Some(Vote::new(2, 1)));
     }
 }

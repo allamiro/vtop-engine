@@ -115,6 +115,20 @@ The ports the Helm chart uses for each plane:
 | 9400 | Native produce and fetch |
 | 9500 | `/metrics`, `/healthz`, `/readyz` (unauthenticated) |
 
+### After you remove a metadata node
+
+Removing a node from the group does not end its certificate. Do this as well:
+
+1. Stop the removed node, and make sure that nothing starts it again.
+2. Delete its private key, with every copy and backup of it.
+3. If somebody else may have the key, block the way from that host to the peer
+   ports, and change the CA. Add the new CA to every `ca` file, behind the old
+   one, and restart the processes one by one. Then replace the certificates, and
+   restart again. Then take the old CA out of the files, and restart once more.
+   VTOP reads no revocation list: a certificate is good until its end date, or
+   until its CA is gone from the `ca` files.
+4. Do not give its node number to another node.
+
 ### The Kafka gateway
 
 The gateway is a `kafka:` block in a data node's config. A leader, a
