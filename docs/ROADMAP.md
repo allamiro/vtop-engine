@@ -2374,13 +2374,13 @@ A patch release on `release/v0.12.x`, cut from v0.12.15 with a security fix (PR 
 **Known open in v0.12.16.** These are not fixed in this release.
 
 - **What an earlier release filed under the wrong epoch is not put right**, and nothing on the disk shows it. Hence the rebuild above.
-- **Without a lease, an acknowledged record can be lost after the leader lost its last records.** This is about a replicated range that has, or once had, its `fencing_epoch` from the configuration (no `lease` block). The leader starts again at the same epoch, but its storage lost the last records it wrote, and a follower that was away still has them. The leader writes others at the same offsets, another follower stores them, and they are acknowledged. When the leader has restarted once more and the first follower is back, that follower counts for the majority with its old records in place of the acknowledged ones. A range that had a lease from its first record on is not affected; a lease added later does not repair it. Every release up to v0.12.16 has the fault. Reproduced against the broker and its followers, not seen in a deployment.
+- **Without a lease, an acknowledged record can be lost after the leader lost its last records.** This is about a replicated range that has, or once had, its `fencing_epoch` from the configuration (no `lease` block). The leader starts again at the same epoch, but its storage lost the last records it wrote, and a follower that was away still has them. The leader writes others at the same offsets, another follower stores them, and they are acknowledged. When the leader has restarted once more and the first follower is back, that follower counts for the majority with its old records in place of the acknowledged ones. A range that had a lease from its first record on is not affected; a lease added later does not repair it. Every release up to v0.12.17 has the fault. Reproduced against the broker and its followers, not seen in a deployment.
     - **Do not start the leader again if its disk failed, was replaced or was put back from a copy, or if its log names a failed sync.** A follower can hold acknowledged records that this leader lacks. Raising `fencing_epoch` and starting the same leader does not protect them: the follower can cut them, or count for the majority with them. Stop the producers, and keep the data directory of every replica as it is. With the old leader stopped, `vtopctl node status` shows which follower holds the most. That one has to lead, with a higher `fencing_epoch` on every node, and the old leader is rebuilt from it. The steps are in [the runbook](https://github.com/allamiro/vtop-engine/blob/main/docs/operate/runbooks.md#vtoprangeshortofreplicas), under "When the leader is the one missing records". They need v0.12.16 on every node. They come from the code and were not run on a cluster. A repair needs TLS on the replica plane.
     - **If such a leader has already started again at the old epoch,** v0.12.16 does not notice, and each side can hold acknowledged records that the other lacks. Do not start a follower that was away. Stop the producers and every node of the range, and copy the data directory of every replica. v0.12.16 has no command that shows which records one side has and the other lacks, so [report it](https://github.com/allamiro/vtop-engine/issues/new?template=data_safety.yml) before you rebuild anything. Do not attach records or keys: the report is public.
     - **After a power loss alone, with a disk that kept what was synced, there is nothing to do.** A leader syncs a record before it sends it to a follower, so no follower has one that the leader lacks.
     - Fixed on `main` by [#1234](https://github.com/allamiro/vtop-engine/pull/1234), for v0.13.0. [Known limitations](https://github.com/allamiro/vtop-engine/blob/main/docs/reference/limitations.md#known-limitations) has the details.
-- **A commit whose last step the disk refuses can come back.** A data node syncs the records, puts the new end of the committed records in place and syncs the directory. If that last sync fails, the node restarts, and then loses its power, the older end can come back, and the next start cuts records that this replica had acknowledged. The range loses them only if this replica was needed for its majority. The same goes for a metadata node that restarts after a failed sync of its log. By reading and on simulated disks, not seen in a deployment. If a node's log names a failed sync, look at its disk. Fixed on `main` by PR #1253, planned for v0.12.17.
-- **Where group commit is on, a follower whose commit failed once acknowledges nothing more until it is restarted.** The range goes on with the other replicas, without the margin of this one. Fixed on `main` by PR #1241, planned for v0.12.17.
+- **A commit whose last step the disk refuses can come back.** A data node syncs the records, puts the new end of the committed records in place and syncs the directory. If that last sync fails, the node restarts, and then loses its power, the older end can come back, and the next start cuts records that this replica had acknowledged. The range loses them only if this replica was needed for its majority. The same goes for a metadata node that restarts after a failed sync of its log. By reading and on simulated disks, not seen in a deployment. If a node's log names a failed sync, look at its disk. Fixed in v0.12.17 (PR #1288).
+- **Where group commit is on, a follower whose commit failed once acknowledges nothing more until it is restarted.** The range goes on with the other replicas, without the margin of this one. Fixed in v0.12.17 (PR #1275).
 - **The list for [v0.12.15](#v01215--an-archive-disk-that-is-not-mounted-and-what-a-follower-acknowledges) is unchanged.**
 
 **Upgrading from v0.12.15.** Replace the binaries or the image, in any order; a rolling upgrade is safe. The fix for a raised epoch does nothing for a range before its leader runs v0.12.16. No config key, format, ledger schema, frame, default or feature level changes. The image's `latest` tag moves to 0.12.16. From v0.12.14 or earlier, read the notes of every release in between first: v0.12.15 asks for the archive's disk to be mounted before the first start with `backend: localfs`, v0.12.14 for a look at the log with `copytruncate` file sources, v0.12.13 for `vtopctl audit-coverage` before the upgrade with a Kafka source, v0.12.7 has a step that a PostgreSQL ledger needs before the first start, and until a range's leader runs v0.12.8 or later, repeated leader changes can lose an acknowledged record. The Helm chart is 0.7.23: nothing in it changed but the versions. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v01215-to-v01216).
@@ -2388,6 +2388,73 @@ A patch release on `release/v0.12.x`, cut from v0.12.15 with a security fix (PR 
 **Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.15.
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. There is no one-way step; v0.12.15 reads everything this release leaves behind. The faults are then back.
+
+## v0.12.17 — files and spools written over, a sync that failed, and fixes for the cluster and Kafka
+
+A patch release on `release/v0.12.x`, cut from v0.12.16. It fixes faults that lose data in the file and syslog spool sources (PRs #1357, #1361, #1384, #1386, #1388 and #1392) and in data and metadata nodes (PR #1288), and faults of the cluster and of Kafka clients and the Kafka source. Metadata nodes check what they take over from each other, and a large metadata state takes no new consumer group. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v01216-to-v01217).
+
+- **A range that an earlier release skipped is not read again.** Run `vtopctl audit-coverage`, with `delete_after_commit` before the first start, because the file can be deleted after it. It lists a range skipped after a rotation and a crash as a hole. Lines lost from a file or spool that was written over do not show there, and mostly no log line names them.
+- **A syslog spool source with a PostgreSQL ledger that a release before v0.12.7 wrote while the clock was set back** needs a step before the first start.
+- **Do not restart a leader whose range has, or once had, its `fencing_epoch` from the configuration**, if its disk failed, was replaced or was put back from a copy, or its log names a failed sync. An upgrade is a restart. See [Known limitations](reference/limitations.md#known-limitations).
+- **Retention can now remove records from a data range that nobody writes to**, once its producer epoch journal is 70% full.
+- **Leave up to 64 MiB more disk for each range of a data node.**
+- **Look at the size of the metadata snapshot** (`vtop_meta_snapshot_bytes`). Over 192 MiB a consumer group that the cluster does not know yet is refused, and over 256 MiB there is no way back to v0.12.16. v0.12.16 never shows more than 256 MiB: if its metadata nodes have stopped and the log says `snapshot payload exceeds its bound`, the state is over it. A metadata node needs a memory limit of about 16 times the snapshot, which is an estimate ([A large metadata state](operate/upgrades.md#a-large-metadata-state)).
+
+**Fixes: data that was lost.**
+
+- **A range handed back at a start is read again (PR #1357).** After a file or spool was rotated or truncated and the engine was killed, the next start could skip the first range of the new content. v0.7.0 to v0.12.16. With `delete_after_commit` the file was deleted with those lines.
+- **A file or spool that was written over in place (PRs #1361, #1384, #1386, #1388, #1392).** A start now goes by the rows that the ledger has of a spool since its last commit. A spool that is shorter than such a row says is read from its start. Where a batch of the old content and one of the new failed, the new one is now read again, for files too. An archived batch of old content no longer moves the position past lines of the new one. [Known limitations](reference/limitations.md#known-limitations) has what is still not seen.
+- **What a node reads back after a failed sync is put on the disk before it counts (PR #1288).** v0.1.0 to v0.12.16 could lose acknowledged records after a failed sync, a restart and a power loss. A metadata node also locks its directory now.
+
+**Fixes: cluster.**
+
+- **A snapshot install that did not finish no longer leaves a wrong `meta.purged` (PR #1276).** A node that has one is corrected at the start. On an earlier release, delete nothing, above all not `meta.purged`.
+- **The leader waits 10 seconds for a piece of a snapshot and 60 for the installation (PR #1278)**, in place of 200 ms.
+- **A snapshot goes out and comes in with its own membership (PR #1290).**
+- **`add-learner` refuses a new member at 512 voters and learners (PR #1277).**
+- **A follower whose group commit failed goes on without a restart (PR #1275).**
+- **The producer epoch journal shortens itself (PR #1304).**
+- **A data node with no address for the metadata leader says so (PR #1285).**
+- **A large metadata state takes no new consumer group, and a snapshot may hold 512 MiB (PR #1400).** Every consumer group stays in the metadata state for good. At 256 MiB every metadata node stopped, and stopped again at its next snapshot after a start. The leader now refuses a new group when its newest snapshot is over 192 MiB, and a new partition of a known one over 224 MiB. Nodes that stopped at 256 MiB start again with this release. A group member that joins no longer makes each metadata node read its whole state.
+- **A metadata node checks what it takes over from another one (PRs #1401 and #1403):** the leader and the term that a message names, the end of the leader's log, and the snapshot with the state in it. What does not fit is refused with a WARN and the reason. A node that is sent a snapshot which needs a newer release goes on without it, where it stopped before. The checks hold only on the nodes that run this release, so upgrade every metadata node. If you have removed one from the group, read [After you remove a metadata node](deploy/cluster-plane.md#after-you-remove-a-metadata-node).
+- **`vtopctl meta compare-voters` and `vtopctl meta raise-term` (PR #1404)** are for a group whose voters all run and that elects no leader ([the steps](operate/metadata-without-a-leader.md)).
+- **A term or an index above the range of a gauge is shown as the highest value (PR #1402)**, and no longer as a negative number.
+- **A line that cannot be written to stderr no longer panics in the broker and the log (PR #1325).**
+
+**Fixes: Kafka.**
+
+- **A lost quorum no longer refuses every other producer without idempotence (PR #1281).**
+- **A consumer that joins while its offsets cannot be read waits and reads on (PR #1329).** librdkafka before 2.0 still stops.
+- **A slow store or disk no longer ends or silences a Java consumer (PR #1338).**
+- **A group member that waits while its node gives up the range is sent to look for its coordinator (PR #1346).**
+- **A broker that hangs is not the only one asked for the leaders (PR #1363).**
+- **Partitions of which nothing is read for ten minutes are named in a WARN line (PR #1327).** They still wait.
+
+**Also:** documents (PRs #1293, #1295, #1297, #1314, #1337, #1355, #1366, #1393), tests (PRs #1299, #1343, #1398 and #1399) and CI (PRs #1291, #1309, #1322, #1336).
+
+**Evidence.** The changes that were ready first ran together on v0.12.16: [run 51909814888](https://github.com/allamiro/vtop-engine/actions/runs/51909814888) (PRs #1275 to #1278, #1285, #1288 and #1290). The last change to files and spools: [the whole workspace](https://github.com/allamiro/vtop-engine/actions/runs/52447534275) and [the tests with the real binary](https://github.com/allamiro/vtop-engine/actions/runs/52447538120). The pull requests up to #1392 that change code name their own runs. For #1400 to #1404 it is the checks of the pull request. By hand, three metadata nodes of v0.12.16 that had stopped at 256 MiB were started with the build of #1400, and three voters were upgraded one at a time under writes with the build of #1401.
+
+**Not run:** this release on AWS. The steps for containers and Kubernetes, the check of the epochs and the comparison of the audit records in [The metadata group has no leader](operate/metadata-without-a-leader.md). A disk that really fails. A real slow link or disk for the snapshot limits. The journal shortening on a cluster or under full load. The memory limits for a large metadata state are reckoned from the code. In one run on one machine the peak was 12 times the snapshot, below the 16 of the estimate.
+
+**Known open in v0.12.17.** These are not fixed in this release.
+
+- **Without a lease, an acknowledged record can be lost after the leader lost its last records** (fixed on `main` by PR #1234, for v0.13.0). What to do is in [Known limitations](reference/limitations.md#known-limitations).
+- **Two data node processes on one data directory** can cut an acknowledged record (fixed on `main` in part by PR #1365).
+- **`delete_after_commit` can delete bytes that are not archived** (fixed on `main` in part by PRs #1364 and #1320), and a file written out of order can have a part that is never read.
+- **`auto_offset_reset: latest` can skip records that are in the topic** (fixed on `main` by PRs #1228, #1233 and #1367, in part).
+- **Partitions of a busy Kafka topic can wait**, and retention can remove their records.
+- **A spool that was written over is not always told from the old one**: no batch of the new content in the ledger and no row that says it was longer; grown past its old length while it could not be opened; rows removed by pruning; on PostgreSQL, rows written by a release before v0.12.7 after the clock was set back, where v0.12.16 kept archived lines and v0.12.17 does not. Lines that an earlier release skipped are not read once a later batch is committed.
+- **Entries in an earlier file of the metadata log whose sync failed on an older release** are not written again.
+- **Nothing removes a consumer group**, used or not, so the metadata state does not shrink. Leases, segments and topics add to the same state, and none of them is refused at any size. Over 512 MiB every metadata node stops.
+- **The list for [v0.12.16](#v01216--a-security-fix-a-file-a-data-node-cannot-read-and-an-epoch-raised-in-the-configuration) is unchanged**, but for its two faults after a failed sync or commit, which are fixed (PRs #1288 and #1275).
+
+**Upgrading from v0.12.16.** Replace the binaries or the image, in any order; a rolling upgrade is safe. No config key, format, ledger schema, frame, default or feature level changes. One limit is higher: a metadata snapshot may hold 512 MiB, where it was 256 MiB. New on disk is the empty file `meta.lock` in each metadata directory, which earlier releases ignore. The image's `latest` tag moves to 0.12.17. From v0.12.15 or earlier, read the notes of every release in between first. The Helm chart is 0.7.24: no template and no value changed, its alert rules have the new `VtopMetaSnapshotLarge` and `VtopMetaGroupsRefused`, and `VtopMetaStateGrowing` has a new text. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v01216-to-v01217).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.16.
+
+**Downgrade.** Only what the compatibility matrix records for the previous release. The upgrade itself has no one-way step. **A metadata snapshot over 256 MiB is one:** v0.12.16 refuses the file and does not start. Apart from that it reads everything this release leaves behind. The faults are then back, and a file or syslog spool with a batch that is not committed needs a look first ([Upgrades](operate/upgrades.md#upgrading-from-v01216-to-v01217)). Records that retention removed do not come back.
 
 ## v0.12.0 and beyond
 

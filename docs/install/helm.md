@@ -10,8 +10,8 @@ To run the engine, use the [container image](container.md).
 | Chart field | Value |
 |---|---|
 | Chart name | `vtop` |
-| Chart version | `0.7.23` |
-| `appVersion` (the default image tag) | `0.12.16` |
+| Chart version | `0.7.24` |
+| `appVersion` (the default image tag) | `0.12.17` |
 | Kubernetes | `>=1.25.0-0` |
 | Image | `ghcr.io/allamiro/vtop-engine`, tag defaults to `appVersion` |
 
@@ -24,7 +24,7 @@ The chart is not published to a chart repository. Install it from a checkout
 of the release you are deploying:
 
 ```bash
-git clone --branch v0.12.16 https://github.com/allamiro/vtop-engine.git
+git clone --branch v0.12.17 https://github.com/allamiro/vtop-engine.git
 cd vtop-engine
 ```
 
@@ -85,8 +85,8 @@ printed by the chart's post-install notes and described in
 The default memory limit is 2 GiB for each pod. A metadata node holds its state several times
 while it builds a snapshot and is sent another one, so the limit is used up when
 `vtop_meta_snapshot_bytes` is at about 128 MiB. Then the pod ends with `OOMKilled` and restarts,
-again and again. Raise the limit before that: about 16 times the snapshot, which is an estimate
-and was not measured.
+again and again. Raise the limit before that: about 16 times the snapshot. This is an estimate
+from the code. In one run on one machine the peak was 12 times.
 
 - Separated mode: `deployment.meta.resources`.
 - Co-located mode (the default): `resources`, with the share of the data role on top.

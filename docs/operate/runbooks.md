@@ -1139,8 +1139,8 @@ voter on a release before v0.12.17.
 | 256 MiB | 4 GiB |
 | 512 MiB | 8 GiB |
 
-**This is an estimate. It was not measured.** By the code a node can hold at one moment
-two states and five copies of the file, when it checks a snapshot that it is sent while it builds its own.
+**This is an estimate from the code.** In one run on one machine the peak was 12 times the snapshot. By the
+code a node can hold at one moment two states and five copies of the file, when it checks a snapshot that it is sent while it builds its own.
 The table takes the state to need five times the memory of its file, which is not known
 either, and gives 16 times the file. A node with the data role in the same process needs
 that role's share on top.

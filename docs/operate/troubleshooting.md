@@ -60,7 +60,7 @@ its lifecycle. `vtopctl replay --batch-id <id>` runs recovery for one batch.
 
 ### Kafka partitions that wait behind a backlog
 
-With a backlog in many partitions of one topic, every release up to v0.12.16 reads some of
+With a backlog in many partitions of one topic, every release up to v0.12.17 reads some of
 them over and over and the others not at all until the backlog is gone
 ([Known limitations](../reference/limitations.md#known-limitations), *Kafka topic with many
 partitions and a backlog*). The topic's retention can remove their records before that.
