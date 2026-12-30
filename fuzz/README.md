@@ -164,8 +164,8 @@ source and gate.
 | `vtop-upload` (verify) | `base.rs`, `multipart.rs` | 0.641, 0.708, then 0.982, 1.000 | **gated** at 0.93, 0.95 |
 | `vtop-adapters` (file continuity) | `continuity.rs`, `rotated.rs`, `file_source.rs` | 0.759, 0.765, 0.741, then 0.963, 0.971, 0.975 | **gated** at 0.91, 0.92, 0.92 |
 | `vtop-adapters-follow-0` to `-2` (renamed files) | `file_source/follow.rs`, shared by three jobs | not yet | report only |
-| `vtop-adapters-spool` (syslog spools) | `syslog_spool_source.rs` | not yet | report only |
-| `vtop-adapters-kafka-0` to `-3` (Kafka, with its feature) | `kafka_source.rs`, shared by four jobs | not yet; what the source does against a broker is tested in `ci.yml`, not by these mutants | report only |
+| `vtop-adapters-spool` (syslog spools) | `syslog_spool_source.rs`, a third each night | not yet | report only |
+| `vtop-adapters-kafka-0` to `-3` (Kafka, with its feature) | `kafka_source.rs`, a sixth each night, shared by four jobs | not yet; what the source does against a broker is tested in `ci.yml`, not by these mutants | report only |
 
 A gated leg fails the nightly run when any of its files scores below its own
 threshold (`scripts/mutants-gate.py --file-min-score FILE=SCORE`), and lists
@@ -205,6 +205,14 @@ were one leg, which took 88 to 129 minutes from 26 to 28 December 2026. Then the
 crate's tests were given thousands of questions about a ledger with many
 histories. One pass of the tests took 44 and 51 seconds instead of 10 to 16 in
 the next two runs, and the leg was cancelled at the limit in both.
+
+The spool and Kafka legs test another part of their mutants each night: all 376
+of the spool in three nights, and all 1198 of the Kafka source in six. That
+holds while the file does not change: a change moves mutants to other parts, so a
+cycle can miss some and test others twice. A night that does not run leaves its
+part out until the next cycle. In one night the jobs ran into the limit and
+reported nothing. The summary of a job names the night and the shard, and its
+score is that of the shard.
 
 The original `vtop-adapters` campaign left 17 of 626 mutants alive, with
 none excluded. Examples include
