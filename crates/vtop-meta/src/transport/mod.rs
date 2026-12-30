@@ -28,6 +28,7 @@ pub mod limit;
 mod maybe_tls;
 mod no_delay;
 pub mod peer;
+mod refusal;
 pub mod tls;
 pub mod voters;
 pub mod wire;
@@ -50,6 +51,7 @@ pub use maybe_tls::{
 };
 pub use no_delay::no_delay;
 pub use peer::{local_version, PeerClient, PeerRpcHandler, PeerServer, VersionAskError};
+pub use refusal::PeerRefusal;
 pub use tls::{
     assert_peer_identity, build_client_connector, build_server_acceptor, common_name_from_cert,
     meta_node_id_from_cert, server_name, TlsMaterial,

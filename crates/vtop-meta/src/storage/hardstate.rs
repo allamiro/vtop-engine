@@ -28,6 +28,11 @@ const HARD_STATE_VERSION: u16 = 1;
 const HARD_STATE_BYTES: usize = 8 + 2 + 8 + 1 + 8 + 1 + 8 + 32;
 const CHECKSUM_LEN: usize = 32;
 
+/// The last term at which a node that has never voted joins a group. The terms
+/// above it are left for the elections that follow. A node that comes among them
+/// goes on, and warns at its start.
+pub const LAST_TERM: u64 = u64::MAX - (1 << 32);
+
 /// The raft-durable part of a node's identity for one term.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardState {
@@ -49,6 +54,15 @@ pub struct HardStateFile {
 impl HardStateFile {
     /// Open (or default) the hard state. A missing file is a fresh node; a
     /// present-but-invalid file is corruption and never silently defaulted.
+    ///
+    /// The highest term there is is refused here, before a node starts with it.
+    /// A lower term must not be put in its place, since that would forget a
+    /// vote.
+    ///
+    /// A committed vote that names no node is read as a term without a vote. It
+    /// names nobody, so no vote is forgotten: had the node voted for another one
+    /// in this term, [`Self::save`] would not have replaced that vote by it. The
+    /// term stays, so the node does not vote in an earlier one.
     pub fn open_in(env: &Env, path: impl AsRef<Path>) -> MetaStoreResult<Self> {
         let path = path.as_ref().to_path_buf();
         let exists = env
@@ -68,7 +82,16 @@ impl HardStateFile {
             .storage
             .read(&path)
             .map_err(|source| io_error(&path, source))?;
-        let (state, generation) = decode(&path, &bytes)?;
+        let (mut state, generation) = decode(&path, &bytes)?;
+        if state.voted_for.is_none() {
+            state.vote_committed = false;
+        }
+        if state.term == u64::MAX {
+            return Err(MetaStoreError::NoTermLeft {
+                path,
+                term: state.term,
+            });
+        }
         Ok(Self {
             env: env.clone(),
             path,
@@ -101,6 +124,12 @@ impl HardStateFile {
             return Err(MetaStoreError::InvalidConfig(format!(
                 "hard state term regressed from {} to {}",
                 self.state.term, next.term
+            )));
+        }
+        if next.vote_committed && next.voted_for.is_none() {
+            return Err(MetaStoreError::InvalidConfig(format!(
+                "the committed vote in term {} names no node",
+                next.term
             )));
         }
         if next.term == self.state.term {
@@ -280,6 +309,78 @@ mod tests {
         let reopened = HardStateFile::open_in(&env, path).unwrap();
         assert_eq!(reopened.state(), &voted);
         assert_eq!(reopened.generation(), 1);
+    }
+
+    fn at(term: u64) -> HardState {
+        HardState {
+            term,
+            voted_for: Some(MetaNodeId(7)),
+            vote_committed: false,
+        }
+    }
+
+    /// The node says so when it opens the file, every time, and leaves the file
+    /// alone.
+    #[test]
+    fn the_highest_term_there_is_is_refused_at_the_open() {
+        let (_sim, env) = sim_env();
+        let path = Path::new("/meta/meta.hardstate");
+        let bytes = encode(&at(u64::MAX), 3);
+        write_atomic(&env, path, &bytes).unwrap();
+        for _ in 0..2 {
+            let error = HardStateFile::open_in(&env, path)
+                .err()
+                .expect("must be refused");
+            assert!(
+                matches!(&error, MetaStoreError::NoTermLeft { term: u64::MAX, .. }),
+                "{error}"
+            );
+            let text = error.to_string();
+            for needed in [
+                "/meta/meta.hardstate",
+                "add-learner",
+                "change-membership",
+                "Do not delete",
+            ] {
+                assert!(text.contains(needed), "{needed:?} is not in: {text}");
+            }
+        }
+        assert_eq!(env.storage.read(path).unwrap(), bytes);
+
+        // One below it the node starts, and its election is saved.
+        write_atomic(&env, path, &encode(&at(u64::MAX - 1), 3)).unwrap();
+        let mut last = HardStateFile::open_in(&env, path).unwrap();
+        last.save(at(u64::MAX)).unwrap();
+    }
+
+    /// A vote for a leader that names no node is not written. One that is in the
+    /// file counts as a term without a vote, and the file goes on from there.
+    #[test]
+    fn a_committed_vote_names_a_node() {
+        let (_sim, env) = sim_env();
+        let path = Path::new("/meta/meta.hardstate");
+        let unnamed = HardState {
+            term: 6,
+            voted_for: None,
+            vote_committed: true,
+        };
+        let mut file = HardStateFile::open_in(&env, path).unwrap();
+        file.save(at(5)).unwrap();
+        assert!(file.save(unnamed).is_err());
+        assert_eq!(HardStateFile::open_in(&env, path).unwrap().state(), &at(5));
+
+        let bytes = encode(&unnamed, 3);
+        write_atomic(&env, path, &bytes).unwrap();
+        let mut file = HardStateFile::open_in(&env, path).unwrap();
+        let no_vote = HardState {
+            vote_committed: false,
+            ..unnamed
+        };
+        assert_eq!(file.state(), &no_vote);
+        assert_eq!(env.storage.read(path).unwrap(), bytes);
+        assert!(file.save(at(5)).is_err(), "the term is not forgotten");
+        file.save(at(6)).unwrap();
+        assert!(file.save(no_vote).is_err(), "and it votes once in it");
     }
 
     #[test]

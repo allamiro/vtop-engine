@@ -181,6 +181,10 @@ pub enum TransportError {
     Unauthorized(String),
     #[error("{0}")]
     Protocol(String),
+    /// A peer's message that is not handed to the raft library. Its own variant
+    /// so the listener can say which node sent it.
+    #[error("message refused: {0}")]
+    PeerRefused(#[from] super::refusal::PeerRefusal),
     /// The node refused the request before proposing anything (#706): a
     /// precondition the operator must fix first. Its own variant so the
     /// edge audit record says "refused" rather than "outcome unknown".

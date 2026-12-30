@@ -20,7 +20,10 @@ use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 use vtop_log::env::Env;
 
+use super::snapshot_receiver::SnapshotReceiver;
 use super::type_config::NodeId;
+use super::vote_guard::VoteGuard;
+use crate::storage::hardstate::LAST_TERM;
 
 /// Interior state behind the adapter.
 pub(crate) struct MetaRaftInner {
@@ -53,6 +56,10 @@ pub struct MetaRaftStore {
     /// Size of the newest snapshot, 0 before the first. Beside the lock, for
     /// readers that must not wait while a snapshot is encoded or installed.
     newest_snapshot: Arc<AtomicU64>,
+    /// What the votes of other nodes are measured against.
+    pub(crate) votes: Arc<VoteGuard>,
+    /// The snapshots that other nodes send now.
+    pub(crate) snapshots: Arc<Mutex<SnapshotReceiver>>,
 }
 
 /// A [`MetaRaftStore`] that does not keep it alive.
@@ -61,6 +68,8 @@ pub(crate) struct WeakMetaRaftStore {
     delivery: std::sync::Weak<Mutex<super::audit_delivery::DeliveryState>>,
     progress: std::sync::Weak<super::audit_delivery::AuditProgress>,
     newest_snapshot: std::sync::Weak<AtomicU64>,
+    votes: std::sync::Weak<VoteGuard>,
+    snapshots: std::sync::Weak<Mutex<SnapshotReceiver>>,
 }
 
 impl WeakMetaRaftStore {
@@ -70,6 +79,8 @@ impl WeakMetaRaftStore {
             delivery: self.delivery.upgrade()?,
             progress: self.progress.upgrade()?,
             newest_snapshot: self.newest_snapshot.upgrade()?,
+            votes: self.votes.upgrade()?,
+            snapshots: self.snapshots.upgrade()?,
         })
     }
 }
@@ -121,10 +132,25 @@ impl MetaRaftStore {
         let (delivery, progress) = super::audit_delivery::new_delivery(delivered);
         let last_membership = recover_membership(&storage)?;
         let last_purged = recover_last_purged(&storage);
+        let vote = *storage.hard_state();
+        if vote.term > LAST_TERM {
+            crate::stderr_line!(
+                "WARN metadata node: the vote saved in {} has term {}, and the highest one there \
+                 is is {}. The node goes on, but each election takes one more. Look at the term \
+                 of every voter with `vtopctl meta status`, and ask for help while the group still \
+                 has a leader. Delete nothing",
+                data_dir.display(),
+                vote.term,
+                u64::MAX
+            );
+        }
+        let votes = Arc::new(VoteGuard::new(vote, Arc::clone(&env.clock)));
         Ok(Self {
             delivery,
             progress,
             newest_snapshot: Arc::new(AtomicU64::new(newest_snapshot_bytes(&storage))),
+            votes,
+            snapshots: Arc::new(Mutex::new(SnapshotReceiver::new())),
             inner: Arc::new(Mutex::new(MetaRaftInner {
                 env: env.clone(),
                 data_dir,
@@ -172,6 +198,8 @@ impl MetaRaftStore {
             delivery: Arc::downgrade(&self.delivery),
             progress: Arc::downgrade(&self.progress),
             newest_snapshot: Arc::downgrade(&self.newest_snapshot),
+            votes: Arc::downgrade(&self.votes),
+            snapshots: Arc::downgrade(&self.snapshots),
         }
     }
 

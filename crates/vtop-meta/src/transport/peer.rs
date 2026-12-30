@@ -5,7 +5,10 @@
 //! connection per RPC in this slice (no connection pool yet).
 
 use super::limit::{ConnectionLimit, DEFAULT_MAX_PEER_CONNECTIONS};
-use super::maybe_tls::{judge_dialect, tls_handshake_hint, DialectVerdict, MaybeTls};
+use super::maybe_tls::{
+    judge_dialect, tls_handshake_hint, warn_rate_limited, DialectVerdict, MaybeTls,
+};
+use super::refusal::PeerRefusal;
 use super::tls::{assert_peer_identity, server_name, TlsMaterial};
 use super::wire::{
     read_frame, write_frame, PeerAppendRequest, PeerAppendResponse, PeerInstallRequest,
@@ -353,7 +356,17 @@ async fn serve_connection(
             Err(TransportError::Closed) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let response = dispatch_peer_rpc(handler.as_ref(), peer_id, local_id, frame).await?;
+        let response = match dispatch_peer_rpc(handler.as_ref(), peer_id, local_id, frame).await {
+            Ok(response) => response,
+            Err(error) => {
+                if let TransportError::PeerRefused(refusal) = &error {
+                    let (key, message) =
+                        refused_message_warning(local_id, peer_id, peer_addr, refusal);
+                    warn_rate_limited(&key, &message);
+                }
+                return Err(error);
+            }
+        };
         // A client that does not take its answer holds its slot too.
         let written = write_frame(&mut stream, &response);
         let Ok(written) = tokio::time::timeout(limit.idle_limit(), written).await else {
@@ -362,6 +375,48 @@ async fn serve_connection(
         };
         written?;
     }
+}
+
+/// The warning for a request that this node refused, and the key its rate is
+/// limited by.
+///
+/// The sender is named by its certificate. A plaintext plane has none, and any
+/// peer can claim any node id there, so the address is all that is known: the
+/// key is then one for the whole plane, or a peer could fill the table of keys
+/// with made-up ids.
+///
+/// A leader sends the last part of a refused snapshot a few times more, and each
+/// of them is refused as well. These have a key of their own, so that they do not
+/// take the place of the first reason. So has a snapshot that comes too early.
+fn refused_message_warning(
+    local_id: MetaNodeId,
+    peer_id: Option<MetaNodeId>,
+    peer_addr: SocketAddr,
+    refusal: &PeerRefusal,
+) -> (String, String) {
+    let (mut key, sender) = match peer_id {
+        Some(id) => (
+            format!("peer-request-refused:{id}"),
+            format!("the node with the certificate of node {id}, at {peer_addr}"),
+        ),
+        None => (
+            "peer-request-refused".to_owned(),
+            format!("an unverified node at {peer_addr} (the peer plane is plaintext)"),
+        ),
+    };
+    if matches!(
+        refusal,
+        PeerRefusal::SnapshotPart(_) | PeerRefusal::SnapshotLater
+    ) {
+        key.push_str(":part");
+    }
+    (
+        key,
+        format!(
+            "metadata node {local_id}: a request from {sender} is refused, and nothing of it is \
+             saved: {refusal}"
+        ),
+    )
 }
 
 /// The authenticated peer id, or `None` when the connection carries no TLS.
@@ -400,12 +455,22 @@ fn peer_id_from_server_stream(stream: &MaybeTls<TcpStream>) -> TransportResult<O
 /// id; nothing here can tell. That is the cost recorded on #294 and accepted
 /// deliberately (option 2), bounded by loopback unless the operator typed
 /// `plaintext_on_any_interface`.
-fn assert_sender_identity(peer_id: Option<MetaNodeId>, vote: &HardState) -> TransportResult<()> {
+fn assert_sender_identity(
+    peer_id: Option<MetaNodeId>,
+    local_id: MetaNodeId,
+    vote: &HardState,
+) -> TransportResult<()> {
     let Some(peer_id) = peer_id else {
         // UNVERIFIED SENDER. No certificate, so no CN, so nothing binds this
         // request's claimed sender to the connection it arrived on.
         return Ok(());
     };
+    // A node does not send to itself.
+    if peer_id == local_id {
+        return Err(TransportError::Identity(format!(
+            "the certificate of the sender is one for node {local_id}, and that is this node"
+        )));
+    }
     match vote.voted_for {
         Some(claimed) if claimed == peer_id => Ok(()),
         Some(claimed) => Err(TransportError::Identity(format!(
@@ -454,7 +519,7 @@ async fn dispatch_peer_rpc(
         }
         KIND_VOTE_REQ => {
             let request = PeerVoteRequest::decode(&frame.payload)?;
-            assert_sender_identity(peer_id, &request.vote)?;
+            assert_sender_identity(peer_id, local_id, &request.vote)?;
             let response = handler.handle_vote(request).await?;
             Ok(VtpmFrame {
                 kind: KIND_VOTE_RESP,
@@ -463,7 +528,7 @@ async fn dispatch_peer_rpc(
         }
         KIND_APPEND_REQ => {
             let request = PeerAppendRequest::decode(&frame.payload)?;
-            assert_sender_identity(peer_id, &request.vote)?;
+            assert_sender_identity(peer_id, local_id, &request.vote)?;
             let response = handler.handle_append(request).await?;
             Ok(VtpmFrame {
                 kind: KIND_APPEND_RESP,
@@ -472,7 +537,7 @@ async fn dispatch_peer_rpc(
         }
         KIND_INSTALL_REQ => {
             let request = PeerInstallRequest::decode(&frame.payload)?;
-            assert_sender_identity(peer_id, &request.vote)?;
+            assert_sender_identity(peer_id, local_id, &request.vote)?;
             let response = handler.handle_install(request).await?;
             Ok(VtpmFrame {
                 kind: KIND_INSTALL_RESP,
@@ -1345,6 +1410,181 @@ mod tests {
         let (_, conn) = stream.get_ref();
         let err = assert_peer_identity(conn.peer_certificates(), MetaNodeId(9)).unwrap_err();
         assert!(matches!(err, TransportError::Identity(_)));
+        server_task.abort();
+    }
+
+    /// A refused message is reported with the certificate's node id under TLS.
+    /// Without TLS there is only an address, and one key for the whole plane.
+    #[test]
+    fn a_refused_message_is_reported_with_its_sender() {
+        let refusal = PeerRefusal::AboveLimit {
+            term: 1 << 40,
+            limit: 3,
+        };
+        let from: SocketAddr = "192.0.2.7:41000".parse().unwrap();
+        let (key, text) =
+            refused_message_warning(MetaNodeId(1), Some(MetaNodeId(3)), from, &refusal);
+        assert_eq!(key, "peer-request-refused:3");
+        for needed in [
+            "metadata node 1",
+            "certificate of node 3",
+            "192.0.2.7:41000",
+            "1099511627776",
+        ] {
+            assert!(text.contains(needed), "{needed:?} is not in: {text}");
+        }
+
+        let (key, text) = refused_message_warning(MetaNodeId(1), None, from, &refusal);
+        assert_eq!(key, "peer-request-refused");
+        assert!(
+            text.contains("unverified") && text.contains("192.0.2.7:41000"),
+            "{text}"
+        );
+        assert!(!text.contains("certificate"), "{text}");
+
+        // The parts sent again after a refused snapshot do not hide its reason.
+        let part = PeerRefusal::SnapshotPart("no first part".to_owned());
+        for (peer_id, expected) in [
+            (Some(MetaNodeId(3)), "peer-request-refused:3:part"),
+            (None, "peer-request-refused:part"),
+        ] {
+            let (key, text) = refused_message_warning(MetaNodeId(1), peer_id, from, &part);
+            assert_eq!(key, expected);
+            assert!(text.contains("no first part"), "{text}");
+        }
+    }
+
+    /// Refuses every request, as a node does with one that cannot be right.
+    struct RefusingHandler;
+
+    impl RefusingHandler {
+        fn refused<T>(vote: HardState) -> TransportResult<T> {
+            let term = vote.term;
+            Err(TransportError::PeerRefused(PeerRefusal::AboveLimit {
+                term,
+                limit: 3,
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl PeerRpcHandler for RefusingHandler {
+        async fn handle_vote(&self, request: PeerVoteRequest) -> TransportResult<PeerVoteResponse> {
+            Self::refused(request.vote)
+        }
+
+        async fn handle_append(
+            &self,
+            request: PeerAppendRequest,
+        ) -> TransportResult<PeerAppendResponse> {
+            Self::refused(request.vote)
+        }
+
+        async fn handle_install(
+            &self,
+            request: PeerInstallRequest,
+        ) -> TransportResult<PeerInstallResponse> {
+            Self::refused(request.vote)
+        }
+    }
+
+    /// The sender gets no answer to a refused request, so the warning of the node
+    /// that refused it is all there is to see. It is written once in ten seconds
+    /// for each sender. So a second one right after it shows that there was a
+    /// first. Node 7603 is in no other test.
+    #[tokio::test]
+    async fn a_refused_request_is_warned_about() {
+        let (server_leaf, server_key) = mint_leaf("1");
+        let (client_leaf, client_key) = mint_leaf("7603");
+        let mut server_roots = RootCertStore::empty();
+        server_roots.add(client_leaf.clone()).unwrap();
+        let server_material = TlsMaterial {
+            certificate_chain: vec![server_leaf.clone()],
+            private_key: server_key.into(),
+            trust_roots: server_roots,
+        };
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(server_leaf).unwrap();
+        let client_material = TlsMaterial {
+            certificate_chain: vec![client_leaf],
+            private_key: client_key.into(),
+            trust_roots: client_roots,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = build_server_acceptor(server_material).unwrap();
+        let limit = ConnectionLimit::meta_peer(1);
+        let serve = async {
+            let (tcp, from) = listener.accept().await.unwrap();
+            let handler = Arc::new(RefusingHandler);
+            let own = MetaNodeId(1);
+            serve_connection(Some(acceptor), tcp, handler, own, &limit, from).await
+        };
+        let client = PeerClient::new(client_material, "localhost", MetaNodeId(1)).unwrap();
+        let request = PeerVoteRequest {
+            vote: HardState {
+                term: 9,
+                voted_for: Some(MetaNodeId(7_603)),
+                vote_committed: false,
+            },
+            last_log_id: None,
+        };
+        let (served, answer) = tokio::join!(serve, client.vote(addr, &request));
+        let unwarned = warn_rate_limited(
+            "peer-request-refused:7603",
+            "a test asks whether there was a warning",
+        );
+        assert!(
+            matches!(&served, Err(TransportError::PeerRefused(_))),
+            "{served:?}"
+        );
+        assert!(answer.is_err(), "{answer:?}");
+        assert!(!unwarned, "nothing says that the request was refused");
+    }
+
+    /// A certificate for the number of the node that is asked, and a vote that
+    /// fits it: a node does not send to itself.
+    #[tokio::test]
+    async fn mtls_refuses_a_sender_with_the_number_of_the_receiver() {
+        let (server_leaf, server_key) = mint_leaf("1");
+        let (client_leaf, client_key) = mint_leaf("1");
+        let mut server_roots = RootCertStore::empty();
+        server_roots.add(client_leaf.clone()).unwrap();
+        let server_material = TlsMaterial {
+            certificate_chain: vec![server_leaf.clone()],
+            private_key: server_key.into(),
+            trust_roots: server_roots,
+        };
+        let mut client_roots = RootCertStore::empty();
+        client_roots.add(server_leaf).unwrap();
+        let client_material = TlsMaterial {
+            certificate_chain: vec![client_leaf],
+            private_key: client_key.into(),
+            trust_roots: client_roots,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server =
+            PeerServer::new(server_material, MetaNodeId(1), Arc::new(EchoHandler)).unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+        let client = PeerClient::new(client_material, "localhost", MetaNodeId(1)).unwrap();
+        let request = PeerVoteRequest {
+            vote: HardState {
+                term: 3,
+                voted_for: Some(MetaNodeId(1)),
+                vote_committed: false,
+            },
+            last_log_id: None,
+        };
+        let refused = client.vote(addr, &request).await;
+        assert!(refused.is_err(), "{refused:?}");
+        // The connection is good: a question that names no vote is answered.
+        let version = PeerVersionRequest {
+            from: MetaNodeId(1),
+        };
+        assert!(client.version(addr, &version).await.is_ok());
         server_task.abort();
     }
 

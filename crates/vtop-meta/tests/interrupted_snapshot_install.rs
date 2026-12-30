@@ -10,6 +10,9 @@
 //! log, does it vote by that, and do the next entries or the next snapshot of
 //! the leader bring it to the leader's state? One more test holds an install and
 //! asks the node for votes and entries meanwhile.
+//!
+//! What another node sends goes in at the door that a running node has for it
+//! ([`RaftPeerHandler`]). There the vote is judged before openraft gets it.
 
 #![allow(clippy::result_large_err)] // openraft RPCError is large by value
 
@@ -38,8 +41,13 @@ use vtop_log::sim::{FaultPlan, SimDiskState, SimStorage, TraceKind};
 use vtop_meta::audit::{AuditRecord, Auditor};
 use vtop_meta::raft::{
     MetaRaftLogStore, MetaRaftStateMachine, MetaRaftStore, MetaRaftTypeConfig, NodeId,
+    RaftPeerHandler,
 };
 use vtop_meta::storage::hardstate::HardState;
+use vtop_meta::transport::{
+    PeerAppendRequest, PeerAppendResponse, PeerInstallRequest, PeerRpcHandler, PeerVoteRequest,
+    WireLogId,
+};
 use vtop_meta::{
     CommandEnvelope, MetaLogConfig, MetaLogEntry, MetaLogPayload, MetaMembership, MetaNodeId,
     MetaStorage, MetaStorageConfig, MetadataCommand,
@@ -125,6 +133,39 @@ fn sent(index: u64) -> Entry<MetaRaftTypeConfig> {
         } else {
             EntryPayload::Normal(command(index))
         },
+    }
+}
+
+/// The log id as another node sends it.
+fn wire_id(index: u64) -> Option<WireLogId> {
+    (index > 0).then_some(WireLogId { term: TERM, index })
+}
+
+fn vote_of(term: u64, node: u64, committed: bool) -> HardState {
+    HardState {
+        term,
+        voted_for: Some(MetaNodeId(node)),
+        vote_committed: committed,
+    }
+}
+
+/// The whole snapshot in one part, from the leader with `vote`.
+fn whole(
+    vote: HardState,
+    (meta, bytes): &(SnapshotMeta<NodeId, EmptyNode>, Vec<u8>),
+) -> PeerInstallRequest {
+    let MetaLogPayload::Membership(last_membership) = stored(1).payload else {
+        unreachable!("the first entry is the membership");
+    };
+    PeerInstallRequest {
+        vote,
+        last_log_id: wire_id(file_index(meta.last_log_id)),
+        membership_log_id: wire_id(1),
+        last_membership,
+        snapshot_id: meta.snapshot_id.clone(),
+        offset: 0,
+        data: bytes.clone(),
+        done: true,
     }
 }
 
@@ -263,11 +304,7 @@ async fn receive(store: &MetaRaftStore, leader: &Leader, purge_first: bool) -> b
 
 /// What this node saves when it is elected.
 fn elected() -> HardState {
-    HardState {
-        term: TERM + 1,
-        voted_for: Some(MetaNodeId(NODE)),
-        vote_committed: true,
-    }
+    vote_of(TERM + 1, NODE, true)
 }
 
 /// Nobody answers this node. It counts the votes the node asks for.
@@ -437,43 +474,46 @@ async fn restarts_and_catches_up(
 
     // A candidate gets this vote if its log ends where this one does, and not
     // if it ends sooner.
+    let door = RaftPeerHandler::new(NODE, raft.clone(), &store);
     if last > 1 {
-        let shorter = VoteRequest::new(Vote::new(TERM + 1, 3), log_id(last - 1));
-        let answer = raft.vote(shorter).await.unwrap();
+        let shorter = PeerVoteRequest {
+            vote: vote_of(TERM + 1, 3, false),
+            last_log_id: wire_id(last - 1),
+        };
+        let answer = door.handle_vote(shorter).await.unwrap();
         assert!(!answer.vote_granted, "{context}: {answer:?}");
     }
-    let equal = VoteRequest::new(Vote::new(TERM + 2, 2), log_id(last));
-    let answer = raft.vote(equal).await.unwrap();
+    let equal = PeerVoteRequest {
+        vote: vote_of(TERM + 2, 2, false),
+        last_log_id: wire_id(last),
+    };
+    let answer = door.handle_vote(equal).await.unwrap();
     assert!(answer.vote_granted, "{context}: {answer:?}");
 
-    let vote = Vote::new_committed(TERM + 2, 2);
+    let vote = vote_of(TERM + 2, 2, true);
     let mut have = last;
     if let Next::Snapshot = next {
-        let (meta, bytes) = &leader.next_snapshot;
-        let snapshot = Snapshot {
-            meta: meta.clone(),
-            snapshot: Box::new(Cursor::new(bytes.clone())),
-        };
-        raft.install_full_snapshot(vote, snapshot)
+        door.handle_install(whole(vote, &leader.next_snapshot))
             .await
             .unwrap_or_else(|error| panic!("{context}: the next snapshot: {error}"));
         have = have.max(COVERED_NEXT);
     }
-    let answer = raft
-        .append_entries(AppendEntriesRequest {
+    let answer = door
+        .handle_append(PeerAppendRequest {
             vote,
-            prev_log_id: log_id(have),
-            entries: (have + 1..=END).map(sent).collect(),
-            leader_commit: log_id(END),
+            prev_log_id: wire_id(have),
+            entries: (have + 1..=END).map(stored).collect(),
+            leader_commit: wire_id(END),
         })
         .await
         .unwrap_or_else(|error| panic!("{context}: the next entries: {error}"));
-    assert_eq!(answer, AppendEntriesResponse::Success, "{context}");
+    assert_eq!(answer, PeerAppendResponse::Success, "{context}");
     wait_for(&raft, context, "the entries are applied", |metrics| {
         file_index(metrics.last_applied) == END
     })
     .await;
     raft.shutdown().await.unwrap();
+    drop(door);
     drop(raft);
     drop(store);
 
@@ -742,15 +782,11 @@ async fn until_an_install_is_done_the_node_saves_no_vote_and_answers_nobody() {
     };
     let network = Nobody::default();
     let raft = start_with(&store, machine, network.clone(), context).await;
-    let (meta, bytes) = &leader.snapshot;
-    let snapshot = Snapshot {
-        meta: meta.clone(),
-        snapshot: Box::new(Cursor::new(bytes.clone())),
-    };
-    let from_leader = Vote::new_committed(TERM, 2);
+    let door = Arc::new(RaftPeerHandler::new(NODE, raft.clone(), &store));
     let install = tokio::spawn({
-        let raft = raft.clone();
-        async move { raft.install_full_snapshot(from_leader, snapshot).await }
+        let door = door.clone();
+        let request = whole(vote_of(TERM, 2, true), &leader.snapshot);
+        async move { door.handle_install(request).await }
     });
     wait_for(&raft, context, "the install has begun", |metrics| {
         metrics.last_log_index == Some(COVERED - 1)
@@ -765,21 +801,24 @@ async fn until_an_install_is_done_the_node_saves_no_vote_and_answers_nobody() {
     assert_eq!(in_memory().await.unwrap(), Vote::new(TERM + 1, NODE));
     // Another node asks for its vote, is elected and sends an entry.
     let candidate = tokio::spawn({
-        let raft = raft.clone();
-        let request = VoteRequest::new(Vote::new(TERM + 2, 3), log_id(COVERED));
-        async move { raft.vote(request).await }
+        let door = door.clone();
+        let request = PeerVoteRequest {
+            vote: vote_of(TERM + 2, 3, false),
+            last_log_id: wire_id(COVERED),
+        };
+        async move { door.handle_vote(request).await }
     });
     settle().await;
     assert_eq!(in_memory().await.unwrap(), Vote::new(TERM + 2, 3));
     let entry = tokio::spawn({
-        let raft = raft.clone();
-        let request = AppendEntriesRequest {
-            vote: Vote::new_committed(TERM + 2, 3),
-            prev_log_id: log_id(COVERED),
-            entries: vec![sent(COVERED + 1)],
-            leader_commit: log_id(COVERED),
+        let door = door.clone();
+        let request = PeerAppendRequest {
+            vote: vote_of(TERM + 2, 3, true),
+            prev_log_id: wire_id(COVERED),
+            entries: vec![stored(COVERED + 1)],
+            leader_commit: wire_id(COVERED),
         };
-        async move { raft.append_entries(request).await }
+        async move { door.handle_append(request).await }
     });
     settle().await;
     // It came to all three of them.
@@ -787,12 +826,7 @@ async fn until_an_install_is_done_the_node_saves_no_vote_and_answers_nobody() {
     assert_eq!(in_memory().await.unwrap(), new_leader);
 
     let saved = || store.with_storage(|storage| *storage.hard_state());
-    let state = |term, node| HardState {
-        term,
-        voted_for: Some(MetaNodeId(node)),
-        vote_committed: true,
-    };
-    assert_eq!(saved(), state(TERM, 2), "a vote was saved");
+    assert_eq!(saved(), vote_of(TERM, 2, true), "a vote was saved");
     assert_eq!(
         network.asked.load(Ordering::SeqCst),
         0,
@@ -809,8 +843,8 @@ async fn until_an_install_is_done_the_node_saves_no_vote_and_answers_nobody() {
     install.await.unwrap().unwrap();
     assert!(candidate.await.unwrap().unwrap().vote_granted);
     let answer = entry.await.unwrap().unwrap();
-    assert_eq!(answer, AppendEntriesResponse::Success);
-    assert_eq!(saved(), state(TERM + 2, 3));
+    assert_eq!(answer, PeerAppendResponse::Success);
+    assert_eq!(saved(), vote_of(TERM + 2, 3, true));
     let held = store.with_storage(|storage| (storage.last_applied(), storage.log().last_index()));
     assert_eq!(held, (COVERED, Some(COVERED + 1)));
     raft.shutdown().await.unwrap();
