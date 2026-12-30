@@ -8196,16 +8196,67 @@ mod tests {
         assert!(src.stand_in.client.is_none(), "{lines:#?}");
     }
 
-    /// The client asks the broker it used last who the leaders are, and that one
-    /// hangs. It is the first of the bootstrap servers too, and leads one
-    /// partition. The leaders of the others are asked in the same pass, and a
-    /// second question of that pass does not wait for the first client again.
+    /// From now on no broker tells the source's client who the leaders are, and
+    /// broker 2 tells every other client. Which of the two brokers a client asks
+    /// is up to the client library, so neither answers this one.
+    ///
+    /// - Broker 1 answers nothing for a minute.
+    /// - Broker 2 answers the requests of one connection in turn. This client
+    ///   reads `held` there, which has no more records, and gives such a read
+    ///   50 s. Until then nothing that it asks after that is answered.
+    ///
+    /// The client has a connection of its own to the group's coordinator, and
+    /// that one is free. It is a new client, because only these settings make it
+    /// wait like that.
+    fn hang_for_the_sources_client(cluster: &Mock, src: &mut KafkaSource) {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        let limit = Duration::from_secs(10);
+        cluster.create_topic("held", 1, 1).unwrap();
+        cluster.partition_leader("held", 0, Some(2)).unwrap();
+        let mut config = build_client_config(&src.cfg).unwrap();
+        let producer: BaseProducer = config.create().unwrap();
+        let record = BaseRecord::<(), str>::to("held").payload("x");
+        producer.send(record).unwrap();
+        producer.flush(limit).unwrap();
+
+        config.set("fetch.wait.max.ms", "50000");
+        // The question below stays open, and that must not close the connection.
+        config.set("socket.max.fails", "0");
+        let own: BaseConsumer = config.create().unwrap();
+        let mut asked = TopicPartitionList::new();
+        asked.add_partition_offset("t", 0, Offset::End).unwrap();
+        let group = own.committed_offsets(asked.clone(), limit);
+        group.expect("the coordinator is known");
+        let led_by_1 = list_offsets_within(&own, &[tp("t", 2)], Offset::End, limit);
+        assert_eq!(led_by_1.len(), 1, "the client is connected to broker 1");
+
+        let mut held = TopicPartitionList::new();
+        let from = Offset::Beginning;
+        held.add_partition_offset("held", 0, from).unwrap();
+        own.assign(&held).unwrap();
+        let record = own.poll(limit).expect("the record of `held`");
+        record.unwrap();
+        // The next read is sent at once. Broker 2 leads partition 0 of `t`.
+        let waits = (0..10).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            let end = own.offsets_for_times(asked.clone(), Duration::from_secs(1));
+            let none = RDKafkaErrorCode::OperationTimedOut;
+            matches!(end, Err(KafkaError::MetadataFetch(why)) if why == none)
+        });
+        assert!(waits, "broker 2 answers a client whose read waits there");
+        let hangs = Duration::from_secs(60);
+        cluster.broker_round_trip_time(1, hangs).unwrap();
+        src.consumer = Some(own);
+    }
+
+    /// The source's client gets no answer to who the leaders are. The broker that
+    /// hangs is the first of the bootstrap servers too, and leads one partition.
+    /// The leaders of the others are asked in the same pass, and a second
+    /// question of that pass does not wait for the first client again.
     #[test]
     fn a_broker_that_hangs_does_not_keep_the_leaders_unknown() {
         let (cluster, mut src, keys) = connected_to(&[2, 2, 1]);
-        cluster
-            .broker_round_trip_time(1, Duration::from_secs(60))
-            .unwrap();
+        hang_for_the_sources_client(&cluster, &mut src);
 
         let (mut ends, lines) = logged(|| src.ask_leaders(&keys, Offset::End));
         let (key, end) = ends.pop().unwrap();
@@ -8230,9 +8281,7 @@ mod tests {
         let rows = (0..3).map(|p| answer("t", p, "vtop-engine", None, 3, Some(3)));
         let own = src.resume_points(rows);
         src.place_by_ledger(own, &HashMap::new());
-        cluster
-            .broker_round_trip_time(1, Duration::from_secs(60))
-            .unwrap();
+        hang_for_the_sources_client(&cluster, &mut src);
 
         let listed = HashMap::from([("t".to_owned(), vec![0, 1, 2])]);
         *src.discovered.lock().unwrap() = Some(listed);
