@@ -302,7 +302,8 @@ pub fn exported(meta: &Metadata<'_>) -> bool {
 
 /// The tracing layer that hands the exported spans to `provider`. The
 /// binaries and the tests build it here, so the tests exercise the filter
-/// and the attribute choices the binaries ship.
+/// and the attribute choices the binaries ship. Stop the provider explicitly:
+/// dropping it does not.
 pub fn layer<S>(provider: &SdkTracerProvider) -> impl Layer<S> + Send + Sync
 where
     S: Subscriber + for<'a> LookupSpan<'a> + Send + Sync,
@@ -316,6 +317,16 @@ fn counted_layer<S>(provider: &SdkTracerProvider, open: &OpenSpans) -> impl Laye
 where
     S: Subscriber + for<'a> LookupSpan<'a> + Send + Sync,
 {
+    // One handle that is never dropped, so that dropping the subscriber never
+    // shuts the provider down: the SDK does that with the last handle, and
+    // both it and the queue log as they stop. `tracing` drops a subscriber
+    // while it holds the lock of its registry when another thread gives up its
+    // own handle during a registration, and the first use of a log line takes
+    // that lock again: the thread waits for itself, and every thread that
+    // reaches a new callsite waits behind it. Tests install and drop
+    // subscribers in parallel and hung there; a binary installs one for the
+    // life of the process and stops the provider in `shutdown`.
+    std::mem::forget(provider.clone());
     tracing_opentelemetry::layer()
         .with_tracer(provider.tracer("vtop"))
         // Source location, thread and target attributes describe the build,
@@ -784,6 +795,92 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(*recorder.0.lock().unwrap(), ["batch"]);
     }
+
+    /// Lets a test act while `tracing` registers another subscriber: once
+    /// armed, the next question for its level says so and waits. `tracing`
+    /// asks it with the registry locked and a handle on the subscriber held.
+    struct AskedDuringRegistration {
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        asked: std::sync::mpsc::Sender<()>,
+        go_on: Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    impl<S: Subscriber> Layer<S> for AskedDuringRegistration {
+        fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.asked.send(()).unwrap();
+                self.go_on.lock().unwrap().recv().unwrap();
+            }
+            Some(tracing::level_filters::LevelFilter::TRACE)
+        }
+    }
+
+    /// This thread gives up its subscriber and its provider while another
+    /// thread registers one, so the registration drops the last handle.
+    fn drop_a_subscriber_during_a_registration() {
+        let (provider, _recorder) = recording_provider();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (asked, was_asked) = std::sync::mpsc::channel();
+        let (go_on, told) = std::sync::mpsc::channel();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry()
+                .with(layer(&provider))
+                .with(AskedDuringRegistration {
+                    armed: armed.clone(),
+                    asked,
+                    go_on: Mutex::new(told),
+                }),
+        );
+        armed.store(true, Ordering::SeqCst);
+        let registration = std::thread::spawn(|| {
+            drop(tracing::Dispatch::new(
+                tracing::subscriber::NoSubscriber::new(),
+            ));
+        });
+        was_asked.recv().unwrap();
+        drop(guard);
+        drop(provider);
+        go_on.send(()).unwrap();
+        registration.join().unwrap();
+    }
+
+    /// A subscriber whose last handle drops inside `tracing`'s own registration
+    /// must not log there: the thread would wait for a lock it holds, and every
+    /// other test of the process behind it. Run in a process of its own, which
+    /// can be ended if it hangs, and where no log line has been used yet.
+    #[test]
+    fn a_subscriber_dropped_during_a_registration_does_not_hang() {
+        const CHILD: &str = "VTOP_TEST_DROP_DURING_REGISTRATION";
+        if std::env::var_os(CHILD).is_some() {
+            return drop_a_subscriber_during_a_registration();
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "otel::tests::a_subscriber_dropped_during_a_registration_does_not_hang",
+            ])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the child did not finish in 60 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("1 passed"),
+            "the test did not run: {stdout}"
+        );
+    }
+
     /// Review of #830: the "root span closed" line is written while the span
     /// still counts as open, so a flush that begins the moment the count
     /// reaches zero logs its start after it, never before.
