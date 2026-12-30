@@ -1,7 +1,7 @@
 name: kafka not paused try
 on:
   push:
-    branches: ["try/kafka-catch-up-3"]
+    branches: ["try/kafka-not-paused"]
 permissions:
   contents: read
 env:
@@ -26,13 +26,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
       - name: Format and clippy
         if: runner.os == 'Linux'
-        run: cargo fmt --all --check && cargo clippy -p vtop-adapters -p vtop-cli --all-targets --locked -- -D warnings
+        run: cargo fmt --all --check && cargo clippy -p vtop-adapters -p vtop-cli --features vtop-adapters/kafka --all-targets --locked -- -D warnings
       - name: The new tests, ten times, and all of the adapters
         run: |
           set -euo pipefail
-          for _ in 1 2 3 4 5 6 7 8 9 10; do cargo test -q -p vtop-adapters --lib --locked -- the_topic_that_ends_a_pass the_buffers_of_all_partitions; done
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            cargo test -p vtop-adapters --features kafka --lib --locked -- the_topic_that_ends_a_pass the_buffers_of_all_partitions | tee /tmp/new | tail -4
+            grep -q '^test result: ok. 2 passed' /tmp/new
+          done
           cargo test -p vtop-cli --lib --locked -- the_kafka_source_has_the_room max_concurrency_tuning upload_width
-          cargo test -p vtop-adapters --lib --locked
+          cargo test -p vtop-adapters --features kafka --lib --locked
       - name: Without each part of the rule a test fails
         run: |
           set -euo pipefail
@@ -45,9 +48,10 @@ jobs:
           P
           failed=0
           cut() { # name, package, test, file, old, new
+            features=(); if [ "$2" = vtop-adapters ]; then features=(--features kafka); fi
             python3 /tmp/cut.py "$4" "$5" "$6"
-            cargo test -p "$2" --lib --locked --no-run 2>&1 | tail -3
-            if cargo test -p "$2" --lib --locked -- "$3" > /tmp/out 2>&1; then echo "NOT CAUGHT $1"; failed=1; else echo "caught $1"; grep -m2 -E 'panicked|left:|right:' /tmp/out || true; fi
+            cargo test -p "$2" ${features[@]+"${features[@]}"} --lib --locked --no-run 2>&1 | tail -3
+            if cargo test -p "$2" ${features[@]+"${features[@]}"} --lib --locked -- "$3" > /tmp/out 2>&1; then echo "NOT CAUGHT $1"; failed=1; elif ! grep -q "^test result: FAILED. 0 passed; 1 failed" /tmp/out; then echo "NO TEST FAILED $1"; tail -20 /tmp/out; failed=1; else echo "caught $1"; grep -m2 -E 'panicked|left:|right:' /tmp/out || true; fi
             git checkout -q -- "$4"
           }
           K=crates/vtop-adapters/src/kafka_source.rs; E=crates/vtop-cli/src/engine.rs; T=the_topic_that_ends_a_pass
