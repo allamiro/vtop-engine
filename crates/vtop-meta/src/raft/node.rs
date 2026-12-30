@@ -69,7 +69,7 @@ pub async fn start_meta_node(
     timers: MetaNodeTimers,
 ) -> Result<MetaNode, String> {
     let data_dir = data_dir.as_ref();
-    let directory_lock = super::directory_lock::take(data_dir).await?;
+    let directory_lock = super::directory_lock::take_and_mark(data_dir).await?;
     let store = MetaRaftStore::open(env, data_dir, cluster_id, MetaStorageConfig::default())
         .map_err(|error| format!("open meta store: {error}"))?;
     store.lock()._directory_lock = directory_lock;

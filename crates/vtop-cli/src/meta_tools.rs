@@ -2,7 +2,9 @@
 //!
 //! Unlike `segment` tools these take `--config`: a small YAML describing the
 //! admin mTLS endpoint. Secrets stay on disk as PEM paths; the YAML itself
-//! never embeds key material.
+//! never embeds key material. `raise-term` and `compare-voters` are the
+//! exceptions: they work on the directory of a stopped node, and on what was read
+//! from it.
 
 use clap::{Args, Subcommand};
 use serde::Deserialize;
@@ -10,6 +12,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use vtop_meta::command::{CommandEnvelope, NodeState, MAX_NODE_ADDR_BYTES};
+use vtop_meta::raft::raise_term::{
+    check_stopped_node, raise_saved_term, read_stopped_node, End, RaiseTermError, Raised,
+    SavedState, StoppedNode, TermRaise,
+};
+use vtop_meta::storage::hardstate::HardState;
 use vtop_meta::transport::{
     AdminAddLearnerRequest, AdminChangeMembershipRequest, AdminClusterChange, AdminInitRequest,
     MAX_AUDIT_TAIL_PER_READ,
@@ -60,6 +67,65 @@ pub enum MetaCommand {
         /// Keep removed voters as learners instead of dropping them.
         #[arg(long, default_value_t = false)]
         retain_removed_as_learners: bool,
+    },
+    /// Show what the directory of a STOPPED metadata node has saved, and raise
+    /// its saved term. For a group that has no leader although every voter runs.
+    ///
+    /// Without --term it only reads. With `--json` that is the file of this voter
+    /// for `vtopctl meta compare-voters`. Stop every voter, and write the file of
+    /// each of them first. With --state-id it says whether the directory is still
+    /// as it was compared, and ends with an error if it is not. Run that on every
+    /// voter that compare-voters leaves out, before the first raise.
+    ///
+    /// With --term it raises the saved term to that number and leaves everything
+    /// else. Raise every voter that compare-voters names as one to use, and no
+    /// other. It prints the command for each of them, with the term and the state
+    /// id. A term cannot be lowered again.
+    ///
+    /// NEVER ON A RESTORED OR OLDER COPY OF A DIRECTORY. It lacks entries the
+    /// node acknowledged since, and no command can see that. Nor while a node
+    /// runs on it: the command takes the lock of the directory, and a node that
+    /// warned that it cannot lock, or one before v0.12.17, does not hold it. Read
+    /// docs/operate/metadata-without-a-leader.md before running it.
+    RaiseTerm {
+        /// The metadata directory of the stopped node (`data_dir` in its config).
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// The cluster id in the node's config.
+        #[arg(long)]
+        cluster_id: Uuid,
+        /// The node id in the node's config.
+        #[arg(long)]
+        node_id: u64,
+        /// How many of the newest entries to print. `--json` has all of them.
+        #[arg(long, default_value_t = 10)]
+        entries: usize,
+        /// The term to raise the saved one to.
+        #[arg(long, requires = "state_id")]
+        term: Option<u64>,
+        /// What compare-voters gave for this node. If the directory has something
+        /// else by now, the check fails, and a raise is refused.
+        #[arg(long)]
+        state_id: Option<String>,
+        /// Write it. Without this the command checks everything, says what it
+        /// would do, and ends with an error.
+        #[arg(long, requires = "term")]
+        confirm: bool,
+        /// The new term may be above the clock, in milliseconds since 1970. Only
+        /// for a group that has a voter with a term up there.
+        #[arg(long, requires = "term")]
+        above_the_clock: bool,
+    },
+    /// Say which voters of a STOPPED group can go on, by the file of each voter
+    /// that `vtopctl --json meta raise-term` wrote, or that the group cannot be
+    /// repaired by raising the terms. It reads only these files.
+    ///
+    /// It needs one file of every voter, all written while the whole group was
+    /// stopped. It ends with an error whenever it is not sure.
+    CompareVoters {
+        /// One file for each voter.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
     },
     /// Create a topic and its root range.
     CreateTopic {
@@ -1185,6 +1251,30 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
             }
             Ok(())
         }
+        MetaCommand::RaiseTerm {
+            data_dir,
+            cluster_id,
+            node_id,
+            entries,
+            term,
+            state_id,
+            confirm,
+            above_the_clock,
+        } => {
+            let node = StoppedNode {
+                data_dir: &data_dir,
+                cluster_id,
+                node_id,
+            };
+            let raise = term.map(|term| TermRaise {
+                term,
+                state_id: state_id.as_deref().unwrap_or_default(),
+                confirmed: confirm,
+                above_the_clock,
+            });
+            raise_term(node, state_id.as_deref(), raise, entries, json).await
+        }
+        MetaCommand::CompareVoters { files } => crate::compare_voters::run(&files, json),
         MetaCommand::CreateTopic {
             common,
             name,
@@ -2410,15 +2500,188 @@ fn join_ids(ids: &[u64]) -> String {
     ids.iter().map(u64::to_string).collect::<Vec<_>>().join(",")
 }
 
+/// `vtopctl meta raise-term`: read the directory of a stopped node, with a
+/// `state_id` check that it is the one compared, and with a `raise` write the
+/// higher term.
+async fn raise_term(
+    node: StoppedNode<'_>,
+    state_id: Option<&str>,
+    raise: Option<TermRaise<'_>>,
+    entries: usize,
+    json: bool,
+) -> Result<(), String> {
+    let env = vtop_log::env::Env::real();
+    let Some(raise) = raise else {
+        if let Some(state_id) = state_id {
+            let state = check_stopped_node(&env, node, state_id)
+                .await
+                .map_err(|error| error.to_string())?;
+            return print_checked(&state, json);
+        }
+        let state = read_stopped_node(&env, node)
+            .await
+            .map_err(|error| error.to_string())?;
+        return print_saved_state(&state, entries, json);
+    };
+    let raised = raise_saved_term(&env, node, raise).await;
+    // Also of a run that had nothing to do: the one before it can have ended
+    // before it wrote its record.
+    crate::audit::record_best_effort(&raise_record(node, raise, &raised));
+    let (state, raised) = raised.map_err(|error| error.to_string())?;
+    print_raise(&state, raise.term, raised, json)?;
+    if raised == Raised::NotConfirmed {
+        return Err(format!(
+            "nothing was changed. To raise the saved term from {} to {}, run this again with \
+             --confirm",
+            state.vote.term, raise.term
+        ));
+    }
+    Ok(())
+}
+
+fn raise_record(
+    node: StoppedNode<'_>,
+    raise: TermRaise<'_>,
+    raised: &Result<(SavedState, Raised), RaiseTermError>,
+) -> vtop_observe::audit::AuditEvent {
+    use vtop_observe::audit::{Action, Actor, AuditEvent, Outcome, Stage, Target};
+    let data_dir = node.data_dir.display().to_string();
+    let outcome = match raised {
+        Ok((_, Raised::Done | Raised::NothingToDo)) => Outcome::Success,
+        Ok((_, Raised::NotConfirmed)) | Err(RaiseTermError::Refused(_)) => Outcome::Refused,
+        Err(RaiseTermError::NotSaved(_)) => Outcome::Failure,
+    };
+    let event = AuditEvent::new(
+        Action::MetaRaiseTerm,
+        Stage::Local,
+        Actor::local(),
+        Target::new("data_dir", Some(data_dir.clone())),
+        outcome,
+    )
+    .param("data_dir", data_dir)
+    .param("cluster_id", node.cluster_id)
+    .param("node_id", node.node_id)
+    .param("term", raise.term)
+    .param("state_id", raise.state_id)
+    .param("above_the_clock", raise.above_the_clock);
+    match raised {
+        Ok((state, Raised::NotConfirmed)) => event
+            .before("vote", vote_json(&state.vote))
+            .reason("refused: --confirm was not given"),
+        Ok((state, _)) => event
+            .before("vote", vote_json(&state.vote))
+            .after("vote", vote_json(&HardState::unvoted(raise.term))),
+        Err(error) => event.reason(error),
+    }
+}
+
+/// What came of a raise. The report is not the file of a voter: that has to be
+/// written again.
+fn print_raise(state: &SavedState, term: u64, raised: Raised, json: bool) -> Result<(), String> {
+    let now = HardState::unvoted(term);
+    if json {
+        let report = serde_json::json!({
+            "node_id": state.node_id,
+            "cluster_id": state.cluster_id,
+            "data_dir": state.data_dir,
+            "vote_before": vote_json(&state.vote),
+            "raised_to": (raised != Raised::NotConfirmed).then_some(term),
+            "changed": raised == Raised::Done,
+        });
+        let text = crate::report::pretty(&report).map_err(|error| error.to_string())?;
+        println!("{text}");
+        return Ok(());
+    }
+    println!("node {} of cluster {}", state.node_id, state.cluster_id);
+    println!("saved vote:   {}", vote_text(&state.vote));
+    match raised {
+        Raised::NotConfirmed => {}
+        Raised::Done => println!("saved now:    {}", vote_text(&now)),
+        Raised::NothingToDo => {
+            println!("nothing to do: the saved term is {term} already, without a vote");
+        }
+    }
+    Ok(())
+}
+
+/// The report is not the file of a voter.
+fn print_checked(state: &SavedState, json: bool) -> Result<(), String> {
+    if json {
+        let report = serde_json::json!({
+            "node_id": state.node_id,
+            "cluster_id": state.cluster_id,
+            "data_dir": state.data_dir,
+            "state_id": state.id(),
+            "as_compared": true,
+        });
+        let text = crate::report::pretty(&report).map_err(|error| error.to_string())?;
+        println!("{text}");
+        return Ok(());
+    }
+    println!("node {} of cluster {}", state.node_id, state.cluster_id);
+    println!(
+        "the directory is as it was when the voters were compared. This was only a check: nothing \
+         was raised"
+    );
+    Ok(())
+}
+
+fn print_saved_state(state: &SavedState, entries: usize, json: bool) -> Result<(), String> {
+    if json {
+        let file = crate::compare_voters::SavedStateFile::from(state);
+        let text = crate::report::pretty(&file).map_err(|error| error.to_string())?;
+        println!("{text}");
+        return Ok(());
+    }
+    let position = |end: Option<End>| match end {
+        Some(End { term, index }) => format!("term {term}, index {index}"),
+        None => "none".to_owned(),
+    };
+    println!("node {} of cluster {}", state.node_id, state.cluster_id);
+    println!("saved vote:   {}", vote_text(&state.vote));
+    println!("last entry:   {}", position(state.last_entry()));
+    println!("applied:      {}", position(Some(state.applied)));
+    println!("snapshot end: {}", position(state.snapshot_end));
+    println!("highest term in log and snapshot: {}", state.highest_term);
+    println!("voters: {:?}  learners: {:?}", state.voters, state.learners);
+    let newest = &state.entries[state.entries.len().saturating_sub(entries)..];
+    println!(
+        "newest {} of {} log entries:",
+        newest.len(),
+        state.entries.len()
+    );
+    for entry in newest {
+        println!(
+            "  term {}  index {}  {}",
+            entry.term, entry.index, entry.digest
+        );
+    }
+    Ok(())
+}
+
+fn vote_text(vote: &HardState) -> String {
+    match vote.voted_for {
+        None => format!("term {}, no vote", vote.term),
+        Some(MetaNodeId(id)) if vote.vote_committed => {
+            format!("term {}, node {id} is the leader", vote.term)
+        }
+        Some(MetaNodeId(id)) => format!("term {}, voted for node {id}", vote.term),
+    }
+}
+
+fn vote_json(vote: &HardState) -> serde_json::Value {
+    serde_json::json!({
+        "term": vote.term,
+        "voted_for": vote.voted_for.map(|MetaNodeId(id)| id),
+        "vote_committed": vote.vote_committed,
+    })
+}
+
 fn status_json(status: &AdminStatusResponse) -> serde_json::Value {
     serde_json::json!({
         "node_id": status.node_id.0,
         "current_term": status.current_term,
-        "vote": {
-            "term": status.vote.term,
-            "voted_for": status.vote.voted_for.map(|MetaNodeId(id)| id),
-            "vote_committed": status.vote.vote_committed,
-        },
+        "vote": vote_json(&status.vote),
         "current_leader": status.current_leader.map(|MetaNodeId(id)| id),
         "server_state": status.server_state,
         "last_applied": status.last_applied.map(|WireLogId { term, index }| {

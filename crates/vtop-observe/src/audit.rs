@@ -82,6 +82,10 @@ pub enum Action {
     /// Any other audited cluster-scoped command; `params.command` names it.
     #[serde(rename = "cluster.propose")]
     ClusterPropose,
+    /// `vtopctl meta raise-term`: raises the saved term of a stopped metadata
+    /// node.
+    #[serde(rename = "meta.raise_term")]
+    MetaRaiseTerm,
     /// `vtopctl node repair`, and the serving leader's side of a transfer.
     #[serde(rename = "node.repair")]
     NodeRepair,
@@ -111,7 +115,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, for label sets and tests.
-    pub const ALL: [Action; 15] = [
+    pub const ALL: [Action; 16] = [
         Action::LedgerReplay,
         Action::LedgerPrune,
         Action::LedgerMigrate,
@@ -121,6 +125,7 @@ impl Action {
         Action::ClusterEnableFeatures,
         Action::ClusterCreateTopic,
         Action::ClusterPropose,
+        Action::MetaRaiseTerm,
         Action::NodeRepair,
         Action::NodeReconfigureRange,
         Action::PromotionAttest,
@@ -140,6 +145,7 @@ impl Action {
             Action::ClusterEnableFeatures => "cluster.enable_features",
             Action::ClusterCreateTopic => "cluster.create_topic",
             Action::ClusterPropose => "cluster.propose",
+            Action::MetaRaiseTerm => "meta.raise_term",
             Action::NodeRepair => "node.repair",
             Action::NodeReconfigureRange => "node.reconfigure_range",
             Action::PromotionAttest => "promotion.attest",
@@ -222,6 +228,15 @@ impl Action {
                 "requested_by",
                 "requested_from",
                 "vouched_by",
+            ],
+            // The state id names the comparison that the raise belongs to.
+            Action::MetaRaiseTerm => &[
+                "data_dir",
+                "cluster_id",
+                "node_id",
+                "term",
+                "state_id",
+                "above_the_clock",
             ],
             Action::NodeRepair => &[
                 "from",
@@ -1897,6 +1912,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The state id names the comparison a raise belongs to. It is as long as a
+    /// real one here, and has to be in the record as it is: neither off the list
+    /// nor taken for a secret.
+    #[test]
+    fn a_raise_is_recorded_with_its_state_id() {
+        assert!(Action::MetaRaiseTerm.params().contains(&"state_id"));
+        let state_id = "9f86d081884c7d65-9a2feaa0c55ad015a3bf4f1b";
+        let event = AuditEvent::new(
+            Action::MetaRaiseTerm,
+            Stage::Local,
+            Actor::local(),
+            Target::new("data_dir", None),
+            Outcome::Success,
+        )
+        .param("state_id", state_id);
+        assert_eq!(event.params["state_id"], state_id);
     }
 
     #[cfg(debug_assertions)]

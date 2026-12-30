@@ -356,6 +356,11 @@ impl MetaSnapshots {
         self.published.last().cloned()
     }
 
+    /// Every snapshot in the directory, the newest one last.
+    pub(crate) fn published(&self) -> &[SnapshotMeta] {
+        &self.published
+    }
+
     pub fn published_count(&self) -> usize {
         self.published.len()
     }

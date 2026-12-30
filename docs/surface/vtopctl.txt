@@ -97,6 +97,8 @@ vtopctl meta commit-tier-evidence --segment-uuid value=<SEGMENT_UUID> required
 vtopctl meta commit-tier-evidence --topic-uuid value=<TOPIC_UUID> required
 vtopctl meta commit-tier-evidence --verified-term value=<VERIFIED_TERM> required
 vtopctl meta commit-tier-evidence --verifier-node-uuid value=<VERIFIER_NODE_UUID> required
+vtopctl meta compare-voters
+vtopctl meta compare-voters <FILES> multiple required position=1
 vtopctl meta confirm-replica-retired
 vtopctl meta confirm-replica-retired --config value=<CONFIG> required
 vtopctl meta confirm-replica-retired --expected-segment-generation value=<EXPECTED_SEGMENT_GENERATION> required
@@ -184,6 +186,15 @@ vtopctl meta propose-rebalance --request-id value=<REQUEST_ID>
 vtopctl meta propose-rebalance --segment-uuid value=<SEGMENT_UUID> required
 vtopctl meta propose-rebalance --to-node-uuid value=<TO_NODE_UUID> required
 vtopctl meta propose-rebalance --topic-uuid value=<TOPIC_UUID> required
+vtopctl meta raise-term
+vtopctl meta raise-term --above-the-clock flag
+vtopctl meta raise-term --cluster-id value=<CLUSTER_ID> required
+vtopctl meta raise-term --confirm flag
+vtopctl meta raise-term --data-dir value=<DATA_DIR> required
+vtopctl meta raise-term --entries value=<ENTRIES> default=10
+vtopctl meta raise-term --node-id value=<NODE_ID> required
+vtopctl meta raise-term --state-id value=<STATE_ID>
+vtopctl meta raise-term --term value=<TERM>
 vtopctl meta range-lease
 vtopctl meta range-lease --config value=<CONFIG> required
 vtopctl meta range-lease --range-uuid value=<RANGE_UUID> required

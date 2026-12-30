@@ -8,6 +8,7 @@ mod archive_place;
 pub mod audit;
 mod bucket_versioning;
 pub mod commands;
+mod compare_voters;
 #[cfg(test)]
 mod config_corpus;
 pub mod coverage;

@@ -210,6 +210,7 @@ nav:
       - Backup and recovery: operate/backup-and-recovery.md
       - Disaster recovery: operate/disaster-recovery.md
       - A replica's disk was lost: operate/lost-replica-disk.md
+      - The metadata group has no leader: operate/metadata-without-a-leader.md
       - Verified migration of a file estate: operate/verified-migration.md
       - Science archive: operate/science-archive.md
       - S3 compatibility matrix: operate/s3-compatibility-matrix.md

@@ -576,6 +576,9 @@ another voter: is there a leader, and how many voters answer?
   goes on. Compare `term` of every voter in `vtopctl meta status`, and ask for
   help while the group still has a leader. Do not delete or restore a metadata
   directory.
+- **Every voter runs, and none becomes the leader for minutes, or two say that
+  they lead.** See
+  [The metadata group has no leader](metadata-without-a-leader.md).
 - **A voter warns that a request or an answer of another node is refused.** The
   line contains `metadata node`, names the node it came from, and gives the
   reason. The reason is only in the log of the node that refuses: the other one
@@ -590,7 +593,7 @@ another voter: is there a leader, and how many voters answer?
     too long.
   - *The clocks agree, and one voter refuses all the others.* It was away while
     their terms rose, or its directory is an older copy. Replace it as for a
-    failed disk, above.
+    failed disk, above. Do not raise its term.
   - *The snapshot in it is not used, a part of a snapshot does not follow, or
     another snapshot is being checked.* Compare the node that is named with the
     leader in `vtopctl meta status`. If it is another node, and it does not stop
