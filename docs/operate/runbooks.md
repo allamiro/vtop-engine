@@ -1323,7 +1323,7 @@ engine, so a restart begins it again.
 
 | What you see | Usual cause |
 |---|---|
-| Many partitions of one topic, while others of it are archived | a backlog in more partitions than a read pass gets to |
+| Many partitions of one topic, while others of it are archived | a backlog in more partitions than there is room for ([what to do](troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog)) |
 | Most partitions, and `vtop_commits_total` rises slowly or not at all | the object store takes less than arrives |
 | One partition, and the others are read to their ends | its leader, or a record that cannot be archived: look for lines that name the partition |
 | Lines that say `re-assigned after stall` for it | the engine has tried to start it again |

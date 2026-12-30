@@ -144,6 +144,14 @@ them over and over and the others not at all until the backlog is gone
 ([Known limitations](../reference/limitations.md#known-limitations), *Kafka topic with many
 partitions and a backlog*). The topic's retention can remove their records before that.
 
+From v0.13.0 on that is so only for a topic with more partitions than there is room for. The
+engine reckons with a full batch for each partition: what the topic gave in the last pass, plus
+64 bytes for each record. All of them together have to fit into
+`batching.max_concurrent_batches` times `batching.max_bytes`. With the defaults there is room for
+77 partitions with records of 1 KiB, for about 500 with records of 100 bytes, and for 8 with
+records of 10 KiB (calculated). It also stays slow if `max_bytes` ends the passes and not
+`max_records`, because the records are large.
+
 **How to see it.** v0.12.17 and v0.13.0 name such partitions after ten minutes, in the WARN
 line `kafka partitions are still waiting`. v0.13.0 has the alert
 [VtopKafkaPartitionWaiting](runbooks.md#vtopkafkapartitionwaiting) as well. In older releases:
@@ -183,6 +191,10 @@ anything of it is archived, records are gone.
 - **With `auto_offset_reset: latest`, do not restart the engine** while partitions wait. In every
   release before v0.13.0, v0.12.17 included, a start goes to the end of a partition that nothing
   was archived of yet and that the consumer group has no offset for, and skips what is in it.
+- **From v0.13.0 on, make room for the topic**, if the engine has the memory: raise
+  `batching.max_concurrent_batches`, or lower `batching.max_records`, which makes more and
+  smaller objects. A backlog can fill one batch in memory for each partition, beside the
+  batches that are being stored. The engine does not limit that sum.
 - **Do not start a second engine to share the work.** Engines do not divide the partitions of a
   topic: each reads all of them, and everything is archived twice.
 - **To save single partitions** before retention reaches them, a second engine can archive just

@@ -4304,7 +4304,11 @@ impl Engine {
                     let fmt = default_format_for(&streams, SourceType::Kafka);
                     adapters.insert(
                         SourceType::Kafka,
-                        Box::new(KafkaSource::new(k.clone(), fmt)?),
+                        // As much as the batches in flight may hold at the
+                        // configured width.
+                        Box::new(KafkaSource::new(k.clone(), fmt)?.with_room_for_buffers(
+                            configured_width(&config).saturating_mul(config.batching.max_bytes),
+                        )),
                     );
                 }
                 #[cfg(not(feature = "kafka"))]
@@ -4555,20 +4559,7 @@ impl Engine {
         if self.config.batching.adaptive_width.enabled {
             self.width.width()
         } else {
-            // Fixed width: the RESOLVED ceiling (#480), so the active
-            // transport's max_concurrency narrows it here too — not just when
-            // adaptive width is on. Backend-gated (s3_native only).
-            // And under the operator's ceiling (#481), for the same reason the
-            // controller is: by construction, not only by validation.
-            let resolved = self
-                .config
-                .upload
-                .resolved_upload_ceiling(self.config.batching.max_concurrent_batches);
-            self.config
-                .upload
-                .max_concurrency_ceiling
-                .map_or(resolved, |operator| resolved.min(operator))
-                .max(1)
+            configured_width(&self.config)
         }
     }
 
@@ -5702,6 +5693,12 @@ impl Engine {
         // The pass deletes the files the store has answered for.
         self.ask_for_archives(adapter).await;
         let read_started = Instant::now();
+        // `run` reads again when this cycle is over: at once, or after the wait
+        // that follows a failed batch. `process-once` and the flush at a stop do
+        // not, and give every source its turn in this one pass.
+        if !force_flush {
+            adapter.another_pass_follows();
+        }
         match adapter
             .read_all_batch_candidates(
                 &sources,
@@ -10630,6 +10627,18 @@ fn next_failure_streak(streak: u32, failed: bool, committed: bool, outstanding: 
     }
 }
 
+/// The upload width as configured: the RESOLVED ceiling (#480), so the active
+/// transport's max_concurrency narrows it. Backend-gated (s3_native only). And
+/// under the operator's ceiling (#481), for the same reason the controller is:
+/// by construction, not only by validation.
+fn configured_width(config: &VtopConfig) -> usize {
+    let resolved = config
+        .upload
+        .resolved_upload_ceiling(config.batching.max_concurrent_batches);
+    let operator = config.upload.max_concurrency_ceiling;
+    operator.map_or(resolved, |most| resolved.min(most)).max(1)
+}
+
 /// How long to wait after the `streak`-th consecutive cycle that failed a
 /// batch: the idle interval, doubling each time and capped, less up to a
 /// quarter of that so that engines which failed together do not retry together.
@@ -12343,6 +12352,52 @@ mod tests {
             8,
             "a non-s3_native backend must not be narrowed by a transport tuning block"
         );
+    }
+
+    /// The Kafka source may fill its buffers as far as the batches in flight may
+    /// go: the configured width, under the operator's ceiling, times
+    /// `max_bytes` (#1370).
+    #[cfg(feature = "kafka")]
+    #[tokio::test]
+    async fn the_kafka_source_has_the_room_of_the_batches_in_flight() {
+        for (ceiling, width) in [(None, 6), (Some(4), 4)] {
+            let dir = tempfile::tempdir().unwrap();
+            let work = dir.path().join("w");
+            let mut cfg = file_config(work.to_str().unwrap(), "sqlite::memory:", vec![], "mock");
+            cfg.sources.file = None;
+            cfg.sources.kafka = Some(vtop_core::config::KafkaSourceConfig {
+                enabled: true,
+                bootstrap_servers: vec!["localhost:1".into()],
+                consumer_group: "g".into(),
+                topic_include_regex: ".*".into(),
+                topic_exclude_regex: "^__.*".into(),
+                auto_offset_reset: "earliest".into(),
+                enable_auto_commit: false,
+                security_protocol: None,
+                sasl_mechanism: None,
+                sasl_username: None,
+                sasl_password_env: None,
+                ssl_ca_location: None,
+                ssl_certificate_location: None,
+                ssl_key_location: None,
+                ssl_key_password_env: None,
+            });
+            cfg.batching.max_concurrent_batches = 6;
+            cfg.batching.max_bytes = 1_000;
+            cfg.upload.max_concurrency_ceiling = ceiling;
+            // Validation refuses a width above the ceiling, so by the engine's
+            // own arithmetic only.
+            assert_eq!(configured_width(&cfg), width);
+            if ceiling.is_some() {
+                continue;
+            }
+            let mut engine = Engine::new(cfg, StreamsConfig { streams: vec![] })
+                .await
+                .unwrap();
+            let kafka = engine.adapters.get_mut(&SourceType::Kafka).unwrap();
+            let kafka = kafka.as_any_mut().downcast_mut::<KafkaSource>().unwrap();
+            assert_eq!(kafka.room_for_buffers(), 6_000);
+        }
     }
 
     /// Every batch commits off the back of ITS OWN verification, with several
@@ -24049,6 +24104,78 @@ mod tests {
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
             self
         }
+    }
+
+    /// Notes for each pass whether the engine said that another one follows.
+    struct NotesWhatFollows {
+        said: bool,
+        passes: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SourceAdapter for NotesWhatFollows {
+        async fn discover_sources(&self) -> Result<Vec<DiscoveredSource>, VtopError> {
+            Ok(vec![DiscoveredSource {
+                source_type: SourceType::Kafka,
+                source_name: "t".into(),
+                format: vtop_core::types::TelemetryFormat::Raw,
+            }])
+        }
+        async fn read_batch_candidates(
+            &mut self,
+            _source: &DiscoveredSource,
+            _max_records: usize,
+            _max_bytes: usize,
+            _max_wait: Duration,
+        ) -> Result<Vec<ReadResult>, VtopError> {
+            let said = std::mem::take(&mut self.said);
+            self.passes.lock().unwrap().push(said);
+            Ok(Vec::new())
+        }
+        fn another_pass_follows(&mut self) {
+            self.said = true;
+        }
+        async fn commit_progress(&mut self, _marker: &ProgressMarker) -> Result<(), VtopError> {
+            Ok(())
+        }
+        async fn replay_from_marker(&mut self, _marker: &ProgressMarker) -> Result<(), VtopError> {
+            Ok(())
+        }
+        fn source_type(&self) -> SourceType {
+            SourceType::Kafka
+        }
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A pass may leave a topic to the next one only if there is a next one: not
+    /// in `process-once`, and not in the flush at a stop (#1370).
+    #[tokio::test]
+    async fn only_the_passes_of_run_say_that_another_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = SourceType::Kafka;
+        let mut engine = ScriptedEngine::new(dir.path(), "follows", of.clone(), false, 0)
+            .await
+            .engine;
+        let passes: Arc<std::sync::Mutex<Vec<bool>>> = Arc::default();
+        let source = NotesWhatFollows {
+            said: false,
+            passes: Arc::clone(&passes),
+        };
+        engine.adapters.insert(of.clone(), Box::new(source));
+        let noted = || std::mem::take(&mut *passes.lock().unwrap());
+
+        engine.process_once(of.clone()).await.unwrap();
+        let once = noted();
+        assert!(!once.is_empty() && !once.contains(&true), "{once:?}");
+        engine.run_source(of.clone(), false).await.unwrap();
+        assert_eq!(noted(), [true], "a pass of `run`");
+
+        let (stop, requests) = tokio::sync::mpsc::unbounded_channel();
+        stop.send("test-stop").unwrap();
+        engine.run_until(ChannelShutdown(requests)).await.unwrap();
+        assert_eq!(noted(), [false], "the flush at a stop");
     }
 
     /// An engine over a [`ScriptedSource`], which uploads one batch at a time,

@@ -512,6 +512,28 @@ impl MultiTopicAcc {
         assigned_topics > 0 && self.full_topics >= assigned_topics
     }
 
+    /// About what the engine holds if it fills one buffer for each partition
+    /// with records like the ones of this pass.
+    ///
+    /// A buffer is sealed at the same `max_records` and `max_bytes` that end a
+    /// topic's part of a pass, so one buffer holds about what the topic gave.
+    /// The 64 bytes for each record are what it costs beside its payload.
+    fn if_each_partition_is_filled(&self, partitions: &[Vec<i32>]) -> usize {
+        let of_topic = |(usage, partitions): (&TopicUsage, &Vec<i32>)| {
+            let buffer = usage.bytes.saturating_add(usage.records * 64);
+            buffer.saturating_mul(partitions.len())
+        };
+        let topics = self.usage.iter().zip(partitions).map(of_topic);
+        topics.fold(0, usize::saturating_add)
+    }
+
+    /// Whether this topic is full, and no other gave a record or failed.
+    fn is_full_alone(&self, topic_idx: usize) -> bool {
+        self.full[topic_idx]
+            && self.full_topics == 1
+            && self.parts.keys().all(|(idx, _)| *idx == topic_idx)
+    }
+
     /// Drain into `(topic_idx, partition, acc)` tuples, ordered for
     /// determinism.
     fn into_sorted(self) -> Vec<(usize, i32, PartAcc)> {
@@ -1920,6 +1942,10 @@ pub struct KafkaSource {
     /// Partitions paused mid-pass (topic hit its budget); resumed at the
     /// start of the next pass.
     paused: Vec<(String, i32)>,
+    /// See [`Self::with_room_for_buffers`].
+    room_for_buffers: usize,
+    /// Set for one pass by [`SourceAdapter::another_pass_follows`].
+    another_pass_follows: bool,
     /// Per partition, the ends (inclusive) of the windows handed back to be
     /// rebuilt exactly (#626), with each window's start.
     cuts: HashMap<(String, i32), BTreeMap<i64, i64>>,
@@ -2059,6 +2085,25 @@ impl KafkaSource {
         true
     }
 
+    /// The memory that the records of a backlog may take while they wait to be
+    /// sealed; no limit unless set. As long as one full buffer for each partition
+    /// fits, the topic that ends a pass is not paused, and the next pass goes on
+    /// at once with what the client has fetched (#1370).
+    ///
+    /// Where it does not fit, that topic is paused like one that is full while
+    /// the pass goes on. That is slow, but nothing bounds the sum of the buffers,
+    /// so a backlog of many partitions is not read faster than it was.
+    pub fn with_room_for_buffers(mut self, bytes: usize) -> Self {
+        self.room_for_buffers = bytes;
+        self
+    }
+
+    /// What [`Self::with_room_for_buffers`] was given. For tests.
+    #[doc(hidden)]
+    pub fn room_for_buffers(&self) -> usize {
+        self.room_for_buffers
+    }
+
     /// How many times this adapter has (re)assigned its partitions, each a
     /// restart of every partition's fetcher. For tests: a pass that fills its
     /// budget must not cause one.
@@ -2106,6 +2151,8 @@ impl KafkaSource {
             pending_lost: BTreeMap::new(),
             said_not_kept: HashMap::new(),
             paused: Vec::new(),
+            room_for_buffers: usize::MAX,
+            another_pass_follows: false,
             cuts: HashMap::new(),
             handed_back: HashMap::new(),
             not_started: BTreeSet::new(),
@@ -2510,8 +2557,9 @@ impl KafkaSource {
             records_lost = lost,
             "retention removed records this source had not read: the commit rule \
              covers records the engine read, and these were never read, never \
-             manifested and never verified. Size retention above worst-case lag \
-             and monitor consumer lag independently (#361)"
+             manifested and never verified. records_lost is the most it can be: \
+             what the client had fetched before is still archived. Size retention \
+             above worst-case lag and monitor consumer lag independently (#361)"
         );
     }
 
@@ -5942,6 +5990,8 @@ impl SourceAdapter for KafkaSource {
     ) -> Result<AdapterReadReport, VtopError> {
         let group = self.cfg.consumer_group.clone();
         let started = std::time::Instant::now();
+        // Taken first: a pass that returns early must not leave it to the next.
+        let another_pass_follows = std::mem::take(&mut self.another_pass_follows);
 
         // Demux target: topic name -> index into `sources`.
         let topic_index: HashMap<&str, usize> = sources
@@ -6360,6 +6410,7 @@ impl SourceAdapter for KafkaSource {
             }
         }
         let mut paused = vec![false; sources.len()];
+        let room_for_buffers = self.room_for_buffers;
         let stood_at = positions(consumer);
         let mut steps: Vec<((usize, i32), i64, i64)> = Vec::new();
         // Partitions with a record that was not taken in. The client is past
@@ -6403,6 +6454,7 @@ impl SourceAdapter for KafkaSource {
                         )));
                     };
                     let payload = msg.payload().unwrap_or_default();
+                    let mut kept = false;
                     if payload.len() > max_bytes {
                         // librdkafka owns the fetched message buffer, but do
                         // not clone an oversized record into engine memory or
@@ -6433,7 +6485,7 @@ impl SourceAdapter for KafkaSource {
                         first_delivered
                             .entry((idx, msg.partition()))
                             .or_insert(msg.offset());
-                        let kept = acc.push(idx, msg.partition(), msg.offset(), payload.to_vec());
+                        kept = acc.push(idx, msg.partition(), msg.offset(), payload.to_vec());
                         if kept {
                             if let Some(ts_ms) = msg.timestamp().to_millis() {
                                 acc.note_timestamp(idx, msg.partition(), ts_ms);
@@ -6469,7 +6521,33 @@ impl SourceAdapter for KafkaSource {
                     // bandwidth spent on data the next pass refetches anyway.
                     // Pausing its partitions stops the fetcher for the rest of
                     // the pass; the next pass resumes them.
-                    if acc.is_full(idx) && !paused[idx] {
+                    //
+                    // Not the topic that ends the pass, if there is room for
+                    // what is then read (`with_room_for_buffers`). There is no
+                    // rest of the pass, and the pause is dear: it drops what
+                    // the client has fetched, the resume does not wake the
+                    // client's thread, which can sleep for a second, and the
+                    // client begins at its first partition again. A backlog
+                    // was read at one pass a second, one partition after the
+                    // other (#1370). What stays in the client's queue is no
+                    // progress: only what a pass returns moves a cursor.
+                    //
+                    // If another pass follows, a topic also ends the pass when
+                    // it is full and no other gave anything. Or one quiet topic
+                    // would hold up the backlog of a busy one. Once the client
+                    // hands out a record of the other topic, that pass goes on
+                    // to its end with the full one paused, so the other topic
+                    // has it for itself.
+                    //
+                    // A record that did not fit is read again, so the next
+                    // pass seeks. That wakes the client, and without the pause
+                    // this case was slower, not faster.
+                    let ends = acc.all_full(assigned_topics);
+                    let goes_on = kept
+                        && (ends || another_pass_follows && acc.is_full_alone(idx))
+                        && acc.if_each_partition_is_filled(&partitions_by_source)
+                            <= room_for_buffers;
+                    if acc.is_full(idx) && !paused[idx] && !goes_on {
                         let topic = &sources[idx].source_name;
                         let mut ptpl = TopicPartitionList::new();
                         for &p in &partitions_by_source[idx] {
@@ -6482,7 +6560,7 @@ impl SourceAdapter for KafkaSource {
                         }
                         paused[idx] = true;
                     }
-                    Ok(acc.all_full(assigned_topics))
+                    Ok(ends || goes_on)
                 },
             )
         };
@@ -6785,6 +6863,10 @@ impl SourceAdapter for KafkaSource {
             failed_ms: meta_failed_ms.saturating_add(poll_failed_ms),
             retention_lost,
         })
+    }
+
+    fn another_pass_follows(&mut self) {
+        self.another_pass_follows = true;
     }
 
     async fn commit_progress(&mut self, marker: &ProgressMarker) -> Result<(), VtopError> {
@@ -12670,6 +12752,219 @@ mod tests {
             .unwrap();
         assert_eq!(busy_p0.2.end_offset, 1);
         assert_eq!(busy_p0.2.records.len(), 2);
+    }
+
+    #[test]
+    fn the_buffers_of_all_partitions_are_reckoned_from_the_pass() {
+        let mut acc = MultiTopicAcc::new(2, usize::MAX, usize::MAX);
+        let partitions = [vec![0, 1, 2], vec![0]];
+        assert_eq!(acc.if_each_partition_is_filled(&partitions), 0);
+        assert!(acc.push(0, 0, 0, vec![0; 36]));
+        assert!(acc.push(0, 1, 0, vec![0; 100]));
+        assert!(acc.push(1, 0, 0, Vec::new()));
+        // Three partitions of 136 bytes and two records, one of one record.
+        let filled = 3 * (136 + 2 * 64) + 64;
+        assert_eq!(acc.if_each_partition_is_filled(&partitions), filled);
+    }
+
+    #[test]
+    fn a_topic_is_full_alone_while_no_other_gave_a_record_or_failed() {
+        let full = |others: fn(&mut MultiTopicAcc)| {
+            let mut acc = MultiTopicAcc::new(2, 1, 100);
+            assert!(!acc.is_full_alone(0));
+            assert!(acc.push(0, 0, 0, vec![0]));
+            others(&mut acc);
+            (acc.is_full_alone(0), acc.is_full_alone(1))
+        };
+        assert_eq!(full(|_| ()), (true, false));
+        assert_eq!(full(|acc| acc.fail_topic(1)), (false, false));
+        assert_eq!(
+            full(|acc| assert!(acc.push(1, 0, 0, vec![0]))),
+            (false, false)
+        );
+        let mut acc = MultiTopicAcc::new(2, 2, 100);
+        assert!(acc.push(1, 0, 0, vec![0]));
+        assert!(acc.push(0, 0, 0, vec![0]) && acc.push(0, 0, 1, vec![0]));
+        assert!(!acc.is_full_alone(0), "the other gave one and is not full");
+    }
+
+    /// #1370: a topic without a record does not hold up the backlog of another:
+    /// the pass ends with the full topic, and nothing is paused. Not if no other
+    /// pass follows: then the pass lasts as long as it may, for the other topic.
+    /// And not once the other topic gives something.
+    #[tokio::test]
+    async fn a_quiet_topic_does_not_hold_up_a_backlog() {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+        let mut cfg = cfg();
+        cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+        for name in ["busy", "quiet"] {
+            cluster.create_topic(name, 1, 1).unwrap();
+        }
+        let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+        let send = |name: &str, records: usize| {
+            for _ in 0..records {
+                let record = BaseRecord::<(), str>::to(name).partition(0);
+                producer.send(record.payload("x")).unwrap();
+            }
+            producer.flush(Duration::from_secs(10)).unwrap();
+        };
+        send("busy", 60);
+        let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw).unwrap();
+        let sources = ["busy", "quiet"].map(|name| DiscoveredSource {
+            source_type: SourceType::Kafka,
+            source_name: name.into(),
+            format: TelemetryFormat::Raw,
+        });
+        // The records of both topics in the next full pass, and what is paused.
+        async fn full_pass(
+            src: &mut KafkaSource,
+            sources: &[DiscoveredSource],
+            follows: bool,
+        ) -> ([usize; 2], Vec<(String, i32)>) {
+            for _ in 0..20 {
+                if follows {
+                    src.another_pass_follows();
+                }
+                let wait = Duration::from_secs(2);
+                let report = src.read_all_batch_candidates(sources, 5, 1000, wait);
+                let mut gave = [0; 2];
+                for outcome in report.await.unwrap().outcomes {
+                    let reads = outcome.result.unwrap();
+                    gave[outcome.source_index] = reads.iter().map(|r| r.records.len()).sum();
+                }
+                if gave[0] == 5 {
+                    return (gave, src.paused.clone());
+                }
+            }
+            panic!("no pass was full");
+        }
+        let paused = vec![tp("busy", 0)];
+        for _ in 0..3 {
+            let pass = full_pass(&mut src, &sources, true).await;
+            assert_eq!(pass, ([5, 0], Vec::new()));
+        }
+        // It holds for one pass only.
+        let pass = full_pass(&mut src, &sources, false).await;
+        assert_eq!(pass, ([5, 0], paused.clone()), "no pass follows");
+        // The pause emptied the client's queue, so both topics are fetched now.
+        send("quiet", 3);
+        let mut of_quiet = 0;
+        for _ in 0..8 {
+            let (gave, now_paused) = full_pass(&mut src, &sources, true).await;
+            // Its records can come behind those that fill the busy topic. Then
+            // they are the first of the next pass.
+            let expected = if gave[1] > 0 { &paused } else { &Vec::new() };
+            assert_eq!(&now_paused, expected, "{gave:?}");
+            of_quiet += gave[1];
+            if of_quiet == 3 {
+                return;
+            }
+        }
+        panic!("{of_quiet} of 3 records of the quiet topic");
+    }
+
+    /// #1370: the topic whose budget ends the pass is not paused while there is
+    /// room for a full buffer of each partition, and is with one byte less. It
+    /// is as well after a record that did not fit: five of 4 bytes fill 20, and
+    /// the sixth is over 22. A topic that is full before the pass ends is paused
+    /// either way. Every record is read once and in order.
+    #[tokio::test]
+    async fn the_topic_that_ends_a_pass_is_paused_only_without_room() {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        // (topics, max_records, max_bytes, room, whether the last is paused):
+        // records of 4 bytes, three partitions of six for each topic.
+        let by_records = |topics: usize| topics * 3 * 5 * (4 + 64);
+        for (topics, max_records, max_bytes, room, pauses) in [
+            (1, 5, 1 << 20, by_records(1), false),
+            (1, 5, 1 << 20, by_records(1) - 1, true),
+            (1, 1000, 20, by_records(1), false),
+            (1, 1000, 22, usize::MAX, true),
+            (2, 5, 1 << 20, by_records(2), false),
+            (2, 5, 1 << 20, by_records(2) - 1, true),
+        ] {
+            let case = format!("{topics} topic(s), {max_records}, {max_bytes}, {room}");
+            let cluster = rdkafka::mocking::MockCluster::new(1).unwrap();
+            let names: Vec<String> = (0..topics).map(|i| format!("t{i}")).collect();
+            let mut cfg = cfg();
+            cfg.bootstrap_servers = vec![cluster.bootstrap_servers()];
+            for name in &names {
+                cluster.create_topic(name, 3, 1).unwrap();
+            }
+            let producer: BaseProducer = build_client_config(&cfg).unwrap().create().unwrap();
+            for i in 0..18 {
+                for name in &names {
+                    let payload = format!("{i:04}");
+                    let record = BaseRecord::<(), str>::to(name).partition(i % 3);
+                    producer.send(record.payload(&payload)).unwrap();
+                }
+            }
+            producer.flush(Duration::from_secs(10)).unwrap();
+            let mut src = KafkaSource::new(cfg, TelemetryFormat::Raw)
+                .unwrap()
+                .with_room_for_buffers(room);
+            let sources: Vec<_> = names
+                .iter()
+                .map(|name| DiscoveredSource {
+                    source_type: SourceType::Kafka,
+                    source_name: name.clone(),
+                    format: TelemetryFormat::Raw,
+                })
+                .collect();
+            let mut read = BTreeMap::<(String, i32), Vec<i32>>::new();
+            let mut full_passes = 0;
+            for _ in 0..200 {
+                let report = src
+                    .read_all_batch_candidates(
+                        &sources,
+                        max_records,
+                        max_bytes,
+                        Duration::from_secs(2),
+                    )
+                    .await
+                    .unwrap();
+                let mut gave = BTreeMap::<String, usize>::new();
+                for batch in report.outcomes.into_iter().flat_map(|o| o.result.unwrap()) {
+                    let ProgressMarker::Kafka {
+                        topic, partition, ..
+                    } = &batch.progress_start
+                    else {
+                        panic!("{:?}", batch.progress_start);
+                    };
+                    *gave.entry(topic.clone()).or_default() += batch.records.len();
+                    let of_it = read.entry((topic.clone(), *partition)).or_default();
+                    of_it.extend(batch.records.iter().map(|payload| {
+                        let payload = std::str::from_utf8(payload).unwrap();
+                        payload.parse::<i32>().unwrap()
+                    }));
+                }
+                // Not the last pass: no record comes that does not fit.
+                if read.values().map(Vec::len).sum::<usize>() >= topics * 18 {
+                    break;
+                }
+                if gave.len() == topics && gave.values().all(|n| *n == 5) {
+                    full_passes += 1;
+                    let mut paused: Vec<&str> =
+                        src.paused.iter().map(|(topic, _)| topic.as_str()).collect();
+                    paused.dedup();
+                    let expected = if pauses { topics } else { topics - 1 };
+                    assert_eq!(paused.len(), expected, "{case}: {:?}", src.paused);
+                    // A topic is paused with its last record, not once one more
+                    // has come that then has to be read again.
+                    for (key, next) in &src.delivered {
+                        let refused = Some(*next) != src.position(key);
+                        assert!(!refused || max_bytes == 22, "{case}: {key:?}");
+                    }
+                }
+            }
+            assert!(full_passes > 0, "{case}: no pass was full");
+            for name in &names {
+                for partition in 0..3 {
+                    let all: Vec<i32> = (0..18).filter(|i| i % 3 == partition).collect();
+                    assert_eq!(read[&(name.clone(), partition)], all, "{case}");
+                }
+            }
+        }
     }
 
     #[test]
