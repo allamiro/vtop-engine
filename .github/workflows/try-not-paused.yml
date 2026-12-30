@@ -1,7 +1,7 @@
 name: kafka not paused try
 on:
   push:
-    branches: ["try/kafka-not-paused"]
+    branches: ["try/kafka-not-paused-2"]
 permissions:
   contents: read
 env:
