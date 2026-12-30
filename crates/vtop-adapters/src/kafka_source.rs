@@ -8190,7 +8190,11 @@ mod tests {
 
         let asked = Instant::now();
         let (ends, lines) = logged(|| src.ask_leaders(&keys, Offset::End));
-        assert!(asked.elapsed() > slow * 2, "the answers were not slow");
+        // One answer takes 4 seconds and two take 8. It is not 8 to the
+        // millisecond: librdkafka goes by the time of day on macOS, which is
+        // corrected while it runs.
+        let took = asked.elapsed();
+        assert!(took >= slow * 3 / 2, "the answers were not slow: {took:?}");
         let known = keys.iter().map(|key| (key.clone(), Ok(5)));
         assert_eq!(ends, known.collect::<Vec<_>>(), "{lines:#?}");
         assert!(src.stand_in.client.is_none(), "{lines:#?}");
@@ -8978,7 +8982,9 @@ mod tests {
             let began = Instant::now();
             src.report_retention_gaps();
             let took = began.elapsed();
-            assert!(took >= slow, "the look has to be slow: {took:?}");
+            // Not to the millisecond: librdkafka goes by the time of day on
+            // macOS, which is corrected while it runs.
+            assert!(took >= slow * 3 / 4, "the look has to be slow: {took:?}");
             let longest = src.waiting.longest(began + took);
             assert!(longest >= took - slow / 4, "{longest:?} of {took:?}");
             let said = src.warnings.last.get("waiting");
