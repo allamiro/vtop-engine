@@ -11902,9 +11902,9 @@ mod tests {
 
     type Mock = rdkafka::mocking::MockCluster<'static, rdkafka::producer::DefaultProducerContext>;
 
-    /// Broker 1 hangs. The source's client used it last, and it is the first of
-    /// the bootstrap servers. It leads partition 2 of `t`, and broker 2 leads
-    /// the others and is the coordinator.
+    /// Broker 1 hangs. It is the first of the bootstrap servers and leads
+    /// partition 2 of `t`. Broker 2 leads the others and is the coordinator. The
+    /// source's client gets no answer to who the leaders are.
     fn with_a_broker_that_hangs() -> (Mock, KafkaSource, [(String, i32); 3]) {
         use rdkafka::mocking::MockCoordinator;
         use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
@@ -11938,7 +11938,6 @@ mod tests {
             src.group_offsets(&keys).is_some(),
             "the coordinator is known"
         );
-        // The client counts in whole seconds how long it has not used a broker.
         let own = src.consumer().unwrap();
         let metadata = own.fetch_metadata(None, Duration::from_secs(5)).unwrap();
         let hangs = metadata.brokers().iter().find(|broker| broker.id() == 1);
@@ -11947,13 +11946,61 @@ mod tests {
             servers.starts_with(&hangs),
             "{hangs} is not the first of {servers}"
         );
-        assert_eq!(list_offsets(own, &keys[..1], Offset::End)[&keys[0]], 5);
-        std::thread::sleep(Duration::from_millis(1100));
-        assert_eq!(list_offsets(own, &keys[2..], Offset::End)[&keys[2]], 5);
-        cluster
-            .broker_round_trip_time(1, Duration::from_secs(60))
-            .unwrap();
+        hang_for_the_sources_client(&cluster, &mut src);
         (cluster, src, keys)
+    }
+
+    /// From now on no broker tells the source's client who the leaders are, and
+    /// broker 2 tells every other client. Which of the two brokers a client asks
+    /// is up to the client library, so neither answers this one.
+    ///
+    /// - Broker 1 answers nothing for a minute.
+    /// - Broker 2 answers the requests of one connection in turn. This client
+    ///   reads `held` there, which has no more records, and gives such a read
+    ///   50 s. Until then nothing that it asks after that is answered.
+    ///
+    /// The client has a connection of its own to the group's coordinator, and
+    /// that one is free. It is a new client, because only these settings make it
+    /// wait like that.
+    fn hang_for_the_sources_client(cluster: &Mock, src: &mut KafkaSource) {
+        use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
+        let limit = Duration::from_secs(10);
+        cluster.create_topic("held", 1, 1).unwrap();
+        cluster.partition_leader("held", 0, Some(2)).unwrap();
+        let mut config = build_client_config(&src.cfg).unwrap();
+        let producer: BaseProducer = config.create().unwrap();
+        let record = BaseRecord::<(), str>::to("held").payload("x");
+        producer.send(record).unwrap();
+        producer.flush(limit).unwrap();
+
+        config.set("fetch.wait.max.ms", "50000");
+        // The question below stays open, and that must not close the connection.
+        config.set("socket.max.fails", "0");
+        let own: BaseConsumer = config.create().unwrap();
+        let mut asked = TopicPartitionList::new();
+        asked.add_partition_offset("t", 0, Offset::End).unwrap();
+        let group = own.committed_offsets(asked.clone(), limit);
+        group.expect("the coordinator is known");
+        let led_by_1 = list_offsets_within(&own, &[tp("t", 2)], Offset::End, limit);
+        assert_eq!(led_by_1.len(), 1, "the client is connected to broker 1");
+
+        let mut held = TopicPartitionList::new();
+        let from = Offset::Beginning;
+        held.add_partition_offset("held", 0, from).unwrap();
+        own.assign(&held).unwrap();
+        let record = own.poll(limit).expect("the record of `held`");
+        record.unwrap();
+        // The next read is sent at once. Broker 2 leads partition 0 of `t`.
+        let waits = (0..10).any(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            let end = own.offsets_for_times(asked.clone(), Duration::from_secs(1));
+            let none = RDKafkaErrorCode::OperationTimedOut;
+            matches!(end, Err(KafkaError::MetadataFetch(why)) if why == none)
+        });
+        assert!(waits, "broker 2 answers a client whose read waits there");
+        let hangs = Duration::from_secs(60);
+        cluster.broker_round_trip_time(1, hangs).unwrap();
+        src.consumer = Some(own);
     }
 
     /// Who the leaders are is asked of another broker. A second question of the
