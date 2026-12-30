@@ -64,6 +64,7 @@ vtop_kafka_requests_refused_total counter api,reason
 vtop_listener_connections_refused_total counter plane,reason
 vtop_meta_group_cursor_offset gauge group,range,topic
 vtop_meta_group_cursor_series_truncated gauge
+vtop_meta_group_refusals_total counter what
 vtop_meta_raft_last_applied_index gauge
 vtop_meta_raft_last_log_index gauge
 vtop_meta_raft_leader_id gauge

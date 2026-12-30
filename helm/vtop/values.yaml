@@ -76,7 +76,8 @@ deployment:
     # meta node id i+1, leaves node-<i>.pem in tls.metaSecretName.
     replicaCount: 0
     # Per-tier overrides; empty inherits the chart-wide `resources` and
-    # `affinity` below. A tier-scoped anti-affinity belongs here: the
+    # `affinity` below. One that is set takes the place of the whole block:
+    # copy all of it. A tier-scoped anti-affinity belongs here: the
     # chart-wide rule would make data pods avoid META pods rather than
     # each other.
     resources: {}
@@ -430,6 +431,14 @@ persistence:
 
 # Conservative defaults: enough for a small quorum node, small enough not to
 # strand pods on modest clusters. Raise data-plane throughput deployments.
+#
+# The memory limit has to grow with the metadata state. By an estimate (16 times
+# the snapshot, not measured) 2Gi is used up when vtop_meta_snapshot_bytes is at
+# about 128 MiB: 1Gi for 64 MiB, 2Gi for 128, 4Gi for 256, 8Gi for 512. With too
+# little the pod is OOMKilled again and again while it catches up. In the
+# separated mode set deployment.meta.resources; here add the share of the data
+# role. Copy the whole block there, not only the memory: it takes the place of
+# this one, and nothing is merged.
 resources:
   requests:
     cpu: 500m

@@ -28,6 +28,8 @@ section in [Alert runbooks](runbooks.md) says what to do.
 | Takeover | A range that loses its leader has another within 10 minutes | A refusal every 5 minutes, held for 10 | `vtop_broker_promotion_refusals_total{reason}` | [VtopPromotionsRefused](runbooks.md#vtoppromotionsrefused) (page) |
 | Stable leadership | At most 30 fencing epochs an hour per range | 1 hour, held for 5 minutes | `vtop_broker_meta_fencing_epoch` | [VtopFencingEpochChurn](runbooks.md#vtopfencingepochchurn) (page) |
 | Bounded metadata state | At most 1,000 new records in 6 hours, and a snapshot under 64 MiB | 6 hours, held for 2 | `vtop_meta_state_records`, `vtop_meta_snapshot_bytes` | [VtopMetaStateGrowing](runbooks.md#vtopmetastategrowing) (ticket) |
+| Metadata snapshot well below its limits | The newest snapshot under 128 MiB; no new consumer group is taken over 192 MiB | Held for 10 minutes | `vtop_meta_snapshot_bytes` | [VtopMetaSnapshotLarge](runbooks.md#vtopmetasnapshotlarge) (page) |
+| Room for consumer groups | No new group, and no new partition of a known one, refused | Any hour, and a series that first appears non-zero | `vtop_meta_group_refusals_total{what}` | [VtopMetaGroupsRefused](runbooks.md#vtopmetagroupsrefused) (ticket) |
 
 ## How to read them
 

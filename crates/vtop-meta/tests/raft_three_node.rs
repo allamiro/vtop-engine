@@ -63,6 +63,9 @@ struct RouterInner {
     undecodable: Vec<(NodeId, u16)>,
     /// What the followers are told is committed, at most.
     commit_ceiling: Option<LogId<NodeId>>,
+    /// Nodes whose appends are lost while their votes get through: such a
+    /// node can win an election and commit nothing.
+    muted_leaders: HashSet<NodeId>,
 }
 
 impl Router {
@@ -76,6 +79,7 @@ impl Router {
                 old_voters: HashMap::new(),
                 undecodable: Vec::new(),
                 commit_ceiling: None,
+                muted_leaders: HashSet::new(),
             })),
         }
     }
@@ -107,6 +111,14 @@ impl Router {
 
     fn hold_commits_at(&self, ceiling: Option<LogId<NodeId>>) {
         self.inner.lock().unwrap().commit_ceiling = ceiling;
+    }
+
+    fn mute_appends_from(&self, id: NodeId) {
+        self.inner.lock().unwrap().muted_leaders.insert(id);
+    }
+
+    fn unmute_appends_from(&self, id: NodeId) {
+        self.inner.lock().unwrap().muted_leaders.remove(&id);
     }
 
     fn raft(&self, id: NodeId) -> Option<MemRaft> {
@@ -233,6 +245,13 @@ impl RaftNetwork<MetaRaftTypeConfig> for NetworkClient {
         let ceiling = self.router.inner.lock().unwrap().commit_ceiling;
         if ceiling.is_some() && rpc.leader_commit > ceiling {
             rpc.leader_commit = ceiling;
+        }
+        {
+            let inner = self.router.inner.lock().unwrap();
+            if inner.muted_leaders.contains(&self.source) {
+                drop(inner);
+                return Err(self.unreachable());
+            }
         }
         // An old voter fails to decode a kind it does not know, and with it
         // the whole batch carrying it (#554): the leader sees a peer that
@@ -1593,6 +1612,8 @@ async fn a_node_reports_how_many_records_its_applied_state_holds() {
         Some(MetaStateSize {
             records: before.records + 1,
             newest_snapshot_bytes: None,
+            groups_refused: 0,
+            positions_refused: 0,
         }),
         "one node registered is one record; no snapshot was written"
     );
@@ -3460,4 +3481,483 @@ async fn a_removed_voter_is_not_kept_when_the_entry_is_full() {
     raft.client_write(register_cmd(env, Uuid::from_u128(0x42)))
         .await
         .expect("the leader still writes");
+}
+
+/// A leader whose newest snapshot is over the first mark takes no new group, and
+/// over the second no new partition of a known one. A group that exists goes on
+/// committing, and a refusal writes nothing.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_large_state_takes_no_new_group_and_known_groups_go_on() {
+    use vtop_meta::{Consensus, ConsensusError, MetadataError, OpenraftConsensus};
+
+    const NO_MARK: u64 = u64::MAX;
+    let seed = SEED ^ 0x736;
+    let mut cluster = Cluster::boot(seed).await;
+    let holder = Uuid::from_u128(0x10);
+    let own = (Uuid::from_u128(0x20), Uuid::from_u128(0x21));
+    let peers = (Uuid::from_u128(0x22), Uuid::from_u128(0x23));
+    let env = cluster.envelope();
+    cluster.write(register_cmd(env, holder)).await;
+    for (name, (topic_uuid, root_range_uuid)) in [("own", own), ("peers", peers)] {
+        let env = cluster.envelope();
+        let made = cluster
+            .write(MetadataCommand::CreateTopic {
+                env,
+                name: name.into(),
+                topic_uuid,
+                root_range_uuid,
+            })
+            .await;
+        assert!(matches!(made, MetadataResponse::TopicCreated { .. }));
+    }
+    let expected_range_generation = cluster.leader().store.with_storage(|storage| {
+        match storage.state().record(&MetaKey::Range {
+            topic_uuid: own.0,
+            range_uuid: own.1,
+        }) {
+            Some(MetaValue::Range(range)) => range.generation,
+            other => panic!("no range seed={seed:#x}: {other:?}"),
+        }
+    });
+    let env = cluster.envelope();
+    let granted = cluster
+        .write(MetadataCommand::AcquireRangeLease {
+            env,
+            topic_uuid: own.0,
+            range_uuid: own.1,
+            holder_node_uuid: holder,
+            expected_range_generation,
+            lease_duration_ms: 60_000,
+        })
+        .await;
+    let MetadataResponse::LeaseGranted { fencing_epoch } = granted else {
+        panic!("no lease seed={seed:#x}: {granted:?}");
+    };
+
+    // As a gateway asks: the group by its name, and the position on `range`.
+    let ensure = |env, group: u128, range: (Uuid, Uuid)| {
+        let group_uuid = Uuid::from_u128(group);
+        MetadataCommand::EnsureGroupMemberCoordinated {
+            env,
+            name: format!("group-{group}"),
+            group_uuid,
+            member_uuid: Uuid::new_v5(&group_uuid, range.1.as_bytes()),
+            topic_uuid: range.0,
+            range_uuid: range.1,
+            coordinator_topic_uuid: own.0,
+            coordinator_range_uuid: own.1,
+            holder_node_uuid: holder,
+            fencing_epoch,
+        }
+    };
+    let commit = |env, group: u128, range: (Uuid, Uuid), offset, expected| {
+        let group_uuid = Uuid::from_u128(group);
+        MetadataCommand::CommitGroupCursorCoordinated {
+            env,
+            group_uuid,
+            member_uuid: Uuid::new_v5(&group_uuid, range.1.as_bytes()),
+            topic_uuid: range.0,
+            range_uuid: range.1,
+            coordinator_topic_uuid: own.0,
+            coordinator_range_uuid: own.1,
+            topic_epoch: 1,
+            range_generation: 0,
+            segment_uuid: Uuid::nil(),
+            segment_generation: 0,
+            segment_root: [0; 32],
+            record_offset: offset,
+            record_index: 0,
+            lineage_transition_id: None,
+            expected_checkpoint_generation: expected,
+            holder_node_uuid: holder,
+            fencing_epoch,
+        }
+    };
+    let leader = cluster.leader_id();
+    let consensus = OpenraftConsensus::new(cluster.leader().raft.clone())
+        .with_store(cluster.leader().store.clone());
+    consensus.set_leader_clock(|| 1_750_000_000_000);
+    // What the leader has written and holds.
+    let written = |cluster: &Cluster| {
+        let leader = cluster.leader();
+        let log = leader.raft.metrics().borrow().last_log_index;
+        let records = leader.store.with_storage(|s| s.state().record_count());
+        (log, records)
+    };
+    let refused = |answer: Result<vtop_meta::CommitReceipt, ConsensusError>| match answer {
+        Ok(receipt) => match receipt.response {
+            MetadataResponse::Rejected(MetadataError::Limit(why)) => why,
+            other => panic!("not refused seed={seed:#x}: {other:?}"),
+        },
+        Err(error) => panic!("not refused seed={seed:#x}: {error}"),
+    };
+
+    // No snapshot yet: nothing is large, whatever the marks say.
+    consensus.set_group_marks(0, 0);
+    let env = cluster.envelope();
+    let first_ask = ensure(env, 1, own);
+    let answer = consensus.propose(first_ask.clone()).await.unwrap();
+    assert!(matches!(answer.response, MetadataResponse::Ack { .. }));
+    let env = cluster.envelope();
+    let answer = consensus.propose(commit(env, 1, own, 5, None)).await;
+    let MetadataResponse::CursorCommitted {
+        checkpoint_generation,
+    } = answer.unwrap().response
+    else {
+        panic!("not committed seed={seed:#x}");
+    };
+
+    let follower = *cluster.nodes.keys().find(|id| **id != leader).unwrap();
+    for id in [leader, follower] {
+        let raft = &cluster.nodes[&id].raft;
+        raft.trigger().snapshot().await.unwrap();
+    }
+    cluster
+        .wait_until("both snapshots", |c| {
+            [leader, follower].iter().all(|id| {
+                let store = &c.nodes[id].store;
+                store.with_storage(|s| s.snapshots().newest().is_some())
+            })
+        })
+        .await;
+
+    // Above the first mark: no new group, by either way of making one.
+    consensus.set_group_marks(0, NO_MARK);
+    let before = written(&cluster);
+    let env = cluster.envelope();
+    let why = refused(consensus.propose(ensure(env, 2, own)).await);
+    assert!(why.contains("new consumer group"), "{why}");
+    let create = MetadataCommand::CreateConsumerGroup {
+        env: cluster.envelope(),
+        name: "by-hand".into(),
+        group_uuid: Uuid::from_u128(3),
+    };
+    refused(consensus.propose(create).await);
+    assert_eq!(written(&cluster), before, "a refusal wrote something");
+
+    // The group that exists: the same request again, the next position, and one
+    // more partition.
+    let again = consensus.propose(first_ask).await.unwrap();
+    assert!(matches!(again.response, MetadataResponse::Ack { .. }));
+    let env = cluster.envelope();
+    let next = commit(env, 1, own, 6, Some(checkpoint_generation));
+    let answer = consensus.propose(next).await.unwrap();
+    let MetadataResponse::CursorCommitted {
+        checkpoint_generation,
+    } = answer.response
+    else {
+        panic!("not committed seed={seed:#x}: {answer:?}");
+    };
+    let env = cluster.envelope();
+    let answer = consensus.propose(ensure(env, 1, peers)).await.unwrap();
+    assert!(matches!(answer.response, MetadataResponse::Ack { .. }));
+
+    // Above the second: no first position, no further member. What exists is
+    // still replaced.
+    consensus.set_group_marks(0, 0);
+    let before = written(&cluster);
+    let env = cluster.envelope();
+    let why = refused(consensus.propose(commit(env, 1, peers, 1, None)).await);
+    assert!(why.contains("new partition of a consumer group"), "{why}");
+    let join = MetadataCommand::JoinConsumerGroup {
+        env: cluster.envelope(),
+        group_uuid: Uuid::from_u128(1),
+        member_uuid: Uuid::from_u128(0x99),
+        expected_group_generation: 2,
+    };
+    refused(consensus.propose(join).await);
+    // Nor another member where a position is stored: it did not store that.
+    let env = cluster.envelope();
+    let mut another = ensure(env, 1, own);
+    if let MetadataCommand::EnsureGroupMemberCoordinated { member_uuid, .. } = &mut another {
+        *member_uuid = Uuid::from_u128(0x99);
+    }
+    refused(consensus.propose(another).await);
+    assert_eq!(written(&cluster), before, "a refusal wrote something");
+    let env = cluster.envelope();
+    let next = commit(env, 1, own, 7, Some(checkpoint_generation));
+    let answer = consensus.propose(next).await.unwrap();
+    assert!(matches!(
+        answer.response,
+        MetadataResponse::CursorCommitted { .. }
+    ));
+    let size = consensus.state_size().unwrap();
+    assert_eq!((size.groups_refused, size.positions_refused), (2, 3));
+
+    // Also when the member behind a stored position left: it comes back.
+    let (group_uuid, member_uuid) = {
+        let group_uuid = Uuid::from_u128(1);
+        (group_uuid, Uuid::new_v5(&group_uuid, own.1.as_bytes()))
+    };
+    let member = MetaKey::GroupMember {
+        group_uuid,
+        member_uuid,
+    };
+    let generation =
+        cluster
+            .leader()
+            .store
+            .with_storage(|storage| match storage.state().record(&member) {
+                Some(MetaValue::GroupMember(member)) => member.generation,
+                other => panic!("no member seed={seed:#x}: {other:?}"),
+            });
+    let leave = MetadataCommand::LeaveConsumerGroup {
+        env: cluster.envelope(),
+        group_uuid,
+        member_uuid,
+        expected_member_generation: generation,
+    };
+    let answer = consensus.propose(leave).await.unwrap();
+    assert!(matches!(answer.response, MetadataResponse::Ack { .. }));
+    let env = cluster.envelope();
+    let answer = consensus.propose(ensure(env, 1, own)).await.unwrap();
+    assert!(
+        matches!(answer.response, MetadataResponse::Ack { .. }),
+        "{answer:?}"
+    );
+
+    // A follower sends the caller to the leader, and counts nothing.
+    let on_follower = OpenraftConsensus::new(cluster.nodes[&follower].raft.clone())
+        .with_store(cluster.nodes[&follower].store.clone());
+    on_follower.set_group_marks(0, 0);
+    let env = cluster.envelope();
+    assert!(matches!(
+        on_follower.propose(ensure(env, 4, own)).await,
+        Err(ConsensusError::NotLeader { .. })
+    ));
+    assert_eq!(on_follower.state_size().unwrap().groups_refused, 0);
+}
+
+/// A command that would add a member to a group nobody made.
+fn join_unknown_group(env: CommandEnvelope) -> MetadataCommand {
+    MetadataCommand::JoinConsumerGroup {
+        env,
+        group_uuid: Uuid::from_u128(1),
+        member_uuid: Uuid::from_u128(2),
+        expected_group_generation: 0,
+    }
+}
+
+/// Have node `id` write a snapshot, and wait until its Raft core is done with
+/// it: the core uses the store once more, for the log that is covered now.
+async fn snapshot_on(cluster: &mut Cluster, id: NodeId) {
+    let env = cluster.envelope();
+    cluster
+        .write(register_cmd(env, Uuid::from_u128(0x10)))
+        .await;
+    cluster.nodes[&id].raft.trigger().snapshot().await.unwrap();
+    cluster
+        .wait_until("the snapshot", |c| {
+            c.nodes[&id].raft.metrics().borrow().snapshot.is_some()
+        })
+        .await;
+}
+
+/// A snapshot holds the storage lock for as long as it is written. A group
+/// command does not wait for it below the marks, and above them it waits
+/// without keeping a thread of the runtime. On a follower, whose answer needs
+/// nothing else from the store.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_group_command_holds_no_thread_while_a_snapshot_is_written() {
+    use std::sync::mpsc;
+    use vtop_meta::{Consensus, ConsensusError, OpenraftConsensus};
+
+    let seed = SEED ^ 0x7361;
+    let mut cluster = Cluster::boot(seed).await;
+    let leader = cluster.leader_id();
+    let follower = *cluster.nodes.keys().find(|id| **id != leader).unwrap();
+    snapshot_on(&mut cluster, follower).await;
+    let node = &cluster.nodes[&follower];
+    let consensus = OpenraftConsensus::new(node.raft.clone()).with_store(node.store.clone());
+
+    // Holds the lock as a snapshot does, until told, or for ten seconds. Then
+    // it says so: somebody waited for it.
+    let store = node.store.clone();
+    let (held, holds) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        store.with_storage(|_| {
+            held.send(()).unwrap();
+            finished.recv_timeout(Duration::from_secs(10)).is_ok()
+        })
+    });
+    holds.recv().unwrap();
+
+    let command = join_unknown_group(cluster.envelope());
+    let below = consensus.propose(command.clone()).await;
+    assert!(
+        matches!(below, Err(ConsensusError::NotLeader { .. })),
+        "{below:?}"
+    );
+    consensus.set_group_marks(0, 0);
+    let above = consensus.propose(command);
+    tokio::pin!(above);
+    let waits = tokio::time::timeout(Duration::from_secs(1), &mut above).await;
+    assert!(waits.is_err(), "judged without the state: {waits:?}");
+    let _ = finish.send(());
+    assert!(writer.join().unwrap(), "a thread waited for the lock");
+    let above = above.await;
+    assert!(
+        matches!(above, Err(ConsensusError::NotLeader { .. })),
+        "{above:?}"
+    );
+}
+
+/// The wait for the state has an end: then the caller is told to try again, and
+/// not that the group is refused.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_group_command_does_not_wait_for_the_state_without_end() {
+    use std::sync::mpsc;
+    use vtop_meta::{Consensus, ConsensusError, OpenraftConsensus};
+
+    let seed = SEED ^ 0x7363;
+    let mut cluster = Cluster::boot(seed).await;
+    let leader = cluster.leader_id();
+    snapshot_on(&mut cluster, leader).await;
+    // Until then the leader reads its log for the others, and needs the lock.
+    cluster
+        .wait_until("every node has it all", |c| {
+            let last = c.nodes[&leader].raft.metrics().borrow().last_log_index;
+            c.nodes.values().all(|node| {
+                let applied = node.raft.metrics().borrow().last_applied;
+                applied.map(|id| id.index) == last
+            })
+        })
+        .await;
+    let node = &cluster.nodes[&leader];
+    let consensus = OpenraftConsensus::new(node.raft.clone()).with_store(node.store.clone());
+    consensus.set_group_marks(0, 0);
+
+    // Holds the lock until told, or for ten seconds of real time.
+    let store = node.store.clone();
+    let (held, holds) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let writer = std::thread::spawn(move || {
+        store.with_storage(|_| {
+            held.send(()).unwrap();
+            finished.recv_timeout(Duration::from_secs(10)).is_ok()
+        })
+    });
+    holds.recv().unwrap();
+
+    let command = join_unknown_group(cluster.envelope());
+    let answer = tokio::time::timeout(Duration::from_secs(30), consensus.propose(command)).await;
+    let _ = finish.send(());
+    assert!(writer.join().unwrap(), "a thread waited for the lock");
+    match answer {
+        Ok(Err(ConsensusError::Refused(why))) => assert!(why.contains("Try again"), "{why}"),
+        other => panic!("not told to try again seed={seed:#x}: {other:?}"),
+    }
+    assert_eq!(consensus.state_size().unwrap().positions_refused, 0);
+}
+
+/// A leader that does not reach the others may have been replaced, and the group
+/// may exist by now. It says "try again" as well.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leader_that_is_cut_off_refuses_no_group_for_good() {
+    use vtop_meta::{Consensus, ConsensusError, MetadataError, OpenraftConsensus};
+
+    let seed = SEED ^ 0x7364;
+    let mut cluster = Cluster::boot(seed).await;
+    let leader = cluster.leader_id();
+    snapshot_on(&mut cluster, leader).await;
+    let command = MetadataCommand::CreateConsumerGroup {
+        env: cluster.envelope(),
+        name: "new".into(),
+        group_uuid: Uuid::from_u128(1),
+    };
+    let node = &cluster.nodes[&leader];
+    let consensus = OpenraftConsensus::new(node.raft.clone()).with_store(node.store.clone());
+    consensus.set_group_marks(0, 0);
+
+    cluster.router.isolate(leader);
+    match consensus.propose(command.clone()).await {
+        Err(ConsensusError::Refused(why)) => assert!(why.contains("Try again"), "{why}"),
+        other => panic!("not to be tried again seed={seed:#x}: {other:?}"),
+    }
+    assert_eq!(consensus.state_size().unwrap().groups_refused, 0);
+
+    cluster.router.heal(leader);
+    let answer = consensus.propose(command).await.unwrap();
+    assert!(
+        matches!(
+            answer.response,
+            MetadataResponse::Rejected(MetadataError::Limit(_))
+        ),
+        "{answer:?}"
+    );
+    assert_eq!(consensus.state_size().unwrap().groups_refused, 1);
+}
+
+/// A leader that has not applied the entries of the term before cannot tell a
+/// new group from one that is in them. It says "try again" instead of an answer
+/// that is final for the client.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_leader_behind_its_log_refuses_no_group_for_good() {
+    use vtop_meta::{Consensus, ConsensusError, MetadataError, OpenraftConsensus};
+
+    let seed = SEED ^ 0x7362;
+    let mut cluster = Cluster::boot(seed).await;
+    let old_leader = cluster.leader_id();
+    let new_leader = *cluster.nodes.keys().find(|id| **id != old_leader).unwrap();
+    snapshot_on(&mut cluster, new_leader).await;
+    let node = &cluster.nodes[&new_leader];
+    let consensus = OpenraftConsensus::new(node.raft.clone()).with_store(node.store.clone());
+    consensus.set_group_marks(0, 0);
+
+    // It wins, and no append of its own arrives anywhere: it commits nothing.
+    cluster.router.isolate(old_leader);
+    cluster.router.mute_appends_from(new_leader);
+    // Past the lease the other survivor still grants the old leader.
+    tokio::time::advance(Duration::from_millis(20_001)).await;
+    node.raft.trigger().elect().await.unwrap();
+    cluster
+        .wait_until("the survivor leads", |c| {
+            c.nodes[&new_leader].raft.metrics().borrow().state == ServerState::Leader
+        })
+        .await;
+    let command = MetadataCommand::CreateConsumerGroup {
+        env: CommandEnvelope {
+            request_id: Uuid::from_u128(0x7362),
+            issued_at_ms: 1_750_000_000_000,
+        },
+        name: "new".into(),
+        group_uuid: Uuid::from_u128(1),
+    };
+    match consensus.propose(command.clone()).await {
+        Err(ConsensusError::Refused(why)) => {
+            assert!(why.contains("Try again"), "{why}");
+            // It says so by itself, without asking the others first.
+            assert!(why.contains("has not applied the log"), "{why}");
+        }
+        other => panic!("not to be tried again seed={seed:#x}: {other:?}"),
+    }
+    assert_eq!(consensus.state_size().unwrap().groups_refused, 0);
+
+    // The other survivor hears it, and its first entry is applied.
+    cluster.router.unmute_appends_from(new_leader);
+    let raft = &cluster.nodes[&new_leader].raft;
+    for turn in 0.. {
+        let metrics = raft.metrics().borrow().clone();
+        if metrics.last_applied.map(|id| id.leader_id.term) == Some(metrics.current_term) {
+            break;
+        }
+        assert!(
+            turn < 10_000,
+            "its first entry is not applied seed={seed:#x}"
+        );
+        if turn % 100 == 0 {
+            let _ = raft.trigger().heartbeat().await;
+        }
+        tokio::time::advance(Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+    }
+    let answer = consensus.propose(command).await.unwrap();
+    assert!(
+        matches!(
+            answer.response,
+            MetadataResponse::Rejected(MetadataError::Limit(_))
+        ),
+        "{answer:?}"
+    );
 }

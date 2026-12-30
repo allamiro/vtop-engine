@@ -80,6 +80,35 @@ After the first install, bootstrap the metadata Raft group once. The steps are
 printed by the chart's post-install notes and described in
 [Kubernetes with Helm](../deploy/kubernetes.md#steps).
 
+## Memory for a large metadata state
+
+The default memory limit is 2 GiB for each pod. A metadata node holds its state several times
+while it builds a snapshot and is sent another one, so the limit is used up when
+`vtop_meta_snapshot_bytes` is at about 128 MiB. Then the pod ends with `OOMKilled` and restarts,
+again and again. Raise the limit before that: about 16 times the snapshot, which is an estimate
+and was not measured.
+
+- Separated mode: `deployment.meta.resources`.
+- Co-located mode (the default): `resources`, with the share of the data role on top.
+
+**Copy the whole block into `deployment.meta.resources`, not only the memory.** It takes the
+place of `resources` for the metadata pods, and nothing is merged: a value that you leave out is
+not set at all. With the defaults and a limit for a snapshot of 256 MiB:
+
+```text
+deployment:
+  meta:
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: "2"
+        memory: 4Gi
+```
+
+The [table of sizes](../operate/runbooks.md#memory-for-a-large-metadata-state) is in the runbook.
+
 ## The Kafka gateway on a replicated range
 
 With `data.topology: replicated` and `data.kafka.enabled: true` every pod

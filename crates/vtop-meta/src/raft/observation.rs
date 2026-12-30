@@ -97,6 +97,11 @@ pub struct MetaStateSize {
     pub records: u64,
     /// Size of the newest published snapshot file; `None` before the first.
     pub newest_snapshot_bytes: Option<u64>,
+    /// New consumer groups this node refused as leader because the state is
+    /// large, since it started ([`crate::raft::group_room`]).
+    pub groups_refused: u64,
+    /// The same for a new member or position of a group that exists.
+    pub positions_refused: u64,
 }
 
 #[cfg(test)]

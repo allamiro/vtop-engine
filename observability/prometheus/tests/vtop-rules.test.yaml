@@ -1263,7 +1263,7 @@ tests:
         instance: meta-1:9601
       exp_annotations:
         summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
-        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB. Above 192 MiB no new consumer group is taken, and a node that has to write one above 512 MiB ends its process. Every metadata node keeps the whole state in memory, and several times while it takes a snapshot: check its memory limit, by an estimate 1 GiB for a snapshot of 64 MiB. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
   - eval_time: 960m
     alertname: VtopRangeWithoutLeader
@@ -1311,7 +1311,7 @@ tests:
         instance: meta-1:9601
       exp_annotations:
         summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
-        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB. Above 192 MiB no new consumer group is taken, and a node that has to write one above 512 MiB ends its process. Every metadata node keeps the whole state in memory, and several times while it takes a snapshot: check its memory limit, by an estimate 1 GiB for a snapshot of 64 MiB. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
   - eval_time: 960m
     alertname: VtopEpochHistoryBroken
@@ -3557,7 +3557,7 @@ tests:
         summary: "Range r1 (telemetry) is one failure from losing its write quorum"
         description: "The range's leader has had no lasting replication stream to 1 of its followers for 10 minutes, and is not catching them up. No replica is left to spare: the next one to fail stops writes, if they have not stopped already, and can leave the range without a leader. Find out now why the replica is missing: whether its node is up, whether vtop_broker_epoch_history_write_pending is 1 on it or on the leader (that node's disk is full: free space, then wait), whether VtopEpochHistoryBroken is firing for it, and whether it is below the leader's catch-up horizon. If a replica's disk was lost, replaced or restored from a copy, do not start it: its vote can elect a replica that lacks acknowledged records, and they are lost. The runbook says what to do instead."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtoprangeshortofreplicas"
-- name: "VtopMetaStateGrowing: fires on a snapshot over a quarter of its bound, however slowly it grew"
+- name: "VtopMetaStateGrowing: fires on a snapshot over 64 MiB, however slowly it grew"
   interval: 1m
   input_series:
   - series: vtop_meta_state_records{job="vtop-node",instance="meta-1:9601"}
@@ -3577,7 +3577,7 @@ tests:
         instance: meta-1:9601
       exp_annotations:
         summary: "The metadata state on meta-1:9601 keeps growing, or its snapshot is over 64 MiB"
-        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB, a quarter of the most a snapshot may hold: a node that has to write a larger one ends its process. Every metadata node keeps the whole state in memory. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
+        description: "Either the replicated metadata state gained more than 1,000 records in 6 hours and is still gaining them, or its newest snapshot is over 64 MiB. Above 192 MiB no new consumer group is taken, and a node that has to write one above 512 MiB ends its process. Every metadata node keeps the whole state in memory, and several times while it takes a snapshot: check its memory limit, by an estimate 1 GiB for a snapshot of 64 MiB. The usual cause is a range minting fencing epochs, one record each: see whether VtopFencingEpochChurn is firing. If not, look for something creating topics, groups or cursors."
         runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetastategrowing"
 - name: "A follower whose disk is full: the ticket, the page that names the disk, the page for the range; all clear once it has room (#727)"
   interval: 1m
@@ -3794,3 +3794,63 @@ tests:
   - expr: min by (namespace, follower) ( clamp_max( vtop_broker_follower_connected * ( min_over_time(vtop_broker_follower_connected[90s]) + (avg_over_time(vtop_broker_follower_connected[10m]) >= bool 0.5) > bool 0 ) + ( (delta(vtop_broker_follower_lag_records[1m]) < bool 0) or vtop_broker_follower_connected * 0 ), 1 ) ) < 1
     eval_time: 12m
     exp_samples: []
+- name: "VtopMetaSnapshotLarge: pages over 128 MiB, and not before"
+  interval: 1m
+  input_series:
+  - series: vtop_meta_snapshot_bytes{job="vtop-node",instance="meta-1:9601"}
+    values: '134217728x30 134217729x30'
+  alert_rule_test:
+  - eval_time: 30m
+    alertname: VtopMetaSnapshotLarge
+    exp_alerts: []
+  - eval_time: 39m
+    alertname: VtopMetaSnapshotLarge
+    exp_alerts: []
+  - eval_time: 42m
+    alertname: VtopMetaSnapshotLarge
+    exp_alerts:
+    - exp_labels:
+        severity: page
+        job: vtop-node
+        instance: meta-1:9601
+      exp_annotations:
+        summary: "The metadata snapshot on meta-1:9601 is over 128 MiB"
+        description: "The replicated metadata state is large and does not shrink by itself. Above 192 MiB no new consumer group is taken. A metadata node of a release before v0.12.17 stops for good when its snapshot passes 256 MiB, and a newer one at 512 MiB; every voter holds the same state, so they get there together. Find what adds records now, and check the memory limit of the metadata nodes: by an estimate 2 GiB for a snapshot of 128 MiB, 4 GiB for 256 MiB, 8 GiB for 512 MiB. A pod with less ends with OOMKilled again and again while it catches up: raise the limit, and delete nothing."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetasnapshotlarge"
+- name: "VtopMetaGroupsRefused: one refusal is enough, also one before the first scrape, and it clears"
+  interval: 1m
+  input_series:
+  - series: vtop_meta_group_refusals_total{job="vtop-node",instance="meta-1:9601",what="group"}
+    values: '0x20 1x100'
+  - series: vtop_meta_group_refusals_total{job="vtop-node",instance="meta-1:9601",what="position"}
+    values: '0x120'
+  - series: vtop_meta_group_refusals_total{job="vtop-node",instance="meta-2:9601",what="position"}
+    values: '_x60 3x60'
+  alert_rule_test:
+  - eval_time: 20m
+    alertname: VtopMetaGroupsRefused
+    exp_alerts: []
+  - eval_time: 22m
+    alertname: VtopMetaGroupsRefused
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-1:9601
+        what: group
+      exp_annotations:
+        summary: "Consumer groups are refused on meta-1:9601: the metadata state is too large"
+        description: "The metadata leader refused a new consumer group (what=group) or a new partition of a known one (what=position), because the metadata snapshot is over 192 or 224 MiB. The client was answered INVALID_GROUP_ID and nothing of it was stored: a consumer that ignores that starts at its auto.offset.reset next time, and with latest it skips records. Groups that exist go on committing. Find what makes new groups; the state does not shrink by itself."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetagroupsrefused"
+  - eval_time: 90m
+    alertname: VtopMetaGroupsRefused
+    exp_alerts:
+    - exp_labels:
+        severity: ticket
+        job: vtop-node
+        instance: meta-2:9601
+        what: position
+      exp_annotations:
+        summary: "Consumer groups are refused on meta-2:9601: the metadata state is too large"
+        description: "The metadata leader refused a new consumer group (what=group) or a new partition of a known one (what=position), because the metadata snapshot is over 192 or 224 MiB. The client was answered INVALID_GROUP_ID and nothing of it was stored: a consumer that ignores that starts at its auto.offset.reset next time, and with latest it skips records. Groups that exist go on committing. Find what makes new groups; the state does not shrink by itself."
+        runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetagroupsrefused"

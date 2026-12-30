@@ -44,6 +44,7 @@ pub mod consensus;
 pub mod convert;
 mod directory_lock;
 pub mod election_jitter;
+pub mod group_room;
 pub mod log_store;
 pub mod network;
 pub mod node;

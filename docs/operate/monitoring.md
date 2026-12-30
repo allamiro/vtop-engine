@@ -97,6 +97,8 @@ test, a runbook section, and an objective on [Service level objectives](slos.md)
 | [VtopPromotionsRefused](runbooks.md#vtoppromotionsrefused) | page | `vtop_broker_promotion_refusals_total` still rising after 10 minutes: no replica can take the range over, so it has no leader |
 | [VtopFencingEpochChurn](runbooks.md#vtopfencingepochchurn) | page | More than 30 new fencing epochs for a range in an hour (`vtop_broker_meta_fencing_epoch`), held for 5 minutes |
 | [VtopMetaStateGrowing](runbooks.md#vtopmetastategrowing) | ticket | `vtop_meta_state_records` up by more than 1,000 in 6 hours and still rising, or `vtop_meta_snapshot_bytes` over 64 MiB, for 2 hours |
+| [VtopMetaSnapshotLarge](runbooks.md#vtopmetasnapshotlarge) | page | `vtop_meta_snapshot_bytes` over 128 MiB for 10 minutes: above 192 MiB no new consumer group is taken |
+| [VtopMetaGroupsRefused](runbooks.md#vtopmetagroupsrefused) | ticket | Any `vtop_meta_group_refusals_total` in an hour: the metadata state is too large for a new consumer group (`what="group"`) or a new partition of one (`what="position"`) |
 
 The thresholds are defaults, listed at the top of the file. The rules route
 nowhere by themselves: point Prometheus at your Alertmanager and route on the

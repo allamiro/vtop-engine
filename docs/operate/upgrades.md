@@ -20,6 +20,46 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.12.16 to v0.12.17
+
+### A large metadata state
+
+This is for a cluster. Before the upgrade, look at `vtop_meta_snapshot_bytes` on the metadata
+nodes, or at the size of the newest `.vmsnap` file in a metadata node's data directory.
+
+| Newest snapshot | What changes with this release |
+|---|---|
+| under 128 MiB | nothing |
+| over 128 MiB | [VtopMetaSnapshotLarge](runbooks.md#vtopmetasnapshotlarge) fires, if you load the new rules. Look at the [memory limit](runbooks.md#memory-for-a-large-metadata-state) |
+| over 192 MiB | **a consumer group that the cluster does not know yet is refused.** Its client gets INVALID_GROUP_ID. Groups that exist go on, on new partitions too |
+| over 224 MiB | a new partition of a known group is refused as well. A member can still move the positions it has stored |
+| over 256 MiB | the metadata nodes have stopped, and this release starts them again |
+
+It does not matter what made the state large. If it is records of lease epochs, new groups are
+refused all the same.
+
+**If you are over 192 MiB:**
+
+1. **Before the upgrade, let each new group that you will need commit once,** on every partition it
+   reads. After it, use the name of a group that is not used any more: seek to where the consumer
+   should start, and commit that first.
+2. **Give every metadata node enough memory:** 4 GiB for a snapshot of 256 MiB, 8 GiB for 512 MiB. A
+   node that is sent a snapshot holds several copies of it for a moment. This is an estimate and was not
+   measured ([the table](runbooks.md#memory-for-a-large-metadata-state)). The Helm chart's default limit,
+   2 GiB, is used up at about 128 MiB.
+3. **Upgrade every metadata node.** The limits hold only while the leader runs this release, and a node
+   of an older one stops when the snapshot passes 256 MiB.
+4. **Find what adds records and stop it**
+   ([VtopMetaStateGrowing](runbooks.md#vtopmetastategrowing)). Nothing removes a consumer group, so the
+   snapshot does not shrink. Records of lease epochs stay in v0.12.x; v0.13.0 can fold them.
+
+**If the metadata nodes have stopped because the snapshot passed 256 MiB,** install this release on all
+of them and start them all. There is no leader until most of them run, so do not wait for one node
+before you go on to the next. Keep the data directories as they are.
+
+**Going back.** While the snapshot is over 256 MiB there is no way back: an older release refuses the
+file and does not start. Under 256 MiB, v0.12.16 reads everything this release leaves behind.
+
 ## Upgrading from v0.12.15 to v0.12.16
 
 > **On a cluster:** upgrade every node (`vtop-node`), metadata nodes and data nodes. The release has a
