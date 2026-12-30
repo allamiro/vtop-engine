@@ -1978,8 +1978,8 @@ client configuration without `peers`, or compare the `node_id` in the answer.
   `vtopctl meta change-membership --voters ...`, without the old node.
   Live-chaos scenario 03 does exactly this.
 - **The node stopped while it installed a snapshot from the leader.** A full
-  disk, a kill, or a snapshot that needs a newer release.
-  Remove the cause and start the node. On releases before v0.12.17 it could then stop
+  disk or a kill, and on releases before v0.12.17 also a snapshot that needs a
+  newer release. Remove the cause and start the node. On those releases it could then stop
   again and again, with `breaks contiguity` or `the applied frontier is` in the
   last line: its file `meta.purged` named the end of a snapshot that was never
   installed. A newer release corrects that when it starts, says so in one line,
@@ -2025,8 +2025,10 @@ client configuration without `peers`, or compare the `node_id` in the answer.
     the leader has, and B is the id of the node that warns. Compare both with
     `cluster_id` in the configuration of the other voters. If B is wrong, stop
     the node that warns and correct its configuration. Only if A is wrong, stop
-    the node that is named. With any other reason, restart the leader, so that
-    another voter leads and sends its own snapshot.
+    the node that is named. When it names a feature level that this node does not
+    support, or a newer release, upgrade the node that warns. It goes on without
+    the snapshot, but it does not catch up before that. With any other reason,
+    restart the leader, so that another voter leads and sends its own snapshot.
   - *Any other reason, or one node that all the others refuse.* Stop the node
     that is named, and replace it if it belongs to the group. If it does not, see
     [After you remove a metadata node](../deploy/cluster-plane.md#after-you-remove-a-metadata-node).
