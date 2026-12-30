@@ -89,7 +89,7 @@ pub const DEFAULT_UNREACHABLE_BACKOFF: std::time::Duration = std::time::Duration
 /// but the leader did not hear of it: it sent the whole snapshot again, and once
 /// more after that if it had taken a new one meanwhile. An install writes the
 /// file once, and reads, hashes and decodes it several times. For the largest
-/// snapshot (256 MiB) that is estimated, not measured, at 5 to 18 seconds on a
+/// snapshot (512 MiB) that is estimated, not measured, at 10 to 35 seconds on a
 /// disk of 125 MB/s.
 pub(crate) const SNAPSHOT_INSTALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 

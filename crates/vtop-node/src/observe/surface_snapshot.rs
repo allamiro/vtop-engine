@@ -87,6 +87,8 @@ impl MetaStateSizeSource for NoState {
         Some(MetaStateSize {
             records: 0,
             newest_snapshot_bytes: None,
+            groups_refused: 0,
+            positions_refused: 0,
         })
     }
 }
