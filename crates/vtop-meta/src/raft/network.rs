@@ -769,7 +769,8 @@ pub struct RaftPeerHandler {
     cluster_id: Uuid,
     snapshots: Arc<Mutex<SnapshotReceiver>>,
     /// One whole snapshot is checked and installed at a time. The check reads it
-    /// into a state of its own, about as large as the file, and drops that.
+    /// into a state of its own, which can need several times the memory of the
+    /// file, and drops that.
     checks: Arc<Semaphore>,
     /// The highest term of a committed entry that openraft has named here, 0
     /// before the first. The committed entry can have a later one by now, and
@@ -1344,6 +1345,56 @@ mod tests {
                 "entry 20 is number 19 in the library"
             );
         }
+    }
+
+    /// A state that this build cannot read does not get to the storage, and the
+    /// next snapshot is installed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_node_goes_on_after_a_snapshot_it_cannot_read() {
+        use crate::command::SUPPORTED_FEATURE_LEVEL;
+        use crate::state::MetaStateMachine;
+        use crate::storage::snapshot::{decode_snapshot_file, encode_snapshot_file};
+        let node = new_node().await;
+        let handler = node.peer_handler.as_ref();
+        let whole = whole_snapshot(6, 1, 10);
+        let (file, _) =
+            decode_snapshot_file(std::path::Path::new("whole"), CLUSTER, &whole.data).unwrap();
+        let above = MetaStateMachine::at_feature_level_for_test(SUPPORTED_FEATURE_LEVEL + 1)
+            .encode_snapshot()
+            .unwrap();
+        for state in [vec![7; 200], above] {
+            let data = encode_snapshot_file(
+                CLUSTER,
+                file.last_index,
+                file.last_term,
+                &file.membership,
+                &file.snapshot_id,
+                &state,
+                file.membership_log_id,
+            )
+            .unwrap();
+            let request = PeerInstallRequest {
+                data,
+                ..whole.clone()
+            };
+            let answer = handler.handle_install(request).await;
+            assert!(
+                matches!(
+                    answer,
+                    Err(TransportError::PeerRefused(PeerRefusal::Snapshot(_)))
+                ),
+                "{answer:?}"
+            );
+        }
+        let answer = handler.handle_install(whole.clone()).await;
+        assert_eq!(answer.unwrap().vote, whole.vote);
+        let mut metrics = node.consensus.raft().metrics();
+        let ten = metrics.wait_for(|now| now.last_applied.is_some_and(|id| id.index == 9));
+        let ten = tokio::time::timeout(std::time::Duration::from_secs(30), ten).await;
+        assert!(
+            matches!(ten, Ok(Ok(_))),
+            "entry 10 is number 9 in the library"
+        );
     }
 
     /// Wait until `node` has applied entry `index`, which is one lower in the

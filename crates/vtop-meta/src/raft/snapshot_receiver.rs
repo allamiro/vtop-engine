@@ -4,8 +4,11 @@
 //! here, and openraft gets the whole snapshot when it is the one its message
 //! names.
 
+use crate::command::SUPPORTED_FEATURE_LEVEL;
 use crate::raft::convert::{raft_log_id, to_meta_index, to_raft_index};
 use crate::raft::type_config::{MetaRaftTypeConfig, NodeId};
+use crate::state::MetaStateMachine;
+use crate::storage::codec_corrupt;
 use crate::storage::snapshot::{decode_snapshot_file, MAX_SNAPSHOT_FILE_BYTES};
 use crate::transport::PeerRefusal;
 use openraft::raft::InstallSnapshotRequest;
@@ -145,10 +148,13 @@ impl SnapshotReceiver {
 }
 
 /// The file is whole, of this cluster, and ends at `named`, the entry the
-/// message names, and not after `bound`.
+/// message names, and not after `bound`. This build can read the state in it.
 ///
-/// The membership is not compared. The message can have the newest one the
-/// leader has applied, and that can be newer than the snapshot.
+/// The storage looks at the file and its state again when it installs them. A
+/// reason to refuse one belongs here too: here the node goes on.
+///
+/// The membership is not compared. A leader of an earlier release can send the
+/// newest one it has applied, and that can be newer than the snapshot.
 pub(crate) fn check_snapshot(
     cluster_id: Uuid,
     named: Option<LogId<NodeId>>,
@@ -156,8 +162,7 @@ pub(crate) fn check_snapshot(
     bytes: &[u8],
 ) -> Result<(), PeerRefusal> {
     let from = Path::new("the snapshot from the leader");
-    // The state is dropped at once: it is as large as the file.
-    let (file, _) = decode_snapshot_file(from, cluster_id, bytes)
+    let (file, payload) = decode_snapshot_file(from, cluster_id, bytes)
         .map_err(|error| PeerRefusal::Snapshot(error.to_string()))?;
     if file.last_index > bound {
         return Err(PeerRefusal::Snapshot(format!(
@@ -182,6 +187,16 @@ pub(crate) fn check_snapshot(
             entry(named)
         )));
     }
+    let state = MetaStateMachine::decode_snapshot(&payload)
+        .map_err(|error| PeerRefusal::Snapshot(codec_corrupt(from, &error).to_string()))?;
+    drop(payload);
+    if state.feature_level() > SUPPORTED_FEATURE_LEVEL {
+        return Err(PeerRefusal::Snapshot(format!(
+            "it is at feature level {}, and this node supports up to level \
+             {SUPPORTED_FEATURE_LEVEL}. Upgrade this node",
+            state.feature_level()
+        )));
+    }
     Ok(())
 }
 
@@ -201,15 +216,23 @@ mod tests {
         Vote::new_committed(4, 1)
     }
 
+    fn state(feature_level: u32) -> Vec<u8> {
+        MetaStateMachine::at_feature_level_for_test(feature_level)
+            .encode_snapshot()
+            .unwrap()
+    }
+
     fn file(cluster: Uuid, last_index: u64) -> Vec<u8> {
+        file_with(cluster, last_index, &state(SUPPORTED_FEATURE_LEVEL))
+    }
+
+    fn file_with(cluster: Uuid, last_index: u64, state: &[u8]) -> Vec<u8> {
         let membership = MetaMembership {
             voters: vec![MetaNodeId(1), MetaNodeId(2)],
             learners: Vec::new(),
             joint_outgoing: None,
         };
-        // The state is not looked at here, the storage does that.
-        let state = [7; 200];
-        encode_snapshot_file(cluster, last_index, 3, &membership, "id", &state, None).unwrap()
+        encode_snapshot_file(cluster, last_index, 3, &membership, "id", state, None).unwrap()
     }
 
     fn part(bytes: &[u8], range: Range<usize>) -> InstallSnapshotRequest<MetaRaftTypeConfig> {
@@ -447,6 +470,18 @@ mod tests {
         assert!(unused(check(b"no snapshot")).contains("checksum"));
         let foreign = file(Uuid::from_u128(1), 10);
         assert!(unused(check(&foreign)).contains("belongs to cluster"));
+    }
+
+    #[test]
+    fn a_snapshot_has_a_state_that_this_build_can_read() {
+        let refused = |state: &[u8]| unused(check(&file_with(CLUSTER, 10, state)));
+        let whole = state(SUPPORTED_FEATURE_LEVEL);
+        assert_eq!(check(&file_with(CLUSTER, 10, &whole)), Ok(()));
+        assert!(refused(&whole[..whole.len() - 1]).contains("corrupt"));
+        assert!(refused(&[7; 200]).contains("snapshot payload version"));
+        let above = SUPPORTED_FEATURE_LEVEL + 1;
+        let reason = refused(&state(above));
+        assert!(reason.contains(&format!("level {above}")), "{reason}");
     }
 
     /// The entries after a snapshot need numbers, too. And the group whose

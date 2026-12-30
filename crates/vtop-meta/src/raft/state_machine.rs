@@ -286,7 +286,9 @@ impl RaftStateMachine<MetaRaftTypeConfig> for MetaRaftStateMachine {
 
 /// #743: a follower never installs a snapshot, and no voter applies a raise,
 /// above the feature level this build supports. Each is a storage error,
-/// which stops this node's Raft engine; nothing is written first.
+/// which stops this node's Raft engine; nothing is written first. A snapshot
+/// that another node sends does not come that far: `snapshot_receiver` refuses
+/// it, and the node goes on.
 #[cfg(test)]
 mod feature_level_refusal_tests {
     use super::*;
