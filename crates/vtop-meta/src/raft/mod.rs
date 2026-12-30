@@ -40,6 +40,7 @@
 #![allow(clippy::result_large_err)]
 
 pub mod audit_delivery;
+pub mod compare_voters;
 pub mod consensus;
 pub mod convert;
 pub mod election_jitter;
@@ -48,6 +49,7 @@ pub mod log_store;
 pub mod network;
 pub mod node;
 pub mod observation;
+pub mod raise_term;
 mod snapshot_receiver;
 pub mod state_machine;
 pub mod store;

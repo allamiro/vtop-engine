@@ -518,7 +518,7 @@ pub struct Metrics {
 
 /// The values of `action` on `vtop_audit_events_total` (#694); the same set
 /// as `vtop_observe::audit::Action`.
-pub const AUDIT_ACTIONS: [&str; 15] = [
+pub const AUDIT_ACTIONS: [&str; 16] = [
     "ledger.replay",
     "ledger.prune",
     "ledger.migrate",
@@ -528,6 +528,7 @@ pub const AUDIT_ACTIONS: [&str; 15] = [
     "cluster.enable_features",
     "cluster.create_topic",
     "cluster.propose",
+    "meta.raise_term",
     "node.repair",
     "node.reconfigure_range",
     "promotion.attest",

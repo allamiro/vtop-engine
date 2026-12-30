@@ -794,6 +794,13 @@ impl MetaStorage {
         self.audited.pin(self.last_applied_index)
     }
 
+    /// The applied frontier as it is on the disk. It is saved after the state
+    /// machine took the entry and before anybody hears of it, so what it names
+    /// was committed.
+    pub fn applied_frontier(&self) -> Option<AppliedFrontier> {
+        self.applied.get()
+    }
+
     /// Whether a durable `meta.applied` file is present.
     pub fn has_applied_frontier(&self) -> bool {
         self.applied.get().is_some()

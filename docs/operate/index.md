@@ -113,6 +113,15 @@ archive is complete, then the procedures you will need less often.
     [:octicons-arrow-right-24: A replica's disk was lost](lost-replica-disk.md) ·
     [Compare two replicas](compare-replicas.md)
 
+-   **The metadata group has no leader**
+
+    ---
+
+    The voters run and elect nobody for minutes: how to tell, how to compare
+    them, and the steps with `vtopctl meta raise-term`.
+
+    [:octicons-arrow-right-24: The metadata group has no leader](metadata-without-a-leader.md)
+
 -   **Whole-file archives**
 
     ---

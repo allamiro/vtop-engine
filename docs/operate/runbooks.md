@@ -1966,7 +1966,7 @@ client configuration without `peers`, or compare the `node_id` in the answer.
 - **It ends at once, and the line says `the file changed while the log was
   opened`.** Another process wrote to the directory in that moment, and the lock
   did not stop the two. Either that process is a release that takes no lock
-  (v0.12.16 and older), or a node could not lock and logged `warning: cannot
+  (one before v0.12.17), or a node could not lock and logged `warning: cannot
   lock`, for example on a filesystem without locks. Look for the other process,
   as above.
 - **The disk failed, or the log names damaged data.** Do not start the node
@@ -1998,6 +1998,9 @@ client configuration without `peers`, or compare the `node_id` in the answer.
   goes on. Compare `term` of every voter in `vtopctl meta status`, and ask for
   help while the group still has a leader. Do not delete or restore a metadata
   directory.
+- **Every voter runs, and none becomes the leader for minutes, or two say that
+  they lead.** See
+  [The metadata group has no leader](metadata-without-a-leader.md).
 - **A voter warns that a request or an answer of another node is refused.** The
   line contains `metadata node`, names the node it came from, and gives the
   reason. The reason is only in the log of the node that refuses: the other one
@@ -2012,7 +2015,7 @@ client configuration without `peers`, or compare the `node_id` in the answer.
     too long.
   - *The clocks agree, and one voter refuses all the others.* It was away while
     their terms rose, or its directory is an older copy. Replace it as for a
-    failed disk, above.
+    failed disk, above. Do not raise its term.
   - *The snapshot in it is not used, a part of a snapshot does not follow, or
     another snapshot is being checked.* Compare the node that is named with the
     leader in `vtopctl meta status`. If it is another node, and it does not stop
@@ -3297,7 +3300,8 @@ and the network and certificates of the peer port between them.
 
 **What to do.** Restore the connection, or start the voters that are down, each on
 the disk it had. Never start one empty under the same node id. Do not change the
-membership to get a majority.
+membership to get a majority. If all voters run and reach each other, see
+[The metadata group has no leader](metadata-without-a-leader.md).
 
 **When it is safe to ignore.** Never, except for a group that was just started and
 whose other voters are not up yet.
