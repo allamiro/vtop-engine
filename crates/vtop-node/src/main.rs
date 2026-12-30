@@ -27,6 +27,9 @@ mod promotion;
 #[cfg(test)]
 mod promotion_crash_sweep;
 mod rivals;
+#[cfg(test)]
+#[path = "../../vtop-adapters/src/test_logs.rs"]
+mod test_logs;
 mod tls;
 mod unknown_leader;
 mod version_report;

@@ -2388,6 +2388,14 @@ mod tests {
     }
 
     impl EventLog {
+        /// This thread's events until the guard is dropped.
+        fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+            crate::test_logs::keep_every_line_capturable();
+            let log = Self::default();
+            let guard = tracing::subscriber::set_default(log.clone());
+            (log, guard)
+        }
+
         fn count(&self, event: &str) -> usize {
             self.0
                 .lock()
@@ -2396,6 +2404,19 @@ mod tests {
                 .filter(|e| *e == event)
                 .count()
         }
+    }
+
+    /// [`EventLog::capture`] gets an event that a thread without a subscriber
+    /// reached first.
+    #[test]
+    fn an_event_first_reached_by_another_thread_is_captured() {
+        fn event() {
+            tracing::warn!(event = "reached_by_two_threads");
+        }
+        let (log, _guard) = EventLog::capture();
+        std::thread::spawn(event).join().unwrap();
+        event();
+        assert_eq!(log.count("reached_by_two_threads"), 1);
     }
 
     fn requested(mode: crate::base::ObjectLockMode, hold: bool) -> crate::base::RequestedRetention {
@@ -3084,8 +3105,7 @@ mod tests {
             } else {
                 backend
             };
-            let log = EventLog::default();
-            let _guard = tracing::subscriber::set_default(log.clone());
+            let (log, _guard) = EventLog::capture();
             let (result, report) = run(
                 &backend,
                 &cfg(state.path(), 1_000),
@@ -3128,8 +3148,7 @@ mod tests {
                 &earlier_session(uri, file.path(), &f, 1_000, None),
             )
             .unwrap();
-            let log = EventLog::default();
-            let _guard = tracing::subscriber::set_default(log.clone());
+            let (log, _guard) = EventLog::capture();
             let (result, report) = run(
                 &backend,
                 &cfg(state.path(), 1_000),
