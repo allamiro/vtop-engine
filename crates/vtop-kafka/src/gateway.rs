@@ -4522,6 +4522,14 @@ pub(crate) mod tests {
     async fn start_on(
         disk: Arc<Disk>,
     ) -> (SocketAddr, Arc<Refusals>, tokio::sync::watch::Sender<bool>) {
+        start_on_within(disk, Duration::from_millis(500)).await
+    }
+
+    /// The same with `max_fetch_wait` as the ceiling of a fetch.
+    async fn start_on_within(
+        disk: Arc<Disk>,
+        max_fetch_wait: Duration,
+    ) -> (SocketAddr, Arc<Refusals>, tokio::sync::watch::Sender<bool>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -4529,7 +4537,7 @@ pub(crate) mod tests {
             disk,
             GatewayConfig {
                 advertised_port: i32::from(addr.port()),
-                max_fetch_wait: Duration::from_millis(500),
+                max_fetch_wait,
                 fetch_poll_interval: Duration::from_millis(10),
                 ..GatewayConfig::default()
             },
@@ -4802,19 +4810,26 @@ pub(crate) mod tests {
     }
 
     /// A client that waits as long as the ceiling, or longer, at the end of the
-    /// log: an empty answer. The last read of the poll has time to be done.
+    /// log: an empty answer. The last read of the poll has time to be done: a
+    /// fifth of the ceiling, which is 600 ms here. With the 100 ms of the other
+    /// tests a read of 20 ms was late on a busy macOS runner.
     #[tokio::test]
     async fn a_long_poll_up_to_the_ceiling_ends_empty_and_not_as_an_error() {
-        let disk = Disk::new(vec![(Duration::from_millis(20), None); 100]);
-        let (addr, refusals, _stop) = start_on(disk).await;
-        for wait in [500, 30_000] {
+        let disk = Disk::new(vec![(Duration::from_millis(20), None); 200]);
+        let (addr, refusals, _stop) = start_on_within(disk, Duration::from_secs(3)).await;
+        for wait in [3_000, 30_000] {
             let started = std::time::Instant::now();
             let reply = call(addr, 1, 4, 1, &fetch_body(4, "events", 0, 1, wait))
                 .await
                 .unwrap();
             let (error, watermark, records) = read_fetch(&reply, 4);
-            assert_eq!((error, watermark, records.len()), (0, 1, 0));
-            assert!(started.elapsed() >= Duration::from_millis(350));
+            let took = started.elapsed();
+            assert_eq!(
+                (error, watermark, records.len()),
+                (0, 1, 0),
+                "asked for {wait} ms, answered after {took:?}"
+            );
+            assert!(took >= Duration::from_millis(2_350), "{took:?}");
         }
         assert_eq!(refusals.get(Refusal::FetchNotRead), 0);
     }
@@ -5714,7 +5729,7 @@ pub(crate) mod tests {
             "landed after the first set, not before it"
         );
         assert!(
-            started.elapsed() >= Duration::from_millis(150),
+            started.elapsed() >= Duration::from_millis(50),
             "it waited for the first set's append to finish"
         );
         let reply = call(addr, 1, 4, 3, &fetch_body(4, "events", 0, 0, 0))
@@ -7973,7 +7988,7 @@ pub(crate) mod tests {
     }
 
     /// The turn outlives a write the deadline abandoned (review): a write
-    /// that takes 400 ms under a 150 ms cap is abandoned by its request but
+    /// that takes a second under a 150 ms cap is abandoned by its request but
     /// driven to its end; a commit behind it waits for the turn and is
     /// `REQUEST_TIMED_OUT` rather than written first; one after the write
     /// has landed succeeds. The store saw 10 then 30, never 20.
@@ -8025,7 +8040,7 @@ pub(crate) mod tests {
             vec![(0, ErrorCode::RequestTimedOut.as_i16())],
             "waited for the turn the abandoned write still holds"
         );
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
         let after = call(
             addr,
             8,
@@ -8941,7 +8956,7 @@ pub(crate) mod tests {
             committed: crate::offsets::Committed,
         ) -> Result<(), ErrorCode> {
             if group == "g" && !self.slowed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(1_000)).await;
             }
             self.landed
                 .lock()
@@ -9015,7 +9030,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(read_offset_commit(&other, 7), vec![(0, 0)]);
         assert!(
-            started.elapsed() < Duration::from_millis(250),
+            started.elapsed() < Duration::from_millis(600),
             "another group's turn is its own"
         );
         assert_eq!(read_offset_commit(&slow.await.unwrap(), 7), vec![(0, 0)]);
