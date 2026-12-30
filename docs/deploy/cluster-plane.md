@@ -532,7 +532,12 @@ What common tools give you:
 
 ### After you remove a metadata node
 
-Removing a node from the group does not end its certificate. Do this as well:
+`vtopctl meta change-membership` takes a node out of the group. It does not end
+the node's certificate. The peer port of the other metadata nodes goes on
+accepting it: they accept every certificate of the CA whose name (CN) is a node
+number, member or not. They have to. A voter that was away can meet a leader that
+was added in the meantime, and it learns of that only from that leader. Do this
+as well:
 
 1. Stop the removed node, and make sure that nothing starts it again.
 2. Delete its private key, with every copy and backup of it.

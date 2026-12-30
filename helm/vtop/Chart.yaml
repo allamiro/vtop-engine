@@ -95,9 +95,14 @@ type: application
 # 0.7.23: no template, values or alert-rule change since v0.12.15 — the bump
 # carries appVersion 0.12.16. The alert rules that no release has yet are
 # still on main only.
-version: 0.7.23
+# 0.7.24: no template or values-key change since v0.12.16 — the shipped alert
+# rules gain VtopMetaSnapshotLarge and VtopMetaGroupsRefused, and
+# VtopMetaStateGrowing gets new text; values.yaml changes in comments only;
+# carries appVersion 0.12.17. The alert rules that no release has yet are
+# still on main only.
+version: 0.7.24
 # Must track the workspace version in Cargo.toml; the GHCR image tags follow it.
-appVersion: "0.12.16"
+appVersion: "0.12.17"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/allamiro/vtop-engine
 sources:

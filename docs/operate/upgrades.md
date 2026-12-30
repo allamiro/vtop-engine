@@ -25,8 +25,9 @@ fixes is in [Versioning and support](../SUPPORT.md).
 ## Upgrading from v0.12.x to v0.13.0
 
 > **Coming from v0.12.16 or earlier,** read the notes of [v0.12.17](#upgrading-from-v01216-to-v01217)
-> first if this is a cluster with many consumer groups: a new one is refused while the metadata snapshot
-> is over 192 MiB, and over 256 MiB there is no way back to an older release.
+> first. They have steps before the first start: with `delete_after_commit`, and with a syslog spool
+> source and a PostgreSQL ledger. On a cluster with many consumer groups a new one is refused while the
+> metadata snapshot is over 192 MiB, and over 256 MiB there is no way back to an older release.
 >
 > **Coming from v0.12.15 or earlier,** follow the steps for every release in between too, those of
 > [v0.12.16](#upgrading-from-v01215-to-v01216) above all. If the `fencing_epoch` of a replicated range
@@ -186,11 +187,11 @@ it, and is not in the archive. [What to do](troubleshooting.md).
 - Files that an earlier release deleted this way cannot be found by the engine. Records that hold
   long runs of NUL bytes in the archive are the sign of it.
 
-**A new WARN line and a new alert name partitions that wait.** `kafka partitions are still
+**A WARN line, which v0.12.17 has too, and a new alert name partitions that wait.** `kafka partitions are still
 waiting` comes once a minute while nothing was read for ten minutes of a partition that holds
 records, and [`VtopKafkaPartitionWaiting`](runbooks.md#vtopkafkapartitionwaiting) fires after
-half an hour. Older releases left such partitions waiting too, and mostly without a word. An
-alert of your own on WARN can fire for it.
+half an hour. Older releases left such partitions waiting too, and before v0.12.17 mostly without a
+word. An alert of your own on WARN can fire for it.
 
 ### `vtopctl audit-coverage` can fail on a ledger that passed before
 
@@ -285,8 +286,8 @@ stay on v0.12.x, see "Syslog spool rewritten in place" in the
 
 **A spool that is written over in place** keeps the time it was made, so this does not tell it from the
 old one. If the engine was stopped while batches of the old or of the new content were not committed yet,
-earlier releases could go on from a position in the old content, and lines were never archived. Now a
-start looks at the order in which the batches were made. A batch of the old content no longer moves the
+releases before v0.12.17 could go on from a position in the old content, and lines were never archived.
+Since v0.12.17 a start looks at the order in which the batches were made. A batch of the old content no longer moves the
 position, and if one of the new content was begun the engine reads on from where it begins. The log then
 has the INFO line `is archived up to byte ..., and a batch of it that is not committed and may be a later
 one begins at`, the INFO line `does not hold a batch any more that ends at byte`, or the WARN
@@ -309,9 +310,11 @@ engine holds it open, which it does for up to 128 files with failed batches: not
 and nothing is named. Do not restart the engine before it has read such a file.
 
 Earlier releases named and counted a lost range only at the next start. Until then the log had only
-WARN lines, such as `file truncated` or `cannot be rebuilt as first cut`. None of them said that lines
-are lost, and the second one, which a whole file does not have, said `nothing is lost`. Now
-the running engine names the range in the pass that finds the other content, with the ERROR line `it will not be re-read`, and counts it in
+WARN lines, such as `file truncated` or `cannot be rebuilt as first cut`. Before v0.12.17 none of them
+said that lines are lost, and the second one, which a whole file does not have, said `nothing is lost`.
+v0.12.17 says `may be gone` instead if the file or spool is shorter than the range's end, or if the spool
+was replaced while the engine ran. Now the running engine names the range in the pass that finds the
+other content, with the ERROR line `it will not be re-read`, and counts it in
 `vtop_source_replay_refused_total`. So the alert `VtopSourceReplayRefused` can fire earlier than
 before, for a loss that you would have seen later.
 
@@ -507,6 +510,151 @@ knows](backup-and-recovery.md#what-an-older-copy-no-longer-knows).
 
 ## Upgrading from v0.12.16 to v0.12.17
 
+> **File and syslog spool sources:** this release fixes faults that lost lines. It does not read lines
+> again that an earlier release skipped ([below](#ranges-that-an-earlier-release-skipped)). With a syslog
+> spool source and a PostgreSQL ledger, read [this step](#postgresql-a-ledger-written-while-the-clock-was-set-back) before the first start.
+> With `delete_after_commit`, run the audit before the first start.
+>
+> **On a cluster:** upgrade every node (`vtop-node`), and `vtopctl` last. The release has two security
+> fixes for metadata nodes, and a metadata node that runs an older release is still open to the faults:
+> [GHSA-9r67-p3m6-672c](https://github.com/allamiro/vtop-engine/security/advisories/GHSA-9r67-p3m6-672c)
+> (consumer groups that fill the metadata) and
+> [GHSA-rh6v-737g-gv8v](https://github.com/allamiro/vtop-engine/security/advisories/GHSA-rh6v-737g-gv8v)
+> (what a metadata node takes from another one). If somebody else may have the key of a metadata
+> node, also of a removed one,
+> [take it out of use](../deploy/cluster-plane.md#after-you-remove-a-metadata-node) first.
+> Before the upgrade, look at the size
+> of the metadata snapshot: over 192 MiB a new consumer group is refused, and over 256 MiB there is no
+> way back ([below](#a-large-metadata-state)). On a data node, read about retention and disk room below.
+
+A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
+migration. One limit is higher: a metadata snapshot may hold 512 MiB, where it was 256 MiB. **Once a
+snapshot is over 256 MiB, there is no way back to an earlier release.** The image's `latest` tag moves
+to 0.12.17. The Helm chart is 0.7.24. No template and no value in it changed, but its
+[alert rules](#alerts-and-the-helm-chart) did.
+
+> **Coming from v0.12.15 or earlier,** follow the steps for every release in between.
+
+1. **Before the first start:**
+   - **With `delete_after_commit`,** stop the engine and run `vtopctl audit-coverage`. Copy the lines of
+     every hole while the file is still there ([below](#ranges-that-an-earlier-release-skipped)). After the
+     start the file can be deleted.
+   - With a syslog spool source and a PostgreSQL ledger, the step below.
+   - On data nodes with `retention`, check the two points under
+     [Data nodes](#data-nodes-retention-and-disk-room).
+   - On a cluster, look at the [size of the metadata snapshot](#a-large-metadata-state) and at the memory
+     limit of the metadata nodes.
+   - **If a replicated range has, or once had, its `fencing_epoch` from the configuration,** and its
+     leader's disk failed, was replaced or was put back from a copy, or its log names a failed sync, do
+     not restart that leader for the upgrade. Read
+     [Known limitations](../reference/limitations.md#known-limitations) first.
+2. **Replace the binaries or the image, and restart,** one node at a time and in any order. Stop a node
+   with SIGTERM. A rolling upgrade is safe. After a metadata node, wait until it has caught up before
+   the next one ([how to see it](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)).
+   **End the old process before the new one starts on the same directory,** also a paused one. Before
+   v0.13.0 nothing stops a second data node process on a data directory, and the two can cut
+   acknowledged records. A metadata directory is locked from this release on, but an older release
+   takes no lock.
+3. **Without `delete_after_commit`, look now for ranges that were skipped** ([below](#ranges-that-an-earlier-release-skipped)).
+4. **Load the new alert rules,** if you use a copy of them ([below](#alerts-and-the-helm-chart)).
+5. **If you have rules on log lines,** see [Log lines](#log-lines).
+
+### PostgreSQL: a ledger written while the clock was set back
+
+This is only for a syslog spool source with a PostgreSQL ledger that has rows that a release before
+v0.12.7 wrote after the host's clock was set back. v0.12.17 takes such rows for older than the last
+commit, and can skip lines that v0.12.16 would keep.
+
+Follow the [three steps](troubleshooting.md#postgresql-spools-before-the-first-start-of-v01217) in
+Troubleshooting. The query in the second one names the spools that are concerned. Do not start the old
+release again for this.
+
+### Ranges that an earlier release skipped
+
+**After a rotation or truncation and a crash (v0.7.0 to v0.12.16).** The first start of v0.12.17 closes
+the row of such a range and does not read it again. Run `vtopctl audit-coverage`, before or after the
+upgrade: it lists the range as a hole, `failed and never re-archived`. If the file or its rotated copy
+still has the lines, copy that stretch into a new file, as
+[Troubleshooting](troubleshooting.md#the-hosts-clock-was-set-back) says under "What to do for a file or a
+spool". The audit goes on to list the range after such a copy.
+
+**With `delete_after_commit`,** run the audit with the engine stopped, before the first start, and copy
+the lines then: a file that is still there can be deleted after the start. If it is gone, only a copy
+from elsewhere has the lines.
+
+**From a file or spool that was written over in place.** With files, and rarely with spools, it takes two
+failed batches (v0.11.0 to v0.12.16), one of the old content and one of the new. Look in the log for the
+ERROR `it will not be re-read`. For spools there is almost never a line, and no audit names them. If
+spools of one path begin with the same 4,096 bytes, check whether the first lines after the header of
+each are in the archive. If some are missing and the spool still exists, copy it to a new name that a
+pattern matches, and keep the copy until it is archived. The whole copy is archived, so its other lines
+are there twice. [Known limitations](../reference/limitations.md#known-limitations) has the conditions.
+
+### What is read twice now
+
+- What is left of a spool that was only cut at its end.
+- An ordinary spool, once, if v0.12.16 or older had set its position back at a start and was stopped
+  before the next commit.
+- An ordinary spool, once, if the ledger has rows written after a clock that was set back, or was
+  copied by a tool that does not keep the order of rows (SQLite), or if a start found no spool at the
+  path and the engine stopped again before the next commit.
+
+[Known limitations](../reference/limitations.md#known-limitations) has the other cases. A `VERIFIED` batch
+can also wait at a start, with the WARN `not committing a VERIFIED range`.
+
+### Data nodes: retention and disk room
+
+- **Retention can now remove records from a range that nobody writes to.** Until now a data node applied
+  `retention.max_total_bytes` only after a write. It now also does so every ten seconds once the range's
+  producer epoch journal, the file `epochs` in the data directory, is 70% full (about 47 MB). The bound
+  is the same, and no record above the committed mark is removed. If you lowered `max_total_bytes`,
+  restarted the node, and counted on the old records staying until the next write, copy them away or
+  raise the bound before the upgrade. A range without `retention` loses nothing.
+- **Leave up to 64 MiB more room on the disk for each range.** The journal now shortens itself while the
+  node runs, and writes a second copy of the file to do it. The copy is at most 64 MiB and is gone when
+  the pass ends. If the disk refuses it, producers go on, the log says `could not be shortened`, and the
+  node tries again every five minutes.
+- **A journal that is already full needs no rebuild first.** On a v2 range it makes room by itself after
+  the upgrade. Apart from replaced epochs, a v1 range makes room only once `retention` has removed old
+  records: not without `retention`, not while the whole log fits into `max_total_bytes`, and not while
+  the producers are all in the newest segment. On both, the newest epoch of a producer stays if it is
+  above 0.
+
+### Metadata nodes
+
+- **A node that stops again and again** with `breaks contiguity` or `the applied frontier is`, after a
+  snapshot install that did not finish: v0.12.17 corrects it at the start. Delete nothing, above all not
+  `meta.purged`: a node that was elected with the wrong mark would then lead at once with its short log
+  and write over entries that clients were told of, and no later release can see that.
+- **A metadata directory gets the empty file `meta.lock`.** Do not delete it while a node runs. A second
+  process on the directory waits up to 10 seconds and ends. Releases before v0.12.17 take no lock. On a
+  network filesystem the lock of a machine that died can stay until the server drops it.
+- **On btrfs or ZFS,** a stopped voter with a full disk now refuses to start until there is room
+  ([runbook](runbooks.md#vtopmetaraftstopped)).
+- **A group with 512 members or more,** voters and learners together, keeps them and takes no new one. Only
+  the leader judges. To make room, take a member out: run `vtopctl meta change-membership` with a list of
+  voters that leaves it out, and without `--retain-removed-as-learners`. A learner has to be made a voter
+  first, which makes no room by itself. Do this for one member at a time, and only while all voters run.
+- **The longer snapshot waits** hold once a node of this release leads.
+- **A metadata node now checks what another one sends** before it uses it: the leader and the term that a
+  message names, and that a snapshot is whole, of this cluster, and the one its message names. What does
+  not fit is refused with a WARN line that has the reason. The node goes on. While a node catches up, one
+  such line about a part of a snapshot from the leader does no harm: a restart of this node or a slow
+  connection is enough for one, and the leader sends the snapshot again. The
+  [runbook](runbooks.md#vtopmetaraftstopped) says what to do about the others.
+- **The checks hold only on the nodes that run this release,** so upgrade every metadata node. If you have
+  removed a metadata node from the group, read
+  [After you remove a metadata node](../deploy/cluster-plane.md#after-you-remove-a-metadata-node).
+- **Keep the clocks of the metadata nodes right.** The highest term that a node takes from another one goes
+  by its clock.
+- **A node that is sent a snapshot which needs a newer release** now goes on without it, and does not catch
+  up until it is upgraded. Until now it stopped.
+- **Always start a metadata node as the same user.** Each start changes the time of `meta.lock`, and a node
+  that can neither set it nor write to the file warns `cannot note this start`.
+- **Two new commands** are for a group whose voters all run and that elects no leader:
+  `vtopctl meta compare-voters` and `vtopctl meta raise-term`. Use them only as
+  [their page](metadata-without-a-leader.md) says.
+
 ### A large metadata state
 
 This is for a cluster. Before the upgrade, look at `vtop_meta_snapshot_bytes` on the metadata
@@ -516,9 +664,15 @@ nodes, or at the size of the newest `.vmsnap` file in a metadata node's data dir
 |---|---|
 | under 128 MiB | nothing |
 | over 128 MiB | [VtopMetaSnapshotLarge](runbooks.md#vtopmetasnapshotlarge) fires, if you load the new rules. Look at the [memory limit](runbooks.md#memory-for-a-large-metadata-state) |
-| over 192 MiB | **a consumer group that the cluster does not know yet is refused.** Its client gets INVALID_GROUP_ID. Groups that exist go on, on new partitions too |
-| over 224 MiB | a new partition of a known group is refused as well. A member can still move the positions it has stored |
+| over 192 MiB | **a consumer group that the cluster does not know yet is refused.** Its client gets `INVALID_GROUP_ID`. Groups that exist go on, on new partitions too |
+| over 224 MiB | a new partition of a known group is refused as well. A member can still move the positions it has stored. A data node that still runs v0.12.16 answers `INVALID_REQUEST` for a refused partition |
 | over 256 MiB | the metadata nodes have stopped, and this release starts them again |
+| over 512 MiB | every metadata node stops when it writes the next one, and does so again after a start |
+
+**v0.12.16 never shows more than 256 MiB, because it cannot write more.** If its metadata nodes have
+stopped and the log says `snapshot payload exceeds its bound`, the state is over 256 MiB, whatever the
+newest file says. The first snapshot of v0.12.17 then closes the way back. Close below 256 MiB, v0.12.16
+still starts, and stops when the state passes it.
 
 It does not matter what made the state large. If it is records of lease epochs, new groups are
 refused all the same.
@@ -529,21 +683,113 @@ refused all the same.
    reads. After it, use the name of a group that is not used any more: seek to where the consumer
    should start, and commit that first.
 2. **Give every metadata node enough memory:** 4 GiB for a snapshot of 256 MiB, 8 GiB for 512 MiB. A
-   node that is sent a snapshot holds several copies of it for a moment. This is an estimate
-   with some room ([the table, and what was measured](runbooks.md#memory-for-a-large-metadata-state)). The Helm chart's default limit,
-   2 GiB, is used up at about 128 MiB.
+   node that is sent a snapshot holds several copies of it for a moment. This is an estimate from the
+   code, 16 times the snapshot ([the table](runbooks.md#memory-for-a-large-metadata-state)). In one run on
+   one machine the peak was 12 times. By the estimate the Helm chart's default limit, 2 GiB, is used up at
+   about 128 MiB.
 3. **Upgrade every metadata node.** The limits hold only while the leader runs this release, and a node
    of an older one stops when the snapshot passes 256 MiB.
 4. **Find what adds records and stop it**
    ([VtopMetaStateGrowing](runbooks.md#vtopmetastategrowing)). Nothing removes a consumer group, so the
    snapshot does not shrink. Records of lease epochs stay in v0.12.x; v0.13.0 can fold them.
 
-**If the metadata nodes have stopped because the snapshot passed 256 MiB,** install this release on all
-of them and start them all. There is no leader until most of them run, so do not wait for one node
+**If the metadata nodes have stopped because the snapshot passed 256 MiB,** first raise the memory limit
+of each to at least 4 GiB. The chart's default, 2 GiB, is not enough. Then install this release on all of
+them and start them all. There is no leader until most of them run, so do not wait for one node
 before you go on to the next. Keep the data directories as they are.
 
-**Going back.** While the snapshot is over 256 MiB there is no way back: an older release refuses the
-file and does not start. Under 256 MiB, v0.12.16 reads everything this release leaves behind.
+**There is no way back while the snapshot is over 256 MiB:** an older release refuses the file and does
+not start.
+
+### Kafka clients and producers
+
+- **A producer to a topic on an external cluster** that does not answer now gets `REQUEST_TIMED_OUT` and
+  sends again, where the send failed before. **Without idempotence the batch can be stored twice.** With
+  idempotence it can be stored twice if the gateway restarts between the two tries. A producer that is
+  new to the gateway or to the other cluster, with several batches in flight, can get an earlier batch
+  back as failed. The table is in [Cluster plane](../deploy/cluster-plane.md).
+- **Other error codes change too** (`KAFKA_STORAGE_ERROR` for a read that cannot be done,
+  `NOT_COORDINATOR` for a waiting member when the range is given up, `COORDINATOR_LOAD_IN_PROGRESS` for
+  offsets that cannot be read, `REQUEST_TIMED_OUT` or `NOT_LEADER_OR_FOLLOWER` in place of
+  `INVALID_RECORD` during a lost quorum). A failed OffsetCommit gets `NOT_COORDINATOR` or
+  `REQUEST_TIMED_OUT`, and an OffsetFetch of version 1 that cannot be read has its connection closed.
+  Metadata answers `LEADER_NOT_AVAILABLE` for a topic on an external cluster that does not answer. For a
+  native topic it no longer reads the log, so a disk that hangs gives no error there.
+- **A new consumer group can be refused** with `INVALID_GROUP_ID`, once the metadata snapshot is over
+  192 MiB ([above](#a-large-metadata-state)). Clients do not retry that. A consumer that ignores it starts
+  at its `auto.offset.reset` next time, and with `latest` it skips records: stop it until its group can be
+  stored ([runbook](runbooks.md#vtopmetagroupsrefused)).
+- **`vtop_kafka_requests_refused_total` has the new value `reason="not_read"`** for `api="offset_fetch"`
+  and `api="fetch"`.
+
+### Alerts and the Helm chart
+
+- **Two new alerts:** [VtopMetaSnapshotLarge](runbooks.md#vtopmetasnapshotlarge) (page) fires when the
+  metadata snapshot has been over 128 MiB for 10 minutes, and
+  [VtopMetaGroupsRefused](runbooks.md#vtopmetagroupsrefused) (ticket) when a consumer group was refused.
+  The text of [VtopMetaStateGrowing](runbooks.md#vtopmetastategrowing) is new, and its thresholds are not.
+  The second alert reads the new metric `vtop_meta_group_refusals_total{what}`.
+- **With the Helm chart** the upgrade brings the rules if `metrics.prometheusRule.enabled` is set. If you
+  load `vtop-rules.yaml` yourself, take the new file.
+- **The chart's default memory limit, 2 GiB,** is unchanged. It is used up at a metadata snapshot of about
+  128 MiB, by an estimate ([Memory for a large metadata state](../install/helm.md#memory-for-a-large-metadata-state)).
+
+### Log lines
+
+New lines, among others: the WARN lines `kafka partitions are still waiting`, `native produce left open`,
+the line that names `lease.admin_peers` and one about a Kafka broker that is up and does not answer, and on
+a data node's stderr `could not be shortened` for the journal. On a metadata node:
+`is refused, and nothing of it is saved`, `is not used`, `refused before it was proposed`, `cannot lock` and `cannot note this start`.
+
+Changed lines: the gateway's `kafka offsets: the plane refuses the commit` and `... the membership` are now
+`kafka OffsetCommit refused: the metadata plane takes nothing new for this group`. A rule on
+`lease agent round failed` or `lease watch round failed` no longer finds the missing-address case at the
+default level. The WARN for a range that cannot be read again now says `may be gone` where the range can be
+lost. The texts of three WARN lines of the Kafka source changed. `kafka offsets: the metadata plane did not
+answer a read` comes only at the 1st, 2nd, 4th, 8th time and so on, with the count in `unread`.
+
+### Going back to v0.12.16
+
+**On a cluster, look at the metadata snapshot first.** While it is over 256 MiB there is no way back:
+v0.12.16 refuses the file and does not start. Apart from that, v0.12.16 reads everything this release
+leaves behind, and ignores `meta.lock`. The faults are then back. Records that retention removed do not
+come back. A metadata node that goes back before its next snapshot or membership change can have the old
+membership case again.
+
+**On a host with a file or syslog spool source, look before you go back.** If a file or spool was
+rotated, cut short or written over, a start of v0.12.16 can skip lines: it commits a `verified` batch and
+reads on from its end, also past lines that are not archived, and it can close a failed batch without
+reading it again.
+
+1. With `delete_after_commit`, run `vtopctl audit-coverage` first, and copy what it lists as a hole. Then
+   let v0.12.17 run until uploads work and what was waiting is archived. Restart it once, and let it
+   archive again. Only a start closes the row of a failed batch that was read again.
+2. Stop it, and wait for the log line `shutdown flush complete`. Without that line, start v0.12.17 again
+   and repeat steps 1 and 2: the query cannot show lines that were read and have no batch yet. If uploads
+   do not come back, do step 4 for every file and spool that is not archived to its end. Then run this
+   while the engine is stopped:
+
+   ```sql
+   SELECT batch_id, source_type, state, created_at, progress_end_json FROM batches
+   WHERE source_type IN ('file', 'syslog_spool')
+     AND state NOT IN ('source_committed', 'superseded')
+   ORDER BY created_at;
+   ```
+
+3. **No row:** start v0.12.16.
+4. **A row is left:** `progress_end_json` names the file or spool: `path`, and `inode` (compare it with
+   `ls -i`).
+   - If its disk is not mounted, mount it. Then do steps 1 and 2 once more.
+   - If the row stays, copy the file or spool whole to a name that no pattern matches, right before you
+     start v0.12.16. Nothing should write to it from the copy until v0.12.16 has begun to read: lines
+     written in that time can be missed.
+   - If the file at `path` has another inode, the row is of one that was renamed or deleted since. Copy
+     that one, if it still exists under a name that no pattern matches.
+   - After the start, give the copy a name that a pattern matches, and keep it until it is archived. Some
+     lines are archived twice by that.
+   - If the file or spool is gone, there is nothing to copy.
+
+**Known open in v0.12.17.** The [roadmap](../ROADMAP.md) lists it under v0.12.17.
 
 ## Upgrading from v0.12.15 to v0.12.16
 
@@ -728,7 +974,7 @@ back with a metadata node to get past an error at the start.
 **Known open in v0.12.16.** What [v0.12.15](#upgrading-from-v01214-to-v01215) lists as open is still
 open. Three more faults are known and not fixed here, and the
 [roadmap](../ROADMAP.md#v01216--a-security-fix-a-file-a-data-node-cannot-read-and-an-epoch-raised-in-the-configuration)
-describes them under v0.12.16. Two are faults of data nodes and metadata nodes after a failed sync. The
+describes them under v0.12.16. Two are faults of data nodes and metadata nodes after a failed sync, and v0.12.17 fixes them. The
 third can lose an acknowledged record of a replicated range without a `lease` block, after its leader lost
 the last records it wrote. **If the disk of such a leader failed, was replaced or was put back from a copy,
 or if its log names a failed sync, read the roadmap's steps before you start it again.**

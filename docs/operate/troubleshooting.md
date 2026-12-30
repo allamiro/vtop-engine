@@ -139,7 +139,7 @@ valid JSON. Check the exit status before you use the output.
 
 ### Kafka partitions that wait behind a backlog
 
-With a backlog in many partitions of one topic, every release up to v0.12.16 reads some of
+With a backlog in many partitions of one topic, every release up to v0.12.17 reads some of
 them over and over and the others not at all until the backlog is gone
 ([Known limitations](../reference/limitations.md#known-limitations), *Kafka topic with many
 partitions and a backlog*). The topic's retention can remove their records before that.
@@ -392,6 +392,39 @@ and a row created later than all others makes the ledger agree with it.
 the clock is behind the ledger (the first message above): every source's next
 rows then sort below its older ones, and after a clock that was years ahead that
 lasts for years.
+
+### PostgreSQL: spools before the first start of v0.12.17
+
+This is for a syslog spool source with a PostgreSQL ledger that a release from
+v0.7.0 to v0.12.6 may have written while the clock was set back. A batch of a
+spool that is not committed yet can look older there than the last commit.
+v0.12.17 and later then do not see that the spool was written over, and can skip
+lines. So these steps are also for a first start of v0.13.0 or later, if v0.12.17
+never ran. Do not start the old release again to settle such a batch: it can close
+a failed one without reading it again.
+
+1. Stop every engine that uses the ledger. Run the query above, and archive what
+   it names as `next restart`.
+2. List the spools that have such a batch:
+
+   ```sql
+   SELECT b.progress_end_json::jsonb ->> 'path' AS path, b.batch_id, b.state, b.created_at
+   FROM batches b
+   WHERE b.source_type = 'syslog_spool'
+     AND b.state NOT IN ('source_committed', 'superseded')
+     AND b.created_at <= COALESCE((
+       SELECT max(c.created_at) FROM batches c
+       WHERE c.source_type = 'syslog_spool' AND c.state = 'source_committed'
+         AND c.progress_end_json::jsonb ->> 'path' = b.progress_end_json::jsonb ->> 'path'),
+       b.created_at)
+   ORDER BY 1, b.created_at;
+   ```
+
+3. If it gives no row, start the new release. Otherwise copy each spool that it
+   names, whole, to a new name that the source's `paths` match, right before you
+   start the new release. Nothing should write to the spool between the copy and
+   the start: lines written in that time can be missed. Keep the copy until it is
+   archived. Lines can be archived twice by that.
 
 ## Kafka records that are missing from the archive
 

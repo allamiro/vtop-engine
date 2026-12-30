@@ -1528,8 +1528,11 @@ Short procedures now; expand into a full ops runbook before go-live.
   end at every start with the panic that
   [v0.12.16](operate/upgrades.md#metadata-nodes-that-do-not-start) describes,
   follow the steps there. If they do not start for another reason, replace no
-  further voter and find the cause first. Upgrade from
-  the immediately preceding release only, and never downgrade. Mixed releases are safe while they run: the leader refuses any
+  further voter and find the cause first, except when the metadata snapshot
+  passed 256 MiB ([steps](operate/upgrades.md#a-large-metadata-state)).
+  Follow the notes of every release in between. Go back only as the notes of
+  the release say ([Upgrades](operate/upgrades.md)). Mixed releases are safe
+  while they run: the leader refuses any
   command kind above the cluster's metadata feature level, so nothing an
   older voter cannot decode enters the log. Once EVERY voter runs the new
   release, run `vtopctl meta enable-features --level N` for the level the
