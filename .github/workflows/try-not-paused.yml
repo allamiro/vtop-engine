@@ -57,6 +57,7 @@ jobs:
           K=crates/vtop-adapters/src/kafka_source.rs; E=crates/vtop-cli/src/engine.rs; T=the_topic_that_ends_a_pass
           cut "always paused" vtop-adapters $T $K ' && !paused[idx] && !goes_on {' ' && !paused[idx] {'
           cut "not only the topic that ends the pass" vtop-adapters $T $K 'let goes_on = ends' 'let goes_on = true'
+          cut "also after a record that did not fit" vtop-adapters $T $K '&& kept' '&& (kept || true)'
           cut "one byte" vtop-adapters $T $K '<= room_for_buffers;' '< room_for_buffers;'
           cut "without the records' own cost" vtop-adapters the_buffers_of_all $K 'saturating_add(usage.records * 64)' 'saturating_add(0)'
           cut "one topic counts" vtop-adapters the_buffers_of_all $K 'buffer.saturating_mul(partitions.len())' 'buffer'
