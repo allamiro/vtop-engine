@@ -2283,7 +2283,7 @@ fill at about the same time.
 
 - **The disk is full.** Free space on the data directory, but do not delete files
   of the range. No restart is needed: a leader goes on with the next write, a
-  follower with the next records from the leader. A follower older than v0.13.0
+  follower with the next records from the leader. A follower older than v0.12.17
   can stay out after a write that failed in the middle of a group. It then refuses
   each append as `ahead of expected_base_offset ... but not durable`. Restart that
   follower. It needs no rebuild.
@@ -3030,7 +3030,7 @@ voter on a release before v0.12.17.
 | 256 MiB | 4 GiB |
 | 512 MiB | 8 GiB |
 
-**This is an estimate.** By the code a node can hold at one moment
+**This is an estimate from the code.** By the code a node can hold at one moment
 two states and six copies of the file, when it is sent a snapshot while it builds its own.
 The table takes the state to need five times the memory of its file, which is not known
 either, and gives 16 times the file. In one run of v0.12.17 with three nodes on one machine, the
