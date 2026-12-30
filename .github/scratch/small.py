@@ -4,15 +4,16 @@ from confluent_kafka import Producer
 from confluent_kafka.admin import AdminClient, NewTopic
 a = argparse.ArgumentParser()
 a.add_argument("--name"); a.add_argument("--engine"); a.add_argument("--partitions", type=int, default=3)
-a.add_argument("--max-bytes", type=int, default=32 << 20); a.add_argument("--topics", type=int, default=1); a.add_argument("--records", type=int, default=60000, help="in each partition")
+a.add_argument("--max-bytes", type=int, default=32 << 20); a.add_argument("--quiet", type=int, default=0); a.add_argument("--topics", type=int, default=1); a.add_argument("--records", type=int, default=60000, help="in each partition")
 a.add_argument("--max-records", type=int, default=1000); a.add_argument("--idle-ms", type=int, default=100)
 a.add_argument("--outages", default=""); a.add_argument("--most", type=int, default=150); a.add_argument("--debug", action="store_true")
 a = a.parse_args()
 TOPICS = [f"{a.name}-{i}" for i in range(a.topics)]
+QUIET = [f"{a.name}-{100 + i}" for i in range(a.quiet)]
 KEYS = [f"{i}/{p}" for i in range(a.topics) for p in range(a.partitions)]
 SERVER = {"bootstrap.servers": "localhost:9092"}
 admin = AdminClient(SERVER)
-for f in admin.create_topics([NewTopic(t, num_partitions=a.partitions, replication_factor=1) for t in TOPICS]).values(): f.result(60)
+for f in admin.create_topics([NewTopic(t, num_partitions=a.partitions, replication_factor=1) for t in TOPICS + QUIET]).values(): f.result(60)
 time.sleep(2)
 lost, pool = [], [os.urandom(382).hex().encode() + b"x" * 260 for _ in range(1000)]
 producer = Producer({**SERVER, "batch.size": 65536, "linger.ms": 5, "queue.buffering.max.messages": 1000000})
@@ -112,6 +113,6 @@ if a.debug:
     for l in lines[at[30]:at[38]] if len(at) > 38 else lines[-200:]: print("   ", l[:260])
 os.makedirs("/tmp/figures", exist_ok=True); shutil.copy(f"{root}/engine.log", f"/tmp/figures/{a.name}.log")
 subprocess.run(["gzip", "-f", f"/tmp/figures/{a.name}.log"])
-for f in admin.delete_topics(TOPICS).values(): f.result(60)
+for f in admin.delete_topics(TOPICS + QUIET).values(): f.result(60)
 shutil.rmtree(root, ignore_errors=True)
 assert not missing

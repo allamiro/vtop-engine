@@ -1,7 +1,7 @@
 name: kafka not paused try
 on:
   push:
-    branches: ["try/kafka-not-paused-2"]
+    branches: ["try/kafka-not-paused-3"]
 permissions:
   contents: read
 env:
@@ -31,10 +31,10 @@ jobs:
         run: |
           set -euo pipefail
           for _ in 1 2 3 4 5 6 7 8 9 10; do
-            cargo test -p vtop-adapters --features kafka --lib --locked -- the_topic_that_ends_a_pass the_buffers_of_all_partitions | tee /tmp/new | tail -4
-            grep -q '^test result: ok. 2 passed' /tmp/new
+            cargo test -p vtop-adapters --features kafka --lib --locked -- the_topic_that_ends_a_pass the_buffers_of_all_partitions a_topic_is_full_alone a_quiet_topic_does_not | tee /tmp/new | tail -4
+            grep -q '^test result: ok. 4 passed' /tmp/new
           done
-          cargo test -p vtop-cli --lib --locked -- the_kafka_source_has_the_room max_concurrency_tuning upload_width
+          cargo test -p vtop-cli --lib --locked -- the_kafka_source_has_the_room only_the_passes_of_run max_concurrency_tuning upload_width
           cargo test -p vtop-adapters --features kafka --lib --locked
       - name: Without each part of the rule a test fails
         run: |
@@ -56,10 +56,19 @@ jobs:
           }
           K=crates/vtop-adapters/src/kafka_source.rs; E=crates/vtop-cli/src/engine.rs; T=the_topic_that_ends_a_pass
           cut "always paused" vtop-adapters $T $K ' && !paused[idx] && !goes_on {' ' && !paused[idx] {'
-          cut "not only the topic that ends the pass" vtop-adapters $T $K 'let goes_on = ends' 'let goes_on = true'
-          cut "also after a record that did not fit" vtop-adapters $T $K '&& kept' '&& (kept || true)'
+          cut "not only the topic that ends the pass" vtop-adapters $T $K '&& (ends || another_pass_follows' '&& (true || another_pass_follows'
+          cut "also after a record that did not fit" vtop-adapters $T $K 'let goes_on = kept' 'let goes_on = (kept || true)'
           cut "one byte" vtop-adapters $T $K '<= room_for_buffers;' '< room_for_buffers;'
           cut "without the records' own cost" vtop-adapters the_buffers_of_all $K 'saturating_add(usage.records * 64)' 'saturating_add(0)'
           cut "one topic counts" vtop-adapters the_buffers_of_all $K 'buffer.saturating_mul(partitions.len())' 'buffer'
+          Q=a_quiet_topic_does_not
+          cut "a quiet topic holds up" vtop-adapters $Q $K '|| another_pass_follows && acc.is_full_alone(idx))' ')'
+          cut "also when no pass follows" vtop-adapters $Q $K '|| another_pass_follows && acc' '|| acc'
+          cut "also when another topic gives" vtop-adapters $Q $K 'another_pass_follows && acc.is_full_alone(idx))' 'another_pass_follows)'
+          cut "said once for all passes" vtop-adapters $Q $K 'std::mem::take(&mut self.another_pass_follows)' 'self.another_pass_follows'
+          cut "a failed topic does not count" vtop-adapters a_topic_is_full_alone $K '&& self.full_topics == 1' ''
+          cut "the engine always says it" vtop-cli only_the_passes_of_run $E '        if !force_flush {
+                      adapter.another_pass_follows();' '        if true {
+                      adapter.another_pass_follows();'
           cut "the engine gives no room" vtop-cli the_kafka_source_has_the_room $E 'configured_width(&config).saturating_mul(config.batching.max_bytes),' '0,'
           exit $failed
