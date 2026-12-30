@@ -10610,7 +10610,9 @@ mod tests {
             let began = Instant::now();
             src.report_retention_gaps();
             let took = began.elapsed();
-            assert!(took >= slow, "the look has to be slow: {took:?}");
+            // Not to the millisecond: librdkafka goes by the time of day on
+            // macOS, which is corrected while it runs.
+            assert!(took >= slow * 3 / 4, "the look has to be slow: {took:?}");
             let longest = src.waiting.longest(began + took);
             assert!(longest >= took - slow / 4, "{longest:?} of {took:?}");
             let said = src.warnings.last.get("waiting");
@@ -11802,7 +11804,9 @@ mod tests {
             let keys = [tp("t", 0), tp("t", 1), tp("t", 2)];
             let asked = Instant::now();
             let (starts, lines) = logged(|| src.start_unplaced(&keys, Instant::now()));
-            assert!(asked.elapsed() >= LEADER_SHARE, "one was waited for");
+            // Not to the millisecond, as librdkafka has a clock of its own.
+            let took = asked.elapsed();
+            assert!(took >= LEADER_SHARE * 3 / 4, "one was waited for: {took:?}");
             let from = if read_before { 0 } else { 5 };
             assert_eq!(starts, [(tp("t", 0), Offset::Offset(from))], "{lines:#?}");
             for (partition, why) in [(1, "has no leader"), (2, "did not answer within")] {
@@ -11886,7 +11890,14 @@ mod tests {
 
         let asked = Instant::now();
         let (starts, lines) = logged(|| src.start_unplaced(&keys, Instant::now()));
-        assert!(asked.elapsed() >= slow * 4, "an answer was not asked for");
+        // Three answers take 12 seconds and four take 16. It is not 16 to the
+        // millisecond: librdkafka goes by the time of day on macOS, which is
+        // corrected while it runs.
+        let took = asked.elapsed();
+        assert!(
+            took >= slow * 7 / 2,
+            "an answer was not asked for: {took:?}"
+        );
         let at_the_end = |partition| (tp("t", partition), Offset::Offset(5));
         assert_eq!(starts, [at_the_end(0), at_the_end(1)], "{lines:#?}");
         assert!(src.stand_in.client.is_none(), "{lines:#?}");
@@ -11894,8 +11905,10 @@ mod tests {
             .iter()
             .filter(|line| line.contains("from the end of its log"));
         let waited: Vec<Option<u64>> = said.map(|said| waited_secs(said)).collect();
+        // Three answers of four seconds, in whole seconds and by the other
+        // clock. Two would be 8.
         assert!(
-            waited.len() == 2 && waited.iter().all(|w| *w >= Some(12)),
+            waited.len() == 2 && waited.iter().all(|w| *w >= Some(11)),
             "{waited:?}"
         );
     }
