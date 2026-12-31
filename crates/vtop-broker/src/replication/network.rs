@@ -1629,6 +1629,11 @@ struct IdleMark {
 /// follower, and none once a round's mark is out.
 const IDLE_MARK_REPEAT: Duration = Duration::from_secs(10);
 
+/// How long a follower may lack records it was meant to take, with nothing on
+/// the way to it, before they are sent again. Every try that brings it nothing
+/// doubles the pause, up to [`IDLE_MARK_REPEAT`]. See [`Shortfall`].
+const RESEND_PAUSE: Duration = Duration::from_secs(1);
+
 /// Networked RF=N replica set (leader is external).
 pub struct NetworkedReplicaSet {
     runtime: RuntimeBinding,
@@ -1890,6 +1895,7 @@ impl NetworkedReplicaSet {
                 node_id: config.node_id,
                 durable_offset: AtomicU64::new(0),
                 agreed_through: AtomicU64::new(0),
+                meant_through: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 below_catch_up_horizon: AtomicBool::new(false),
                 protocol: AtomicU16::new(0),
@@ -1913,6 +1919,7 @@ impl NetworkedReplicaSet {
                 lineage: Arc::clone(&lineage),
                 tenure_start: Arc::clone(&tenure_start),
                 fences_unanswered: AtomicU32::new(0),
+                shortfall: None,
             };
             handle.spawn(driver.run());
             channels.push(channel);
@@ -2176,6 +2183,10 @@ struct FollowerChannel {
     /// driver; the mark this follower is sent stops here (#599, see
     /// [`mark_cap`]).
     agreed_through: AtomicU64,
+    /// How far the rounds meant for this follower reach, also the ones it
+    /// refused and the ones its full queue or window dropped. See
+    /// [`Shortfall`].
+    meant_through: AtomicU64,
     connected: AtomicBool,
     /// Set when the follower is durable only below this leader's log start,
     /// where no append can reach it (#881); cleared once a session catches
@@ -2211,6 +2222,8 @@ impl FollowerChannel {
         leader_committed_offset: u64,
         bytes: usize,
     ) -> Option<QueuedRound> {
+        self.meant_through
+            .fetch_max(leader_committed_offset, Ordering::SeqCst);
         let reservation = self.budget.try_reserve_inflight(bytes as u64).ok()?;
         let (response_tx, response_rx) = oneshot::channel();
         let cmd = FollowerCmd::Replicate {
@@ -2235,6 +2248,22 @@ impl FollowerChannel {
             tenure_start.load(Ordering::SeqCst),
             self.agreed_through.load(Ordering::SeqCst),
         )
+    }
+
+    fn took_an_append(&self) {
+        *self
+            .another_epoch_since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    /// The follower refused `epoch` once more: see [`refused_for_too_long`].
+    fn refuses_for_too_long(&self, epoch: u64, now: Instant) -> Option<Duration> {
+        let mut since = self
+            .another_epoch_since
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        refused_for_too_long(&mut since, epoch, now)
     }
 }
 
@@ -2324,6 +2353,58 @@ struct FollowerDriver {
     tenure_start: Arc<AtomicU64>,
     /// Fences in a row that this follower took and did not answer: it hangs.
     fences_unanswered: AtomicU32,
+    /// Set while the follower lacks records it was meant to take. It outlives
+    /// the session, so that a new one does not start the pause again.
+    shortfall: Option<Shortfall>,
+}
+
+/// A follower that holds less than the rounds meant for it reach
+/// ([`FollowerChannel::meant_through`]), as after a round it refused as
+/// `Fenced`, or one dropped because its queue or window was full.
+///
+/// With traffic the next round ends that: it does not begin where the
+/// follower's log ends, so the session opens again and brings what is missing.
+/// On a quiet range nothing did, and the acknowledged records had one copy too
+/// few for as long as nobody wrote. So once nothing is on the way to the
+/// follower, this leader's log is read from where the follower is and sent, on
+/// the session there is: a new one would ask a follower that refuses for its
+/// fence at every reconnect.
+#[derive(Clone, Copy, Debug)]
+struct Shortfall {
+    /// Where the follower's log ended when this was last set.
+    held: u64,
+    since: tokio::time::Instant,
+    pause: Duration,
+    due: tokio::time::Instant,
+}
+
+impl Shortfall {
+    /// `current`, judged again: `None` if the follower has it all, and a new
+    /// one if it got further since.
+    fn judge(
+        current: Option<Self>,
+        held: u64,
+        meant: u64,
+        now: tokio::time::Instant,
+    ) -> Option<Self> {
+        if held >= meant {
+            return None;
+        }
+        current
+            .filter(|current| current.held == held)
+            .or(Some(Self {
+                held,
+                since: now,
+                pause: RESEND_PAUSE,
+                due: now + RESEND_PAUSE,
+            }))
+    }
+
+    /// The next try, after one that begins `now`.
+    fn put_off(&mut self, now: tokio::time::Instant) {
+        self.pause = (self.pause * 2).min(IDLE_MARK_REPEAT);
+        self.due = now + self.pause;
+    }
 }
 
 /// A follower driver's view of the published committed mark: the watch
@@ -2415,7 +2496,7 @@ impl FollowerDriver {
                     release_pending_catch_up(&mut pending, &self.budget);
                     return;
                 }
-                SessionOutcome::Disconnected => {
+                SessionOutcome::Disconnected | SessionOutcome::Refused => {
                     self.channel.connected.store(false, Ordering::SeqCst);
                     let pause = self.pause_before_the_next();
                     // The stop too: a session that is never established does
@@ -2939,6 +3020,9 @@ impl FollowerDriver {
                     // actually re-sent, so every byte is charged exactly once
                     // while it occupies the retransmission buffer.
                     drain_retransmission_to_pending(pending, retransmission, retransmission_bytes);
+                    if let SessionFence::Reconciled { epoch, .. } = session_fence {
+                        drop_superseded(pending, epoch, &self.budget);
+                    }
                     if from_log {
                         comparison = Comparison {
                             through: status.local_committed_offset,
@@ -3013,6 +3097,20 @@ impl FollowerDriver {
                     requeue_inflight(pending, &mut inflight, retransmission);
                     return SessionOutcome::Disconnected;
                 }
+            }
+            if self.look_at_the_shortfall().is_some_and(|due| due <= now)
+                && inflight.is_empty()
+                && pending.is_empty()
+                && !comparison.unfinished()
+            {
+                if let Err(outcome) = self
+                    .send_what_it_lacks(&mut stream, next_request_id, session_fence, pending)
+                    .await
+                {
+                    return outcome;
+                }
+                // That took a while, so the checks above come first again.
+                continue 'session;
             }
             // The mark, judged on every pass rather than when it is
             // published (#599): it is capped at what this follower has acked
@@ -3106,6 +3204,9 @@ impl FollowerDriver {
                 }
             }
 
+            let resend_due = self
+                .look_at_the_shortfall()
+                .filter(|_| inflight.is_empty() && pending.is_empty() && !comparison.unfinished());
             let silent_since = match inflight.is_empty() {
                 true => {
                     answer_due_since = None;
@@ -3173,6 +3274,7 @@ impl FollowerDriver {
                     }
                 }
                 _ = tokio::time::sleep_until(idle_due), if idle.is_some() => {}
+                _ = tokio::time::sleep_until(resend_due.unwrap_or(idle_due)), if resend_due.is_some() => {}
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         None => {
@@ -3269,6 +3371,74 @@ impl FollowerDriver {
         }
     }
 
+    /// When the follower is next sent what it lacks; `None` if it lacks nothing.
+    fn look_at_the_shortfall(&mut self) -> Option<tokio::time::Instant> {
+        self.shortfall = Shortfall::judge(
+            self.shortfall,
+            self.channel.durable_offset.load(Ordering::SeqCst),
+            self.channel.meant_through.load(Ordering::SeqCst),
+            tokio::time::Instant::now(),
+        );
+        self.shortfall.map(|shortfall| shortfall.due)
+    }
+
+    /// Send the follower what it lacks of the rounds meant for it; see
+    /// [`Shortfall`]. Only with nothing in flight and nothing pending: it is
+    /// the only one that speaks on the stream, and the follower's log ends
+    /// where it last said. `Err` ends the session.
+    async fn send_what_it_lacks(
+        &mut self,
+        stream: &mut MaybeTls<TcpStream>,
+        next_request_id: &mut u64,
+        fence: SessionFence,
+        pending: &mut VecDeque<FollowerCmd>,
+    ) -> Result<(), SessionOutcome> {
+        let Some(shortfall) = self.shortfall.as_mut() else {
+            return Ok(());
+        };
+        let (from, since) = (shortfall.held, shortfall.since);
+        shortfall.put_off(tokio::time::Instant::now());
+        if let Some(leader) = self.lineage.leader.get() {
+            let Some(leader) = leader.upgrade() else {
+                return Err(SessionOutcome::Disconnected);
+            };
+            // No live grant now: nothing to send under, and no session would
+            // open either.
+            let Some(lineage) = self.lineage.read(leader, self.flow.connect_timeout).await else {
+                return Ok(());
+            };
+            // The records may be older than this epoch, and only a fence at it
+            // tells the follower which epoch to file them under (#640). That
+            // takes a new session. A follower that has not read the new grant
+            // yet refuses the fence, so it gets the time that takes first.
+            if fence.is_older_than(lineage.fencing_epoch) {
+                if since.elapsed() < EPOCH_CHANGE_TAKES {
+                    return Ok(());
+                }
+                // The next session can send them, so it does not wait long.
+                self.shortfall = None;
+                return Err(SessionOutcome::Disconnected);
+            }
+        }
+        let mut agreed = Comparison {
+            through: from,
+            to: from,
+            acknowledged: from,
+        };
+        match self
+            .catch_up_from_log(stream, next_request_id, &mut agreed, pending)
+            .await
+        {
+            Ok(true) | Err(SessionOutcome::Refused) => Ok(()),
+            // Retention took them, and a new session would find the same.
+            Ok(false) if self.channel.below_catch_up_horizon.load(Ordering::SeqCst) => Ok(()),
+            // This log cannot give them. A new session sends them from the
+            // retransmission buffer, if they are still there.
+            Ok(false) => Err(SessionOutcome::Disconnected),
+            Err(outcome) => Err(outcome),
+        }
+    }
+
     /// Whether the peer of an OPEN session may still take part (#634
     /// review). A session is judged when it opens, but the finalized level
     /// can rise while it stays open; a peer the new level refuses must stop
@@ -3323,15 +3493,17 @@ impl FollowerDriver {
     /// round that begins in what was compared is answered here and not sent. It
     /// could begin below the follower's tail and end above it, and the follower
     /// refuses that.
+    ///
+    /// Returns whether this leader's log could be read.
     async fn catch_up_from_log(
         &self,
         stream: &mut MaybeTls<TcpStream>,
         next_request_id: &mut u64,
         comparison: &mut Comparison,
         pending: &mut VecDeque<FollowerCmd>,
-    ) -> Result<(), SessionOutcome> {
+    ) -> Result<bool, SessionOutcome> {
         if !self.lineage.attached() {
-            return Ok(());
+            return Ok(false);
         }
         // Where the queued stream resumes; everything below it is this
         // read's to send, and nothing at or above it. Not where a round begins
@@ -3425,7 +3597,7 @@ impl FollowerDriver {
                 .store(false, Ordering::SeqCst);
         }
         self.answer_from_log(pending, sent_from, from);
-        Ok(())
+        Ok(reaches)
     }
 
     /// Send the follower this leader's records from its committed mark to its
@@ -3635,6 +3807,7 @@ impl FollowerDriver {
             .first()
             .map(|append| refusal_key(&append.range, self.channel.node_id))
             .unwrap_or_default();
+        let epoch = appends.first().map_or(0, |append| append.fencing_epoch);
         let bytes = approx_batch_bytes(&appends);
         let what = if stream_id == vtop_protocol::REPLICA_COMPARE_STREAM {
             "a comparison"
@@ -3669,17 +3842,32 @@ impl FollowerDriver {
         match reply.message {
             Message::ReplicaAppendResponse(ReplicaAppendResponse {
                 local_committed_offset,
-            }) => Ok(local_committed_offset),
+            }) => {
+                self.channel.took_an_append();
+                Ok(local_committed_offset)
+            }
             Message::Error(ErrorResponse { code, message, .. }) => {
-                warn_rate_limited(
-                    &key,
-                    &format!(
-                        "replica {} at {}: it refused {what} from this leader's \
-                         log ({code:?}: {message}); the session is retried (#881)",
-                        self.channel.node_id, self.config.addr
-                    ),
-                );
-                Err(SessionOutcome::Disconnected)
+                // As for a round ([`refused_append`]).
+                if message != super::ANOTHER_EPOCH
+                    || self
+                        .channel
+                        .refuses_for_too_long(epoch, Instant::now())
+                        .is_some()
+                {
+                    warn_rate_limited(
+                        &key,
+                        &format!(
+                            "replica {} at {}: it refused {what} from this leader's \
+                             log ({code:?}: {message}); this is tried again (#881)",
+                            self.channel.node_id, self.config.addr
+                        ),
+                    );
+                }
+                Err(if code == ErrorCode::Fenced {
+                    SessionOutcome::Refused
+                } else {
+                    SessionOutcome::Disconnected
+                })
             }
             _ => Err(SessionOutcome::Disconnected),
         }
@@ -3870,6 +4058,9 @@ struct SessionSendState<'a> {
 enum SessionOutcome {
     Shutdown,
     Disconnected,
+    /// The follower answered records of this leader's log with `Fenced`. The
+    /// stream is in order: a caller that can wait may keep the session.
+    Refused,
 }
 
 fn can_send(
@@ -3994,18 +4185,14 @@ fn refused_append(
         return Some((key, format!("{said} (R8)")));
     }
     let lasting = if refusal == super::ANOTHER_EPOCH {
-        let mut since = channel
-            .another_epoch_since
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let lasted = refused_for_too_long(&mut since, first.fencing_epoch, now)?;
+        let lasted = channel.refuses_for_too_long(first.fencing_epoch, now)?;
         format!(" It has refused every append at this epoch for {lasted:.0?}.")
     } else {
         String::new()
     };
     // Only the first of the two passes by itself for certain.
     let advice = if refusal == super::INACTIVE_VIEW {
-        "The replica gets the records again with a later write. This passes once it has read from \
+        "The replica gets the records again by itself. This passes once it has read from \
          metadata that this node holds the range's lease. If it goes on, look at that replica's \
          log and its connection to the metadata nodes"
     } else {
@@ -4036,10 +4223,7 @@ fn handle_response(
             channel
                 .durable_offset
                 .fetch_max(local_committed_offset, Ordering::SeqCst);
-            *channel
-                .another_epoch_since
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            channel.took_an_append();
             // Acked as covering the round: the follower holds this leader's
             // records through the round's commit point, so its mark may
             // reach that far (#599). Here, not in the round's waiter, which
@@ -4080,7 +4264,8 @@ fn handle_response(
         // the session on every batch for the whole adoption window, and with
         // every follower doing it at once the leader cannot assemble a quorum
         // at all: the producer stalls at zero acks rather than briefly lagging.
-        // Treat it as a plain miss and let the next batch decide.
+        // Treat it as a plain miss and let the next batch decide, or, if none
+        // comes, what it lacks is sent again on this session (`Shortfall`).
         //
         // A follower also answers `Fenced` when it holds a newer epoch of the
         // record's producer. That does not pass, and nothing else says why
@@ -4225,6 +4410,28 @@ fn drain_retransmission_to_pending(
             catch_up_charged: true,
         });
     }
+}
+
+/// Drop the queued batches of epochs older than `epoch`, at which the follower
+/// was just fenced: it refuses them for good, however often they are sent, and
+/// the batches behind them then do not begin where its log ends. This leader's
+/// log has their records, and [`FollowerDriver::catch_up_from_log`] sends them
+/// at the new epoch.
+fn drop_superseded(pending: &mut VecDeque<FollowerCmd>, epoch: u64, budget: &FollowerBudget) {
+    pending.retain(|cmd| match cmd {
+        FollowerCmd::Replicate {
+            requests,
+            bytes,
+            catch_up_charged,
+            ..
+        } if requests.iter().any(|request| request.fencing_epoch < epoch) => {
+            if *catch_up_charged {
+                budget.release_catch_up(*bytes as u64);
+            }
+            false
+        }
+        _ => true,
+    });
 }
 
 /// Release any catch-up charges still carried by queued batches. Called when
@@ -5709,6 +5916,7 @@ mod tests {
             node_id: Uuid::from_u128(0xA2),
             durable_offset: AtomicU64::new(0),
             agreed_through: AtomicU64::new(0),
+            meant_through: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             below_catch_up_horizon: AtomicBool::new(false),
             protocol: AtomicU16::new(0),
@@ -5720,6 +5928,39 @@ mod tests {
             budget,
         };
         (channel, cmd_rx)
+    }
+
+    #[test]
+    fn a_follower_that_lacks_records_is_tried_at_a_growing_pause_until_it_has_them() {
+        let start = tokio::time::Instant::now();
+        let after = |seconds: u64| start + Duration::from_secs(seconds);
+        assert!(Shortfall::judge(None, 5, 5, start).is_none());
+        assert!(Shortfall::judge(None, 6, 5, start).is_none());
+        let mut lacks = Shortfall::judge(None, 4, 5, start).unwrap();
+        for due in [1, 3, 7, 15, 25, 35] {
+            // A look in between moves nothing, also when more is lacking.
+            lacks = Shortfall::judge(Some(lacks), 4, 5 + due, after(due)).unwrap();
+            assert_eq!((lacks.due, lacks.since), (after(due), start));
+            lacks.put_off(after(due));
+        }
+        // It got further, so the pause starts again.
+        let further = Shortfall::judge(Some(lacks), 5, 6, after(36)).unwrap();
+        assert_eq!((further.held, further.due), (5, after(37)));
+        assert!(Shortfall::judge(Some(further), 6, 6, after(38)).is_none());
+    }
+
+    /// A round that finds no room is still meant for the follower.
+    #[tokio::test]
+    async fn a_dropped_round_counts_as_one_the_follower_lacks() {
+        let (channel, _cmd_rx) = test_channel();
+        for through in 1..=6 {
+            let queued = channel.enqueue(Arc::new(Vec::new()), through, 64);
+            assert_eq!(queued.is_some(), through <= 4, "the queue holds four");
+            assert_eq!(channel.meant_through.load(Ordering::SeqCst), through);
+        }
+        // A resend of older records asks for no less.
+        let _ = channel.enqueue(Arc::new(Vec::new()), 2, 64);
+        assert_eq!(channel.meant_through.load(Ordering::SeqCst), 6);
     }
 
     /// #599: a round is in every follower's queue once the enqueue returns,
@@ -6094,6 +6335,33 @@ mod tests {
             100,
             "release is idempotent per batch"
         );
+    }
+
+    #[test]
+    fn a_batch_of_an_older_epoch_is_dropped_with_its_charge_once_a_newer_one_is_fenced() {
+        let (_pool, budget) = test_budget();
+        let of_epoch = |epoch: u64, charged: bool| {
+            let batch = test_batch(epoch, 100);
+            let mut requests = batch.requests.as_ref().clone();
+            requests[0].fencing_epoch = epoch;
+            if charged {
+                budget.try_charge_catch_up(100).unwrap();
+            }
+            FollowerCmd::Replicate {
+                requests: Arc::new(requests),
+                leader_committed_offset: batch.leader_committed_offset,
+                bytes: 100,
+                response_tx: oneshot::channel().0,
+                catch_up_charged: charged,
+            }
+        };
+        let mut pending =
+            VecDeque::from([of_epoch(1, true), of_epoch(1, false), of_epoch(2, true)]);
+        drop_superseded(&mut pending, 1, &budget);
+        assert_eq!((pending.len(), budget.catch_up_used_bytes()), (3, 200));
+        drop_superseded(&mut pending, 2, &budget);
+        assert_eq!((pending.len(), budget.catch_up_used_bytes()), (1, 100));
+        assert_eq!(pending.front().and_then(round_base), Some(2));
     }
 
     #[test]

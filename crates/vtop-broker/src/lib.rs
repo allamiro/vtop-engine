@@ -3632,8 +3632,15 @@ impl LocalBroker {
             .cluster_committed
             .as_ref()
             .expect("Quorum path checked cluster_committed");
-        if cluster.get() >= leader_committed {
-            let committed = cluster.get();
+        // A resend of records below the mark needs no round either: a quorum
+        // holds them and nothing can cut them, whatever became of the records
+        // after them. A round counts a follower only once it holds this whole
+        // log, so while a later batch had no quorum, a producer that started
+        // over was refused its first one. The mark moves only as far as the
+        // rule on inherited records allows (`may_commit`). A group with any
+        // other member takes the round as a whole.
+        let committed = cluster.get();
+        if committed >= leader_committed || all_acknowledged_before(&wire_by_member, committed) {
             return batch
                 .iter()
                 .zip(wire_by_member)
@@ -3968,6 +3975,16 @@ impl LocalBroker {
         }
         frame
     }
+}
+
+/// Whether a group holds nothing but resends of records below `mark`. A record
+/// it just wrote never counts: only a quorum says that one is committed.
+fn all_acknowledged_before(members: &[Result<Vec<ProduceOutcome>, WireFrame>], mark: u64) -> bool {
+    members
+        .iter()
+        .flatten()
+        .flatten()
+        .all(|outcome| outcome.duplicate && outcome.offset < mark)
 }
 
 /// Whether a replicated range could frame every group `config` can seal

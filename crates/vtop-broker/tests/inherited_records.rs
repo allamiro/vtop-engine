@@ -818,6 +818,33 @@ fn a_resend_at_or_below_the_mark_needs_no_proof() {
     assert_eq!(leader.mark(), at, "and it proves nothing above");
 }
 
+/// Liveness: nor does it need a quorum, which the records above the mark do not
+/// have. Safety: those are still refused.
+fn a_resend_below_the_mark_needs_no_quorum(v2: bool) {
+    let cluster = Cluster::new(v2);
+    let (leader, at) = cluster.contested(AStops::Orderly);
+    leader.promote(&[rival(2, B)]);
+    cluster.down(C);
+    assert_eq!(
+        (leader.mark(), leader.broker.local_offsets().1),
+        (at, at + 1)
+    );
+    assert_eq!(leader.produce(0, "first"), Ok(at - 1));
+    let refused = leader.produce(1, "r").unwrap_err();
+    assert!(refused.1.contains("quorum not reached"), "{refused:?}");
+    assert_eq!(leader.mark(), at);
+}
+
+#[test]
+fn v1_a_resend_below_the_mark_needs_no_quorum() {
+    a_resend_below_the_mark_needs_no_quorum(false);
+}
+
+#[test]
+fn v2_a_resend_below_the_mark_needs_no_quorum() {
+    a_resend_below_the_mark_needs_no_quorum(true);
+}
+
 /// Safety: a history counts only from a fence at this leader's epoch. An older
 /// one was taken before the replica stopped, and may lack what it wrote since.
 #[test]
@@ -1201,6 +1228,8 @@ struct Gate {
     /// not answered, so it ends no session.
     turned_away: AtomicUsize,
     no_records: AtomicBool,
+    /// Refuse records as a follower that has lost sight of metadata does.
+    fenced: AtomicBool,
     no_marks: AtomicBool,
     accepted: Mutex<Vec<Accepted>>,
     log: Mutex<Vec<String>>,
@@ -1250,6 +1279,9 @@ impl Gate {
         self.open()?;
         if self.no_records.load(Ordering::SeqCst) {
             return Err((ErrorCode::Overloaded, "takes no record".to_owned()));
+        }
+        if self.fenced.load(Ordering::SeqCst) {
+            return Err((ErrorCode::Fenced, "takes no record now".to_owned()));
         }
         Ok(())
     }
@@ -1385,6 +1417,7 @@ impl Network {
                 down: AtomicBool::new(false),
                 turned_away: AtomicUsize::new(0),
                 no_records: AtomicBool::new(false),
+                fenced: AtomicBool::new(false),
                 no_marks: AtomicBool::new(false),
                 accepted: Mutex::default(),
                 log: Mutex::default(),
@@ -1797,13 +1830,19 @@ fn a_session_older_than_the_epoch_is_fenced_again_before_it_brings_the_mark() {
         .position(|event| matches!(event, Accepted::Mark { epoch: 3, .. }));
     assert!(fence.is_some() && fence < mark, "{accepted:?}");
     assert_eq!(holder.fences_at(3), 1, "the session ended more than once");
-    // The mark reached x, so x was given up first.
+    // The mark reached x, so x was given up first. The follower then got r, from
+    // the leader's log: the one the leader still had buffered was sent at epoch
+    // 1, which the follower no longer takes.
+    assert!(
+        within(PATIENCE, || holder.inner.cluster_committed().get() == 2),
+        "the follower did not get r: {}",
+        holder.log()
+    );
+    assert!(!network.b_holds_x(), "{:?}", holder.inner.epoch_starts());
+    let shown = holder.inner.fetch(0, usize::MAX, 8).unwrap().records;
+    assert_eq!(shown.len(), 2);
     assert_eq!(
-        (
-            holder.inner.next_offset(),
-            holder.inner.cluster_committed().get()
-        ),
-        (1, 1),
+        shown[1].record.value, b"r",
         "a record of another leader is below the mark"
     );
 }
@@ -1857,4 +1896,50 @@ fn a_range_with_traffic_keeps_its_sessions_through_a_new_grant() {
             gate.inner.cluster_committed().get() == sequence
         }));
     }
+}
+
+/// A follower refused a record as `Fenced`, and before it was sent again its
+/// leader was granted a new epoch over the same sessions. Safety: the record is
+/// not sent at the new epoch before the follower was fenced at it, or it would
+/// file the record there. Liveness: it gets the record, on a quiet range, and
+/// with traffic.
+fn a_refused_record_after_a_new_grant(traffic: bool) {
+    let network = Network::new();
+    let leader = network.led_by_a();
+    let behind = network.gate(C);
+    behind.fenced.store(true, Ordering::SeqCst);
+    produce(&leader.broker, 1, PRODUCER, 1, "refused").unwrap();
+    assert_eq!(behind.inner.next_offset(), 1);
+    network.all_follow(2, A);
+    promote_v1(&leader.broker, 2, 2, &[]);
+    behind.fenced.store(false, Ordering::SeqCst);
+    let mut records = 2;
+    let caught_up = within(PATIENCE, || {
+        if traffic {
+            produce(&leader.broker, 2, PRODUCER, records, "traffic").unwrap();
+            records += 1;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        behind.inner.next_offset() + 1 >= records
+    });
+    assert!(
+        caught_up,
+        "the follower holds {} of {records} records: {}",
+        behind.inner.next_offset(),
+        behind.log()
+    );
+    assert!(within(PATIENCE, || {
+        behind.inner.next_offset() == records && behind.inner.cluster_committed().get() == records
+    }));
+    assert_eq!(behind.inner.epoch_starts(), leader.broker.epoch_starts());
+}
+
+#[test]
+fn a_refused_record_reaches_a_quiet_follower_after_a_new_grant() {
+    a_refused_record_after_a_new_grant(false);
+}
+
+#[test]
+fn a_refused_record_reaches_a_busy_follower_after_a_new_grant() {
+    a_refused_record_after_a_new_grant(true);
 }

@@ -2380,8 +2380,10 @@ Otherwise, if the follower is up, read the leader's log for a WARN line with
 this text:
 
 ```text
-refused a catch-up append from this leader's log (Fenced: ...); the session is retried
+refused a catch-up append from this leader's log (Fenced: ...); this is tried again
 ```
+
+(up to v0.13.0 it ends with `the session is retried`.)
 
 A follower that logs this again and again under the same leader refuses the
 records it is missing, and it stays behind for good. Restarting it does not
