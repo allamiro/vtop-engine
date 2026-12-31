@@ -14,7 +14,11 @@
 #   2. B leads with C's vote. C is killed, and the record x reaches B alone,
 #      where A has r. B is killed;
 #   3. A leads with C's vote. B may hold another record in the place of r, so
-#      A shows its readers what is below its mark and no more;
+#      A shows its readers what is below its mark and no more. A leader stores
+#      its mark about once a second, so the kill at 1 decides which mark A comes
+#      back with, and the scenario reads it from A's disk. Below the first
+#      records: they wait too, and a reader is refused at the mark. At their
+#      end: a reader gets them all and nothing waits but r;
 #   4. r is sent again. A and C both store it, and it is refused: B's leader
 #      would cut it. It was acknowledged here before the fix;
 #   5. one new record ends that. It is A's own, and a replica that holds it
@@ -33,7 +37,8 @@
 #   * SAFETY: every acknowledged record is read back byte-exact, at the end
 #     and from whoever serves in between.
 #   * SAFETY: r is refused, retryably, as long as B may hold another record
-#     there, and a reader is refused, not told that the log ends.
+#     there. A reader never sees r meanwhile, and is refused, not told that the
+#     log ends, if acknowledged records are above A's mark.
 #   * LIVENESS: one new record, or B's return without a record of its own,
 #     ends the refusals, and vtop_broker_boundary_pending goes back to 0.
 #   * LIVENESS: with every node up, quorum produce is served within two lease
@@ -93,6 +98,19 @@ next_leader() {
 entries_at_start() {
   sed -n 's/.*segment_recovered report=.*next_offset: \([0-9]*\).*/\1/p' \
     "$WORKDIR/logs/data-candidate-$1.log" | head -1
+}
+
+# mark_on_disk <candidate>: the committed mark a stopped candidate left, 0 when
+# it never stored one. The file holds two frames of 52 bytes, each with the mark
+# at byte 12 as a big-endian u64; the higher one is the newer
+# (committed_floor.rs).
+mark_on_disk() {
+  python3 -c '
+import pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes() if pathlib.Path(sys.argv[1]).exists() else b""
+frames = [data[at:at + 52] for at in (0, 52)]
+print(max([int.from_bytes(f[12:20], "big") for f in frames if f[:8] == b"VTOPFLR1"], default=0))
+' "$WORKDIR/data-candidate-$1/committed-floor"
 }
 
 # send <name> <candidate> <producer-epoch> <first-sequence> [records]: one
@@ -199,6 +217,12 @@ log "B=$B led at epoch $EPOCH_2 with the vote of C=$C and died \
 $([[ "$RIVAL" == 1 ]] && echo "with x, which nobody else has" || echo "without a record")"
 
 # --- 3. A leads again -----------------------------------------------------------
+# Nobody led while A was up since, so this is the mark it leads with.
+MARK="$(mark_on_disk "$A")" || fail "the mark A=$A left on its disk could not be read"
+[[ "$MARK" -le "$SHARED" ]] \
+  || fail "A=$A left the mark $MARK, above the $SHARED records a quorum ever stored"
+PENDING=$((MARK < SHARED ? 1 : 0))
+log "A=$A comes back with the mark $MARK of $SHARED"
 start "$A"
 start "$C"
 read -r LEADS EPOCH_3 <<<"$(next_leader "$EPOCH_2" "$LEAD_SECONDS" "$A" "$C")" || true
@@ -213,14 +237,27 @@ read -r LEADS EPOCH_3 <<<"$(next_leader "$EPOCH_2" "$LEAD_SECONDS" "$A" "$C")" |
 # What A shows meanwhile. Noted here and judged after the resend, so that a
 # build with the bug is judged by the history checker first.
 WRONG=""
-waits() { [[ "$(sample_metric "$(metrics_of "$A")" vtop_broker_boundary_pending)" == 1 ]]; }
-waits || WRONG+="vtop_broker_boundary_pending is not 1; "
+pending() { sample_metric "$(metrics_of "$A")" vtop_broker_boundary_pending; }
+expect_pending() { # <when>
+  local is
+  is="$(pending)" || is="unreadable"
+  [[ "$is" == "$PENDING" ]] \
+    || WRONG+="vtop_broker_boundary_pending is $is$1, not $PENDING, with the mark at $MARK; "
+}
+expect_pending ""
 [[ "$(probe_readyz "$(metrics_of "$A")")" == 200 ]] \
   || WRONG+="the node is not ready, so the write that ends the wait may not reach it; "
 READ_LOG="$WORKDIR/logs/read-while-waiting.log"
 if "$VTOP_NODE" verify --client-config "$(emit_client_config_at_epoch "$(epoch_now)")" \
   --addr "$(candidate_native_addr "$A")" --max-offset-gaps 0 > "$READ_LOG" 2>&1; then
-  WRONG+="a reader was told that the log ends: $(tail -1 "$READ_LOG"); "
+  if [[ "$PENDING" == 1 ]]; then
+    WRONG+="a reader was told that the log ends: $(tail -1 "$READ_LOG"); "
+  elif ! grep -q "verify_done records=$SHARED next_offset=$SHARED gaps=0 high_watermark=$SHARED\$" \
+    "$READ_LOG"; then
+    WRONG+="a reader did not get the first $SHARED records and no more: $(tail -1 "$READ_LOG"); "
+  fi
+elif [[ "$PENDING" == 0 ]]; then
+  WRONG+="a reader was refused, with nothing below r left to wait for: $(tail -1 "$READ_LOG"); "
 elif ! grep -q "fetch rejected: Overloaded end of what this leader can show yet" "$READ_LOG"; then
   WRONG+="a reader was refused for another reason: $(tail -1 "$READ_LOG"); "
 fi
@@ -265,7 +302,7 @@ if [[ "$ACKNOWLEDGED" == 1 ]]; then
 record there (#727); ${LEADS:-nobody} leads after that"
 fi
 log "r refused twice: $(tail -1 "$WORKDIR/logs/r.log")"
-waits || WRONG+="vtop_broker_boundary_pending is not 1 after the resend; "
+expect_pending " after the resend"
 # The line an operator is sent to by the alert; the node looks once a second.
 deadline=$((SECONDS + 10))
 until grep -q "another leader may have written others at the same offsets.* rival_epoch=$EPOCH_2 " \
@@ -332,5 +369,5 @@ done
 LAST=$((LAST + 1))
 serve_and_check "$LEADS"
 log "all $ACKED acknowledged records read back byte-exact from candidate $LEADS"
-log "RESULT seed=$SEED rival=$RIVAL a=$A b=$B c=$C epochs=$EPOCH_1,$EPOCH_2,$EPOCH_3,$EPOCH_5 \
+log "RESULT seed=$SEED rival=$RIVAL a=$A b=$B c=$C mark=$MARK epochs=$EPOCH_1,$EPOCH_2,$EPOCH_3,$EPOCH_5 \
 refused=$REFUSED served_without_a=$SERVED serving=$LEADS"
