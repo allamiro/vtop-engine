@@ -1,0 +1,33 @@
+name: scratch round epoch edit
+on: { push: { branches: ['try/round-edit*'] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, RUST_BACKTRACE: 0 }
+jobs:
+  edit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          cargo test -p vtop-node --locked --no-run --bin vtop-node --message-format=json > built.json
+          python3 -c '
+          import json, shutil
+          for line in open("built.json"):
+              d = json.loads(line)
+              if d.get("executable") and d["profile"]["test"]:
+                  shutil.copy(d["executable"], "/tmp/t")'
+          cd crates/vtop-node
+          for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+          bad=0
+          for n in $(seq 100); do
+            timeout 300 /tmp/t round_epoch > out 2>&1 || bad=$((bad + 1))
+            grep -aE '^test .*FAILED$' out >> failed || true
+            grep -aA1 'panicked at' out | grep -avE 'panicked at|^--' >> why || true
+          done
+          echo "runs 100, with a failure: $bad"
+          sort failed | uniq -c || true
+          cut -c1-160 why | sort | uniq -c | sort -rn | head -20
+          test "$bad" = 0
