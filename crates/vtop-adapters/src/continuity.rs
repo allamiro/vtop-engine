@@ -451,8 +451,11 @@ pub(crate) fn born_beside(file: &tokio::fs::File, md: &std::fs::Metadata) -> Opt
     }
     #[cfg(target_os = "linux")]
     let born = {
+        use rustix::fs::AtFlags;
         let _ = md;
-        statx_birth_time(file, rustix::fs::AtFlags::STATX_DONT_SYNC)
+        // `union`, as `|` would be no different from `^` here.
+        let how = AtFlags::EMPTY_PATH.union(AtFlags::STATX_DONT_SYNC);
+        statx_birth_time(file, c"", how)
     };
     #[cfg(not(target_os = "linux"))]
     let born = {
@@ -467,15 +470,26 @@ fn is_a_birth(at: &DateTime<Utc>) -> bool {
     at.timestamp() > 0
 }
 
-/// When the file of `md` was made, as far as that says it. It does not in a
-/// release built for musl: there the standard library does not ask.
-pub(crate) fn born_of(md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
+/// When the file at `path` was made, without opening it: `md` is its metadata,
+/// asked for just before. If another file has come to the path since then, this
+/// is the time of that one, and the caller sees two files that differ.
+pub(crate) fn born_at(path: &std::path::Path, md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
     #[cfg(test)]
     if NO_BIRTH_TIME.get() {
         return None;
     }
-    let born = md.created().ok().and_then(in_utc);
-    born.filter(|at| at.timestamp() > 0)
+    #[cfg(target_os = "linux")]
+    let born = {
+        let _ = md;
+        let how = rustix::fs::AtFlags::STATX_DONT_SYNC;
+        statx_birth_time(rustix::fs::CWD, path, how)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let born = {
+        let _ = path;
+        md.created().ok().and_then(in_utc)
+    };
+    born.filter(is_a_birth)
 }
 
 /// Not `Metadata::created`: the standard library asks the kernel only when it
@@ -483,7 +497,7 @@ pub(crate) fn born_of(md: &std::fs::Metadata) -> Option<DateTime<Utc>> {
 fn birth_time(file: &std::fs::File) -> Option<DateTime<Utc>> {
     #[cfg(target_os = "linux")]
     {
-        statx_birth_time(file, rustix::fs::AtFlags::empty())
+        statx_birth_time(file, c"", rustix::fs::AtFlags::EMPTY_PATH)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -494,11 +508,11 @@ fn birth_time(file: &std::fs::File) -> Option<DateTime<Utc>> {
 #[cfg(target_os = "linux")]
 fn statx_birth_time(
     file: impl std::os::fd::AsFd,
+    path: impl rustix::path::Arg,
     how: rustix::fs::AtFlags,
 ) -> Option<DateTime<Utc>> {
-    use rustix::fs::{AtFlags, StatxFlags};
-    let how = how | AtFlags::EMPTY_PATH;
-    let stat = rustix::fs::statx(file, c"", how, StatxFlags::BTIME).ok()?;
+    use rustix::fs::StatxFlags;
+    let stat = rustix::fs::statx(file, path, how, StatxFlags::BTIME).ok()?;
     if !StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::BTIME) {
         return None;
     }
@@ -642,7 +656,7 @@ pub(crate) fn probe_with_birth(
     let file = open_regular(path).ok()?;
     let md = file.metadata().ok()?;
     let head = read_at_most(&file, 0, ContentFingerprint::MAX_LEN as u64).ok()?;
-    Some((md, head, born(&file).filter(|at| at.timestamp() > 0)))
+    Some((md, head, born(&file).filter(is_a_birth)))
 }
 
 /// [`probe_with_tail`], with the error that kept it from finding out.
@@ -1050,6 +1064,9 @@ mod tests {
         let made = md.created().ok().and_then(in_utc);
         assert!(made.is_some(), "the control");
         assert_eq!(born_beside(&opened, &md), made);
+        assert_eq!(born_at(file.path(), &md), made);
+        let probed = probe_with_birth(file.path()).unwrap();
+        assert_eq!(probed.2, made);
         for (second, is_one) in [(-1, false), (0, false), (1, true)] {
             let at = DateTime::from_timestamp(second, 5).unwrap();
             assert_eq!(is_a_birth(&at), is_one, "{second}");

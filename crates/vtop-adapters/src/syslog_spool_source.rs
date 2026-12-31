@@ -1098,16 +1098,21 @@ impl SyslogSpoolSource {
     /// silent skip.
     fn stat_identity(path: &str) -> Option<SpoolSeen> {
         let md = std::fs::metadata(path).ok().filter(|md| md.is_file())?;
-        Some(Self::seen_of(&md))
+        Some(Self::seen_at(Path::new(path), &md))
     }
 
-    fn seen_of(md: &std::fs::Metadata) -> SpoolSeen {
+    /// The spool at `path`, by its metadata `md`, without opening it.
+    fn seen_at(path: &Path, md: &std::fs::Metadata) -> SpoolSeen {
+        Self::seen_of(md, continuity::born_at(path, md))
+    }
+
+    fn seen_of(md: &std::fs::Metadata, born: Option<DateTime<Utc>>) -> SpoolSeen {
         SpoolSeen {
             inode: inode_of(md),
             file_size: md.len(),
             mtime: continuity::modified(md).map_or_else(String::new, |at| at.to_rfc3339()),
             content: None,
-            born: continuity::born_of(md),
+            born,
         }
     }
 
@@ -1170,8 +1175,7 @@ impl SyslogSpoolSource {
             .map_err(SpoolReadError::before_judged)?;
         let md = file.metadata().await;
         let md = md.map_err(SpoolReadError::before_judged)?;
-        let mut opened = Self::seen_of(&md);
-        opened.born = continuity::born_beside(&file, &md);
+        let mut opened = Self::seen_of(&md, continuity::born_beside(&file, &md));
         // The first page, through the same descriptor (#578; see
         // `FileSource::read_slice`).
         let head = continuity::read_head(&mut file)
@@ -1354,8 +1358,7 @@ impl SyslogSpoolSource {
         // cycle's skip decision must compare against (#101).
         let file = reader.get_ref().get_ref();
         let md = file.metadata().await?;
-        let mut seen = Self::seen_of(&md);
-        seen.born = continuity::born_beside(file, &md);
+        let seen = Self::seen_of(&md, continuity::born_beside(file, &md));
         if let (CutOutcome::None, Some(c)) = (&cut_outcome, cut) {
             if pos == c {
                 cut_outcome = CutOutcome::Reached(c);
@@ -1668,7 +1671,8 @@ impl SourceAdapter for SyslogSpoolSource {
             // error, and has nothing to wait for a turn with.
             let md = std::fs::metadata(&path).ok().filter(|md| md.is_file());
             let found = md.as_ref().map(Waiting::of);
-            match (md.as_ref().map(Self::seen_of), found) {
+            let current = md.as_ref().map(|md| Self::seen_at(Path::new(&path), md));
+            match (current, found) {
                 (Some(current), Some(found)) if Self::can_skip(cursor, &current) => {
                     skipped.push((index, path, start, current));
                     unchanged.push(found);
@@ -3962,6 +3966,37 @@ mod tests {
                         assert_eq!(start.born(), first[0].progress_end.born(), "{case}");
                     }
                 }
+            }
+        }
+    }
+
+    /// A new spool that differs from the one that was read in nothing but when it was
+    /// made is read, though no pass would open it for its size or its mtime. One that
+    /// is the same is not. The musl builds took the first for the second.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_spool_of_the_same_size_and_mtime_is_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        for in_a_pass in [false, true] {
+            let path = dir.path().join(format!("{in_a_pass}.log"));
+            let path = path.to_string_lossy().into_owned();
+            std::fs::write(&path, long_spool(400, 'a')).unwrap();
+            let mut spool = SyslogSpoolSource::new(vec![path.clone()]);
+            let first = read_on(&mut spool, &path).await;
+            spool.commit_progress(&first[0].progress_end).await.unwrap();
+            for is_new in [false, true] {
+                if is_new {
+                    saw_an_older_one(&mut spool, &path);
+                }
+                let next = if in_a_pass {
+                    let paths = std::slice::from_ref(&path);
+                    let mut report = pass(&mut spool, paths, None, 1 << 20).await;
+                    report.outcomes.remove(0).result.unwrap()
+                } else {
+                    read_on(&mut spool, &path).await
+                };
+                let lines = if is_new { 400 } else { 0 };
+                assert_eq!(spool_lines(&next).len(), lines, "{in_a_pass}, {is_new}");
             }
         }
     }
