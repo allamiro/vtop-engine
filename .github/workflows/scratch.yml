@@ -1,0 +1,30 @@
+name: scratch traffic
+on: { push: { branches: ['try/round-trace*'] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, RUST_BACKTRACE: 0 }
+jobs:
+  traffic:
+    strategy: { fail-fast: false, matrix: { part: [1, 2, 3, 4] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          cargo test -p vtop-broker --locked --no-run --test inherited_records --message-format=json > built.json
+          python3 -c '
+          import json, shutil
+          for line in open("built.json"):
+              d = json.loads(line)
+              if d.get("executable") and d["profile"]["test"]:
+                  shutil.copy(d["executable"], "/tmp/t")'
+          for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+          cat > /tmp/one.sh <<'X'
+          o=/tmp/o-$1; /tmp/t --exact a_range_with_traffic_keeps_its_sessions_through_a_new_grant > $o 2>&1 && echo ok || { echo FAILED $1; grep -aE 'TRACE|panicked|left|right|warning|fence|mark' $o | cut -c1-400 | head -60; }
+          rm -f $o
+          X
+          seq 1000000 | timeout 900 xargs -P 12 -n 1 bash /tmp/one.sh > /tmp/all || true
+          echo "ok: $(grep -c '^ok' /tmp/all) failed: $(grep -c '^FAILED' /tmp/all)"
+          grep -v '^ok' /tmp/all | head -200

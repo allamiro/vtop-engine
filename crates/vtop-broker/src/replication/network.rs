@@ -1981,6 +1981,7 @@ impl NetworkedReplicaSet {
             // Best effort: a full queue still reaches the session's own check
             // before its next write.
             let _ = follower.cmd_tx.try_send(FollowerCmd::DropConnection);
+            eprintln!("TRACE {} {} drop queued", trace_us(), follower.node_id);
         }
         true
     }
@@ -2692,7 +2693,10 @@ impl FollowerDriver {
         // it was: no probe, nothing carried from the log.
         if self.connector.is_none() {
             let Some(leader) = cell.upgrade() else {
-                return Err(SessionOutcome::Disconnected);
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return Err(SessionOutcome::Disconnected);
+                };
             };
             let range = self
                 .lineage
@@ -2701,18 +2705,27 @@ impl FollowerDriver {
                 .map(|lineage| lineage.range);
             // Without a probe nothing would be compared either.
             if range.is_none() {
-                return Err(SessionOutcome::Disconnected);
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return Err(SessionOutcome::Disconnected);
+                };
             }
             return Ok((SessionFence::NotRequired, range));
         }
         // The leader is gone: this replica set is being torn down.
         let Some(leader) = cell.upgrade() else {
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         };
         // No live grant (yet, or any more), or no answer in time: nothing to
         // replicate under. At most one read is in flight for the set.
         let Some(lineage) = self.lineage.read(leader, self.flow.connect_timeout).await else {
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         };
         let request_id = *next_request_id;
         *next_request_id = next_request_id.wrapping_add(1);
@@ -2733,7 +2746,10 @@ impl FollowerDriver {
             }),
         };
         if self.send(stream, &frame, 0).await.is_err() {
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         }
         let reply = match timeout(
             self.flow.connect_timeout,
@@ -2744,13 +2760,23 @@ impl FollowerDriver {
             Ok(Ok(Some(frame))) => frame,
             Err(_) => {
                 self.fences_unanswered.fetch_add(1, Ordering::Relaxed);
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return Err(SessionOutcome::Disconnected);
+                };
+            }
+            _ => {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
                 return Err(SessionOutcome::Disconnected);
             }
-            _ => return Err(SessionOutcome::Disconnected),
         };
         self.fences_unanswered.store(0, Ordering::Relaxed);
+        eprintln!("TRACE {} {} fence at {} answered {:?}", trace_us(), self.config.node_id, lineage.fencing_epoch, reply.message);
         if reply.request_id != request_id {
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         }
         let refusal = match reply.message {
             // Exactly this leader's epoch, as the promotion probe requires: a
@@ -2865,14 +2891,20 @@ impl FollowerDriver {
         let deadline = tokio::time::Instant::now() + budget;
         let tcp = match timeout(budget, self.resolve_and_connect()).await {
             Ok(Ok(tcp)) => tcp,
-            _ => return SessionOutcome::Disconnected,
+            _ => {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return SessionOutcome::Disconnected;
+            }
         };
         keep_alive(&tcp);
         let mut stream = match self.connector.as_ref() {
             Some(connector) => {
                 let server_name = match ServerName::try_from(self.config.server_name.clone()) {
                     Ok(name) => name,
-                    Err(_) => return SessionOutcome::Disconnected,
+                    Err(_) => {
+                        eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                        return SessionOutcome::Disconnected;
+                    }
                 };
                 let tls =
                     match tokio::time::timeout_at(deadline, connector.connect(server_name, tcp))
@@ -2896,9 +2928,15 @@ impl FollowerDriver {
                                     tls_handshake_hint(&error)
                                 ),
                             );
+                            {
+                                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                                return SessionOutcome::Disconnected;
+                            };
+                        }
+                        Err(_) => {
+                            eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
                             return SessionOutcome::Disconnected;
                         }
-                        Err(_) => return SessionOutcome::Disconnected,
                     };
                 // Skipped EXPLICITLY under plaintext below, not folded into a
                 // helper that tolerates a missing certificate: this check is
@@ -2906,7 +2944,10 @@ impl FollowerDriver {
                 // answers a reused address, and its absence is a fact worth
                 // seeing at the call site.
                 if assert_peer_uuid(peer_certs_client(&tls), self.config.node_id).is_err() {
-                    return SessionOutcome::Disconnected;
+                    {
+                        eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                        return SessionOutcome::Disconnected;
+                    };
                 }
                 MaybeTls::Tls(Box::new(tls.into()))
             }
@@ -2939,9 +2980,15 @@ impl FollowerDriver {
                         ),
                     );
                 }
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return SessionOutcome::Disconnected;
+                };
+            }
+            Err(_) => {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
                 return SessionOutcome::Disconnected;
             }
-            Err(_) => return SessionOutcome::Disconnected,
         };
         // Reconcile before anything else (#641): the status probe below
         // prunes the retransmission buffer by what the follower reports, and
@@ -2970,7 +3017,10 @@ impl FollowerDriver {
         // A leader attached while this session was opening unfenced: it ends
         // before its status read can prune the buffer (#649 review).
         if self.session_predates_lineage(alone) {
-            return SessionOutcome::Disconnected;
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return SessionOutcome::Disconnected;
+            };
         }
         // What the buffer cannot cover, the log can (#881) - to a follower this
         // session fenced: the fence is what reconciled its log against this
@@ -3003,15 +3053,24 @@ impl FollowerDriver {
                 message: Message::ReplicaStatusRequest(ReplicaStatusRequest { range }),
             };
             if self.send(&mut stream, &status_frame, 0).await.is_err() {
-                return SessionOutcome::Disconnected;
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return SessionOutcome::Disconnected;
+                };
             }
             let reply = read_frame(&mut stream, REPLICA_LIMITS);
             let reply = match timeout(self.flow.silence_allowed(0), reply).await {
                 Ok(Ok(Some(frame))) => frame,
-                _ => return SessionOutcome::Disconnected,
+                _ => {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return SessionOutcome::Disconnected;
+                }
             };
             if reply.request_id != request_id {
-                return SessionOutcome::Disconnected;
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return SessionOutcome::Disconnected;
+                };
             }
             match reply.message {
                 Message::ReplicaStatusResponse(mut status) => {
@@ -3090,13 +3149,20 @@ impl FollowerDriver {
                         }
                     }
                 }
-                _ => return SessionOutcome::Disconnected,
+                _ => {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return SessionOutcome::Disconnected;
+                }
             }
         }
         if self.session_predates_lineage(alone) {
-            return SessionOutcome::Disconnected;
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return SessionOutcome::Disconnected;
+            };
         }
         self.channel.connected.store(true, Ordering::SeqCst);
+        eprintln!("TRACE {} {} connected", trace_us(), self.config.node_id);
 
         let mut inflight: HashMap<u64, Inflight> = HashMap::new();
         let mut inflight_bytes = 0usize;
@@ -3127,7 +3193,10 @@ impl FollowerDriver {
             // next session is fenced and proceeds).
             if !self.still_admitted(peer) || self.session_predates_lineage(alone) {
                 requeue_inflight(pending, &mut inflight, retransmission);
-                return SessionOutcome::Disconnected;
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return SessionOutcome::Disconnected;
+                };
             }
             // A range nobody writes to (#727). The announced mark goes out
             // again, or, if this session was fenced at an older epoch and may
@@ -3144,7 +3213,10 @@ impl FollowerDriver {
                     mark_sent = None;
                 } else if idle.announced + IDLE_MARK_REPEAT <= now {
                     requeue_inflight(pending, &mut inflight, retransmission);
-                    return SessionOutcome::Disconnected;
+                    {
+                        eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                        return SessionOutcome::Disconnected;
+                    };
                 }
             }
             if self.look_at_the_shortfall().is_some_and(|due| due <= now)
@@ -3176,7 +3248,10 @@ impl FollowerDriver {
                 fence_first = true;
             }
             if fence_first && inflight.is_empty() {
-                return SessionOutcome::Disconnected;
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return SessionOutcome::Disconnected;
+                };
             }
             // The mark, judged on every pass rather than when it is
             // published (#599): it is capped at what this follower has acked
@@ -3200,7 +3275,10 @@ impl FollowerDriver {
                     .is_err()
                 {
                     requeue_inflight(pending, &mut inflight, retransmission);
-                    return SessionOutcome::Disconnected;
+                    {
+                        eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                        return SessionOutcome::Disconnected;
+                    };
                 }
                 mark_sent = Some(sent);
             }
@@ -3225,7 +3303,10 @@ impl FollowerDriver {
                     }
                     if comparison.awaits(pending.front()) {
                         // This leader's log does not hold its own round yet.
-                        return SessionOutcome::Disconnected;
+                        {
+                            eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                            return SessionOutcome::Disconnected;
+                        };
                     }
                     // The mark may go further now.
                     continue 'session;
@@ -3259,7 +3340,10 @@ impl FollowerDriver {
                     });
                     if refused {
                         requeue_inflight(pending, &mut inflight, retransmission);
-                        return SessionOutcome::Disconnected;
+                        {
+                            eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                            return SessionOutcome::Disconnected;
+                        };
                     }
                     break;
                 }
@@ -3315,7 +3399,7 @@ impl FollowerDriver {
                         // and what it had in flight is sent again elsewhere.
                         Ok(Some(_)) if !self.still_admitted(peer) => {
                             requeue_inflight(pending, &mut inflight, retransmission);
-                            return SessionOutcome::Disconnected;
+                            { eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!()); return SessionOutcome::Disconnected };
                         }
                         Ok(Some(frame)) => {
                             answer_due_since = None;
@@ -3327,19 +3411,19 @@ impl FollowerDriver {
                             ) == ResponseOutcome::Resync
                             {
                                 requeue_inflight(pending, &mut inflight, retransmission);
-                                return SessionOutcome::Disconnected;
+                                { eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!()); return SessionOutcome::Disconnected };
                             }
                         }
                         _ => {
                             requeue_inflight(pending, &mut inflight, retransmission);
-                            return SessionOutcome::Disconnected;
+                            { eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!()); return SessionOutcome::Disconnected };
                         }
                     }
                 }
                 _ = tokio::time::sleep_until(silent_since + silence_allowed), if !inflight.is_empty() => {
                     self.say_silent(silence_allowed);
                     requeue_inflight(pending, &mut inflight, retransmission);
-                    return SessionOutcome::Disconnected;
+                    { eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!()); return SessionOutcome::Disconnected };
                 }
                 // A new high-water mark. `changed()` yields once per update and
                 // always exposes the newest value, so a burst collapses to a
@@ -3366,8 +3450,9 @@ impl FollowerDriver {
                             return SessionOutcome::Shutdown;
                         }
                         Some(FollowerCmd::DropConnection) => {
+                            eprintln!("TRACE {} {} read the drop", trace_us(), self.config.node_id);
                             requeue_inflight(pending, &mut inflight, retransmission);
-                            return SessionOutcome::Disconnected;
+                            { eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!()); return SessionOutcome::Disconnected };
                         }
                         Some(FollowerCmd::Replicate {
                             requests,
@@ -3390,7 +3475,7 @@ impl FollowerDriver {
                                 }
                                 drop((requests, leader_committed_offset, response_tx));
                                 requeue_inflight(pending, &mut inflight, retransmission);
-                                return SessionOutcome::Disconnected;
+                                { eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!()); return SessionOutcome::Disconnected };
                             }
                             // Kept for the next, fenced session (#641).
                             if self.session_predates_lineage(alone) {
@@ -3402,7 +3487,7 @@ impl FollowerDriver {
                                     catch_up_charged,
                                 });
                                 requeue_inflight(pending, &mut inflight, retransmission);
-                                return SessionOutcome::Disconnected;
+                                { eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!()); return SessionOutcome::Disconnected };
                             }
                             // Behind the round that waits, if one does.
                             fence_first = fence_first
@@ -3493,11 +3578,13 @@ impl FollowerDriver {
             return true;
         }
         if newer_start.is_none_or(|start| start.epoch != epoch) {
+            let asked = Instant::now();
             let leader = self.lineage.leader.get().and_then(std::sync::Weak::upgrade);
             let lineage = match leader {
                 Some(leader) => self.lineage.read(leader, self.flow.connect_timeout).await,
                 None => None,
             };
+            eprintln!("TRACE lineage {:?} after {:?}", lineage, asked.elapsed());
             *newer_start = lineage.and_then(|lineage| {
                 if lineage.epoch_starts.is_empty() {
                     let start_offset = 0;
@@ -3510,6 +3597,13 @@ impl FollowerDriver {
                 starts.find(|start| start.epoch == epoch)
             });
         }
+        eprintln!(
+            "TRACE epoch {epoch} start {newer_start:?} bases {:?}",
+            requests
+                .iter()
+                .map(|r| r.expected_base_offset)
+                .collect::<Vec<_>>()
+        );
         newer_start.is_none_or(|start| {
             requests
                 .iter()
@@ -3560,7 +3654,10 @@ impl FollowerDriver {
         shortfall.put_off(tokio::time::Instant::now());
         if let Some(leader) = self.lineage.leader.get() {
             let Some(leader) = leader.upgrade() else {
-                return Err(SessionOutcome::Disconnected);
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return Err(SessionOutcome::Disconnected);
+                };
             };
             // No live grant now: nothing to send under, and no session would
             // open either.
@@ -3577,7 +3674,10 @@ impl FollowerDriver {
                 }
                 // The next session can send them, so it does not wait long.
                 self.shortfall = None;
-                return Err(SessionOutcome::Disconnected);
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return Err(SessionOutcome::Disconnected);
+                };
             }
         }
         if !comparison.unfinished() {
@@ -3670,6 +3770,7 @@ impl FollowerDriver {
         comparison: &mut Comparison,
         pending: &mut VecDeque<FollowerCmd>,
     ) -> Result<bool, SessionOutcome> {
+        eprintln!("TRACE {} {} reads the log for it", trace_us(), self.config.node_id);
         if !self.lineage.attached() {
             return Ok(false);
         }
@@ -3747,7 +3848,10 @@ impl FollowerDriver {
             if durable < end || durable <= from {
                 // Acked short of what was sent: the follower is not taking
                 // these, and resending them would only spin.
-                return Err(SessionOutcome::Disconnected);
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return Err(SessionOutcome::Disconnected);
+                };
             }
             // The follower holds this leader's records through `end`, and
             // its mark may reach that far (#599) - unless the catch-up began
@@ -3806,7 +3910,10 @@ impl FollowerDriver {
                             self.channel.node_id, self.config.addr
                         ),
                     );
-                    return Err(SessionOutcome::Disconnected);
+                    {
+                        eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                        return Err(SessionOutcome::Disconnected);
+                    };
                 }
                 CatchUpRead::UpToDate { .. } => break,
                 // Those below were acknowledged before retention took them here,
@@ -3839,7 +3946,10 @@ impl FollowerDriver {
                             self.channel.node_id, self.config.addr, comparison.to
                         ),
                     );
-                    return Err(SessionOutcome::Disconnected);
+                    {
+                        eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                        return Err(SessionOutcome::Disconnected);
+                    };
                 }
             };
             let mut appends = appends_below(appends, comparison.to);
@@ -3857,7 +3967,10 @@ impl FollowerDriver {
             self.budget.release_catch_up(charged);
             let same = outcome?;
             if same < from || same > end || end <= from {
-                return Err(SessionOutcome::Disconnected);
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return Err(SessionOutcome::Disconnected);
+                };
             }
             if same < end {
                 // It cut its log there.
@@ -3887,13 +4000,19 @@ impl FollowerDriver {
     ) -> Result<CatchUpRead, SessionOutcome> {
         let leader = self.lineage.leader.get().and_then(std::sync::Weak::upgrade);
         let Some(leader) = leader else {
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         };
         let allowed = self.flow.silence_allowed(0);
         let read = tokio::task::spawn_blocking(move || read(leader.as_ref()));
         let read = match timeout(allowed, read).await {
             Ok(Ok(read)) => read,
-            Ok(Err(_)) => return Err(SessionOutcome::Disconnected),
+            Ok(Err(_)) => {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            }
             Err(_) => CatchUpRead::Unavailable(format!("its disk did not answer for {allowed:?}")),
         };
         if fence.covers(&read) {
@@ -3987,7 +4106,10 @@ impl FollowerDriver {
             .first()
             .map(|append| (append.range.clone(), append.fencing_epoch))
         else {
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         };
         let bytes = approx_batch_bytes(&appends);
         let what = if stream_id == vtop_protocol::REPLICA_COMPARE_STREAM {
@@ -4006,19 +4128,31 @@ impl FollowerDriver {
             message,
         };
         if self.send(stream, &frame, bytes).await.is_err() {
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         }
         let allowed = self.flow.silence_allowed(bytes);
         let reply = match timeout(allowed, read_frame(stream, REPLICA_LIMITS)).await {
             Ok(Ok(Some(reply))) => reply,
-            Ok(_) => return Err(SessionOutcome::Disconnected),
+            Ok(_) => {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            }
             Err(_) => {
                 self.say_silent(allowed);
-                return Err(SessionOutcome::Disconnected);
+                {
+                    eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                    return Err(SessionOutcome::Disconnected);
+                };
             }
         };
         if reply.request_id != request_id {
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         }
         match reply.message {
             Message::ReplicaAppendResponse(ReplicaAppendResponse {
@@ -4147,7 +4281,10 @@ impl FollowerDriver {
                 );
                 return Ok(());
             }
-            return Err(SessionOutcome::Disconnected);
+            {
+                eprintln!("TRACE {} {} ended at line {}", trace_us(), self.config.node_id, line!());
+                return Err(SessionOutcome::Disconnected);
+            };
         }
         push_retransmission(
             state.retransmission,
@@ -7033,4 +7170,10 @@ mod tests {
             6
         );
     }
+}
+
+/// Microseconds since the first call.
+fn trace_us() -> u128 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_micros()
 }

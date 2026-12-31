@@ -2006,16 +2006,17 @@ fn a_range_with_traffic_keeps_its_sessions_through_a_new_grant() {
             gates.all(|gate| gate.inner.next_offset() == sequence)
         }));
     }
+    eprintln!("TRACE both hold the first record, the grant follows");
     network.all_follow(2, A);
     promote_v1(&leader.broker, 2, sequence, &[]);
-    let end = Instant::now() + Duration::from_secs(22);
+    let end = Instant::now() + Duration::from_secs(2);
     while Instant::now() < end {
         produce(&leader.broker, 2, PRODUCER, sequence, "traffic").unwrap();
         sequence += 1;
         std::thread::sleep(Duration::from_millis(50));
     }
     for gate in &network.gates {
-        assert_eq!(gate.fences_at(2), 0, "a session was opened again");
+        assert_eq!(gate.fences_at(2), 0, "a session was opened again: {}", gate.log());
         assert!(within(PATIENCE, || {
             gate.inner.cluster_committed().get() == sequence
         }));
