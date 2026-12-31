@@ -550,7 +550,7 @@ pub(crate) fn can_be_the_one_seen(
     content: &ContentFingerprint,
 ) -> bool {
     match (born, changed, seen) {
-        (Some(born), Some(changed), Some(seen)) if born.timestamp() > 0 => {
+        (Some(born), Some(changed), Some(seen)) if is_a_birth(&born) => {
             born <= seen && seen <= changed
         }
         _ => content.len >= ContentFingerprint::MAX_LEN as u64,
@@ -592,7 +592,7 @@ pub(crate) fn is_born_after(
     changed: DateTime<Utc>,
     seen: DateTime<Utc>,
 ) -> bool {
-    born.timestamp() > 0 && seen < born && born <= changed
+    is_a_birth(&born) && seen < born && born <= changed
 }
 
 fn in_utc(at: SystemTime) -> Option<DateTime<Utc>> {
@@ -1061,8 +1061,11 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let opened = tokio::fs::File::open(file.path()).await.unwrap();
         let md = opened.metadata().await.unwrap();
-        let made = md.created().ok().and_then(in_utc);
+        let made = born(file.as_file());
         assert!(made.is_some(), "the control");
+        // The standard library does not say it in a build for musl.
+        #[cfg(not(target_env = "musl"))]
+        assert_eq!(md.created().ok().and_then(in_utc), made);
         assert_eq!(born_beside(&opened, &md), made);
         assert_eq!(born_at(file.path(), &md), made);
         let probed = probe_with_birth(file.path()).unwrap();

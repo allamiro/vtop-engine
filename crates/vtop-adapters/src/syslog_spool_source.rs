@@ -143,7 +143,7 @@ impl SpoolCursor {
 }
 
 /// Identity of a spool file as a read last observed it: enough to prove,
-/// with one stat, that nothing has happened to it since.
+/// without opening it, that nothing has happened to it since.
 #[derive(Debug, Clone, PartialEq)]
 struct SpoolSeen {
     inode: Option<u64>,
@@ -1052,19 +1052,19 @@ impl SyslogSpoolSource {
 
     /// Whether this cycle can skip opening `path` entirely (#101 — the
     /// stat-before-read mechanism #363 built for the file source, ported on
-    /// the measured 2.5x: an open-seek-read-fstat per cold spool versus the
-    /// one stat this replaces).
+    /// the measured 2.5x: an open-seek-read-fstat per cold spool versus one
+    /// stat; on Linux a second one, for the birth time, has come since).
     ///
     /// A spool directory is mostly cold — a few files the collector is
     /// appending to, and history it will never touch again.
     ///
-    /// THE CONDITION IS DELIBERATELY NARROW. All four must hold: the file
+    /// THE CONDITION IS DELIBERATELY NARROW. All of it must hold: the file
     /// must be the same INODE this cursor last saw, at the same SIZE, at the
-    /// same MTIME, and the cursor must already have read through to that
-    /// size. Anything else — an append, a truncation, a rotation that reused
-    /// the name, a partial trailing line still being written (its cursor
-    /// sits before the end), a file this cursor has never observed — falls
-    /// through to a real read. And EQUALITY on the cursor, not `>=`: a
+    /// same MTIME, not known to be made at another time, and the cursor must
+    /// already have read through to that size. Anything else — an append, a
+    /// truncation, a rotation that reused the name, a partial trailing line
+    /// still being written (its cursor sits before the end), a file this
+    /// cursor has never observed — falls through to a real read. And EQUALITY on the cursor, not `>=`: a
     /// cursor beyond the file's end is not a caught-up cursor, it is an
     /// inconsistency, and the right response to an inconsistency is to look,
     /// not to skip.
@@ -3988,6 +3988,9 @@ mod tests {
                 if is_new {
                     saw_an_older_one(&mut spool, &path);
                 }
+                let now = SyslogSpoolSource::stat_identity(&path).unwrap();
+                let is_skipped = SyslogSpoolSource::can_skip(&spool.cursors[&path], &now);
+                assert_eq!(is_skipped, !is_new, "{in_a_pass}");
                 let next = if in_a_pass {
                     let paths = std::slice::from_ref(&path);
                     let mut report = pass(&mut spool, paths, None, 1 << 20).await;
