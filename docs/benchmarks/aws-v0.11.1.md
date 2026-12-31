@@ -114,8 +114,8 @@ correctness cells only, against the lab MinIO.
 - Vector duplicated records after kills.
 - Connect left its 18 staging and index objects per cell. These are a floor of its design.
 
-**The verify-fault cell does not test VTOP.** The page scores VTOP "behind", with 2 corrupt objects committed past,
-but the fault corrupts only the body of a GET. VTOP's shipped profile verifies with the store's SHA-256 checksum
+**The verify-fault cell does not test VTOP.** The run's CSV has 2 corrupt objects committed past for
+VTOP, and the page now marks the cell as not exercised. The fault corrupts only the body of a GET. VTOP's shipped profile verifies with the store's SHA-256 checksum
 over HEAD and issues no GET: the tap saw 0 GETs from VTOP. So VTOP's verification was never exercised, and nothing
 in the bucket was corrupt. The cell needs a fault that the checksum path sees. Since this round, #1043 added one:
 the `verify-readback` cell runs VTOP with `checksum.algorithm: blake3`, which verifies by reading each object back,
