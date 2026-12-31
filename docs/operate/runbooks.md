@@ -2380,10 +2380,10 @@ Otherwise, if the follower is up, read the leader's log for a WARN line with
 this text:
 
 ```text
-refused a catch-up append from this leader's log (Fenced: ...); this is tried again
+refused a catch-up append from this leader's log (Fenced: ...) for range TOPIC/RANGE; this is tried again
 ```
 
-(up to v0.13.0 it ends with `the session is retried`.)
+(Up to v0.13.0 it does not name the range and ends with `the session is retried`.)
 
 The text in the brackets is the follower's answer:
 
