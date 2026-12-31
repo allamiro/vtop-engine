@@ -247,19 +247,36 @@ expect_pending() { # <when>
 expect_pending ""
 [[ "$(probe_readyz "$(metrics_of "$A")")" == 200 ]] \
   || WRONG+="the node is not ready, so the write that ends the wait may not reach it; "
-READ_LOG="$WORKDIR/logs/read-while-waiting.log"
-if "$VTOP_NODE" verify --client-config "$(emit_client_config_at_epoch "$(epoch_now)")" \
-  --addr "$(candidate_native_addr "$A")" --max-offset-gaps 0 > "$READ_LOG" 2>&1; then
+# A reader gets what is below the mark, and at the mark it is refused if
+# acknowledged records are above it. It has to ask there: `verify` stops by
+# itself once it has read up to the mark it was told.
+read_from() { # <offset> <name>
+  "$VTOP_NODE" verify --client-config "$(emit_client_config_at_epoch "$(epoch_now)")" \
+    --addr "$(candidate_native_addr "$A")" --from-offset "$1" --max-offset-gaps 0 \
+    > "$WORKDIR/logs/$2.log" 2>&1
+}
+expect_read() { # <what> <name> <records>
+  grep -q "verify_done records=$3 next_offset=$MARK gaps=0 high_watermark=$MARK\$" \
+    "$WORKDIR/logs/$2.log" \
+    || WRONG+="$1, with the mark at $MARK: $(tail -1 "$WORKDIR/logs/$2.log"); "
+}
+if [[ "$MARK" -gt 0 ]]; then
+  read_from 0 read-below-the-mark || true
+  expect_read "a reader did not get the records below the mark and no more" \
+    read-below-the-mark "$MARK"
+fi
+if read_from "$MARK" read-at-the-mark; then
   if [[ "$PENDING" == 1 ]]; then
-    WRONG+="a reader was told that the log ends: $(tail -1 "$READ_LOG"); "
-  elif ! grep -q "verify_done records=$SHARED next_offset=$SHARED gaps=0 high_watermark=$SHARED\$" \
-    "$READ_LOG"; then
-    WRONG+="a reader did not get the first $SHARED records and no more: $(tail -1 "$READ_LOG"); "
+    WRONG+="a reader at the mark $MARK was told that the log ends: \
+$(tail -1 "$WORKDIR/logs/read-at-the-mark.log"); "
+  else
+    expect_read "a reader at the end got something else" read-at-the-mark 0
   fi
-elif [[ "$PENDING" == 0 ]]; then
-  WRONG+="a reader was refused, with nothing below r left to wait for: $(tail -1 "$READ_LOG"); "
-elif ! grep -q "fetch rejected: Overloaded end of what this leader can show yet" "$READ_LOG"; then
-  WRONG+="a reader was refused for another reason: $(tail -1 "$READ_LOG"); "
+elif [[ "$PENDING" == 0 ]] \
+  || ! grep -q "fetch rejected: Overloaded end of what this leader can show yet" \
+    "$WORKDIR/logs/read-at-the-mark.log"; then
+  WRONG+="a reader at the mark $MARK was refused, and not for a wait: \
+$(tail -1 "$WORKDIR/logs/read-at-the-mark.log"); "
 fi
 
 # --- 4. r is sent again ---------------------------------------------------------
