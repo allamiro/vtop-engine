@@ -277,14 +277,24 @@ done
 log "candidate $BROKEN is at the leader's offset $END by vtopctl node status; $ACKED records are acknowledged; $PRODUCER_SUMMARY"
 
 # --- 4. it leads -------------------------------------------------------------------
-# The other follower is paused until the repaired one holds the lease, or it
-# could win the range and prove nothing. It is back for the promotion, which
-# needs a majority.
-pause_pid "${PIDS[OTHER]}"
+# The other follower could win the range, and that would prove nothing. So
+# metadata has it as draining until the repaired one holds the lease: no node
+# that drains is given one. It runs and answers all the while. Were it frozen
+# instead, the repaired replica would hear from no majority which epochs were
+# used, and would not ask for the lease at all (scenario 23 does the same).
+# Its registration is the only change of its record so far.
+set_other_state() { # <state> <expected generation>
+  meta_admin_leader "$META_LEADER" set-node-state --node-uuid "$OTHER_UUID" \
+    --state "$1" --expected-generation "$2" > "$WORKDIR/logs/other-$1.log" 2>&1 \
+    || fail "could not make candidate $OTHER $1 in metadata: $(tail -3 "$WORKDIR/logs/other-$1.log")"
+}
+set_other_state draining 0
 stop_node_now "${PIDS[LEADER]}"
-read -r NEW_HOLDER NEW_EPOCH <<< "$(await_lease_holder_changed "$META_LEADER" "$HOLDER" \
-  $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))"
-resume_pid "${PIDS[OTHER]}"
+# Assigned first: a `fail` inside "$(...)" ends only the subshell.
+TAKEN="$(await_lease_holder_changed "$META_LEADER" "$HOLDER" \
+  $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))" || exit 1
+read -r NEW_HOLDER NEW_EPOCH <<< "$TAKEN"
+set_other_state active 1
 [[ "$NEW_HOLDER" == "$BROKEN_UUID" ]] || fail "$NEW_HOLDER took the range, not the repaired replica $BROKEN_UUID"
 await_metric_equals "$(metrics_of "$BROKEN")" vtop_broker_candidate_leading 1 \
   "the repaired replica must lead once it holds the lease"
