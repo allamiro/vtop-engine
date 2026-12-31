@@ -2682,12 +2682,19 @@ async fn another_topic_is_read_while_a_failed_range_waits_for_its_topics_id() {
 #[tokio::test]
 #[ignore = "requires a running Kafka broker"]
 async fn a_topic_recreated_while_a_failed_range_is_read_again_does_not_complete_it() {
+    // Without room the client has dropped what it fetched of the old topic, and
+    // records of the new one are at those offsets. With room it still has them.
+    recreate_while_read_again(0).await;
+    recreate_while_read_again(usize::MAX).await;
+}
+
+async fn recreate_while_read_again(room: usize) {
     let topic = fresh_topic_name("recreated_reread");
     let old = create_topic_of(&topic, 1).await;
     fill(&topic, &[20]);
     let group = unique_group("recreated-reread");
-    let mut adapter =
-        KafkaSource::new(kafka_cfg(&bootstrap(), &group), TelemetryFormat::Cef).unwrap();
+    let adapter = KafkaSource::new(kafka_cfg(&bootstrap(), &group), TelemetryFormat::Cef).unwrap();
+    let mut adapter = adapter.with_room_for_buffers(room);
     let source = [kafka_source(&topic)];
 
     /// The next records read: their markers, or `None` after two minutes.
@@ -3304,10 +3311,21 @@ async fn read_ten_at_a_time(
     topic: &str,
     enough: impl Fn(&[(i64, i64)], u64) -> bool,
 ) -> (Vec<(i64, i64)>, u64) {
+    let (read, _, lost) = records_ten_at_a_time(adapter, topic, |r, _, l| enough(r, l)).await;
+    (read, lost)
+}
+
+/// The same, with the records themselves: a read can go over a gap, so its
+/// offsets do not show which records it has.
+async fn records_ten_at_a_time(
+    adapter: &mut KafkaSource,
+    topic: &str,
+    enough: impl Fn(&[(i64, i64)], &[Vec<u8>], u64) -> bool,
+) -> (Vec<(i64, i64)>, Vec<Vec<u8>>, u64) {
     capture_adapter_warnings();
     let sources = [kafka_source(topic)];
     let wait = std::time::Duration::from_millis(500);
-    let (mut read, mut lost) = (Vec::new(), 0);
+    let (mut read, mut records, mut lost) = (Vec::new(), Vec::new(), 0);
     for _ in 0..60 {
         let report = match adapter
             .read_all_batch_candidates(&sources, 10, 1 << 20, wait)
@@ -3327,10 +3345,11 @@ async fn read_ten_at_a_time(
             ) = (&result.progress_start, &result.progress_end)
             {
                 read.push((*start_offset, *end_offset));
+                records.extend(result.records.iter().cloned());
             }
         }
-        if enough(&read, lost) {
-            return (read, lost);
+        if enough(&read, &records, lost) {
+            return (read, records, lost);
         }
     }
     panic!("60 passes read {read:?} and count {lost} lost records");
@@ -3341,14 +3360,27 @@ async fn read_ten_at_a_time(
 /// goes on at offset 50, and the look after it finds nothing: forty records
 /// were gone without a word. Under `latest` the client went on at the END of
 /// the log, and skipped the fifty that were left as well.
+///
+/// That needs a client that has dropped what it fetched ahead, as it does when
+/// the full topic is paused: without room for its buffers. With room the topic
+/// is not paused (#1370), and what the client had fetched is still read. Either
+/// way no record is missing without being counted.
 #[tokio::test]
 #[ignore = "requires a running Kafka broker"]
 async fn records_removed_between_two_looks_are_counted_and_the_rest_is_read() {
-    for reset in ["earliest", "latest"] {
+    // `produce` numbers the records, from offset 0 on.
+    let offset = |record: &Vec<u8>| -> i64 {
+        let number = String::from_utf8_lossy(record);
+        number.split('|').nth(4).unwrap().parse().unwrap()
+    };
+    let resets = ["earliest", "latest"];
+    for (reset, room) in resets.iter().flat_map(|r| [(*r, 0), (*r, usize::MAX)]) {
+        let case = format!("{reset}, room for {room} bytes");
         let (topic, _cleanup) = fresh_topic("between_looks", 0).await;
         let mut cfg = kafka_cfg(&bootstrap(), &unique_group("between-looks"));
         cfg.auto_offset_reset = reset.into();
-        let mut adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        let adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        let mut adapter = adapter.with_room_for_buffers(room);
         // Empty passes, so that the partition has a start under latest too.
         for _ in 0..8 {
             read_pass(&mut adapter, &[kafka_source(&topic)]).await;
@@ -3356,16 +3388,29 @@ async fn records_removed_between_two_looks_are_counted_and_the_rest_is_read() {
         produce(&topic, 100);
         let ten = |read: &[(i64, i64)], _| read.last().is_some_and(|last| last.1 >= 9);
         let (read, lost) = read_ten_at_a_time(&mut adapter, &topic, ten).await;
-        assert_eq!((read[0].0, lost), (0, 0), "{reset}: {read:?}");
+        assert_eq!((read[0].0, lost), (0, 0), "{case}: {read:?}");
         let next = read.last().unwrap().1 + 1;
-        assert!(next < 50, "{reset}: precondition: {read:?}");
+        assert!(next < 50, "{case}: precondition: {read:?}");
 
         delete_below(&topic, 50).await;
-        let all =
-            |read: &[(i64, i64)], lost| lost > 0 && read.last().is_some_and(|last| last.1 == 99);
-        let (read, lost) = read_ten_at_a_time(&mut adapter, &topic, all).await;
-        assert_eq!(read[0].0, 50, "{reset}: {read:?}");
-        assert_eq!(i64::try_from(lost).unwrap(), 50 - next, "{reset}");
+        // Each of the forty is read or counted, and all that were left are read.
+        let all = |read: &[(i64, i64)], records: &[Vec<u8>], lost: u64| {
+            let of_removed = records.iter().filter(|r| offset(r) < 50).count();
+            let settled = of_removed as u64 + lost >= (50 - next) as u64;
+            settled && read.last().is_some_and(|last| last.1 == 99)
+        };
+        let (read, records, lost) = records_ten_at_a_time(&mut adapter, &topic, all).await;
+        let offsets: Vec<i64> = records.iter().map(offset).collect();
+        let (removed, left) = offsets.split_at(offsets.iter().filter(|o| **o < 50).count());
+        assert_eq!(left, (50..100).collect::<Vec<_>>(), "{case}: {read:?}");
+        let ahead: Vec<i64> = (next..).take(removed.len()).collect();
+        assert_eq!(removed, ahead, "{case}: what the client had fetched ahead");
+        let lost = i64::try_from(lost).unwrap();
+        // A look between the delete and the read can count what the client has.
+        assert!(lost <= 50 - next, "{case}: {lost} lost, {read:?}");
+        if room == 0 {
+            assert_eq!((read[0].0, lost), (50, 50 - next), "{case}: {read:?}");
+        }
     }
 }
 
@@ -3395,8 +3440,8 @@ async fn the_marker_of_a_transaction_is_not_a_lost_record() {
     let mut adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
     let ten = |read: &[(i64, i64)], _| read.last().is_some_and(|last| last.1 >= 9);
     read_ten_at_a_time(&mut adapter, &topic, ten).await;
-    // The marker follows the records, and comes with a later pass: the
-    // partition was paused when the pass was full.
+    // The marker follows the records, and comes with a later pass: this one
+    // ended when it was full.
     for _ in 0..16 {
         read_pass(&mut adapter, &[kafka_source(&topic)]).await;
     }
@@ -4142,14 +4187,31 @@ async fn a_replay_whose_range_the_log_no_longer_holds_is_refused_and_read_on() {
 /// half already read is no longer held, and it is archived on its own.
 /// Before, it was held as rebuilding for as long as the partition stayed
 /// idle.
+///
+/// The client delivers nothing only if it has dropped what it fetched ahead:
+/// without room for the topic's buffers. With room it still has the rest of the
+/// window (#1370), which is archived whole.
 #[tokio::test]
 #[ignore = "requires a running Kafka broker"]
 async fn a_rebuild_whose_remaining_range_expires_on_an_idle_partition_is_refused() {
+    expire_the_rest_of_a_rebuild(false).await;
+    expire_the_rest_of_a_rebuild(true).await;
+}
+
+async fn expire_the_rest_of_a_rebuild(room: bool) {
     let (topic, _cleanup) = fresh_topic("expired_rebuild", 20).await;
     let dir = tempfile::tempdir().unwrap();
     let db = format!("sqlite://{}", dir.path().join("state.db").display());
     let group = unique_group("expired-rebuild");
     let mut engine = engine_on(&db, dir.path(), &topic, &group).await;
+    // Refusals are counted under a tenant of its own.
+    engine.config.engine.tenant = group.clone();
+    if !room {
+        let kafka = engine.config.sources.kafka.clone().unwrap();
+        let kafka = KafkaSource::new(kafka, TelemetryFormat::Raw).unwrap();
+        let kafka = Box::new(kafka.with_room_for_buffers(0));
+        engine.adapters.insert(SOURCE, kafka);
+    }
     let mock = std::sync::Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
     let (_, end, orphan) = fail_first_window(&mut engine, &mock).await;
     assert_eq!(end, 19);
@@ -4160,24 +4222,24 @@ async fn a_rebuild_whose_remaining_range_expires_on_an_idle_partition_is_refused
         vtop_core::telemetry::init()
             .unwrap()
             .replay_rebuilds_total
-            .with_label_values(&["default", "kafka", "raw", "refused"])
+            .with_label_values(&[group.as_str(), "kafka", "raw", "refused"])
             .get()
     };
     let before = refused();
     // The first pass reads half the window, the log then loses the rest, and
     // the second finds that out: all in one call.
     let committed = commit_through(&mut engine, 9).await;
-    assert_eq!(
-        committed
-            .iter()
-            .map(|(s, e, _)| (*s, *e))
-            .collect::<Vec<_>>(),
-        vec![(0, 9)],
-        "the half already read is archived on its own"
-    );
-    assert_ne!(committed[0].2, orphan, "it is not the failed window");
-    assert_eq!(mock.version_count(&orphan), 1, "the orphan is untouched");
-    assert!(refused() > before, "the bound is counted refused");
+    let ranges: Vec<_> = committed.iter().map(|(s, e, _)| (*s, *e)).collect();
+    if room && ranges == [(0, 19)] {
+        assert_eq!(committed[0].2, orphan, "whole, so it is the failed window");
+    } else {
+        // With room only if a call to the broker failed, and what the client
+        // had was dropped.
+        assert_eq!(ranges, [(0, 9)], "the half already read, on its own");
+        assert_ne!(committed[0].2, orphan, "it is not the failed window");
+        assert!(refused() > before, "the bound is counted refused");
+    }
+    assert_eq!(mock.version_count(&orphan), 1, "it was not put again");
     assert!(passes.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     assert_eq!(engine.ranges_unfinished(&SOURCE), 0, "nothing is held");
 }

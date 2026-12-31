@@ -187,6 +187,15 @@ it, and is not in the archive. [What to do](troubleshooting.md).
 - Files that an earlier release deleted this way cannot be found by the engine. Records that hold
   long runs of NUL bytes in the archive are the sign of it.
 
+**A Kafka backlog can be read many times faster, so watch the memory and the store after a long
+stop.** A topic is no longer paused at the end of a read pass while one full batch for each of its
+partitions fits into `batching.max_concurrent_batches` times `batching.max_bytes`. The store then
+gets more at once, and the batches of all partitions can be in memory at the same time: with the
+defaults up to about 800 MiB, beside as much that is being stored (calculated). Slow reading kept
+many engines below that. If yours has less memory, lower `batching.max_concurrent_batches` before the
+upgrade. Not every topic is read faster
+([which ones](troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog)). No key changes.
+
 **A WARN line, which v0.12.17 has too, and a new alert name partitions that wait.** `kafka partitions are still
 waiting` comes once a minute while nothing was read for ten minutes of a partition that holds
 records, and [`VtopKafkaPartitionWaiting`](runbooks.md#vtopkafkapartitionwaiting) fires after
