@@ -100,9 +100,11 @@ type: application
 # changed, networkpolicy.yaml, changed in comments only — the shipped alert
 # rules gain 33 alerts (docs/operate/upgrades.md, "New alerts") and three get
 # new text; values.yaml changes in comments only; carries appVersion 0.13.0.
-version: 0.7.25
+# 0.7.26: no template, values or alert-rule change since v0.13.0 — the bump
+# carries appVersion 0.13.1.
+version: 0.7.26
 # Must track the workspace version in Cargo.toml; the GHCR image tags follow it.
-appVersion: "0.13.0"
+appVersion: "0.13.1"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/allamiro/vtop-engine
 sources:

@@ -22,7 +22,90 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.13.0 to v0.13.1
+
+A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
+migration. The image's `latest` tag moves to 0.13.1. The Helm chart is 0.7.26. No template, value or
+alert rule in it changed.
+
+> **Coming from v0.12.x,** go to v0.13.1 at once and leave v0.13.0 out. Follow the steps
+> [for v0.13.0](#upgrading-from-v012x-to-v0130), with v0.13.1 in its place.
+
+1. **Before you stop the engine, only with `auto_offset_reset: latest` and a source that reads from the
+   Kafka gateway of a VTOP data node:** look in the engine's log for the WARN line
+   `kafka partition is not assigned yet`. If it repeats for a partition, and
+   `vtop_kafka_partition_events_total{event="start_deferred"}` keeps rising, v0.13.0 is not reading that
+   partition. What the next start does depends on the other partitions of the topic:
+     - **The group has no offset for any of them, and the ledger has no batch of the topic:** the
+       partition begins at the end of the log at that time, and what was written while it waited is
+       skipped. To archive it, give the source `auto_offset_reset: earliest` for the first start of the
+       new release. Every partition without an offset is then read from the beginning of its log.
+     - **Otherwise:** the partition begins at the beginning of its log. Nothing is skipped, and records
+       that `latest` was to leave out are archived too. The engine commits an offset as soon as it starts
+       a partition, also one without a record, so this is the usual case.
+2. **Replace the binaries or the image, and restart,** one node at a time. Stop each with SIGTERM. The
+   order matters if something reads from the Kafka gateway of your data nodes:
+     1. the engines that read from it, and every gateway that has a topic on that cluster (`kafka.topics`);
+     2. then the data nodes of that cluster;
+     3. the metadata nodes at any time, and `vtopctl` last.
+
+   The new gateway refuses an answer that v0.13.0 gave, and an engine or a gateway of v0.13.0 does not
+   take that well: a partition that is new to the engine can stay unread as in step 1, and the older
+   gateway can tell its clients that a topic has no leader. If you go back to v0.13.0, take the opposite
+   order. The fixes of the replication are on the leader's side. A range is protected from the loss of
+   an acknowledged record ([known limitations](../reference/limitations.md#known-limitations)), and its
+   followers get what they missed by themselves, once every node that can lead it runs this release.
+3. **If you have rules on log lines or on errors of Kafka clients,** read the next two sections.
+
+### The latest offset can be refused for a while
+
+After a leader change the Kafka gateway cannot always tell at once where the log ends. It now says so
+with a retryable error, `OFFSET_NOT_AVAILABLE` or `LEADER_NOT_AVAILABLE` by the version of the request,
+where it gave an end that can be too low. So it does for a fetch at that offset when other partitions
+have filled the response, where the answer was empty. Clients ask again by themselves.
+`vtop_broker_boundary_pending` is 1 meanwhile.
+
+On a `segment_format: v2` range this takes one round trip to the followers, or as long as too few of them
+answer. On a `v1` range that nobody writes to, it can last until the next record. Meanwhile:
+
+- **A consumer group without an offset and with `auto.offset.reset=latest` waits.** It can miss the record
+  that ends the wait, and any that come before it asks again. If it must not, use `earliest`, or commit
+  an offset for the group first.
+- **Tools that show the lag** report an error or a timeout.
+- **Consumers that have an offset** are not affected.
+- **A VTOP engine that is restarted meanwhile** can wait too, with the WARN line
+  `a kafka partition is not read yet`, if nothing is archived of the partition or the group's offset is
+  gone. It skips nothing.
+
+### Log lines and exit codes
+
+- Three WARN lines of the Kafka source are new. They say from where a partition is read whose leader does
+  not look offsets up by time: `kafka partition is read from offset, the end of its log`,
+  `kafka partition is read from offset, where its consumer group stood` and
+  `kafka partition is read from the beginning of its log (offset from, to log_end)`. Only the first can
+  leave records out. Do not match on `does not look offsets up by time`: the line
+  `kafka partition is not assigned yet` has these words now too.
+- Some lines about a Kafka leader give the reason in other words: `answered with an error`,
+  `was not reached in time` or `did not say it`, where they had `did not answer`. The INFO line
+  `is pinned where it started` says `is pinned at offset`.
+- The line about a follower that refuses records from the leader's log names the range and says
+  `this is tried again`, where it said `the session is retried`. For the first 10 seconds it does not
+  appear if the follower has only not read the newest grant yet.
+- The line about a leader that cannot read its own log for a follower says `this is tried again`, where
+  it said `retrying on the next session`.
+- The line about an append that a follower refused for its lease says that the replica gets the records
+  again `by itself`, where it said `with a later write`.
+- `vtop-node produce` no longer ends with an error when a batch that was sent before does not move the
+  committed offset. It does end with one if the committed offset goes back.
+- The WARN line that says `the session fence at epoch` and `was refused` can appear for about two seconds
+  after a leader is granted its range again, while `vtop_broker_follower_connected` is 0 for that
+  follower. It comes if a producer sends a record
+  again before the follower has read the grant, and it passes by itself.
+
 ## Upgrading from v0.12.x to v0.13.0
+
+> Install v0.13.1 or a later v0.13 release, not v0.13.0 ([why](#upgrading-from-v0130-to-v0131)). The steps are the
+> same.
 
 Replace the binaries or the image of every archive engine, metadata voter and data node, in any
 order, one node at a time. Nodes of v0.12.17 and v0.13.0 can run side by side. No config key, ledger

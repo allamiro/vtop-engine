@@ -2559,7 +2559,53 @@ The first minor release after v0.12.0, cut from `main`. It has every fix of v0.1
 
 **Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests, the audit trail, and a metadata directory whose feature level was not raised. Look for `range.roll-intent` first ([before you go back](operate/upgrades.md#before-you-go-back-to-v01217)). The faults are then back.
 
-## After v0.13.0
+## v0.13.1 — an acknowledged record that could be lost, a Kafka partition that stayed unread, and a follower that catches up by itself
+
+A patch release on `main`, cut from v0.13.0. It fixes a fault of the Kafka source that came with v0.13.0, and older ones of the source, the cluster and its Kafka gateway (PRs #1424, #1425 and #1426). One of the older ones can lose an acknowledged record. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0130-to-v0131).
+
+- **Upgrade every data node that can lead a replicated range.** In v0.8.0 to v0.13.0 an acknowledged record can be lost after the same node was granted the range anew. The fix is on the leader's side.
+- **If v0.13.0 runs with `auto_offset_reset: latest` and reads from the Kafka gateway of a VTOP data node,** look for a partition that waits before you restart the engine. The restart that the upgrade needs can skip records, or archive the partition from its beginning.
+- **Engines that read from the Kafka gateway of a VTOP data node are upgraded before the data nodes.** The other order can bring the fault of v0.13.0 about.
+- **On v0.12.x, go to this release and not to v0.13.0.** The steps are those [for v0.13.0](operate/upgrades.md#upgrading-from-v012x-to-v0130).
+- **A Kafka client can get a retryable error where it got an end of the log that was too low.** Tools that show the lag report it for as long as it lasts.
+
+**Fixes: Kafka (PR #1424).**
+
+- **A partition under `latest` is no longer left unread.** In v0.13.0 a partition was not read until a restart if the consumer group had never read the topic, the group coordinator or the leader did not answer or refused the first time, or the questions of the first pass took a second or longer together, and the leader does not look offsets up by time, as VTOP's own gateway does not. After the restart it began at the end of its log, unless the answers were late again, and what had come by then was skipped; or at the beginning, if the group had an offset for another partition of the topic. A WARN line repeated meanwhile. The source now starts at the lowest end the leader has told, and a WARN line names what can be missing. Kafka's own brokers look offsets up by time, except in a topic with the oldest message format (before 0.10).
+- **A partition under `latest` whose group offset is gone before its first record came,** and whose leader does not look offsets up by time, is read from where the group stood, if the topic is the same one and still reaches there, and else from its beginning.
+- **One partition that its leader refuses no longer switches the check for stalled partitions off** for all others that are due (v0.8.0 to v0.13.0).
+- **The gateway refuses the latest offset, retryably, as long as it cannot tell the end of the log.** It refuses a fetch at that offset too, when other partitions have filled the response. Right after a leader change it answered with an end that can be too low, and a job that reads to the end and stops could miss acknowledged records. None was lost. On a v1 range that nobody writes to, the refusal can last until the next record. Until then a new consumer group with `auto.offset.reset=latest` has no position, and it can miss that record.
+- **A gateway in front of another cluster** no longer tells producers that there is no leader while the other side cannot tell the end of its log.
+
+**Fixes: an acknowledged record that could be lost (PR #1426).**
+
+- **A follower files a record of an older term under that term.** If a node lost its lease for a moment and got it again, a follower that read the new grant late could file a record that a producer sent again under the new term. The replica that wrote the record then cut it at the next election. It was lost if the leader stopped within about a second of the acknowledgement, and the next leader stopped before it had sent the record on. No two replicas had to be down at once. If the third replica was lost instead, the range could be without a leader until it was back. Shown in tests, not seen in a deployment ([Known limitations](reference/limitations.md#known-limitations)).
+- **A replica that filed a record wrongly before the upgrade** gets it right when its leader connects again, unless its committed mark was already above the record.
+
+**Fixes: cluster (PR #1425).**
+
+- **A follower that missed a batch gets it without a new write.** A follower that could not read its lease for a moment, or was too slow, stayed behind for as long as nobody wrote to the range, with one copy too few of acknowledged records. The leader now sends what is missing by itself.
+- **A producer that sends an old, acknowledged batch again is as a rule answered at once,** unless the batch shares a commit group with one that waits, or stands behind one. It was refused with `quorum not reached` for as long as the followers lacked a later batch.
+- **Batches of an older epoch no longer block a follower's queue** after a change of leader.
+- **Old records sent to a follower keep their epoch** when their leader is granted a new one in the middle. The follower noted the new epoch for them before. Found by reading the code, not seen live.
+
+**Evidence.** Live chaos scenario 38 failed in 4 of 64 runs on an overloaded host before the change to the followers, and in none of 128 with it. The pull requests name their own runs.
+
+v0.13.0, the release before this one, ran against Amazon S3 on 2026-12-31. In each of 38 runs one engine on one machine archived one log file, 73 MB in 37 runs and 32 MiB in one: 4 runs in the bucket's own region and 34 from another continent. In ten runs the engine was killed during an upload and started again, in four the connection was cut for 60 seconds, and in others packets were lost or the link was slow. A program that shares no code with the engine read every object back and compared it with the file. Nothing was missing. The replicated cluster and the Kafka source were not part of it. The code that uploads, verifies and commits is the same in v0.13.1.
+
+**Not run:** this release on AWS, a Java client against the changed gateway, a failover of real processes with the changed latest offset, and nodes and engines of v0.13.0 and v0.13.1 together: the order of the upgrade is from the code.
+
+**Known open in v0.13.1.** The list for [v0.13.0](#v0130--a-cluster-that-checks-before-it-leads-counts-and-deletes-and-an-engine-that-names-what-it-could-not-archive) is unchanged, but for the follower that missed a batch and the latest offset after a leader change. Of the second one part stays: a fetch from below the mark names the mark as the high watermark, and a client that takes it for the end still stops early.
+
+**Upgrading from v0.13.0.** Replace the binaries or the image, one node at a time: first the engines that read from a VTOP Kafka gateway, and the gateways with a topic on another VTOP cluster, then the data nodes. Otherwise the order does not matter. No config key, format, ledger schema, frame, default or feature level changes, and nothing is a one-way step. The Helm chart is 0.7.26, with no change to its templates, values or alert rules. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0130-to-v0131).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.13.0.
+
+**Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release, in the opposite order. The faults are then back.
+
+## After v0.13.1
 
 The theme stays **the road to 1.0**: the criteria in #714 that must be met before
 VTOP is called anything but a prototype. Still to come are a 7-day cluster-plane
