@@ -55,6 +55,18 @@ pub struct Sequenced {
     pub first_sequence: i32,
 }
 
+/// Where a log ends, as far as its leader can say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogEnd {
+    pub log_start_offset: i64,
+    pub high_watermark: i64,
+    /// The high watermark is known to be behind what the last leader may have
+    /// shown (#727): it is not the end of the log, and an offset above it is
+    /// not out of range, only not proven yet. A client told "out of range"
+    /// moves its position and reads records twice or not at all.
+    pub mark_waits: bool,
+}
+
 pub trait Bridge: Send + Sync + 'static {
     /// Every topic this backend serves, for a Metadata request naming none.
     fn topics(&self) -> Vec<String>;
@@ -86,9 +98,30 @@ pub trait Bridge: Send + Sync + 'static {
     fn fetch(&self, topic: &str, offset: i64, max_bytes: usize) -> Result<Fetched, ErrorCode>;
 
     /// `(log_start_offset, high_watermark)`: the earliest offset still held
-    /// and the next to be assigned. What ListOffsets LATEST answers, and the
-    /// range a fetch offset must fall in to be served rather than refused.
+    /// and the next to be assigned. Whether the second can be taken for the end
+    /// of the log, only [`Self::end`] says.
     fn bounds(&self, topic: &str) -> Result<(i64, i64), ErrorCode>;
+
+    /// The earliest offset still held, which is what ListOffsets EARLIEST is.
+    /// Known also while the mark waits: a backend for which the high watermark
+    /// is a question of its own does not ask it here.
+    fn log_start(&self, topic: &str) -> Result<i64, ErrorCode> {
+        self.bounds(topic)
+            .map(|(log_start_offset, _)| log_start_offset)
+    }
+
+    /// Where the log ends: what ListOffsets LATEST answers, and the range a fetch
+    /// offset must fall in to be served rather than refused. All of it in one
+    /// answer, by the leader: a backend that can lose its lease between two
+    /// reads must not put them together here.
+    fn end(&self, topic: &str) -> Result<LogEnd, ErrorCode> {
+        let (log_start_offset, high_watermark) = self.bounds(topic)?;
+        Ok(LogEnd {
+            log_start_offset,
+            high_watermark,
+            mark_waits: false,
+        })
+    }
 
     /// Whether this backend serves `topic` now, the verdict [`Self::bounds`] gives
     /// without its offsets, from what is in memory: this must not wait for a disk
@@ -97,18 +130,9 @@ pub trait Bridge: Send + Sync + 'static {
         None
     }
 
-    /// The next offset to be assigned, which is what ListOffsets LATEST is.
+    /// The next offset to be assigned.
     fn high_watermark(&self, topic: &str) -> Result<i64, ErrorCode> {
         self.bounds(topic).map(|(_, high_watermark)| high_watermark)
-    }
-
-    /// Whether the high watermark is known to be behind what the last leader
-    /// may have shown, so that an offset above it is not out of range, only
-    /// not proven yet (#727). A client told "out of range" moves its position
-    /// and reads records twice or not at all. Ask before [`Self::bounds`]: the
-    /// watermark rises first, then this turns false.
-    fn mark_waits(&self, _topic: &str) -> bool {
-        false
     }
 }
 

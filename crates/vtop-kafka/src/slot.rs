@@ -30,7 +30,7 @@
 //!   no call can still hold it: the directory behind a broker has exactly one
 //!   owner while it is reopened.
 
-use crate::bridge::{Appended, Bridge, Fetched, Sequenced};
+use crate::bridge::{Appended, Bridge, Fetched, LogEnd, Sequenced};
 use crate::messages::ErrorCode;
 use crate::offsets::{Committed, OffsetStore};
 use crate::records::RecordBatch;
@@ -183,9 +183,19 @@ impl Bridge for BridgeSlot {
         }
     }
 
-    fn mark_waits(&self, topic: &str) -> bool {
-        self.current()
-            .is_some_and(|bridge| bridge.mark_waits(topic))
+    fn log_start(&self, topic: &str) -> Result<i64, ErrorCode> {
+        match self.current() {
+            Some(bridge) => bridge.log_start(topic),
+            None => Err(self.refusal(topic)),
+        }
+    }
+
+    /// Of one bridge as a whole: a promotion can install another one meanwhile.
+    fn end(&self, topic: &str) -> Result<LogEnd, ErrorCode> {
+        match self.current() {
+            Some(bridge) => bridge.end(topic),
+            None => Err(self.refusal(topic)),
+        }
     }
 }
 
@@ -330,6 +340,11 @@ mod tests {
             Err(ErrorCode::UnknownTopicOrPartition)
         );
         assert!(!slot.is_installed());
+        assert_eq!(
+            slot.log_start("events"),
+            Err(ErrorCode::NotLeaderOrFollower)
+        );
+        assert_eq!(slot.end("events"), Err(ErrorCode::NotLeaderOrFollower));
     }
 
     #[test]
@@ -341,6 +356,8 @@ mod tests {
         let appended = slot.produce("events", &[batch(b"a")], None).unwrap();
         assert_eq!(appended.base_offset, 0);
         assert_eq!(slot.bounds("events"), Ok((0, 1)));
+        assert_eq!(slot.log_start("events"), Ok(0));
+        assert_eq!(slot.end("events").map(|end| end.high_watermark), Ok(1));
         assert_eq!(
             slot.serves("events"),
             None,

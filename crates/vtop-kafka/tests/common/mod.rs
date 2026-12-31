@@ -85,7 +85,8 @@ impl Leadership {
     }
 
     /// Without a look at the deadline, as the native bridge answers for the
-    /// bounds of its log.
+    /// bounds of its log. It does look at the deadline before it says where the
+    /// log ends (`Bridge::end`); here that is left to the gateway.
     fn of_the_holder<T>(
         &self,
         call: impl FnOnce() -> Result<T, ErrorCode>,
@@ -485,18 +486,36 @@ pub fn fetch(addr: SocketAddr, topic: &str, offset: i64, epoch: i32) -> (i16, Ve
 
 /// ListOffsets v4 LATEST of partition 0, naming `epoch`: `(error, offset)`.
 pub fn list_latest(addr: SocketAddr, topic: &str, epoch: i32) -> (i16, i64) {
+    list_offset(addr, topic, 4, epoch, -1)
+}
+
+/// ListOffsets v`version` of partition 0, naming `epoch` where the version has
+/// it, for `timestamp` (-1 LATEST, -2 EARLIEST): `(error, offset)`.
+pub fn list_offset(
+    addr: SocketAddr,
+    topic: &str,
+    version: i16,
+    epoch: i32,
+    timestamp: i64,
+) -> (i16, i64) {
     let mut e = Encoder::new();
     e.i32(-1);
-    e.i8(0);
+    if version >= 2 {
+        e.i8(0);
+    }
     e.array_len(1);
     e.string(topic);
     e.array_len(1);
     e.i32(0);
-    e.i32(epoch);
-    e.i64(-1);
-    let reply = call(addr, 2, 4, e.as_slice());
+    if version >= 4 {
+        e.i32(epoch);
+    }
+    e.i64(timestamp);
+    let reply = call(addr, 2, version, e.as_slice());
     let mut d = Decoder::new(&reply);
-    d.i32("throttle").unwrap();
+    if version >= 2 {
+        d.i32("throttle").unwrap();
+    }
     d.array_len("topics").unwrap();
     d.string("topic").unwrap();
     d.array_len("partitions").unwrap();
@@ -505,6 +524,30 @@ pub fn list_latest(addr: SocketAddr, topic: &str, epoch: i32) -> (i16, i64) {
     d.i64("timestamp").unwrap();
     let offset = d.i64("offset").unwrap();
     (error, offset)
+}
+
+/// OffsetCommit v7 of partition 0 by a client that is no member: the error.
+pub fn commit_offset(addr: SocketAddr, group: &str, topic: &str, offset: i64) -> i16 {
+    let mut e = Encoder::new();
+    e.string(group);
+    e.i32(-1); // generation
+    e.string("");
+    e.nullable_string(None);
+    e.array_len(1);
+    e.string(topic);
+    e.array_len(1);
+    e.i32(0);
+    e.i64(offset);
+    e.i32(-1); // leader epoch
+    e.nullable_string(None);
+    let reply = call(addr, 8, 7, e.as_slice());
+    let mut d = Decoder::new(&reply);
+    d.i32("throttle").unwrap();
+    d.array_len("topics").unwrap();
+    d.string("topic").unwrap();
+    d.array_len("partitions").unwrap();
+    d.i32("partition").unwrap();
+    d.i16("error").unwrap()
 }
 
 /// FindCoordinator v1 for `group`: `(error, node id, host, port)`.
