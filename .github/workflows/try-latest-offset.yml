@@ -1,0 +1,45 @@
+name: try latest offset
+on:
+  push:
+    branches: [try/latest-offset, try/latest-offset-red]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: fmt and clippy
+            run: cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo clippy -p vtop-adapters --features kafka --all-targets --locked -- -D warnings
+          - name: gateway unit tests
+            run: cargo test -p vtop-kafka --locked --no-fail-fast --lib
+          - name: gateway integration tests
+            run: cargo test -p vtop-kafka --locked --no-fail-fast --test '*'
+          - name: source tests
+            run: cargo test -p vtop-adapters --features kafka --locked --no-fail-fast
+          - name: broker tests
+            run: cargo test -p vtop-broker --locked --no-fail-fast
+          - name: node tests that name kafka
+            run: cargo test -p vtop-node --locked --no-fail-fast kafka
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - run: ${{ matrix.run }}
