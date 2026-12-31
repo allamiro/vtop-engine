@@ -19,8 +19,10 @@ text = head + "pub fn build_client_config(" + tail.replace("\n    Ok(cc)\n", """
     }
     Ok(cc)
 """, 1)
-put("    fn check_stalled_partitions(&mut self) {\n", """    fn check_stalled_partitions(&mut self) {
-        if std::env::var_os("VTOP_SCRATCH_NO_STALL").is_some() {
+HEAD = "    fn check_stalled_partitions(&mut self) {\n"
+if HEAD not in text:
+    HEAD = "    fn check_stalled_partitions(&mut self, listened: &[(String, i32)]) {\n"
+put(HEAD, HEAD + """        if std::env::var_os("VTOP_SCRATCH_NO_STALL").is_some() {
             return;
         }
         // Once, as if a stalled partition had not come back.

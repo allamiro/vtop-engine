@@ -1,19 +1,20 @@
 """A backlog on a few partitions: how fast is it archived, and who waits (#1370)?"""
-import argparse, datetime, json, os, re, shutil, sqlite3, statistics, subprocess, time
+import argparse, datetime, json, os, re, shutil, sqlite3, statistics, subprocess, threading, time
 from confluent_kafka import Producer
 from confluent_kafka.admin import AdminClient, NewTopic
 a = argparse.ArgumentParser()
 a.add_argument("--name"); a.add_argument("--engine"); a.add_argument("--partitions", type=int, default=3)
-a.add_argument("--max-bytes", type=int, default=32 << 20); a.add_argument("--quiet", type=int, default=0); a.add_argument("--topics", type=int, default=1); a.add_argument("--records", type=int, default=60000, help="in each partition")
+a.add_argument("--max-bytes", type=int, default=32 << 20); a.add_argument("--quiet", type=int, default=0); a.add_argument("--trickle", type=int, default=0, help="records a second to one more topic"); a.add_argument("--topics", type=int, default=1); a.add_argument("--records", type=int, default=60000, help="in each partition")
 a.add_argument("--max-records", type=int, default=1000); a.add_argument("--idle-ms", type=int, default=100)
 a.add_argument("--outages", default=""); a.add_argument("--most", type=int, default=150); a.add_argument("--debug", action="store_true")
 a = a.parse_args()
 TOPICS = [f"{a.name}-{i}" for i in range(a.topics)]
 QUIET = [f"{a.name}-{100 + i}" for i in range(a.quiet)]
+SMALL = [f"{a.name}-200"] if a.trickle else []
 KEYS = [f"{i}/{p}" for i in range(a.topics) for p in range(a.partitions)]
 SERVER = {"bootstrap.servers": "localhost:9092"}
 admin = AdminClient(SERVER)
-for f in admin.create_topics([NewTopic(t, num_partitions=a.partitions, replication_factor=1) for t in TOPICS + QUIET]).values(): f.result(60)
+for f in admin.create_topics([NewTopic(t, num_partitions=a.partitions, replication_factor=1) for t in TOPICS + QUIET + SMALL]).values(): f.result(60)
 time.sleep(2)
 lost, pool = [], [os.urandom(382).hex().encode() + b"x" * 260 for _ in range(1000)]
 producer = Producer({**SERVER, "batch.size": 65536, "linger.ms": 5, "queue.buffering.max.messages": 1000000})
@@ -54,6 +55,13 @@ def sent():
 env = {**os.environ, "RUST_LOG": "info", "VTOP_SCRATCH_STORE_FAILS": a.outages}
 if a.debug: env.update(RUST_LOG="info,librdkafka=debug,rdkafka=debug", VTOP_SCRATCH_KAFKA="debug=fetch;topic;queue")
 before = sent(); began = time.time()
+stop, wrote = threading.Event(), []
+def trickle():
+    small = Producer(SERVER)
+    while not stop.wait(1 / a.trickle):
+        small.produce(SMALL[0], b"y" * 1024, partition=0); small.poll(0); wrote.append(time.time())
+    small.flush(30)
+if a.trickle: threading.Thread(target=trickle, daemon=True).start()
 log = open(f"{root}/engine.log", "w")
 engine = subprocess.Popen([a.engine, "run", "--config", f"{root}/config.yaml"], stdout=log, stderr=log, env=env)
 def ledger():
@@ -74,10 +82,10 @@ while time.time() - began < a.most:
     time.sleep(1)
     assert engine.poll() is None, open(f"{root}/engine.log").read()[-3000:]
     if sum(r[2] for r in ledger()) >= a.records * len(KEYS) * 0.98: break
-ended = time.time(); used = sent() - before
+ended = time.time(); stop.set(); used = sent() - before
 hwm = int(re.search(r"VmHWM:\s+(\d+)", open(f"/proc/{engine.pid}/status").read()).group(1)) / 1024
 engine.terminate(); engine.wait(60); log.close()
-rows, passes = [r for r in ledger() if r[3] <= ended], [p for p in read() if p[0] <= ended]
+rows, passes = [r for r in ledger() if r[3] <= ended and r[0]["topic"] not in SMALL], [p for p in read() if p[0] <= ended]
 key = lambda m: f'{m["topic"].rsplit("-", 1)[1]}/{m["partition"]}'
 archived = {k: sum(r[2] for r in rows if key(r[0]) == k) for k in KEYS}
 # Up to the last pass that gave something: nothing is written meanwhile.
@@ -100,6 +108,23 @@ for q in KEYS:
 objects = [r for r in rows if busy[0][0] <= r[3] <= busy[-1][0]]
 mib = sum(r[2] for r in rows) / 1024
 print(f"RESULT {a.name}: {length:.0f} s of backlog; {len(objects) / length:.2f} objects/s, {sum(r[2] for r in objects) / length:.0f} records/s; passes {len(busy)}, empty {sum(not p[2] for p in busy) / len(busy):.0%}; between productive passes median {statistics.median(gaps):.2f} s, longest {max(gaps):.2f} s; longest wait of each partition {({p: round(w, 1) for p, w in waits.items()})} s; archived of each {archived} of {a.records}; broker sent {used:.0f} MiB for {mib:.0f} MiB; peak RSS {hwm:.0f} MiB")
+# What each topic had when the first of them was read to its end, and each 5 s before.
+total = {str(i): 0 for i in range(a.topics)}; shares, step = [], 5
+for p in busy:
+    while a.topics > 1 and p[0] - busy[0][0] >= step: shares.append(f"{step}s " + "/".join(str(n) for n in total.values())); step += 5
+    for q, n in p[2].items():
+        if q.split("/")[0] in total: total[q.split("/")[0]] += n
+    if max(total.values()) >= a.records * a.partitions * 0.98: break
+if a.topics > 1: print(f"  SHARES {a.name}: when the first was through, after {p[0] - busy[0][0]:.0f} s: " + "/".join(str(n) for n in total.values()) + "; before: " + ", ".join(shares))
+if a.trickle:
+    # The nth record waited from when it was written until the pass that gave it.
+    waited, n = [], 0
+    for p in passes:
+        for _ in range(p[2].get("200/0", 0)):
+            if n < len(wrote): waited.append(p[0] - wrote[n])
+            n += 1
+    waited = waited or [0]
+    print(f"  TRICKLE {a.name}: {n} of {len(wrote)} read; a record waited {statistics.median(waited):.1f} s in the middle, {max(waited):.1f} s at most; oldest unread at the end {ended - wrote[n] if n < len(wrote) else 0:.1f} s")
 last, missing, twice = {}, 0, 0
 for s, e, *_ in sorted(rows, key=lambda r: (key(r[0]), r[0]["start_offset"])):
     p = key(s); at = last.get(p, 0)
@@ -113,6 +138,6 @@ if a.debug:
     for l in lines[at[30]:at[38]] if len(at) > 38 else lines[-200:]: print("   ", l[:260])
 os.makedirs("/tmp/figures", exist_ok=True); shutil.copy(f"{root}/engine.log", f"/tmp/figures/{a.name}.log")
 subprocess.run(["gzip", "-f", f"/tmp/figures/{a.name}.log"])
-for f in admin.delete_topics(TOPICS + QUIET).values(): f.result(60)
+for f in admin.delete_topics(TOPICS + QUIET + SMALL).values(): f.result(60)
 shutil.rmtree(root, ignore_errors=True)
 assert not missing
