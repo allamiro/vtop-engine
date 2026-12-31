@@ -28,7 +28,7 @@ use tokio::runtime::Runtime;
 use uuid::Uuid;
 use vtop_broker::fencing_epochs::EpochStart;
 use vtop_broker::group_commit::GroupCommitConfig;
-use vtop_broker::memory_budget::{MemoryBudgetConfig, MemoryBudgetPool};
+use vtop_broker::memory_budget::{FollowerReservation, MemoryBudgetConfig, MemoryBudgetPool};
 use vtop_broker::replication::{
     ClusterCommittedOffset, FlowControlConfig, InProcessFollower, LeaderLineage,
     NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler, ReplicaPeerServer, ReplicaSet,
@@ -89,6 +89,8 @@ on_every_plane!(
     a_new_record_is_not_acknowledged_with_a_resend_from_below_the_mark,
     a_follower_that_goes_on_refusing_is_not_asked_all_the_time,
     a_follower_whose_window_was_full_gets_the_end_of_a_burst,
+    a_write_that_no_budget_had_room_for_reaches_both_followers,
+    a_dropped_write_reaches_a_follower_whose_longer_log_is_not_compared_yet,
     another_record_at_the_offset_gives_way_to_the_acknowledged_one,
 );
 
@@ -289,8 +291,9 @@ struct Cluster {
     replicas: Arc<NetworkedReplicaSet>,
     memory: Arc<MemoryBudgetPool>,
     plane: String,
-    _dirs: Vec<TempDir>,
     _runtime: Runtime,
+    /// Dropped last: the followers write to them until the runtime has ended.
+    _dirs: Vec<TempDir>,
 }
 
 fn within(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
@@ -415,8 +418,8 @@ impl Cluster {
             replicas,
             memory,
             plane: format!("tls {tls}, v2 {v2}"),
-            _dirs: dirs,
             _runtime: runtime,
+            _dirs: dirs,
         };
         // The sessions of before the leader was attached are over.
         assert!(
@@ -504,6 +507,36 @@ impl Cluster {
         );
     }
 
+    /// Leave no byte of the process's memory budget free.
+    fn fill_the_memory(&self) -> Vec<FollowerReservation> {
+        let config = self.memory.config();
+        let mut held = Vec::new();
+        loop {
+            let used = self.memory.metrics().process_used_bytes();
+            let bytes = (config.process_ceiling_bytes - used).min(config.per_follower_bytes);
+            if bytes == 0 {
+                return held;
+            }
+            let budget = Arc::new(self.memory.open_follower());
+            held.push(budget.try_reserve_inflight(bytes).unwrap());
+        }
+    }
+
+    fn both_reach(&self, records: u64) {
+        let reached = || {
+            self.gates
+                .iter()
+                .all(|gate| gate.inner.next_offset() == records)
+        };
+        assert!(
+            within(PATIENCE, reached),
+            "{}: the followers hold {} and {} of {records} records",
+            self.plane,
+            self.gates[0].inner.next_offset(),
+            self.gates[1].inner.next_offset(),
+        );
+    }
+
     /// No majority took it, and the client may try again.
     fn no_quorum(&self, answer: Result<ProduceResponse, ErrorResponse>) {
         let refused = answer.expect_err("acknowledged without a quorum");
@@ -552,18 +585,7 @@ fn both_followers_that_refused_a_write_get_it_on_a_quiet_range(plane: (bool, boo
     cluster.views.iter().for_each(|view| view.suspend(EPOCH));
     cluster.no_quorum(cluster.produce(1, 1));
     cluster.views.iter().for_each(|view| view.set(EPOCH));
-    assert!(
-        within(PATIENCE, || {
-            cluster
-                .gates
-                .iter()
-                .all(|gate| gate.inner.next_offset() == 2)
-        }),
-        "{}: the followers hold {} and {} of 2 records",
-        cluster.plane,
-        cluster.gates[0].inner.next_offset(),
-        cluster.gates[1].inner.next_offset(),
-    );
+    cluster.both_reach(2);
     // Nobody was told that the record is committed, so nobody sees it.
     assert_eq!(cluster.mark(), 1);
     for gate in &cluster.gates {
@@ -666,8 +688,11 @@ fn a_follower_that_goes_on_refusing_is_not_asked_all_the_time(plane: (bool, bool
         cluster.replicas.follower_connected(FOLLOWERS[0]),
         Some(true)
     );
-    // The other follower was written to all the same.
+    // The other follower was written to all the same. This one has refused it
+    // too: taken after the last refusal it would end the session.
+    let appends = gate.appends();
     cluster.produce(2, 1).unwrap();
+    assert!(within(PATIENCE, || gate.appends() > appends));
     gate.refuses.store(false, Ordering::SeqCst);
     cluster.all_hold(3, "once it no longer refuses");
     cluster.only_the_buffers_are_charged(3);
@@ -705,6 +730,66 @@ fn a_follower_whose_window_was_full_gets_the_end_of_a_burst(plane: (bool, bool))
     cluster.all_hold(BURST, "after a burst that was too fast for one");
 }
 
+/// The memory budget of the process is full, so the write is queued for neither
+/// follower, and nothing else tells their drivers of it.
+fn a_write_that_no_budget_had_room_for_reaches_both_followers(plane: (bool, bool)) {
+    let cluster = Cluster::new(plane);
+    cluster.write_everywhere(0);
+    cluster.only_the_buffers_are_charged(1);
+    let full = cluster.fill_the_memory();
+    cluster.no_quorum(cluster.produce(1, 1));
+    // One record goes beside a budget that stays full.
+    cluster.both_reach(2);
+    assert_eq!(cluster.mark(), 1, "nobody was told that it is committed");
+    drop(full);
+    assert!(cluster.produce(1, 1).unwrap().outcomes[0].duplicate);
+    cluster.all_hold(2, "after the resend");
+}
+
+/// The same with a follower whose log is longer than the leader's: what it holds
+/// there is compared once the leader has written that far, and until then the
+/// session has not compared all of it.
+fn a_dropped_write_reaches_a_follower_whose_longer_log_is_not_compared_yet(plane: (bool, bool)) {
+    let cluster = Cluster::new(plane);
+    cluster.write_everywhere(0);
+    let gate = &cluster.gates[0];
+    for sequence in 0..3 {
+        gate.inner
+            .apply_append(&another_record(1 + sequence, sequence))
+            .unwrap();
+    }
+    let sessions = gate.sessions();
+    assert!(cluster.replicas.force_reconnect(FOLLOWERS[0]));
+    assert!(within(PATIENCE, || gate.sessions() > sessions
+        && cluster.replicas.follower_connected(FOLLOWERS[0])
+            == Some(true)));
+    assert_eq!(
+        gate.inner.next_offset(),
+        4,
+        "nothing to compare it with yet"
+    );
+    let full = cluster.fill_the_memory();
+    cluster.no_quorum(cluster.produce(1, 1));
+    cluster.both_reach(2);
+    drop(full);
+    assert!(cluster.produce(1, 1).unwrap().outcomes[0].duplicate);
+    cluster.all_hold(2, "after the resend");
+}
+
+/// A record the leader does not have, as from a leader before it.
+fn another_record(offset: u64, sequence: u64) -> ReplicaAppendRequest {
+    ReplicaAppendRequest {
+        range: range(),
+        fencing_epoch: EPOCH,
+        leader_node_id: LEADER,
+        expected_base_offset: offset,
+        producer_id: OTHER_PRODUCER,
+        producer_epoch: 1,
+        first_sequence: sequence,
+        records: vec![record(77)],
+    }
+}
+
 /// Safety: while the follower refused, its log took another record at the
 /// offset. That one is not counted as the leader's: it gives way, as it would
 /// to any append of the leader, and the follower holds what was acknowledged.
@@ -716,18 +801,7 @@ fn another_record_at_the_offset_gives_way_to_the_acknowledged_one(plane: (bool, 
     gate.refuses.store(true, Ordering::SeqCst);
     cluster.produce(1, 1).unwrap();
     assert!(within(PATIENCE, || gate.appends() > appends));
-    gate.inner
-        .apply_append(&ReplicaAppendRequest {
-            range: range(),
-            fencing_epoch: EPOCH,
-            leader_node_id: LEADER,
-            expected_base_offset: 1,
-            producer_id: OTHER_PRODUCER,
-            producer_epoch: 1,
-            first_sequence: 0,
-            records: vec![record(77)],
-        })
-        .unwrap();
+    gate.inner.apply_append(&another_record(1, 0)).unwrap();
     assert_eq!(gate.inner.next_offset(), 2, "as long as the leader's log");
     assert_eq!(
         cluster.replicas.follower_durable_offset(FOLLOWERS[0]),
