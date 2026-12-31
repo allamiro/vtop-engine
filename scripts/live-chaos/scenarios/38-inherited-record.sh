@@ -251,11 +251,13 @@ read -r LEADS EPOCH_3 <<<"$(next_leader "$EPOCH_2" "$LEAD_SECONDS" "$A" "$C")" |
 # What A shows meanwhile. Noted here and judged after the resend, so that a
 # build with the bug is judged by the history checker first.
 WRONG=""
-# read_from <offset> <log>: what a reader is told that starts there.
+# read_from <offset> <log> [option...]: what a reader is told that starts there.
 read_from() {
+  local from="$1" to="$WORKDIR/logs/$2.log"
+  shift 2
   "$VTOP_NODE" verify --client-config "$(emit_client_config_at_epoch "$(epoch_now)")" \
-    --addr "$(candidate_native_addr "$A")" --from-offset "$1" --max-offset-gaps 0 \
-    > "$WORKDIR/logs/$2.log" 2>&1
+    --addr "$(candidate_native_addr "$A")" --from-offset "$from" --max-offset-gaps 0 "$@" \
+    > "$to" 2>&1
 }
 # told <log> <records>: whether it got exactly these, and then the mark.
 told() {
@@ -275,7 +277,7 @@ judge_what_a_shows() {
     told "$below" "$MARK" || WRONG+="$when: a reader did not get the $MARK records below the mark \
 and no more: $(tail -1 "$WORKDIR/logs/$below.log"); "
   fi
-  if read_from "$MARK" "$at"; then
+  if read_from "$MARK" "$at" --verify-content-through 0; then
     if [[ "$PENDING" == 1 ]]; then
       WRONG+="$when: a reader at the mark was told that the log ends: \
 $(tail -1 "$WORKDIR/logs/$at.log"); "
