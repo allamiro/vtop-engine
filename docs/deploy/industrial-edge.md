@@ -404,8 +404,8 @@ These are recorded in [Known limitations](../reference/limitations.md):
 - **Event time for file and spool sources.** Objects from these sources are
   filed under the hour the batch was sealed, so data collected before a long
   outage lands under the hour it was uploaded. `partitioning.time_source:
-  event` applies to Kafka message timestamps only. Planned for v0.13
-  ([roadmap](../ROADMAP.md#planned-for-v013)).
+  event` applies to Kafka message timestamps only. Planned, not in
+  v0.13.0 ([roadmap](../ROADMAP.md#planned-not-in-v0130)).
 - **A read pass is not bounded in bytes in releases up to v0.12.5.** The file
   source reads every matching file with unread bytes in one pass, so the
   memory a backlog takes grows with the number of files waiting. Bounded from
@@ -423,6 +423,6 @@ These are recorded in [Known limitations](../reference/limitations.md):
   (`After=time-sync.target`, with `chrony-wait` or
   `systemd-time-wait-sync`). No run on such a board has been made.
 - **No byte budget or upload window** for a metered link. Only the rate cap
-  exists. Planned for v0.13.
+  exists. A budget is planned, not in v0.13.0.
 - **The bytes on the wire per archived byte** (with HEAD verification versus
   read-back) have not been measured.

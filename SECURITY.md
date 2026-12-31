@@ -57,7 +57,7 @@ of source bytes that were not archived.
 ## Supported versions
 
 VTOP is in its 0.x series. Only the latest minor release receives security
-fixes: today that is v0.12.x. While a newer minor has only release candidates,
+fixes: today that is v0.13.x. While a newer minor has only release candidates,
 the minor before it still receives security fixes. A report against an older
 minor is answered with the release that fixes it, and the advice to upgrade.
 Downgrades are not supported; see [Versioning](docs/ROADMAP.md#versioning) in
@@ -65,8 +65,8 @@ the roadmap.
 
 | Version | Security fixes |
 |---|---|
-| 0.12.x | yes |
-| older than 0.12 | no: upgrade to the latest 0.12.x |
+| 0.13.x | yes |
+| older than 0.13 | no: upgrade to the latest 0.13.x |
 
 ## Coordinated disclosure
 

@@ -105,7 +105,7 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register for v0.12.17 on 2026-12-30, A3's engine soak against #726 on
+against the register for v0.13.0 on 2026-12-31, A3's engine soak against #726 on
 2026-12-21, what the lines say of B1 and B4 against the release gate on
 2026-12-24, and of A2 on 2026-12-26. "Data-safety bugs" counts the rows of the
 [data-safety register](data-safety-register.md): 24 labelled issues and 30 rows
@@ -123,7 +123,7 @@ in promotion, and #1134, in the engine's restart position, each fixed in part,
 and #1142, in broker replication and promotion);
 before them, #1030 on 2026-12-08 (in the file
 source) and #937 and #957 on 2026-11-23. Every one is fixed, eighteen in part, and the fixes of
-#1228, #1233, #1234, #1320, #1364, #1365 and #1383 are not released yet: with
+#1228, #1233, #1234, #1320, #1364, #1365 and #1383 are in v0.13.0 and in no v0.12.x release: with
 #1401 the key of a metadata node is still a metadata node, and what an earlier release has stored in a log
 is not repaired; with
 #1389 lines that an earlier release skipped are not read again; with
@@ -137,7 +137,7 @@ system without locks, on SMB, and with a process of an earlier release ([known l
 one after a rename and a restart ([known limitations](limitations.md)); with
 #1360 a spool can still lose lines if the ledger has nothing that shows that it was written over
 ([known limitations](limitations.md)); with
-#1356 a range that an earlier release skipped is not read again by v0.12.17; with
+#1356 a range that an earlier release skipped is not read again by a later one; with
 #1320 the file is no longer deleted, but what was written after the engine had read past it is
 still not archived ([known limitations](limitations.md)); with
 #1253 entries in an earlier file of the metadata log whose sync failed on an older release are
