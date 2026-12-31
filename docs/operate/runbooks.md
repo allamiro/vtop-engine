@@ -401,7 +401,9 @@ retention has removed unread records* names the broker.
 
 **What to check.** The WARN line for the topic, partition and offsets; the
 consumer lag against the topic's `retention.ms` (`VtopSourceLagGrowing`); why
-the engine fell behind. If only some partitions of a topic lost records, others
+the engine fell behind. **The count is the most it can be:** what the client had
+fetched before retention removed it is still archived. `vtopctl audit-coverage`
+shows what the archive holds of the partition. If only some partitions of a topic lost records, others
 can have lost some without being counted, in releases before v0.13.0 or before the
 engine first looked at the log after a start: see
 [Kafka partitions that wait behind a backlog](troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog).
@@ -410,8 +412,8 @@ engine first looked at the log after a start: see
 whoever relies on the archive. Raise the topic's retention above the engine's
 worst-case lag, and fix what made the engine fall behind.
 
-**When it is safe to ignore.** Never. The data is gone; the alert is the
-notice.
+**When it is safe to ignore.** Never, unless the archive turns out to hold the
+whole range. What it does not hold is gone; the alert is the notice.
 
 ## VtopSourceReplayRefused
 
@@ -1323,7 +1325,7 @@ engine, so a restart begins it again.
 
 | What you see | Usual cause |
 |---|---|
-| Many partitions of one topic, while others of it are archived | a backlog in more partitions than a read pass gets to |
+| Many partitions of one topic, while others of it are archived | a backlog that is still read with pauses ([when, and what to do](troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog)) |
 | Most partitions, and `vtop_commits_total` rises slowly or not at all | the object store takes less than arrives |
 | One partition, and the others are read to their ends | its leader, or a record that cannot be archived: look for lines that name the partition |
 | Lines that say `re-assigned after stall` for it | the engine has tried to start it again |
