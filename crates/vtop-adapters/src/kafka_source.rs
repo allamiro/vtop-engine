@@ -1006,16 +1006,13 @@ fn end_below_position(position: Option<i64>, high: i64) -> Option<i64> {
 
 /// What a ListOffsets answers for each of `partitions`: `at` is
 /// `Offset::Beginning` or `Offset::End`, i.e. the low or high watermark, or a
-/// time in milliseconds as an offset. One that nothing was said of is absent, as
-/// is one that no time was left to ask for by itself.
+/// time in milliseconds as an offset. One that nothing was said of is absent.
 ///
 /// The client library gives no answer at all if a leader refused one of the
 /// partitions, and one error for all of them. They are then asked again in
 /// halves, until those that are refused stand alone (#727: a new leader can
 /// refuse the end of its log for as long as nobody writes to it). A leader that
 /// refuses does answer, so that is quick; one that does not is not asked again.
-/// Every call begins at another partition, so that where the time is not enough
-/// it does not leave the same ones out each time.
 fn ask_offsets(
     consumer: &BaseConsumer,
     partitions: &[PartitionKey],
@@ -1032,10 +1029,7 @@ fn ask_offsets(
         consumer.offsets_for_times(tpl, left)
     };
     let mut answers = HashMap::new();
-    let mut turned = partitions.to_vec();
-    let first = chrono::Utc::now().timestamp_subsec_micros() as usize % turned.len().max(1);
-    turned.rotate_left(first);
-    let mut to_ask = vec![turned.as_slice()];
+    let mut to_ask = vec![partitions];
     while let Some(keys) = to_ask.pop() {
         if keys.is_empty() {
             continue;
@@ -1053,9 +1047,6 @@ fn ask_offsets(
                 to_ask.extend([second, first]);
             }
             Err(e) => answers.extend(keys.iter().map(|key| (key.clone(), Err(e.clone())))),
-        }
-        if Instant::now() >= deadline {
-            break;
         }
     }
     answers
@@ -1334,12 +1325,6 @@ fn list_offsets_by_leader(
         for key in keys {
             let answer = match found.remove(&key) {
                 Some(Ok(Offset::Offset(offset))) => Ok(offset),
-                None => Err(format!(
-                    "the partition was not reached in time: its leader, broker {leader}, refused \
-                     others that were asked for with it, and {:.1} s were over before it was \
-                     asked for without them",
-                    share.as_secs_f32()
-                )),
                 other => {
                     let refused = other.and_then(Result::err);
                     Err(match refused.as_ref().and_then(refusal) {
@@ -4561,8 +4546,9 @@ impl KafkaSource {
                 topic = %key.0,
                 partition = key.1,
                 offset = start,
-                "kafka partition still waiting at the end of the log is pinned at offset \
-                 before it is assigned again, so what arrived since is read, not skipped (#675)"
+                "kafka partition still waiting at the end of the log is pinned where it \
+                 started before it is assigned again, so what arrived since is read, not \
+                 skipped (#675)"
             );
             count_partition_event("pinned_before_renewal");
             self.pin_deferred.remove(&key);
@@ -4926,8 +4912,8 @@ impl KafkaSource {
                     group = %self.cfg.consumer_group,
                     "kafka partition is read from offset, the end of its log: \
                      auto.offset.reset is latest, and this consumer group has never read the \
-                     topic. Its leader said where that is at most waited_secs after it was \
-                     first asked, and it does not look offsets up by time, so records written in \
+                     topic. Its leader said where that is only waited_secs after it was first \
+                     asked, and it does not look offsets up by time, so records written in \
                      between can be below offset: those are not read. To read them too, stop \
                      the engine, commit a lower offset of this group for the partition by hand, \
                      and start again before a batch of it is archived"
@@ -5183,87 +5169,35 @@ impl KafkaSource {
         ));
         let consumer = self.stand_in.instead_of(consumer);
         let (found, never) = offsets_at_time(consumer, &uncommitted, since);
-        let mut no_times = Vec::new();
         for (key, start) in end_of_log_starts_each(&uncommitted, |_| highs.clone(), |_| Some(found))
         {
             match (start, highs.get(&key)) {
                 (Some(start), _) => pins.push((key, start)),
-                (None, Some(&end)) if never.contains(&key) => no_times.push((key, end)),
-                _ => unresolved.push(key),
-            }
-        }
-        let (placed, unplaced) = self.starts_without_times(no_times);
-        pins.extend(placed);
-        unresolved.extend(unplaced);
-        (pins, unresolved)
-    }
-
-    /// [`Self::latest_starts`] for partitions whose leader never looks offsets up
-    /// by time, each with the end of its log. The group had an offset for them
-    /// when they were assigned. Known for this topic, that is where they began.
-    /// Without it they are read from the beginning, as `start_unplaced` does for
-    /// a group that has read the topic: any later place can skip records. So can
-    /// an offset above the end of the log, which has been cut short since.
-    fn starts_without_times(
-        &mut self,
-        waiting: Vec<(PartitionKey, i64)>,
-    ) -> (Vec<(PartitionKey, i64)>, Vec<PartitionKey>) {
-        let mut pins = Vec::new();
-        let mut from_beginning = Vec::new();
-        for (key, end) in waiting {
-            match self.group_stood_at(&key) {
-                Some(stood) if stood <= end => {
+                // Never known by time (`pin_at_end`). The group had an offset
+                // when the partition was assigned: where it began, unless the
+                // topic was created again since.
+                (None, Some(&end)) if never.contains(&key) => {
+                    let stood = self.stored_at.get(&key).copied().flatten();
+                    let start = stood.map_or(end, |at| at.min(end));
                     tracing::warn!(
                         topic = %key.0,
                         partition = key.1,
-                        offset = stood,
+                        offset = start,
+                        group_had = stood,
                         log_end = end,
                         group = %self.cfg.consumer_group,
-                        "kafka partition is read from offset, where its consumer group stood when \
-                         it was assigned. The group's offset for it is gone since, nothing of it \
-                         was read yet, and its leader does not look offsets up by time. Nothing \
-                         is skipped. Nothing to do"
+                        "kafka partition is read from offset: the consumer group's offset for it \
+                         is gone, nothing of it was read yet, and its leader does not look \
+                         offsets up by time, which would show where it was to begin. Without \
+                         group_had, records written since it was assigned that are below offset \
+                         are not read. To read them, stop the engine, commit a lower offset of \
+                         this group for the partition by hand, and start again before a batch of \
+                         it is archived"
                     );
-                    pins.push((key, stood));
+                    pins.push((key, start));
                 }
-                stood => from_beginning.push((key, end, stood)),
+                _ => unresolved.push(key),
             }
-        }
-        let keys: Vec<PartitionKey> = from_beginning.iter().map(|at| at.0.clone()).collect();
-        let lows = self.consumer.as_ref().map(|consumer| {
-            let stand_in = Some((&self.cfg, &mut self.stand_in));
-            known(list_offsets_by_leader(
-                consumer,
-                stand_in,
-                &keys,
-                Offset::Beginning,
-                |_| None,
-            ))
-        });
-        let lows = lows.unwrap_or_default();
-        let mut unresolved = Vec::new();
-        for (key, end, stood) in from_beginning {
-            let Some(&low) = lows.get(&key) else {
-                unresolved.push(key);
-                continue;
-            };
-            tracing::warn!(
-                topic = %key.0,
-                partition = key.1,
-                from = low,
-                log_end = end,
-                group_had = stood,
-                group = %self.cfg.consumer_group,
-                "kafka partition is read from the beginning of its log (offset from, to log_end). \
-                 The consumer group's offset for it is gone, nothing of it was read yet, and its \
-                 leader does not look offsets up by time, which would show where it was to begin. \
-                 Where the group stood cannot be used: no topic id shows that it was in \
-                 this log, or, with group_had, the log ends below it. No record \
-                 is skipped, but those that the group had passed are archived too. To skip them \
-                 instead, stop the engine, commit an offset of this group for the partition by \
-                 hand, and start again before a batch of it is archived"
-            );
-            pins.push((key, low));
         }
         (pins, unresolved)
     }
