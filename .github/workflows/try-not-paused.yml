@@ -1,7 +1,7 @@
 name: kafka not paused try
 on:
   push:
-    branches: ["try/kafka-not-paused-4"]
+    branches: ["try/kafka-not-paused-5"]
 permissions:
   contents: read
 env:
@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: try/kafka-catch-up-4-code
+          ref: try/kafka-catch-up-5-code
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - if: runner.os == 'Linux'
@@ -31,8 +31,8 @@ jobs:
         run: |
           set -euo pipefail
           for _ in 1 2 3 4 5 6 7 8 9 10; do
-            cargo test -p vtop-adapters --features kafka --lib --locked -- the_topic_that_ends_a_pass the_buffers_of_all_partitions a_topic_is_full_alone a_quiet_topic_does_not a_paused_topic_has_its_turn a_partition_behind_a_backlog | tee /tmp/new | tail -4
-            grep -q '^test result: ok. 6 passed' /tmp/new
+            cargo test -p vtop-adapters --features kafka --lib --locked -- the_topic_that_ends_a_pass the_buffers_of_all_partitions a_topic_is_full_alone a_quiet_topic_does_not a_paused_topic_has_its_turn a_partition_behind_a_backlog a_stalled_partition_is_found a_partition_is_listened_for | tee /tmp/new | tail -4
+            grep -q '^test result: ok. 8 passed' /tmp/new
           done
           cargo test -p vtop-cli --lib --locked -- the_kafka_source_has_the_room only_the_passes_of_run max_concurrency_tuning upload_width
           cargo test -p vtop-adapters --features kafka --lib --locked
@@ -74,6 +74,8 @@ jobs:
           cut "restarted without listening" vtop-adapters $L $K '            if self.records_left {' '            if false {'
           cut "the others are not paused" vtop-adapters $L $K 'others.add_partition(&key.0, key.1);' ''
           cut "never restarted" vtop-adapters $L $K '        idle.cloned().collect()' '        idle.take(0).cloned().collect()'
+          cut "the unheard are forgotten" vtop-adapters a_stalled_partition_is_found $K 'self.listen_for = again;' 'drop(again);'
+          cut "judged though its topic was paused" vtop-adapters a_partition_is_listened_for $K '|| self.paused.contains(key));' ');'
           cut "listens in the last pass" vtop-adapters $L $K '        if !another_pass_follows {' '        if false {'
           cut "the engine always says it" vtop-cli only_the_passes_of_run $E '        if !force_flush {
                       adapter.another_pass_follows();' '        if true {

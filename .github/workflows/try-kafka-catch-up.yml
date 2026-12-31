@@ -2,7 +2,7 @@
 name: kafka catch up try
 on:
   push:
-    branches: ["try/kafka-not-paused-4"]
+    branches: ["try/kafka-not-paused-5"]
 permissions:
   contents: read
 env:
@@ -40,9 +40,9 @@ jobs:
             cp /tmp/target/release/vtopctl "/tmp/bin/$1"
           }
           set -o pipefail
-          git fetch -q origin try/kafka-catch-up-4-code
-          build main f4a5175702eedaed0eb0788e463be977be00e334~1
-          build new f4a5175702eedaed0eb0788e463be977be00e334
+          git fetch -q origin try/kafka-catch-up-5-code
+          build main f7292762ff7a7780fafbb5acf33420c59e6faec4~1
+          build new f7292762ff7a7780fafbb5acf33420c59e6faec4
           sha256sum /tmp/bin/*
           test "$(sha256sum /tmp/bin/* | cut -d' ' -f1 | sort -u | wc -l)" = 2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -103,6 +103,10 @@ jobs:
               k2-new new --trickle 10 --records 100000 --most 120
               n2-main main --partitions 40 --records 6000 --most 120
               n2-new new --partitions 40 --records 6000 --most 120
+              y1-main main --partitions 24 --trickle 10 --records 6000 --most 90
+              y1-new new --partitions 24 --trickle 10 --records 6000 --most 90
+              y2-main main --partitions 24 --trickle 10 --records 6000 --most 90
+              y2-new new --partitions 24 --trickle 10 --records 6000 --most 90
           - name: two topics with a backlog
             script: small.py
             cases: |
