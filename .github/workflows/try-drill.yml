@@ -1,0 +1,61 @@
+name: try repair drill
+on:
+  push:
+    branches: ["try/repair-drill"]
+permissions:
+  contents: read
+env:
+  RUST_BACKTRACE: 1
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: |
+          cargo build --release --locked -p vtop-node --bin vtop-node
+          cargo build --release --locked -p vtop-cli --no-default-features --bin vtopctl
+          tar cf bins.tar target/release/vtop-node target/release/vtopctl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bins
+          path: bins.tar
+          retention-days: 2
+  drill:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [old, new-1, new-2, new-3, new-4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download ${{ github.run_id }} -n bins -R ${{ github.repository }} && tar xf bins.tar
+      - name: run
+        env:
+          CHAOS_PROFILE: release
+          PART: ${{ matrix.part }}
+        run: |
+          set -uo pipefail
+          bad=0
+          if [ "$PART" = old ]; then
+            d="$RUNNER_TEMP/old"
+            if scripts/live-chaos/soak/repair-drill-old.sh "$d" > old.txt 2>&1; then echo "OLD PASSED"; bad=1; fi
+            grep '^\[repair-drill\]' old.txt
+            for f in "$d"/logs/data-candidate-*-repaired.log; do echo "== $f"; tail -25 "$f" | cut -c1-900; done
+            grep -q 'no survivor took the range' old.txt || bad=1
+            exit $bad
+          fi
+          for i in 1 2 3 4 5; do
+            d="$RUNNER_TEMP/new-$i"; t=$SECONDS
+            if scripts/live-chaos/soak/repair-drill.sh "$d" > new.txt 2>&1; then r=PASS; else r=FAIL; bad=1; fi
+            echo "=== $PART run $i: $r in $((SECONDS - t)) s"; grep '^\[repair-drill\]' new.txt
+            [ $r = PASS ] || for f in "$d"/logs/data-candidate-*.log; do echo "== $f"; tail -15 "$f" | cut -c1-600; done
+          done
+          exit $bad
