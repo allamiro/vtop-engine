@@ -27,7 +27,7 @@ jobs:
         with: { name: bins }
       - run: tar xzf bins.tgz && mkdir -p target/debug && cp bins/* target/debug/
       - run: |
-          set -uo pipefail
+          set +e; set -uo pipefail
           s=scripts/live-chaos/scenarios/38-inherited-record.sh
           [ "$CODE" = new ] || cp try/38-old.sh "$s"
           if [ "$LOAD" = busy ]; then
