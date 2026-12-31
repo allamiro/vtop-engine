@@ -1231,6 +1231,9 @@ struct Gate {
     /// Refuse records as a follower that has lost sight of metadata does.
     fenced: AtomicBool,
     no_marks: AtomicBool,
+    /// Records that came in, and what they wait for while a test holds it.
+    reached: AtomicUsize,
+    held: Mutex<()>,
     accepted: Mutex<Vec<Accepted>>,
     log: Mutex<Vec<String>>,
     started: Instant,
@@ -1276,6 +1279,8 @@ impl Gate {
     }
 
     fn takes_records(&self) -> Result<(), Refusal> {
+        self.reached.fetch_add(1, Ordering::SeqCst);
+        drop(self.held.lock().unwrap());
         self.open()?;
         if self.no_records.load(Ordering::SeqCst) {
             return Err((ErrorCode::Overloaded, "takes no record".to_owned()));
@@ -1453,6 +1458,8 @@ impl Network {
                 no_records: AtomicBool::new(false),
                 fenced: AtomicBool::new(false),
                 no_marks: AtomicBool::new(false),
+                reached: AtomicUsize::new(0),
+                held: Mutex::default(),
                 accepted: Mutex::default(),
                 log: Mutex::default(),
                 started: Instant::now(),
@@ -1617,6 +1624,22 @@ impl Network {
                 }],
             })
             .unwrap();
+    }
+
+    /// B misses `r`, which A and C commit at epoch 1, and has a record of its own
+    /// at epoch 2 instead. Its session of epoch 1 is open.
+    fn r_on_a_and_c_and_x_on_b(&self, leader: &Served) {
+        let holder = self.gate(B);
+        holder.down.store(true, Ordering::SeqCst);
+        assert_eq!(resend_until_judged(&leader.broker, 1), Ok(1));
+        holder.down.store(false, Ordering::SeqCst);
+        holder.no_marks.store(true, Ordering::SeqCst);
+        leader.await_session(B);
+        assert!(within(PATIENCE, || holder.inner.next_offset() == 2));
+        holder.inner.truncate_to(1).unwrap();
+        self.follows(B, 2, B);
+        self.x_on_b_alone();
+        holder.no_marks.store(false, Ordering::SeqCst);
     }
 }
 
@@ -1863,17 +1886,7 @@ fn a_session_older_than_the_epoch_is_fenced_again_before_it_brings_the_mark() {
     let network = Network::new();
     let leader = network.led_by_a();
     let holder = network.gate(B);
-    // B misses r, which A and C commit, and takes a record of its own instead.
-    holder.down.store(true, Ordering::SeqCst);
-    assert_eq!(resend_until_judged(&leader.broker, 1), Ok(1));
-    holder.down.store(false, Ordering::SeqCst);
-    holder.no_marks.store(true, Ordering::SeqCst);
-    leader.await_session(B);
-    assert!(within(PATIENCE, || holder.inner.next_offset() == 2));
-    holder.inner.truncate_to(1).unwrap();
-    network.follows(B, 2, B);
-    network.x_on_b_alone();
-    holder.no_marks.store(false, Ordering::SeqCst);
+    network.r_on_a_and_c_and_x_on_b(&leader);
 
     network.all_follow(3, A);
     promote_v1(&leader.broker, 3, 2, &[]);
@@ -1930,16 +1943,46 @@ fn a_rivals_holder_with_an_older_session_is_asked_again() {
     network.all_follow(2, B);
     network.all_follow(3, A);
     promote_v1(&leader.broker, 3, 1, &[rival(2, B)]);
-    assert_waits_for_a_new_record(resend_until_judged(&leader.broker, 3), "epoch 1", "epoch 2");
     assert!(
         within(PATIENCE, || produce(&leader.broker, 3, PRODUCER, 1, "r")
             == Ok(1)),
         "the node that led in between is connected and wrote nothing, and the resend still waits"
     );
+    assert!(
+        network.gate(B).fences_at(3) > 0,
+        "r is acknowledged, and nobody has asked the node that led in between"
+    );
     assert_eq!(
         leader.broker.local_offsets(),
         (2, 2),
         "nothing new was written"
+    );
+}
+
+/// Safety: B led in between and holds a record of its own where the others have
+/// `r`. A leads again over its sessions of epoch 1, and B has had no fence since.
+/// A's next record begins where B's log ends. B does not take it on top of its
+/// own: a replica that counts for a record has the ones below it too.
+#[test]
+fn a_new_record_does_not_go_on_top_of_another_leaders() {
+    let network = Network::new();
+    let leader = network.led_by_a();
+    let holder = network.gate(B);
+    network.r_on_a_and_c_and_x_on_b(&leader);
+    // B decides about the new record.
+    network.gate(C).no_records.store(true, Ordering::SeqCst);
+    network.all_follow(3, A);
+    promote_v1(&leader.broker, 3, 2, &[]);
+    let new = Uuid::from_u128(0xC2);
+    let acknowledged = within(PATIENCE, || {
+        produce(&leader.broker, 3, new, 0, "new") == Ok(2)
+    });
+    assert!(acknowledged, "B did not take it: {}", holder.log());
+    assert_eq!(
+        (holder.inner.next_offset(), holder.inner.epoch_starts()),
+        (3, leader.broker.epoch_starts()),
+        "the new record is acknowledged on B, over a log that is not the leader's: {}",
+        holder.log()
     );
 }
 
@@ -1950,10 +1993,22 @@ fn a_rivals_holder_with_an_older_session_is_asked_again() {
 fn a_range_with_traffic_keeps_its_sessions_through_a_new_grant() {
     let network = Network::new();
     let leader = network.led_by_a();
-    network.all_follow(2, A);
-    promote_v1(&leader.broker, 2, 1, &[]);
-    let end = Instant::now() + Duration::from_secs(22);
+    // Attaching a leader queues the end of each session. One that was opening
+    // takes the first record from the log and reads its queue after that, on a
+    // busy machine only after the grant below. Each of these records is queued
+    // behind that end.
     let mut sequence = 1;
+    while sequence < 6 {
+        produce(&leader.broker, 1, PRODUCER, sequence, "before").unwrap();
+        sequence += 1;
+        assert!(within(PATIENCE, || {
+            let mut gates = network.gates.iter();
+            gates.all(|gate| gate.inner.next_offset() == sequence)
+        }));
+    }
+    network.all_follow(2, A);
+    promote_v1(&leader.broker, 2, sequence, &[]);
+    let end = Instant::now() + Duration::from_secs(22);
     while Instant::now() < end {
         produce(&leader.broker, 2, PRODUCER, sequence, "traffic").unwrap();
         sequence += 1;
@@ -2011,6 +2066,127 @@ fn a_refused_record_reaches_a_quiet_follower_after_a_new_grant() {
 #[test]
 fn a_refused_record_reaches_a_busy_follower_after_a_new_grant() {
     a_refused_record_after_a_new_grant(true);
+}
+
+/// One record as a leader at epoch 2 sends it to its followers.
+fn sent_at_epoch_2(base: u64, producer: Uuid, sequence: u64, value: &str) -> ReplicaAppendRequest {
+    ReplicaAppendRequest {
+        range: range(),
+        fencing_epoch: 2,
+        leader_node_id: node_id(A),
+        expected_base_offset: base,
+        producer_id: producer,
+        producer_epoch: 1,
+        first_sequence: sequence,
+        records: vec![ProduceRecord {
+            timestamp_millis: 1_000,
+            key: b"k".to_vec(),
+            value: value.as_bytes().to_vec(),
+        }],
+    }
+}
+
+/// Safety: no follower has `r`, which A wrote at epoch 1. A is granted epoch 2
+/// over the same sessions, and the producer sends `r` again. It goes out at
+/// epoch 2, and the followers file it under epoch 1 all the same: that takes the
+/// history a fence brings. With a new record in the same round too.
+fn a_resend_after_a_new_grant(with_a_new_record: bool) {
+    let network = Network::new();
+    let leader = network.led_by_a();
+    let refuse = |fenced| {
+        for gate in &network.gates {
+            gate.fenced.store(fenced, Ordering::SeqCst);
+        }
+    };
+    refuse(true);
+    produce(&leader.broker, 1, PRODUCER, 1, "r").unwrap_err();
+    network.all_follow(2, A);
+    promote_v1(&leader.broker, 2, 1, &[]);
+    let mut round = vec![sent_at_epoch_2(1, PRODUCER, 1, "r")];
+    if with_a_new_record {
+        produce(&leader.broker, 2, OTHER_PRODUCER, 0, "new").unwrap_err();
+        round.push(sent_at_epoch_2(2, OTHER_PRODUCER, 0, "new"));
+    }
+    let end = leader.broker.local_offsets().1;
+    assert_eq!(end, 1 + round.len() as u64);
+    refuse(false);
+    let answer = leader.replicas.replicate_append_batch(&round, end);
+    assert!(answer.has_quorum(), "the round waited for a quorum in vain");
+    for gate in &network.gates {
+        assert!(within(PATIENCE, || gate.inner.next_offset() == end));
+        let starts = gate.inner.epoch_starts();
+        let wrote_r = starts.iter().rfind(|entry| entry.start_offset <= 1);
+        assert_eq!(
+            wrote_r.map(|entry| entry.epoch),
+            Some(1),
+            "{starts:?}, and the leader has {:?}: {}",
+            leader.broker.epoch_starts(),
+            gate.log()
+        );
+    }
+}
+
+#[test]
+fn a_resend_after_a_new_grant_is_filed_under_the_epoch_that_wrote_it() {
+    a_resend_after_a_new_grant(false);
+}
+
+#[test]
+fn a_resend_in_a_round_with_a_new_record_is_filed_under_the_epoch_that_wrote_it() {
+    a_resend_after_a_new_grant(true);
+}
+
+/// Liveness: while the followers write a record of epoch 2 over the sessions of
+/// epoch 1, `r` of epoch 1 is sent again, which needs new sessions. Both
+/// producers are answered, neither has to ask twice.
+#[test]
+fn a_resend_that_needs_a_new_session_costs_a_record_in_flight_nothing() {
+    let network = Network::new();
+    let leader = network.led_by_a();
+    let broker = &leader.broker;
+    let hold = || network.gates.iter().map(|gate| gate.held.lock().unwrap());
+    let reached = || -> Vec<usize> {
+        let gates = network.gates.iter();
+        gates
+            .map(|gate| gate.reached.load(Ordering::SeqCst))
+            .collect()
+    };
+    let comes_in_after = |before: &[usize]| {
+        assert!(within(PATIENCE, || {
+            reached()
+                .iter()
+                .zip(before)
+                .all(|(now, before)| now > before)
+        }));
+    };
+    std::thread::scope(|scope| {
+        // Everybody writes r, but A loses its lease during the round.
+        let (held, before) = (hold().collect::<Vec<_>>(), reached());
+        let r = scope.spawn(|| produce(broker, 1, PRODUCER, 1, "r"));
+        comes_in_after(&before);
+        broker.meta_fencing_epoch().suspend(1);
+        drop(held);
+        assert_eq!(r.join().unwrap().unwrap_err().0, ErrorCode::Fenced);
+        for gate in &network.gates {
+            assert!(within(PATIENCE, || gate.inner.next_offset() == 2));
+        }
+        network.all_follow(2, A);
+        promote_v1(broker, 2, 1, &[]);
+
+        let (held, before) = (hold().collect::<Vec<_>>(), reached());
+        let new = scope.spawn(|| produce(broker, 2, OTHER_PRODUCER, 0, "new"));
+        comes_in_after(&before);
+        let resent = scope.spawn(|| produce(broker, 2, PRODUCER, 1, "r"));
+        // Time for the resend to reach the sessions.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        assert_eq!(new.join().unwrap(), Ok(2));
+        assert_eq!(resent.join().unwrap(), Ok(1));
+    });
+    for gate in &network.gates {
+        assert!(within(PATIENCE, || gate.inner.next_offset() == 3));
+        assert_eq!(gate.inner.epoch_starts(), broker.epoch_starts());
+    }
 }
 
 /// Safety: A is granted a new epoch after it read one missed record for C and
