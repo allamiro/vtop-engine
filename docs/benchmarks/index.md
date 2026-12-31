@@ -8,6 +8,8 @@
 
 ## The full reports
 
+- [Cloud tests: evidence and lessons](cloud-evidence.md): every AWS round, what it can be
+  cited for, what was learned, and what is not measured yet.
 - [Reproducing the measured charts](reproduce.md): the commands, and the two
   charts that have no single one.
 - [Comparison summary](comparison-summary.md): VTOP against other telemetry and archive

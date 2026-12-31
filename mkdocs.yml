@@ -248,6 +248,7 @@ nav:
       - Reproducing the charts: benchmarks/reproduce.md
       - Kafka comparison: benchmarks/kafka-comparison.md
       - Kafka failover: benchmarks/kafka-failover.md
+      - "Cloud tests: evidence and lessons": benchmarks/cloud-evidence.md
       - AWS results, v0.12.16: benchmarks/aws-v0.12.16.md
       - AWS results, v0.12.7: benchmarks/aws-v0.12.7.md
       - AWS results, v0.11.1: benchmarks/aws-v0.11.1.md
