@@ -31,7 +31,7 @@ use crate::api_groups::{
     OffsetFetchPartitionResponse, OffsetFetchRequest, OffsetFetchResponse,
     OffsetFetchTopicResponse, SyncGroupRequest, SyncGroupResponse, MAX_OFFSET_METADATA_BYTES,
 };
-use crate::bridge::{Bridge, Fetched, Sequenced};
+use crate::bridge::{Bridge, Fetched, LogEnd, Sequenced};
 use crate::groups::{Coordinator, GroupConfig, JoinRequest, Joined, SyncStanding};
 use crate::lease::{HolderView, LeaseState, LeaseView, RangeHolder};
 use crate::messages::{
@@ -1443,7 +1443,7 @@ impl Gateway {
             ApiKey::ListOffsets => {
                 match consumed(decode_list_offsets(&mut d, version), &d, "ListOffsets") {
                     Ok(request) => {
-                        let topics = self.list_offsets(request, reads).await;
+                        let topics = self.list_offsets(request, version, reads).await;
                         encode_list_offsets(&mut out, version, &topics);
                         Ok(None)
                     }
@@ -1583,15 +1583,40 @@ impl Gateway {
     /// deadline is the ceiling (#457 review): a ListOffsets or Metadata that
     /// already spent time enumerating topics must not start a fresh
     /// `max_fetch_wait` per partition.
-    async fn bounds(
+    async fn log_start(
         &self,
         name: &str,
         deadline: tokio::time::Instant,
         reads: &Reads,
-    ) -> Result<(i64, i64), ErrorCode> {
+    ) -> Result<i64, ErrorCode> {
         let resolved = self.resolve(name)?;
         self.read_in_turn(deadline, reads, name, move || {
-            resolved.backend.bounds(&resolved.backend_topic)
+            resolved.backend.log_start(&resolved.backend_topic)
+        })
+        .await
+    }
+
+    /// The end of `name`'s log, for ListOffsets LATEST. Refused for as long as a
+    /// fetch at the mark is (#727): a client that reads up to the end would stop
+    /// at the mark, and miss acknowledged records without an error.
+    ///
+    /// On a v1 range that nobody writes to, this can last until the next record.
+    /// The mark is not told after a while instead: it is as wrong then as before.
+    /// Nor is the end that waits: another leader may still cut the log below it,
+    /// and a client that kept it as its position would skip what is written there.
+    async fn latest(
+        &self,
+        name: &str,
+        deadline: tokio::time::Instant,
+        reads: &Reads,
+    ) -> Result<i64, ErrorCode> {
+        let resolved = self.resolve(name)?;
+        self.read_in_turn(deadline, reads, name, move || {
+            let end = resolved.backend.end(&resolved.backend_topic)?;
+            if end.mark_waits {
+                return Err(ErrorCode::OffsetNotAvailable);
+            }
+            Ok(end.high_watermark)
         })
         .await
     }
@@ -1629,7 +1654,8 @@ impl Gateway {
         if let Some(served) = resolved.backend.serves(&resolved.backend_topic) {
             return served;
         }
-        match self.bounds(name, deadline, reads).await {
+        // Not the end of the log: a leader that cannot say it yet does lead.
+        match self.log_start(name, deadline, reads).await {
             Ok(_) => Ok(()),
             Err(
                 error @ (ErrorCode::UnknownTopicOrPartition
@@ -2542,10 +2568,23 @@ impl Gateway {
                     Err(error) => Err(error),
                     Ok(resolved) => {
                         self.read_in_turn(deadline, reads, &topic.name, move || {
-                            let waits = resolved.backend.mark_waits(&resolved.backend_topic);
-                            let watermark =
-                                resolved.backend.high_watermark(&resolved.backend_topic)?;
-                            Ok((watermark, waits))
+                            let topic = &resolved.backend_topic;
+                            match resolved.backend.end(topic) {
+                                Ok(end) => Ok((end.high_watermark, end.mark_waits)),
+                                // The groups go on while a renewal of the
+                                // lease is late (`LeaseState::Paused`). What is
+                                // below the mark can be committed. Whether the
+                                // log goes on above it, nobody can say now.
+                                Err(ErrorCode::NotLeaderOrFollower) => resolved
+                                    .backend
+                                    .high_watermark(topic)
+                                    .map(|mark| (mark, true)),
+                                // Another cluster's log whose leader waits, and
+                                // does not say where. Stored as it is, like the
+                                // offset of a partition of another broker.
+                                Err(ErrorCode::OffsetNotAvailable) => Ok((i64::MAX, false)),
+                                Err(error) => Err(error),
+                            }
                         })
                         .await
                     }
@@ -3210,13 +3249,16 @@ impl Gateway {
                             Ok(resolved) => {
                                 let offset = partition.fetch_offset;
                                 self.read_partition(ceiling, reads, &topic.name, move || {
-                                    let waits =
-                                        resolved.backend.mark_waits(&resolved.backend_topic);
-                                    let (log_start_offset, high_watermark) =
-                                        resolved.backend.bounds(&resolved.backend_topic)?;
-                                    if offset > high_watermark && waits {
-                                        // As a fetch with a budget is
-                                        // told then (#727).
+                                    let LogEnd {
+                                        log_start_offset,
+                                        high_watermark,
+                                        mark_waits,
+                                    } = resolved.backend.end(&resolved.backend_topic)?;
+                                    if offset >= high_watermark && mark_waits {
+                                        // As a fetch with a budget is told
+                                        // then (#727), also at the mark: an
+                                        // empty answer there says that the
+                                        // log ends.
                                         return Err(ErrorCode::OffsetNotAvailable);
                                     }
                                     if offset < log_start_offset || offset > high_watermark {
@@ -3342,6 +3384,7 @@ impl Gateway {
     async fn list_offsets(
         &self,
         request: ListOffsetsRequest,
+        version: i16,
         reads: &Reads,
     ) -> Vec<ListOffsetsTopicResponse> {
         // One ceiling for the request, and one topic enumeration under it,
@@ -3360,21 +3403,16 @@ impl Gateway {
                     )
                 } else if let Some(error) = self.not_serving(partition.current_leader_epoch) {
                     (error, -1)
-                } else if partition.timestamp == TIMESTAMP_LATEST
-                    || partition.timestamp == TIMESTAMP_EARLIEST
-                {
-                    // LATEST is the watermark, EARLIEST the retained floor:
-                    // both are one snapshot of the bridge's bounds, and
-                    // `-o beginning` on a stock client is the latter.
-                    match self.bounds(&topic.name, ceiling, reads).await {
-                        Ok((log_start, high_watermark)) => (
-                            ErrorCode::None,
-                            if partition.timestamp == TIMESTAMP_LATEST {
-                                high_watermark
-                            } else {
-                                log_start
-                            },
-                        ),
+                } else if partition.timestamp == TIMESTAMP_LATEST {
+                    match self.latest(&topic.name, ceiling, reads).await {
+                        Ok(high_watermark) => (ErrorCode::None, high_watermark),
+                        Err(error) => (error, -1),
+                    }
+                } else if partition.timestamp == TIMESTAMP_EARLIEST {
+                    // The retained floor, `-o beginning` on a stock client. It
+                    // is right also while the mark waits.
+                    match self.log_start(&topic.name, ceiling, reads).await {
+                        Ok(log_start) => (ErrorCode::None, log_start),
                         Err(error) => (error, -1),
                     }
                 } else {
@@ -3386,6 +3424,12 @@ impl Gateway {
                         "kafka ListOffsets refused: only LATEST (-1) and EARLIEST (-2) are served in phase 1 (#225)"
                     );
                     (ErrorCode::UnsupportedVersion, -1)
+                };
+                // Version 5 brought `OFFSET_NOT_AVAILABLE`. A Kafka broker sends an
+                // older client this in its place.
+                let error = match error {
+                    ErrorCode::OffsetNotAvailable if version < 5 => ErrorCode::LeaderNotAvailable,
+                    error => error,
                 };
                 if error == ErrorCode::NotLeaderOrFollower && self.leads(partition.index) {
                     self.not_leader(Refusal::ListOffsetsNotLeader, &topic.name);
@@ -9597,8 +9641,9 @@ pub(crate) mod tests {
         assert_eq!(parts[1].0, ErrorCode::OffsetOutOfRange.as_i16());
     }
 
-    /// Two topics of one record each, behind a leader whose mark may be behind
-    /// what the last one showed.
+    const PROVEN: &str = "proven";
+    /// A leader whose mark may be behind what the last one showed: at 1, until it
+    /// does not wait any more. The one of the topic [`PROVEN`] never waits.
     struct MarkWaits {
         inner: MemoryBridge,
         waits: std::sync::atomic::AtomicBool,
@@ -9619,10 +9664,20 @@ pub(crate) mod tests {
             self.inner.fetch(topic, offset, max_bytes)
         }
         fn bounds(&self, topic: &str) -> Result<(i64, i64), ErrorCode> {
-            self.inner.bounds(topic)
+            let end = self.end(topic)?;
+            Ok((end.log_start_offset, end.high_watermark))
         }
-        fn mark_waits(&self, _topic: &str) -> bool {
-            self.waits.load(std::sync::atomic::Ordering::SeqCst)
+        fn end(&self, topic: &str) -> Result<LogEnd, ErrorCode> {
+            let mark_waits =
+                topic != PROVEN && self.waits.load(std::sync::atomic::Ordering::SeqCst);
+            let end = self.inner.end(topic)?;
+            Ok(LogEnd {
+                high_watermark: end
+                    .high_watermark
+                    .min(if mark_waits { 1 } else { i64::MAX }),
+                mark_waits,
+                ..end
+            })
         }
     }
 
@@ -9641,44 +9696,185 @@ pub(crate) mod tests {
         let served = Arc::clone(&bridge) as Arc<dyn Bridge>;
         let (addr, _stop) = start_groups(served, Some(store)).await;
         let one = batch_bytes(&["0123456789"], false);
-        for topic in ["a", "b"] {
+        for topic in ["a", "b", "b"] {
             call(addr, 0, 3, 1, &produce_body(topic, 0, -1, None, &one))
                 .await
                 .unwrap();
         }
         // The first partition spends the budget, so the second is answered
         // from its bounds alone.
-        let fetch = fetch_body_sized(4, &[("a", 0, 0), ("b", 0, 9)], 0, 1, one.len() as i32);
+        let fetch = |offset| {
+            let partitions = [("a", 0, 0), ("b", 0, offset)];
+            fetch_body_sized(4, &partitions, 0, 1, one.len() as i32)
+        };
         let commit = |offset| offset_commit_body(7, "g", -1, "", "b", 0, offset, None);
-        for (waits, fetched, committed) in [
+        for (waits, fetched, at_the_mark, committed) in [
             (
                 true,
                 ErrorCode::OffsetNotAvailable,
+                (ErrorCode::OffsetNotAvailable, -1),
                 ErrorCode::RequestTimedOut,
             ),
             (
                 false,
                 ErrorCode::OffsetOutOfRange,
+                (ErrorCode::None, 2),
                 ErrorCode::OffsetOutOfRange,
             ),
         ] {
             bridge
                 .waits
                 .store(waits, std::sync::atomic::Ordering::SeqCst);
-            let reply = call(addr, 1, 4, 3, &fetch).await.unwrap();
+            let reply = call(addr, 1, 4, 3, &fetch(9)).await.unwrap();
             assert_eq!(
                 read_fetch_all(&reply, 4)[1].0,
                 fetched.as_i16(),
-                "a fetch at 9 of 1 record, mark waits: {waits}"
+                "a fetch at 9 of 2 records, mark waits: {waits}"
+            );
+            // An empty answer without an error says that the log ends here, and
+            // a client that reads up to the end stops.
+            let reply = call(addr, 1, 4, 3, &fetch(1)).await.unwrap();
+            let (error, high_watermark, records) = read_fetch_all(&reply, 4).remove(1);
+            assert_eq!(
+                (error, high_watermark, records.len()),
+                (at_the_mark.0.as_i16(), at_the_mark.1, 0),
+                "a fetch at the mark, mark waits: {waits}"
             );
             let reply = call(addr, 8, 7, 4, &commit(9)).await.unwrap();
             assert_eq!(
                 read_offset_commit(&reply, 7),
                 [(0, committed.as_i16())],
-                "a commit of 9 with 1 record, mark waits: {waits}"
+                "a commit of 9 with 2 records, mark waits: {waits}"
             );
             let reply = call(addr, 8, 7, 5, &commit(1)).await.unwrap();
             assert_eq!(read_offset_commit(&reply, 7), [(0, 0)], "at the mark");
+        }
+    }
+
+    /// #727: while the mark waits, the end of the log is not known, and LATEST
+    /// says so. The mark in its place would end a client that reads up to the end
+    /// before records that were acknowledged. Version 5 has a code for it; an older
+    /// one gets the code that a Kafka broker sends in its place. EARLIEST is known
+    /// all the time, and a lookup by timestamp is refused all the time.
+    #[tokio::test]
+    async fn the_latest_offset_is_retryable_while_the_mark_waits_and_then_the_end() {
+        const MAX_TIMESTAMP: i64 = -3;
+        let bridge = Arc::new(MarkWaits {
+            inner: MemoryBridge::with_topics(["a"]),
+            waits: std::sync::atomic::AtomicBool::new(true),
+        });
+        let (addr, _stop) = start(Arc::clone(&bridge) as Arc<dyn Bridge>).await;
+        let one = batch_bytes(&["0123456789"], false);
+        for _ in 0..2 {
+            call(addr, 0, 3, 1, &produce_body("a", 0, -1, None, &one))
+                .await
+                .unwrap();
+        }
+        let refused = ErrorCode::UnsupportedVersion;
+        let (oldest, newest) = ApiKey::ListOffsets.version_range();
+        for waits in [true, false] {
+            bridge
+                .waits
+                .store(waits, std::sync::atomic::Ordering::SeqCst);
+            for version in oldest..=newest {
+                let latest = match (waits, version) {
+                    (true, 5..) => (ErrorCode::OffsetNotAvailable, -1),
+                    (true, _) => (ErrorCode::LeaderNotAvailable, -1),
+                    (false, _) => (ErrorCode::None, 2),
+                };
+                for (timestamp, (error, offset)) in [
+                    (TIMESTAMP_LATEST, latest),
+                    (TIMESTAMP_EARLIEST, (ErrorCode::None, 0)),
+                    (MAX_TIMESTAMP, (refused, -1)),
+                    (1_700_000_000_000, (refused, -1)),
+                ] {
+                    for isolation in [0, 1] {
+                        let mut body = Encoder::new();
+                        body.i32(-1);
+                        if version >= 2 {
+                            body.i8(isolation);
+                        }
+                        body.array_len(1);
+                        body.string("a");
+                        body.array_len(1);
+                        body.i32(0);
+                        if version >= 4 {
+                            body.i32(-1);
+                        }
+                        body.i64(timestamp);
+                        let reply = call(addr, 2, version, 2, body.as_slice()).await.unwrap();
+                        let mut d = Decoder::new(&reply);
+                        if version >= 2 {
+                            d.i32("throttle").unwrap();
+                        }
+                        d.array_len("topics").unwrap();
+                        d.string("topic").unwrap();
+                        d.array_len("partitions").unwrap();
+                        d.i32("index").unwrap();
+                        let answer = d.i16("error").unwrap();
+                        d.i64("timestamp").unwrap();
+                        assert_eq!(
+                            (answer, d.i64("offset").unwrap()),
+                            (error.as_i16(), offset),
+                            "v{version}, timestamp {timestamp}, isolation {isolation}, mark \
+                             waits: {waits}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// #727: the answers of one request are each about their own partition. One
+    /// that is refused takes nothing from the others, whichever comes first.
+    #[tokio::test]
+    async fn a_partition_whose_mark_waits_does_not_refuse_the_others_of_the_request() {
+        let bridge = Arc::new(MarkWaits {
+            inner: MemoryBridge::with_topics(["a", PROVEN]),
+            waits: std::sync::atomic::AtomicBool::new(true),
+        });
+        let (addr, _stop) = start(bridge).await;
+        let one = batch_bytes(&["0123456789"], false);
+        for topic in ["a", "a", PROVEN, PROVEN] {
+            call(addr, 0, 3, 1, &produce_body(topic, 0, -1, None, &one))
+                .await
+                .unwrap();
+        }
+        let asked = [
+            ("a", TIMESTAMP_LATEST, ErrorCode::OffsetNotAvailable, -1),
+            (PROVEN, TIMESTAMP_LATEST, ErrorCode::None, 2),
+            ("a", TIMESTAMP_EARLIEST, ErrorCode::None, 0),
+            (PROVEN, TIMESTAMP_EARLIEST, ErrorCode::None, 0),
+            ("a", TIMESTAMP_LATEST, ErrorCode::OffsetNotAvailable, -1),
+        ];
+        let mut body = Encoder::new();
+        body.i32(-1);
+        body.i8(0);
+        body.array_len(asked.len());
+        for (topic, timestamp, ..) in asked {
+            body.string(topic);
+            body.array_len(1);
+            body.i32(0);
+            body.i32(-1);
+            body.i64(timestamp);
+        }
+        let reply = call(addr, 2, 5, 2, body.as_slice()).await.unwrap();
+        let mut d = Decoder::new(&reply);
+        d.i32("throttle").unwrap();
+        assert_eq!(d.array_len("topics").unwrap(), Some(asked.len()));
+        for (topic, timestamp, error, offset) in asked {
+            assert_eq!(d.string("topic").unwrap(), topic);
+            d.array_len("partitions").unwrap();
+            d.i32("index").unwrap();
+            let answer = d.i16("error").unwrap();
+            d.i64("timestamp").unwrap();
+            let told = d.i64("offset").unwrap();
+            d.i32("leader epoch").unwrap();
+            assert_eq!(
+                (answer, told),
+                (error.as_i16(), offset),
+                "{topic} at {timestamp}"
+            );
         }
     }
 

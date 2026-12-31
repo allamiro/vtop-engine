@@ -3265,8 +3265,9 @@ runs with the new replica set.
 
 **What it means.** The range has a new leader, and for 2 minutes it has not been
 able to prove its newest records. On a v2 range every read is refused. On a v1
-range reads work up to a point and are refused from there. This normally takes one
-round trip to the followers.
+range reads work up to a point and are refused from there. The Kafka gateway also
+refuses the latest offset meanwhile (from v0.13.1 on), so tools that show the lag
+report an error or a timeout. This normally takes one round trip to the followers.
 
 **What the node already did.** It refuses rather than show a record that could
 still be replaced. No record is lost.

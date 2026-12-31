@@ -59,7 +59,7 @@ pub mod topics;
 mod turnstile;
 pub mod wire;
 
-pub use bridge::{Appended, Bridge, Fetched, MemoryBridge, Sequenced};
+pub use bridge::{Appended, Bridge, Fetched, LogEnd, MemoryBridge, Sequenced};
 pub use dual::{
     load_receipts_jsonl, CutoverStore, DualBridge, DualRead, Receipt, ReceiptKind, ReceiptLog,
 };

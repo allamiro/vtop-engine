@@ -653,7 +653,10 @@ twice as well. Up to v0.12.16 the answer was `BROKER_NOT_AVAILABLE`: the Java pr
 gave the records back to the application as failed, and librdkafka sent them again.
 
 **A lookup by timestamp is not served.** `offsetsForTimes` of the Java consumer ends
-in a timeout, not in a refusal.
+in a timeout, not in a refusal. A VTOP engine that reads from the gateway with
+`auto_offset_reset: latest` starts a partition that had to wait at the end it was
+told, and says so in a WARN line (from v0.13.1 on; for v0.13.0 see the
+[known limitations](../reference/limitations.md#known-limitations)).
 
 `kafka.brokers` must name what clients dial: a client that cannot
 reach or resolve the host a member advertises cannot follow a failover to it.
