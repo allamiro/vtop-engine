@@ -2380,12 +2380,35 @@ Otherwise, if the follower is up, read the leader's log for a WARN line with
 this text:
 
 ```text
-refused a catch-up append from this leader's log (Fenced: ...); the session is retried
+refused a catch-up append from this leader's log (Fenced: ...); this is tried again
 ```
 
-A follower that logs this again and again under the same leader refuses the
-records it is missing, and it stays behind for good. Restarting it does not
-help, and neither does waiting.
+(up to v0.13.0 it ends with `the session is retried`.)
+
+The text in the brackets is the follower's answer:
+
+* `producer ... is fenced`: this does not pass. The follower refuses the records
+  it is missing and stays behind. Waiting does not help, and neither does a
+  restart. Rebuild it as described below.
+* `follower lease is inactive ...`: the follower cannot read the range's lease
+  from metadata. The leader sends the records again by itself, and the follower
+  takes them once it can read the lease. If the line keeps coming, look at the
+  follower's log and at its connection to the metadata nodes. Do not rebuild it.
+* `... fencing epoch does not match ...`: the follower has not read the newest
+  grant for 10 seconds or more. This can still pass the same way. If the line
+  keeps coming, check the same two things.
+* `this replica has not read from metadata yet which node holds the range's
+  lease ...`: passes with the follower's next read of the lease. If it does not,
+  check the same two things.
+* `... is superseded: metadata has granted this range's lease to ...`: another
+  node leads the range now, and this one has not noticed yet. Look at the new
+  leader.
+* `... only the lease holder writes to its replicas ...`: this does not pass, and
+  a rebuild does not help. The name in this node's replica certificate is
+  probably not its node id: see
+  [Only the lease holder writes to a replica](upgrades.md#only-the-lease-holder-writes-to-a-replica).
+* Any answer that is not `Fenced`: the follower has another problem, such as its
+  disk. Look at the follower's log.
 
 If `vtop_broker_follower_connected` goes back and forth between 0 and 1
 instead, compare `vtop_broker_local_committed_offset` on the two nodes. A
