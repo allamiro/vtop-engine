@@ -796,7 +796,7 @@ runs the live mode many times.
 
 `scripts/live-chaos/history/campaign.sh` runs the scenarios that hold a
 nemesis (04 and 09 kill, 05 fills a disk, 06 partitions, 07 skews a clock,
-14 and 38 kill, 23 kills and freezes) one after another with a fresh seed each,
+14 and 38 kill, 23 kills and drains) one after another with a fresh seed each,
 until `CAMPAIGN_HOURS` (default 24) is up. Each run is judged by its own
 assertions and, where it records histories, by both checkers; the campaign
 writes one line per run to `runs.jsonl` and a `summary.json`, keeps the work

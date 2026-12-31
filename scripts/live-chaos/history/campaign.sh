@@ -14,8 +14,7 @@
 #   14  three candidates, the leader killed, the role follows the lease
 #                                                    (kill; data and control histories)
 #   23  the #611 shape: a follower killed, the leader killed, a follower
-#       frozen and thawed                            (kill, pause; data and
-#                                                    control histories)
+#       draining, then active again                  (kill; data and control histories)
 #   38  a record left behind by one leader, resent to a later one after a
 #       leader in between, every node killed in turn (v1 range)
 #                                                    (kill; data and control histories)

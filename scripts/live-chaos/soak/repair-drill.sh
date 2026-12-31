@@ -290,8 +290,10 @@ set_other_state() { # <state> <expected generation>
 }
 set_other_state draining 0
 stop_node_now "${PIDS[LEADER]}"
-read -r NEW_HOLDER NEW_EPOCH <<< "$(await_lease_holder_changed "$META_LEADER" "$HOLDER" \
-  $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))"
+# Assigned first: a `fail` inside "$(...)" ends only the subshell.
+TAKEN="$(await_lease_holder_changed "$META_LEADER" "$HOLDER" \
+  $((LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS)))" || exit 1
+read -r NEW_HOLDER NEW_EPOCH <<< "$TAKEN"
 set_other_state active 1
 [[ "$NEW_HOLDER" == "$BROKEN_UUID" ]] || fail "$NEW_HOLDER took the range, not the repaired replica $BROKEN_UUID"
 await_metric_equals "$(metrics_of "$BROKEN")" vtop_broker_candidate_leading 1 \
