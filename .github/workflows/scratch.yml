@@ -1,0 +1,62 @@
+name: scratch continuity
+on: { push: { branches: [try/continuity] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: 0 }
+jobs:
+  tests:
+    name: tests (${{ matrix.os }})
+    strategy: { fail-fast: false, matrix: { os: [ubuntu-24.04, macos-15] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-adapters --features kafka --locked --all-targets -- -D warnings
+      - run: cargo test -p vtop-adapters --features kafka --locked
+  musl:
+    name: musl (${{ matrix.code }})
+    strategy: { fail-fast: false, matrix: { code: [new, old] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - if: matrix.code == 'old'
+        name: What born_of did, on Linux too
+        run: |
+          python3 - <<'P'
+          p='crates/vtop-adapters/src/continuity.rs'; s=open(p).read()
+          a="        statx_birth_time(rustix::fs::CWD, path, how)\n"
+          assert s.count(a)==1
+          s=s.replace(a,"        let _ = (path, how);\n        _md.created().ok().and_then(in_utc)\n").replace("born_at(path: &std::path::Path, md: &std::fs::Metadata) -> Option<DateTime<Utc>> {","born_at(path: &std::path::Path, md: &std::fs::Metadata) -> Option<DateTime<Utc>> {\n    let _md = md;")
+          open(p,'w').write(s)
+          P
+          git diff
+      - name: The spool tests, in Alpine
+        env: { CODE: "${{ matrix.code }}" }
+        run: |
+          set -o pipefail
+          rc=0
+          docker run --rm -e CARGO_INCREMENTAL -e LIBZ_SYS_STATIC=1 -v "$PWD:/src" -w /src \
+            rust:1-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 sh -euc '
+              apk add --no-cache -q build-base cmake perl linux-headers curl-dev
+              cargo test -p vtop-adapters --lib --locked -- syslog_spool_source::' 2>&1 | tee out.txt || rc=$?
+          t='a_new_spool_of_the_same_size_and_mtime_is_not_skipped'
+          if [ "$CODE" = old ]; then
+            grep -q "$t \.\.\. FAILED" out.txt && [ "$rc" -ne 0 ]
+          else
+            grep -q "$t \.\.\. ok" out.txt && [ "$rc" -eq 0 ]
+          fi
+  mutants:
+    name: mutants of the birth times
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
+        with: { tool: cargo-mutants }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo mutants --package vtop-adapters --file crates/vtop-adapters/src/continuity.rs --re 'born|statx|birth' --timeout 300 --no-shuffle --colors never
