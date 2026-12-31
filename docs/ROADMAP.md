@@ -2458,34 +2458,126 @@ A patch release on `release/v0.12.x`, cut from v0.12.16. It fixes faults that lo
 
 **Downgrade.** Only what the compatibility matrix records for the previous release. The upgrade itself has no one-way step. **A metadata snapshot over 256 MiB is one:** v0.12.16 refuses the file and does not start. Apart from that it reads everything this release leaves behind. The faults are then back, and a file or syslog spool with a batch that is not committed needs a look first ([Upgrades](operate/upgrades.md#upgrading-from-v01216-to-v01217)). Records that retention removed do not come back.
 
-## v0.12.0 and beyond
+## v0.13.0 — a cluster that checks before it leads, counts and deletes, and an engine that names what it could not archive
 
-**Licence.** v0.12.0 is AGPL-3.0-only, as v0.12.0-rc.2, v0.12.0-rc.3 and
-v0.12.0-rc.4 are: see the licence change in the v0.12.0-rc.2 notes above.
+The first minor release after v0.12.0, cut from `main`. It has every fix of v0.12.1 to v0.12.17, the two security fixes for metadata nodes in v0.12.17 included ([GHSA-9r67-p3m6-672c](https://github.com/allamiro/vtop-engine/security/advisories/GHSA-9r67-p3m6-672c), [GHSA-rh6v-737g-gv8v](https://github.com/allamiro/vtop-engine/security/advisories/GHSA-rh6v-737g-gv8v)). What follows is what no v0.12.x release has. Only v0.13.x receives security fixes from now on. VTOP is still a prototype: the bar for calling it more is #714.
 
-The theme is **the road to 1.0**. The 72-hour engine soak passed on
-v0.12.0-rc.3 (#726), all 21 criteria. Still to come: a full 24-hour campaign
-that is green with the fix for the metadata-leader elections that stalled in
-the first one (#991, in v0.12.0-rc.1). The A/B of group commit on a release, which decided
-whether it turns on by default for the data node's quorum write (#752), has
-passed, and it is on by default from v0.12.0-rc.4 (above). Beyond v0.12.0, the criteria
-in #714 that must be met before VTOP is called anything but a prototype: the
-7-day cluster-plane soak (#727; the first, on v0.12.0-rc.4, failed: a data node
-could not restart after a full disk, which v0.12.1 fixes, and the metadata
-nodes' memory kept growing, which is open), the format freeze (#743), an independent
-security review (#730), the runbooks completed by someone who did not write
-them (#735), sizing and benchmarks on dedicated hardware (#736, #737) and a
-pilot (#738). The head-to-head throughput run against Apache Kafka stays open
-(#596). Where each criterion stands is in the
+**What an operator must know first.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v012x-to-v0130), which begins with a list of what to check.
+
+- **An engine can refuse to start:** if `upload.bucket` has a dot, a double dash, `/` or `:` on an S3 backend. `vtopctl validate` of the new release says so before.
+- **Quorum writes can fail:** if a data node's replica certificate does not name that node.
+- **Records can be deleted that v0.12.x kept:** the same `retention.max_total_bytes` now counts the producer sidecars too. Raise it on every node before the first one is upgraded, if you need the history.
+- **Old Kafka data can be read again, or new data skipped once more:** under `auto_offset_reset: latest`, at the first start, for a partition without an offset. `earliest`, the default, is not affected.
+- **Files can stay that v0.12.x deleted:** `delete_after_commit` keeps a file that it cannot prove to be archived.
+- **A leader without a `lease` block that ever lost records from its disk** needs its followers rebuilt, and old directories compared first.
+- **What an earlier release skipped or deleted does not come back.**
+
+**Archive engine: data that was lost.** Each of these is fixed in part. What is left is in [Known limitations](reference/limitations.md#known-limitations).
+
+- **A file is read once more before `delete_after_commit` deletes it (PRs #1320, #1364).** It is kept, with a WARN, if it holds other bytes than were archived, if there is no digest to compare it with, or if the ledger has no row of a part of it.
+- **A file of an earlier run is deleted only after the store was asked for its objects (PR #1230)**, and not while a range of it is still to be archived (PRs #1286, #1395).
+- **A syslog spool that was deleted and made again is read from its start (PRs #1383, #1420)**, also with the inode number and the first bytes of the old one, where the filesystem tells when a file was made. So is a new file with the inode number of a deleted one (PR #1296).
+- **A file renamed to a name that no pattern matches is read to its end (PR #1201)** by the engine that was reading it, for up to 128 files.
+- **A failed range whose file cannot be opened is read again later, not given up (PR #1269).**
+- **A start that cannot read the object store gives up no `VERIFIED` batch (PRs #1376, #1377).**
+
+**Archive engine: Kafka source.**
+
+- **Under `auto_offset_reset: latest` a restart begins where the first start did (PRs #1228, #1368)**, and goes on at the oldest record that is left when retention has passed its position (PR #1233).
+- **A backlog in one topic is read many times faster, and its partitions have their turns (PR #1418, refs #1370).** This holds if one full batch for each partition fits into `batching.max_concurrent_batches` times `max_bytes`, if `max_records` ends the passes, and if no other topic gives records in the same passes. Otherwise partitions can still wait ([which ones](operate/troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog)). The batches of all partitions can be in memory at once.
+- **One partition that cannot be read does not stop the others, and the checksums of batches are checked (PR #1247).**
+- **The engine names** a partition that an open transaction holds up (PR #1255), a topic that the brokers no longer list (PR #1232), what it does not keep of a record (PR #1210), and the records that retention removed of a partition that nothing was read of (PR #1352).
+
+**Archive engine: starts, memory and what it says.**
+
+- **A restart archives what waits in files and spools at once (PR #1162).** So an engine that is restarted often no longer holds it back each time for `max_batch_age_seconds`.
+- **A start holds less in memory and is not stopped by a long ledger (PRs #1166, #1209, #1379).** Read passes, the list of files, the search before a delete and `vtopctl scrub` hold less too (PRs #1177, #1161, #1163, #1308, #1152). Memory still grows with the number of files.
+- **`vtopctl audit-coverage` tells files with one inode number apart (PR #1373).** A range that the rows cannot decide is `undecided` and fails the audit; `--allow-undecided` lets it pass.
+- **A lost range is named as soon as the engine finds its file replaced (PR #1383)**, a damaged value in the ledger with its row (PR #1371), a batch that ended in an error before it was verified with the reason (PRs #1256, #1264).
+- **`vtopctl status` and `list-batches` say why a batch failed**, with `--state`, `--source`, `--since` and `--limit` (PR #1251).
+- **A pattern that matches nothing and a file that ends without a newline are named (PRs #1216, #1229).**
+- **A multipart session file that cannot be used is kept, and holds nothing up (PR #1341).**
+- **[Put the sources together again](operate/restore.md)** from the bucket alone: a script, its steps and a test (PR #1219).
+
+**Cluster plane: who leads, and who counts.**
+
+- **A leader compares what a follower holds before it counts it for a majority (PR #1234).** Without a lease, an acknowledged record could be lost after the leader had lost its last records. Both nodes need v0.13.0.
+- **A data node locks its data directory (PR #1365)**, so that a second process does not write there.
+- **A data node leads only under an epoch that was not used before (PRs #1289, #1354).** It asks the replicas first. A leader that was killed and is back within its lease leads again sooner (PR #1374).
+- **A leader refuses by itself once its lease was not renewed in time (PR #1340).**
+- **A replica that reads the lease of a range takes writes from the lease holder only (PR #1025, refs #730)**, on a replica plane with TLS.
+- **A data node leaves a metadata voter that does not serve it (PRs #1111, #1141).** `lease.admin_peers` has to name the others.
+- **A disk that hangs, a stream that no longer answers and a task that ended do not keep a range from another node (PRs #1215, #1259, #1265, #1270, #1274, #1287).** On a node with both roles, the metadata voter answers while the range is opened (PR #1214).
+
+**Cluster plane: disks, retention, certificates and tools.**
+
+- **A crash in the middle of a segment roll no longer keeps a node down (PR #1081).**
+- **Retention counts the producer sidecars toward its bound (PR #1099).**
+- **A range is read once when it is opened, not twice (PR #1246).** [How long it takes](LIVE_CHAOS_VALIDATION.md#the-time-grows-with-the-retained-range).
+- **A renewed certificate is taken over without a restart (PRs #1273, #1283)** if the same CA signed it, on a metrics endpoint only [on a condition](deploy/cluster-plane.md#the-certificate-of-a-metrics-endpoint). Two alerts say before one ends (PR #1243).
+- **`vtopctl segment compare`** says which records one replica has and another lacks ([Compare two replicas](operate/compare-replicas.md), PR #1331). `vtopctl node repair` can hold a repair to what metadata records, with `--meta-config` and `--topic` (PR #1113).
+- **Feature level 10: who asked for a change of the metadata group's members is committed before the change (#706, PR #1014).**
+- **Feature level 11: old leader epochs without a recorded promotion share one record (PR #1105, refs #727).** Below it, every epoch leaves one in the metadata state for good.
+
+**Observability.**
+
+- **33 new alerts, 14 of them page** ([New alerts](operate/upgrades.md#new-alerts)). They cover an engine that is down or only fails, a replica's log that fails, journals that fill up, a replica set that is not the recorded one, and more (PRs #1110, #1146, #1168, #1204, #1221, #1250 and those above).
+- **A panic is one line in the format of the log, without its message (PRs #1345, #1349)**, and a connection that ends on one is counted (PR #1326). The released binaries keep the names of their functions (PR #1351).
+- **A secret in a message is cut out as a whole (PR #1313)**, and a command that did something keeps its audit record when its output cannot be written (PR #1315).
+- **One address holds at most 8 of the 16 connections of a metrics endpoint, and a metadata peer or admin connection without a request is closed after 60 seconds (PR #1317).**
+- **The PostgreSQL client offers the hybrid key exchange X25519MLKEM768 (PR #1068).** The server chooses.
+
+**Evidence.** Each pull request names its runs. CI runs the [upgrade and downgrade checks](reference/compatibility.md#upgrade) of this build against the published v0.12.17. The published figures of AWS rounds are from [v0.11.1](benchmarks/aws-v0.11.1.md), [v0.12.7](benchmarks/aws-v0.12.7.md) and [v0.12.16](benchmarks/aws-v0.12.16.md), and those of the group commit crash run from [v0.12.0-rc.3](benchmarks/kafka-crash-group-commit-v0.12.0-rc.3.md). None is from v0.13.0.
+
+**Not run:** this release on AWS. A 7-day cluster soak on it. The upgrade steps on a cluster that was in use, the rebuild of followers and the comparison of old directories in one go included. A disk that really fails: those tests simulate the storage. A comparison of a follower with a log of 100 GB: its time is calculated.
+
+**Upgrading from v0.12.x.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v012x-to-v0130). From v0.12.16 or earlier, read the notes of every release in between first: some have steps before the first start.
+
+- **Order.** Check the replica certificates, the retention bounds and the bucket names first. Then replace the binaries or the image of every engine, metadata voter and data node, in any order, one node at a time, and stop each with SIGTERM. Wait until each follower is connected again before the next. An older data node takes no lock: make sure that its process has ended. Raise the feature level last, if at all. Some of the protection holds only once every data node of a range runs v0.13.0.
+- **One-way changes.** Installing the binary takes none. Two raises are permanent, and only an operator takes them, with `vtopctl meta enable-features --level 10` or `--level 11` (11 includes 10). After either, a metadata node on v0.12.x or earlier refuses its directory at open and changes nothing, because the log holds a raise above the level it implements, which is 9. Level 11 also drops detail of old epochs: export it first with an up-to-date `vtopctl` ([steps](operate/upgrades.md#raise-the-feature-level-to-10-or-11)).
+- **Not one-way, but it does not come back:** segments that retention deletes under the new count.
+- **New on disk,** which v0.12.17 ignores: `data.lock`, `led-grant` and, after a crash in a roll, `range.roll-intent` in a data directory; the optional keys `born` and `resume` in a ledger row; and renamed `*.multipart.json` files in `engine.work_dir`.
+- **Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.12.0 (`scripts/config-keys-since.py`), and the cluster-plane role configs have the same keys.
+- **Deprecations.** No new one ([the list](reference/compatibility.md#deprecation)).
+- **Helm chart 0.7.25** (from 0.7.24; `appVersion` 0.13.0). No values key changed, and in the templates only comments. The alert rules have the 33 new alerts. The image's `latest` tag moves to 0.13.0.
+
+**Known open in v0.13.0.**
+
+- **#1370:** partitions of a busy Kafka topic can still wait in the cases above, and retention can remove their records meanwhile. The wait after a failed batch is unchanged.
+- **#727:** no release has passed the 7-day cluster soak. The one that ran, on v0.12.0-rc.4, failed; the fixes for what it found are in v0.12.1, v0.12.2 and, for the epochs that stay in the metadata state, feature level 11.
+- **A file written out of order** can still have a part that is not archived. The file is no longer deleted, but without `delete_after_commit` nothing says so.
+- **A spool that was written over in place** is not always told from the old one, nor is one that was made again on a filesystem that does not say when a file was made.
+- **Under `latest`,** a topic that the group has no offset and the ledger no batch of begins at the end of its log.
+- **Wrong records that an older leader's mark already covered** are not found by the comparison of a follower, except the last one.
+- **Two processes on one data directory** are still possible from two machines, on a file system without locks, on SMB, and beside a process of an earlier release.
+- **The latest offset can be too low right after a leader change.** The Kafka gateway answers with the mark the new leader starts from and no error. No record is lost, and a client that goes on polling gets them all, but a job that reads to the end and stops can stop early ([Known limitations](reference/limitations.md#known-limitations)).
+- **A follower that missed a batch stays behind until the next new record, or until its connection is opened again,** on a quiet range, and a producer that repeats an older, acknowledged batch can be refused meanwhile. No acknowledged record is lost ([Known limitations](reference/limitations.md#known-limitations)).
+- **Nothing removes a consumer group**, and over 512 MiB of metadata snapshot every metadata node stops.
+- **No alert covers short pauses of a range that keep coming back** because its lease is renewed late.
+- **The metrics `vtop_tls_handshakes_total` and `vtop_tls_pq_refused_total`** exist, and nothing counts on them yet.
+- **Toward 1.0:** #596, #597, #730, #735, #736, #737, #738, #741, #743, #746 and #747 are open. The [release gate](reference/release-gate.md) says where each criterion stands.
+
+**Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release: the state ledger, its prune digests, the audit trail, and a metadata directory whose feature level was not raised. Look for `range.roll-intent` first ([before you go back](operate/upgrades.md#before-you-go-back-to-v01217)). The faults are then back.
+
+## After v0.13.0
+
+The theme stays **the road to 1.0**: the criteria in #714 that must be met before
+VTOP is called anything but a prototype. Still to come are a 7-day cluster-plane
+soak that passes (#727), a full 24-hour history-checker campaign that is green,
+the format freeze (#743), an independent security review (#730), the runbooks
+completed by someone who did not write them (#735), sizing and benchmarks on
+dedicated hardware (#736, #737) and a pilot (#738). The head-to-head throughput
+run against Apache Kafka stays open (#596). Where each criterion stands is in the
 [release gate](reference/release-gate.md).
 
-## Planned for v0.13
+## Planned, not in v0.13.0
 
 Whole-file archives, from the limits the
 [verified migration](operate/verified-migration.md#limits) and
 [science archive](operate/science-archive.md#limits) guides list. None of
-these is built; each is read-only or only delays or refuses a read, except
-the first, which changes the read path and needs a crash-sweep test.
+these is built, and none has a release yet. Each is read-only or only delays
+or refuses a read, except the first, which changes the read path and needs a
+crash-sweep test.
 
 - **Streaming whole files.** Hash and upload a whole file from its
   descriptor in parts instead of reading it into memory, lifting the
@@ -2527,387 +2619,10 @@ Work that the v0.12 guides for edge sites name as missing
   that `partitioning.time_source: event` files late data after an outage
   under when it was measured. A replay must rebuild the same object key, as
   the Kafka path already does.
-- **A read pass bounded by bytes.** Done in v0.12.6 (#1046): a pass stops at a
-  number of files and a byte budget, and later passes read the rest.
 - **A byte budget for metered links, with upload windows.** A budget of
   bytes per period and the times of day uploads may run, gating uploads and
   never commits, with read-back downloads counted in the budget and in a
   metric.
-
-On `main` for v0.13.0 (merged after v0.12.0 was tagged):
-
-- **Who asked for a membership change is in the replicated log, from
-  feature level 10 (#706).** At level 10 the leader commits an attributed
-  membership intent (who asked, from where, the leader that checked the
-  certificate, the client's request id, and the add-learner node or the new
-  voters) before it starts an add-learner or a change of voters, and starts
-  the change only once the intent is committed. Every replica's applied
-  `cluster.membership` record of the intent names the actor
-  (`requested_by`, `requested_from`, `vouched_by`), the cluster's audit tail
-  keeps it, and `vtopctl meta audit-tail` exports it. The endpoint's record
-  of the change names the intent's log index (`intent_log_index`). A
-  bootstrap records none: it runs before any level exists. Below level 10
-  nothing changes. It is a new subject of the attributed entry (kind 40),
-  so it needs its own level: a v0.11.x or v0.12.x voter reads it as a
-  newer format.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **Order.** Upgrade every metadata voter, data node and engine, then raise
-    the level with `vtopctl meta enable-features --level 10`. Nothing is
-    written differently until the raise. The raise waits for every metadata
-    member and every counted data node to show it implements level 10, and
-    names the ones holding it back.
-  - **One-way.** The raise is permanent. After it, a metadata node on
-    v0.12.x or earlier refuses the directory at open ("... downgrade is not
-    supported") and changes nothing; before it, rolling back to v0.12.x
-    works as for v0.12.0. There is no way back afterwards: putting back an
-    older copy of the metadata tier's directories can lose acknowledged
-    records ([The metadata tier](operate/backup-and-recovery.md#the-metadata-tier)).
-  - **What an older `vtopctl` does.** `vtopctl meta audit-tail` from v0.12.x
-    names an intent entry on stderr as a newer release's and leaves it out;
-    upgrade `vtopctl` to export it.
-  - **A bound on members.** `vtopctl meta add-learner` refuses a new member
-    once the metadata group has 512 voters and learners, at every level. The
-    membership entry holds 1,024, and one past it stopped the leader's Raft
-    engine instead of being refused.
-  - **A membership change needs a majority to start.** The leader confirms
-    with a majority that it is current before an `add-learner` or a
-    `change-membership`, at every level, and refuses the change if it cannot
-    within 5 seconds.
-    Before, it appended the change and waited.
-  - No config key, schema marker or wire frame changes.
-
-- **A data node leaves a metadata voter that does not serve it (#727).** A
-  metadata client kept asking the voter that answered it last, and only a
-  refused connection or a redirect made it move. A metadata leader that hung,
-  whose Raft core had stopped or that had lost its quorum could so keep the
-  lease agents of healthy nodes from renewing, although the other voters had
-  elected a new leader. v0.12.3 made a voter whose core stops end its process;
-  now the client also goes on by itself: at once after an error, and after a
-  fifth of `renew_interval_ms`, at most one second, without an answer, while
-  it still takes a late one. It needs `lease.admin_peers` to name the other
-  voters. When no voter has served a node for a whole lease duration, it pauses
-  up to 3 seconds between requests. `vtopctl` gives up on a voter after 10
-  seconds instead of never, except for bootstrap and membership changes, and
-  says so when a change may or may not have been applied. With `peers`
-  configured, `vtopctl meta status` can be answered by another voter than
-  `endpoint`: compare `node_id` when you check one in particular
-  ([Cluster plane](deploy/cluster-plane.md)). New metric:
-  `vtop_meta_client_voter_changes_total{reason}`. No config key, stored format
-  or wire frame changes.
-
-- **A range nobody can lead stops growing the metadata state, from feature
-  level 11 (#727).** Every new leader epoch leaves a transition record in every
-  metadata node's memory and in every snapshot, and none was ever removed: a
-  range that was refused a leader for 6.5 days left 87,021. From level 11 a
-  range keeps the record of each of its newest 1,024 epochs and of **every**
-  epoch a promotion was established under. Each run of older epochs between
-  those becomes one record. A candidate reads the chain in every promotion
-  round, so that read gets as short.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **Order.** Upgrade every metadata voter, data node, engine and `vtopctl`,
-    then raise the level with `vtopctl meta enable-features --level 11`. Level
-    11 includes level 10. Nothing changes before the raise. It waits for every
-    metadata member and every counted data node to show it implements level 11.
-  - **What level 11 gives up.** For an old epoch with no recorded promotion,
-    which node held it, when it was granted and why it was refused are
-    dropped. The audit log does not have them either. (An epoch led on v0.5.0
-    whose promotion that release failed to report is one of these.) A folded
-    record keeps the first and the last epoch of its run, so the number of
-    epochs is exact (`folded=` in `vtopctl meta transitions`), who held the
-    range before the first, when the first was granted, and the last epoch's
-    holder and outcome.
-  - **It goes on after the raise.** Each new epoch folds the one that is then
-    1,024 behind, so one export before the raise is not enough to keep the
-    detail. Export `vtopctl --json meta transitions` for each range before the
-    raise and regularly after it, before 1,024 more epochs pass. A range refused
-    at the rate of that soak took 1,024 in under two hours. Or stay at level 10,
-    where nothing is folded and the state keeps growing.
-  - **A report about an epoch 1,024 or more behind the current one is
-    refused**, on every voter alike. Such an epoch was deposed long before, and
-    a holder that gets this answer serves nothing.
-  - **One-way.** The raise is permanent. After it, a metadata node on v0.12.x
-    or earlier refuses the directory at open ("... downgrade is not supported")
-    and changes nothing.
-  - **What an older `vtopctl` does.** `vtopctl meta transitions` from v0.12.x
-    or earlier reports each folded record as a broken link and exits non-zero,
-    and with `--replicas` reports the epochs in it as never granted.
-  - **To get the memory back**, restart the metadata voters one at a time after
-    the raise. It shrinks the state and every snapshot after it at once, but a
-    running process may hold on to the memory it had.
-  - No config key, schema marker, record encoding or wire frame changes.
-
-- **A data node that stopped while it rolled a segment starts again (#727).**
-  A node that was killed, or lost power, after it sealed the newest segment and
-  before the next one existed refused to start, with "its tail was sealed
-  without a successor", because deleted segment files leave the same
-  directory. A roll now writes a small file, `range.roll-intent`, into the
-  range's data directory before it seals the segment and removes it when the
-  next one exists. The next start finds the file and finishes the roll. Without
-  it, or with one that is damaged or from another roll, the node still refuses,
-  and says which.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **Order.** None. An older release starts beside the file and ignores it.
-  - **Before going back to v0.12.x or earlier**, stop the data node and look
-    for `range.roll-intent` in its data directory. If it is there, a roll was
-    interrupted: start v0.13.0 once more, which finishes the roll and removes
-    the file, and stop it again. If you cannot do that, delete the file. An
-    older release never removes it, and after records were written there it is
-    wrong: if the newest segment's files are lost later, v0.13.0 would take
-    that for an interrupted roll and start without those records.
-  - **Never delete a `.active` file to make a node start.** One that is longer
-    than its header holds records.
-
-- **Retention counts the producer sidecars too (#727).** Every segment after a
-  range's first keeps a copy of the producer state beside its records, about
-  3 MiB for one busy producer. `retention.max_total_bytes` counted the records
-  only, so a range of small segments took well over its bound on disk. It now
-  counts both. Records are never taken below half the bound for this; a range
-  that needs more stays over it and reports
-  `vtop_broker_retention_blocked{reason="producer_state"}`. A new gauge,
-  `vtop_broker_retention_producer_state_bytes`, shows their size.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **A range keeps fewer records under the same bound.** The first retention
-    pass after the upgrade can delete sealed segments that v0.12.x kept. How
-    much depends on the segment size and the number of producers. One busy
-    producer, 4 MiB segments and a 64 MiB bound: about 34 MiB of records
-    instead of 62. One busy producer and the default segment size of 8 GiB:
-    0.04% less. With 1,000 busy producers a sidecar is 2.9 GiB, so even 8 GiB
-    segments keep about a quarter less, and from about 2,700 producers on it is
-    the most that sidecars can take, half the bound.
-  - **Records that a consumer has not read can go.** Only records below the
-    committed floor are deleted, but that floor is about replication: how far
-    a consumer has read is not part of it. In the first example a consumer
-    50 MiB behind is served by v0.12.x, and gets `OffsetOutOfRange` after the
-    upgrade.
-  - **Before the first node is upgraded**, check how far consumers are behind.
-    To keep the history v0.12.x kept, raise `retention.max_total_bytes` on
-    **every** node by the size of the `.producers` files in the range's data
-    directory. Do it before the new version first runs there, because its first
-    append can already delete. Until then v0.12.x keeps more with the raised
-    bound, so check that the disk has room.
-  - **During a rolling upgrade the replicas keep different amounts.** One that
-    is upgraded without a raised bound starts later in the log than the others,
-    so a consumer can get `OffsetOutOfRange` when the leadership moves to it.
-  - **Going back to v0.12.x does not bring deleted segments back.**
-
-- **A replica takes replicated writes from the lease holder only (#1025,
-  refs #730).** A write on the replica plane was bound to the replica set and
-  to the granted fencing epoch. Every member can read the epoch from metadata,
-  so a member without the lease could write to another replica. A replica that
-  reads the range's lease (every candidate, and a follower with a `lease`
-  block) now also records which node metadata names as the holder, and
-  refuses an append, a high-water mark or a fence from any other node. That
-  includes the epochs it held itself, and an epoch whose holder it has not
-  read yet, which its next poll settles. It
-  answers `Fenced`, writes nothing for that node, logs a warning, and counts
-  it on `vtop_broker_replica_writes_refused_total{reason="not_lease_holder"}`.
-  This closes R8 in the [security model](SECURITY_MODEL.md). It does not cover
-  a follower with no `lease` block, which has no lease to read, or a plaintext
-  replica plane, where a node's identity is what its frame says. A data node
-  also warns at start when its replica certificate does not name it.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **Check the replica certificates first.** On every data node whose
-    `replica_transport` is `tls`, the CN of `replica_tls.cert` must be that
-    node's own `node_uuid`. Compare them before the upgrade:
-    `openssl x509 -noout -subject -in <replica_tls.cert>`. Reissue the
-    certificate where they differ. Two setups worked with a wrong one, and
-    stop being acknowledged by each replica as it is upgraded:
-    - a `role: leader` whose certificate names any other UUID, with followers
-      that have a `lease` block;
-    - a candidate whose certificate names another member of `peers`, for
-      example one certificate copied to two nodes, once it leads.
-  - **A lease granted by hand** must name the node that leads, for the same
-    reason.
-  - **What it looks like if one was missed.** Quorum writes fail. The leader
-    logs that the session fence was refused, or that a replica "refused an
-    append", with the reason ("only the lease holder writes to its
-    replicas"); the follower logs the certificate's name and the holder's,
-    and its counter rises. No record is lost: the refused ones were never
-    acknowledged. Reissue the certificate and restart the leader.
-  - **Order.** Any. The refusal uses an error code every release knows, and
-    an older replica judges a write by its epoch, as before.
-  - **Alert.** The counter stays at 0 in a healthy cluster. No rule ships for
-    it.
-- **A restart archives what it finds in files and spools at once (refs #736).**
-  A batch is sealed when it is `batching.max_batch_age_seconds` old, and that
-  age counted from the first read after the start. So every restart held what
-  was waiting for the whole age, 60 s by default, unless it filled a batch, and
-  an engine that was killed more often than that could archive nothing: with
-  v0.12.7 and a kill every 8 s, none of ten starts in a row wrote an object.
-  `vtopctl run` now seals what was waiting in a file or a spool the first time
-  it has read that file to its end. What is written afterwards waits for the
-  thresholds as before, and so do `whole_file` sources. No record was lost by
-  the old behaviour: it was archived late. Kafka sources are unchanged.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **More, smaller objects at a start.** Each start writes at most one object
-    more, with its manifest, for each file that had new data. In a steady run
-    nothing changes.
-  - **The worst case is an engine that keeps being killed over many live
-    files.** 1,000 files that are all being written, with a kill every 8 s,
-    come to up to 450,000 objects an hour, each with a manifest: roughly
-    900,000 PUTs an hour, where before only full batches were. If a supervisor
-    can restart the engine in a loop, set a delay between two starts
-    (`RestartSec=` with systemd) and alert on restarts.
-  - **Restarts while the store is down write ledger rows, and rows stay.**
-    The first start cuts an early batch for each file with new data, and its
-    upload fails. Every later start tries that batch again, with one new row
-    for it, and one more for each retry before the engine ends. Before, an
-    engine that was killed before the age wrote no rows, unless a batch had
-    been cut already. Measured with 14 files, one of them being written, and
-    ten kills 8 s apart: 182 to 185 rows, against 15 with v0.12.7. With one
-    batch already cut for each file by an orderly stop, v0.12.7 does the same:
-    192 to 197 rows, against 212 to 219 now. A file's next early batch waits
-    until its earlier batches have committed, so the batches themselves do not
-    add up at each start. Batches cut by a threshold or by an orderly stop
-    still can, as before.
-  - **When the store is back,** what waited is archived without the age. In
-    the same measurement the store came back 8 to 10 s after the last start,
-    and everything that had waited was committed within 17 s of that start,
-    against 60 s with v0.12.7. After an orderly stop with the store down there
-    is less to gain: v0.12.7 also tries the batches that the stop had cut
-    again at once, and only what was written since that stop waited for the
-    age, 63 to 65 s after the last start. Lines written just after the early
-    batch was cut wait for the age from then, as in a steady run. v0.12.7
-    committed those 8 to 19 s sooner, because they joined a batch that had
-    been open since the start.
-  - **`whole_file` sources wait as before,** so that a file still being
-    written at the start stays one object.
-  - **Nothing to configure.** There is no setting for it, and
-    `max_batch_age_seconds` keeps its meaning for everything read later.
-  - **What it looks like.** The log says `batch_seal_caught_up` with the
-    source, at INFO, where a threshold says `batch_seal_threshold`.
-- **A start holds no ledger row for each archived file (refs #736).** It read
-  the newest committed row of every file ever archived into memory before it
-  read the first source. It now takes them a path at a time: `vtopctl replay`
-  over 80,000 archived files peaks at 126 MB instead of 360, and at 126 MB
-  instead of 2.8 GB where ten files had been archived under each path. What is
-  resumed, and what is read again from byte 0, is as before. Memory still
-  grows with the number of files.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **A start that finds a new file takes longer.** It reads the ledger twice:
-    15.5 s instead of 8.7 with 800,000 batches of 80,000 files on SQLite, 2.7
-    instead of 2.0 with 80,000 batches. A log directory that rotates to new
-    names has a new file at almost every start. The seconds grow with the
-    batches in the ledger.
-  - **Nothing to configure.** With more than 64 new files, or one that changes
-    during the start, every row is held as before. The engine says so at INFO
-    (`recognition_reads_every_row`).
-- **A metadata node that is told to stop answers the admin requests it has
-  begun first.** So the endpoint's audit record of them is written.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **A stop can take up to 5 seconds longer.** The chart gives a pod 60
-    seconds.
-- **A bucket name is no longer rewritten without a word.** The engine writes
-  only to names of lower case letters, digits and single dashes, and archived
-  `logs.example.com` to `logs-example-com`.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **An engine whose `upload.bucket` has a dot, a double dash, `/` or `:` does
-    not start** on an S3 backend, and no command accepts that configuration. The error names the bucket it has written to
-    so far: put that name into `upload.bucket` and nothing else changes.
-    `vtopctl validate` with the new release tells you before the upgrade.
-  - **Upper case and `_`** still work, with a warning.
-- **A panic is one line in the format of the log.**
-
-  **Upgrading to v0.13.0 (this change).** What looks for `panicked at` in the
-  logs has to look for `a thread panicked`, or for the target `vtop::panic`. The
-  panic's message is there only with `VTOP_PANIC_MESSAGE=1`. With
-  `RUST_BACKTRACE=1` the backtrace is one more line, no longer many. The released
-  binaries keep the names of their functions, so it names them, without file and
-  line. For that `vtopctl` is 7.8 MB larger and `vtop-node` 3.7 MB, measured in
-  a native x86_64 build on Ubuntu 24.04. The archives and the container image were
-  not measured.
-- **Two bounds on the connections one client holds.** On the metadata peer and
-  admin listeners, and on the observability endpoint (`/metrics`, `/healthz`,
-  `/readyz`) of a node and the engine.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **60 seconds without a request close a peer or admin connection.**
-    `vtopctl` and the nodes use a connection for one request. Another client
-    of the admin endpoint has to connect again.
-  - **The observability endpoint serves at most 8 connections from one
-    address**, of 16. Everything behind one proxy, NAT or port mapping shares 8
-    connections, and no key changes that.
-- **Which records one replica has and another lacks (#727).** After a fault, two replicas of a
-  range can hold different records at the same offsets, while their offsets and epoch histories
-  agree. `vtopctl segment compare <directory> <directory>` reads both logs record by record,
-  changes nothing, lists the records that only one side has, and ends with what may be done now.
-  It works on directories that any release wrote. It does not bring two logs together.
-  [Compare two replicas](operate/compare-replicas.md).
-
-  **Upgrading to v0.13.0 (this change).** Nothing to do. If you kept the old directory of a
-  rebuilt replica, you can now
-  [find out whether it is still needed](operate/upgrades.md#old-directories-that-you-kept-of-a-rebuilt-replica).
-- **One Kafka broker that hangs no longer leaves the engine without an answer to who leads
-  the partitions.** It asks another broker of `bootstrap_servers` over a new connection, in
-  the same pass, and starts the partitions of the brokers that answer. List more than one
-  broker there. A WARN line says that a broker is up and does not answer. Under
-  `auto_offset_reset: latest` a first start whose answers take a second or longer now reads
-  what was written since it asked.
-
-  **Upgrading to v0.13.0 (this change).** Nothing to do.
-- **A damaged value in the ledger is named, with its row.** The engine and `vtopctl`
-  ended with a panic that did not say which row it was. A committed Kafka row without its
-  topic, partition, consumer group or end was passed over without a word, and so was a file
-  or spool row without its path or end.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **Nothing changes for a ledger that only releases wrote**, back to v0.1.0.
-  - **A start is refused** if a row of a configured source type has a position that no
-    release writes. The message names the table, the column and the row, and
-    [the runbook](operate/runbooks.md#vtopledgerrowunreadable) says how to put it right.
-  - **A new alert,** `VtopLedgerRowUnreadable`, for a row that a running engine meets.
-
-- **A multipart session file that cannot be used is kept, and holds nothing up
-  (#743).** The file in `engine.work_dir` is the only record of an incomplete
-  upload's id. Any failure to read it, a process out of file descriptors
-  included, started a new upload in its place: the parts already sent were sent
-  again, and the old ones stayed at the store until a bucket lifecycle rule
-  removed them. Now a read error that passes by itself fails the batch, and the
-  replay resumes the upload. Any other file that this release cannot use is
-  renamed and kept for the abandoned-session sweep, and the object goes on with
-  a new upload. That includes a session that names another upload, or a newer
-  release's: with a role that may not abort uploads, its batch failed on every
-  replay and held its file or Kafka partition. No archived data was affected.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **Files named `<id>.<why>.multipart.json` can stay in the work directory.**
-    Each is the only record of an upload that nothing goes on with. Every sweep
-    looks at them, aborts the uploads it can and deletes their files. With a
-    role that may never abort uploads, or a file that cannot be read, the file
-    stays. It is small and holds nothing up, but only the bucket's lifecycle
-    rule then removes the upload's parts, so keep that rule
-    ([PRODUCTION_HA.md](PRODUCTION_HA.md) §7.6).
-  - Nothing to configure.
-
----
-
-- **A leader stops by itself when its lease was not renewed in time (#727).** Only
-  the lease agent looked at the clock, and only between two requests to metadata.
-  While it stood still, or waited for metadata, the leader went on serving after
-  another node could have the range. The leader now looks at the clock itself, for
-  every request, and refuses from 13 s after the last lease request that was granted,
-  with the default lease of 15 s. If the renewal still comes through, it goes on at
-  the same epoch ([Cluster
-  plane](deploy/cluster-plane.md#when-a-lease-is-not-renewed-in-time)). New metric:
-  `vtop_broker_requests_refused_past_lease_deadline_total{topic,range}`.
-
-  **Upgrading to v0.13.0 (this change).**
-  - **Order.** None, and versions can be mixed. A data node of an earlier release
-    has no such limit, so it holds for a range once all of its data nodes are new.
-  - **A range can pause for a few seconds where it did not before**: when one
-    renewal is lost and the next one takes more than about a second. Kafka clients
-    try again by themselves. A native client has to treat `Fenced` with
-    `retryable` set as an error to repeat.
-  - No config key, stored format or wire frame changes.
 
 ## Versioning
 

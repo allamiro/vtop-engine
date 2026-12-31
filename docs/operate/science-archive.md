@@ -111,7 +111,7 @@ Read [Size and memory](verified-migration.md#size-and-memory) before raising
 `batching.max_bytes`: it is the largest file the profile can archive
 (100 MiB by default), each file is held in memory whole, and a larger one is
 refused on every pass. Instrument files of many GB do not fit this profile
-today; streaming whole files is planned for v0.13.
+today; streaming whole files is planned, not in v0.13.0.
 
 ### Object Lock and legal hold
 
@@ -357,7 +357,7 @@ Adapt this to what you actually deploy, and keep the claims to what you run:
 
 | Limit | What to do |
 |---|---|
-| Files larger than `batching.max_bytes` (100 MiB by default) are refused; each file is held in memory whole. | Size as in [Size and memory](verified-migration.md#size-and-memory). Streaming whole files is planned for v0.13. |
+| Files larger than `batching.max_bytes` (100 MiB by default) are refused; each file is held in memory whole. | Size as in [Size and memory](verified-migration.md#size-and-memory). Streaming whole files is planned, not in v0.13.0. |
 | No "file is finished" check. | Write, then rename into the watched directory. A settled-file gate is planned. |
 | No check against an instrument-supplied checksum. | Compare yourself; an expected-checksum check is planned. |
 | No BagIt or RO-Crate export. | Build them from the manifests; `vtopctl export` and `bag-verify` are planned. Files come back under their original paths with [a script](restore.md). |
