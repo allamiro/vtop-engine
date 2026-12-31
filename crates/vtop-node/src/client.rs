@@ -369,35 +369,55 @@ fn refusal_is_definite(code: ErrorCode) -> bool {
     )
 }
 
-/// What the next answer's `committed_next_offset` is counted from, after one to
-/// a batch of `count` records, or what is wrong with this one. `expected` is
-/// what the answer before gave.
-///
-/// A batch that is only a resend is answered with where the range is committed
-/// now, and moves that only if it had no quorum before. So it has to lie below
-/// that, and what comes next is counted anew.
-fn next_expected(
-    expected: Option<u64>,
-    count: u64,
-    response: &ProduceResponse,
-) -> Result<Option<u64>, String> {
-    let committed = response.committed_next_offset;
-    let outcomes = &response.outcomes;
-    if !outcomes.is_empty() && outcomes.iter().all(|outcome| outcome.duplicate) {
-        return match outcomes.iter().find(|outcome| outcome.offset >= committed) {
-            Some(above) => Err(format!(
-                "committed_next_offset {committed} after a resend of {count} records, one of \
-                 them at offset {}",
+/// What the answers to one producer said so far, to check the next one against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Committed {
+    /// The highest `committed_next_offset`.
+    highest: u64,
+    /// Whether the next batch of new records moves it by exactly its size: not
+    /// before the first answer, nor after a resend.
+    counted: bool,
+}
+
+impl Committed {
+    /// After one more answer, to a batch of `count` records, or what is wrong
+    /// with that answer.
+    ///
+    /// What was acknowledged stays so, and every record of an answer is: no
+    /// answer gives a lower offset than one before it, nor one at or below a
+    /// record it places.
+    ///
+    /// A batch that is only a resend is answered with where the range is
+    /// committed now, and moves that only if it had no quorum before. So what
+    /// comes next is counted anew.
+    fn after(self, count: u64, response: &ProduceResponse) -> Result<Self, String> {
+        let committed = response.committed_next_offset;
+        let outcomes = &response.outcomes;
+        if committed < self.highest {
+            return Err(format!(
+                "committed_next_offset {committed} after an answer with {}",
+                self.highest
+            ));
+        }
+        if let Some(above) = outcomes.iter().find(|outcome| outcome.offset >= committed) {
+            return Err(format!(
+                "committed_next_offset {committed} after acking {count} records, one of them at \
+                 offset {}",
                 above.offset
-            )),
-            None => Ok(None),
-        };
-    }
-    match expected.map(|next| next + count) {
-        Some(expected) if committed != expected => Err(format!(
-            "committed_next_offset {committed} after acking {count} records; expected {expected}"
-        )),
-        _ => Ok(Some(committed)),
+            ));
+        }
+        let resend = !outcomes.is_empty() && outcomes.iter().all(|outcome| outcome.duplicate);
+        let expected = self.highest + count;
+        if self.counted && !resend && committed != expected {
+            return Err(format!(
+                "committed_next_offset {committed} after acking {count} records; expected \
+                 {expected}"
+            ));
+        }
+        Ok(Self {
+            highest: committed,
+            counted: !resend,
+        })
     }
 }
 
@@ -422,8 +442,8 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
     // correct broker. Anchoring on the first observed offset keeps the invariant
     // that matters (each ack advances the range by exactly the records acked)
     // without assuming the range started empty or that this producer owns it.
-    // A resend is not counted ([`next_expected`]).
-    let mut expected_next_offset: Option<u64> = None;
+    // A resend is not counted ([`Committed::after`]).
+    let mut committed_so_far = Committed::default();
     persist_acked(args.acked_file.as_ref(), args.first_sequence)?;
     let mut history = match args.history.as_ref() {
         Some(path) => Some(History::open(
@@ -519,7 +539,7 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
             match reply.message {
                 Message::ProduceResponse(response) => {
                     let offsets: Vec<u64> = response.outcomes.iter().map(|o| o.offset).collect();
-                    match next_expected(expected_next_offset, count, &response) {
+                    match committed_so_far.after(count, &response) {
                         Ok(next) => Ok((response.committed_next_offset, offsets, next)),
                         Err(message) => Err(ProduceBatchError::AckedOutOfPlace {
                             committed_next_offset: response.committed_next_offset,
@@ -536,7 +556,7 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
                 ))),
             }
         };
-        let outcome: Result<(u64, Vec<u64>, Option<u64>), ProduceBatchError> =
+        let outcome: Result<(u64, Vec<u64>, Committed), ProduceBatchError> =
             if args.request_timeout_ms == 0 {
                 exchange.await
             } else {
@@ -618,7 +638,7 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
                 // ack log is the benchmark's acknowledgement time, and local
                 // checkpoint I/O is not the cluster's latency (#613 review).
                 let acked_at = u128::from(unix_micros()?);
-                expected_next_offset = next;
+                committed_so_far = next;
                 acked += count;
                 persist_acked(args.acked_file.as_ref(), args.first_sequence + acked)?;
                 if let Some(file) = ack_log.as_mut() {
@@ -1173,22 +1193,39 @@ mod resend_tests {
     /// that moves the mark.
     #[test]
     fn a_producer_that_starts_over_does_not_expect_a_resend_to_move_the_mark() {
-        let mut expected = None;
+        let mut so_far = Committed::default();
         for first in (0..180).step_by(20) {
-            expected = next_expected(expected, 20, &answer(first..first + 20, true, 180)).unwrap();
+            so_far = so_far
+                .after(20, &answer(first..first + 20, true, 180))
+                .unwrap();
         }
-        expected = next_expected(expected, 20, &answer(180..200, true, 200)).unwrap();
+        so_far = so_far.after(20, &answer(180..200, true, 200)).unwrap();
         // New records are counted, from the first of them on.
-        expected = next_expected(expected, 20, &answer(200..220, false, 220)).unwrap();
-        assert_eq!(expected, Some(220));
-        assert!(next_expected(expected, 20, &answer(220..240, false, 241)).is_err());
+        so_far = so_far.after(20, &answer(200..220, false, 220)).unwrap();
+        assert_eq!(so_far.highest, 220);
+        assert!(so_far.after(20, &answer(220..240, false, 241)).is_err());
+        assert!(so_far.after(20, &answer(220..240, false, 240)).is_ok());
     }
 
     #[test]
-    fn a_resend_answered_with_a_mark_below_it_is_an_error() {
-        assert!(next_expected(None, 20, &answer(180..200, true, 180)).is_err());
-        assert!(next_expected(None, 20, &answer(170..190, true, 189)).is_err());
-        let whole = next_expected(None, 20, &answer(170..190, true, 190));
-        assert_eq!(whole, Ok(None));
+    fn an_answer_with_a_mark_below_one_of_its_records_is_an_error() {
+        let first = Committed::default();
+        for duplicate in [true, false] {
+            let answered = |offsets, mark| first.after(20, &answer(offsets, duplicate, mark));
+            assert!(answered(180..200, 180).is_err(), "{duplicate}");
+            assert!(answered(170..190, 189).is_err(), "{duplicate}");
+            assert_eq!(answered(170..190, 190).unwrap().highest, 190);
+        }
+    }
+
+    #[test]
+    fn an_answer_with_a_lower_mark_than_one_before_it_is_an_error() {
+        let ten = Committed::default().after(1, &answer(9..10, false, 10));
+        let ten = ten.unwrap();
+        assert!(ten.after(2, &answer(6..8, true, 8)).is_err());
+        // A resend in between does not make it forget.
+        let resent = ten.after(2, &answer(6..8, true, 10)).unwrap();
+        assert!(resent.after(2, &answer(6..8, true, 8)).is_err());
+        assert!(resent.after(1, &answer(8..9, false, 9)).is_err());
     }
 }

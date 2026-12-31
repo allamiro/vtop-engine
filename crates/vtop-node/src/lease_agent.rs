@@ -13092,6 +13092,7 @@ mod tests {
     }
 
     mod leader_waits;
+    mod round_epoch;
 
     /// An operator's grant is held against the replicas' answers once, and not
     /// before a majority of them has answered.
