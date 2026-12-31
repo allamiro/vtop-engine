@@ -17,7 +17,7 @@ jobs:
   repeat:
     name: ${{ matrix.code }} ${{ matrix.load }} ${{ matrix.part }}
     needs: build
-    strategy: { fail-fast: false, matrix: { code: [new], load: [idle, busy], part: [1, 2, 3, 4] } }
+    strategy: { fail-fast: false, matrix: { code: [new], load: [busy], part: [1, 2, 3, 4, 5, 6, 7, 8] } }
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env: { CHAOS_PROFILE: debug, CODE: "${{ matrix.code }}", LOAD: "${{ matrix.load }}", PART: "${{ matrix.part }}" }
@@ -35,7 +35,7 @@ jobs:
             (while :; do dd if=/dev/zero of=/tmp/w bs=1M count=200 conv=fsync 2>/dev/null; done) &
           fi
           bad=0; mkdir -p runs
-          for n in $(seq 14); do
+          for n in $(seq 8); do
             # rival 0 in one run of four, as the seed picks it
             r=$(( n % 4 < 2 ? 1 : (n % 8 < 4 ? 0 : 1) )); w="$PWD/runs/$n"; mkdir "$w"; rc=0
             CHAOS_38_STORED=$(( n % 2 )) CHAOS_38_RIVAL=$r CHAOS_WORKDIR="$w" bash "$s" > "$w.out" 2>&1 || rc=$?

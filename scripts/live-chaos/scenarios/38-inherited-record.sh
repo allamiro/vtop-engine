@@ -74,8 +74,19 @@ log "seed=$SEED rival=$RIVAL stored=$STORED shared=$SHARED"
 
 metrics_of() { data_metrics_addr $(($1 + 10)); }
 # The range's epoch now. A leader on a loaded host can lose its lease and take
-# it again, so no epoch read earlier is reused for a request.
-epoch_now() { lease_field 1,2,3 "d['lease']['fencing_epoch']"; }
+# it again, so no epoch read earlier is reused for a request. Asked a few times:
+# on such a host a metadata read can also find no quorum in time, and without an
+# epoch the client would refuse its own configuration, which is no answer of a
+# node.
+epoch_now() {
+  local _
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    lease_field 1,2,3 "d['lease']['fencing_epoch']" && return 0
+    sleep 0.5
+  done
+  echo "[38-inherited-record] the range's lease could not be read in 10 attempts" >&2
+  return 1
+}
 
 # next_leader <epoch> <seconds> <candidate...>: the first of the candidates
 # whose process leads at an epoch newer than <epoch>, as "<candidate> <epoch>".
