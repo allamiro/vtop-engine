@@ -30,9 +30,10 @@ name: cluster smoke
 # When it runs:
 #   nightly       on main, and a failure is posted as a comment on #727;
 #   on demand     workflow_dispatch, on any branch;
-#   pull request  only one that changes this file. The smoke costs a release
-#                 build and about 15 minutes, so a crate change does not pay
-#                 for it here; ci.yml's live-chaos job is the per-PR gate.
+#   pull request  only one that changes this file or the scripts it runs
+#                 (scripts/live-chaos/soak/). The smoke costs a release build
+#                 and about 15 minutes, so a crate change does not pay for it
+#                 here; ci.yml's live-chaos job is the per-PR gate.
 #
 # Expected duration: a release build of vtop-node and vtopctl (about 15
 # minutes cold, a few with the cache), about 15 minutes of smoke, about 10
@@ -44,6 +45,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/cluster-smoke.yml"
+      - "scripts/live-chaos/soak/**"
 
 permissions:
   contents: read
