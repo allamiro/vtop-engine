@@ -3,22 +3,34 @@
 //! the records of one client in the log, and the clients after it must not pay
 //! for that.
 //!
-//! The broker is the real one, with two followers in this process.
+//! The broker is the real one, with two followers in this process. The tests from
+//! `a_leader_whose_mark_waits` on ask a gateway over it where the log ends, while
+//! the leader may not say.
 
+mod common;
+
+use rdkafka::consumer::{BaseConsumer, Consumer};
+use rdkafka::{ClientConfig, Message as _};
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use uuid::Uuid;
+use vtop_adapters::{DiscoveredSource, KafkaSource, SourceAdapter as _};
 use vtop_broker::inherited::Rival;
 use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::replication::{
     ClusterCommittedOffset, InProcessFollower, InProcessReplicaSet, ReplicaQuorumResult, ReplicaSet,
 };
 use vtop_broker::{LocalBroker, MetaFencingEpoch, ProducerEpochJournal};
+use vtop_core::config::KafkaSourceConfig;
+use vtop_core::types::{SourceType, TelemetryFormat};
 use vtop_kafka::{
-    Appended, Bridge, ErrorCode, NativeBridge, NativeBridgeConfig, Record, RecordBatch, Sequenced,
+    Appended, Bridge, ErrorCode, Gateway, GatewayConfig, GroupConfig, LeaseState, LeaseView,
+    MemoryOffsetStore, NativeBridge, NativeBridgeConfig, Record, RecordBatch, RemoteBridge,
+    RemoteConfig, Sequenced,
 };
 use vtop_log::{
     ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentConfigV2, SegmentDescriptor,
@@ -99,7 +111,7 @@ struct Cluster {
     broker: Arc<LocalBroker>,
     followers: Vec<Arc<InProcessFollower>>,
     rounds: Arc<Rounds>,
-    bridge: NativeBridge,
+    bridge: Arc<NativeBridge>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -219,7 +231,7 @@ fn cluster(format: Format, max_append_records: usize) -> Cluster {
         broker,
         followers,
         rounds,
-        bridge,
+        bridge: Arc::new(bridge),
     }
 }
 
@@ -567,4 +579,336 @@ fn an_idempotent_retry_after_a_lost_quorum_is_not_written_twice() {
     assert_eq!(c.produce_as(&["1", "2"], at(0)), Ok(0));
     assert_eq!(c.produce_as(&["3"], at(2)), Ok(2));
     assert_eq!(c.read(), ["1", "2", "3"]);
+}
+
+/// A leader of a v1 range whose mark waits (#727). "first" is acknowledged. "a" is
+/// in the log above the mark, where another leader may have written another
+/// record, and nobody has written anything since.
+fn a_leader_whose_mark_waits() -> Cluster {
+    let c = cluster(Format::V1, 4096);
+    assert_eq!(c.produce(&["first"]), Ok(0));
+    c.next_rounds([Round::Lost]);
+    assert_eq!(c.produce(&["a"]), Err(ErrorCode::RequestTimedOut));
+    for follower in &c.followers {
+        follower.adopt_fencing_epoch(EPOCH + 2);
+    }
+    promote_over_a_rival(&c.broker, c.followers[0].node_id());
+    assert!(c.broker.mark_waits());
+    c
+}
+
+/// What the lease agent of the node does with a grant of `EPOCH + 2`, also when
+/// it comes a second time. `rival` led in between.
+fn promote_over_a_rival(broker: &LocalBroker, rival: Uuid) {
+    let rival = Rival {
+        epoch: EPOCH + 1,
+        holder: Some(rival),
+        history_rules_out: true,
+    };
+    broker.adopt_fencing_epoch(EPOCH + 2);
+    broker.begin_tenure(EPOCH + 2, &[rival]);
+    broker.offer_boundary(2);
+    broker.meta_fencing_epoch().set(EPOCH + 2);
+}
+
+/// A gateway over the broker of `c`, for as long as the runtime is kept.
+fn gateway_over(c: &Cluster) -> (SocketAddr, tokio::runtime::Runtime) {
+    serve(Arc::clone(&c.bridge) as Arc<dyn Bridge>, None)
+}
+
+fn serve(
+    bridge: Arc<dyn Bridge>,
+    lease: Option<Arc<dyn LeaseView>>,
+) -> (SocketAddr, tokio::runtime::Runtime) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut gateway = Gateway::new(
+        bridge,
+        GatewayConfig {
+            advertised_port: i32::from(addr.port()),
+            max_fetch_wait: Duration::from_millis(500),
+            groups: GroupConfig {
+                initial_rebalance_delay: Duration::from_millis(50),
+                ..GroupConfig::default()
+            },
+            ..GatewayConfig::default()
+        },
+    )
+    .with_offsets(Arc::new(MemoryOffsetStore::default()));
+    if let Some(lease) = lease {
+        gateway = gateway.with_lease(lease);
+    }
+    runtime.spawn(async move {
+        let (_keep, shutdown) = tokio::sync::watch::channel(false);
+        let _ = gateway.serve(listener, shutdown).await;
+    });
+    (addr, runtime)
+}
+
+/// While the mark waits, the latest offset is refused as a fetch at the mark is,
+/// for as long as nobody writes. What is below the mark is served, and the
+/// earliest offset is told. One new record ends it, and the latest offset is then
+/// the end of the log.
+#[test]
+fn the_latest_offset_is_refused_until_a_new_record_proves_the_ones_below_it() {
+    const LATEST: i64 = -1;
+    const EARLIEST: i64 = -2;
+    let c = a_leader_whose_mark_waits();
+    let (addr, _runtime) = gateway_over(&c);
+    let ask = |version, timestamp| common::list_offset(addr, TOPIC, version, -1, timestamp);
+    let refused = ErrorCode::OffsetNotAvailable.as_i16();
+    // The timer of the node that leads.
+    c.broker.tend_inherited(Instant::now());
+    for version in 1..=5 {
+        let code = if version < 5 {
+            ErrorCode::LeaderNotAvailable.as_i16()
+        } else {
+            refused
+        };
+        assert_eq!(ask(version, LATEST), (code, -1), "v{version}");
+        assert_eq!(ask(version, EARLIEST), (0, 0), "v{version}");
+    }
+    let (error, records) = common::fetch(addr, TOPIC, 0, -1);
+    assert_eq!((error, common::values(&records)), (0, vec!["first".into()]));
+    assert_eq!(common::fetch(addr, TOPIC, 1, -1).0, refused, "at the mark");
+
+    assert_eq!(c.produce(&["b"]), Ok(2));
+    for version in 1..=5 {
+        assert_eq!(ask(version, LATEST), (0, 3), "v{version}");
+        assert_eq!(ask(version, EARLIEST), (0, 0), "v{version}");
+    }
+    let (error, records) = common::fetch(addr, TOPIC, 1, -1);
+    let above_the_mark = vec!["a".to_owned(), "b".to_owned()];
+    assert_eq!((error, common::values(&records)), (0, above_the_mark));
+}
+
+/// The same with librdkafka. Asked for the end of the log, it reports an error and
+/// not an end that is too low. A new consumer group with
+/// `auto.offset.reset=latest` gets no error and no record while the mark waits,
+/// and needs no restart: once it is over, the group reads what is written.
+#[test]
+fn a_stock_consumer_of_the_latest_offset_goes_on_when_the_mark_no_longer_waits() {
+    let c = a_leader_whose_mark_waits();
+    let (addr, _runtime) = gateway_over(&c);
+    let consumer: BaseConsumer = ClientConfig::new()
+        .set("bootstrap.servers", addr.to_string())
+        .set("group.id", "new")
+        .set("auto.offset.reset", "latest")
+        .set("enable.auto.commit", "false")
+        .set("broker.address.family", "v4")
+        .create()
+        .expect("a librdkafka consumer");
+    let patience = Duration::from_secs(5);
+    let end = consumer.fetch_watermarks(TOPIC, 0, patience);
+    assert!(end.is_err(), "the log is said to end at {end:?}");
+
+    consumer.subscribe(&[TOPIC]).unwrap();
+    let started = Instant::now();
+    while started.elapsed() < patience {
+        if let Some(polled) = consumer.poll(Duration::from_millis(100)) {
+            panic!("polled while the mark waits: {polled:?}");
+        }
+    }
+    assert_eq!(consumer.assignment().unwrap().count(), 1, "it is a member");
+
+    assert_eq!(c.produce(&["b"]), Ok(2));
+    let end = consumer.fetch_watermarks(TOPIC, 0, patience);
+    assert_eq!(end.expect("the end is known"), (0, 3));
+    let started = Instant::now();
+    let read = loop {
+        assert!(started.elapsed() < Duration::from_secs(30), "no record");
+        c.produce(&["later"]).unwrap();
+        if let Some(polled) = consumer.poll(Duration::from_millis(100)) {
+            let message = polled.expect("no error");
+            break String::from_utf8(message.payload().unwrap().to_vec()).unwrap();
+        }
+    };
+    assert_eq!(read, "later", "older than the latest offset it was told");
+}
+
+/// The lease of `EPOCH + 2` as the gateway reads it. Something happens to it right
+/// after the first look, and the gateway goes on with what it saw.
+struct LostAfterALook(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl LeaseView for LostAfterALook {
+    fn lease(&self) -> LeaseState {
+        if let Some(happens) = self.0.lock().unwrap().take() {
+            happens();
+        }
+        LeaseState::Held(EPOCH + 2)
+    }
+}
+
+/// The lease agent suspends or demotes the leader between the gateway's look at
+/// the lease and its question for the end of the log. That takes the reason for
+/// the wait away, and the mark is as low as it was: the leader has to refuse. A
+/// commit below the mark is taken, and one above it is to be repeated. When the
+/// leader is promoted again at the same epoch, its mark waits as before.
+#[test]
+fn a_leader_that_loses_its_lease_does_not_tell_its_low_mark_as_the_end() {
+    for suspended in [true, false] {
+        let c = a_leader_whose_mark_waits();
+        let broker = Arc::clone(&c.broker);
+        let lose = move || {
+            let lease = broker.meta_fencing_epoch();
+            if suspended {
+                lease.suspend(EPOCH + 2);
+            } else {
+                lease.clear_lease(EPOCH + 2);
+            }
+            broker.retire_inherited_wait();
+        };
+        let view = LostAfterALook(Mutex::new(Some(Box::new(lose))));
+        let bridge = Arc::clone(&c.bridge) as Arc<dyn Bridge>;
+        let (addr, _runtime) = serve(bridge, Some(Arc::new(view)));
+        let latest = || common::list_offset(addr, TOPIC, 5, -1, -1);
+        let code = |code: ErrorCode| code.as_i16();
+        assert_eq!(latest(), (code(ErrorCode::NotLeaderOrFollower), -1));
+        assert!(!c.broker.mark_waits() && c.broker.retained_bounds().1 == 1);
+        let above = common::commit_offset(addr, "g", TOPIC, 2);
+        assert_eq!(above, code(ErrorCode::RequestTimedOut));
+        assert_eq!(common::commit_offset(addr, "g", TOPIC, 1), 0);
+
+        if suspended {
+            promote_over_a_rival(&c.broker, c.followers[0].node_id());
+            assert_eq!(latest(), (code(ErrorCode::OffsetNotAvailable), -1));
+            let above = common::commit_offset(addr, "g", TOPIC, 2);
+            assert_eq!(above, code(ErrorCode::RequestTimedOut));
+        }
+    }
+}
+
+/// The same at any moment of the change, over and over: the leader never says
+/// that its log ends at the low mark.
+#[test]
+fn a_mark_that_waits_is_never_told_as_the_end_while_the_lease_comes_and_goes() {
+    let c = a_leader_whose_mark_waits();
+    let (broker, rival) = (Arc::clone(&c.broker), c.followers[0].node_id());
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = Arc::clone(&done);
+    let agent = std::thread::spawn(move || {
+        while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+            broker.meta_fencing_epoch().suspend(EPOCH + 2);
+            broker.retire_inherited_wait();
+            std::thread::yield_now();
+            promote_over_a_rival(&broker, rival);
+            std::thread::yield_now();
+        }
+    });
+    let (mut waited, mut refused, mut told) = (0, 0, None);
+    let started = Instant::now();
+    while told.is_none() && started.elapsed() < Duration::from_secs(30) {
+        match c.bridge.end(TOPIC) {
+            Ok(end) if end.mark_waits => waited += 1,
+            Err(ErrorCode::NotLeaderOrFollower) => refused += 1,
+            other => told = Some(other),
+        }
+        if waited > 1_000 && refused > 1_000 {
+            break;
+        }
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    agent.join().unwrap();
+    assert_eq!(told, None, "after {waited} waits and {refused} refusals");
+    assert!(waited > 0 && refused > 0, "{waited} and {refused}");
+}
+
+/// A gateway whose log is that of another gateway, where the mark waits. It has
+/// the topic, or producers would keep away from the only thing that ends the
+/// wait: a new record. The end of the log is refused to its clients as well.
+#[test]
+fn a_gateway_in_front_of_one_whose_mark_waits_still_takes_records() {
+    let c = a_leader_whose_mark_waits();
+    let (inner, _inner_runtime) = gateway_over(&c);
+    let remote = RemoteBridge::new(RemoteConfig {
+        bootstrap: vec![inner.to_string()],
+        topics: vec![TOPIC.to_owned()],
+        timeout: Duration::from_secs(2),
+    });
+    let (addr, _runtime) = serve(Arc::new(remote.unwrap()), None);
+    let named = common::metadata(addr, TOPIC);
+    assert_eq!(named.topic_error, 0, "the topic is there");
+    assert_eq!(named.partitions[0].0, 0, "and has a leader");
+    let ask = |version, timestamp| common::list_offset(addr, TOPIC, version, -1, timestamp);
+    assert_eq!(ask(5, -1), (ErrorCode::OffsetNotAvailable.as_i16(), -1));
+    assert_eq!(ask(1, -1), (ErrorCode::LeaderNotAvailable.as_i16(), -1));
+    assert_eq!(ask(5, -2), (0, 0), "the earliest offset is known");
+    assert_eq!(common::commit_offset(addr, "g", TOPIC, 1), 0);
+
+    assert_eq!(common::produce(addr, TOPIC, &["b"]), (0, 2));
+    assert_eq!(ask(5, -1), (0, 3));
+}
+
+/// The engine's own Kafka source, as a new group under `latest`, starts while the
+/// mark waits. Once a new record has ended the wait it reads what is written, in
+/// the same process. The gateway looks no offsets up by time, which the source
+/// asks for after a start that had to wait.
+#[test]
+fn an_engine_that_starts_while_the_mark_waits_reads_on_afterwards() {
+    let c = a_leader_whose_mark_waits();
+    let (addr, _runtime) = gateway_over(&c);
+    let config = KafkaSourceConfig {
+        enabled: true,
+        bootstrap_servers: vec![addr.to_string()],
+        consumer_group: "engine".into(),
+        topic_include_regex: ".*".into(),
+        topic_exclude_regex: "^__.*".into(),
+        auto_offset_reset: "latest".into(),
+        enable_auto_commit: false,
+        security_protocol: None,
+        sasl_mechanism: None,
+        sasl_username: None,
+        sasl_password_env: None,
+        ssl_ca_location: None,
+        ssl_certificate_location: None,
+        ssl_key_location: None,
+        ssl_key_password_env: None,
+    };
+    let mut source = KafkaSource::new(config, TelemetryFormat::Raw).unwrap();
+    let topic = DiscoveredSource {
+        source_type: SourceType::Kafka,
+        source_name: TOPIC.into(),
+        format: TelemetryFormat::Raw,
+    };
+    let reads = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut pass = || -> Vec<String> {
+        let wait = Duration::from_millis(200);
+        let topics = std::slice::from_ref(&topic);
+        let pass = source.read_all_batch_candidates(topics, 1_000, 1 << 20, wait);
+        let report = reads.block_on(pass).expect("the pass goes on");
+        let read = report
+            .outcomes
+            .into_iter()
+            .flat_map(|of| of.result.unwrap());
+        read.flat_map(|batch| batch.records)
+            .map(|record| String::from_utf8(record).unwrap())
+            .collect()
+    };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        assert_eq!(pass(), [""; 0], "read while the mark waits");
+    }
+
+    assert_eq!(c.produce(&["b"]), Ok(2));
+    let started = Instant::now();
+    loop {
+        assert!(started.elapsed() < Duration::from_secs(60), "never read");
+        c.produce(&["later"]).unwrap();
+        let read = pass();
+        if !read.is_empty() {
+            assert!(read.iter().all(|value| value == "later"), "{read:?}");
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }

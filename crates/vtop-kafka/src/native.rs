@@ -15,7 +15,7 @@
 //! broker, and a lab that only wants the in-memory backend should not build
 //! one.
 
-use crate::bridge::{Appended, Bridge, Fetched, Sequenced};
+use crate::bridge::{Appended, Bridge, Fetched, LogEnd, Sequenced};
 use crate::messages::ErrorCode;
 use crate::records::{served_timestamp, Record, RecordBatch};
 use crate::turnstile::Turnstile;
@@ -994,8 +994,14 @@ impl Bridge for NativeBridge {
         Some(self.known(topic))
     }
 
-    fn mark_waits(&self, _topic: &str) -> bool {
-        self.broker.mark_waits()
+    fn end(&self, topic: &str) -> Result<LogEnd, ErrorCode> {
+        self.known(topic)?;
+        let bounds = self.broker.leader_bounds().map_err(fetch_code)?;
+        Ok(LogEnd {
+            log_start_offset: bounds.earliest as i64,
+            high_watermark: bounds.high_watermark as i64,
+            mark_waits: bounds.mark_waits,
+        })
     }
 }
 

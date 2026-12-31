@@ -1064,6 +1064,15 @@ pub(crate) fn storage_producer_id(producer_id: Uuid, epoch: u64) -> Uuid {
     Uuid::from_bytes(bytes)
 }
 
+/// Where the log of a leader begins and ends ([`LocalBroker::leader_bounds`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaderBounds {
+    pub earliest: u64,
+    pub high_watermark: u64,
+    /// As [`LocalBroker::mark_waits`]: the high watermark is not the end.
+    pub mark_waits: bool,
+}
+
 /// Why a leader does not serve.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Refusal {
@@ -2705,6 +2714,29 @@ impl LocalBroker {
             .map(|hwm| hwm.get().min(committed))
             .unwrap_or(committed);
         (state.segment.base_offset(), high_watermark)
+    }
+
+    /// [`Self::retained_bounds`] for a client that takes the mark for the end of
+    /// the log, and whether the mark waits (#727). Under the lease view, as a
+    /// fetch is answered, and refused as a fetch is. A demotion takes the reason
+    /// for the wait away and leaves the mark where it was: asked one after the
+    /// other, without the view, the two can say that a low mark is the end.
+    ///
+    /// Queues behind an append, as a fetch does.
+    pub fn leader_bounds(&self) -> Result<LeaderBounds, ErrorCode> {
+        let refused = |refusal: Refusal| refusal.code;
+        let meta = self.meta_fencing_epoch.lock();
+        self.check_range(&meta, &self.range, self.held_fencing_epoch())
+            .map_err(refused)?;
+        // Before the bounds: the mark rises first, then the wait is over.
+        let mark_waits = self.boundary_pending() || self.settle_inherited(&meta);
+        let (earliest, high_watermark) = self.retained_bounds();
+        self.may_acknowledge().map_err(refused)?;
+        Ok(LeaderBounds {
+            earliest,
+            high_watermark,
+            mark_waits,
+        })
     }
 
     /// The producer epoch the journal holds for `producer_id`, if any (#225):

@@ -340,6 +340,46 @@ impl RemoteBridge {
         Self::socket_addr(&host, port).ok_or(ErrorCode::BrokerNotAvailable)
     }
 
+    /// [`Self::leader_of`] for a topic this bridge is configured with.
+    fn leader_of_ours(&self, topic: &str) -> Result<SocketAddr, ErrorCode> {
+        if !self.config.topics.iter().any(|name| name == topic) {
+            return Err(ErrorCode::UnknownTopicOrPartition);
+        }
+        self.leader_of(topic)
+    }
+
+    /// ListOffsets v1 for one of its two sentinels.
+    fn lookup(&self, leader: SocketAddr, topic: &str, timestamp: i64) -> Result<i64, ErrorCode> {
+        let mut body = Encoder::new();
+        body.i32(-1);
+        body.array_len(1);
+        body.string(topic);
+        body.array_len(1);
+        body.i32(0);
+        body.i64(timestamp);
+        let reply = self.rpc(leader, 2, 1, body.as_slice())?;
+        let mut d = Decoder::new(&reply);
+        d.array_len("topics")
+            .map_err(|_| ErrorCode::CorruptMessage)?;
+        d.string("topic").map_err(|_| ErrorCode::CorruptMessage)?;
+        d.array_len("partitions")
+            .map_err(|_| ErrorCode::CorruptMessage)?;
+        d.i32("index").map_err(|_| ErrorCode::CorruptMessage)?;
+        let error = d.i16("error").map_err(|_| ErrorCode::CorruptMessage)?;
+        if error != 0 {
+            // In version 1 a leader says with this code that it does not know
+            // the end of its log yet. The gateway in front of this bridge has
+            // the code of its own client's version to give, and a consumer
+            // that got this one for a fetch would end.
+            return Err(match self.refused("ListOffsets", topic, error) {
+                ErrorCode::LeaderNotAvailable => ErrorCode::OffsetNotAvailable,
+                error => error,
+            });
+        }
+        d.i64("timestamp").map_err(|_| ErrorCode::CorruptMessage)?;
+        d.i64("offset").map_err(|_| ErrorCode::CorruptMessage)
+    }
+
     fn socket_addr(host: &str, port: i32) -> Option<SocketAddr> {
         if host.starts_with('[') || host.ends_with(']') {
             return None;
@@ -722,34 +762,20 @@ impl Bridge for RemoteBridge {
     }
 
     fn bounds(&self, topic: &str) -> Result<(i64, i64), ErrorCode> {
-        if !self.config.topics.iter().any(|name| name == topic) {
-            return Err(ErrorCode::UnknownTopicOrPartition);
-        }
-        let leader = self.leader_of(topic)?;
-        let lookup = |timestamp: i64| -> Result<i64, ErrorCode> {
-            let mut body = Encoder::new();
-            body.i32(-1);
-            body.array_len(1);
-            body.string(topic);
-            body.array_len(1);
-            body.i32(0);
-            body.i64(timestamp);
-            let reply = self.rpc(leader, 2, 1, body.as_slice())?;
-            let mut d = Decoder::new(&reply);
-            d.array_len("topics")
-                .map_err(|_| ErrorCode::CorruptMessage)?;
-            d.string("topic").map_err(|_| ErrorCode::CorruptMessage)?;
-            d.array_len("partitions")
-                .map_err(|_| ErrorCode::CorruptMessage)?;
-            d.i32("index").map_err(|_| ErrorCode::CorruptMessage)?;
-            let error = d.i16("error").map_err(|_| ErrorCode::CorruptMessage)?;
-            if error != 0 {
-                return Err(self.refused("ListOffsets", topic, error));
-            }
-            d.i64("timestamp").map_err(|_| ErrorCode::CorruptMessage)?;
-            d.i64("offset").map_err(|_| ErrorCode::CorruptMessage)
-        };
-        Ok((lookup(TIMESTAMP_EARLIEST)?, lookup(TIMESTAMP_LATEST)?))
+        let leader = self.leader_of_ours(topic)?;
+        let log_start_offset = self.lookup(leader, topic, TIMESTAMP_EARLIEST)?;
+        Ok((
+            log_start_offset,
+            self.lookup(leader, topic, TIMESTAMP_LATEST)?,
+        ))
+    }
+
+    /// Without the latest offset, which a new leader refuses for a while. The
+    /// gateway asks this to learn whether the topic is served, and producers
+    /// must not lose it for that (#727).
+    fn log_start(&self, topic: &str) -> Result<i64, ErrorCode> {
+        let leader = self.leader_of_ours(topic)?;
+        self.lookup(leader, topic, TIMESTAMP_EARLIEST)
     }
 }
 

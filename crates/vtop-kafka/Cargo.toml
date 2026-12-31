@@ -41,6 +41,9 @@ tempfile = { workspace = true }
 # Kafka client follows a failover is only worth anything against a real one.
 rdkafka = { workspace = true }
 vtop-log = { workspace = true }
+# The engine's own Kafka source, against a gateway whose mark waits (#727).
+vtop-adapters = { workspace = true, features = ["kafka"] }
+vtop-core = { workspace = true }
 tokio = { version = "1", default-features = false, features = [
     "io-util",
     "net",

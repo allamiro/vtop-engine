@@ -13,7 +13,7 @@
 //! silent divergence. Offset translation is the receipt's: which primary
 //! offset a shadow offset became, bound to a hash of the records.
 
-use crate::bridge::{Appended, Bridge, Fetched, Sequenced};
+use crate::bridge::{Appended, Bridge, Fetched, LogEnd, Sequenced};
 use crate::messages::ErrorCode;
 use crate::offsets::{Committed, OffsetStore};
 use crate::records::RecordBatch;
@@ -679,10 +679,23 @@ impl Bridge for DualBridge {
         }
     }
 
-    fn mark_waits(&self, _topic: &str) -> bool {
+    fn log_start(&self, topic: &str) -> Result<i64, ErrorCode> {
+        if topic != self.kafka_topic {
+            return Err(ErrorCode::UnknownTopicOrPartition);
+        }
         match self.read {
-            DualRead::Shadow => self.shadow.mark_waits(&self.shadow_topic),
-            DualRead::Primary | DualRead::Compare => self.primary.mark_waits(&self.primary_topic),
+            DualRead::Shadow => self.shadow.log_start(&self.shadow_topic),
+            DualRead::Primary | DualRead::Compare => self.primary.log_start(&self.primary_topic),
+        }
+    }
+
+    fn end(&self, topic: &str) -> Result<LogEnd, ErrorCode> {
+        if topic != self.kafka_topic {
+            return Err(ErrorCode::UnknownTopicOrPartition);
+        }
+        match self.read {
+            DualRead::Shadow => self.shadow.end(&self.shadow_topic),
+            DualRead::Primary | DualRead::Compare => self.primary.end(&self.primary_topic),
         }
     }
 }
