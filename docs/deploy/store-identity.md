@@ -132,8 +132,9 @@ These are not shown by any test, and are recorded in
 [Known limitations](../reference/limitations.md):
 
 - The other credential sources of the chain as used by the engine: the SSO
-  and web identity providers, the container credentials endpoint and the
-  instance metadata service. Environment credentials are used by every
+  and web identity providers and the container credentials endpoint. The
+  instance metadata service has no automated test. It gave the credentials in
+  [38 runs of v0.13.0 on EC2](../benchmarks/cloud-evidence.md). Environment credentials are used by every
   native S3 test, and with a temporary session token by the AWS leg of the
   S3 compatibility runs.
 - The AWS IoT credentials exchange end to end, with any helper.
