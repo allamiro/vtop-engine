@@ -3366,6 +3366,7 @@ impl FollowerDriver {
                             return SessionOutcome::Shutdown;
                         }
                         Some(FollowerCmd::DropConnection) => {
+                            sleep(Duration::from_millis(100)).await;
                             requeue_inflight(pending, &mut inflight, retransmission);
                             return SessionOutcome::Disconnected;
                         }
@@ -3759,6 +3760,7 @@ impl FollowerDriver {
                 self.channel.agreed_through.fetch_max(end, Ordering::SeqCst);
             }
             from = durable;
+            sleep(Duration::from_millis(300)).await;
         }
         if reaches {
             self.channel
