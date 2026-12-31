@@ -1,0 +1,51 @@
+name: scratch inherited mark
+on: { push: { branches: [try/inherited-mark] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0 }
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo build -p vtop-node --bin vtop-node --locked & cargo build -p vtop-cli --no-default-features --bin vtopctl --locked --target-dir target-ctl; wait
+      - run: mkdir bins && cp target/debug/vtop-node target-ctl/debug/vtopctl bins/ && tar czf bins.tgz bins
+      - uses: actions/upload-artifact@v4
+        with: { name: bins, path: bins.tgz }
+  repeat:
+    name: ${{ matrix.code }} ${{ matrix.load }} ${{ matrix.part }}
+    needs: build
+    strategy: { fail-fast: false, matrix: { code: [old, new], load: [idle, busy], part: [1, 2] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env: { CHAOS_PROFILE: debug, CODE: "${{ matrix.code }}", LOAD: "${{ matrix.load }}", PART: "${{ matrix.part }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@v4
+        with: { name: bins }
+      - run: tar xzf bins.tgz && mkdir -p target/debug && cp bins/* target/debug/
+      - run: |
+          set -uo pipefail
+          s=scripts/live-chaos/scenarios/38-inherited-record.sh
+          [ "$CODE" = new ] || cp try/38-old.sh "$s"
+          if [ "$LOAD" = busy ]; then
+            for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+            (while :; do dd if=/dev/zero of=/tmp/w bs=1M count=200 conv=fsync 2>/dev/null; done) &
+          fi
+          bad=0; mkdir -p runs
+          for n in $(seq 14); do
+            # rival 0 in one run of four, as the seed picks it
+            r=$(( n % 4 == 0 ? 0 : 1 )); w="$PWD/runs/$n"; mkdir "$w"; rc=0
+            CHAOS_38_RIVAL=$r CHAOS_WORKDIR="$w" bash "$s" > "$w.out" 2>&1 || rc=$?
+            a=$(sed -n 's/.*] A=\([123]\) led at epoch.*/\1/p' "$w.out")
+            waits=$(grep -c 'reads_wait=true' "$w/38-inherited-record/logs/data-candidate-$a.log" "$w/logs/data-candidate-$a.log" 2>/dev/null | awk -F: '{t+=$2} END {print t+0}')
+            m=$(grep -h 'stored on\|another leader may have written' "$w"/*/logs/data-candidate-$a.log "$w"/logs/data-candidate-$a.log 2>/dev/null | grep -o ' mark=[0-9]* offset=[0-9]* reads_wait=[a-z]*' | head -1)
+            echo "RUN $CODE $LOAD $n rival=$r rc=$rc$m waits=$waits $(grep -o 'comes back with the mark [0-9]*' "$w.out") $(grep -o 'FAIL: .*\|SKIP: .*' "$w.out" | head -1 | cut -c1-300)"
+            [ "$rc" = 0 ] || { [ "$rc" = 77 ] || bad=1; }
+          done
+          exit "$bad"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: "runs-${{ matrix.code }}-${{ matrix.load }}-${{ matrix.part }}", path: runs }
