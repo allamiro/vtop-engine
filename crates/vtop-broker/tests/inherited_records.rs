@@ -34,9 +34,9 @@ use vtop_broker::group_commit::GroupCommitConfig;
 use vtop_broker::inherited::{FencedHistory, InheritedNews, Rival, INHERITED_WAIT_REPORT_EVERY};
 use vtop_broker::lease_term::{LeaseClock, LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::replication::{
-    ClusterCommittedOffset, FlowControlConfig, InProcessFollower, LeaderLineage,
-    NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler, ReplicaPeerServer,
-    ReplicaQuorumResult, ReplicaSet, ReplicaTlsMaterial,
+    CatchUpRead, ClusterCommittedOffset, FlowControlConfig, InProcessFollower, LeaderLineage,
+    LeaderLineageSnapshot, NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler,
+    ReplicaPeerServer, ReplicaQuorumResult, ReplicaSet, ReplicaTlsMaterial,
 };
 use vtop_broker::{LocalBroker, MetaFencingEpoch, ProducerEpochJournal};
 use vtop_log::env::Env;
@@ -818,6 +818,33 @@ fn a_resend_at_or_below_the_mark_needs_no_proof() {
     assert_eq!(leader.mark(), at, "and it proves nothing above");
 }
 
+/// Liveness: nor does it need a quorum, which the records above the mark do not
+/// have. Safety: those are still refused.
+fn a_resend_below_the_mark_needs_no_quorum(v2: bool) {
+    let cluster = Cluster::new(v2);
+    let (leader, at) = cluster.contested(AStops::Orderly);
+    leader.promote(&[rival(2, B)]);
+    cluster.down(C);
+    assert_eq!(
+        (leader.mark(), leader.broker.local_offsets().1),
+        (at, at + 1)
+    );
+    assert_eq!(leader.produce(0, "first"), Ok(at - 1));
+    let refused = leader.produce(1, "r").unwrap_err();
+    assert!(refused.1.contains("quorum not reached"), "{refused:?}");
+    assert_eq!(leader.mark(), at);
+}
+
+#[test]
+fn v1_a_resend_below_the_mark_needs_no_quorum() {
+    a_resend_below_the_mark_needs_no_quorum(false);
+}
+
+#[test]
+fn v2_a_resend_below_the_mark_needs_no_quorum() {
+    a_resend_below_the_mark_needs_no_quorum(true);
+}
+
 /// Safety: a history counts only from a fence at this leader's epoch. An older
 /// one was taken before the replica stopped, and may lack what it wrote since.
 #[test]
@@ -1198,9 +1225,11 @@ struct Gate {
     inner: Arc<InProcessFollower>,
     down: AtomicBool,
     /// Requests refused because of `down`, but for marks: a refused mark is
-    /// not answered, so it ends no session.
+    /// not answered, so it ends no session. And records because of `fenced`.
     turned_away: AtomicUsize,
     no_records: AtomicBool,
+    /// Refuse records as a follower that has lost sight of metadata does.
+    fenced: AtomicBool,
     no_marks: AtomicBool,
     accepted: Mutex<Vec<Accepted>>,
     log: Mutex<Vec<String>>,
@@ -1250,6 +1279,10 @@ impl Gate {
         self.open()?;
         if self.no_records.load(Ordering::SeqCst) {
             return Err((ErrorCode::Overloaded, "takes no record".to_owned()));
+        }
+        if self.fenced.load(Ordering::SeqCst) {
+            self.turned_away.fetch_add(1, Ordering::SeqCst);
+            return Err((ErrorCode::Fenced, "takes no record now".to_owned()));
         }
         Ok(())
     }
@@ -1353,6 +1386,39 @@ struct Network {
 struct Served {
     broker: Arc<LocalBroker>,
     replicas: Arc<NetworkedReplicaSet>,
+    /// The replica set holds it weakly.
+    _reads: Arc<Reads>,
+}
+
+/// Asked before the leader's log is read for a follower, from the offset it is
+/// read from. What it returns goes in place of the read.
+type OnRead = Box<dyn FnMut(&LocalBroker, u64) -> Option<CatchUpRead> + Send>;
+
+/// A leader as its replica set reaches it. Its log is read one record at a time.
+struct Reads {
+    broker: std::sync::Weak<LocalBroker>,
+    on_read: Mutex<OnRead>,
+}
+
+impl LeaderLineage for Reads {
+    fn leader_lineage(&self) -> Option<LeaderLineageSnapshot> {
+        self.broker.upgrade()?.leader_lineage()
+    }
+
+    fn read_catch_up(&self, from: u64, _max_bytes: usize) -> CatchUpRead {
+        let Some(broker) = self.broker.upgrade() else {
+            return CatchUpRead::Unavailable("the leader is gone".to_owned());
+        };
+        let instead = (self.on_read.lock().unwrap())(&broker, from);
+        instead.unwrap_or_else(|| broker.read_catch_up(from, 1))
+    }
+
+    fn read_to_compare(&self, from: u64, max_bytes: usize) -> CatchUpRead {
+        match self.broker.upgrade() {
+            Some(broker) => broker.read_to_compare(from, max_bytes),
+            None => CatchUpRead::Unavailable("the leader is gone".to_owned()),
+        }
+    }
 }
 
 impl Served {
@@ -1385,6 +1451,7 @@ impl Network {
                 down: AtomicBool::new(false),
                 turned_away: AtomicUsize::new(0),
                 no_records: AtomicBool::new(false),
+                fenced: AtomicBool::new(false),
                 no_marks: AtomicBool::new(false),
                 accepted: Mutex::default(),
                 log: Mutex::default(),
@@ -1436,6 +1503,10 @@ impl Network {
 
     /// Build A's leader over its disk. It is not promoted.
     fn leader(&self) -> Served {
+        self.leader_read_through(Box::new(|_, _| None))
+    }
+
+    fn leader_read_through(&self, on_read: OnRead) -> Served {
         let replicas = Arc::new(
             NetworkedReplicaSet::start_on_handle(
                 self.runtime.handle().clone(),
@@ -1459,16 +1530,27 @@ impl Network {
             .unwrap(),
         );
         let broker = Arc::new(self.nodes[A].broker(replicas.clone()));
+        let reads = Arc::new(Reads {
+            broker: Arc::downgrade(&broker),
+            on_read: Mutex::new(on_read),
+        });
         assert!(replicas.reconcile_followers_against(
-            Arc::downgrade(&broker) as std::sync::Weak<dyn LeaderLineage>
+            Arc::downgrade(&reads) as std::sync::Weak<dyn LeaderLineage>
         ));
-        Served { broker, replicas }
+        Served {
+            broker,
+            replicas,
+            _reads: reads,
+        }
     }
 
     /// A leads at epoch 1 and both followers hold its first record.
     fn led_by_a(&self) -> Served {
+        self.led_by(self.leader())
+    }
+
+    fn led_by(&self, leader: Served) -> Served {
         self.all_follow(1, A);
-        let leader = self.leader();
         promote_v1(&leader.broker, 1, 0, &[]);
         leader.await_session(B);
         leader.await_session(C);
@@ -1476,6 +1558,25 @@ impl Network {
         assert!(within(PATIENCE, || {
             self.gates.iter().all(|gate| gate.inner.next_offset() == 1)
         }));
+        leader
+    }
+
+    /// C holds one record of three, and A leads again, at epoch 2, as a new
+    /// process: it has sent nothing yet.
+    fn a_starts_again_and_c_lacks_two(&self, on_read: OnRead) -> Served {
+        let before = self.led_by_a();
+        self.gate(C).down.store(true, Ordering::SeqCst);
+        for sequence in 1..3 {
+            produce(&before.broker, 1, PRODUCER, sequence, "missed").unwrap();
+        }
+        let old = Arc::downgrade(&before.broker);
+        drop(before);
+        assert!(within(PATIENCE, || old.strong_count() == 0));
+        assert_eq!(self.gate(C).inner.next_offset(), 1);
+        self.all_follow(2, A);
+        let leader = self.leader_read_through(on_read);
+        promote_v1(&leader.broker, 2, 3, &[]);
+        self.gate(C).down.store(false, Ordering::SeqCst);
         leader
     }
 
@@ -1797,15 +1898,22 @@ fn a_session_older_than_the_epoch_is_fenced_again_before_it_brings_the_mark() {
         .position(|event| matches!(event, Accepted::Mark { epoch: 3, .. }));
     assert!(fence.is_some() && fence < mark, "{accepted:?}");
     assert_eq!(holder.fences_at(3), 1, "the session ended more than once");
-    // The mark reached x, so x was given up first.
+    // The mark reached x, so x was given up first. The follower then got r, from
+    // the leader's log: the one the leader still had buffered was sent at epoch
+    // 1, which the follower no longer takes.
+    assert!(
+        within(PATIENCE, || holder.inner.cluster_committed().get() == 2),
+        "the follower did not get r: {}",
+        holder.log()
+    );
+    assert!(!network.b_holds_x(), "{:?}", holder.inner.epoch_starts());
+    let shown = holder.inner.fetch(0, usize::MAX, 8).unwrap().records;
+    assert_eq!(shown.len(), 2);
     assert_eq!(
-        (
-            holder.inner.next_offset(),
-            holder.inner.cluster_committed().get()
-        ),
-        (1, 1),
+        shown[1].record.value, b"r",
         "a record of another leader is below the mark"
     );
+    assert_eq!(holder.inner.epoch_starts(), leader.broker.epoch_starts());
 }
 
 /// Liveness: the same for a rival's holder, whose history the leader waits for.
@@ -1857,4 +1965,173 @@ fn a_range_with_traffic_keeps_its_sessions_through_a_new_grant() {
             gate.inner.cluster_committed().get() == sequence
         }));
     }
+}
+
+/// A follower refused a record as `Fenced`, and before it was sent again its
+/// leader was granted a new epoch over the same sessions. Safety: the record is
+/// not sent at the new epoch before the follower was fenced at it, or it would
+/// file the record there. Liveness: it gets the record, on a quiet range, and
+/// with traffic.
+fn a_refused_record_after_a_new_grant(traffic: bool) {
+    let network = Network::new();
+    let leader = network.led_by_a();
+    let behind = network.gate(C);
+    behind.fenced.store(true, Ordering::SeqCst);
+    produce(&leader.broker, 1, PRODUCER, 1, "refused").unwrap();
+    assert_eq!(behind.inner.next_offset(), 1);
+    network.all_follow(2, A);
+    promote_v1(&leader.broker, 2, 2, &[]);
+    behind.fenced.store(false, Ordering::SeqCst);
+    let mut records = 2;
+    let caught_up = within(PATIENCE, || {
+        if traffic {
+            produce(&leader.broker, 2, PRODUCER, records, "traffic").unwrap();
+            records += 1;
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        behind.inner.next_offset() + 1 >= records
+    });
+    assert!(
+        caught_up,
+        "the follower holds {} of {records} records: {}",
+        behind.inner.next_offset(),
+        behind.log()
+    );
+    assert!(within(PATIENCE, || {
+        behind.inner.next_offset() == records && behind.inner.cluster_committed().get() == records
+    }));
+    assert_eq!(behind.inner.epoch_starts(), leader.broker.epoch_starts());
+}
+
+#[test]
+fn a_refused_record_reaches_a_quiet_follower_after_a_new_grant() {
+    a_refused_record_after_a_new_grant(false);
+}
+
+#[test]
+fn a_refused_record_reaches_a_busy_follower_after_a_new_grant() {
+    a_refused_record_after_a_new_grant(true);
+}
+
+/// Safety: A is granted a new epoch after it read one missed record for C and
+/// before it reads the next. That one is read at the new epoch, at which C was
+/// not fenced, so C would file it there: under an epoch that did not write it.
+/// The rule on inherited records relies on what a replica files where.
+fn a_grant_between_two_reads(at_the_start_of_a_session: bool) {
+    let network = Network::new();
+    let epoch = if at_the_start_of_a_session { 3 } else { 2 };
+    let granted = Arc::new(AtomicBool::new(false));
+    let on_read: OnRead = {
+        let granted = Arc::clone(&granted);
+        let followers = [B, C].map(|node| {
+            let inner = Arc::clone(&network.gate(node).inner);
+            (inner, network.nodes[node].meta.clone())
+        });
+        Box::new(move |broker, from| {
+            if from == 2 && !granted.swap(true, Ordering::SeqCst) {
+                for (follower, view) in &followers {
+                    follower.adopt_fencing_epoch(epoch);
+                    view.observe_holder(epoch, node_id(A));
+                    view.set(epoch);
+                }
+                promote_v1(broker, epoch, 3, &[]);
+            }
+            None
+        })
+    };
+    let behind = network.gate(C);
+    let leader = if at_the_start_of_a_session {
+        network.a_starts_again_and_c_lacks_two(on_read)
+    } else {
+        let leader = network.led_by(network.leader_read_through(on_read));
+        behind.fenced.store(true, Ordering::SeqCst);
+        let before = behind.turned_away.load(Ordering::SeqCst);
+        for sequence in 1..3 {
+            produce(&leader.broker, 1, PRODUCER, sequence, "missed").unwrap();
+        }
+        assert!(within(PATIENCE, || {
+            behind.turned_away.load(Ordering::SeqCst) >= before + 2
+        }));
+        behind.fenced.store(false, Ordering::SeqCst);
+        leader
+    };
+    assert!(
+        within(PATIENCE, || behind.inner.next_offset() == 3),
+        "the follower holds {} of 3 records: {}",
+        behind.inner.next_offset(),
+        behind.log()
+    );
+    assert!(granted.load(Ordering::SeqCst), "there was no such read");
+    assert_eq!(leader.broker.held_fencing_epoch(), epoch);
+    let starts = behind.inner.epoch_starts();
+    let filed = starts.iter().rfind(|entry| entry.start_offset <= 2);
+    assert_eq!(
+        filed.map(|entry| entry.epoch),
+        Some(1),
+        "epoch 1 wrote the record at offset 2: {starts:?}, {}",
+        behind.log()
+    );
+}
+
+#[test]
+fn a_grant_between_two_reads_at_the_start_of_a_session() {
+    a_grant_between_two_reads(true);
+}
+
+#[test]
+fn a_grant_between_two_reads_for_a_quiet_follower() {
+    a_grant_between_two_reads(false);
+}
+
+/// Liveness: a new leader's log cannot be read for a moment when a follower that
+/// lacks records connects. The leader has sent no round that would say so, and
+/// nobody writes.
+#[test]
+fn a_log_that_could_not_be_read_when_the_session_opened_is_read_again() {
+    let network = Network::new();
+    let mut failed = false;
+    let leader = network.a_starts_again_and_c_lacks_two(Box::new(move |_, from| {
+        (from == 1 && !std::mem::replace(&mut failed, true))
+            .then(|| CatchUpRead::Unavailable("the disk refuses the read".to_owned()))
+    }));
+    let behind = network.gate(C);
+    assert!(
+        within(PATIENCE, || behind.inner.next_offset() == 3),
+        "the follower holds {} of 3 records: {}",
+        behind.inner.next_offset(),
+        behind.log()
+    );
+    assert_eq!(behind.fences_at(2), 1, "over the session there is");
+    assert_eq!(behind.inner.epoch_starts(), leader.broker.epoch_starts());
+}
+
+/// Probe: a producer sends an inherited record again at a new epoch, over
+/// sessions fenced at the one before.
+#[test]
+fn probe_a_resend_over_a_session_older_than_the_epoch() {
+    let network = Network::new();
+    let leader = network.led_by_a();
+    for gate in &network.gates {
+        gate.fenced.store(true, Ordering::SeqCst);
+    }
+    produce(&leader.broker, 1, PRODUCER, 1, "r").unwrap_err();
+    for gate in &network.gates {
+        gate.fenced.store(false, Ordering::SeqCst);
+    }
+    network.all_follow(2, A);
+    promote_v1(&leader.broker, 2, 2, &[]);
+    let answer = produce(&leader.broker, 2, PRODUCER, 1, "r");
+    let starts: Vec<_> = network
+        .gates
+        .iter()
+        .map(|gate| (gate.inner.next_offset(), gate.fences_at(2), gate.inner.epoch_starts()))
+        .collect();
+    assert!(
+        starts.iter().all(|(_, _, starts)| {
+            let filed = starts.iter().rfind(|entry| entry.start_offset <= 1);
+            filed.is_some_and(|entry| entry.epoch == 1)
+        }),
+        "PROBE {answer:?} leader {:?} followers {starts:?}",
+        leader.broker.epoch_starts()
+    );
 }

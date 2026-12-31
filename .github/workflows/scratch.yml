@@ -1,0 +1,14 @@
+name: scratch quiet follower
+on: { push: { branches: [try/quiet-follower, try/quiet-follower-red, try/quiet-follower-red2] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, RUST_BACKTRACE: 1 }
+jobs:
+  new-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo test -p vtop-broker --locked --no-fail-fast --test quiet_follower --test inherited_records --test lease_deadline

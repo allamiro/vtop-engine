@@ -508,6 +508,20 @@ fn a_record_below_the_mark_is_acknowledged_without_a_second_look() {
     assert_eq!(range.produce(0), Ok(0));
     range.clock.passes_after_the_next_look(REFUSES);
     assert_eq!(range.produce(0), Ok(0));
+
+    // Also when the log goes on above the mark, and there it needs one.
+    range.renewed_at(REFUSES + 500);
+    for follower in &range.followers {
+        follower.set_online(false);
+    }
+    range.produce(1).expect_err("no quorum");
+    assert_eq!((range.records(), range.mark()), (2, 1));
+    range
+        .clock
+        .passes_after_the_next_look(REFUSES + 500 + REFUSES);
+    assert_eq!(range.produce(0), Ok(0));
+    range.renewed_at(2 * REFUSES + 1_000);
+    range.produce(1).expect_err("no quorum");
 }
 
 #[test]
