@@ -5,13 +5,13 @@ learned from it. It covers runs up to 2026-12-31. For a paper or a talk, start h
 of the round.
 
 **These are laboratory tests on rented cloud hosts. None of them is production use.** The hosts, disks, networks,
-kernels and process kills were real. A power loss was simulated on the host. The records were generated, and in one
-comparison of CPU use taken from a public log collection (BGL). No operator's own data was used, and no deployment outside the lab has reported a result yet
+kernels and process kills were real. A power loss was simulated on the host. The records were generated, except in one
+comparison of CPU use (BGL) and in the runs of v0.13.0 against Amazon S3 (SSH), which used public log collections. No operator's own data was used, and no deployment outside the lab has reported a result yet
 ([#738](https://github.com/allamiro/vtop-engine/issues/738)).
 
 ## The rounds
 
-All hosts were on-demand EC2 instances. The rounds on c6i.4xlarge ran in `us-east-1`. A round ran on one host at a time, unless its page says otherwise.
+All hosts were on-demand EC2 instances. The rounds on c6i.4xlarge ran in `us-east-1`. A round ran on one host at a time, unless its page says otherwise or the table names two.
 
 | Dates | VTOP | Host | What ran | Object store | Repeats | Results |
 |---|---|---|---|---|---|---|
@@ -23,8 +23,10 @@ All hosts were on-demand EC2 instances. The rounds on c6i.4xlarge ran in `us-eas
 | 2026-12-11 to 18 | v0.12.0-rc.4 | m6i.xlarge | cluster soak, 7 days: **failed**, 7 of 17 criteria. 9 of 167 planned faults ran | none | 1 | [verdict](https://github.com/allamiro/vtop-engine/tree/main/benchmarks/soak/results) |
 | 2026-12-23 | v0.12.7 | c6i.4xlarge | files, a syslog spool and a Kafka topic to object storage: crash, rotation, drain, latency, a corrupted read-back | MinIO on the host | 3 | [v0.12.7](aws-v0.12.7.md) |
 | 2026-12-27 | v0.12.16 | c6i.4xlarge | a syslog spool: kills, rotation, drain; a Kafka topic: store outages | MinIO on the host | 3 | [v0.12.16](aws-v0.12.16.md) |
+| 2026-12-31 | v0.13.0 | t4g.small in `us-east-1`, t4g.medium in `eu-west-1` | one log file to object storage: kills, a cut connection, packet loss, slow links | **Amazon S3** | 1 to 5 | [38 of 38 runs passed](https://github.com/allamiro/vtop-engine/tree/main/benchmarks/measurements/aws-s3-v0.13.0) |
 
-**Amazon S3 itself** was used by one run that is recorded here: the S3 compatibility suite on v0.11.1, 2026-11-23.
+**Amazon S3 itself** was used by two rounds that are recorded here: the runs of v0.13.0 in the last row, and the S3
+compatibility suite on v0.11.1, 2026-11-23.
 Of its 22 cases 17 ran and passed, 4 were not run and 1 does not apply ([S3 compatibility](../reference/s3-compatibility.md)).
 It ran from a GitHub-hosted runner.
 
@@ -38,6 +40,7 @@ The [Kafka comparison](kafka-comparison.md) ran on a laptop. The [plan for v0.11
 | Subject | What the runs support | What they do not support |
 |---|---|---|
 | Kills, rotation and store outages | On one host with MinIO, v0.12.16 lost no line of 74,700,000 in a syslog spool under 45 kills, and no record of 1,906,573 from a Kafka topic over 15 store outages | "VTOP never loses data". The [data-safety register](../reference/data-safety-register.md) lists losses in these releases that no cloud run showed ([below](#what-was-learned)) |
+| Amazon S3 | On v0.13.0, one engine archived a public log file (73 MB, in one run 32 MiB) to Amazon S3 in 38 runs, ten of them with a kill during the upload and four with the connection cut for 60 s. Every byte was read back and was right, and every range was committed once. In two of the four runs with the cut connection four objects also stayed in the bucket as second copies | "Nothing is stored twice", and anything about the replicated cluster, the Kafka or syslog sources, or a long outage of S3. The ten kills all came at the same stage, before the first commit, and ten without a loss still allow a rate of up to 26 % (95 % bound) |
 | Crash of all replicas | In 30 simulated power losses of all three replicas on one host, v0.11.1 lost no acknowledged record, and neither did Kafka with an fsync on every message. Kafka as shipped, which acknowledges before the disk has the record, lost some in 30 of 30 | "Zero loss is proven", or "Kafka loses data" without its settings. 30 crashes without a loss still allow a rate of up to 9.5 % (95 % bound) |
 | Failover | On v0.11.1 Kafka was faster after a `kill -9` of the leader (10.2 s against 19.6 s) and after an orderly stop (1.03 s against 7.03 s). After a network partition VTOP took 31.0 s and Kafka 30.0 s. Medians of 5 | Any time for a later release |
 | Throughput against Kafka | In a run that did not finish, Kafka produced 59 times as many 100-byte records per second, with one producer on one partition | "Comparable to Kafka" |
@@ -64,7 +67,7 @@ What a run showed against VTOP comes first.
 | 72-hour soak, v0.11.1 | It failed. The ledger grew because every scheduled prune after the third stopped at its cap. The memory check was wrong too: it compared engine processes across restarts | Fixed in v0.12.0 (#972, #973). The next soak passed |
 | Drain, v0.12.7 | A syslog spool larger than memory had the engine killed in 3 of 3 runs | Fixed in v0.12.10 (#1169). On AWS v0.12.16 then peaked at 433 MB |
 | Sizing, v0.12.0-rc.4 | Out of memory with 1,000,000 small files | Bounded in v0.12.6 (#1046, #1129). That size was not run on AWS again |
-| Store outages, v0.12.16 | After five outages of 20 s, with batches of 1,000 records, VTOP needed 349 to 609 s to catch up, Vector about 60 s | Partly addressed on `main` after the run (#1418), in no release up to v0.12.17, **not measured on AWS** (#1370) |
+| Store outages, v0.12.16 | After five outages of 20 s, with batches of 1,000 records, VTOP needed 349 to 609 s to catch up, Vector about 60 s | Partly addressed in v0.13.0 (#1418), **not measured on AWS** (#1370) |
 | Rotation, v0.11.1 | 2,031 lines of each run were archived twice after a file was rotated while the engine was stopped | Fixed for files in v0.12.0 (#977, #980, #984). A syslog spool still archives one object twice after a rotation |
 | Latency, v0.12.7 | A Kafka topic at 3,851 records/s of 1 KiB: half the records were in the store after 15.3 s, with Vector after 3.0 s (99 %: 56.1 s and 5.2 s) | Open. VTOP waits to fill a batch |
 | Corrupted read-back, v0.12.7 | With the read-back of one object in five corrupted, nothing corrupt was committed, but 104,351 of 300,000 records were archived twice | Documented: a batch that cannot be verified is written again |
@@ -95,8 +98,9 @@ and some are still in v0.12.17. Two examples:
 
 ## What is not measured on AWS
 
-- **Any release after v0.12.16.** That includes v0.12.17, and v0.13.0, which was not released when this page was written.
-- **Amazon S3 with v0.12.0 or later.** The rounds since then used MinIO on the same host.
+- **v0.12.17 and v0.13.1.** v0.13.0 ran only with one log file and one engine, not in a cluster.
+- **Amazon S3 with v0.12.0 or later, except for those runs of v0.13.0.** The other rounds since then used MinIO on the same
+  host, a local directory or no store.
 - A 7-day cluster soak that passes (#727), and a 72-hour engine soak of a release after v0.12.0-rc.3.
 - The time to catch up after an outage since #1418 (#1370).
 - Two classes of dedicated hardware (#737), the full Kafka throughput matrix (#596), failover on a current release (#597), and
