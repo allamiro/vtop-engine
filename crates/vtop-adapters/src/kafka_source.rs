@@ -84,6 +84,11 @@ const LEADER_SHARE: Duration = Duration::from_secs(1);
 /// first by the next pass.
 const CUT_CHECK_BUDGET: Duration = Duration::from_secs(WATERMARK_TIMEOUT_SECONDS);
 
+/// Why a range is not rebuilt as it was first cut.
+const LOG_MOVED_PAST: &str = "the partition's log no longer holds the range (retention or \
+                              compaction moved past it); what the client had fetched of it before \
+                              is still archived";
+
 /// How often the retention check runs. Retention moves on the scale of hours;
 /// a minute is free and keeps a broker round trip off the per-pass path.
 const RETENTION_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -2780,7 +2785,7 @@ impl KafkaSource {
                     partition: Some(key.1),
                     start: u64::try_from(start).unwrap_or_default(),
                     end: u64::try_from(end + 1).unwrap_or_default(),
-                    reason: "the partition's log no longer holds the range (retention or compaction moved past it)",
+                    reason: LOG_MOVED_PAST,
                     gone: true,
                 });
             }
@@ -6893,7 +6898,7 @@ impl SourceAdapter for KafkaSource {
                     partition: Some(p),
                     start: u64::try_from(start).unwrap_or_default(),
                     end: u64::try_from(until + 1).unwrap_or_default(),
-                    reason: "the partition's log no longer holds the range (retention or compaction moved past it)",
+                    reason: LOG_MOVED_PAST,
                     gone: true,
                 });
             }

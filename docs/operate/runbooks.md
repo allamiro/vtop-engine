@@ -403,7 +403,10 @@ retention has removed unread records* names the broker.
 consumer lag against the topic's `retention.ms` (`VtopSourceLagGrowing`); why
 the engine fell behind. **The count is the most it can be:** what the client had
 fetched before retention removed it is still archived. `vtopctl audit-coverage`
-shows what the archive holds of the partition. If only some partitions of a topic lost records, others
+cannot tell whether records are missing: a batch can go over the offsets that were
+removed, and the range then has no hole. Look at the batches of the partition in
+`vtopctl list-batches --json`. One that has fewer records (`record_count`) than
+offsets misses some, unless compaction or the markers of transactions explain it. If only some partitions of a topic lost records, others
 can have lost some without being counted, in releases before v0.13.0 or before the
 engine first looked at the log after a start: see
 [Kafka partitions that wait behind a backlog](troubleshooting.md#kafka-partitions-that-wait-behind-a-backlog).
@@ -412,8 +415,8 @@ engine first looked at the log after a start: see
 whoever relies on the archive. Raise the topic's retention above the engine's
 worst-case lag, and fix what made the engine fall behind.
 
-**When it is safe to ignore.** Never, unless the archive turns out to hold the
-whole range. What it does not hold is gone; the alert is the notice.
+**When it is safe to ignore.** Never, unless the archive turns out to hold every
+record of the range. What it does not hold is gone; the alert is the notice.
 
 ## VtopSourceReplayRefused
 
