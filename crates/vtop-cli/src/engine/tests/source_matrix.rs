@@ -1009,7 +1009,8 @@ fn cell(source: Source, scenario: Scenario) -> Cell {
             SyslogSpool => gap(NEVER_READ, never_read()),
             Kafka => NotShown(
                 "a running consumer fetches new records before this table can remove them. The \
-                 live Kafka suite removes them behind a full pass, and the loss is counted",
+                 live Kafka suite removes them once the client has dropped what it fetched, and \
+                 the loss is counted",
             ),
         },
         RemovedWhileStopped => match source {
