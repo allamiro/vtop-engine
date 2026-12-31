@@ -1316,7 +1316,12 @@ impl ReplicaPeerHandler for Gate {
         request: &ReplicaAppendRequest,
     ) -> Result<ReplicaAppendResponse, Refusal> {
         self.takes_records()?;
-        self.inner.apply_append_sent_by(peer, request)
+        let answer = self.inner.apply_append_sent_by(peer, request);
+        self.note(format!(
+            "append {} at {}: {answer:?}",
+            request.expected_base_offset, request.fencing_epoch
+        ));
+        answer
     }
 
     fn apply_append_batch(
@@ -1325,7 +1330,12 @@ impl ReplicaPeerHandler for Gate {
         requests: &[ReplicaAppendRequest],
     ) -> Result<ReplicaAppendResponse, Refusal> {
         self.takes_records()?;
-        self.inner.apply_append_batch_sent_by(peer, requests)
+        let answer = self.inner.apply_append_batch_sent_by(peer, requests);
+        self.note(format!(
+            "batch {} at {}: {answer:?}",
+            requests[0].expected_base_offset, requests[0].fencing_epoch
+        ));
+        answer
     }
 
     fn observe_hwm(&self, peer: Option<Uuid>, update: &CommittedHwmUpdate) -> Result<(), Refusal> {
@@ -2021,6 +2031,9 @@ fn a_grant_between_two_reads(at_the_start_of_a_session: bool) {
     let network = Network::new();
     let epoch = if at_the_start_of_a_session { 3 } else { 2 };
     let granted = Arc::new(AtomicBool::new(false));
+    let began = Instant::now();
+    let reads = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&reads);
     let on_read: OnRead = {
         let granted = Arc::clone(&granted);
         let followers = [B, C].map(|node| {
@@ -2028,7 +2041,15 @@ fn a_grant_between_two_reads(at_the_start_of_a_session: bool) {
             (inner, network.nodes[node].meta.clone())
         });
         Box::new(move |broker, from| {
+            seen.lock().unwrap().push(format!(
+                "{:?} read from {from}, log ends at {}",
+                began.elapsed(),
+                broker.local_offsets().1
+            ));
             if from == 2 && !granted.swap(true, Ordering::SeqCst) {
+                seen.lock()
+                    .unwrap()
+                    .push(format!("{:?} GRANT", began.elapsed()));
                 for (follower, view) in &followers {
                     follower.adopt_fencing_epoch(epoch);
                     view.observe_holder(epoch, node_id(A));
@@ -2047,7 +2068,12 @@ fn a_grant_between_two_reads(at_the_start_of_a_session: bool) {
         behind.fenced.store(true, Ordering::SeqCst);
         let before = behind.turned_away.load(Ordering::SeqCst);
         for sequence in 1..3 {
-            produce(&leader.broker, 1, PRODUCER, sequence, "missed").unwrap();
+            let sent = began.elapsed();
+            produce(&leader.broker, 1, PRODUCER, sequence, "missed").unwrap_or_else(|refused| {
+                panic!(
+                    "WHY sequence {sequence} sent at {sent:?}, refused at {:?}: {refused:?}\nleader's epoch {}\nREADS {:#?}\nB\n{}\nC\n{}",
+                    began.elapsed(), leader.broker.held_fencing_epoch(), reads.lock().unwrap(), network.gate(B).log(), behind.log())
+            });
         }
         assert!(within(PATIENCE, || {
             behind.turned_away.load(Ordering::SeqCst) >= before + 2

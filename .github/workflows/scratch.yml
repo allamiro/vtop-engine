@@ -1,0 +1,49 @@
+name: scratch quiet follower
+on: { push: { branches: [try/quiet-follower-red3] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, RUST_BACKTRACE: 1 }
+jobs:
+  build-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          set -euo pipefail
+          mkdir bins
+          cargo test -p vtop-broker --locked --no-run --test quiet_follower --test networked_replication --test inherited_records --message-format=json \
+            | python3 -c '
+          import json, shutil, sys
+          for line in sys.stdin:
+              d = json.loads(line)
+              if d.get("executable") and "test" in d["target"]["kind"]:
+                  shutil.copy(d["executable"], "bins/" + d["target"]["name"])'
+          ls -l bins; tar czf bins.tgz bins
+      - uses: actions/upload-artifact@v4
+        with: { name: tests, path: bins.tgz }
+  grants:
+    name: grants ${{ matrix.part }}
+    needs: build-tests
+    strategy: { fail-fast: false, matrix: { part: [1, 2, 3, 4] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@v4
+        with: { name: tests }
+      - run: |
+          tar xzf bins.tgz; cd crates/vtop-broker
+          for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+          cat > /tmp/one.sh <<'X'
+          o=/tmp/o-$1
+          ../../bins/inherited_records a_grant_between_two_reads_for > $o 2>&1; rc=$?
+          echo "RUN grant rc=$rc"
+          [ $rc = 0 ] || { echo "ODD $1"; grep -A60 'WHY\|panicked' $o | cut -c1-330; }
+          rm -f $o
+          X
+          seq 1000000 | timeout 1200 xargs -P 12 -n 1 bash /tmp/one.sh > /tmp/all || true
+          grep '^RUN' /tmp/all | sort | uniq -c; grep -v '^RUN' /tmp/all | head -200
+          ! grep -q '^ODD' /tmp/all
