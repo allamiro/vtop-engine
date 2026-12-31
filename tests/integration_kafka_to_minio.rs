@@ -3341,14 +3341,21 @@ async fn read_ten_at_a_time(
 /// goes on at offset 50, and the look after it finds nothing: forty records
 /// were gone without a word. Under `latest` the client went on at the END of
 /// the log, and skipped the fifty that were left as well.
+///
+/// That needs a client that has dropped what it fetched ahead, as it does when
+/// the full topic is paused: without room for its buffers. With room the topic
+/// is not paused (#1370), and what the client had fetched is still read. Either
+/// way no record is missing without being counted.
 #[tokio::test]
 #[ignore = "requires a running Kafka broker"]
 async fn records_removed_between_two_looks_are_counted_and_the_rest_is_read() {
-    for reset in ["earliest", "latest"] {
+    let cases = [("earliest", 0), ("latest", 0), ("earliest", usize::MAX)];
+    for (reset, room) in cases {
         let (topic, _cleanup) = fresh_topic("between_looks", 0).await;
         let mut cfg = kafka_cfg(&bootstrap(), &unique_group("between-looks"));
         cfg.auto_offset_reset = reset.into();
-        let mut adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        let adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
+        let mut adapter = adapter.with_room_for_buffers(room);
         // Empty passes, so that the partition has a start under latest too.
         for _ in 0..8 {
             read_pass(&mut adapter, &[kafka_source(&topic)]).await;
@@ -3361,11 +3368,20 @@ async fn records_removed_between_two_looks_are_counted_and_the_rest_is_read() {
         assert!(next < 50, "{reset}: precondition: {read:?}");
 
         delete_below(&topic, 50).await;
-        let all =
-            |read: &[(i64, i64)], lost| lost > 0 && read.last().is_some_and(|last| last.1 == 99);
+        let records = |read: &[(i64, i64)]| read.iter().map(|r| r.1 - r.0 + 1).sum::<i64>();
+        let all = |read: &[(i64, i64)], lost: u64| {
+            let settled = records(read) + i64::try_from(lost).unwrap() >= 100 - next;
+            settled && read.last().is_some_and(|last| last.1 == 99)
+        };
         let (read, lost) = read_ten_at_a_time(&mut adapter, &topic, all).await;
-        assert_eq!(read[0].0, 50, "{reset}: {read:?}");
-        assert_eq!(i64::try_from(lost).unwrap(), 50 - next, "{reset}");
+        let lost = i64::try_from(lost).unwrap();
+        assert!(read.windows(2).all(|r| r[0].1 < r[1].0), "{read:?}");
+        if room == 0 {
+            assert_eq!((read[0].0, lost), (50, 50 - next), "{reset}: {read:?}");
+            assert_eq!(records(&read), 50, "{reset}: {read:?}");
+        }
+        // A look between the two can count what the client still has.
+        assert!(lost <= 50 - next, "{reset}: {lost} lost, {read:?}");
     }
 }
 
@@ -3395,8 +3411,8 @@ async fn the_marker_of_a_transaction_is_not_a_lost_record() {
     let mut adapter = KafkaSource::new(cfg, TelemetryFormat::Cef).unwrap();
     let ten = |read: &[(i64, i64)], _| read.last().is_some_and(|last| last.1 >= 9);
     read_ten_at_a_time(&mut adapter, &topic, ten).await;
-    // The marker follows the records, and comes with a later pass: the
-    // partition was paused when the pass was full.
+    // The marker follows the records, and comes with a later pass: this one
+    // ended when it was full.
     for _ in 0..16 {
         read_pass(&mut adapter, &[kafka_source(&topic)]).await;
     }
@@ -4142,14 +4158,29 @@ async fn a_replay_whose_range_the_log_no_longer_holds_is_refused_and_read_on() {
 /// half already read is no longer held, and it is archived on its own.
 /// Before, it was held as rebuilding for as long as the partition stayed
 /// idle.
+///
+/// The client delivers nothing only if it has dropped what it fetched ahead:
+/// without room for the topic's buffers. With room it still has the rest of the
+/// window (#1370). The bound is refused all the same, and the rest is archived.
 #[tokio::test]
 #[ignore = "requires a running Kafka broker"]
 async fn a_rebuild_whose_remaining_range_expires_on_an_idle_partition_is_refused() {
+    expire_the_rest_of_a_rebuild(false).await;
+    expire_the_rest_of_a_rebuild(true).await;
+}
+
+async fn expire_the_rest_of_a_rebuild(room: bool) {
     let (topic, _cleanup) = fresh_topic("expired_rebuild", 20).await;
     let dir = tempfile::tempdir().unwrap();
     let db = format!("sqlite://{}", dir.path().join("state.db").display());
     let group = unique_group("expired-rebuild");
     let mut engine = engine_on(&db, dir.path(), &topic, &group).await;
+    if !room {
+        let kafka = engine.config.sources.kafka.clone().unwrap();
+        let kafka = KafkaSource::new(kafka, TelemetryFormat::Raw).unwrap();
+        let kafka = Box::new(kafka.with_room_for_buffers(0));
+        engine.adapters.insert(SOURCE, kafka);
+    }
     let mock = std::sync::Arc::new(vtop_upload::MockBackend::new().with_throttled_manifest_puts(1));
     let (_, end, orphan) = fail_first_window(&mut engine, &mock).await;
     assert_eq!(end, 19);
@@ -4167,15 +4198,13 @@ async fn a_rebuild_whose_remaining_range_expires_on_an_idle_partition_is_refused
     // The first pass reads half the window, the log then loses the rest, and
     // the second finds that out: all in one call.
     let committed = commit_through(&mut engine, 9).await;
-    assert_eq!(
-        committed
-            .iter()
-            .map(|(s, e, _)| (*s, *e))
-            .collect::<Vec<_>>(),
-        vec![(0, 9)],
-        "the half already read is archived on its own"
-    );
-    assert_ne!(committed[0].2, orphan, "it is not the failed window");
+    let ranges: Vec<_> = committed.iter().map(|(s, e, _)| (*s, *e)).collect();
+    if room {
+        assert_eq!(ranges, [(0, 19)], "what the client had is archived");
+    } else {
+        assert_eq!(ranges, [(0, 9)], "the half already read, on its own");
+        assert_ne!(committed[0].2, orphan, "it is not the failed window");
+    }
     assert_eq!(mock.version_count(&orphan), 1, "the orphan is untouched");
     assert!(refused() > before, "the bound is counted refused");
     assert!(passes.load(std::sync::atomic::Ordering::SeqCst) >= 2);
