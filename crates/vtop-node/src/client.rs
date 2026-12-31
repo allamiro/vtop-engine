@@ -17,8 +17,8 @@ use tokio_rustls::TlsConnector;
 use uuid::Uuid;
 use vtop_protocol::{
     read_frame, write_frame, ClientHello, Durability, ErrorCode, ErrorResponse, FetchRequest,
-    Message, ProduceRecord, ProduceRequest, ProtocolLimits, ReplicaStatusRequest, Role,
-    WindowUpdate, WireFrame, PROTOCOL_MAJOR,
+    Message, ProduceRecord, ProduceRequest, ProduceResponse, ProtocolLimits, ReplicaStatusRequest,
+    Role, WindowUpdate, WireFrame, PROTOCOL_MAJOR,
 };
 
 const LIMITS: ProtocolLimits = ProtocolLimits {
@@ -369,6 +369,38 @@ fn refusal_is_definite(code: ErrorCode) -> bool {
     )
 }
 
+/// What the next answer's `committed_next_offset` is counted from, after one to
+/// a batch of `count` records, or what is wrong with this one. `expected` is
+/// what the answer before gave.
+///
+/// A batch that is only a resend is answered with where the range is committed
+/// now, and moves that only if it had no quorum before. So it has to lie below
+/// that, and what comes next is counted anew.
+fn next_expected(
+    expected: Option<u64>,
+    count: u64,
+    response: &ProduceResponse,
+) -> Result<Option<u64>, String> {
+    let committed = response.committed_next_offset;
+    let outcomes = &response.outcomes;
+    if !outcomes.is_empty() && outcomes.iter().all(|outcome| outcome.duplicate) {
+        return match outcomes.iter().find(|outcome| outcome.offset >= committed) {
+            Some(above) => Err(format!(
+                "committed_next_offset {committed} after a resend of {count} records, one of \
+                 them at offset {}",
+                above.offset
+            )),
+            None => Ok(None),
+        };
+    }
+    match expected.map(|next| next + count) {
+        Some(expected) if committed != expected => Err(format!(
+            "committed_next_offset {committed} after acking {count} records; expected {expected}"
+        )),
+        _ => Ok(Some(committed)),
+    }
+}
+
 /// Produce with per-batch acks. Exit contract for scripts:
 /// - success: prints `produce_done`, exit 0
 /// - server vanished mid-stream (chaos): prints `produce_interrupted
@@ -390,6 +422,7 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
     // correct broker. Anchoring on the first observed offset keeps the invariant
     // that matters (each ack advances the range by exactly the records acked)
     // without assuming the range started empty or that this producer owns it.
+    // A resend is not counted ([`next_expected`]).
     let mut expected_next_offset: Option<u64> = None;
     persist_acked(args.acked_file.as_ref(), args.first_sequence)?;
     let mut history = match args.history.as_ref() {
@@ -443,7 +476,6 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
             })
             .collect();
         request_id += 1;
-        let expected_offset = expected_next_offset.map(|next| next + count);
         if let Some(history) = history.as_mut() {
             history.event(fields([
                 ("op", "produce".into()),
@@ -487,20 +519,14 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
             match reply.message {
                 Message::ProduceResponse(response) => {
                     let offsets: Vec<u64> = response.outcomes.iter().map(|o| o.offset).collect();
-                    if let Some(expected) = expected_offset {
-                        if response.committed_next_offset != expected {
-                            return Err(ProduceBatchError::AckedOutOfPlace {
-                                committed_next_offset: response.committed_next_offset,
-                                offsets,
-                                message: format!(
-                                    "committed_next_offset {} after acking {count} records; \
-                                     expected {expected}",
-                                    response.committed_next_offset
-                                ),
-                            });
-                        }
+                    match next_expected(expected_next_offset, count, &response) {
+                        Ok(next) => Ok((response.committed_next_offset, offsets, next)),
+                        Err(message) => Err(ProduceBatchError::AckedOutOfPlace {
+                            committed_next_offset: response.committed_next_offset,
+                            offsets,
+                            message,
+                        }),
                     }
-                    Ok((response.committed_next_offset, offsets))
                 }
                 Message::Error(ErrorResponse { code, message, .. }) => {
                     Err(ProduceBatchError::Refused { code, message })
@@ -510,21 +536,24 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
                 ))),
             }
         };
-        let outcome: Result<(u64, Vec<u64>), ProduceBatchError> = if args.request_timeout_ms == 0 {
-            exchange.await
-        } else {
-            let limit = std::time::Duration::from_millis(args.request_timeout_ms);
-            match tokio::time::timeout(limit, exchange).await {
-                Ok(outcome) => outcome,
-                Err(_) => Err(ProduceBatchError::Interrupted(format!(
-                    "no answer to a {count}-record batch within {} ms",
-                    args.request_timeout_ms
-                ))),
-            }
-        };
+        let outcome: Result<(u64, Vec<u64>, Option<u64>), ProduceBatchError> =
+            if args.request_timeout_ms == 0 {
+                exchange.await
+            } else {
+                let limit = std::time::Duration::from_millis(args.request_timeout_ms);
+                match tokio::time::timeout(limit, exchange).await {
+                    Ok(outcome) => outcome,
+                    Err(_) => Err(ProduceBatchError::Interrupted(format!(
+                        "no answer to a {count}-record batch within {} ms",
+                        args.request_timeout_ms
+                    ))),
+                }
+            };
         if let Some(history) = history.as_mut() {
             let (mut kind, offset, offsets, error) = match &outcome {
-                Ok((next, offsets)) => ("ok", Some(*next), Some(offsets.as_slice()), None),
+                Ok((committed, offsets, _)) => {
+                    ("ok", Some(*committed), Some(offsets.as_slice()), None)
+                }
                 Err(ProduceBatchError::AckedOutOfPlace {
                     committed_next_offset,
                     offsets,
@@ -583,13 +612,13 @@ pub async fn produce(config: &ClientConfig, args: ProduceArgs) -> Result<i32, St
             history.event(event)?;
         }
         match outcome {
-            Ok((committed_next_offset, _)) => {
+            Ok((_, _, next)) => {
                 let latency = sent_at.elapsed();
                 // Stamped on the answer, before the floor's fsync below: the
                 // ack log is the benchmark's acknowledgement time, and local
                 // checkpoint I/O is not the cluster's latency (#613 review).
                 let acked_at = u128::from(unix_micros()?);
-                expected_next_offset = Some(committed_next_offset);
+                expected_next_offset = next;
                 acked += count;
                 persist_acked(args.acked_file.as_ref(), args.first_sequence + acked)?;
                 if let Some(file) = ack_log.as_mut() {
@@ -1122,5 +1151,44 @@ mod history_tests {
         assert_eq!(key_sequence(&42u64.to_be_bytes()), Some(42));
         assert_eq!(key_sequence(b"k"), None);
         assert_eq!(key_sequence(&[0u8; 9]), None);
+    }
+}
+
+#[cfg(test)]
+mod resend_tests {
+    use super::*;
+    use vtop_protocol::ProduceOutcome;
+
+    fn answer(offsets: std::ops::Range<u64>, duplicate: bool, committed: u64) -> ProduceResponse {
+        ProduceResponse {
+            outcomes: offsets
+                .map(|offset| ProduceOutcome { offset, duplicate })
+                .collect(),
+            committed_next_offset: committed,
+        }
+    }
+
+    /// #727: a producer starts over while the range is committed through 180 of
+    /// its 200 records. It has to get as far as the last batch, the only one
+    /// that moves the mark.
+    #[test]
+    fn a_producer_that_starts_over_does_not_expect_a_resend_to_move_the_mark() {
+        let mut expected = None;
+        for first in (0..180).step_by(20) {
+            expected = next_expected(expected, 20, &answer(first..first + 20, true, 180)).unwrap();
+        }
+        expected = next_expected(expected, 20, &answer(180..200, true, 200)).unwrap();
+        // New records are counted, from the first of them on.
+        expected = next_expected(expected, 20, &answer(200..220, false, 220)).unwrap();
+        assert_eq!(expected, Some(220));
+        assert!(next_expected(expected, 20, &answer(220..240, false, 241)).is_err());
+    }
+
+    #[test]
+    fn a_resend_answered_with_a_mark_below_it_is_an_error() {
+        assert!(next_expected(None, 20, &answer(180..200, true, 180)).is_err());
+        assert!(next_expected(None, 20, &answer(170..190, true, 189)).is_err());
+        let whole = next_expected(None, 20, &answer(170..190, true, 190));
+        assert_eq!(whole, Ok(None));
     }
 }
