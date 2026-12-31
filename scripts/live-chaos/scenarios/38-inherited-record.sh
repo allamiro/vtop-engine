@@ -16,9 +16,9 @@
 #   3. A leads with C's vote. B may hold another record in the place of r, so
 #      A shows its readers what is below its mark and no more. A leader stores
 #      its mark about once a second, so the kill at 1 decides which mark A comes
-#      back with, and the scenario reads it from A's disk. Below the first
-#      records: they wait too, and a reader is refused at the mark. At their
-#      end: a reader gets them all and nothing waits but r;
+#      back with, and the scenario reads it from A's disk. If acknowledged
+#      records are above it, they wait too: a reader gets what is below the
+#      mark, and is refused there. If none are, only r waits;
 #   4. r is sent again. A and C both store it, and it is refused: B's leader
 #      would cut it. It was acknowledged here before the fix;
 #   5. one new record ends that. It is A's own, and a replica that holds it
@@ -37,8 +37,10 @@
 #   * SAFETY: every acknowledged record is read back byte-exact, at the end
 #     and from whoever serves in between.
 #   * SAFETY: r is refused, retryably, as long as B may hold another record
-#     there. A reader never sees r meanwhile, and is refused, not told that the
-#     log ends, if acknowledged records are above A's mark.
+#     there, and no reader is shown it, before and after it is on a quorum.
+#   * SAFETY: a reader that asks at A's mark is refused, not told that the log
+#     ends, if acknowledged records are above it. One that stops by itself at
+#     the mark it was told does not learn of them (limitations.md).
 #   * LIVENESS: one new record, or B's return without a record of its own,
 #     ends the refusals, and vtop_broker_boundary_pending goes back to 0.
 #   * LIVENESS: with every node up, quorum produce is served within two lease
@@ -48,8 +50,9 @@
 # When the kills did not leave the logs as described, the shape was not
 # reached: the scenario says which log was wrong and exits 77 (SKIP).
 #
-# Knobs: CHAOS_38_SEED picks whether x is written (logged, so a failure
-# replays); CHAOS_38_RIVAL=1 or 0 decides it instead.
+# Knobs: CHAOS_38_SEED picks whether x is written, and whether A is killed only
+# once it has stored its mark (logged, so a failure replays); CHAOS_38_RIVAL and
+# CHAOS_38_STORED, 1 or 0, decide them instead.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
 export CHAOS_SEGMENT_FORMAT=v1
@@ -61,11 +64,13 @@ SEED="${CHAOS_38_SEED:-$RANDOM}"
 require_integer_in_range CHAOS_38_SEED "$SEED" 0 4294967295
 RIVAL="${CHAOS_38_RIVAL:-$((SEED % 4 == 0 ? 0 : 1))}"
 require_integer_in_range CHAOS_38_RIVAL "$RIVAL" 0 1
+STORED="${CHAOS_38_STORED:-$((SEED / 4 % 2))}"
+require_integer_in_range CHAOS_38_STORED "$STORED" 0 1
 SHARED=200
 BATCH=20
 # How long a leader may take once nothing is in its way.
 LEAD_SECONDS=$((2 * LEASE_DURATION_MS / 1000 + ELECTION_TIMEOUT_SECONDS))
-log "seed=$SEED rival=$RIVAL shared=$SHARED"
+log "seed=$SEED rival=$RIVAL stored=$STORED shared=$SHARED"
 
 metrics_of() { data_metrics_addr $(($1 + 10)); }
 # The range's epoch now. A leader on a loaded host can lose its lease and take
@@ -103,7 +108,8 @@ entries_at_start() {
 # mark_on_disk <candidate>: the committed mark a stopped candidate left, 0 when
 # it never stored one. The file holds two frames of 52 bytes, each with the mark
 # at byte 12 as a big-endian u64; the higher one is the newer
-# (committed_floor.rs).
+# (committed_floor.rs). The checksums are not checked: a kill tears no write
+# this small, and a mark misread here fails the scenario.
 mark_on_disk() {
   python3 -c '
 import pathlib, sys
@@ -154,7 +160,7 @@ $1, not $((SHARED + 1)): $(tail -1 "$WORKDIR/logs/$1.log")"
 }
 
 not_reached() {
-  log "RESULT seed=$SEED rival=$RIVAL a=${A:-?} b=${B:-?} c=${C:-?} (shape not reached)"
+  log "RESULT seed=$SEED rival=$RIVAL stored=$STORED a=${A:-?} b=${B:-?} c=${C:-?} (shape not reached)"
   log "SKIP: $*"
   check_control_history
   exit 77
@@ -195,6 +201,14 @@ for n in "$B" "$C"; do
   await_metric_at_least "$(metrics_of "$n")" vtop_broker_local_committed_offset "$SHARED" \
     "candidate $n must hold the first records before it is killed"
 done
+if [[ "$STORED" == 1 ]]; then
+  deadline=$((SECONDS + 20))
+  until [[ "$(mark_on_disk "$A")" == "$SHARED" ]]; do
+    [[ $SECONDS -lt $deadline ]] \
+      || fail "A=$A leads and has not stored its mark of $SHARED within 20s, but $(mark_on_disk "$A")"
+    sleep 0.2
+  done
+fi
 kill9_pid "${PIDS[$B]}"
 kill9_pid "${PIDS[$C]}"
 leave_on_one_disk r "$A" 1 "$SHARED"
@@ -217,7 +231,7 @@ log "B=$B led at epoch $EPOCH_2 with the vote of C=$C and died \
 $([[ "$RIVAL" == 1 ]] && echo "with x, which nobody else has" || echo "without a record")"
 
 # --- 3. A leads again -----------------------------------------------------------
-# Nobody led while A was up since, so this is the mark it leads with.
+# A has been down since, and nobody leads until it is up: it leads with this.
 MARK="$(mark_on_disk "$A")" || fail "the mark A=$A left on its disk could not be read"
 [[ "$MARK" -le "$SHARED" ]] \
   || fail "A=$A left the mark $MARK, above the $SHARED records a quorum ever stored"
@@ -237,47 +251,46 @@ read -r LEADS EPOCH_3 <<<"$(next_leader "$EPOCH_2" "$LEAD_SECONDS" "$A" "$C")" |
 # What A shows meanwhile. Noted here and judged after the resend, so that a
 # build with the bug is judged by the history checker first.
 WRONG=""
-pending() { sample_metric "$(metrics_of "$A")" vtop_broker_boundary_pending; }
-expect_pending() { # <when>
-  local is
-  is="$(pending)" || is="unreadable"
-  [[ "$is" == "$PENDING" ]] \
-    || WRONG+="vtop_broker_boundary_pending is $is$1, not $PENDING, with the mark at $MARK; "
-}
-expect_pending ""
-[[ "$(probe_readyz "$(metrics_of "$A")")" == 200 ]] \
-  || WRONG+="the node is not ready, so the write that ends the wait may not reach it; "
-# A reader gets what is below the mark, and at the mark it is refused if
-# acknowledged records are above it. It has to ask there: `verify` stops by
-# itself once it has read up to the mark it was told.
-read_from() { # <offset> <name>
+# read_from <offset> <log>: what a reader is told that starts there.
+read_from() {
   "$VTOP_NODE" verify --client-config "$(emit_client_config_at_epoch "$(epoch_now)")" \
     --addr "$(candidate_native_addr "$A")" --from-offset "$1" --max-offset-gaps 0 \
     > "$WORKDIR/logs/$2.log" 2>&1
 }
-expect_read() { # <what> <name> <records>
-  grep -q "verify_done records=$3 next_offset=$MARK gaps=0 high_watermark=$MARK\$" \
-    "$WORKDIR/logs/$2.log" \
-    || WRONG+="$1, with the mark at $MARK: $(tail -1 "$WORKDIR/logs/$2.log"); "
+# told <log> <records>: whether it got exactly these, and then the mark.
+told() {
+  grep -q "verify_done records=$2 next_offset=$MARK gaps=0 high_watermark=$MARK\$" \
+    "$WORKDIR/logs/$1.log"
 }
-if [[ "$MARK" -gt 0 ]]; then
-  read_from 0 read-below-the-mark || true
-  expect_read "a reader did not get the records below the mark and no more" \
-    read-below-the-mark "$MARK"
-fi
-if read_from "$MARK" read-at-the-mark; then
-  if [[ "$PENDING" == 1 ]]; then
-    WRONG+="a reader at the mark $MARK was told that the log ends: \
-$(tail -1 "$WORKDIR/logs/read-at-the-mark.log"); "
-  else
-    expect_read "a reader at the end got something else" read-at-the-mark 0
+# judge_what_a_shows <before|after>: the gauge, and a reader below the mark and
+# at it. It has to ask at the mark: `verify` stops by itself when it has read up
+# to the mark it was told.
+judge_what_a_shows() {
+  local when="$1 the resend" below="read-below-the-mark-$1" at="read-at-the-mark-$1" is
+  is="$(sample_metric "$(metrics_of "$A")" vtop_broker_boundary_pending)" || is="unreadable"
+  [[ "$is" == "$PENDING" ]] \
+    || WRONG+="$when: vtop_broker_boundary_pending is $is, not $PENDING; "
+  if [[ "$MARK" -gt 0 ]]; then
+    read_from 0 "$below" || true
+    told "$below" "$MARK" || WRONG+="$when: a reader did not get the $MARK records below the mark \
+and no more: $(tail -1 "$WORKDIR/logs/$below.log"); "
   fi
-elif [[ "$PENDING" == 0 ]] \
-  || ! grep -q "fetch rejected: Overloaded end of what this leader can show yet" \
-    "$WORKDIR/logs/read-at-the-mark.log"; then
-  WRONG+="a reader at the mark $MARK was refused, and not for a wait: \
-$(tail -1 "$WORKDIR/logs/read-at-the-mark.log"); "
-fi
+  if read_from "$MARK" "$at"; then
+    if [[ "$PENDING" == 1 ]]; then
+      WRONG+="$when: a reader at the mark was told that the log ends: \
+$(tail -1 "$WORKDIR/logs/$at.log"); "
+    elif ! told "$at" 0; then
+      WRONG+="$when: a reader at the end was shown more: $(tail -1 "$WORKDIR/logs/$at.log"); "
+    fi
+  elif [[ "$PENDING" == 0 ]] || ! grep -q \
+    "fetch rejected: Overloaded end of what this leader can show yet" "$WORKDIR/logs/$at.log"; then
+    WRONG+="$when: a reader at the mark was refused, and not for a wait: \
+$(tail -1 "$WORKDIR/logs/$at.log"); "
+  fi
+}
+judge_what_a_shows before
+[[ "$(probe_readyz "$(metrics_of "$A")")" == 200 ]] \
+  || WRONG+="the node is not ready, so the write that ends the wait may not reach it; "
 
 # --- 4. r is sent again ---------------------------------------------------------
 REFUSED=0
@@ -319,7 +332,13 @@ if [[ "$ACKNOWLEDGED" == 1 ]]; then
 record there (#727); ${LEADS:-nobody} leads after that"
 fi
 log "r refused twice: $(tail -1 "$WORKDIR/logs/r.log")"
-expect_pending " after the resend"
+# C has r now. A that lost its lease and took it again has counted r, and waits
+# for that: the mark says nothing about this one any more.
+if [[ "$(epoch_now)" == "$EPOCH_3" ]]; then
+  judge_what_a_shows after
+else
+  log "A=$A no longer leads at epoch $EPOCH_3: what it shows after the resend is not judged"
+fi
 # The line an operator is sent to by the alert; the node looks once a second.
 deadline=$((SECONDS + 10))
 until grep -q "another leader may have written others at the same offsets.* rival_epoch=$EPOCH_2 " \
@@ -330,7 +349,7 @@ until grep -q "another leader may have written others at the same offsets.* riva
   fi
   sleep 0.2
 done
-[[ -z "$WRONG" ]] || fail "while r waits: $WRONG"
+[[ -z "$WRONG" ]] || fail "while r waits, with the mark at $MARK of $SHARED: $WRONG"
 
 # --- 5. what ends the wait --------------------------------------------------------
 if [[ "$RIVAL" == 1 ]]; then
@@ -386,5 +405,5 @@ done
 LAST=$((LAST + 1))
 serve_and_check "$LEADS"
 log "all $ACKED acknowledged records read back byte-exact from candidate $LEADS"
-log "RESULT seed=$SEED rival=$RIVAL a=$A b=$B c=$C mark=$MARK epochs=$EPOCH_1,$EPOCH_2,$EPOCH_3,$EPOCH_5 \
+log "RESULT seed=$SEED rival=$RIVAL stored=$STORED a=$A b=$B c=$C mark=$MARK epochs=$EPOCH_1,$EPOCH_2,$EPOCH_3,$EPOCH_5 \
 refused=$REFUSED served_without_a=$SERVED serving=$LEADS"
