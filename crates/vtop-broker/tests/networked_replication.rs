@@ -342,7 +342,6 @@ impl SlowFollower {
 }
 
 struct NetworkHarness {
-    _dirs: Vec<TempDir>,
     _runtime: Runtime,
     /// Keep peer accept loops alive for the harness lifetime.
     _server_abort: Vec<tokio::task::AbortHandle>,
@@ -361,6 +360,9 @@ struct NetworkHarness {
     follower1_lose_ack: Arc<AtomicBool>,
     /// Follower 1's [`GatedFollower::fencing`]; only a gated harness reads it.
     follower1_fencing: Arc<Fencing>,
+    /// Dropped last: a follower writes to its directory until the runtime has
+    /// ended, and reports the write that fails.
+    _dirs: Vec<TempDir>,
 }
 
 fn spawn_follower_server(
@@ -2815,7 +2817,11 @@ fn a_leader_says_that_a_follower_does_not_take_it_for_the_lease_holder() {
 /// the leader took every `Fenced` for an epoch change (#727).
 #[test]
 fn a_leader_says_why_a_follower_refuses_a_stale_producer() {
-    let lines = leaders_lines_about_refused_appends("stale producer");
+    // The first refusal can be of the round or of the leader's log: the session
+    // that was open when the leader was attached ends at any time after that
+    // (`reconcile_followers_against`), and the next one sends the record from
+    // the log. The two lines share a rate limit.
+    let lines = lines_with("it refused a", "stale producer");
     assert_eq!(lines.len(), 1, "one line for three refusals: {lines:?}");
     for part in [
         FOLLOWER_1.to_string(),
