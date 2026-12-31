@@ -1,0 +1,131 @@
+name: scratch round epoch
+on: { push: { branches: ['try/round-epoch*'] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, RUST_BACKTRACE: 1 }
+jobs:
+  lint:
+    if: github.ref_name == 'try/round-epoch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable, components: "rustfmt, clippy" }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-broker -p vtop-node --all-targets --locked -- -D warnings
+  tests:
+    name: tests ${{ matrix.crate }}
+    if: github.ref_name == 'try/round-epoch'
+    strategy: { fail-fast: false, matrix: { crate: [vtop-broker, vtop-node] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          rc=0; cargo test -p ${{ matrix.crate }} --locked --no-fail-fast > all.txt 2>&1 || rc=$?
+          grep -E 'FAILED$|^error: [0-9]|^test result' all.txt || true
+          grep -vE ' \.\.\. ok$|^(warning|error): replica' all.txt | tail -c 60000 || true
+          exit "$rc"
+  new-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo test -p vtop-broker --locked --no-fail-fast --test inherited_records
+      - if: always()
+        run: cargo test -p vtop-node --locked --no-fail-fast --bin vtop-node -- round_epoch resend_tests
+  build-tests:
+    if: github.ref_name == 'try/round-epoch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          set -euo pipefail
+          mkdir bins
+          cargo test -p vtop-broker --locked --no-run --test quiet_follower --test networked_replication --test inherited_records --message-format=json \
+            > built.json
+          cargo test -p vtop-node --locked --no-run --bin vtop-node --message-format=json >> built.json
+          python3 -c '
+          import json, shutil, sys
+          for line in open("built.json"):
+              d = json.loads(line)
+              if d.get("executable") and d["profile"]["test"]:
+                  shutil.copy(d["executable"], "bins/" + d["target"]["name"])'
+          ls -l bins; tar czf bins.tgz bins
+      - uses: actions/upload-artifact@v4
+        with: { name: tests, path: bins.tgz }
+  repeat:
+    name: repeat ${{ matrix.part }}
+    needs: build-tests
+    strategy: { fail-fast: false, matrix: { part: [1, 2, 3, 4, 5, 6] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@v4
+        with: { name: tests }
+      - run: |
+          tar xzf bins.tgz; cd crates/vtop-broker
+          for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+          bad=0
+          for n in $(seq 10); do
+            for t in quiet_follower networked_replication inherited_records vtop-node; do
+              s=$SECONDS; only=
+              if [ $t = vtop-node ]; then only=round_epoch; fi
+              if ../../bins/$t $only > out 2>&1; then echo "$n $t ok $((SECONDS - s)) s"; else bad=1; echo "$n $t FAILED"; grep -v ' \.\.\. ok$' out | tail -n 150; fi
+            done
+          done
+          exit "$bad"
+  build-nodes:
+    if: github.ref_name == 'try/round-epoch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo build -p vtop-node --bin vtop-node --locked & cargo build -p vtop-cli --no-default-features --bin vtopctl --locked --target-dir target-ctl; wait
+      - run: mkdir bins && cp target/debug/vtop-node target-ctl/debug/vtopctl bins/ && tar czf bins.tgz bins
+      - uses: actions/upload-artifact@v4
+        with: { name: nodes, path: bins.tgz }
+  live:
+    name: live busy ${{ matrix.part }}
+    needs: build-nodes
+    strategy: { fail-fast: false, matrix: { part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env: { CHAOS_PROFILE: debug }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@v4
+        with: { name: nodes }
+      - run: tar xzf bins.tgz && mkdir -p target/debug && cp bins/* target/debug/
+      - run: |
+          set +e; set -uo pipefail
+          s=scripts/live-chaos/scenarios/38-inherited-record.sh
+          for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+          (while :; do dd if=/dev/zero of=/tmp/w bs=1M count=200 conv=fsync 2>/dev/null; done) &
+          bad=0; mkdir -p runs
+          for n in $(seq 8); do
+            r=$(( n % 4 < 2 ? 1 : (n % 8 < 4 ? 0 : 1) )); w="$PWD/runs/$n"; mkdir "$w"; rc=0
+            CHAOS_38_STORED=$(( n % 2 )) CHAOS_38_RIVAL=$r CHAOS_WORKDIR="$w" bash "$s" > "$w.out" 2>&1 || rc=$?
+            refused=$(cat "$w"/*/logs/data-candidate-*.log "$w"/logs/data-candidate-*.log 2>/dev/null | grep -c 'it refused an append')
+            echo "RUN $n rc=$rc refused=$refused $(grep -o 'FAIL: .*\|SKIP: .*' "$w.out" | head -1 | cut -c1-300)"
+            [ "$rc" = 0 ] || { [ "$rc" = 77 ] || bad=1; }
+          done
+          exit "$bad"
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: "runs-${{ matrix.part }}", path: runs }
