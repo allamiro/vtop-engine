@@ -1,0 +1,85 @@
+name: scratch round epoch
+on: { push: { branches: ['try/round-epoch*'] } }
+permissions: { contents: read }
+env: { CARGO_TERM_COLOR: never, CARGO_INCREMENTAL: 0, CARGO_PROFILE_DEV_DEBUG: 0, RUST_BACKTRACE: 1 }
+jobs:
+  lint:
+    if: github.ref_name == 'try/round-epoch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable, components: "rustfmt, clippy" }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo fmt --all --check
+      - run: cargo clippy -p vtop-broker -p vtop-node --all-targets --locked -- -D warnings
+  tests:
+    name: tests ${{ matrix.crate }}
+    if: github.ref_name == 'try/round-epoch'
+    strategy: { fail-fast: false, matrix: { crate: [vtop-broker, vtop-node] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo test -p ${{ matrix.crate }} --locked --no-fail-fast 2>&1 | grep -v ' \.\.\. ok$' | tail -c 200000; exit "${PIPESTATUS[0]}"
+  new-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: cargo test -p vtop-broker --locked --no-fail-fast --test inherited_records
+      - if: always()
+        run: cargo test -p vtop-node --locked --no-fail-fast --bin vtop-node -- round_epoch resend_tests
+  build-tests:
+    if: github.ref_name == 'try/round-epoch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with: { toolchain: stable }
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+      - run: |
+          set -euo pipefail
+          mkdir bins
+          cargo test -p vtop-broker --locked --no-run --test quiet_follower --test networked_replication --test inherited_records --message-format=json \
+            > built.json
+          cargo test -p vtop-node --locked --no-run --bin vtop-node --message-format=json >> built.json
+          python3 -c '
+          import json, shutil, sys
+          for line in open("built.json"):
+              d = json.loads(line)
+              if d.get("executable") and d["profile"]["test"]:
+                  shutil.copy(d["executable"], "bins/" + d["target"]["name"])'
+          ls -l bins; tar czf bins.tgz bins
+      - uses: actions/upload-artifact@v4
+        with: { name: tests, path: bins.tgz }
+  repeat:
+    name: repeat ${{ matrix.part }}
+    needs: build-tests
+    strategy: { fail-fast: false, matrix: { part: [1, 2, 3, 4, 5, 6] } }
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@v4
+        with: { name: tests }
+      - run: |
+          tar xzf bins.tgz; cd crates/vtop-broker
+          for _ in $(seq "$(nproc)"); do (while :; do :; done) & done
+          bad=0
+          for n in $(seq 10); do
+            for t in quiet_follower networked_replication inherited_records vtop-node; do
+              s=$SECONDS; only=
+              if [ $t = vtop-node ]; then only=round_epoch; fi
+              if ../../bins/$t $only > out 2>&1; then echo "$n $t ok $((SECONDS - s)) s"; else bad=1; echo "$n $t FAILED"; grep -v ' \.\.\. ok$' out | tail -n 150; fi
+            done
+          done
+          exit "$bad"

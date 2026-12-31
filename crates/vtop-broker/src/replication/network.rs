@@ -7,6 +7,7 @@
 //! the gap is still covered; sealed-segment transfer remains deferred.
 
 use super::{FollowerLink, InProcessFollower, ReplicaQuorumResult, ReplicaSet};
+use crate::fencing_epochs::EpochStart;
 use crate::inherited::FencedHistory;
 use crate::memory_budget::{FollowerBudget, FollowerReservation, MemoryBudgetPool};
 use crate::BrokerResult;
@@ -3104,8 +3105,16 @@ impl FollowerDriver {
         // Since when an answer is due: the last one, or the first frame that
         // was sent when none was. See `silence_allowed`.
         let mut answer_due_since: Option<tokio::time::Instant> = None;
+        // Where a newer epoch than the one this session is fenced at starts.
+        let mut newer_start: Option<EpochStart> = None;
+        // A round waits for the next session: see `needs_a_new_fence`. What is
+        // in flight is answered first, since its producers wait for that.
+        let mut fence_first = false;
 
         'session: loop {
+            if fence_first && inflight.is_empty() {
+                return SessionOutcome::Disconnected;
+            }
             // Two reasons an open session ends before it writes anything,
             // judged in this order so a session closes once, for the reason
             // that outlasts the other: a peer the finalized level no longer
@@ -3180,7 +3189,7 @@ impl FollowerDriver {
                 mark_sent = Some(sent);
             }
             // Drain pending catch-up / deferred replicates while the window allows.
-            while can_send(&inflight, inflight_bytes, &self.flow) {
+            while !fence_first && can_send(&inflight, inflight_bytes, &self.flow) {
                 if comparison.awaits(pending.front()) {
                     // It is the only one that speaks on the stream.
                     if !inflight.is_empty() {
@@ -3204,6 +3213,14 @@ impl FollowerDriver {
                     }
                     // The mark may go further now.
                     continue 'session;
+                }
+                if let Some(FollowerCmd::Replicate { requests, .. }) = pending.front() {
+                    fence_first = self
+                        .needs_a_new_fence(session_fence, &mut newer_start, requests)
+                        .await;
+                    if fence_first {
+                        continue 'session;
+                    }
                 }
                 let Some(FollowerCmd::Replicate {
                     requests,
@@ -3371,8 +3388,14 @@ impl FollowerDriver {
                                 requeue_inflight(pending, &mut inflight, retransmission);
                                 return SessionOutcome::Disconnected;
                             }
-                            // The top of the loop compares first.
-                            if comparison.unfinished() {
+                            // Behind the round that waits, if one does.
+                            fence_first = fence_first
+                                || self
+                                    .needs_a_new_fence(session_fence, &mut newer_start, &requests)
+                                    .await;
+                            // The top of the loop compares first, or ends the
+                            // session.
+                            if fence_first || comparison.unfinished() {
                                 pending.push_back(FollowerCmd::Replicate {
                                     requests,
                                     leader_committed_offset,
@@ -3420,6 +3443,48 @@ impl FollowerDriver {
                 }
             }
         }
+    }
+
+    /// Whether a round has to wait for a session that is fenced at its epoch.
+    ///
+    /// The leader was granted its range again while this session stayed open, and
+    /// a producer sends a record from before that once more. The follower has no
+    /// history of the new epoch, which a fence brings, so it would file the record
+    /// under the epoch it has adopted meanwhile. That epoch did not write it. A
+    /// later leader with that history then cut the record from the log of the
+    /// replica that wrote it, where it was acknowledged (#727).
+    ///
+    /// The records of the new epoch itself keep their session. A follower that
+    /// lacks one from before them refuses them for their offset.
+    ///
+    /// `newer_start` keeps the answer of the leader for the rounds that follow. If
+    /// it has none the round waits too: that is one reconnect at most.
+    async fn needs_a_new_fence(
+        &self,
+        fence: SessionFence,
+        newer_start: &mut Option<EpochStart>,
+        requests: &[ReplicaAppendRequest],
+    ) -> bool {
+        let newest = requests.iter().map(|request| request.fencing_epoch).max();
+        let Some(epoch) = newest.filter(|epoch| fence.is_older_than(*epoch)) else {
+            return false;
+        };
+        if newer_start.is_none_or(|start| start.epoch != epoch) {
+            let leader = self.lineage.leader.get().and_then(std::sync::Weak::upgrade);
+            let lineage = match leader {
+                Some(leader) => self.lineage.read(leader, self.flow.connect_timeout).await,
+                None => None,
+            };
+            *newer_start = lineage.and_then(|lineage| {
+                let mut starts = lineage.epoch_starts.into_iter();
+                starts.find(|start| start.epoch == epoch)
+            });
+        }
+        newer_start.is_none_or(|start| {
+            requests
+                .iter()
+                .any(|request| request.expected_base_offset < start.start_offset)
+        })
     }
 
     /// Whether a log that could not be read for this follower may be later: not
