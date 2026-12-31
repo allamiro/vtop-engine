@@ -144,6 +144,27 @@ them over and over and the others not at all until the backlog is gone
 ([Known limitations](../reference/limitations.md#known-limitations), *Kafka topic with many
 partitions and a backlog*). The topic's retention can remove their records before that.
 
+From v0.13.0 on the partitions of such a topic have their turns, unless one of these holds:
+
+- **There is no room for its partitions.** The engine reckons with a full batch for each: what the
+  topic gave in the last pass, plus 64 bytes for each record. Together they have to fit into
+  `batching.max_concurrent_batches` times `batching.max_bytes`. With the defaults there is room
+  for 77 partitions with records of 1 KiB, and for 8 with records of 10 KiB (calculated).
+  `upload.max_concurrency_ceiling` and the `max_concurrency` of the transport make the room
+  smaller.
+- **`max_bytes` ends the passes** and not `max_records`, because the records are large.
+- **Another topic gives records in the same passes, even a few.** The topic with the backlog is then
+  still paused in each of them, and the client begins at its first partitions again. So with many
+  topics in use this is the usual case. Topics without new records do not count.
+- **One broker leads more than about 50 partitions with a backlog.** One answer of a broker has at
+  most 50 MiB, and up to 1 MiB of each partition. The client moves on by one partition with each
+  request, so the others wait for many answers. They do have their turns, but late.
+
+Several topics that have a backlog at once share the reading. Each of them is then read faster than
+before, but not as much as one alone. Beside a topic that gets a few records all the time a backlog
+is read a little faster with small batches, or not at all, and a record of the small topic can now and then
+wait longer than before: 12 seconds were measured, and it can be more with a slow store.
+
 **How to see it.** v0.12.17 and v0.13.0 name such partitions after ten minutes, in the WARN
 line `kafka partitions are still waiting`. v0.13.0 has the alert
 [VtopKafkaPartitionWaiting](runbooks.md#vtopkafkapartitionwaiting) as well. In older releases:
@@ -183,6 +204,10 @@ anything of it is archived, records are gone.
 - **With `auto_offset_reset: latest`, do not restart the engine** while partitions wait. In every
   release before v0.13.0, v0.12.17 included, a start goes to the end of a partition that nothing
   was archived of yet and that the consumer group has no offset for, and skips what is in it.
+- **From v0.13.0 on, make room for the topic**, if the engine has the memory: raise
+  `batching.max_concurrent_batches`, or lower `batching.max_records`, which makes more and
+  smaller objects. A backlog can fill one batch in memory for each partition, beside the
+  batches that are being stored: with the defaults about 800 MiB each (calculated).
 - **Do not start a second engine to share the work.** Engines do not divide the partitions of a
   topic: each reads all of them, and everything is archived twice.
 - **To save single partitions** before retention reaches them, a second engine can archive just
