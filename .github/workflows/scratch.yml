@@ -8,10 +8,28 @@ concurrency:
   group: scratch-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  ab:
-    name: ab ${{ matrix.size }} B, ${{ matrix.producers }} producer(s), flush +${{ matrix.flush_ms }} ms
+  image:
+    name: image of try/596-pipeline
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 7624d336d2252ce76c5e0bda4d17b4d1b55907ab
+      - run: |
+          docker build -q -f docker/Dockerfile -t vtop:after .
+          docker save vtop:after | zstd -q -3 -o "$RUNNER_TEMP/after.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-after
+          path: ${{ runner.temp }}/after.tar.zst
+          compression-level: 0
+          retention-days: 3
+  ab:
+    needs: image
+    name: ab ${{ matrix.size }} B, ${{ matrix.producers }} producer(s), flush +${{ matrix.flush_ms }} ms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -52,10 +70,19 @@ jobs:
         run: |
           lscpu | sed -n '1,20p'; df -hT /var/lib/docker; free -m
           docker pull -q ghcr.io/allamiro/vtop-engine:0.13.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-after
+          path: ${{ runner.temp }}/image
+      - run: zstd -dc "$RUNNER_TEMP/image/after.tar.zst" | docker load
       - name: Measure
         run: |
           python3 benchmarks/kafka_compare/ab.py --size ${{ matrix.size }} --producers ${{ matrix.producers }} \
-            --reps 3 --vtop before=ghcr.io/allamiro/vtop-engine:0.13.1 --out "$RUNNER_TEMP/ab"
+            --reps 3 --vtop before=ghcr.io/allamiro/vtop-engine:0.13.1 \
+            --vtop after-1=vtop:after \
+            --vtop after-5=vtop:after,max_in_flight_produce=5 \
+            --vtop after-5-wait1=vtop:after,max_in_flight_produce=5,max_delay_ms=1 \
+            --vtop after-5-wait2=vtop:after,max_in_flight_produce=5,max_delay_ms=2 --out "$RUNNER_TEMP/ab"
       - name: Summary
         if: always()
         run: cat "$RUNNER_TEMP/ab/summary.md" >> "$GITHUB_STEP_SUMMARY"

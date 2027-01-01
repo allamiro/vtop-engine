@@ -51,8 +51,28 @@ def per_group(moved: dict[str, float]) -> dict[str, object]:
     return out
 
 
-def one(variant: tuple[str, str, str, str], size: int, seconds: float, producers: int, out: str, rep: int) -> dict:
-    name, system, profile, image = variant
+def leader_file(name: str, settings: dict[str, int], out: str) -> str | None:
+    """The shipped leader config with this variant's settings, or None for the shipped one as it is."""
+    if not settings:
+        return None
+    with open(run.LEADER_CONFIG) as handle:
+        text = handle.read().rstrip("\n") + "\n"
+    assert text.splitlines()[-1].startswith("  node_id:"), "the kafka section is no longer the file's last"
+    for key, value in settings.items():
+        if key == "max_in_flight_produce":
+            text += f"  {key}: {value}\n"
+    group = {key: value for key, value in settings.items() if key != "max_in_flight_produce"}
+    if group:
+        text += "group_commit:\n  enabled: true\n" + "".join(f"  {key}: {value}\n" for key, value in group.items())
+    path = os.path.abspath(os.path.join(out, f"leader-{name}.yaml"))
+    with open(path, "w") as handle:
+        handle.write(text)
+    os.chmod(path, 0o644)
+    return path
+
+
+def one(variant: tuple[str, str, str, str, str | None], size: int, seconds: float, producers: int, out: str, rep: int) -> dict:
+    name, system, profile, image, leader = variant
     row: dict[str, object] = {"size": size, "producers": producers, "variant": name, "rep": rep}
     ctx = {"producers": producers, "env": {"events": []}}
 
@@ -60,7 +80,7 @@ def one(variant: tuple[str, str, str, str], size: int, seconds: float, producers
         return max(2_000 * producers, int(rate * seconds))
 
     try:
-        run.cluster_up(system, image, profile=profile)
+        run.cluster_up(system, image, profile=profile, leader_config=leader)
         run.smoke(system, 10_000, size)
         # The warm-up also says how fast this variant is here, so each timed run lasts about `seconds`.
         # Small first: a few MiB wait behind a slow disk for longer than the client's 120 s delivery timeout.
@@ -98,13 +118,19 @@ def main() -> int:
     parser.add_argument("--reps", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=15)
     parser.add_argument("--producers", type=int, default=1)
-    parser.add_argument("--vtop", action="append", default=[], metavar="NAME=IMAGE")
+    parser.add_argument("--vtop", action="append", default=[], metavar="NAME=IMAGE[,KEY=N]",
+                        help="a build, with settings for its leader")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     run.check_equal_limits()
     os.makedirs(args.out, exist_ok=True)
-    variants = [("kafka", "kafka", "defaults", "unused"), ("kafka-fsync", "kafka", "fsync-parity", "unused")]
-    variants += [(name, "vtop", "defaults", image) for name, image in (v.split("=", 1) for v in args.vtop)]
+    variants = [("kafka", "kafka", "defaults", "unused", None),
+                ("kafka-fsync", "kafka", "fsync-parity", "unused", None)]
+    for given in args.vtop:
+        name, _, rest = given.partition("=")
+        image, *settings = rest.split(",")
+        chosen = {key: int(value) for key, value in (item.split("=") for item in settings)}
+        variants.append((name, "vtop", "defaults", image, leader_file(name, chosen, args.out)))
     rows = []
     with open(os.path.join(args.out, "ab.csv"), "w", newline="") as handle:
         writer = csv.DictWriter(handle, COLUMNS)
