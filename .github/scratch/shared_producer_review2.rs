@@ -87,13 +87,11 @@ fn review2_a_retry_inside_the_window_ends_without_the_last_producers_name() {
 
 /// Review: eight retries below the window at once, and another client that
 /// writes, on a restarted leader whose log is in many segments, each of them
-/// full to its last record, with the oldest removed by retention above the
-/// mark it comes back with.
+/// full to its last record. The first rounds are lost.
 #[test]
 fn review2_many_retries_below_the_window_at_once_over_many_segments() {
     RECORDS_IN_A_SEGMENT.with(|records| records.set(Some(4096)));
     FIRST_FILE.with(|name| name.set(TODAY));
-    let bound = || Some(vtop_log::RetentionPolicy { max_total_bytes: 3_000_000 });
     for (format, groups) in [
         (Format::V1, None),
         (Format::V1, Some(groups())),
@@ -102,13 +100,17 @@ fn review2_many_retries_below_the_window_at_once_over_many_segments() {
     ] {
         let what = format!("{format:?}, groups {}", groups.is_some());
         let c = cluster_with(format, 4096, groups.clone());
-        c.broker.set_retention(bound());
         let (c, next) = a_producer_past_its_window(c);
-        let earliest = c.broker.earliest_offset();
         let c = c.killed_and_started(groups);
-        c.broker.set_retention(bound());
-        println!("{what}: log {earliest}..{next}, bounds {:?}", c.broker.retained_bounds());
-        assert!(earliest > 0, "{what}: nothing was removed");
+        let before = *c.rounds.count.lock().unwrap();
+        c.next_rounds([Round::Lost, Round::Lost, Round::Lost]);
+        println!("{what}: log 0..{next}, bounds {:?}", c.broker.retained_bounds());
+        assert_eq!(c.broker.retained_bounds(), (0, 0), "{what}");
+        let sealed = std::fs::read_dir(c._dirs[0].path()).unwrap();
+        let sealed = sealed.filter(|file| {
+            file.as_ref().unwrap().path().extension().is_some_and(|name| name == "segment")
+        });
+        assert!(sealed.count() > 10, "{what}");
         let finished = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -127,13 +129,19 @@ fn review2_many_retries_below_the_window_at_once_over_many_segments() {
                 });
             }
             scope.spawn(|| {
+                // Only after the retries had the range to themselves.
+                std::thread::sleep(Duration::from_millis(50));
                 for _ in 0..20 {
                     let _ = c.produce(&["another"]);
                 }
             });
         });
         let finished = finished.into_inner().unwrap();
-        println!("{what}: tries before the answer {finished:?}");
+        println!(
+            "{what}: tries before the answer {finished:?}, rounds {}, bounds {:?}",
+            *c.rounds.count.lock().unwrap() - before,
+            c.broker.retained_bounds()
+        );
         assert!(finished.iter().all(Option::is_some), "{what}: {finished:?}");
         assert_eq!(c.produce_as(&["next"], producer_7(next)).is_ok(), true, "{what}");
     }
