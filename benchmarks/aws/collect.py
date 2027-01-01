@@ -274,6 +274,14 @@ MEDIANS = ("window_seconds", "lines_per_sec", "records_per_sec", "mib_per_sec", 
 VARIANTS = ("source", "rotation", "record_size")
 
 
+def number(cell: str) -> float | None:
+    """The number in a cell, or None for a cell that says something in words."""
+    try:
+        return float(cell)
+    except ValueError:
+        return None
+
+
 def figures(run_dir: str) -> int:
     """The figures a results page quotes, from the run's `<kind>.csv`. Failed and refused rows are counted and their
     notes printed. Any other table beside it, such as a timeline, is not read."""
@@ -294,9 +302,13 @@ def figures(run_dir: str) -> int:
         parts = [f"{name}={'+'.join(row[name] for row in ok if row.get(name))}" for name in SUMS
                  if any(row.get(name) for row in ok)]
         for name in MEDIANS:
-            values = [float(row[name]) for row in ok if row.get(name)]
+            cells = [row[name] for row in ok if row.get(name)]
+            values = [value for value in map(number, cells) if value is not None]
             if values:
                 parts.append(f"{name}={statistics.median(values):,.1f} ({min(values):,.1f}-{max(values):,.1f})")
+            # Such as "none before the next kill". The median is of the other rows, so these are named.
+            for said in sorted({cell for cell in cells if number(cell) is None}):
+                parts.append(f"{name}: {said} in {cells.count(said)}")
         print(" ", " ".join(key), f"ok {len(ok)}/{len(members)}", "; ".join(parts))
         for note in sorted({f"{row['status']}: {row['note']}" for row in members if row.get("note")}):
             print("     ", note[:300])

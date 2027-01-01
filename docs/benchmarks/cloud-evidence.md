@@ -1,7 +1,7 @@
 # Cloud tests: evidence and lessons
 
 This page lists every AWS round whose results are in this repository, what each one may be cited for, and what was
-learned from it. It covers runs up to 2026-12-31. For a paper or a talk, start here and take the numbers from the page
+learned from it. It covers runs up to 2027-01-01. For a paper or a talk, start here and take the numbers from the page
 of the round.
 
 **These are laboratory tests on rented cloud hosts. None of them is production use.** The hosts, disks, networks,
@@ -24,15 +24,17 @@ All hosts were on-demand EC2 instances. The rounds on c6i.4xlarge ran in `us-eas
 | 2026-12-23 | v0.12.7 | c6i.4xlarge | files, a syslog spool and a Kafka topic to object storage: crash, rotation, drain, latency, a corrupted read-back | MinIO on the host | 3 | [v0.12.7](aws-v0.12.7.md) |
 | 2026-12-27 | v0.12.16 | c6i.4xlarge | a syslog spool: kills, rotation, drain; a Kafka topic: store outages | MinIO on the host | 3 | [v0.12.16](aws-v0.12.16.md) |
 | 2026-12-31 | v0.13.0 | t4g.small in `us-east-1`, t4g.medium in `eu-west-1` | one log file to object storage: kills, a cut connection, packet loss, slow links | **Amazon S3** | 1 to 5 | [38 of 38 runs passed](https://github.com/allamiro/vtop-engine/tree/main/benchmarks/measurements/aws-s3-v0.13.0) |
+| 2027-01-01 | v0.13.1 | c6i.4xlarge | VTOP alone. The cells of November 2026: files and a Kafka topic under kills, rotation, a policed link; and a corrupted read-back | MinIO on the host | 3; the link 1 | [tables and limits](https://github.com/allamiro/vtop-engine/tree/main/benchmarks/measurements/aws-v0.13.1) |
 
-**Amazon S3 itself** was used by two rounds that are recorded here: the runs of v0.13.0 in the last row, and the S3
+**Amazon S3 itself** was used by two rounds that are recorded here: the runs of v0.13.0 on 2026-12-31, and the S3
 compatibility suite on v0.11.1, 2026-11-23.
 Of its 22 cases 17 ran and passed, 4 were not run and 1 does not apply ([S3 compatibility](../reference/s3-compatibility.md)).
 It ran from a GitHub-hosted runner.
 
 **Not on our AWS hosts:** results marked `hosted` come from GitHub's shared runners, some of which are EC2 machines. Three
 runs of v0.11.1 have `hosted` in their name but ran on the round's c6i.4xlarge: `link-hosted-v0111`, whose host class is
-wrong too, `spool-hosted-crash-v0111` and `spool-hosted-rotation-v0111`.
+wrong too, `spool-hosted-crash-v0111` and `spool-hosted-rotation-v0111`. The host class of `link-v0131-link` is wrong in the same
+way: it ran on the c6i.4xlarge of its round.
 The [Kafka comparison](kafka-comparison.md) ran on a laptop. The [plan for v0.11.0](aws-v0.11.0.md) is a plan.
 
 ## What can be said
@@ -89,6 +91,8 @@ and some are still in v0.12.17. Two examples:
 
 - **Check that a fault reaches the code it is meant to test.** The `verify-fault` cell reported a result about a path that VTOP
   never took.
+- **Check when a kill came.** In the file cell K3 of v0.13.1 all nine kills came after the last line was committed, so its zeros show
+  nothing. The same plan on v0.11.1 and v0.12.7 still had lines waiting at each kill of VTOP, and no upload under way either.
 - **Judge a trend for each process, not across restarts.** Otherwise a restart looks like a leak, or hides one.
 - **Record the release, the harness commit and the host in every run.** Some early rows name the harness commit as the
   engine's.
@@ -98,7 +102,7 @@ and some are still in v0.12.17. Two examples:
 
 ## What is not measured on AWS
 
-- **v0.12.17 and v0.13.2.** A round of v0.13.1 on 2027-01-01 is not on this page yet. v0.13.0 ran only with one log file and one engine, not in a cluster.
+- **v0.12.17 and v0.13.2.** v0.13.0 ran only with one log file and one engine, and v0.13.1 only with one engine. Neither ran in a cluster.
 - **Amazon S3 with v0.12.0 or later, except for those runs of v0.13.0.** The other rounds since then used MinIO on the same
   host, a local directory or no store.
 - A 7-day cluster soak that passes (#727), and a 72-hour engine soak of a release after v0.12.0-rc.3.

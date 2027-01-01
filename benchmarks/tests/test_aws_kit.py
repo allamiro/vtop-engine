@@ -2554,6 +2554,21 @@ def test_figures_count_failed_rows_and_leave_them_out_of_the_medians(tmp_path, c
         collect.figures(str(tmp_path))
 
 
+def test_figures_name_a_cell_that_answers_in_words(tmp_path, capsys):
+    """A run whose kills all came before the next object says so in the column of the seconds."""
+    with open(tmp_path / "spool.csv", "w", newline="") as handle:
+        columns = ["cell", "system", "profile", "status", "seconds_to_first_object_after_restart"]
+        writer = csv.DictWriter(handle, columns)
+        writer.writeheader()
+        for seconds in ("2.0", "none before the next kill", "1.0", "none before the next kill"):
+            writer.writerow({"cell": "crash-K1", "system": "vtop", "profile": "strong", "status": "ok",
+                             "seconds_to_first_object_after_restart": seconds})
+    assert collect.main(["figures", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "seconds_to_first_object_after_restart=1.5 (1.0-2.0)" in out
+    assert "seconds_to_first_object_after_restart: none before the next kill in 2" in out
+
+
 # ---------------------------------------------------------------- nothing private in the kit
 
 
