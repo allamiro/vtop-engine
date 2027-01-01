@@ -149,10 +149,16 @@ fn discover_to_open(env: &Env, directory: &Path) -> VtopLogResult<DiscoveredRang
 /// with them: a sealed segment's frontier is inherited by its successor's
 /// sidecar at roll time, so the oldest SURVIVING segment already carries
 /// everything the deleted prefix contributed.
+///
+/// A retention begins at the range's first segment, and only that one can have
+/// the old name. So the old name goes with every retention: where the doomed
+/// segments begin above offset 0, what has it was left behind by a release that
+/// did not know better, and the range would not open beside it.
 fn finish_retention(env: &Env, directory: &Path, intent: &RetentionIntent) -> VtopLogResult<()> {
     for doomed in &intent.doomed {
         remove_segment_files(env, directory, doomed.base_offset)?;
     }
+    remove_files_named(env, directory, FIRST_SEGMENT_OLD_STEM)?;
     env.storage
         .sync_dir(directory)
         .map_err(|source| io_error(directory, source))?;
@@ -746,14 +752,40 @@ fn first_gap(entries: &[CatalogEntry]) -> Option<(&CatalogEntry, &CatalogEntry)>
 }
 
 fn gap_error(state: CatalogSegmentState, begins: u64, ended: u64) -> LogError {
-    LogError::InvalidDescriptor(match state {
+    LogError::InvalidDescriptor(gap_text(state, begins, ended))
+}
+
+fn gap_text(state: CatalogSegmentState, begins: u64, ended: u64) -> String {
+    match state {
         CatalogSegmentState::Sealed => {
             format!("segment begins at offset {begins} but the previous one ended at {ended}")
         }
         CatalogSegmentState::Active => format!(
             "active segment begins at offset {begins} but the last sealed one ended at {ended}"
         ),
-    })
+    }
+}
+
+/// Up to v0.13.1 a retention left the files of a first segment with the old
+/// name, so the range has a gap after them that is no loss. Nothing on the disk
+/// says that a retention was there, and a range that lost its segments looks the
+/// same. So this is refused like any gap, and the text says what it can be.
+fn gap_between(before: &CatalogEntry, after: &CatalogEntry) -> LogError {
+    let mut text = gap_text(
+        after.state,
+        after.descriptor.base_offset,
+        before.next_offset,
+    );
+    if before.path.file_stem() == Some(FIRST_SEGMENT_OLD_STEM.as_ref()) {
+        text.push_str(&format!(
+            ". {} has the file name of a release before v0.2.1. A retention by v0.13.1 or \
+             earlier leaves such a file behind, and then no record is missing. This cannot be \
+             told from a loss: see \"A range whose first file is range.segment\" in \
+             docs/PRODUCTION_HA.md",
+            before.path.display()
+        ));
+    }
+    LogError::InvalidDescriptor(text)
 }
 
 /// The sealed segments of a range that is known to be whole, by offset, with
@@ -879,11 +911,7 @@ impl SegmentSet {
 
         // Before anything is written: a range that is refused stays as it was.
         if let Some((before, after)) = first_gap(&catalog.entries) {
-            return Err(gap_error(
-                after.state,
-                after.descriptor.base_offset,
-                before.next_offset,
-            ));
+            return Err(gap_between(before, after));
         }
         let sealed = in_order(env, sealed)?;
         let active = ActiveSegment::recover_checked(env, tail)?;
@@ -2312,8 +2340,20 @@ fn finish_truncation(env: &Env, directory: &Path, intent: &TruncateIntent) -> Vt
 /// does not matter; a leftover sidecar is an orphan, which discovery
 /// quarantines, so a partial delete would turn the repair into a range that
 /// refuses to open.
+///
+/// The segment at offset 0 can have the old name.
 fn remove_segment_files(env: &Env, directory: &Path, base_offset: u64) -> VtopLogResult<()> {
-    let stem = segment_stem(base_offset);
+    if base_offset == 0 {
+        remove_files_named(env, directory, FIRST_SEGMENT_OLD_STEM)?;
+    }
+    remove_files_named(env, directory, &segment_stem(base_offset))
+}
+
+/// The stem of the files of a range's first segment before v0.2.1, always at
+/// offset 0. Segments are not renamed, so a range made then still has it.
+const FIRST_SEGMENT_OLD_STEM: &str = "range";
+
+fn remove_files_named(env: &Env, directory: &Path, stem: &str) -> VtopLogResult<()> {
     for name in [
         format!("{stem}.active"),
         format!("{stem}.segment"),
