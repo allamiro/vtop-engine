@@ -15,7 +15,9 @@
 //!
 //! Everything else counts as a rival: an epoch the chain does not name or
 //! only as part of a folded run, a holder that did not answer or has no
-//! usable history.
+//! usable history. So does an epoch whose holder lost records
+//! (`crate::confirmed`): they may be the ones of that epoch, and then neither its
+//! answer nor its history shows them.
 //!
 //! # The holder may not be the one that led
 //!
@@ -39,6 +41,7 @@
 //! newer epoch can have cut them. If another node led under that one, the walk ends
 //! there. If this leader did, the walk goes on, and so no refusal below it counts.
 
+use crate::confirmed::Behind;
 use std::collections::VecDeque;
 use uuid::Uuid;
 use vtop_broker::inherited::{FencedHistory, Rival};
@@ -103,6 +106,8 @@ pub(crate) struct GrantHistory {
     /// that answered only later may have been established and written after the
     /// chain was read.
     answered: Vec<Uuid>,
+    /// The replicas whose history does not show all they wrote.
+    lost_records: Vec<Uuid>,
     /// Newest last.
     grants: VecDeque<Grant>,
 }
@@ -111,6 +116,7 @@ impl GrantHistory {
     pub(crate) fn new(answered: &[Uuid]) -> Self {
         Self {
             answered: answered.to_vec(),
+            lost_records: Vec::new(),
             grants: VecDeque::new(),
         }
     }
@@ -129,6 +135,12 @@ impl GrantHistory {
             holder: view.holder_to,
             verdict: Verdict::from(&view.outcome),
         });
+    }
+
+    /// The same chain, with nothing ruled out by what the replicas `behind` say.
+    pub(crate) fn without_the_word_of(mut self, behind: &[Behind]) -> Self {
+        self.lost_records = behind.iter().map(|replica| replica.node).collect();
+        self
     }
 
     fn grant_of(&self, epoch: u64) -> Option<Grant> {
@@ -200,8 +212,12 @@ pub(crate) fn rivals(
             led_since = true;
             continue;
         }
-        let history_decides = set.history_decides(epoch) && grant.verdict != Verdict::Nothing;
-        let ruled_out = if history_decides {
+        let lost_records = chain.lost_records.contains(&grant.holder);
+        let history_decides =
+            set.history_decides(epoch) && grant.verdict != Verdict::Nothing && !lost_records;
+        let ruled_out = if lost_records {
+            false
+        } else if history_decides {
             history.is_some_and(|history| history.owns_no_record_of(epoch))
         } else {
             grant.verdict == Verdict::DidNotLead
@@ -701,5 +717,30 @@ mod tests {
         ];
         let found = rivals(A, 4, configured(3), Some(&read), &histories);
         assert_eq!(found, vec![ruled_out_later(3, E), ruled_out_later(2, B)]);
+    }
+
+    /// Safety: a holder that lost records cannot say what it wrote. In a set of
+    /// three its history shows no record of 2, and in one of five its refusal of 2
+    /// would be enough. Neither rules 2 out, now or by a later answer.
+    #[test]
+    fn a_holder_that_lost_records_rules_nothing_out() {
+        let chain = chain(&[A, B, C], &[established(1, A), refused(2, B)]);
+        let histories = [
+            answer(A, 3, &[(1, 0), (3, 6)], 6),
+            answer(B, 3, &[(1, 0), (3, 4)], 4),
+        ];
+        let behind = Behind {
+            node: B,
+            holds: 4,
+            confirmed: 5,
+            epoch: 1,
+        };
+        for size in [3, 5] {
+            let found = rivals(A, 3, configured(size), Some(&chain), &histories);
+            assert_eq!(found, vec![], "{size}: the case to compare with");
+            let chain = chain.clone().without_the_word_of(&[behind]);
+            let found = rivals(A, 3, configured(size), Some(&chain), &histories);
+            assert_eq!(found, vec![for_good(2, Some(B))], "{size}");
+        }
     }
 }

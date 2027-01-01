@@ -1806,6 +1806,20 @@ Short procedures now; expand into a full ops runbook before go-live.
     replicas in `without_records` and says what to do, and
     [A replica's disk was lost](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-from-v0123)
     has the steps, what it costs and what it does not cover.
+  - **A replica that holds fewer records than it confirmed does not count either
+    (#727, from v0.13.4).** What it answered in the last election it took part in, and
+    the boundary of that election, are in the transition chain (from feature level 6 on,
+    and not after every election:
+    [the exceptions](operate/lost-replica-disk.md#what-is-not-covered-by-it)). If it holds less than
+    the lower of the two, its disk was replaced and is still being filled, or was put
+    back from an older copy, or a repair stopped short, and it may have lost records
+    the candidate lacks too. It counts again once it holds as much, or while every
+    replica answers with a history that can be compared with the candidate's, and none
+    has more than the candidate. The refusal is
+    `lineage_unproven`, or `below_published` if the candidate itself ends below the
+    last published boundary. The log names each such replica in `behind`, with what it
+    holds and what it confirmed. Records the replica held above that are not covered:
+    [the steps and the open cases](operate/lost-replica-disk.md#a-replica-that-comes-back-with-older-records-from-v0134).
 
   Recording the verdicts needs
   `vtopctl meta enable-features --level 6` once every metadata voter runs
@@ -1897,7 +1911,8 @@ Short procedures now; expand into a full ops runbook before go-live.
   history cannot be compared is a count of records whatever wrote them, and
   counting it could expose another leadership's records or drop
   acknowledged ones. A range whose only other replicas are empty is refused
-  the same way (#727); first try to bring back a replica that holds records
+  the same way (#727), and so is one whose only other replicas hold less than they
+  once confirmed; first try to bring back a replica that holds records
   ([the steps](operate/lost-replica-disk.md#a-replica-that-comes-back-empty-from-v0123)).
   For a range of two replicas, where this usually loses nothing, see
   [a pair with one empty replica](operate/lost-replica-disk.md#a-pair-with-one-empty-replica).
@@ -1914,7 +1929,8 @@ Short procedures now; expand into a full ops runbook before go-live.
 
   It records an attestation in metadata naming the replica whose log becomes
   the range's history, the operator, and the time. Only that replica, at its
-  next promotion, counts the answers whose lineage is Unknown; metadata
+  next promotion, counts the answers whose lineage is Unknown, and those of empty
+  replicas and of replicas that are behind; metadata
   accepts that promotion's report only while the attestation is live and
   names its holder, records the attestation in the transition (`vtopctl
   meta transitions` lists it as `ATTESTED` with operator and time, and
@@ -1922,15 +1938,18 @@ Short procedures now; expand into a full ops runbook before go-live.
   promotion needs a new attestation. A newer attestation replaces an unused
   one; a promotion that proves its lineage without one retires it.
   Everything else is still checked: the named replica must hold the
-  boundary the answers prove, a majority must be at or below it (otherwise
-  the refusal names the replica that holds more), and a published watermark
-  still never regresses. Other replicas stand aside for the named one.
+  boundary the answers prove and the last one that was published (the newest
+  `boundary` in `vtopctl meta transitions`; one that ends below it is refused with
+  `below_published`), and a majority must be at or below it (otherwise
+  the refusal names the replica that holds more). Other replicas stand aside for the
+  named one.
 
   **Which replica to name.** The one that led last: the holder of the last
   epoch that `vtopctl meta transitions` lists as `established`, if it still has
   the disk it led with. Skip a line that also says `ATTESTED`, unless the other
   replicas were rebuilt from that leader afterwards: it can lack acknowledged
-  records. Any other holder there has them all. Do not name another
+  records. Any other holder there has them all, so naming it loses nothing, also while the
+  others are refused because a replica is empty or behind (#727). Do not name another
   one because it has a higher offset, also when a refusal names it: an old
   leader can hold records that were never acknowledged, and lack others that
   were. If the last leader's disk is gone, see steps 1 and 2 of
@@ -2203,9 +2222,12 @@ Short procedures now; expand into a full ops runbook before go-live.
   the code and reproduced in a simulated-disk test on the unfixed code
   (#1078), not seen on real processes. Every release to v0.12.2
   is affected. From v0.12.3 a replica that holds nothing no longer counts
-  once the range is known to have acknowledged records; one that holds some of
-  its records again (being refilled, repaired short, or restored from an older
-  copy) still does. The steps that avoid it are in
+  once the range is known to have acknowledged records. From v0.13.4 neither does
+  one that holds some of its records again (being refilled, repaired short, or
+  restored from an older copy), while it holds less than metadata knows it held: what
+  it answered with in the last election it took part in, or the boundary of that
+  election, if that was less. Records it held above that are not covered.
+  The steps that avoid it are in
   [A replica's disk was lost](operate/lost-replica-disk.md). A fix for the rest
   is planned.
 - **Engine loop is single-process** — no horizontal scale until Kafka
