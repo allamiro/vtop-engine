@@ -109,7 +109,10 @@ fn create_range(env: &Env) {
 /// A follower over what `env` holds, wired as a node wires it. `None` if the
 /// disk refuses, which only a crash under way may cause.
 fn open(env: &Env, early: bool) -> Option<Arc<InProcessFollower>> {
-    let log = SegmentSet::open_in(env, DIR).ok()??;
+    let mut log = SegmentSet::open_in(env, DIR).ok()??;
+    if early {
+        log.sync_marker_beside_records();
+    }
     let producers = ProducerEpochJournal::open_in(env, path("epochs")).ok()?;
     let floor = CommittedFloorFile::open_in(env, path("committed-floor")).ok()?;
     let node = InProcessFollower::new(
