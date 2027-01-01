@@ -247,6 +247,7 @@ fn kafka_gateway_config(
             .collect(),
         cluster_id: Some(config.cluster_id.to_string()),
         max_fetch_wait: Duration::from_millis(kafka.max_fetch_wait_ms),
+        max_in_flight_produce: kafka.max_in_flight_produce,
         ..vtop_kafka::GatewayConfig::default()
     }
 }

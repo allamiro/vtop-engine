@@ -1333,8 +1333,8 @@ impl BrokerCollector {
             group_commit_overlapped: CounterFamily::new(
                 "broker_group_commit_overlapped_total",
                 "Commit groups sealed while the previous group was still in its replication \
-                 round, so their local append and fsync overlapped it; zero when one producer \
-                 writes the range",
+                 round, so their local append and fsync overlapped it; zero while only one \
+                 produce request at a time is in the broker",
                 &[],
             )?,
             produce_phase_seconds: CounterFamily::new(
@@ -2894,11 +2894,13 @@ impl Collector for PromotionRefusalCollector {
 /// Every series is exported from the first scrape, at zero.
 ///
 /// And the gateway's sessions that ended on a fault of this node, as
-/// `vtop_kafka_sessions_failed_total`.
+/// `vtop_kafka_sessions_failed_total`, and the produce requests that were not
+/// let in beside others, as `vtop_kafka_produce_waited_total`.
 pub struct KafkaRefusalCollector {
     refusals: Arc<vtop_kafka::Refusals>,
     family: CounterFamily,
     sessions_failed: CounterFamily,
+    produce_waited: CounterFamily,
 }
 
 impl KafkaRefusalCollector {
@@ -2919,13 +2921,24 @@ impl KafkaRefusalCollector {
                 "Kafka sessions that ended on a fault of this node; the other sessions went on",
                 &[],
             )?,
+            produce_waited: CounterFamily::new(
+                "kafka_produce_waited_total",
+                "Kafka produce requests that waited for the one before them on their \
+                 connection, although kafka.max_in_flight_produce would have let them in, \
+                 because all connections together had as many under way as the gateway allows",
+                &[],
+            )?,
         })
     }
 }
 
 impl Collector for KafkaRefusalCollector {
     fn desc(&self) -> Vec<&Desc> {
-        vec![&self.family.desc, &self.sessions_failed.desc]
+        vec![
+            &self.family.desc,
+            &self.sessions_failed.desc,
+            &self.produce_waited.desc,
+        ]
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
@@ -2938,6 +2951,8 @@ impl Collector for KafkaRefusalCollector {
             ),
             self.sessions_failed
                 .family([(Vec::new(), self.refusals.sessions_failed())]),
+            self.produce_waited
+                .family([(Vec::new(), self.refusals.produces_waited())]),
         ]
     }
 }
@@ -4083,6 +4098,7 @@ mod tests {
     fn kafka_refusals_are_exported_by_api_and_reason() {
         let refusals = Arc::new(vtop_kafka::Refusals::default());
         refusals.session_failed();
+        refusals.produce_waited();
         let registry = Registry::new_custom(Some("vtop".into()), None).unwrap();
         registry
             .register(Box::new(
@@ -4092,6 +4108,7 @@ mod tests {
         let text = scrape(&registry);
         for series in [
             "vtop_kafka_sessions_failed_total 1",
+            "vtop_kafka_produce_waited_total 1",
             r#"vtop_kafka_requests_refused_total{api="offset_commit",reason="no_offset_store"} 0"#,
             r#"vtop_kafka_requests_refused_total{api="unserved",reason="unserved_api"} 0"#,
             r#"vtop_kafka_requests_refused_total{api="produce",reason="not_leader"} 0"#,

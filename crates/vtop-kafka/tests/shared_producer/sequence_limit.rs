@@ -185,6 +185,17 @@ impl Client {
     }
 }
 
+/// Both log formats, with one produce request of a connection in the broker at a
+/// time and with five (#596).
+fn formats_and_requests() -> impl Iterator<Item = (Format, Option<GroupCommitConfig>, usize)> {
+    [1, 5].into_iter().flat_map(|at_once| {
+        [
+            (Format::V1, None, at_once),
+            (Format::V2, Some(groups()), at_once),
+        ]
+    })
+}
+
 const REFUSED: Result<i64, i16> = Err(ErrorCode::InvalidRecord as i16);
 const AGAIN: Result<i64, i16> = Err(ErrorCode::RequestTimedOut as i16);
 
@@ -203,9 +214,9 @@ fn kept(c: &Cluster) -> Vec<String> {
 /// "delivered" to a client, and their records are lost.
 #[test]
 fn sets_that_count_from_0_again_are_not_called_delivered() {
-    for (format, groups) in [(Format::V1, None), (Format::V2, Some(groups()))] {
+    for (format, groups, at_once) in formats_and_requests() {
         let c = cluster_at(format, groups, LAST - 2);
-        let (addr, _runtime) = gateway_over(&c);
+        let (addr, _runtime) = gateway_with(c.bridge.clone(), None, at_once);
         let mut client = Client::of(addr);
         client.sends(0, LAST - 2, &["a", "b"]);
         client.sends(0, LAST, &["c"]);
@@ -213,14 +224,26 @@ fn sets_that_count_from_0_again_are_not_called_delivered() {
         client.sends(0, 2, &["f"]);
         client.sends(0, 3, &["g"]);
         let told = client.hears();
-        assert_eq!(told, [Ok(3), REFUSED, AGAIN, AGAIN, AGAIN], "{format:?}");
-        assert_eq!(kept(&c), ["a", "b"], "{format:?}");
+        assert_eq!(
+            told,
+            [Ok(3), REFUSED, AGAIN, AGAIN, AGAIN],
+            "{format:?}, {at_once} at once"
+        );
+        assert_eq!(kept(&c), ["a", "b"], "{format:?}, {at_once} at once");
 
         client.sends(1, 0, &["d", "e"]);
         client.sends(1, 2, &["f"]);
         client.sends(1, 3, &["g"]);
-        assert_eq!(client.hears(), [Ok(5), Ok(7), Ok(8)], "{format:?}");
-        assert_eq!(kept(&c), ["a", "b", "d", "e", "f", "g"], "{format:?}");
+        assert_eq!(
+            client.hears(),
+            [Ok(5), Ok(7), Ok(8)],
+            "{format:?}, {at_once} at once"
+        );
+        assert_eq!(
+            kept(&c),
+            ["a", "b", "d", "e", "f", "g"],
+            "{format:?}, {at_once} at once"
+        );
     }
 }
 
@@ -230,15 +253,25 @@ fn sets_that_count_from_0_again_are_not_called_delivered() {
 /// Red as above.
 #[test]
 fn the_set_behind_the_last_number_is_told_to_come_again_wherever_it_begins() {
-    for (first, records, next) in [(LAST - 2, 3, 0), (LAST - 1, 3, 1), (LAST, 4_000, 3_999)] {
+    let sets = [(LAST - 2, 3, 0), (LAST - 1, 3, 1), (LAST, 4_000, 3_999)];
+    let cases = [1, 5].map(|at_once| sets.map(|set| (set, at_once)));
+    for ((first, records, next), at_once) in cases.into_iter().flatten() {
         let c = cluster_at(Format::V2, None, first - 1);
-        let (addr, _runtime) = gateway_over(&c);
+        let (addr, _runtime) = gateway_with(c.bridge.clone(), None, at_once);
         let mut client = Client::of(addr);
         client.sends(0, first - 1, &["the last one taken"]);
         client.sends(0, first, &vec!["refused"; records]);
         client.sends(0, next, &["behind it"]);
-        assert_eq!(client.hears(), [Ok(3), REFUSED, AGAIN], "from {first}");
-        assert_eq!(kept(&c), ["the last one taken"], "from {first}");
+        assert_eq!(
+            client.hears(),
+            [Ok(3), REFUSED, AGAIN],
+            "from {first}, {at_once} at once"
+        );
+        assert_eq!(
+            kept(&c),
+            ["the last one taken"],
+            "from {first}, {at_once} at once"
+        );
     }
 }
 
@@ -251,9 +284,9 @@ fn the_set_behind_the_last_number_is_told_to_come_again_wherever_it_begins() {
 #[test]
 fn an_old_set_is_still_called_delivered_when_the_numbers_are_used_up() {
     let delivered = Err(ErrorCode::DuplicateSequenceNumber.as_i16());
-    for (format, groups) in [(Format::V1, None), (Format::V2, Some(groups()))] {
+    for (format, groups, at_once) in formats_and_requests() {
         let c = cluster_at(format, groups, LAST - 2);
-        let (addr, _runtime) = gateway_over(&c);
+        let (addr, _runtime) = gateway_with(c.bridge.clone(), None, at_once);
         let mut client = Client::of(addr);
         client.sends(0, LAST - 2, &["a", "b"]);
         client.sends(0, LAST, &["c"]);
@@ -264,9 +297,36 @@ fn an_old_set_is_still_called_delivered_when_the_numbers_are_used_up() {
         assert_eq!(
             told,
             [Ok(3), REFUSED, AGAIN, Ok(3), delivered],
-            "{format:?}"
+            "{format:?}, {at_once} at once"
         );
-        assert_eq!(kept(&c), ["a", "b"], "{format:?}");
+        assert_eq!(kept(&c), ["a", "b"], "{format:?}, {at_once} at once");
+    }
+}
+
+/// The set before the last number misses its quorum, and the client has sent
+/// sets behind it that begin at 0. Both are told to come again. The sets that begin
+/// at 0 are lower, but they do not hold the older one back: it lands, and then they
+/// do, under the next epoch.
+#[test]
+fn a_set_that_counts_from_0_again_does_not_hold_back_the_one_that_failed_before_it() {
+    for (format, groups, at_once) in formats_and_requests() {
+        let what = format!("{format:?}, {at_once} at once");
+        let c = cluster_at(format, groups, LAST - 2);
+        let (addr, _runtime) = gateway_with(c.bridge.clone(), None, at_once);
+        let mut client = Client::of(addr);
+        c.next_rounds([Round::Lost]);
+        client.sends(0, LAST - 2, &["a", "b"]);
+        client.sends(0, LAST, &["c"]);
+        client.sends(0, 0, &["d", "e"]);
+        client.sends(0, 2, &["f"]);
+        assert_eq!(client.hears(), [AGAIN, REFUSED, AGAIN, AGAIN], "{what}");
+
+        client.sends(0, LAST - 2, &["a", "b"]);
+        assert_eq!(client.hears(), [Ok(3)], "{what}");
+        client.sends(1, 0, &["d", "e"]);
+        client.sends(1, 2, &["f"]);
+        assert_eq!(client.hears(), [Ok(5), Ok(7)], "{what}");
+        assert_eq!(kept(&c), ["a", "b", "d", "e", "f"], "{what}");
     }
 }
 

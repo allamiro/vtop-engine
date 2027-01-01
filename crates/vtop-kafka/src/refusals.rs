@@ -93,6 +93,7 @@ impl Refusal {
 pub struct Refusals {
     counts: [AtomicU64; Refusal::ALL.len()],
     sessions_failed: AtomicU64,
+    produces_waited: AtomicU64,
 }
 
 impl Refusals {
@@ -111,6 +112,18 @@ impl Refusals {
     /// Sessions that ended on a fault of this node.
     pub fn sessions_failed(&self) -> u64 {
         self.sessions_failed.load(Ordering::Relaxed)
+    }
+
+    /// Count one produce request that could not join the others of its
+    /// connection, because the sets under way on all connections together were
+    /// at their limit (#596). It was not refused: it waited for them instead.
+    pub fn produce_waited(&self) {
+        self.produces_waited.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Produce requests that waited for the rest of their connection.
+    pub fn produces_waited(&self) -> u64 {
+        self.produces_waited.load(Ordering::Relaxed)
     }
 
     /// The total for one kind.
