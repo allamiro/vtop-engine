@@ -15,13 +15,30 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 7624d336d2252ce76c5e0bda4d17b4d1b55907ab
+          ref: 6b46239c64b28e79aa3ec4b947837d061f0a37f9
       - run: |
           docker build -q -f docker/Dockerfile -t vtop:after .
           docker save vtop:after | zstd -q -3 -o "$RUNNER_TEMP/after.tar.zst"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image-after
+          path: ${{ runner.temp }}/after.tar.zst
+          compression-level: 0
+          retention-days: 3
+  image-arm:
+    name: arm64 image of try/596-pipeline
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: 6b46239c64b28e79aa3ec4b947837d061f0a37f9
+      - run: |
+          docker build -q -f docker/Dockerfile -t vtop:after .
+          docker save vtop:after | zstd -q -3 -o "$RUNNER_TEMP/after.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-after-arm64
           path: ${{ runner.temp }}/after.tar.zst
           compression-level: 0
           retention-days: 3
