@@ -1,11 +1,22 @@
-//! A node's follower stores its mark as soon as it has it (#596). The broker's
-//! tests say what that is worth and that it is safe. This says that a node asks
-//! for it: one that only follows and a candidate build their follower in the
-//! same place.
+//! A node asks for what makes an acknowledgement wait for fewer disk syncs in a
+//! row (#596). The tests of the log and of the broker say that each is safe.
+//!
+//! One that only follows and a candidate build their follower in the same place,
+//! and every role opens its log in the same one.
 
-use super::stream_wait_tests::{candidate_config_with, range, roll, EPOCH, SELF};
+use super::stream_wait_tests::{candidate_config_with, creation, range, roll, EPOCH, SELF};
 use super::*;
 use vtop_protocol::{CommittedHwmUpdate, ProduceRecord, ReplicaAppendRequest};
+
+#[test]
+fn the_log_of_a_node_syncs_its_marker_beside_the_records() {
+    let dir = tempfile::tempdir().unwrap();
+    for start in ["the range is created", "the range is opened again"] {
+        let creation = creation(SELF);
+        let (set, _) = open_range(dir.path(), SELF, &range(), roll(), creation).expect(start);
+        assert!(set.syncs_marker_beside_records(), "{start}");
+    }
+}
 
 #[tokio::test]
 async fn the_follower_of_a_node_stores_a_later_mark_without_another_append() {

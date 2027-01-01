@@ -12,6 +12,7 @@ mod catalog;
 mod codec;
 mod codec_v2;
 pub mod env;
+mod marker_sync;
 pub mod print;
 mod producer_snapshot;
 pub mod proof;

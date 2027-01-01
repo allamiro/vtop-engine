@@ -31,6 +31,7 @@
 
 use crate::catalog::{unfinished_first_segment, DiscoveredRange};
 use crate::env::{Env, OpenMode};
+use crate::marker_sync::SharedMarkerSync;
 use crate::producer_snapshot::ProducerSnapshot;
 use crate::retention_intent::{RetainedSegment, RetentionIntent, RETENTION_INTENT_FILE};
 use crate::roll_intent::{RollIntent, ROLL_INTENT_FILE};
@@ -46,6 +47,7 @@ use crate::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Finish a truncation that died between its marker and its final rename.
@@ -347,6 +349,9 @@ pub struct SegmentSet {
     /// and never changed, and a pass follows every append, so each is read
     /// once. `None` after a read that failed: the next pass tries again.
     sidecar_bytes: HashMap<Uuid, Option<u64>>,
+    /// Kept here because tails come and go: a roll, a cut and a tail rebuilt
+    /// after an error all go on with the same one.
+    marker_sync: SharedMarkerSync,
 }
 
 /// The file a repair writes when it finds a destination diverged from its
@@ -899,6 +904,7 @@ impl SegmentSet {
             resumes_at: 0,
             closed_base: 0,
             sidecar_bytes: HashMap::new(),
+            marker_sync: None,
         };
         set.validate_contiguous()?;
         Ok(Some(set))
@@ -1015,6 +1021,7 @@ impl SegmentSet {
             resumes_at: 0,
             closed_base: 0,
             sidecar_bytes: HashMap::new(),
+            marker_sync: None,
         };
         // The same invariant `open_in` ends on, so an adopted range and a
         // reopened one are the same thing by the time either is returned.
@@ -1114,6 +1121,7 @@ impl SegmentSet {
             resumes_at: 0,
             closed_base: 0,
             sidecar_bytes: HashMap::new(),
+            marker_sync: None,
         })
     }
 
@@ -1135,6 +1143,7 @@ impl SegmentSet {
             resumes_at: 0,
             closed_base: 0,
             sidecar_bytes: HashMap::new(),
+            marker_sync: None,
         })
     }
 
@@ -1222,7 +1231,7 @@ impl SegmentSet {
                     self.resumes_at,
                 )));
             }
-            *self = rebuilt;
+            self.replace_with(rebuilt);
             return Ok(());
         };
         if !tail.is_poisoned() && !tail.is_sealed() {
@@ -1278,8 +1287,40 @@ impl SegmentSet {
                 rebuilt.committed_offset(),
             )));
         }
-        *self = rebuilt;
+        self.replace_with(rebuilt);
         Ok(())
+    }
+
+    /// Sync the commit marker beside the records from now on, not after them
+    /// (#596): one sync less in a row for every commit, and nothing else
+    /// changes. It takes one thread, from the first commit of new records until
+    /// this range is dropped. So this is for a log that somebody waits for, not
+    /// for a tool that opens one.
+    pub fn sync_marker_beside_records(&mut self) {
+        self.marker_sync = Some(Arc::default());
+        if let Some(tail) = self.active.as_mut() {
+            tail.set_marker_sync(self.marker_sync.clone());
+        }
+    }
+
+    /// Whether [`Self::sync_marker_beside_records`] was called.
+    pub fn syncs_marker_beside_records(&self) -> bool {
+        self.marker_sync.is_some()
+    }
+
+    fn put_tail(&mut self, mut tail: ActiveSegment) {
+        tail.set_marker_sync(self.marker_sync.clone());
+        self.active = Some(tail);
+    }
+
+    /// Go on as `rebuilt`, the same range opened again.
+    fn replace_with(&mut self, rebuilt: Self) {
+        let marker_sync = self.marker_sync.take();
+        *self = rebuilt;
+        self.marker_sync = marker_sync;
+        if let Some(tail) = self.active.take() {
+            self.put_tail(tail);
+        }
     }
 
     /// Whether the range reopened from disk may begin at `base`: where this
@@ -1505,7 +1546,7 @@ impl SegmentSet {
             .as_mut()
             .expect("the tail is absent only mid-truncation or mid-rewrite, or after one failed");
         let (sealed, successor) = roll_in_with(&self.env, tail, successor_id, None)?;
-        self.active = Some(successor);
+        self.put_tail(successor);
         self.sealed.push(sealed);
         Ok(())
     }
@@ -1574,7 +1615,7 @@ impl SegmentSet {
             );
             return match rewrite_empty_header_in_place(&self.env, active, candidate) {
                 Ok(replacement) => {
-                    self.active = Some(replacement);
+                    self.put_tail(replacement);
                     Ok(ReconfigureOutcome::RewrittenInPlace)
                 }
                 Err(error) => {
@@ -1591,7 +1632,7 @@ impl SegmentSet {
             .expect("the tail is absent only mid-truncation or mid-rewrite, or after one failed");
         let (sealed, successor) = roll_in_with(&self.env, tail, successor_id, Some(candidate))?;
         let successor_base = successor.base_offset();
-        self.active = Some(successor);
+        self.put_tail(successor);
         self.sealed.push(sealed);
         Ok(ReconfigureOutcome::Rolled { successor_base })
     }
@@ -1881,7 +1922,7 @@ impl SegmentSet {
         if let Ok(Some(rebuilt)) = Self::open_in(&self.env, &self.directory) {
             let reached = rebuilt.next_offset();
             if reached == offset || reached == next {
-                *self = rebuilt;
+                self.replace_with(rebuilt);
             }
             if reached == offset {
                 return Ok(crate::TruncateOutcome {
@@ -2056,7 +2097,7 @@ impl SegmentSet {
         self.closed_base = offset;
         self.sealed.truncate(cut_index);
         if let Ok(Some(rebuilt)) = Self::open_in(&self.env, &self.directory) {
-            *self = rebuilt;
+            self.replace_with(rebuilt);
             if self.next_offset() == offset {
                 return Ok(outcome);
             }
@@ -2095,7 +2136,7 @@ impl SegmentSet {
         let replacement_path = self
             .directory
             .join(format!("{}.active", segment_stem(intent.target_offset)));
-        self.active = Some(ActiveSegment::recover_in(&self.env, &replacement_path)?);
+        self.put_tail(ActiveSegment::recover_in(&self.env, &replacement_path)?);
         Ok(())
     }
 
@@ -2220,6 +2261,7 @@ impl From<ActiveSegment> for SegmentSet {
             resumes_at: 0,
             closed_base: 0,
             sidecar_bytes: HashMap::new(),
+            marker_sync: None,
         }
     }
 }
