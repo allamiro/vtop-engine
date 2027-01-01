@@ -1180,6 +1180,8 @@ impl InProcessFollower {
     /// floor's final persist (#240), for a mark that arrived after the last
     /// append. Nothing writes the floor's file once this has returned.
     pub fn quiesce(&self) -> BrokerResult<u64> {
+        // First, so that it has ended however the commit ends.
+        self.durable_floor.stop_writing_early();
         let committed = {
             let mut state = self
                 .state
@@ -1187,11 +1189,12 @@ impl InProcessFollower {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.segment.commit().map_err(BrokerError::from)
         };
-        // Also if the commit failed: the next role opens the file.
-        self.durable_floor.stop_writing_early();
-        let committed = committed?;
-        self.durable_floor.persist();
-        Ok(committed)
+        if committed.is_ok() {
+            self.durable_floor.persist();
+        }
+        // The next role opens the file, also if the commit failed.
+        self.durable_floor.detach();
+        committed
     }
 
     /// Install the durable epoch→offset vector for this replica (#240).

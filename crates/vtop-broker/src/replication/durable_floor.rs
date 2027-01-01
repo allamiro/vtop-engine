@@ -85,6 +85,12 @@ impl DurableFloor {
         self.shared.armed.store(armed, Ordering::Release);
     }
 
+    /// Give the file up: a mark that still comes is not stored here.
+    pub(super) fn detach(&self) {
+        *self.shared.lock_file() = None;
+        self.shared.armed.store(true, Ordering::Release);
+    }
+
     /// Start the thread. Once per follower; a second call does nothing.
     pub(super) fn write_early(&self) -> std::io::Result<()> {
         let mut early = self.shared.lock_early();

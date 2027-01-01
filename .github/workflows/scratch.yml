@@ -1,0 +1,109 @@
+# Checks for the two commits below this one (#596). Not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/596-review4]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  second-fault:
+    name: an error, then a power loss
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: The thread cannot start
+        run: |
+          cargo test --release -p vtop-log --locked --test second_fault --no-run
+          binary=$(find target/release -name 'second_fault-*' -type f -executable | head -1)
+          RUST_MIN_STACK=70368744177664 "$binary" --ignored --test-threads=1 --nocapture
+      - name: Anything past the marker
+        run: cargo test --release -p vtop-log --locked --test second_fault -- whatever --nocapture
+      - name: Sweeps
+        run: cargo test --release -p vtop-log --locked --test second_fault -- v1_ v2_ --nocapture
+
+  floor:
+    name: the end of the floor's thread
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: The two that are red, without the change
+        run: |
+          patch -p1 -R < .github/scratch/stop.patch
+          cargo test -p vtop-broker --locked --no-fail-fast --test early_floor 2>&1 | grep -E '^test |test result' | tee red.txt
+          [[ "$(grep -c FAILED$ red.txt)" == 2 ]]
+          patch -p1 < .github/scratch/stop.patch
+      - name: All of the broker with it
+        run: cargo test -p vtop-broker --locked --no-fail-fast
+      - name: And the node
+        run: cargo test -p vtop-node --locked --no-fail-fast
+
+  power-loss:
+    name: power loss on ${{ matrix.fs }} (${{ matrix.code }}), again
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { fs: xfs, code: records not synced }
+          - { fs: xfs, code: as it is, seed: 2 }
+          - { fs: ext4, code: as it is, seed: 2 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Take one sync out
+        if: matrix.code != 'as it is'
+        env:
+          CODE: ${{ matrix.code }}
+        run: |
+          if [[ "$CODE" == "records not synced" ]]; then
+            sed -i 's/thread.sync_both(unsynced, || self.file.sync_data())/thread.sync_both(unsynced, || Ok(()))/' crates/vtop-log/src/segment.rs
+          else
+            sed -i 's/let synced = file.sync_data();/let synced: std::io::Result<()> = Ok(());/' crates/vtop-log/src/marker_sync.rs
+          fi
+          git diff --stat
+          [[ "$(git diff --numstat | awk '{print $1}')" == 1 ]]
+      - run: cargo build --release -p vtop-log --locked --example power_loss_range
+      - name: A device that logs its writes
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xfsprogs btrfs-progs
+          sudo modprobe dm_log_writes || { sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"; sudo modprobe dm_log_writes; }
+          sudo dmsetup targets
+          uname -r
+      - name: Cut the power
+        env:
+          FS: ${{ matrix.fs }}
+          SEED: ${{ matrix.seed || 1 }}
+          EXPECT: ${{ matrix.code == 'as it is' && 'safe' || 'lost' }}
+        run: sudo --preserve-env=FS,EXPECT,SEED python3 -u .github/scratch/power_loss.py
+

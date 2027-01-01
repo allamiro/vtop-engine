@@ -1,0 +1,48 @@
+diff --git a/crates/vtop-broker/src/replication/durable_floor.rs b/crates/vtop-broker/src/replication/durable_floor.rs
+index f124f9afc..11df43941 100644
+--- a/crates/vtop-broker/src/replication/durable_floor.rs
++++ b/crates/vtop-broker/src/replication/durable_floor.rs
+@@ -85,6 +85,12 @@ impl DurableFloor {
+         self.shared.armed.store(armed, Ordering::Release);
+     }
+ 
++    /// Give the file up: a mark that still comes is not stored here.
++    pub(super) fn detach(&self) {
++        *self.shared.lock_file() = None;
++        self.shared.armed.store(true, Ordering::Release);
++    }
++
+     /// Start the thread. Once per follower; a second call does nothing.
+     pub(super) fn write_early(&self) -> std::io::Result<()> {
+         let mut early = self.shared.lock_early();
+diff --git a/crates/vtop-broker/src/replication/mod.rs b/crates/vtop-broker/src/replication/mod.rs
+index f441e5efc..97119207c 100644
+--- a/crates/vtop-broker/src/replication/mod.rs
++++ b/crates/vtop-broker/src/replication/mod.rs
+@@ -1180,6 +1180,8 @@ impl InProcessFollower {
+     /// floor's final persist (#240), for a mark that arrived after the last
+     /// append. Nothing writes the floor's file once this has returned.
+     pub fn quiesce(&self) -> BrokerResult<u64> {
++        // First, so that it has ended however the commit ends.
++        self.durable_floor.stop_writing_early();
+         let committed = {
+             let mut state = self
+                 .state
+@@ -1187,11 +1189,12 @@ impl InProcessFollower {
+                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+             state.segment.commit().map_err(BrokerError::from)
+         };
+-        // Also if the commit failed: the next role opens the file.
+-        self.durable_floor.stop_writing_early();
+-        let committed = committed?;
+-        self.durable_floor.persist();
+-        Ok(committed)
++        if committed.is_ok() {
++            self.durable_floor.persist();
++        }
++        // The next role opens the file, also if the commit failed.
++        self.durable_floor.detach();
++        committed
+     }
+ 
+     /// Install the durable epoch→offset vector for this replica (#240).

@@ -154,6 +154,7 @@ struct Syncs {
     log_is_there: bool,
     floor_fails: bool,
     log_fails: bool,
+    log_panics: bool,
     floor_begun: u64,
     floor_done: u64,
     /// Somebody waited for [`LONG`] and went on without what it waited for.
@@ -204,6 +205,10 @@ impl Gate {
     fn before_the_log_syncs(&self) -> io::Result<()> {
         self.change(|syncs| syncs.log_is_there = syncs.meet);
         self.until(|syncs| !syncs.meet || syncs.floor_is_there);
+        assert!(
+            !self.change(|syncs| std::mem::take(&mut syncs.log_panics)),
+            "the sync of the log panics"
+        );
         match self.change(|syncs| syncs.log_fails) {
             true => Err(io::Error::other("the disk refuses the log")),
             false => Ok(()),
@@ -478,6 +483,40 @@ fn a_follower_that_stopped_writes_its_floor_no_more() {
         std::thread::sleep(SHORT);
         assert_eq!(bench.gate.change(|syncs| syncs.floor_begun), done);
     }
+}
+
+/// The same, if the last commit panics: a node goes on after that too, with
+/// another role on the same directory.
+#[test]
+fn a_follower_whose_last_commit_panics_writes_its_floor_no_more() {
+    let bench = Bench::new();
+    write(&bench.node, 1, 3).expect("records to mark");
+    bench.mark_whose_write_hangs(2);
+    bench.gate.change(|syncs| syncs.log_panics = true);
+    let stopped = bench.beside(|node| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| node.quiesce())).is_err()
+    });
+    let early = stopped.recv_timeout(SHORT);
+    bench.let_the_floor_go();
+    assert_eq!(
+        early,
+        Err(RecvTimeoutError::Timeout),
+        "it ended while its floor was being written"
+    );
+}
+
+/// `quiesce` says that nothing writes the file once it has returned.
+#[test]
+fn a_first_mark_after_the_stop_writes_no_floor() {
+    let disk = SimStorage::new();
+    disk.create_dir_all(Path::new(DIR));
+    create_range(&disk.env(SEED));
+    let env = disk.env(SEED);
+    let node = open(&env, true).expect("the range opens");
+    write(&node, 0, 1).expect("a record");
+    node.quiesce().expect("it stops");
+    mark(&node, 1);
+    assert_eq!(floor_on_disk(&env), 0, "a stopped follower wrote its floor");
 }
 
 /// As before: a floor that cannot be written is given up until the next open,
