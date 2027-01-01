@@ -1,0 +1,415 @@
+# Proof for try/596-fewer-syncs (#596). This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/596-fewer-syncs]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  checks:
+    name: naming, registry, docs, patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Naming and substantiation
+        run: |
+          bash scripts/check-naming.sh
+          bash scripts/check-egress-claims.sh
+      - name: Format registry, surface removals, threat map, action pins
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+          python scripts/check-format-registry.py --base f130e56b2
+          python scripts/check-surface-deprecations.py --base f130e56b2
+          python scripts/check-threat-map.py
+          python scripts/check-action-pins.py
+      - name: The re-introduction patches still apply
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null \
+              || { echo "::error::$patch no longer applies to this tree; refresh it"; exit 1; }
+          done
+      - name: Every piece of handling the red proof removes is there once
+        run: python .github/scratch/red_proof.py --check
+      - name: Docs
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+          python scripts/check-docs-yaml.py
+          python scripts/check-config-reference.py
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  clippy:
+    name: fmt + clippy, and a check on the minimum version (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, 1.94.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As ci.yml does it: main has a lint of its own on the older clippy.
+      - if: matrix.toolchain != 'stable'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-broker, vtop-kafka, vtop-node, vtop-log]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -o pipefail
+          cargo test -p "$PACKAGE" --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test.log"
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log-${{ matrix.package }}
+          path: ${{ runner.temp }}/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Each commit stands by itself. The second is this head without the proof.
+  each-commit:
+    name: commit ${{ matrix.commit.number }} by itself
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        commit:
+          - { number: 1, ref: HEAD~2 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Go to the commit
+        env:
+          REF: ${{ matrix.commit.ref }}
+        run: git checkout --quiet "$REF" && git log -1 --oneline
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-log -p vtop-broker -p vtop-node --locked --no-fail-fast
+
+  # The tests that depend on the order of threads, many times over, four at a
+  # time so that they also meet a busy machine.
+  repeat:
+    name: concurrency tests, 128 times (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: the two writers
+            package: vtop-broker
+            target: --test early_floor
+            filter: the_floor_is_synced an_append_is_answered marks_that_arrive a_follower_that_stopped a_floor_the_disk_refuses
+          - part: power loss with the thread
+            package: vtop-broker
+            target: --test early_floor
+            filter: a_power_loss_at_any_operation
+          - part: the end of the thread
+            package: vtop-broker
+            target: --lib
+            filter: durable_floor
+          - part: floor and marks as they were
+            package: vtop-broker
+            target: --test replica_fencing
+            filter: floor hwm
+          - part: the two syncs of a commit
+            package: vtop-log
+            target: --test marker_beside_records
+            filter: the_records_and the_marker_gets a_commit_with one_thread
+          - part: the thread of a log
+            package: vtop-log
+            target: --lib
+            filter: marker_sync
+          - part: the follower of a node
+            package: vtop-node
+            target: --bin vtop-node
+            filter: early_floor_tests
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Repeat
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET: ${{ matrix.target }}
+          FILTER: ${{ matrix.filter }}
+        run: python3 -u .github/scratch/repeat.py
+
+  red:
+    name: red without the handling (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0/6, 1/6, 2/6, 3/6, 4/6, 5/6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Every test fails without its handling
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 -u .github/scratch/red_proof.py --shard "$SHARD"
+
+  # Real nodes that cut, repair or promote a replica, or open again over the
+  # floor the last run left:
+  #   04, 25  the leader is killed under load        05, 05b  a follower's disk is full, or cannot sync
+  #   09, 14  another replica takes over             12   a replica is replaced and repaired
+  #   13      an orderly stop, the last floor write  23   an acknowledged suffix over a failover
+  #   29      all restart and the leader is ahead    35   a wedged range, and its repair
+  #   38, 39  an inherited record, and a leader that comes back within its lease
+  live:
+    name: live chaos (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ["04", "05", "05b", "09", "12", "13", "14", "23", "25", "29", "35", "38", "39"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+      - name: Install a stock Kafka client
+        run: scripts/live-chaos/install-kafka-client.sh
+      - name: Build harness binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+      - name: Run the scenario
+        env:
+          CHAOS_PROFILE: debug
+          CHAOS_SCENARIOS: ${{ matrix.scenario }}
+          CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: |
+          set -euo pipefail
+          export CHAOS_WORKDIR="$RUNNER_TEMP/chaos"
+          scripts/live-chaos/run-all.sh
+          echo "== floors that could not be stored, and threads that did not start"
+          grep -rhE "committed-floor persist failed|could not start the thread" "$CHAOS_WORKDIR" | sort | uniq -c | head || true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs-${{ matrix.scenario }}
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Fewer syncs in a row, measured: `before` is v0.13.1, the code this starts
+  # from, `middle` the first commit and `after` both.
+  image:
+    name: image ${{ matrix.image.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        image:
+          - { name: middle, ref: HEAD~2 }
+          - { name: after, ref: HEAD~1 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 3
+      # Without the commit that only holds this proof.
+      - env:
+          NAME: ${{ matrix.image.name }}
+          REF: ${{ matrix.image.ref }}
+        run: |
+          git checkout --quiet "$REF"
+          docker build -q -f docker/Dockerfile -t "vtop:$NAME" .
+          docker save "vtop:$NAME" | zstd -q -3 -o "$RUNNER_TEMP/$NAME.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.image.name }}
+          path: ${{ runner.temp }}/${{ matrix.image.name }}.tar.zst
+          compression-level: 0
+          retention-days: 3
+  ab:
+    needs: image
+    name: ab ${{ matrix.size }} B, ${{ matrix.producers }} producer(s), flush +${{ matrix.flush_ms }} ms, ${{ matrix.disks }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [100]
+        producers: [1]
+        flush_ms: [0, 5]
+        disks: [one disk]
+        include:
+          # As in a real cluster: no node waits for another's syncs.
+          - { size: 100, producers: 1, flush_ms: 5, disks: a disk for each node }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: A disk whose flush takes longer, under Docker's data
+        if: matrix.flush_ms != 0 && matrix.disks == 'one disk'
+        run: |
+          sudo modprobe dm_delay || { sudo apt-get update -qq; sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"; sudo modprobe dm_delay; }
+          sudo systemctl stop docker docker.socket
+          sudo truncate -s 30G /mnt/slow.img
+          dev=$(sudo losetup --find --show --direct-io=on /mnt/slow.img)
+          sectors=$(sudo blockdev --getsz "$dev")
+          # Reads and writes at the disk's own speed; only a flush waits, as an fsync on a network disk does.
+          echo "0 $sectors delay $dev 0 0 $dev 0 0 $dev 0 ${{ matrix.flush_ms }}" | sudo dmsetup create slow
+          sudo mkfs.ext4 -q /dev/mapper/slow
+          sudo mkdir -p /mnt/docker && sudo mount /dev/mapper/slow /mnt/docker
+          sudo python3 -c "import json,os; p='/etc/docker/daemon.json'; d=json.load(open(p)) if os.path.exists(p) else {}; d['data-root']='/mnt/docker'; json.dump(d,open(p,'w'))"
+          sudo systemctl start docker
+          docker info --format '{{.DockerRootDir}}' | grep -x /mnt/docker
+      - name: A slow disk for each node, with a file system of its own
+        if: matrix.disks != 'one disk'
+        run: |
+          sudo modprobe dm_delay || { sudo apt-get update -qq; sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"; sudo modprobe dm_delay; }
+          for n in 1 2 3; do
+            sudo truncate -s 8G "/mnt/node$n.img"
+            dev=$(sudo losetup --find --show --direct-io=on "/mnt/node$n.img")
+            sectors=$(sudo blockdev --getsz "$dev")
+            echo "0 $sectors delay $dev 0 0 $dev 0 0 $dev 0 ${{ matrix.flush_ms }}" | sudo dmsetup create "node$n"
+            sudo mkfs.ext4 -q "/dev/mapper/node$n"
+            sudo mkdir -p "/mnt/node$n" && sudo mount "/dev/mapper/node$n" "/mnt/node$n"
+            sed -i "s|^  vtop-${n}-data:\$|&\n    driver_opts: { type: none, o: bind, device: /mnt/node${n}/data }|" benchmarks/kafka_compare/compose.vtop.yml
+          done
+          git diff benchmarks/kafka_compare/compose.vtop.yml
+          [[ "$(grep -c "driver_opts" benchmarks/kafka_compare/compose.vtop.yml)" -eq 3 ]]
+          echo AB_NODE_DISKS=1 >> "$GITHUB_ENV"
+      - name: What an fsync costs here
+        run: |
+          sudo python3 - <<'PY'
+          import os, subprocess, time
+          root = "/mnt/node1" if os.path.ismount("/mnt/node1") else subprocess.check_output(["docker", "info", "--format", "{{.DockerRootDir}}"], text=True).strip()
+          fd = os.open(f"{root}/probe", os.O_CREAT | os.O_WRONLY, 0o600)
+          took = []
+          for _ in range(300):
+              os.write(fd, b"x" * 16384)
+              start = time.perf_counter(); os.fdatasync(fd); took.append(time.perf_counter() - start)
+          os.close(fd); os.unlink(f"{root}/probe"); took.sort()
+          print(f"fdatasync of 16 KiB: p50 {took[150]*1000:.2f} ms, p99 {took[297]*1000:.2f} ms")
+          PY
+      - name: Host
+        run: |
+          lscpu | sed -n '1,20p'; df -hT /var/lib/docker; free -m
+          docker pull -q ghcr.io/allamiro/vtop-engine:0.13.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/image
+      - run: for name in middle after; do zstd -dc "$RUNNER_TEMP/image/$name.tar.zst" | docker load; done
+      - name: Measure
+        run: |
+          python3 benchmarks/kafka_compare/ab.py --size ${{ matrix.size }} --producers ${{ matrix.producers }} \
+            --reps 5 --vtop before=ghcr.io/allamiro/vtop-engine:0.13.1 \
+            --vtop middle=vtop:middle --vtop after=vtop:after --out "$RUNNER_TEMP/ab"
+      - name: Summary
+        if: always()
+        run: cat "$RUNNER_TEMP/ab/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ab-${{ matrix.size }}-p${{ matrix.producers }}-f${{ matrix.flush_ms }}-${{ matrix.disks == 'one disk' && 'one' || 'own' }}
+          path: ${{ runner.temp }}/ab
