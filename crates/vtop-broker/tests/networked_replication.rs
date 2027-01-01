@@ -1166,6 +1166,149 @@ fn concurrent_producers_with_overlapped_groups_replicate_in_order() {
     }
 }
 
+/// One producer with several requests in the broker while the followers are
+/// away (#596): each request goes into the leader's log behind one that has no
+/// quorum yet, which never happened while a producer sent one at a time.
+///
+/// System model: one leader, two followers over the real replica plane, which
+/// refuse everything for a while and then answer again. Checked by the log's
+/// offsets and the committed mark, not by what the client was told alone.
+///
+/// Nothing is acknowledged while no quorum holds it. When the followers are
+/// back, the first request sent again ALONE, as a client that lowers its
+/// in-flight count to one after a failure does, commits every record behind
+/// it: the followers fetch what they missed. Every retry is a duplicate at its
+/// own offset and the log never grows.
+#[test]
+fn one_producer_behind_a_quorum_miss_commits_in_order_and_the_retry_dedups() {
+    // The v2 format, as a data node creates: a follower that missed more than
+    // the leader still holds in memory is brought up from the log.
+    let h = harness_in_format(
+        FENCING_EPOCH,
+        FlowControlConfig {
+            reconnect_backoff: Duration::from_millis(20),
+            ack_timeout: Duration::from_millis(500),
+            ..FlowControlConfig::default()
+        },
+        Some(GroupCommitConfig {
+            max_delay: Duration::ZERO,
+            max_records: 4,
+            max_bytes: 64 * 1024,
+            max_pending_requests: 16,
+        }),
+        None,
+        None,
+        FollowerAddressing::Resolved,
+        None,
+        true,
+        None,
+    );
+    let connected = |h: &NetworkHarness| {
+        for node in [FOLLOWER_1, FOLLOWER_2] {
+            assert!(
+                await_within(Duration::from_secs(10), || {
+                    h.replica_set.follower_connected(node) == Some(true)
+                }),
+                "follower {node} had no live session within 10 s"
+            );
+        }
+    };
+    connected(&h);
+    produce_ok(&h.leader, h.range.clone(), 0);
+
+    for follower in &h.followers {
+        follower.set_online(false);
+    }
+    let in_flight = (1..=5u64)
+        .map(|sequence| {
+            let (queued, is_queued) = std::sync::mpsc::channel();
+            let leader = Arc::clone(&h.leader);
+            let frame = produce_frame(
+                h.range.clone(),
+                sequence,
+                sequence + 1,
+                WireDurability::Quorum,
+            );
+            let request = std::thread::spawn(move || {
+                leader.handle_ordered(Role::Producer, frame, || queued.send(()).unwrap())
+            });
+            is_queued
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the request was not queued within 10 s");
+            request
+        })
+        .collect::<Vec<_>>();
+    for (index, request) in in_flight.into_iter().enumerate() {
+        let answer = request.join().unwrap().message;
+        assert!(
+            matches!(
+                &answer,
+                Message::Error(ErrorResponse {
+                    code: ErrorCode::Overloaded,
+                    retryable: true,
+                    ..
+                })
+            ),
+            "request {} was sent while no follower took anything: {answer:?}",
+            index + 1
+        );
+    }
+    assert_eq!(h.leader.local_offsets(), (6, 6));
+    assert_eq!(h.cluster_committed.get(), 1, "no quorum holds the five");
+
+    for follower in &h.followers {
+        follower.set_online(true);
+    }
+    connected(&h);
+    let retry = |sequence: u64| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let frame = produce_frame(h.range.clone(), sequence, 9, WireDurability::Quorum);
+            match h.leader.handle(Role::Producer, frame).message {
+                Message::ProduceResponse(response) => return response,
+                Message::Error(ErrorResponse {
+                    retryable: true, ..
+                }) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                other => panic!("request {sequence}, sent again, was refused: {other:?}"),
+            }
+        }
+    };
+    let first = retry(1);
+    assert_eq!(
+        (first.outcomes[0].offset, first.outcomes[0].duplicate),
+        (1, true)
+    );
+    assert_eq!(
+        h.cluster_committed.get(),
+        6,
+        "the first retry commits every record behind it"
+    );
+    for sequence in 2..=5 {
+        let again = retry(sequence);
+        assert_eq!(
+            (again.outcomes[0].offset, again.outcomes[0].duplicate),
+            (sequence, true)
+        );
+    }
+    let next = produce_ok(&h.leader, h.range.clone(), 6);
+    assert_eq!(
+        (next.outcomes[0].offset, next.outcomes[0].duplicate),
+        (6, false)
+    );
+    assert_eq!(h.leader.local_offsets(), (7, 7));
+    for follower in &h.followers {
+        assert!(
+            await_within(Duration::from_secs(10), || {
+                follower.local_committed_offset() == 7
+            }),
+            "a follower ended at {} of the leader's 7 records",
+            follower.local_committed_offset()
+        );
+    }
+}
+
 /// Wait for a follower stream to drop and come back after `force_reconnect`.
 fn wait_reconnect(replica_set: &NetworkedReplicaSet, node_id: Uuid) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
