@@ -10,8 +10,8 @@ use crate::base::{
 };
 use crate::continuity::{self, Discontinuity, Observed, Page, Tail};
 use crate::file_source::{
-    recorded_ctime, CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut, Turn, Waiting,
-    MAX_LOST_NAMED,
+    line_buffer, recorded_ctime, CutOutcome, LostWhileLeft, PassBudget, PassLimit, RefusedCut,
+    Turn, Waiting, MAX_LOST_NAMED,
 };
 use crate::listing::{each_match, hidden, unseen_error, Match, Unseen};
 use crate::lost_range::{Evidence, Kind, Reached};
@@ -1227,6 +1227,7 @@ impl SyslogSpoolSource {
             start,
             max_records,
             max_bytes,
+            opened.file_size,
             discontinuity,
             bound,
         )
@@ -1262,7 +1263,7 @@ impl SyslogSpoolSource {
             at_end,
             cut,
             ..
-        } = Self::read_opened(file, path, from, max_records, max_bytes, None, Some(to)).await?;
+        } = Self::read_opened(file, path, from, max_records, max_bytes, to, None, Some(to)).await?;
         if records.is_empty() || matches!(cut, CutOutcome::Refused(..)) || (at_end && end < to) {
             return Ok(None);
         }
@@ -1277,23 +1278,25 @@ impl SyslogSpoolSource {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn read_opened(
         mut file: tokio::fs::File,
         path: &str,
         start: u64,
         max_records: usize,
         max_bytes: usize,
+        fsize: u64,
         discontinuity: Option<Discontinuity>,
         cut: Option<u64>,
     ) -> Result<SpoolSlice, VtopError> {
         file.seek(std::io::SeekFrom::Start(start)).await?;
         // Put the whole-call byte limiter BELOW BufReader. If Take wrapped the
-        // BufReader instead, its default 8 KiB fill could read far beyond a
+        // BufReader instead, a fill of its buffer could read far beyond a
         // small max_bytes before the outer limit observed the line.
         let read_limit = u64::try_from(max_bytes)
             .unwrap_or(u64::MAX)
             .saturating_add(1);
-        let buffer_capacity = max_bytes.saturating_add(1).clamp(1, 8 * 1024);
+        let buffer_capacity = line_buffer(fsize.saturating_sub(start), max_bytes);
         let mut reader = BufReader::with_capacity(buffer_capacity, file.take(read_limit));
 
         let mut records = Vec::new();
@@ -1350,6 +1353,10 @@ impl SyslogSpoolSource {
             line.pop();
             times.add(&line);
             records.push(line);
+            #[cfg(test)]
+            if records.len() == 1 {
+                crate::file_source::run_read_hook(path);
+            }
         }
         // Fingerprint the descriptor whose bytes were actually consumed. A
         // path lookup here could instead describe a replacement installed by
@@ -2232,6 +2239,73 @@ mod tests {
         assert_eq!(found(None, at(5)).is_file(Some(1), at(5)), None);
         for look in [SpoolLook::Closed, SpoolLook::Gone] {
             assert_eq!(look.is_file(Some(1), at(5)), None, "{look:?}");
+        }
+    }
+
+    /// As `FileSource` does it: what the buffer held is as it was, the rest as
+    /// the spool is now.
+    #[tokio::test]
+    async fn a_spool_that_changes_during_a_read_gives_whole_lines_of_what_was_there() {
+        for (change, now) in crate::file_source::changes_during_a_read() {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let (old, expected) = crate::file_source::change_at_the_first_line(file.path(), &now);
+            let path = file.path().to_string_lossy().into_owned();
+            let open = tokio::fs::File::open(&path).await.unwrap();
+            let size = old.len() as u64;
+            let read = SyslogSpoolSource::read_opened(
+                open,
+                &path,
+                0,
+                usize::MAX,
+                16 << 20,
+                size,
+                None,
+                None,
+            );
+            let read = read.await.unwrap();
+            let lines: Vec<u8> = read.records.join(&b'\n');
+            assert!(lines == expected[..expected.len() - 1], "{change}");
+            assert_eq!(read.end, expected.len() as u64, "{change}");
+            assert!(read.at_end, "{change}");
+        }
+    }
+
+    /// Whatever the budgets of the reads are, and wherever they fall in the
+    /// buffer, the reads together give every line once.
+    #[tokio::test]
+    async fn reads_of_any_size_give_every_line() {
+        let bytes = crate::file_source::lines_across_the_buffer();
+        let complete = bytes.iter().rposition(|&b| b == b'\n').unwrap() + 1;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        for max_bytes in [300 << 10, (256 << 10) + 1002, 777_777, 16 << 20] {
+            let (mut start, mut read) = (0, Vec::new());
+            while start < complete as u64 {
+                let open = tokio::fs::File::open(file.path()).await.unwrap();
+                let size = bytes.len() as u64;
+                let slice = SyslogSpoolSource::read_opened(
+                    open,
+                    "/any-size",
+                    start,
+                    4000,
+                    max_bytes,
+                    size,
+                    None,
+                    None,
+                );
+                let slice = slice.await.unwrap();
+                let of_read = slice.end - start;
+                assert!(
+                    of_read > 0 && of_read <= max_bytes as u64,
+                    "{of_read} bytes"
+                );
+                for record in &slice.records {
+                    read.extend_from_slice(record);
+                    read.push(b'\n');
+                }
+                start = slice.end;
+            }
+            assert!(read == bytes[..complete], "the lines, by {max_bytes}");
         }
     }
 
