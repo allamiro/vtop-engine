@@ -5,15 +5,20 @@
 //!
 //! The broker is the real one, with two followers in this process. The tests from
 //! `a_leader_whose_mark_waits` on ask a gateway over it where the log ends, while
-//! the leader may not say.
+//! the leader may not say. The tests from `outstanding_records_never_exceed_the_retry_window`
+//! on have several sets of one idempotent producer in the broker at once (#596).
 
 mod common;
+#[path = "shared_producer/storm.rs"]
+mod storm;
 
 use rdkafka::consumer::{BaseConsumer, Consumer};
-use rdkafka::{ClientConfig, Message as _};
+use rdkafka::producer::{BaseProducer, BaseRecord, DeliveryResult, Producer as _, ProducerContext};
+use rdkafka::{ClientConfig, ClientContext, Message as _};
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -65,6 +70,11 @@ struct Rounds {
     /// The next ones; every round after them is reached.
     next: Mutex<VecDeque<Round>>,
     count: Mutex<usize>,
+    /// What no quorum has taken yet, in the order of the log.
+    missed: Mutex<Vec<ReplicaAppendRequest>>,
+    /// A round brings the followers what they missed before it, as the replica
+    /// plane does between nodes. The followers in this process do not ask for it.
+    resends: AtomicBool,
 }
 
 impl ReplicaSet for Rounds {
@@ -78,6 +88,12 @@ impl ReplicaSet for Rounds {
         leader_committed_offset: u64,
     ) -> ReplicaQuorumResult {
         *self.count.lock().unwrap() += 1;
+        let missed = {
+            let mut missed = self.missed.lock().unwrap();
+            let before = missed.clone();
+            missed.extend_from_slice(requests);
+            before
+        };
         let round = self.next.lock().unwrap().pop_front();
         let lost = ReplicaQuorumResult {
             follower_acks: 0,
@@ -92,9 +108,19 @@ impl ReplicaSet for Rounds {
             }
             _ => {}
         }
+        if self.resends.load(Ordering::SeqCst) {
+            for request in &missed {
+                let end = request.expected_base_offset + request.records.len() as u64;
+                let request = std::slice::from_ref(request);
+                self.followers.replicate_append_batch(request, end);
+            }
+        }
         let result = self
             .followers
             .replicate_append_batch(requests, leader_committed_offset);
+        if result.has_quorum() {
+            self.missed.lock().unwrap().clear();
+        }
         if let Some(Round::Then(this)) = round {
             this();
         }
@@ -165,8 +191,8 @@ fn cluster(format: Format, max_append_records: usize) -> Cluster {
     cluster_with(format, max_append_records, None)
 }
 
-/// A leader that gathers produce requests into groups, as a data node does, and
-/// has two of them under way.
+/// For a leader that gathers produce requests into groups, as a data node does,
+/// and has two of them under way.
 fn groups() -> GroupCommitConfig {
     GroupCommitConfig {
         max_delay: Duration::ZERO,
@@ -174,6 +200,11 @@ fn groups() -> GroupCommitConfig {
         max_bytes: 4 << 20,
         max_pending_requests: 256,
     }
+}
+
+/// A cluster with such a leader.
+fn cluster_with_groups() -> Cluster {
+    cluster_with(Format::V2, 4096, Some(groups()))
 }
 
 fn cluster_with(
@@ -219,6 +250,8 @@ fn cluster_with(
         followers: InProcessReplicaSet::new(followers.clone()),
         next: Mutex::default(),
         count: Mutex::default(),
+        missed: Mutex::default(),
+        resends: AtomicBool::new(false),
     });
     let replicas = Arc::clone(&rounds) as Arc<dyn ReplicaSet>;
     let (broker, bridge) = leader_over(log, epochs, &range, &meta, replicas, groups);
@@ -277,6 +310,16 @@ impl Cluster {
     /// The leader is killed and started again, within its lease. Its log is on
     /// its disk, and the last mark it stored is an old one.
     fn killed_and_started(self, groups: Option<GroupCommitConfig>) -> Self {
+        self.started_on(&Env::real(), groups, 4096)
+    }
+
+    /// The leader is started again, with its log on `disk`.
+    fn started_on(
+        self,
+        disk: &Env,
+        groups: Option<GroupCommitConfig>,
+        max_append_records: usize,
+    ) -> Self {
         let Self {
             _dirs: dirs,
             range,
@@ -287,12 +330,16 @@ impl Cluster {
             bridge,
         } = self;
         drop((bridge, broker));
-        let log = SegmentSet::open_in(&Env::real(), dirs[0].path())
+        let log = SegmentSet::open_in(disk, dirs[0].path())
             .unwrap()
             .expect("the leader's log");
         let epochs = ProducerEpochJournal::open(dirs[0].path().join("epochs")).unwrap();
         let replicas = Arc::clone(&rounds) as Arc<dyn ReplicaSet>;
         let (broker, bridge) = leader_over(log, epochs, &range, &meta, replicas, groups);
+        let bridge = NativeBridgeConfig {
+            max_append_records,
+            ..bridge
+        };
         Self {
             _dirs: dirs,
             range,
@@ -877,6 +924,14 @@ fn serve(
     bridge: Arc<dyn Bridge>,
     lease: Option<Arc<dyn LeaseView>>,
 ) -> (SocketAddr, tokio::runtime::Runtime) {
+    gateway_with(bridge, lease, 1)
+}
+
+fn gateway_with(
+    bridge: Arc<dyn Bridge>,
+    lease: Option<Arc<dyn LeaseView>>,
+    max_in_flight_produce: usize,
+) -> (SocketAddr, tokio::runtime::Runtime) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -895,6 +950,7 @@ fn serve(
                 initial_rebalance_delay: Duration::from_millis(50),
                 ..GroupConfig::default()
             },
+            max_in_flight_produce,
             ..GatewayConfig::default()
         },
     )
@@ -1168,4 +1224,201 @@ fn an_engine_that_starts_while_the_mark_waits_reads_on_afterwards() {
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// One set of `count` records of producer 7 from `first` on, appended by a
+/// thread of its own. The channel says when it has its place in the log's order.
+fn append_beside(
+    c: &Cluster,
+    first: u64,
+    count: u64,
+) -> (
+    std::thread::JoinHandle<Result<i64, ErrorCode>>,
+    mpsc::Receiver<()>,
+) {
+    let (place, placed) = mpsc::channel();
+    let bridge = Arc::clone(&c.bridge);
+    let who = Sequenced {
+        producer_id: 7,
+        producer_epoch: 0,
+        first_sequence: i32::try_from(first).unwrap(),
+    };
+    let set = batch(&vec!["x"; usize::try_from(count).unwrap()]);
+    let append = std::thread::spawn(move || {
+        bridge
+            .produce_ordered(TOPIC, &[set], Some(who), &mut || place.send(()).unwrap())
+            .map(|appended| appended.base_offset)
+    });
+    (append, placed)
+}
+
+/// The first of many sets misses its quorum while the ones behind it are
+/// in the log already. The client sends it again, and the log must still know
+/// it then: a record older than the retry window is refused, and the client
+/// reads that as delivered. So no set goes to the broker that would push the
+/// oldest one under way out of the window. It waits, and is told to retry once
+/// the oldest has failed.
+///
+/// System model: one leader with group commit, two followers, one lost round.
+/// Checked by the length of the leader's log and the offsets of the retries.
+#[test]
+fn outstanding_records_never_exceed_the_retry_window() {
+    const SOON: Duration = Duration::from_secs(30);
+    let c = cluster_with_groups();
+    let (began, has_begun) = mpsc::channel();
+    let (go_on, may_go_on) = mpsc::channel();
+    c.next_rounds([Round::Waits(began, may_go_on)]);
+    let (oldest, placed) = append_beside(&c, 0, 1);
+    placed.recv_timeout(SOON).expect("the first set is queued");
+    has_begun.recv_timeout(SOON).expect("its round has begun");
+
+    const SET: u64 = 4_000;
+    let fit = (PRODUCER_SEQUENCE_WINDOW - 1) / SET;
+    let behind: Vec<_> = (0..fit)
+        .map(|i| {
+            let (append, placed) = append_beside(&c, 1 + i * SET, SET);
+            placed.recv_timeout(SOON).expect("the set is queued");
+            append
+        })
+        .collect();
+    let end = 1 + fit * SET;
+    let (one_too_many, placed) = append_beside(&c, end, SET);
+    assert_eq!(
+        placed.recv_timeout(Duration::from_millis(500)),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the oldest set would be out of the window"
+    );
+
+    go_on.send(()).unwrap();
+    assert_eq!(oldest.join().unwrap(), Err(ErrorCode::RequestTimedOut));
+    for append in behind {
+        assert_eq!(append.join().unwrap(), Err(ErrorCode::RequestTimedOut));
+    }
+    assert_eq!(
+        one_too_many.join().unwrap(),
+        Err(ErrorCode::RequestTimedOut),
+        "held behind the first one, and not called out of order"
+    );
+    assert_eq!(c.log_end(), end, "and it was not appended");
+
+    c.rounds.resends.store(true, Ordering::SeqCst);
+    let (retry, _placed) = append_beside(&c, 0, 1);
+    assert_eq!(retry.join().unwrap(), Ok(0), "the log still knows it");
+    let (retry, _placed) = append_beside(&c, end, SET);
+    assert_eq!(retry.join().unwrap(), Ok(end as i64));
+    assert_eq!(c.log_end(), end + SET);
+}
+
+#[derive(Default)]
+struct Reports {
+    delivered: Mutex<Vec<(usize, i64)>>,
+    failed: Mutex<Vec<(usize, String)>>,
+}
+
+impl Reports {
+    fn count(&self) -> usize {
+        self.delivered.lock().unwrap().len() + self.failed.lock().unwrap().len()
+    }
+}
+
+struct Reporter(Arc<Reports>);
+
+impl ClientContext for Reporter {}
+
+impl ProducerContext for Reporter {
+    type DeliveryOpaque = Box<usize>;
+
+    fn delivery(&self, result: &DeliveryResult<'_>, index: Box<usize>) {
+        match result {
+            Ok(message) => {
+                let mut delivered = self.0.delivered.lock().unwrap();
+                delivered.push((*index, message.offset()));
+            }
+            Err((error, _)) => {
+                let mut failed = self.0.failed.lock().unwrap();
+                failed.push((*index, error.to_string()));
+            }
+        }
+    }
+}
+
+/// A stock idempotent producer with five requests on the wire, through a gateway
+/// that lets five in, against a leader that loses a quorum round every now and
+/// then and whose lease is renewed late again and again. Every record is
+/// delivered, is in the log once, and in the order it was sent; an offset it
+/// was acknowledged at is its own; and the client sees no fatal error.
+///
+/// The last check is that there was something to get wrong: requests of this one
+/// connection shared a group, or overlapped the round of the one before.
+#[test]
+fn a_stock_idempotent_producer_keeps_its_order_through_lost_rounds() {
+    const RECORDS: usize = 900;
+    /// `RD_KAFKA_OFFSET_INVALID`.
+    const UNKNOWN: i64 = -1001;
+    let c = cluster_with_groups();
+    c.rounds.resends.store(true, Ordering::SeqCst);
+    c.next_rounds((0..400).map(|round| match round % 9 {
+        8 => Round::Lost,
+        _ => Round::Then(Box::new(|| std::thread::sleep(Duration::from_millis(4)))),
+    }));
+    let (addr, _runtime) = gateway_with(c.bridge.clone(), None, 5);
+    let reports = Arc::new(Reports::default());
+    let producer: BaseProducer<Reporter> = ClientConfig::new()
+        .set("bootstrap.servers", addr.to_string())
+        .set("broker.address.family", "v4")
+        .set("acks", "all")
+        .set("enable.idempotence", "true")
+        .set("max.in.flight.requests.per.connection", "5")
+        .set("batch.num.messages", "3")
+        .set("linger.ms", "1")
+        .set("retry.backoff.ms", "10")
+        .set("retry.backoff.max.ms", "50")
+        .set("message.timeout.ms", "60000")
+        .create_with_context(Reporter(Arc::clone(&reports)))
+        .unwrap();
+    let values: Vec<String> = (0..RECORDS).map(|i| format!("record-{i:05}")).collect();
+    for (index, value) in values.iter().enumerate() {
+        let record: BaseRecord<'_, (), String, Box<usize>> =
+            BaseRecord::with_opaque_to(TOPIC, Box::new(index))
+                .payload(value)
+                .partition(0);
+        producer.send(record).map_err(|(error, _)| error).unwrap();
+    }
+    let started = Instant::now();
+    let mut late = false;
+    while reports.count() < RECORDS {
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "{} of {RECORDS} records have a report; failed: {:?}",
+            reports.count(),
+            reports.failed.lock().unwrap()
+        );
+        // Late for 20 ms of every 120.
+        let now_late = started.elapsed().as_millis() % 120 >= 100;
+        if now_late != late {
+            late = now_late;
+            asked_for_the_lease(&c.meta, if late { 14 } else { 0 });
+        }
+        producer.poll(Duration::from_millis(2));
+    }
+    asked_for_the_lease(&c.meta, 0);
+
+    let failed = reports.failed.lock().unwrap().clone();
+    assert!(failed.is_empty(), "{failed:?}");
+    assert_eq!(producer.client().fatal_error(), None);
+    assert_eq!(c.read(), values, "each once, in the order they were sent");
+    let delivered = reports.delivered.lock().unwrap().clone();
+    for (index, offset) in delivered {
+        // A set that timed out is delivered when one behind it is: librdkafka
+        // knows that a log without holes has both, and not at which offset.
+        let known = offset == index as i64 || offset == UNKNOWN;
+        assert!(known, "record {index} was acknowledged at {offset}");
+    }
+    let groups = c.broker.group_commit().unwrap().metrics();
+    assert!(
+        groups.requests_total() > groups.commits_total() || groups.overlapped_total() > 0,
+        "one request at a time: {} requests, {} groups",
+        groups.requests_total(),
+        groups.commits_total()
+    );
 }

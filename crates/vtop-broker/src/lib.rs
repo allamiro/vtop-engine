@@ -81,6 +81,11 @@ use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 use vtop_log::env::{Env, OpenMode, Storage, StorageFile};
+/// How many of a producer's newest records the log can still recognise when
+/// they are sent again. What is older is refused, and reads as delivered, so a
+/// caller that hands the broker several sets of a producer at once bounds them
+/// by this (#596).
+pub use vtop_log::PRODUCER_SEQUENCE_WINDOW;
 use vtop_log::{AppendOutcome, Durability, LogRecord, SegmentSet};
 use vtop_meta::{
     CommandEnvelope, MetaKey, MetaStateMachine, MetaValue, MetadataCommand, MetadataError,
