@@ -162,11 +162,20 @@ const MAX_REMEMBERED_GAPS: usize = 4096;
 impl ProducerGaps {
     /// `producer`'s set failed with `first_missing` the first sequence that
     /// did not land.
+    ///
+    /// The lowest one is kept (#596). Several sets of a producer can be under
+    /// way, and when the first of them fails, so do those behind it, in any
+    /// order. Moved up to a later set's first sequence, the gap would let the
+    /// sets in between through to the broker, which would call them out of
+    /// order while the client is still to send the lowest one again.
     fn note(&mut self, producer: Uuid, first_missing: u64) {
         // A producer failing again is the NEWEST, not the oldest (review): it
         // is still retrying, and the eviction must fall on one that stopped.
-        if self.at.insert(producer, first_missing).is_some() {
+        if let Some(missing) = self.at.get_mut(&producer) {
+            *missing = first_missing.min(*missing);
             self.order.retain(|p| *p != producer);
+        } else {
+            self.at.insert(producer, first_missing);
         }
         self.order.push_back(producer);
         while self.order.len() > MAX_REMEMBERED_GAPS {
@@ -185,13 +194,14 @@ impl ProducerGaps {
             .filter(|missing| first_sequence > *missing)
     }
 
-    /// A set covering `[first_sequence, end)` landed: a gap inside it is
-    /// filled.
-    fn settle(&mut self, producer: Uuid, first_sequence: u64, end: u64) {
-        let filled = self
-            .at
-            .get(&producer)
-            .is_some_and(|missing| (first_sequence..end).contains(missing));
+    /// A set that ends before the sequence `end` landed: a gap below that is
+    /// filled, wherever the set began (#596). The log takes a producer's
+    /// sequences without a hole, and what acknowledged this set (a quorum, or
+    /// the leader's fsync) covers everything before it in the log. So the
+    /// records the gap stands for are as safe as the set's own, although their
+    /// own request was told to retry, and its retry will find them there.
+    fn settle(&mut self, producer: Uuid, end: u64) {
+        let filled = self.at.get(&producer).is_some_and(|missing| *missing < end);
         if filled {
             self.at.remove(&producer);
             self.order.retain(|p| *p != producer);
@@ -767,7 +777,7 @@ impl NativeBridge {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match &outcome {
-                Ok(_) => gaps.settle(producer_id, first_sequence, first_sequence + total),
+                Ok(_) => gaps.settle(producer_id, first_sequence + total),
                 // A retryable failure, with or without a landed prefix
                 // (review): the retry is coming, and the sets queued behind
                 // it wait. A permanent one remembers nothing.
@@ -1591,7 +1601,8 @@ mod tests {
     /// A producer broken part-way holds its later sets and frees them when
     /// the retry lands (review): a set past the missing sequence is blocked,
     /// the retry of the broken set and anything before the gap is not, a
-    /// landed set covering the gap settles it, and the memory is bounded.
+    /// landed set that ends past the gap settles it, and the memory is
+    /// bounded.
     #[test]
     fn a_producer_broken_part_way_holds_its_later_sets_until_the_retry_lands() {
         let mut gaps = ProducerGaps::default();
@@ -1610,13 +1621,13 @@ mod tests {
             None,
             "another producer"
         );
-        gaps.settle(p, 60, 80);
+        gaps.settle(p, 40);
         assert_eq!(
             gaps.blocks(p, 100),
             Some(40),
-            "a set that did not cover the gap settles nothing"
+            "a set that ended before the gap settles nothing"
         );
-        gaps.settle(p, 0, 50);
+        gaps.settle(p, 50);
         assert_eq!(gaps.blocks(p, 100), None, "the gap is filled");
         for i in 0..(MAX_REMEMBERED_GAPS as u128 + 10) {
             gaps.note(Uuid::from_u128(1000 + i), 1);
@@ -1639,12 +1650,12 @@ mod tests {
         for i in 0..MAX_REMEMBERED_GAPS as u128 {
             gaps.note(Uuid::from_u128(50_000 + i), 1);
             if i % 512 == 0 {
-                gaps.note(retrying, 2);
+                gaps.note(retrying, 1);
             }
         }
         assert_eq!(
             gaps.blocks(retrying, 9),
-            Some(2),
+            Some(1),
             "re-noted through the churn, still remembered"
         );
         assert_eq!(gaps.at.len(), MAX_REMEMBERED_GAPS);
@@ -1654,6 +1665,40 @@ mod tests {
         assert!(!a_client_retries(ErrorCode::InvalidRecord));
         assert!(!a_client_retries(ErrorCode::OutOfOrderSequenceNumber));
         assert!(!a_client_retries(ErrorCode::MessageTooLarge));
+    }
+
+    /// #596: a producer's sets at 40, 50 and 60 are under way and all fail.
+    /// Whichever is noted last, the gap stays at 40, the one the client sends
+    /// again first.
+    ///
+    /// Red when `note` overwrites: after the order 40, 60 the gap is at 60,
+    /// and the set at 50 goes through to the broker.
+    #[test]
+    fn gap_note_keeps_the_lowest_missing_sequence() {
+        let p = Uuid::from_u128(1);
+        for order in [[40, 50, 60], [60, 50, 40], [50, 40, 60]] {
+            let mut gaps = ProducerGaps::default();
+            order.into_iter().for_each(|first| gaps.note(p, first));
+            assert_eq!(gaps.blocks(p, 50), Some(40), "{order:?}");
+            assert_eq!(gaps.blocks(p, 40), None, "{order:?}");
+            assert_eq!(gaps.order.len(), 1, "{order:?}: remembered once");
+        }
+    }
+
+    /// #596: the set at 40 missed its quorum, and the one behind it reached
+    /// one, which covers both. Were the gap still held, every later set of a
+    /// producer that had nothing more to repair would be told to retry.
+    ///
+    /// Red when `settle` looks only inside the set that landed.
+    #[test]
+    fn a_later_success_clears_an_earlier_gap() {
+        let mut gaps = ProducerGaps::default();
+        let p = Uuid::from_u128(1);
+        gaps.note(p, 40);
+        // The set at [50, 60).
+        gaps.settle(p, 60);
+        assert_eq!(gaps.blocks(p, 60), None);
+        assert!(gaps.at.is_empty() && gaps.order.is_empty());
     }
 
     #[test]

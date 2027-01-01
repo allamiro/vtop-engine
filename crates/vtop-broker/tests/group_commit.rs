@@ -1983,3 +1983,59 @@ fn both_in_flight_groups_of_one_producer_are_refused_after_the_lease_ends() {
     }
     assert_eq!(staged.cluster_committed.get(), 0);
 }
+
+/// #596: one producer's first record has no quorum, and more of its records
+/// than the log's retry window holds are appended behind it, with no quorum
+/// either. Its retry can no longer be compared with the log, and a Kafka
+/// client reads that answer as "delivered". While no quorum holds the record
+/// the answer must be one the client retries; once the mark covers it, it is
+/// the old one.
+///
+/// Red without the check of the mark: the retry is answered
+/// `SequenceConflict`, below the retry window, with nothing committed.
+#[test]
+fn a_retry_below_the_window_is_not_called_persisted_before_a_quorum_holds_it() {
+    const A_REQUEST: u64 = 4_096;
+    let requests = vtop_log::PRODUCER_SEQUENCE_WINDOW / A_REQUEST + 1;
+    let several = |first_sequence: u64| {
+        let mut frame = one_producers(first_sequence);
+        if let Message::ProduceRequest(request) = &mut frame.message {
+            request.records = vec![request.records[0].clone(); A_REQUEST as usize];
+        }
+        frame
+    };
+    for quorum in [false, true] {
+        let staged = staged_leader(one_request_groups(), SegmentConfig::default(), usize::MAX);
+        let all = 1 + requests;
+        if !quorum {
+            (0..all as usize).for_each(|round| staged.rounds.miss(round));
+        }
+        let mut answers = vec![staged.leader.handle(Role::Producer, one_producers(0))];
+        for request in 0..requests {
+            let frame = several(1 + request * A_REQUEST);
+            answers.push(staged.leader.handle(Role::Producer, frame));
+        }
+        let end = 1 + requests * A_REQUEST;
+        assert_eq!(staged.leader.local_offsets(), (end, end));
+        for answer in answers {
+            if quorum {
+                expect_ok(answer);
+            } else {
+                assert_eq!(error_code(&answer), ErrorCode::Overloaded);
+            }
+        }
+        assert_eq!(staged.cluster_committed.get(), if quorum { end } else { 0 });
+
+        let retry = staged.leader.handle(Role::Producer, one_producers(0));
+        let Message::Error(refusal) = retry.message else {
+            panic!("the retry is below the window: {retry:?}");
+        };
+        assert!(refusal.message.contains("retry window"), "{refusal:?}");
+        let expected = if quorum {
+            (ErrorCode::SequenceConflict, false)
+        } else {
+            (ErrorCode::Overloaded, true)
+        };
+        assert_eq!((refusal.code, refusal.retryable), expected, "{refusal:?}");
+    }
+}

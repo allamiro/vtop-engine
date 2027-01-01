@@ -3618,6 +3618,24 @@ impl LocalBroker {
                 }
                 Err(problem) => {
                     let code = match &problem {
+                        // "Below the retry window" reads as "delivered" to a
+                        // client: the log held the records once, and only
+                        // their content can no longer be compared. That is a
+                        // leader's word alone. Until a quorum holds them too,
+                        // the retry must come again (#596).
+                        vtop_log::LogError::SequenceBelowWindow {
+                            producer_id,
+                            producer_epoch,
+                            ..
+                        } if durability == WireDurability::Quorum
+                            && !self.quorum_holds_what_is_below_the_window(
+                                &state.segment,
+                                *producer_id,
+                                *producer_epoch,
+                            ) =>
+                        {
+                            ErrorCode::Overloaded
+                        }
                         vtop_log::LogError::FirstSequence { .. }
                         | vtop_log::LogError::SequenceGap { .. }
                         | vtop_log::LogError::SequenceConflict { .. }
@@ -3904,6 +3922,24 @@ impl LocalBroker {
                 },
             })
             .collect()
+    }
+
+    /// Whether the committed mark covers every record of the producer that is
+    /// too old for the log's retry window. Those records lie before the oldest
+    /// one the window remembers, so a mark that reaches that one is enough; if
+    /// the window remembers none, only a mark over the whole log is.
+    fn quorum_holds_what_is_below_the_window(
+        &self,
+        log: &SegmentSet,
+        stored_id: Uuid,
+        stored_epoch: u64,
+    ) -> bool {
+        let needed = log
+            .remembered_offsets(stored_id, stored_epoch)
+            .map_or_else(|| log.next_offset(), |(oldest, _)| oldest);
+        self.cluster_committed
+            .as_ref()
+            .is_some_and(|mark| mark.get() >= needed)
     }
 
     /// Re-run a group the log refused whole, one member at a time and in
