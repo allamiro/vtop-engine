@@ -1436,6 +1436,14 @@ impl SegmentSet {
         self.tail().remembered_offsets(producer_id, producer_epoch)
     }
 
+    /// [`ActiveSegment::first_sequence_from`] of the tail. Zero without a tail,
+    /// as [`Self::next_sequence`].
+    pub fn first_sequence_from(&self, producer_id: Uuid, producer_epoch: u64, offset: u64) -> u64 {
+        self.active.as_ref().map_or(0, |tail| {
+            tail.first_sequence_from(producer_id, producer_epoch, offset)
+        })
+    }
+
     pub fn active_mut(&mut self) -> &mut ActiveSegment {
         self.tail_mut()
     }

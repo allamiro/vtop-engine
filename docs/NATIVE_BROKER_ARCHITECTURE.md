@@ -355,10 +355,19 @@ In a v2 range its epochs share that one window, newest first (#727). In a v1
 range each epoch is stored as a producer of its own, so each has its own. The
 window keeps retries unambiguous across segment roll while bounding
 per-producer memory. A retry older than the window cannot have its idempotency
-verified and is rejected fail-closed. The leader refuses an older epoch before
-it looks at the window; a follower takes the leader's records in log order,
-older epochs included unless its own log already holds a newer one, and
-compares a record its window no longer covers with its own log.
+verified and is rejected fail-closed. For a request that
+asks for a quorum, that refusal is final (`SequenceConflict`) only once a quorum
+is known to hold every record of the retry. Until then it is one to retry
+(`Overloaded`), and the leader asks its followers by sending the last record of
+its log again, or the newest record of the producer that asks where a v1 log
+cannot name the writer of its last one. The Kafka gateway passes the first
+answer on as `DUPLICATE_SEQUENCE_NUMBER`, which a client takes for "delivered",
+and the second as `REQUEST_TIMED_OUT`.
+
+The leader refuses an older epoch before it looks at the window; a follower
+takes the leader's records in log order, older epochs included unless its own
+log already holds a newer one, and compares a record its window no longer covers
+with its own log.
 
 A v1 log stores a hash of the producer and the epoch, so a follower can only ask
 it about one epoch at a time. It asks about every newer epoch that its producer
@@ -1050,7 +1059,7 @@ benefits have been measured for VTOP traffic.
 | Checksum failure below committed point | Quarantine the local segment; do not serve it; repair from a verified replica/tier. |
 | Crash during seal | Recover either active+commit marker or one complete sealed generation; never expose a partial seal. |
 | Leader loses epoch during append | Followers reject old epoch; leader returns no success and cannot advance commit. |
-| Ack lost after quorum commit | Producer retry receives the original offsets from idempotency state. |
+| Ack lost after quorum commit | Producer retry receives the original offsets from idempotency state. A retry older than the retry window is told that it is below it, without offsets, once a quorum is known to hold all of it. |
 | Replica copy reports success but bytes differ | Verification fails; source replica remains; repair is retried/quarantined. |
 | Metadata unavailable | Existing committed reads may continue under explicit lease/read-fence policy; no leadership, retirement, reassignment, or new proof authorization. |
 | Tier unavailable | Local retention pauses; producer admission/backpressure follows configured reserve policy (`MemoryBudgetPool` process/shard ceilings reject retryably rather than dropping accepted records). |

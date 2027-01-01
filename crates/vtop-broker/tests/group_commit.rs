@@ -1783,3 +1783,199 @@ fn a_split_group_is_re_run_only_after_the_earlier_group_has_finished() {
     assert_eq!(staged.rounds.calls(), [(0u64, 1u64), (1, 2), (2, 3)]);
     assert_eq!(staged.cluster_committed.get(), 3);
 }
+
+/// A leader whose log holds more records of one producer than its retry window
+/// does: the first alone, the others behind it. With `quorum` every round
+/// reached the followers, without it none did. Returns the log's end and how
+/// many rounds there were.
+fn a_producer_past_its_window(quorum: bool) -> (Staged, u64, usize) {
+    const A_REQUEST: u64 = 4_096;
+    let staged = staged_leader(one_request_groups(), SegmentConfig::default(), usize::MAX);
+    let requests = vtop_log::PRODUCER_SEQUENCE_WINDOW / A_REQUEST + 1;
+    let rounds = 1 + requests as usize;
+    if !quorum {
+        (0..rounds).for_each(|round| staged.rounds.miss(round));
+    }
+    let mut answers = vec![staged.leader.handle(Role::Producer, one_producers(0))];
+    for request in 0..requests {
+        let mut frame = one_producers(1 + request * A_REQUEST);
+        if let Message::ProduceRequest(request) = &mut frame.message {
+            request.records = vec![request.records[0].clone(); A_REQUEST as usize];
+        }
+        answers.push(staged.leader.handle(Role::Producer, frame));
+    }
+    let end = 1 + requests * A_REQUEST;
+    assert_eq!(staged.leader.local_offsets(), (end, end));
+    for answer in answers {
+        if quorum {
+            expect_ok(answer);
+        } else {
+            assert_eq!(error_code(&answer), ErrorCode::Overloaded);
+        }
+    }
+    assert_eq!(staged.cluster_committed.get(), if quorum { end } else { 0 });
+    assert_eq!(staged.rounds.calls().len(), rounds);
+    (staged, end, rounds)
+}
+
+/// One record of the producer that every retry of these tests belongs to.
+fn one_producers(sequence: u64) -> WireFrame {
+    produce_frame(
+        range_identity(),
+        Uuid::from_u128(0xB1),
+        sequence,
+        sequence + 1,
+    )
+}
+
+/// #596: one producer's first record has no quorum, and more of its records
+/// than the log's retry window holds are appended behind it, with no quorum
+/// either. Its retry can no longer be compared with the log, and a Kafka
+/// client reads that answer as "delivered". While no quorum holds the record
+/// the answer must be one the client retries; once the mark covers it, it is
+/// the old one.
+///
+/// Red without the check of the mark: the retry is answered
+/// `SequenceConflict`, below the retry window, with nothing committed.
+#[test]
+fn a_retry_below_the_window_is_not_called_persisted_before_a_quorum_holds_it() {
+    for quorum in [false, true] {
+        let (staged, end, rounds) = a_producer_past_its_window(quorum);
+        staged.rounds.miss(rounds);
+        let retry = staged.leader.handle(Role::Producer, one_producers(0));
+        let Message::Error(refusal) = retry.message else {
+            panic!("the retry is below the window: {retry:?}");
+        };
+        assert!(refusal.message.contains("retry window"), "{refusal:?}");
+        let expected = if quorum {
+            (ErrorCode::SequenceConflict, false)
+        } else {
+            (ErrorCode::Overloaded, true)
+        };
+        assert_eq!((refusal.code, refusal.retryable), expected, "{refusal:?}");
+        // Nothing else would ask the followers about these records.
+        let asked = &staged.rounds.calls()[rounds..];
+        let end_of_the_log: &[_] = &[(end - 1, end)];
+        assert_eq!(asked, if quorum { &[] } else { end_of_the_log });
+        assert_eq!(staged.cluster_committed.get(), if quorum { end } else { 0 });
+        assert_eq!(staged.leader.local_offsets(), (end, end));
+    }
+}
+
+/// #596: the round such a retry starts resends the end of the log. It goes out
+/// after the round that is under way: before it, the followers would be asked
+/// for records they were not sent yet, and refuse.
+///
+/// Red when the retry does not wait for the groups before it.
+#[test]
+fn the_round_of_a_retry_below_the_window_comes_after_the_one_under_way() {
+    let (staged, end, rounds) = a_producer_past_its_window(false);
+    staged.rounds.release(rounds);
+    let under_way = send(&staged.leader, 0xB2, 0);
+    staged.rounds.await_called(rounds + 1);
+    let (answered, retry) = std::sync::mpsc::channel();
+    let leader = Arc::clone(&staged.leader);
+    thread::spawn(move || {
+        let _ = answered.send(leader.handle(Role::Producer, one_producers(0)));
+    });
+    still_unanswered(&retry, "the retry, behind a round that is held,");
+    assert_eq!(staged.rounds.calls().len(), rounds + 1);
+    staged.rounds.release(usize::MAX);
+    // The followers in this process miss all that came before, so neither has a
+    // quorum.
+    for answer in [under_way, retry] {
+        let answer = answer_of(&answer, "a request");
+        assert_eq!(error_code(&answer), ErrorCode::Overloaded);
+    }
+    assert_eq!(
+        staged.rounds.calls()[rounds..],
+        [(end, end + 1), (end, end + 1)]
+    );
+    assert_eq!(staged.cluster_committed.get(), 0);
+}
+
+/// A retry that begins below the retry window and reaches past the mark. The
+/// mark covers its first record, the only one that is too old to compare. The
+/// others are on the leader's disk alone, and one answer is given for all of
+/// them, so it may not be "persisted".
+///
+/// Red when the mark only has to cover what is below the window.
+#[test]
+fn a_retry_across_the_window_floor_is_not_called_persisted_past_the_mark() {
+    const A_REQUEST: u64 = 4_096;
+    let staged = staged_leader(one_request_groups(), SegmentConfig::default(), usize::MAX);
+    let many = |first: u64, count: u64| {
+        let mut frame = one_producers(first);
+        if let Message::ProduceRequest(request) = &mut frame.message {
+            request.records = (first..first + count)
+                .map(|sequence| vtop_protocol::ProduceRecord {
+                    value: sequence.to_be_bytes().to_vec(),
+                    ..request.records[0].clone()
+                })
+                .collect();
+        }
+        frame
+    };
+    expect_ok(staged.leader.handle(Role::Producer, many(0, A_REQUEST)));
+    let requests = vtop_log::PRODUCER_SEQUENCE_WINDOW / A_REQUEST;
+    for request in 1..=requests {
+        staged.rounds.miss(request as usize);
+        let answer = staged
+            .leader
+            .handle(Role::Producer, many(request * A_REQUEST, A_REQUEST));
+        assert_eq!(error_code(&answer), ErrorCode::Overloaded);
+    }
+    assert_eq!(staged.cluster_committed.get(), A_REQUEST);
+    // The oldest record the window remembers is the first of the second request.
+    for (first, count, expected) in [
+        (A_REQUEST - 1, 1, ErrorCode::SequenceConflict),
+        (A_REQUEST - 1, 2, ErrorCode::Overloaded),
+        (A_REQUEST - 1, 10, ErrorCode::Overloaded),
+    ] {
+        staged.rounds.miss(staged.rounds.calls().len());
+        let retry = staged.leader.handle(Role::Producer, many(first, count));
+        let Message::Error(refusal) = retry.message else {
+            panic!("the retry of {count} begins below the window: {retry:?}");
+        };
+        assert!(refusal.message.contains("retry window"), "{refusal:?}");
+        assert_eq!(refusal.code, expected, "{count} from {first}: {refusal:?}");
+        assert_eq!(staged.cluster_committed.get(), A_REQUEST);
+    }
+}
+
+/// Several retries below the window wait behind one whose round gets no quorum.
+/// Such a round lasts until its deadline, and the range takes no other request
+/// while it does. So those that waited through it are answered by its outcome.
+/// One that comes later asks again.
+///
+/// Red when each of them starts a round of its own.
+#[test]
+fn retries_that_waited_through_a_round_without_a_quorum_start_none_of_their_own() {
+    let (staged, _, rounds) = a_producer_past_its_window(false);
+    (0..8).for_each(|round| staged.rounds.miss(rounds + round));
+    staged.rounds.release(rounds);
+    let retry = || {
+        let (answered, answer) = std::sync::mpsc::channel();
+        let leader = Arc::clone(&staged.leader);
+        thread::spawn(move || {
+            let _ = answered.send(leader.handle(Role::Producer, one_producers(0)));
+        });
+        answer
+    };
+    let mut answers = vec![retry()];
+    staged.rounds.await_called(rounds + 1);
+    answers.extend((0..3).map(|_| retry()));
+    let coordinator = Arc::clone(staged.leader.group_commit().unwrap());
+    await_until("three retries to wait behind the first", || {
+        coordinator.queued_requests() == 3
+    });
+    staged.rounds.release(usize::MAX);
+    for answer in answers {
+        let answer = answer_of(&answer, "a retry");
+        assert_eq!(error_code(&answer), ErrorCode::Overloaded);
+    }
+    assert_eq!(staged.rounds.calls().len(), rounds + 1);
+    let later = answer_of(&retry(), "a later retry");
+    assert_eq!(error_code(&later), ErrorCode::Overloaded);
+    assert_eq!(staged.rounds.calls().len(), rounds + 2);
+}
