@@ -9,19 +9,45 @@ concurrency:
   cancel-in-progress: true
 jobs:
   ab:
-    name: ab ${{ matrix.size }} B, ${{ matrix.producers }} producer(s), host ${{ matrix.host }}
+    name: ab ${{ matrix.size }} B, ${{ matrix.producers }} producer(s), flush +${{ matrix.flush_ms }} ms
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         size: [100, 1024]
-        producers: [1]
-        host: [a, b]
-        include:
-          - { size: 100, producers: 4, host: a }
+        producers: [1, 4]
+        flush_ms: [0, 5]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: A disk whose flush takes longer, under Docker's data
+        if: matrix.flush_ms != 0
+        run: |
+          sudo modprobe dm_delay || { sudo apt-get update -qq; sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"; sudo modprobe dm_delay; }
+          sudo systemctl stop docker docker.socket
+          sudo truncate -s 30G /mnt/slow.img
+          dev=$(sudo losetup --find --show --direct-io=on /mnt/slow.img)
+          sectors=$(sudo blockdev --getsz "$dev")
+          # Reads and writes at the disk's own speed; only a flush waits, as an fsync on a network disk does.
+          echo "0 $sectors delay $dev 0 0 $dev 0 0 $dev 0 ${{ matrix.flush_ms }}" | sudo dmsetup create slow
+          sudo mkfs.ext4 -q /dev/mapper/slow
+          sudo mkdir -p /mnt/docker && sudo mount /dev/mapper/slow /mnt/docker
+          sudo python3 -c "import json,os; p='/etc/docker/daemon.json'; d=json.load(open(p)) if os.path.exists(p) else {}; d['data-root']='/mnt/docker'; json.dump(d,open(p,'w'))"
+          sudo systemctl start docker
+          docker info --format '{{.DockerRootDir}}' | grep -x /mnt/docker
+      - name: What an fsync costs here
+        run: |
+          sudo python3 - <<'PY'
+          import os, subprocess, time
+          root = subprocess.check_output(["docker", "info", "--format", "{{.DockerRootDir}}"], text=True).strip()
+          fd = os.open(f"{root}/probe", os.O_CREAT | os.O_WRONLY, 0o600)
+          took = []
+          for _ in range(300):
+              os.write(fd, b"x" * 16384)
+              start = time.perf_counter(); os.fdatasync(fd); took.append(time.perf_counter() - start)
+          os.close(fd); os.unlink(f"{root}/probe"); took.sort()
+          print(f"fdatasync of 16 KiB: p50 {took[150]*1000:.2f} ms, p99 {took[297]*1000:.2f} ms")
+          PY
       - name: Host
         run: |
           lscpu | sed -n '1,20p'; df -hT /var/lib/docker; free -m
@@ -36,5 +62,5 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: ab-${{ matrix.size }}-p${{ matrix.producers }}-${{ matrix.host }}
+          name: ab-${{ matrix.size }}-p${{ matrix.producers }}-f${{ matrix.flush_ms }}
           path: ${{ runner.temp }}/ab

@@ -48,7 +48,12 @@ def one(variant: tuple[str, str, str, str], size: int, seconds: float, producers
         probe, note, wall, _ = run.run_producers(ctx, system, int(20_000_000 / size), size, -1, 180)
         if probe is None:
             raise RuntimeError(f"warm-up: {note}")
-        records = max(20_000, int(probe.records_per_sec * seconds))
+        # A second, longer warm-up at that rate: a broker on a JVM that started seconds ago is still compiling.
+        warm, note, wall, _ = run.run_producers(ctx, system, max(20_000, int(probe.records_per_sec * seconds)), size,
+                                                -1, 300)
+        if warm is None:
+            raise RuntimeError(f"second warm-up: {note}")
+        records = max(20_000, int(warm.records_per_sec * seconds))
         before = run.parse_counters(run.scrape_leader_metrics(system)) if system == "vtop" else {}
         result, note, wall, _ = run.run_producers(ctx, system, records, size, -1, 300)
         after = run.parse_counters(run.scrape_leader_metrics(system)) if system == "vtop" else {}
