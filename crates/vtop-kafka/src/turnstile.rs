@@ -6,12 +6,15 @@
 //! arrival and served in ticket order; the turn is a guard, so a holder that
 //! panics passes it on like one that returns.
 
-/// A turn being served. Dropping it passes the turn on.
-pub(crate) struct Turn<'a> {
-    turnstile: &'a Turnstile,
+use std::sync::Arc;
+
+/// A turn being served. Dropping it passes the turn on. It owns its turnstile,
+/// so a holder can give it up in the middle of the call it covers (#596).
+pub(crate) struct Turn {
+    turnstile: Arc<Turnstile>,
 }
 
-impl Drop for Turn<'_> {
+impl Drop for Turn {
     fn drop(&mut self) {
         self.turnstile.leave();
     }
@@ -44,7 +47,7 @@ impl Turnstile {
     /// Blocks until `ticket` is the one being served, and holds the turn
     /// until the guard drops — on a panic as much as on a return (review),
     /// so a holder that dies does not strand every ticket behind it.
-    pub(crate) fn wait_turn(&self, ticket: u64) -> Turn<'_> {
+    pub(crate) fn wait_turn(self: &Arc<Self>, ticket: u64) -> Turn {
         let mut state = self
             .state
             .lock()
@@ -55,7 +58,10 @@ impl Turnstile {
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-        Turn { turnstile: self }
+        drop(state);
+        Turn {
+            turnstile: Arc::clone(self),
+        }
     }
 
     /// The turn passes to the next ticket.
@@ -82,7 +88,6 @@ impl Turnstile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     /// The turnstile serves tickets in the order they were taken (review),
     /// which a mutex does not promise: three tickets taken in order, the
@@ -114,7 +119,7 @@ mod tests {
             // passes on with the guard, and the queue moves.
             let held = Arc::clone(&turnstile);
             let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let _turn = Turn { turnstile: &held };
+                let _turn = Turn { turnstile: held };
                 panic!("mid-append");
             }));
             assert!(died.is_err());

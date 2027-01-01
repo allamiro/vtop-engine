@@ -18,13 +18,13 @@
 use crate::bridge::{Appended, Bridge, Fetched, LogEnd, Sequenced};
 use crate::messages::ErrorCode;
 use crate::records::{served_timestamp, Record, RecordBatch};
-use crate::turnstile::Turnstile;
+use crate::turnstile::{Turn, Turnstile};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
-use vtop_broker::LocalBroker;
+use vtop_broker::{LocalBroker, PRODUCER_SEQUENCE_WINDOW};
 use vtop_protocol::{
     Durability, ErrorCode as NativeCode, FetchRequest, Message, ProduceRecord, ProduceRequest,
     Role, WireFrame,
@@ -118,22 +118,26 @@ pub struct NativeBridge {
     config: NativeBridgeConfig,
     producer_epoch: u64,
     sequences: std::sync::Mutex<SequenceSpace>,
-    /// One turnstile per derived producer with an append in flight or queued
+    /// One line per derived producer with an append in flight or queued
     /// (review): a sequenced set that the plane splits into several native
-    /// appends holds its producer's turn for ALL of them. The gateway
-    /// answers a timed-out produce and reads the session's next request
-    /// while this task is still appending; a later set of the same producer
-    /// that reached the broker between two chunks would meet a gap in its
-    /// own sequences — fatal to an idempotent client — so it queues behind
+    /// appends holds its producer's turn for ALL of them. A set that is one
+    /// append gives the turn on once the broker has queued it, if its caller
+    /// asked for that (#596).
+    ///
+    /// The gateway answers a timed-out produce and reads the session's next
+    /// request while this task is still appending; a later set of the same
+    /// producer that reached the broker between two chunks would meet a gap in
+    /// its own sequences — fatal to an idempotent client — so it queues behind
     /// the whole append instead. And it queues IN ARRIVAL ORDER (review): a
     /// mutex hands its lock to waiters in no order, so two sets queued
     /// behind a running append could reach the broker reversed — a
     /// reordering the client never made, and one it would read as fatal. A
     /// ticket is taken on arrival and served in ticket order instead. Keyed
     /// by the full derived id, so no two producers wait on each other, and an
-    /// entry is removed once no ticket is outstanding, so the map is bounded
-    /// by the appends under way and not by the producers ever seen.
-    producer_serials: std::sync::Mutex<HashMap<Uuid, Arc<Turnstile>>>,
+    /// entry is removed once no ticket is outstanding and no set under way, so
+    /// the map is bounded by the appends under way and not by the producers
+    /// ever seen.
+    producer_serials: std::sync::Mutex<HashMap<Uuid, Arc<ProducerLine>>>,
     /// Producers whose last set failed part-way; see [`ProducerGaps`].
     gaps: std::sync::Mutex<ProducerGaps>,
     request_id: AtomicU64,
@@ -206,6 +210,87 @@ impl ProducerGaps {
             self.at.remove(&producer);
             self.order.retain(|p| *p != producer);
         }
+    }
+}
+
+/// One producer's place in line, and what it has in the broker.
+#[derive(Default)]
+struct ProducerLine {
+    turnstile: Arc<Turnstile>,
+    flight: std::sync::Mutex<Flight>,
+    landed: std::sync::Condvar,
+}
+
+/// The sets of one producer that are in the broker at the same time (#596).
+#[derive(Default)]
+struct Flight {
+    /// The first sequence of each, from before it is handed to the broker
+    /// until its outcome is in [`ProducerGaps`].
+    sets: Vec<u64>,
+    /// The end of the furthest set that landed while this line existed.
+    landed: u64,
+}
+
+/// A set counted in [`Flight::sets`] for as long as this lives, a panic
+/// included: the sets behind it may be waiting for it to leave.
+struct InFlight {
+    line: Arc<ProducerLine>,
+    first_sequence: u64,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut flight = self.line.flight();
+        if let Some(at) = flight.sets.iter().position(|f| *f == self.first_sequence) {
+            flight.sets.swap_remove(at);
+        }
+        drop(flight);
+        self.line.landed.notify_all();
+    }
+}
+
+impl ProducerLine {
+    fn flight(&self) -> std::sync::MutexGuard<'_, Flight> {
+        self.flight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Count the set `[first_sequence, end)` as under way, once it fits into
+    /// the log's retry window together with every set before it that is still
+    /// under way.
+    ///
+    /// The oldest of those can fail after the others were appended. The client
+    /// then sends it again, and the log must still know it: older than the
+    /// window, it could not be told from a set that was delivered, and while
+    /// no quorum held it, nothing could bring it to one. A set that is alone
+    /// always goes, as it did before there were several.
+    ///
+    /// Called with the producer's turn held, so sets go in order. The sets
+    /// waited for do not need the turn to end.
+    fn take_off(self: &Arc<Self>, first_sequence: u64, end: u64) -> InFlight {
+        let mut flight = self.flight();
+        while flight
+            .sets
+            .iter()
+            .any(|first| end.saturating_sub(*first) > PRODUCER_SEQUENCE_WINDOW)
+        {
+            flight = self
+                .landed
+                .wait(flight)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+        flight.sets.push(first_sequence);
+        drop(flight);
+        InFlight {
+            line: Arc::clone(self),
+            first_sequence,
+        }
+    }
+
+    /// Nobody is in line and nothing is under way.
+    fn idle(&self) -> bool {
+        self.turnstile.idle() && self.flight().sets.is_empty()
     }
 }
 
@@ -496,16 +581,21 @@ fn fetch_code(code: NativeCode) -> ErrorCode {
 }
 
 impl NativeBridge {
-    /// The producer's turnstile entry goes once no ticket is outstanding.
-    /// Under the map lock, so a producer arriving now either finds the entry
-    /// and takes a ticket (and it stays) or finds none and makes a fresh one
-    /// after ours is gone.
-    fn release_serial(&self, derived: Uuid, entry: &Turnstile) {
+    /// The producer's entry goes once no ticket is outstanding and none of its
+    /// sets is under way. Under the map lock, so a producer arriving now either
+    /// finds the entry and takes a ticket (and it stays) or finds none and
+    /// makes a fresh one after ours is gone. Only our own entry goes: the sets
+    /// behind this one may have ended first and removed it already, and the one
+    /// there now may have a set in line.
+    fn release_serial(&self, derived: Uuid, entry: &Arc<ProducerLine>) {
         let mut serials = self
             .producer_serials
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if entry.idle() {
+        let ours = serials
+            .get(&derived)
+            .is_some_and(|there| Arc::ptr_eq(there, entry));
+        if ours && entry.idle() {
             serials.remove(&derived);
         }
     }
@@ -519,6 +609,10 @@ impl NativeBridge {
     /// rather than left behind an acknowledgement that called it delivered.
     /// Any other refusal fails the set, and the client's retry reaches the
     /// suffix.
+    ///
+    /// `on_queued` is called when the broker has queued a chunk, so only a set
+    /// of one chunk may come with it: after the first of several, the next set
+    /// would be queued between them.
     fn append_chunks(
         &self,
         appends: Vec<Vec<ProduceRecord>>,
@@ -526,6 +620,7 @@ impl NativeBridge {
         producer_epoch: u64,
         mut first_sequence: u64,
         sequenced: Option<Sequenced>,
+        on_queued: &mut dyn FnMut(),
     ) -> Result<ChunkOutcome, ChunkFailure> {
         let mut outcome = ChunkOutcome {
             base_offset: None,
@@ -544,9 +639,11 @@ impl NativeBridge {
                 durability: self.config.durability,
                 records,
             };
-            let reply = self
-                .broker
-                .handle(Role::Producer, self.frame(Message::ProduceRequest(request)));
+            let reply = self.broker.handle_ordered(
+                Role::Producer,
+                self.frame(Message::ProduceRequest(request)),
+                &mut *on_queued,
+            );
             match reply.message {
                 Message::ProduceResponse(response) => {
                     let offset = response
@@ -634,7 +731,14 @@ impl NativeBridge {
         let total: u64 = appends.iter().map(|chunk| chunk.len() as u64).sum();
         let first = space.next.take();
         let first = first.unwrap_or_else(|| self.sequence_in_the_log());
-        let failure = match self.append_chunks(appends, producer_id, producer_epoch, first, None) {
+        let failure = match self.append_chunks(
+            appends,
+            producer_id,
+            producer_epoch,
+            first,
+            None,
+            &mut || {},
+        ) {
             Ok(outcome) => {
                 space.next = Some(first + total);
                 return Ok(outcome);
@@ -689,6 +793,7 @@ impl NativeBridge {
             self.producer_epoch,
             open.first_sequence,
             None,
+            &mut || {},
         );
         let outcome = match sent {
             Ok(outcome) => {
@@ -724,10 +829,17 @@ impl NativeBridge {
 
     /// Append a set of an idempotent Kafka producer, as the identity derived
     /// from it and with the client's own sequences.
+    ///
+    /// With `ordered` (#596) the producer's turn passes on, and `ordered` is
+    /// called, as soon as the broker has queued the set; the next set of the
+    /// producer may then be appended while this one waits for its quorum. A
+    /// set of several appends keeps the turn for all of them, and a set the
+    /// broker refused before it had a place keeps it until the gap is noted.
     fn append_sequenced(
         &self,
         appends: Vec<Vec<ProduceRecord>>,
         sequenced: Sequenced,
+        ordered: Option<&mut dyn FnMut()>,
     ) -> Result<ChunkOutcome, ErrorCode> {
         let producer_id = derived_producer(self.broker.range().range_id, sequenced);
         let first_sequence = sequenced.first_sequence as u64;
@@ -739,57 +851,20 @@ impl NativeBridge {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = Arc::clone(serials.entry(producer_id).or_default());
-            let ticket = entry.enter();
+            let ticket = entry.turnstile.enter();
             (entry, ticket)
         };
-        let turn = entry.wait_turn(ticket);
+        let mut turn = Some(entry.turnstile.wait_turn(ticket));
         let total: u64 = appends.iter().map(|chunk| chunk.len() as u64).sum();
-        // A producer whose last set failed part-way (review): a set past the
-        // missing sequence is told to try again rather than handed to the
-        // broker to be called out of order; the retry of the broken set is
-        // not past it, and lands.
-        let blocked = self
-            .gaps
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .blocks(producer_id, first_sequence);
-        if let Some(missing) = blocked {
-            // While the lease is not renewed, no retry can land, and each one
-            // of the client brings its later sets along.
-            if self.broker.published_lease().1 {
-                tracing::warn!(
-                    producer_id = sequenced.producer_id,
-                    producer_epoch = sequenced.producer_epoch,
-                    first_sequence = sequenced.first_sequence,
-                    missing,
-                    "native produce held: an earlier set of this producer failed part-way at \
-                     sequence {missing}; sets past it are told to retry until its retry lands"
-                );
-            }
-            drop(turn);
-            self.release_serial(producer_id, &entry);
-            return Err(ErrorCode::RequestTimedOut);
-        }
-        let outcome = self.append_chunks(appends, producer_id, 0, first_sequence, Some(sequenced));
-        {
-            let mut gaps = self
-                .gaps
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &outcome {
-                Ok(_) => gaps.settle(producer_id, first_sequence + total),
-                // A retryable failure, with or without a landed prefix
-                // (review): the retry is coming, and the sets queued behind
-                // it wait. A permanent one remembers nothing.
-                Err(failure) if a_client_retries(failure.code) => {
-                    gaps.note(producer_id, failure.first_missing)
-                }
-                Err(_) => {}
-            }
-        }
+        let in_flight = entry.take_off(first_sequence, first_sequence + total);
+        let outcome =
+            self.append_in_turn(appends, producer_id, sequenced, &entry, &mut turn, ordered);
+        // In this order: whoever waits for this set to leave, or for the turn,
+        // finds its outcome noted.
+        drop(in_flight);
         drop(turn);
         self.release_serial(producer_id, &entry);
-        let outcome = outcome.map_err(|failure| failure.code)?;
+        let outcome = outcome?;
         if outcome.duplicates > 0 || outcome.below_window {
             tracing::info!(
                 producer_id = sequenced.producer_id,
@@ -810,18 +885,99 @@ impl NativeBridge {
         }
         Ok(outcome)
     }
-}
 
-impl Bridge for NativeBridge {
-    fn topics(&self) -> Vec<String> {
-        vec![self.config.topic.clone()]
+    /// The part of [`Self::append_sequenced`] that holds the producer's turn:
+    /// judge the set against the producer's gap, append it, and note what
+    /// became of it.
+    fn append_in_turn(
+        &self,
+        appends: Vec<Vec<ProduceRecord>>,
+        producer_id: Uuid,
+        sequenced: Sequenced,
+        line: &ProducerLine,
+        turn: &mut Option<Turn>,
+        ordered: Option<&mut dyn FnMut()>,
+    ) -> Result<ChunkOutcome, ErrorCode> {
+        let first_sequence = sequenced.first_sequence as u64;
+        let total: u64 = appends.iter().map(|chunk| chunk.len() as u64).sum();
+        // A producer whose last set failed part-way (review): a set past the
+        // missing sequence is told to try again rather than handed to the
+        // broker to be called out of order; the retry of the broken set is
+        // not past it, and lands.
+        let blocked = self.gaps().blocks(producer_id, first_sequence);
+        if let Some(missing) = blocked {
+            // While the lease is not renewed, no retry can land, and each one
+            // of the client brings its later sets along.
+            if self.broker.published_lease().1 {
+                tracing::warn!(
+                    producer_id = sequenced.producer_id,
+                    producer_epoch = sequenced.producer_epoch,
+                    first_sequence = sequenced.first_sequence,
+                    missing,
+                    "native produce held: an earlier set of this producer failed part-way at \
+                     sequence {missing}; sets past it are told to retry until its retry lands"
+                );
+            }
+            return Err(ErrorCode::RequestTimedOut);
+        }
+        let mut in_turn = || {};
+        let mut pass_on;
+        let on_queued: &mut dyn FnMut() = match ordered {
+            Some(ordered) if appends.len() == 1 => {
+                pass_on = move || {
+                    drop(turn.take());
+                    ordered();
+                };
+                &mut pass_on
+            }
+            _ => &mut in_turn,
+        };
+        let outcome = self.append_chunks(
+            appends,
+            producer_id,
+            0,
+            first_sequence,
+            Some(sequenced),
+            on_queued,
+        );
+        let mut gaps = self.gaps();
+        let mut flight = line.flight();
+        match &outcome {
+            Ok(_) => {
+                let end = first_sequence + total;
+                flight.landed = flight.landed.max(end);
+                gaps.settle(producer_id, end);
+            }
+            // A retryable failure, with or without a landed prefix
+            // (review): the retry is coming, and the sets queued behind
+            // it wait. A permanent one remembers nothing. Nor does one that
+            // comes too late (#596): with several sets under way, a later one,
+            // or this one's own retry on a new connection, can have landed
+            // meanwhile, and the client will not send this set again. A gap
+            // noted now would hold back everything it sends next, for good.
+            Err(failure)
+                if a_client_retries(failure.code) && failure.first_missing >= flight.landed =>
+            {
+                gaps.note(producer_id, failure.first_missing)
+            }
+            Err(_) => {}
+        }
+        outcome.map_err(|failure| failure.code)
     }
 
-    fn produce(
+    fn gaps(&self) -> std::sync::MutexGuard<'_, ProducerGaps> {
+        self.gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// [`Bridge::produce`], and [`Bridge::produce_ordered`] with `ordered`.
+    fn append_set(
         &self,
         topic: &str,
         batches: &[RecordBatch],
         sequenced: Option<Sequenced>,
+        ordered: Option<&mut dyn FnMut()>,
     ) -> Result<Appended, ErrorCode> {
         self.known(topic)?;
         if let Some(sequenced) = sequenced {
@@ -893,13 +1049,38 @@ impl Bridge for NativeBridge {
         // queues behind it rather than meeting a gap.
         let outcome = match sequenced {
             None => self.append_shared(cut)?,
-            Some(sequenced) => self.append_sequenced(cut()?, sequenced)?,
+            Some(sequenced) => self.append_sequenced(cut()?, sequenced, ordered)?,
         };
         Ok(Appended {
             base_offset: outcome.base_offset.ok_or(ErrorCode::InvalidRecord)?,
             log_append_time_ms: -1,
             log_start_offset: self.broker.earliest_offset() as i64,
         })
+    }
+}
+
+impl Bridge for NativeBridge {
+    fn topics(&self) -> Vec<String> {
+        vec![self.config.topic.clone()]
+    }
+
+    fn produce(
+        &self,
+        topic: &str,
+        batches: &[RecordBatch],
+        sequenced: Option<Sequenced>,
+    ) -> Result<Appended, ErrorCode> {
+        self.append_set(topic, batches, sequenced, None)
+    }
+
+    fn produce_ordered(
+        &self,
+        topic: &str,
+        batches: &[RecordBatch],
+        sequenced: Option<Sequenced>,
+        ordered: &mut dyn FnMut(),
+    ) -> Result<Appended, ErrorCode> {
+        self.append_set(topic, batches, sequenced, Some(ordered))
     }
 
     fn fetch(&self, topic: &str, offset: i64, max_bytes: usize) -> Result<Fetched, ErrorCode> {
@@ -1192,15 +1373,8 @@ mod tests {
     #[test]
     fn a_pause_does_not_write_a_line_for_each_try_of_a_producer() {
         use crate::gateway::tests::logged;
-        use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
         let (_dir, broker) = broker();
-        let asked_for_the_lease = |seconds_ago: i64| {
-            let mut made = Moment::now();
-            made.wall_ms -= seconds_ago * 1_000;
-            let expiry = LeaseExpiry::of_request(made, std::time::Duration::from_secs(15));
-            let view = broker.meta_fencing_epoch();
-            view.observe_term(broker.held_fencing_epoch(), LeaseTerm::Until(expiry));
-        };
+        let asked_for_the_lease = |seconds_ago| lease_asked_for(&broker, seconds_ago);
         let bridge = bridge(Arc::clone(&broker));
         let produce = |first_sequence| {
             let who = Sequenced {
@@ -1699,6 +1873,134 @@ mod tests {
         gaps.settle(p, 60);
         assert_eq!(gaps.blocks(p, 60), None);
         assert!(gaps.at.is_empty() && gaps.order.is_empty());
+    }
+
+    fn lease_asked_for(broker: &LocalBroker, seconds_ago: i64) {
+        use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
+        let mut made = Moment::now();
+        made.wall_ms -= seconds_ago * 1_000;
+        let expiry = LeaseExpiry::of_request(made, std::time::Duration::from_secs(15));
+        let view = broker.meta_fencing_epoch();
+        view.observe_term(broker.held_fencing_epoch(), LeaseTerm::Until(expiry));
+    }
+
+    fn of_producer_7(first_sequence: i32) -> Sequenced {
+        Sequenced {
+            producer_id: 7,
+            producer_epoch: 0,
+            first_sequence,
+        }
+    }
+
+    /// #596: a set the broker refuses before it has a place (here, while the
+    /// lease is not renewed) is no signal for the next one. That goes when the
+    /// bridge knows what is missing, or the broker would call it out of order.
+    ///
+    /// Red when the turn passes on before the broker has queued the set.
+    #[test]
+    fn a_set_refused_before_queueing_notes_its_gap_before_the_next_is_dispatched() {
+        let (_dir, broker) = broker();
+        let bridge = bridge(Arc::clone(&broker));
+        let id = derived_producer(broker.range().range_id, of_producer_7(0));
+        let mut known_when_told = Vec::new();
+        lease_asked_for(&broker, 14);
+        let refused = bridge.produce_ordered(
+            "events",
+            &[batch(&[("a", None)])],
+            Some(of_producer_7(0)),
+            &mut || known_when_told.push(bridge.gaps().blocks(id, 1)),
+        );
+        assert_eq!(refused.err(), Some(ErrorCode::NotLeaderOrFollower));
+        assert!(
+            known_when_told.iter().all(|gap| *gap == Some(0)),
+            "the next set may go, and the gap before it is not known: {known_when_told:?}"
+        );
+        assert_eq!(bridge.gaps().blocks(id, 1), Some(0));
+        lease_asked_for(&broker, 0);
+    }
+
+    /// #596: a set fails after one behind it has landed, or after its own retry
+    /// on another connection has. The client has nothing more to send below that
+    /// point, so a gap noted now would hold back everything it sends next, and
+    /// no retry would ever fill it.
+    ///
+    /// Red when every retryable failure is noted.
+    #[test]
+    fn a_failure_that_comes_after_a_later_set_landed_leaves_no_gap() {
+        let (_dir, broker) = broker();
+        let bridge = bridge(Arc::clone(&broker));
+        let id = derived_producer(broker.range().range_id, of_producer_7(0));
+        lease_asked_for(&broker, 14);
+        for (landed, gap) in [(0, Some(0)), (1, None), (10, None)] {
+            let line = ProducerLine::default();
+            line.flight().landed = landed;
+            *bridge.gaps() = ProducerGaps::default();
+            let set = vec![vec![ProduceRecord {
+                timestamp_millis: 0,
+                key: Vec::new(),
+                value: b"a".to_vec(),
+            }]];
+            let failed = bridge.append_in_turn(set, id, of_producer_7(0), &line, &mut None, None);
+            assert_eq!(failed.err(), Some(ErrorCode::NotLeaderOrFollower));
+            assert_eq!(bridge.gaps().blocks(id, 10), gap, "landed up to {landed}");
+        }
+    }
+
+    /// #596: the sets of a producer that are under way span no more than the
+    /// log's retry window. One that would push the oldest out waits for it, and
+    /// one that is alone goes, however large it is.
+    #[test]
+    fn sets_under_way_span_the_retry_window_at_most() {
+        use std::time::Duration;
+        let window = PRODUCER_SEQUENCE_WINDOW;
+        let line = Arc::new(ProducerLine::default());
+        let oldest = line.take_off(0, 1);
+        let beside = line.take_off(1, window);
+        let (went, has_gone) = std::sync::mpsc::channel();
+        let waiting = std::thread::spawn({
+            let line = Arc::clone(&line);
+            move || {
+                let set = line.take_off(window, window + 1);
+                went.send(()).unwrap();
+                set
+            }
+        });
+        assert!(
+            has_gone.recv_timeout(Duration::from_millis(200)).is_err(),
+            "the oldest set could not be told from a delivered one any more"
+        );
+        drop(oldest);
+        has_gone
+            .recv_timeout(Duration::from_secs(20))
+            .expect("it goes once the oldest is done");
+        assert_eq!(line.flight().sets.len(), 2);
+        drop((beside, waiting.join().unwrap()));
+        assert!(line.idle());
+        let alone = line.take_off(0, 3 * window);
+        assert!(!line.idle());
+        drop(alone);
+    }
+
+    /// #596: with several sets under way, the one that ends last may find that
+    /// the producer's entry is gone and that a newer set has made another. It
+    /// leaves that one alone: removed, it would let the set after it run beside
+    /// the one that holds it.
+    #[test]
+    fn a_producers_entry_is_removed_by_its_own_sets_only() {
+        let (_dir, broker) = broker();
+        let bridge = bridge(broker);
+        let id = Uuid::from_u128(7);
+        let (ended, newer) = (Arc::default(), Arc::<ProducerLine>::default());
+        let entries = || bridge.producer_serials.lock().unwrap();
+        entries().insert(id, Arc::clone(&newer));
+        bridge.release_serial(id, &ended);
+        assert!(entries().contains_key(&id), "not its own");
+        let set = newer.take_off(0, 1);
+        bridge.release_serial(id, &newer);
+        assert!(entries().contains_key(&id), "a set is under way");
+        drop(set);
+        bridge.release_serial(id, &newer);
+        assert!(entries().is_empty());
     }
 
     #[test]
