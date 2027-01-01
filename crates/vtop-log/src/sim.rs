@@ -27,6 +27,15 @@ pub enum FaultPlan {
         op: u64,
         byte_cut: usize,
     },
+    /// Crash before operation `op` on a file system that had begun to write
+    /// back what nobody had synced yet, in an order of its own. `kept` is a
+    /// number in base 3 with one digit for each unsynced change, the oldest
+    /// one lowest: 0 is lost, 1 is a write of which only the first half
+    /// arrived, and 2 reached the disk. See [`SimStorage::unsynced_at_crash`].
+    CrashKeeping {
+        op: u64,
+        kept: u64,
+    },
     /// Operation `op` fails with `kind` without crashing.
     FailOp {
         op: u64,
@@ -193,6 +202,7 @@ struct SimState {
     next_op: u64,
     epoch: u64,
     crashed: bool,
+    unsynced_at_crash: u32,
     failed_sync_loses_writes: bool,
 }
 
@@ -210,6 +220,7 @@ impl SimState {
             next_op: 0,
             epoch: 0,
             crashed: false,
+            unsynced_at_crash: 0,
             failed_sync_loses_writes: false,
         }
     }
@@ -262,6 +273,10 @@ impl SimState {
                 self.materialize_crash(0, None);
                 Err(io::Error::other("simulated crash before operation"))
             }
+            FaultPlan::CrashKeeping { op, kept } if op == index => {
+                self.crash_keeping(kept);
+                Err(io::Error::other("simulated crash before operation"))
+            }
             FaultPlan::FailOp { op, kind } if op == index => {
                 Err(io::Error::new(kind, "injected storage failure"))
             }
@@ -270,6 +285,28 @@ impl SimState {
             }
             _ => Ok(index),
         }
+    }
+
+    /// See [`FaultPlan::CrashKeeping`].
+    fn crash_keeping(&mut self, kept: u64) {
+        self.unsynced_at_crash = self.pending.len() as u32;
+        let mut digits = kept;
+        self.pending.retain_mut(|change| {
+            let digit = digits % 3;
+            digits /= 3;
+            if let (
+                1,
+                PendingOp::Data {
+                    op: DataOp::Write { bytes, .. },
+                    ..
+                },
+            ) = (digit, change)
+            {
+                bytes.truncate(bytes.len() / 2);
+            }
+            digit != 0
+        });
+        self.materialize_crash(self.pending.len(), None);
     }
 
     /// Apply the first `prefix` volatile ops in issue order, optionally
@@ -442,6 +479,12 @@ impl SimStorage {
 
     pub fn has_crashed(&self) -> bool {
         self.lock().crashed
+    }
+
+    /// How many changes nobody had synced when [`FaultPlan::CrashKeeping`]
+    /// struck, and so how many digits its `kept` has there.
+    pub fn unsynced_at_crash(&self) -> u32 {
+        self.lock().unsynced_at_crash
     }
 
     /// Let operation `op` fail as well as what the plan says: for a fault in
@@ -672,6 +715,10 @@ impl Write for SimFile {
         match state.plan {
             FaultPlan::CrashBefore(op) if op == index => {
                 state.materialize_crash(0, None);
+                return Err(io::Error::other("simulated crash before write"));
+            }
+            FaultPlan::CrashKeeping { op, kept } if op == index => {
+                state.crash_keeping(kept);
                 return Err(io::Error::other("simulated crash before write"));
             }
             FaultPlan::CrashDuringWrite { op, byte_cut } if op == index => {

@@ -451,7 +451,9 @@ CommitBoundaryV1
 ```
 
 In the single-node milestone this is an atomic, checksummed sidecar written
-only after segment `sync_data`. In the clustered design it is derived from the
+only after segment `sync_data`. Its bytes go to a temporary file first, which a
+data node syncs at the same time as the segment; the file gets the marker's
+name when both syncs have succeeded (#596). In the clustered design it is derived from the
 replicated commit statement and cannot advance under a stale epoch. Recovery
 never advances beyond this marker and may truncate a surviving uncommitted
 tail.

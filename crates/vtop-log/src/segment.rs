@@ -7,6 +7,7 @@ use crate::codec_v2::{
     encode_header_v2, encode_record_v2, read_frame_v2, SegmentHeaderV2, HEADER_MAGIC_V2,
 };
 use crate::env::{Env, OpenMode, Storage, StorageFile};
+use crate::marker_sync::{SharedMarkerSync, SyncThread};
 use crate::proof;
 use crate::roll_intent::{RollIntent, ROLL_INTENT_FILE};
 use crate::types::{
@@ -305,6 +306,9 @@ pub struct ActiveSegment {
     accumulator: ContentAccumulator,
     poisoned: bool,
     sealed: bool,
+    /// Syncs the commit marker beside the records (#596), if the owner of this
+    /// log asked for it.
+    marker_sync: SharedMarkerSync,
     recovery: RecoveryReport,
     /// What this segment inherited from its predecessor. Empty for a range's
     /// first segment. Kept because any rescan of this file — truncation, for
@@ -403,6 +407,7 @@ impl ActiveSegment {
             accumulator,
             poisoned: false,
             sealed: false,
+            marker_sync: None,
             recovery: RecoveryReport {
                 records: 0,
                 recovered_bytes: 0,
@@ -486,7 +491,7 @@ impl ActiveSegment {
         // cut below, the older one can name more than the file holds, and no
         // open accepts that.
         //
-        // The records need no such care. A boundary is written only after an
+        // The records need no such care. A boundary gets its name only after an
         // fsync of the file succeeded, so those below it are on the disk. What
         // a failed fsync left is past it and is cut here, never synced again
         // and believed: that second fsync can succeed without writing them.
@@ -520,6 +525,7 @@ impl ActiveSegment {
             accumulator: scan.accumulator,
             poisoned: false,
             sealed: false,
+            marker_sync: None,
             recovery: report,
             inherited,
         })
@@ -1209,29 +1215,85 @@ impl ActiveSegment {
         SegmentReader::open_in(&self.env, paths.segment)
     }
 
+    /// Make the records durable, and then the marker that says so.
+    ///
+    /// The marker gets its name only after the sync of the records AND the sync
+    /// of its own bytes returned without an error. A name that is there before
+    /// the records are would, after a power loss, vouch for bytes the disk does
+    /// not have. The two syncs themselves may run beside each other
+    /// ([`crate::marker_sync`]).
     fn persist_commit_boundary(
         &mut self,
         committed_offset: u64,
         content_bytes: u64,
     ) -> VtopLogResult<()> {
-        if let Err(source) = self.file.sync_data() {
-            self.poisoned = true;
-            return Err(io_error(&self.path, source));
+        let marker = SegmentPaths::from_active(&self.path)?.commit;
+        let boundary = CommitBoundary {
+            segment_id: self.header.segment_id(),
+            committed_offset,
+            content_bytes,
+        };
+        // Until all of it is done, so that a panic in here counts as a failure:
+        // nobody can say then what reached the disk.
+        self.poisoned = true;
+        let marker_sync = self.marker_sync.clone();
+        let new_records = committed_offset > self.committed_offset;
+        match marker_sync
+            .as_ref()
+            .and_then(|log| Some((log, log.take(new_records)?)))
+        {
+            Some((log, mut thread)) => {
+                let (committed, answered) =
+                    self.sync_both_then_publish(&mut thread, &marker, boundary);
+                if answered {
+                    log.give_back(thread);
+                }
+                committed?;
+            }
+            None => {
+                self.file
+                    .sync_data()
+                    .map_err(|source| io_error(&self.path, source))?;
+                write_commit_boundary_atomic(&self.env, &marker, boundary)?;
+            }
         }
-        let paths = SegmentPaths::from_active(&self.path)?;
-        if let Err(error) = write_commit_boundary_atomic(
-            &self.env,
-            &paths.commit,
-            CommitBoundary {
-                segment_id: self.header.segment_id(),
-                committed_offset,
-                content_bytes,
-            },
-        ) {
-            self.poisoned = true;
-            return Err(error);
-        }
+        self.poisoned = false;
         Ok(())
+    }
+
+    /// The commit of [`Self::persist_commit_boundary`] with both syncs at the
+    /// same time, and whether `thread` can be used again.
+    fn sync_both_then_publish(
+        &mut self,
+        thread: &mut SyncThread,
+        marker: &Path,
+        boundary: CommitBoundary,
+    ) -> (VtopLogResult<()>, bool) {
+        let bytes = encode_commit_boundary(boundary);
+        let (temporary, unsynced) = match write_temporary(&self.env, marker, &bytes) {
+            Ok(written) => written,
+            Err(error) => return (Err(error), true),
+        };
+        let (records, marker_synced) = thread.sync_both(unsynced, || self.file.sync_data());
+        let answered = marker_synced.is_ok();
+        let marker_synced = marker_synced.unwrap_or_else(|ended| Err(ended.into()));
+        let synced = records
+            .map_err(|source| io_error(&self.path, source))
+            .and(marker_synced.map_err(|source| io_error(&temporary, source)));
+        let committed = match synced {
+            Ok(()) => publish_temporary(&self.env, &temporary, marker),
+            Err(error) => {
+                let _ = self.env.storage.remove_file(&temporary);
+                Err(error)
+            }
+        };
+        (committed, answered)
+    }
+
+    /// Commit with the syncs of `marker_sync` from now on. A tail hands it to
+    /// its successor through the range that owns both.
+    pub(crate) fn set_marker_sync(&mut self, marker_sync: SharedMarkerSync) {
+        self.marker_sync = marker_sync;
     }
 
     fn ensure_writable(&self) -> VtopLogResult<()> {
@@ -4333,6 +4395,23 @@ fn read_index(storage: &dyn Storage, path: &Path) -> VtopLogResult<Vec<IndexEntr
 }
 
 pub(crate) fn write_atomic(env: &Env, path: &Path, bytes: &[u8]) -> VtopLogResult<()> {
+    let (temporary, mut file) = write_temporary(env, path, bytes)?;
+    let synced = file.sync_data();
+    drop(file);
+    if let Err(source) = synced {
+        let _ = env.storage.remove_file(&temporary);
+        return Err(io_error(&temporary, source));
+    }
+    publish_temporary(env, &temporary, path)
+}
+
+/// Write what is to become `path` to a file beside it, which nobody reads and
+/// an open removes. It is NOT synced, and must be before it is published.
+fn write_temporary(
+    env: &Env,
+    path: &Path,
+    bytes: &[u8],
+) -> VtopLogResult<(PathBuf, Box<dyn StorageFile>)> {
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -4347,14 +4426,18 @@ pub(crate) fn write_atomic(env: &Env, path: &Path, bytes: &[u8]) -> VtopLogResul
         .storage
         .open(&temporary, OpenMode::CreateNew)
         .map_err(|source| io_error(&temporary, source))?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_data());
-    drop(file);
-    if let Err(source) = result {
+    if let Err(source) = file.write_all(bytes) {
+        drop(file);
         let _ = env.storage.remove_file(&temporary);
         return Err(io_error(&temporary, source));
     }
-    if let Err(source) = env.storage.rename(&temporary, path) {
-        let _ = env.storage.remove_file(&temporary);
+    Ok((temporary, file))
+}
+
+/// Give a synced temporary file its name, and make the name durable.
+fn publish_temporary(env: &Env, temporary: &Path, path: &Path) -> VtopLogResult<()> {
+    if let Err(source) = env.storage.rename(temporary, path) {
+        let _ = env.storage.remove_file(temporary);
         return Err(io_error(path, source));
     }
     sync_parent(env.storage.as_ref(), path)
