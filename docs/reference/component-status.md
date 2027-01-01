@@ -161,7 +161,8 @@ its log ([known limitations](limitations.md)); with
 ([known limitations](limitations.md)); with
 #1197 the engine can still take the new topic for the old one where the brokers do
 not tell it ([known limitations](limitations.md)); with
-#1091 a replica that holds some records again still counts in an election, and
+#1091 a replica that holds some records again still counts in an election if it
+holds as many as metadata knows it held ([known limitations](limitations.md)), and
 with #1134 a PostgreSQL ledger that an earlier release wrote across a clock step
 is found by a query, not read safely. #1142 is fixed unless a replica's disk was
 replaced or restored from an older copy. A
@@ -302,7 +303,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` at both stages: leases, fencing epochs and verified promotion are exercised, and promotion has had five data-safety bugs.
 - **Tests and CI:** `crates/vtop-node` unit and crash-sweep tests (`promotion_crash_sweep`); live-chaos scenarios 04, 09, 10, 12, 14, 23, 27, 28.
-- **Open criteria:** A1, as for the engine (its own most recent, PR #1365, was found on 2026-12-27); a replica that holds some records again still counts in an election, so a lost or restored disk is covered only in part, and the fix for repeated leader changes (v0.12.8) does not cover it either (`limitations.md`); A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
+- **Open criteria:** A1, as for the engine (its own most recent, PR #1365, was found on 2026-12-27); a replica that holds some records again still counts in an election if it holds as many as metadata knows it held, which can be less than it acknowledged, so a lost or restored disk is covered only in part, and the fix for repeated leader changes (v0.12.8) does not cover it either (`limitations.md`); A3 (#727), A4 (partial, as for the metadata plane). Group commit's gates are met: its A/B and crash stage passed (PR #1039), and it is on by default for the data node since PR #1020.
 - **Data-safety bugs:** six: #449, #611 and #641 labelled and fixed, #1091 and #1365 found in pull requests and fixed in part, and #1142 found and fixed in a pull request, unless a replica's disk was replaced or restored from an older copy.
 - **Docs:** `NATIVE_BROKER_ARCHITECTURE.md`, `NODE_OBSERVABILITY.md`.
 
