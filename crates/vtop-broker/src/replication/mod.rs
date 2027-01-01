@@ -22,6 +22,7 @@
 //! the distributed data-plane fault harness (#188). Disk faults stay on
 //! [`vtop_log::sim`] and are injected independently.
 
+mod durable_floor;
 pub mod fault;
 mod fixed_epoch;
 pub mod network;
@@ -504,17 +505,8 @@ pub struct InProcessFollower {
     segment_format: SegmentFormat,
     cluster_committed: ClusterCommittedOffset,
     /// Durable shadow of `cluster_committed` (#240): read at open to seed the
-    /// cell, advanced at the commit barrier. `None` for harnesses that never
-    /// attach one — absent means the guard starts at zero, the pre-floor
-    /// behaviour every older test pins.
-    committed_floor: Mutex<Option<crate::committed_floor::CommittedFloorFile>>,
-    /// Whether arming is SETTLED — a nonzero floor is durable, no file is
-    /// attached, or the file gave up (#240). The fast-path guard so the
-    /// dispatch loop's per-frame [`Self::arm_committed_floor`] is a single
-    /// atomic load once arming is done, never a lock. Only while this is
-    /// false does arming take the file lock, and only in the transient
-    /// window before the first observed HWM is durable.
-    committed_floor_armed: AtomicBool,
+    /// cell, and on disk again before an append is acknowledged.
+    durable_floor: durable_floor::DurableFloor,
     /// Sealed-prefix retention bound in bytes; 0 = disabled (#290).
     retention_max_total_bytes: std::sync::atomic::AtomicU64,
     /// What retention has been doing, for the exporter (#561).
@@ -717,9 +709,8 @@ impl InProcessFollower {
             fencing_epoch_history_broken: crate::fencing_epochs::EpochHistoryHealth::new(),
             meta_fencing_epoch,
             segment_format,
+            durable_floor: durable_floor::DurableFloor::new(cluster_committed.clone()),
             cluster_committed,
-            committed_floor: Mutex::new(None),
-            committed_floor_armed: AtomicBool::new(false),
             retention_max_total_bytes: std::sync::atomic::AtomicU64::new(0),
             retention_stats: Default::default(),
             log_health: LogHealth::new(LogRole::Follower, producer_epochs.refusing()),
@@ -1186,18 +1177,20 @@ impl InProcessFollower {
     /// Durably commit the tail's boundary for an orderly shutdown (#280).
     /// Same contract as [`crate::LocalBroker::quiesce`]: loses nothing if
     /// skipped, spares the next open a torn-tail truncation. Also the
-    /// floor's final persist (#240): `observe_hwm` does no I/O, so the HWM
-    /// frames that arrive after the last committed append would otherwise be
-    /// exactly the lag the next restart starts with.
+    /// floor's final persist (#240), for a mark that arrived after the last
+    /// append. Nothing writes the floor's file once this has returned.
     pub fn quiesce(&self) -> BrokerResult<u64> {
         let committed = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state.segment.commit().map_err(BrokerError::from)?
+            state.segment.commit().map_err(BrokerError::from)
         };
-        self.persist_committed_floor();
+        // Also if the commit failed: the next role opens the file.
+        self.durable_floor.stop_writing_early();
+        let committed = committed?;
+        self.durable_floor.persist();
         Ok(committed)
     }
 
@@ -1444,132 +1437,16 @@ impl InProcessFollower {
     /// setter that silently advanced it would move a value other components
     /// were told was theirs to observe.
     pub fn set_committed_floor(&self, file: crate::committed_floor::CommittedFloorFile) {
-        // A file that opened carrying a floor is already armed — the guard it
-        // seeds is live from the first fence, so arming never needs to run.
-        // A fresh (zero) file waits for the first observed HWM. Set the file
-        // before the flag so an arm racing the wiring sees the file it will
-        // read under the lock.
-        let already_armed = file.floor() != 0;
-        *self
-            .committed_floor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(file);
-        self.committed_floor_armed
-            .store(already_armed, Ordering::Release);
+        self.durable_floor.attach(file);
     }
 
-    /// Make the guard's floor durable when it advanced (#240); a no-op when
-    /// no file was attached.
-    ///
-    /// Called only where a durability barrier already exists — after a
-    /// committed append, single or batch, after [`Self::flush_held_fsync`]
-    /// releases held bytes, and from [`Self::quiesce`] — always AFTER the
-    /// state lock drops, because this needs only the shared cell and its own
-    /// file, and deliberately NOT from [`Self::observe_hwm`], which runs in
-    /// the per-connection dispatch loop that also carries append frames and
-    /// must stay I/O-free in the steady state ([`Self::arm_committed_floor`]
-    /// is the one bounded exception). The durable floor therefore lags the
-    /// cell by at most one append batch plus the quiet tail before quiesce.
-    /// That lag is safe
-    /// by the asymmetry [`crate::committed_floor`] states: a floor too low
-    /// only weakens the guard toward the pre-floor behaviour; it never
-    /// blocks legitimate work.
-    ///
-    /// A failed write is reported ONCE and persistence stops: the floor is
-    /// protection, not a liveness dependency, and failing the append path
-    /// over it would convert a damaged sidecar into an outage.
-    fn persist_committed_floor(&self) {
-        let mut guard = self
-            .committed_floor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // The cell is read UNDER the file lock: barriers overlap now that
-        // persists run outside the state lock, and a snapshot taken before
-        // the lock could arrive after a newer save — a regression the file
-        // rightly refuses, which the disable path would then read as damage
-        // and stop persistence for good. Read-in-lock makes every saved
-        // value at least as fresh as the save it follows.
-        let floor = self.cluster_committed.get();
-        Self::save_floor_or_disable(&mut guard, floor);
-        self.settle_arming_if_done(floor, guard.is_none());
-    }
-
-    /// Make the first observed HWM durable without waiting for a later
-    /// barrier (#240): the difference between an UNARMED guard and an armed
-    /// one is whether a crash on the quiet tail recovers a floor at all, and
-    /// that is the exact window this file exists to close. Every later frame
-    /// only sharpens an already-armed guard and defers to the next barrier,
-    /// so this is a single atomic load once arming has settled — the
-    /// steady-state dispatch loop pays nothing.
-    fn arm_committed_floor(&self) {
-        if self.committed_floor_armed.load(Ordering::Acquire) {
-            return;
-        }
-        // Not yet settled, so take the lock — BLOCKING, not `try_lock`. An
-        // earlier revision skipped on contention, and both reviews of this
-        // PR found the race: the only thing that holds this lock for any
-        // time is a barrier persist mid-fsync, and if that persist read the
-        // cell before this HWM advanced it, skipping drops the one arming
-        // chance and a quiet-tail crash recovers zero. Blocking is bounded
-        // and self-limiting: a barrier running means appends are committing,
-        // so the cell is advancing and arming completes; and once it does,
-        // the atomic above means this lock is never taken from the dispatch
-        // path again.
-        let mut guard = self
-            .committed_floor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match guard.as_ref() {
-            // A file already carrying a floor (opened non-empty, or armed by
-            // a barrier between the load above and this lock) needs nothing;
-            // no file at all is a harness follower with nothing to arm.
-            Some(file) if file.floor() != 0 => {
-                self.committed_floor_armed.store(true, Ordering::Release);
-                return;
-            }
-            None => {
-                self.committed_floor_armed.store(true, Ordering::Release);
-                return;
-            }
-            Some(_) => {}
-        }
-        let floor = self.cluster_committed.get();
-        if floor == 0 {
-            // Nothing acknowledged yet, so nothing to protect and no barrier
-            // to contend with; a later frame retries once the cell moves.
-            return;
-        }
-        Self::save_floor_or_disable(&mut guard, floor);
-        self.settle_arming_if_done(floor, guard.is_none());
-    }
-
-    /// Arming is settled — the atomic fast path may short-circuit forever —
-    /// once a nonzero floor is durable OR the file has given up. A no-op
-    /// save of zero settles nothing: the guard still has nothing to recover.
-    fn settle_arming_if_done(&self, saved_floor: u64, file_disabled: bool) {
-        if saved_floor != 0 || file_disabled {
-            self.committed_floor_armed.store(true, Ordering::Release);
-        }
-    }
-
-    /// The one disable path for a floor that cannot persist: report once,
-    /// keep serving, stop claiming durability until the next open. Shared by
-    /// the barrier persists and the arming save so the two can never drift
-    /// on what a failed write means.
-    fn save_floor_or_disable(
-        guard: &mut Option<crate::committed_floor::CommittedFloorFile>,
-        floor: u64,
-    ) {
-        let Some(file) = guard.as_mut() else {
-            return;
-        };
-        if let Err(problem) = file.save(floor) {
-            vtop_log::stderr_line!(
-                "committed-floor persist failed; the in-memory guard keeps serving and the \
-                 durable floor stops advancing until the next open: {problem}"
-            );
-            *guard = None;
-        }
+    /// Write the floor as soon as the mark has moved, on a thread of its own,
+    /// so that its sync runs beside those of the next append and not after them
+    /// (#596). What an acknowledgement waits for does not change, and without
+    /// this each append writes the floor itself: see [`durable_floor`]. Ends
+    /// with [`Self::quiesce`] or with this follower.
+    pub fn write_floor_early(&self) -> std::io::Result<()> {
+        self.durable_floor.write_early()
     }
 
     /// Discard every record at or above `offset` and drop the epoch entries
@@ -2129,10 +2006,11 @@ impl InProcessFollower {
     /// if the leader has another one there, or none, this replica keeps its own
     /// and gets no session.
     ///
-    /// The mark is on disk with the appends ([`Self::persist_committed_floor`]),
-    /// so after a restart it is behind by what was last written. A replica that
-    /// `vtopctl node repair` just made has none, and all of it is compared: the
-    /// segments it copied can hold records that were never acknowledged.
+    /// The mark is on disk soon after it arrives, and at the latest when the next
+    /// append is answered ([`durable_floor`]), so after a restart it is behind by
+    /// what was last written. A replica that `vtopctl node repair` just made has
+    /// none, and all of it is compared: the segments it copied can hold records
+    /// that were never acknowledged.
     pub fn session_status(&self) -> SessionStatus {
         let state = self
             .state
@@ -3070,7 +2948,7 @@ impl InProcessFollower {
         // A durability barrier like any committed append, so the floor rides
         // it too (#240) — an HWM observed during the hold would otherwise
         // wait for the next append or quiesce to become durable.
-        self.persist_committed_floor();
+        self.durable_floor.persist();
         Ok(committed)
     }
 
@@ -3500,7 +3378,7 @@ impl InProcessFollower {
                 drop(state);
                 self.follow_leader_lineage_after_append(request.fencing_epoch, tail);
                 if barrier {
-                    self.persist_committed_floor();
+                    self.durable_floor.persist();
                 }
                 Ok(response)
             }
@@ -3785,7 +3663,7 @@ impl InProcessFollower {
                 }
                 drop(state);
                 self.follow_leader_lineage_after_append(epoch, tail);
-                self.persist_committed_floor();
+                self.durable_floor.persist();
                 Ok(ReplicaAppendResponse {
                     local_committed_offset,
                 })
@@ -3846,18 +3724,20 @@ impl InProcessFollower {
         // Never advertise above local durability.
         let local = self.local_committed_offset();
         let visible = update.committed_high_watermark.min(local);
+        let shown = self.cluster_committed.get();
         self.cluster_committed.advance_to(visible);
-        self.arm_committed_floor();
+        self.durable_floor.arm();
         // The floor this update just advanced can make sealed segments
         // eligible, and on a range that then goes idle no later append
         // would ever reclaim them — the follower half of the leader's
         // post-publish pass (#408 review). NOT under an fsync hold, for
         // the same reason the apply barrier refuses there: deleting files
         // breaks the injection's promise that held bytes die with a crash.
-        // (The floor-persist doctrine is untouched: nothing here fsyncs
-        // the sidecar; retention is its own bounded I/O with its own
-        // failure reporting.)
+        // Retention is its own bounded I/O with its own failure reporting.
         if !self.hold_fsync() {
+            if visible > shown {
+                self.durable_floor.mark_moved();
+            }
             let mut state = self
                 .state
                 .lock()
