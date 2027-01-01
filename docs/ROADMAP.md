@@ -2605,7 +2605,43 @@ v0.13.0, the release before this one, ran against Amazon S3 on 2026-12-31. In ea
 
 **Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release, in the opposite order. The faults are then back.
 
-## After v0.13.1
+## v0.13.2 — a retry that was called delivered too early, a producer that waited for ever, and ranges made by v0.1.0 or v0.2.0
+
+A patch release on `main`, cut from v0.13.1. It fixes three faults of the cluster (PRs #1430, #1431 and #1432), all older than v0.13.1. They were found by reading while a faster way to take records was being built, which is not in this release. The first can lose a record that a producer was told is delivered. The archive engine and its sources do not change. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0131-to-v0132).
+
+- **Upgrade every data node that can lead a replicated range.** The fixes for producers are on the leader's side.
+- **Look for a file `range.segment` in the data directories before you restart a data node.** Only ranges that v0.1.0 or v0.2.0 created have it. Retention can have left such a range so that it is refused at the next start, with v0.13.1 as with this release. Then upgrade one replica at a time.
+
+**Fixes: a record called delivered that a majority may not hold (PR #1430).**
+
+- **A batch sent again after 65,536 or more newer records of its producer is called delivered only once a majority holds it.** In v0.6.0 to v0.13.1 the leader answered so from its own log alone, also while the followers were away. If its disk was then lost, the records were gone and the client did not send them again. A stock Kafka client has at most five batches under way and does not get that far ahead of a batch that failed. Shown in tests, not seen in a deployment ([Known limitations](reference/limitations.md#known-limitations)).
+- **The leader asks its followers itself.** Until they answer, the producer is told to retry. On a range that nobody else writes to, it would otherwise retry for ever.
+
+**Fixes: a producer that waited for ever (PR #1432).**
+
+- **A late copy of a delivered batch no longer holds an idempotent producer back.** In v0.6.0 to v0.13.1 such a copy could arrive from a dropped connection and fail for a moment, because a lease renewal was late or no majority answered. The Kafka gateway then told the producer to retry every later batch until it gave them up. Nothing that was acknowledged was lost. Shown in tests, not seen in a deployment.
+- **Several failed batches of one producer are kept apart.** Only one was remembered. After it had landed, a new batch that arrived before the retry of the next failed one was called out of order. And a batch that failed for good after it had been told to retry made later ones retry, where they should have been told that they are out of order.
+
+**Fixes: ranges created by v0.1.0 or v0.2.0 (PR #1431).**
+
+- **Retention, and a cut of the whole log, remove the files of a first segment with the old name.** In v0.3.1 to v0.13.1 retention left them, and after a later retention the range was refused at the next start. No record was lost. A cut did the same from v0.2.1 on. In one rare case after a cut the range opened, and served the records that the cut had discarded.
+- **A range that already has the gap is still refused,** because one that lost its segments looks the same. The error now names the file, and the [runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures) says what to check, and what to do if you cannot tell.
+
+**Evidence.** Each fix has tests that fail on the code of v0.13.1, and each part of it has a test that fails when the part is taken out. A range that the log code of v0.2.0 wrote goes through a retention and opens again. The pull requests name their runs.
+
+**Not run:** this release on AWS, a cluster that goes through the upgrade and the runbook, nodes of v0.13.1 and v0.13.2 together, and a real Kafka client whose connection drops at the moment of the fault.
+
+**Known open in v0.13.2.** The list for [v0.13.1](#v0131--an-acknowledged-record-that-could-be-lost-a-kafka-partition-that-stayed-unread-and-a-follower-that-catches-up-by-itself) is unchanged. Three things are left of the faults above: on a v1 range, after two changes of the leader, a retry of an old batch can have to wait for the next new record; a client with more than 16 batches of one partition under way can still be told to retry until it gives up; and a replica that already serves records that a cut had discarded is not repaired, so rebuild it ([runbook](PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). The file source uses more processor time for each byte than v0.11.1 did, mostly for the SHA-256 it has kept of a file's content since v0.12.0 (#984, #748).
+
+**Upgrading from v0.13.1.** Replace the binaries or the image, one data node at a time. No config key, format, ledger schema, frame, default or feature level changes, and nothing is a one-way step. The Helm chart is 0.7.27, with no change to its templates, values or alert rules. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0131-to-v0132).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.13.1.
+
+**Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release. Look at the ranges that v0.1.0 or v0.2.0 created first ([before you go back](operate/upgrades.md#before-you-go-back-to-v0131)). The faults are then back.
+
+## After v0.13.2
 
 The theme stays **the road to 1.0**: the criteria in #714 that must be met before
 VTOP is called anything but a prototype. Still to come are a 7-day cluster-plane

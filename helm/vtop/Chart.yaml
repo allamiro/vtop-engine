@@ -102,9 +102,11 @@ type: application
 # new text; values.yaml changes in comments only; carries appVersion 0.13.0.
 # 0.7.26: no template, values or alert-rule change since v0.13.0 — the bump
 # carries appVersion 0.13.1.
-version: 0.7.26
+# 0.7.27: no template, values or alert-rule change since v0.13.1 — the bump
+# carries appVersion 0.13.2.
+version: 0.7.27
 # Must track the workspace version in Cargo.toml; the GHCR image tags follow it.
-appVersion: "0.13.1"
+appVersion: "0.13.2"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/allamiro/vtop-engine
 sources:

@@ -22,7 +22,66 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.13.1 to v0.13.2
+
+A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
+migration. The image's `latest` tag moves to 0.13.2. The Helm chart is 0.7.27. No template, value or
+alert rule in it changed. Archive engines and metadata nodes carry none of the three faults that it
+fixes, so for them it changes nothing.
+
+> **Coming from v0.13.0 or v0.12.x,** go to v0.13.2 at once. Follow the steps
+> [for v0.13.1](#upgrading-from-v0130-to-v0131), or those [for v0.13.0](#upgrading-from-v012x-to-v0130) from
+> v0.12.x, with v0.13.2 in place of the release they name. Do step 1 below first, before you restart any
+> data node.
+
+1. **Look for a file `range.segment` in the data directory of every data node.** Only a range that
+   v0.1.0 or v0.2.0 created has one. If there is none, go to step 2. If there is one, retention can have
+   left that range with a gap between its files. A node that still runs does not show it, and refuses the
+   range when it starts again, with v0.13.1 as with v0.13.2. So for such a range:
+     - Upgrade one replica at a time, those that follow first and the leader last. Wait each time until
+       the range has a leader and the replica has all records again.
+     - If a replica is refused, rebuild it from the node that leads the range now, before you go on. The
+       steps are in the [runbook](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures), under "A
+       range whose first file is `range.segment` is refused after a restart". Delete nothing. If the node
+       has the metadata role too, its voter is down until then, so take no other node down.
+     - If the range has a single replica, or no `lease` block, nothing else leads it while its leader is
+       down. Stop that node, copy its directory away, and start the new release. Only a start shows whether
+       the range has the gap. If it is refused, keep the copy, and move nothing before you have followed the
+       numbered steps of the same point in the runbook. They find out whether records are lost: from the
+       retention bound of that time, from the sizes of the files, and from the other replicas.
+     - If you know that a replica's log was once cut to offset 0 and it still has `range.segment`, rebuild
+       it also if it opens.
+2. **Replace the binaries or the image of every data node, and restart,** one node at a time. Stop each
+   with SIGTERM. The order does not matter otherwise. Both fixes for producers are on the side of
+   the node that leads a range, so a range has them once every node that can lead it runs this release.
+   Then replace the metadata nodes, the engines and `vtopctl` at any time.
+
+### What a producer can see
+
+A Kafka client that sends a batch again after 65,536 or more newer records of its own was told at once that
+it is delivered (`DUPLICATE_SEQUENCE_NUMBER`). It is now told so only when a majority holds the batch, and
+until then to retry (`REQUEST_TIMED_OUT`). With a majority up, that takes one round trip to the
+followers as a rule, and longer if they have to catch up first. In one case it lasts until somebody writes a
+new record to the range ([known limitations](../reference/limitations.md#known-limitations)). If nobody does,
+the client gives the batch back to the application as failed once its `delivery.timeout.ms` has passed,
+although a majority may have it.
+
+No metric changed its name. The WARN line `native produce held: an earlier set of this producer failed
+part-way at sequence` now says `failed at sequence`: match on `native produce held`. The error for a gap
+behind `range.segment` has a longer text.
+
+### Before you go back to v0.13.1
+
+Stop the node first. Then look in its data directory for a file `range.retention-intent` or
+`range.truncate-intent`. It says that a removal was stopped half way. On a range that v0.1.0 or v0.2.0
+created, v0.13.1 would then leave a range that does not open, also if `range.segment` is already gone. If
+there is such a file, start v0.13.2 once more, wait until the range is open, stop it and look again. If the
+range is refused, rebuild it first. Without such a file there is nothing to do.
+
 ## Upgrading from v0.13.0 to v0.13.1
+
+> Install v0.13.2 or a later v0.13 release, not v0.13.1. Before you restart a data node, do
+> [step 1 for v0.13.2](#upgrading-from-v0131-to-v0132). The other steps are the same.
 
 A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
 migration. The image's `latest` tag moves to 0.13.1. The Helm chart is 0.7.26. No template, value or
@@ -104,8 +163,8 @@ answer. On a `v1` range that nobody writes to, it can last until the next record
 
 ## Upgrading from v0.12.x to v0.13.0
 
-> Install v0.13.1 or a later v0.13 release, not v0.13.0 ([why](#upgrading-from-v0130-to-v0131)). The steps are the
-> same.
+> Install v0.13.2 or a later v0.13 release, not v0.13.0 ([why](#upgrading-from-v0130-to-v0131)). Before you restart
+> a data node, do [step 1 for v0.13.2](#upgrading-from-v0131-to-v0132). The other steps are the same.
 
 Replace the binaries or the image of every archive engine, metadata voter and data node, in any
 order, one node at a time. Nodes of v0.12.17 and v0.13.0 can run side by side. No config key, ledger
