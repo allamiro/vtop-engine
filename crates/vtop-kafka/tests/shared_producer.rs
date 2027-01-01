@@ -723,6 +723,121 @@ fn a_retry_below_the_window_is_not_called_delivered_without_a_quorum() {
     }
 }
 
+/// Both sets of a producer were acknowledged, and nothing of it is under way. A
+/// copy of the first, left behind on a connection the client gave up, comes now
+/// and meets a late lease. The client never sends that set again, so its next
+/// one must be taken.
+///
+/// Red when the copy's failure is remembered like one whose retry is coming:
+/// every later set of the producer is told to retry, for ever.
+#[test]
+fn a_late_copy_of_a_delivered_set_holds_nothing_back() {
+    for format in [Format::V1, Format::V2] {
+        let c = cluster(format, 4096);
+        assert_eq!(c.produce_as(&["0"], producer_7(0)), Ok(0));
+        assert_eq!(c.produce_as(&["1"], producer_7(1)), Ok(1));
+        asked_for_the_lease(&c.meta, 14);
+        let copy = c.produce_as(&["0"], producer_7(0));
+        assert_eq!(copy, Err(ErrorCode::NotLeaderOrFollower));
+        asked_for_the_lease(&c.meta, 0);
+        assert_eq!(c.produce_as(&["2"], producer_7(2)), Ok(2), "{format:?}");
+        assert_eq!(c.read(), ["0", "1", "2"]);
+    }
+}
+
+/// The same, where the leader was killed in between and comes back with an old
+/// mark. So the copy's record is in the log, and nothing says that a quorum has
+/// it. The copy finds no quorum either, and is not told that it was delivered.
+/// Then another client's record moves the mark, or nobody writes: the next set
+/// of the producer is taken either way, at the latest when it comes again.
+///
+/// Red when records in the log hold a later set back until the mark covers them
+/// and nothing moves it.
+#[test]
+fn a_late_copy_after_a_restart_holds_nothing_back() {
+    for (format, another_writes) in [
+        (Format::V1, false),
+        (Format::V1, true),
+        (Format::V2, false),
+        (Format::V2, true),
+    ] {
+        let what = format!("{format:?}, another writes: {another_writes}");
+        let c = cluster(format, 4096);
+        assert_eq!(c.produce_as(&["0"], producer_7(0)), Ok(0));
+        assert_eq!(c.produce_as(&["1"], producer_7(1)), Ok(1));
+        let c = c.killed_and_started(None);
+        c.next_rounds([Round::Lost, Round::Lost]);
+        for _ in 0..2 {
+            let copy = c.produce_as(&["0"], producer_7(0));
+            assert_eq!(copy, Err(ErrorCode::RequestTimedOut), "{what}");
+        }
+        let mut tries = 2;
+        if another_writes {
+            assert_eq!(c.produce(&["another"]), Ok(2), "{what}");
+            tries = 1;
+        }
+        let end = c.log_end();
+        let told: Vec<_> = (0..tries)
+            .map(|_| c.produce_as(&["2"], producer_7(2)))
+            .collect();
+        let taken = Ok(end as i64);
+        assert_eq!(told.last(), Some(&taken), "{what}: {told:?}");
+        assert_eq!(c.log_end(), end + 1, "{what}");
+    }
+}
+
+/// A set is told to come again, comes again, and then fails for good. Nobody
+/// sends it a third time, so the sets after it are out of order, and have to
+/// hear that: "retry" would be a hang. First the log refuses it, then the
+/// bridge, before the log is asked.
+///
+/// Red when a failure for good leaves the earlier one remembered.
+#[test]
+fn a_retry_that_fails_for_good_is_not_waited_for() {
+    let out_of_order = Err(ErrorCode::OutOfOrderSequenceNumber);
+    let c = cluster(Format::V2, 4096);
+    asked_for_the_lease(&c.meta, 14);
+    let first = c.produce_as(&["5"], producer_7(5));
+    assert_eq!(first, Err(ErrorCode::NotLeaderOrFollower));
+    asked_for_the_lease(&c.meta, 0);
+    assert_eq!(c.produce_as(&["5"], producer_7(5)), out_of_order);
+    assert_eq!(c.produce_as(&["6"], producer_7(6)), out_of_order);
+
+    asked_for_the_lease(&c.meta, 14);
+    let first = c.produce_as(&["0"], producer_7(0));
+    assert_eq!(first, Err(ErrorCode::NotLeaderOrFollower));
+    asked_for_the_lease(&c.meta, 0);
+    let mut unstorable = batch(&["0"]);
+    unstorable.records[0].value = None;
+    let refused = c.bridge.produce(TOPIC, &[unstorable], producer_7(0));
+    assert_eq!(refused.err(), Some(ErrorCode::InvalidRecord));
+    assert_eq!(c.produce_as(&["1"], producer_7(1)), out_of_order);
+    assert_eq!(c.log_end(), 0);
+}
+
+/// Set 0 fails, and set 1 behind it is told to come again as well. The client
+/// sends 0 again, and its new set 2 reaches the leader before 1 does. 2 is only
+/// behind 1, which is still to come, and a client may take "out of order" for
+/// the end.
+///
+/// Red when only the lowest set is remembered: it has landed, and 2 goes to the
+/// log.
+#[test]
+fn a_set_waits_for_each_failed_one_before_it() {
+    let c = cluster(Format::V2, 4096);
+    asked_for_the_lease(&c.meta, 14);
+    let first = c.produce_as(&["0"], producer_7(0));
+    assert_eq!(first, Err(ErrorCode::NotLeaderOrFollower));
+    asked_for_the_lease(&c.meta, 0);
+    let wait = Err(ErrorCode::RequestTimedOut);
+    assert_eq!(c.produce_as(&["1"], producer_7(1)), wait, "behind 0");
+    assert_eq!(c.produce_as(&["0"], producer_7(0)), Ok(0));
+    assert_eq!(c.produce_as(&["2"], producer_7(2)), wait, "behind 1");
+    assert_eq!(c.produce_as(&["1"], producer_7(1)), Ok(1));
+    assert_eq!(c.produce_as(&["2"], producer_7(2)), Ok(2));
+    assert_eq!(c.read(), ["0", "1", "2"]);
+}
+
 /// A leader of a v1 range whose mark waits (#727). "first" is acknowledged. "a" is
 /// in the log above the mark, where another leader may have written another
 /// record, and nobody has written anything since.
