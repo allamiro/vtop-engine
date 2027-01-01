@@ -20,7 +20,7 @@ use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -32,6 +32,8 @@ use uuid::Uuid;
 use vtop_broker::committed_floor::CommittedFloorFile;
 use vtop_broker::compare_replicas::{compare, Found, Mark, Options, Outcome};
 use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
+use vtop_broker::inherited::FencedHistory;
+use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::replication::{
     CatchUpRead, ClusterCommittedOffset, FlowControlConfig, InProcessFollower, LeaderLineage,
     LeaderLineageSnapshot, NetworkFollowerConfig, NetworkedReplicaSet, ReplicaPeerHandler,
@@ -211,6 +213,8 @@ type Refusal = (ErrorCode, String);
 struct Peer {
     inner: Arc<InProcessFollower>,
     sent: Mutex<Vec<(u64, u64, usize)>>,
+    /// How many sessions it told where a comparison begins.
+    compared_from: AtomicUsize,
     /// A release that answers every status request the same way.
     predates_the_session_status: bool,
     /// How long a comparison takes for each byte it is sent, as over a slow
@@ -223,6 +227,7 @@ impl Peer {
         Arc::new(Self {
             inner: Arc::clone(inner),
             sent: Mutex::new(Vec::new()),
+            compared_from: AtomicUsize::new(0),
             predates_the_session_status,
             per_byte: Duration::ZERO,
         })
@@ -293,7 +298,9 @@ impl ReplicaPeerHandler for Peer {
                 acknowledged_there: false,
             });
         }
-        ReplicaPeerHandler::session_status(self.inner.as_ref(), range)
+        let status = ReplicaPeerHandler::session_status(self.inner.as_ref(), range);
+        self.compared_from.fetch_add(1, Ordering::SeqCst);
+        status
     }
 
     fn compare(
@@ -320,6 +327,9 @@ impl ReplicaPeerHandler for Peer {
         ReplicaPeerHandler::fence(inner, peer, range, epoch, leader_epoch_starts)
     }
 }
+
+/// What a follower's session asks in place of the leader itself.
+type Stand = fn(std::sync::Weak<LocalBroker>) -> Arc<dyn LeaderLineage>;
 
 /// A leader that cannot read its log back for a follower.
 struct Unreadable(std::sync::Weak<LocalBroker>);
@@ -444,6 +454,10 @@ struct Cluster {
     /// The range has no lease: the epoch of a run is in the configuration of
     /// its nodes, which start at it and never adopt it.
     without_a_lease: bool,
+    /// The leader has its epoch from a lease of this term, which the view reads.
+    term: Option<LeaseTerm>,
+    /// The leader's role follows that lease.
+    candidate: bool,
     leader_dir: TempDir,
     dirs: Vec<TempDir>,
     followers: Vec<Arc<InProcessFollower>>,
@@ -490,6 +504,8 @@ impl Cluster {
             plaintext: false,
             connect_first: false,
             without_a_lease: false,
+            term: None,
+            candidate: false,
             leader_dir,
             dirs,
             followers,
@@ -505,11 +521,11 @@ impl Cluster {
     /// Start the leader on what its disk holds, at `epoch`, with the followers
     /// named in `up` there. They know the epoch, as their lease watcher sees it.
     fn start(&self, epoch: u64, up: &[usize]) -> Run {
-        self.start_reading(epoch, up, true)
+        self.start_behind(epoch, up, None)
     }
 
-    /// [`Self::start`], with a leader that can read its log back or cannot.
-    fn start_reading(&self, epoch: u64, up: &[usize], readable: bool) -> Run {
+    /// [`Self::start`], with `stand` between the leader and its sessions.
+    fn start_behind(&self, epoch: u64, up: &[usize], stand: Option<Stand>) -> Run {
         let mut configs = Vec::new();
         let mut listeners = Vec::new();
         for node_id in FOLLOWERS {
@@ -544,7 +560,7 @@ impl Cluster {
                 ProducerEpochJournal::open(dir.join("epochs")).unwrap(),
                 self.range.clone(),
                 if self.without_a_lease { epoch } else { EPOCH },
-                MetaFencingEpoch::new(epoch),
+                self.leader_view(epoch),
                 LEADER,
                 Some(ClusterCommittedOffset::new(0)),
                 Some(replicas.clone() as Arc<dyn ReplicaSet>),
@@ -555,15 +571,14 @@ impl Cluster {
         if !self.without_a_lease {
             leader.adopt_fencing_epoch(epoch);
         }
-        let unreadable = (!readable)
-            .then(|| Arc::new(Unreadable(Arc::downgrade(&leader))) as Arc<dyn LeaderLineage>);
-        let lineage = match &unreadable {
+        let stand = stand.map(|stand| stand(Arc::downgrade(&leader)));
+        let lineage = match &stand {
             Some(lineage) => Arc::downgrade(lineage),
             None => Arc::downgrade(&leader) as std::sync::Weak<dyn LeaderLineage>,
         };
         let mut run = Run {
             leader,
-            _lineage: unreadable,
+            _lineage: stand,
             replicas,
             listeners,
             servers: vec![None, None],
@@ -586,6 +601,20 @@ impl Cluster {
             run.marker();
         }
         run
+    }
+
+    fn leader_view(&self, epoch: u64) -> MetaFencingEpoch {
+        let Some(term) = self.term else {
+            return MetaFencingEpoch::new(epoch);
+        };
+        let view = MetaFencingEpoch::new_inactive(0);
+        if self.candidate {
+            view.another_node_can_lead();
+        }
+        view.observe_holder(epoch, LEADER);
+        view.observe_term(epoch, term);
+        view.set(epoch);
+        view
     }
 
     fn serve_all(&self, run: &mut Run, up: &[usize]) {
@@ -1312,7 +1341,8 @@ fn a_follower_that_was_not_compared_counts_for_nothing() {
     let cluster = Cluster::new(false);
     until_the_third_start(&cluster, [EPOCH; 2]);
     let tail = cluster.followers[AWAY].next_offset();
-    let third = cluster.start_reading(EPOCH, &[AWAY], false);
+    let unreadable: Stand = |leader| Arc::new(Unreadable(leader));
+    let third = cluster.start_behind(EPOCH, &[AWAY], Some(unreadable));
     third.assert_it_counts_for_nothing(&cluster.range);
     assert_eq!(cluster.followers[AWAY].next_offset(), tail);
 
@@ -1527,4 +1557,549 @@ fn a_slow_link_does_not_keep_the_follower_out() {
     let connected = await_within(Duration::from_secs(15), || run.connected(AWAY));
     assert!(connected, "no session in 15 s");
     run.write(&cluster.range, OTHER_PRODUCER, 0, "U");
+}
+
+/// The term of a lease that does not run out during a test.
+fn an_hour() -> LeaseTerm {
+    let lease = Duration::from_secs(3_600);
+    LeaseTerm::Until(LeaseExpiry::of_request(Moment::now(), lease))
+}
+
+/// What the leader had acknowledged in its second run, before the follower that was
+/// away came back: nothing, as it had nobody to ask, or what it always writes, which
+/// is a marker on a new epoch of a v2 range and S otherwise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wrote {
+    Nothing,
+    Something,
+    /// A once more, as its producer sends it again: the record it lost, in its place.
+    TheLostRecord,
+}
+
+/// A and B were acknowledged by the leader and the follower that was away, and the
+/// other follower never got them. The leader runs again at `epoch` on a copy of its
+/// disk from before them: at the epoch it had, as a machine does that went back to a
+/// snapshot with its memory, or elected anew. The follower that has the records is
+/// then compared. `decided` is what an operator does before that.
+///
+/// Returns where the shared records end, and the run.
+fn a_leader_that_lost_what_was_acknowledged(
+    cluster: &Cluster,
+    epoch: u64,
+    wrote: Wrote,
+    decided: impl Fn(&LocalBroker),
+) -> (u64, Run) {
+    let base = first_run(cluster, EPOCH);
+    lost_by_the_leader(cluster, EPOCH, base, LOST_PRODUCER, 0, "A");
+    lost_by_the_leader(cluster, EPOCH, base + 1, LOST_PRODUCER, 1, "B");
+    it_knows_the_mark(cluster, EPOCH, base + 2);
+
+    let up: &[usize] = match wrote {
+        Wrote::Nothing => &[],
+        Wrote::Something | Wrote::TheLostRecord => &[THERE],
+    };
+    let mut run = cluster.start(epoch, up);
+    decided(&run.leader);
+    match wrote {
+        Wrote::Something if !cluster.v2 || epoch == EPOCH => {
+            run.write(&cluster.range, PRODUCER, SHARED, "S");
+        }
+        Wrote::TheLostRecord => run.write(&cluster.range, LOST_PRODUCER, 0, "A"),
+        _ => {}
+    }
+    let end = run.leader.local_offsets().1;
+    assert_eq!(end - base, u64::from(wrote != Wrote::Nothing));
+    let peer = Peer::new(&cluster.followers[AWAY], false);
+    cluster.serve(&mut run, AWAY, Arc::clone(&peer));
+    // One session at a time: the second one asks after the first one ended.
+    let compared = await_within(Duration::from_secs(20), || {
+        run.leader.leader_lineage().is_none() || peer.compared_from.load(Ordering::SeqCst) >= 2
+    });
+    assert!(compared, "the follower that was away was not compared");
+    if wrote == Wrote::Nothing {
+        cluster.serve_all(&mut run, &[THERE]);
+    }
+    (base, run)
+}
+
+impl Run {
+    /// What the leader answers to a write, once it has a majority or none any more.
+    fn answer(&self, cluster: &Cluster, producer: Uuid, sequence: u64, value: &str) -> Message {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            match self.produce(&cluster.range, producer, sequence, value) {
+                Message::Error(error) if error.retryable && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                answer => return answer,
+            }
+        }
+    }
+}
+
+/// Safety: nothing is acknowledged over records that were. The leader learns from
+/// the first session that it lacks them, and stops. Before, it went on with the
+/// other follower, and S was acknowledged at the offset of A.
+///
+/// Then the node follows again, as its supervisor has it. It gives its vote to the
+/// replica that holds the records and to no other, until it has them itself.
+#[test]
+fn a_candidate_that_lost_acknowledged_records_stops_leading() {
+    for (v2, led_at) in [(false, EPOCH), (true, EPOCH), (false, EPOCH + 1)] {
+        let mut cluster = Cluster::new(v2);
+        cluster.term = Some(an_hour());
+        cluster.candidate = true;
+        let (base, run) =
+            a_leader_that_lost_what_was_acknowledged(&cluster, led_at, Wrote::Nothing, |_| {});
+        let answer = run.answer(&cluster, PRODUCER, SHARED, "S");
+        assert!(
+            matches!(&answer, Message::Error(error) if error.code == ErrorCode::Fenced),
+            "LOST: S was acknowledged at the offset of an acknowledged record: {answer:?}"
+        );
+        let held: Vec<_> = cluster.followers.iter().map(|f| f.next_offset()).collect();
+        assert_eq!(held, [base + 2, base], "v2: {v2}");
+
+        let view = run.leader.meta_fencing_epoch().clone();
+        cluster.stop(run);
+        let dir = cluster.leader_dir.path();
+        let log = ActiveSegment::recover(dir.join("range.active")).unwrap();
+        let node = follower_at(led_at, dir, LEADER, log, &cluster.range, &view);
+        let fence = |epoch: u64, caller: usize, tail: u64| {
+            view.observe_holder(epoch, FOLLOWERS[caller]);
+            view.set(epoch);
+            let history = [(EPOCH, 0), (epoch, tail)].map(|(epoch, start_offset)| EpochStart {
+                epoch,
+                start_offset,
+            });
+            node.fence_sent_by(Some(FOLLOWERS[caller]), epoch, &history)
+        };
+        let (code, why) = fence(led_at + 1, THERE, base).expect_err("it has to refuse this vote");
+        assert_eq!(code, ErrorCode::Fenced, "{why}");
+        assert!(why.contains("gives no vote"), "{why}");
+        let vote = fence(led_at + 2, AWAY, base + 2).expect("the one with the records");
+        assert_eq!(vote.next_offset, base);
+        for (sequence, value) in (0..).zip(["A", "B"]) {
+            let offset = base + sequence;
+            node.apply_append(&ReplicaAppendRequest {
+                range: cluster.range.clone(),
+                fencing_epoch: led_at + 2,
+                leader_node_id: FOLLOWERS[AWAY],
+                expected_base_offset: offset,
+                producer_id: LOST_PRODUCER,
+                producer_epoch: 1,
+                first_sequence: sequence,
+                records: vec![record(value)],
+            })
+            .unwrap();
+        }
+        // A majority refuses this candidate by what it holds, as always.
+        let vote = fence(led_at + 3, THERE, base).expect("it votes as usual again");
+        assert_eq!(vote.next_offset, base + 2);
+    }
+}
+
+/// Liveness: where nobody can take over, or an operator has decided, the leader
+/// goes on and says so. The follower with the records counts for nothing.
+#[test]
+fn a_leader_that_nobody_can_follow_goes_on_without_the_records() {
+    let accepted = |leader: &LocalBroker| {
+        leader.adopt_attested_history(EPOCH).unwrap();
+    };
+    // A node that is promoted is still a follower when it learns of it.
+    let accepted_before = |leader: &LocalBroker| {
+        let dir = TempDir::new().unwrap();
+        let (range, view) = (leader.range(), leader.meta_fencing_epoch());
+        let log = create_segment(&dir, 0xE9, range, false, 0);
+        follower_at(EPOCH, dir.path(), LEADER, log, range, view)
+            .adopt_attested_history(EPOCH)
+            .unwrap();
+    };
+    type Decided<'a> = &'a dyn Fn(&LocalBroker);
+    let cases: [(&str, Option<LeaseTerm>, bool, Decided); 5] = [
+        ("a fixed role", None, false, &|_| {}),
+        ("a fixed role with a lease", Some(an_hour()), false, &|_| {}),
+        (
+            "an operator's grant",
+            Some(LeaseTerm::NeverLapses),
+            true,
+            &|_| {},
+        ),
+        ("an accepted loss", Some(an_hour()), true, &accepted),
+        (
+            "a loss accepted at the promotion",
+            Some(an_hour()),
+            true,
+            &accepted_before,
+        ),
+    ];
+    for (case, term, candidate, decided) in cases {
+        let mut cluster = Cluster::new(false);
+        cluster.term = term;
+        cluster.candidate = candidate;
+        let (base, run) =
+            a_leader_that_lost_what_was_acknowledged(&cluster, EPOCH, Wrote::Nothing, decided);
+        let answer = run.answer(&cluster, PRODUCER, SHARED, "S");
+        assert!(
+            matches!(&answer, Message::ProduceResponse(_)),
+            "{case}: {answer:?}"
+        );
+        assert_eq!(run.leader.local_offsets().0, base + 1, "{case}");
+        let away = &cluster.followers[AWAY];
+        assert_eq!(away.next_offset(), base + 2, "{case}: it keeps its records");
+        assert_eq!(values(away).last().unwrap(), "B", "{case}");
+    }
+}
+
+/// Liveness: the leader has records of its own where it lacks the acknowledged ones,
+/// and a majority holds them. If a newer epoch wrote them, the follower with the
+/// acknowledged ones gets no majority. If the same epoch did, it could lead, and
+/// nobody could follow it. So the range goes on, as it is.
+///
+/// The leader and the other follower serve it. The follower that was away keeps its
+/// records for the operator who chooses.
+#[test]
+fn a_leader_that_the_other_replica_could_not_replace_goes_on() {
+    for (v2, epoch, wrote) in [
+        (false, EPOCH + 1, Wrote::Something),
+        (true, EPOCH + 1, Wrote::Something),
+        (false, EPOCH + 1, Wrote::TheLostRecord),
+        (false, EPOCH, Wrote::Something),
+    ] {
+        let mut cluster = Cluster::new(v2);
+        cluster.term = Some(an_hour());
+        cluster.candidate = true;
+        let (base, run) = a_leader_that_lost_what_was_acknowledged(&cluster, epoch, wrote, |_| {});
+        let case = format!("v2: {v2}, epoch {epoch}, {wrote:?}");
+        for (sequence, value) in (0..).zip(["T", "U", "V"]) {
+            let answer = run.answer(&cluster, OTHER_PRODUCER, sequence, value);
+            assert!(
+                matches!(&answer, Message::ProduceResponse(_)),
+                "{case}: the range is down: {answer:?}"
+            );
+        }
+        assert_eq!(run.leader.local_offsets().0, base + 4, "{case}");
+        let there = &cluster.followers[THERE];
+        let served = || values(there).last().is_some_and(|last| last == "V");
+        assert!(await_within(Duration::from_secs(5), served), "{case}");
+        let away = &cluster.followers[AWAY];
+        assert_eq!(away.next_offset(), base + 2, "{case}: it keeps its records");
+        assert_eq!(values(away).last().unwrap(), "B", "{case}");
+
+        assert!(!run.connected(AWAY), "{case}: it counts for a majority");
+    }
+}
+
+/// An append is on a majority between the comparison and the stop. The leader looks
+/// at its log again under the lock that the append took, and goes on.
+#[test]
+fn an_append_before_the_stop_keeps_the_leader() {
+    for epoch in [EPOCH, EPOCH + 1] {
+        for append in [false, true] {
+            let mut cluster = Cluster::new(false);
+            cluster.term = Some(an_hour());
+            cluster.candidate = true;
+            let base = first_run(&cluster, EPOCH);
+            let run = cluster.start(epoch, &[THERE]);
+            let holder = FencedHistory {
+                node_id: FOLLOWERS[AWAY],
+                fencing_epoch: epoch,
+                epoch_starts: [(EPOCH, 0), (epoch, base + 2)][..1 + usize::from(epoch != EPOCH)]
+                    .iter()
+                    .map(|(epoch, start_offset)| EpochStart {
+                        epoch: *epoch,
+                        start_offset: *start_offset,
+                    })
+                    .collect(),
+                next_offset: base + 2,
+            };
+            let lacks = |same: Option<u64>| {
+                let leader = &run.leader;
+                leader.lacks_acknowledged_records(&holder, base + 2, same)
+            };
+            assert!(lacks(None), "the end of its log is compared first");
+            if append {
+                run.write(&cluster.range, PRODUCER, SHARED, "S");
+            }
+            assert!(!lacks(Some(base)));
+            let answer = run.answer(&cluster, OTHER_PRODUCER, 0, "T");
+            let goes_on = matches!(&answer, Message::ProduceResponse(_));
+            assert_eq!(goes_on, append, "epoch {epoch}: {answer:?}");
+        }
+    }
+}
+
+/// The leader wrote up to the follower's mark between the comparison and the
+/// finding. What is at those offsets is for the next comparison to say.
+#[test]
+fn a_leader_that_reached_the_mark_meanwhile_does_not_stop() {
+    let mut cluster = Cluster::new(false);
+    cluster.term = Some(an_hour());
+    cluster.candidate = true;
+    let base = first_run(&cluster, EPOCH);
+    let run = cluster.start(EPOCH, &[AWAY, THERE]);
+    let holder = FencedHistory {
+        node_id: FOLLOWERS[AWAY],
+        fencing_epoch: EPOCH,
+        epoch_starts: cluster.followers[AWAY].epoch_starts(),
+        next_offset: base,
+    };
+    assert!(!run
+        .leader
+        .lacks_acknowledged_records(&holder, base, Some(base)));
+    run.write(&cluster.range, PRODUCER, SHARED, "S");
+}
+
+/// The follower that was away holds all through `end`, and as far as its history
+/// tells, the leader of [`EPOCH`] wrote that.
+fn it_holds_through(end: u64) -> FencedHistory {
+    FencedHistory {
+        node_id: FOLLOWERS[AWAY],
+        fencing_epoch: EPOCH,
+        epoch_starts: vec![EpochStart {
+            epoch: EPOCH,
+            start_offset: 0,
+        }],
+        next_offset: end,
+    }
+}
+
+/// The leader was stopped, or its lease ended, before the follower's answer came. It
+/// leads no more, so there is nothing to give up, and this node neither hands a lease
+/// back nor keeps its vote for 5 minutes.
+#[test]
+fn a_leader_that_leads_no_more_gives_nothing_up() {
+    type Ends = fn(&LocalBroker);
+    let cases: [(&str, Ends); 2] = [
+        ("stopped", |leader| leader.stop_acknowledging()),
+        ("suspended", |leader| {
+            leader.meta_fencing_epoch().suspend(EPOCH);
+        }),
+    ];
+    for (case, ends) in cases {
+        let mut cluster = Cluster::new(false);
+        cluster.term = Some(an_hour());
+        cluster.candidate = true;
+        let base = first_run(&cluster, EPOCH);
+        let run = cluster.start(EPOCH, &[]);
+        ends(&run.leader);
+        let holder = it_holds_through(base + 2);
+        for same in [None, Some(base)] {
+            let asks = run
+                .leader
+                .lacks_acknowledged_records(&holder, base + 2, same);
+            assert!(!asks, "{case}: there is nothing to compare for");
+        }
+        let view = run.leader.meta_fencing_epoch().clone();
+        let gave_way = cluster.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_millis(100), view.gave_way()).await
+        });
+        assert!(gave_way.is_err(), "{case}: it gave the range up");
+    }
+}
+
+/// The follower that was away is compared, and the leader goes on: it and the other
+/// follower serve the range.
+fn assert_it_goes_on(cluster: &Cluster, mut run: Run, case: &str) {
+    let end = run.leader.local_offsets().1;
+    let held = |away: &InProcessFollower| (values(away), away.next_offset());
+    let kept = held(&cluster.followers[AWAY]);
+    let peer = Peer::new(&cluster.followers[AWAY], false);
+    cluster.serve(&mut run, AWAY, Arc::clone(&peer));
+    let compared = await_within(Duration::from_secs(20), || {
+        run.leader.leader_lineage().is_none() || peer.compared_from.load(Ordering::SeqCst) >= 2
+    });
+    assert!(compared, "{case}: it was not compared");
+    cluster.serve_all(&mut run, &[THERE]);
+    let answer = run.answer(cluster, OTHER_PRODUCER, 0, "T");
+    assert!(
+        matches!(&answer, Message::ProduceResponse(_)),
+        "{case}: the range is down: {answer:?}"
+    );
+    assert_eq!(run.leader.local_offsets().0, end + 1, "{case}");
+    let away = &cluster.followers[AWAY];
+    assert_eq!(held(away), kept, "{case}: it keeps its records");
+    assert!(!run.connected(AWAY), "{case}: it counts for a majority");
+}
+
+/// Liveness: the leader and the other follower lost everything, and elected each
+/// other. The vote of an empty replica does not count for one that has records, so
+/// the follower with the records has no majority, and the leader goes on.
+#[test]
+fn a_leader_with_an_empty_log_goes_on() {
+    for epoch in [EPOCH, EPOCH + 1] {
+        let mut cluster = Cluster::new(false);
+        cluster.term = Some(an_hour());
+        cluster.candidate = true;
+        let first = cluster.start(EPOCH, &[AWAY, THERE]);
+        let connected = || first.connected(AWAY) && first.connected(THERE);
+        assert!(await_within(Duration::from_secs(10), connected));
+        cluster.stop(first);
+        lost_by_the_leader(&cluster, EPOCH, 0, LOST_PRODUCER, 0, "A");
+        lost_by_the_leader(&cluster, EPOCH, 1, LOST_PRODUCER, 1, "B");
+        it_knows_the_mark(&cluster, EPOCH, 2);
+        let run = cluster.start(epoch, &[]);
+        assert_it_goes_on(&cluster, run, &format!("epoch {epoch}"));
+    }
+}
+
+/// Retention removed everything below `offset` from the log in `dir`, and nothing is
+/// written since.
+fn begins_at(dir: &TempDir, range: &RangeIdentity, offset: u64) -> ActiveSegment {
+    std::fs::remove_file(dir.path().join("range.active")).unwrap();
+    create_segment(dir, 0xF1, range, false, offset)
+}
+
+/// [`begins_at`], for the follower that was away. It has forgotten its mark as well.
+fn the_follower_begins_at(cluster: &mut Cluster, offset: u64) {
+    await_unshared(cluster.followers.remove(AWAY), "the follower");
+    let dir = &cluster.dirs[AWAY];
+    let _ = std::fs::remove_file(dir.path().join("committed-floor"));
+    let log = begins_at(dir, &cluster.range, offset);
+    let (node, view) = (FOLLOWERS[AWAY], &cluster.metas[AWAY]);
+    let node = follower_on(dir.path(), node, log, &cluster.range, view);
+    cluster.followers.insert(AWAY, node);
+}
+
+/// The follower's log begins inside the leader's, so it cannot compare all that the
+/// leader asks for first. It can compare the last record. If that is the same, the
+/// leader wrote nothing since it lost the others, and stops. If it is another one, the
+/// leader goes on.
+#[test]
+fn a_leader_that_is_compared_by_its_last_record() {
+    // A log that begins anew takes a producer from its first record on only.
+    const KEPT_PRODUCER: Uuid = Uuid::from_u128(0xB4);
+    let kept = ["K", "L"];
+    for wrote in [false, true] {
+        let mut cluster = Cluster::new(false);
+        cluster.term = Some(an_hour());
+        cluster.candidate = true;
+        let begin = first_run(&cluster, EPOCH);
+        let run = cluster.start(EPOCH, &[AWAY, THERE]);
+        for (sequence, value) in (0..).zip(kept) {
+            run.write(&cluster.range, KEPT_PRODUCER, sequence, value);
+        }
+        let base = run.leader.local_offsets().0;
+        let held = || {
+            let mut followers = cluster.followers.iter();
+            followers.all(|follower| follower.local_committed_offset() == base)
+        };
+        assert!(await_within(Duration::from_secs(10), held));
+        cluster.stop(run);
+        the_follower_begins_at(&mut cluster, begin);
+        for (sequence, value) in (0..).zip(kept) {
+            let offset = begin + sequence;
+            lost_by_the_leader(&cluster, EPOCH, offset, KEPT_PRODUCER, sequence, value);
+        }
+        lost_by_the_leader(&cluster, EPOCH, base, LOST_PRODUCER, 0, "A");
+        lost_by_the_leader(&cluster, EPOCH, base + 1, LOST_PRODUCER, 1, "B");
+        it_knows_the_mark(&cluster, EPOCH, base + 2);
+        if wrote {
+            let run = cluster.start(EPOCH, &[THERE]);
+            run.write(&cluster.range, PRODUCER, SHARED, "S");
+            cluster.stop(run);
+            let run = cluster.start(EPOCH, &[]);
+            assert_eq!(run.leader.local_offsets().1, base + 1);
+            assert_it_goes_on(&cluster, run, "another last record");
+            continue;
+        }
+        let mut run = cluster.start(EPOCH, &[]);
+        assert_eq!(run.leader.local_offsets().1, base);
+        cluster.serve_all(&mut run, &[AWAY]);
+        let stopped = await_within(Duration::from_secs(20), || {
+            run.leader.leader_lineage().is_none()
+        });
+        assert!(stopped, "the last record is the same, and it goes on");
+        cluster.serve_all(&mut run, &[THERE]);
+        let answer = run.answer(&cluster, PRODUCER, SHARED, "S");
+        assert!(
+            matches!(&answer, Message::Error(error) if error.code == ErrorCode::Fenced),
+            "LOST: S was acknowledged at the offset of an acknowledged record: {answer:?}"
+        );
+    }
+}
+
+/// Retention took the end of the leader's log from one side, so nobody can say
+/// whether the two have the same records there. Then the leader goes on.
+///
+/// The follower's log begins above the end of the leader's. Or the leader's is empty,
+/// and begins where it ends.
+#[test]
+fn a_leader_that_cannot_be_compared_goes_on() {
+    for of_the_follower in [true, false] {
+        let mut cluster = Cluster::new(false);
+        cluster.term = Some(an_hour());
+        cluster.candidate = true;
+        let base = first_run(&cluster, EPOCH);
+        let mut lost_from = base;
+        if of_the_follower {
+            lost_from = base + 2;
+            the_follower_begins_at(&mut cluster, lost_from);
+        } else {
+            drop(begins_at(&cluster.leader_dir, &cluster.range, base));
+        }
+        lost_by_the_leader(&cluster, EPOCH, lost_from, LOST_PRODUCER, 0, "A");
+        lost_by_the_leader(&cluster, EPOCH, lost_from + 1, LOST_PRODUCER, 1, "B");
+        it_knows_the_mark(&cluster, EPOCH, lost_from + 2);
+        let run = cluster.start(EPOCH, &[]);
+        assert_eq!(run.leader.local_offsets().1, base);
+        let case = format!("retention of the follower: {of_the_follower}");
+        assert_it_goes_on(&cluster, run, &case);
+    }
+}
+
+/// A leader whose locks are held for longer than a session waits.
+struct SlowToDecide(std::sync::Weak<LocalBroker>);
+
+impl LeaderLineage for SlowToDecide {
+    fn leader_lineage(&self) -> Option<LeaderLineageSnapshot> {
+        self.0.upgrade()?.leader_lineage()
+    }
+
+    fn read_catch_up(&self, from: u64, max_bytes: usize) -> CatchUpRead {
+        self.0.upgrade().unwrap().read_catch_up(from, max_bytes)
+    }
+
+    fn read_to_compare(&self, from: u64, max_bytes: usize) -> CatchUpRead {
+        self.0.upgrade().unwrap().read_to_compare(from, max_bytes)
+    }
+
+    fn lacks_acknowledged_records(&self, _: &FencedHistory, _: u64, _: Option<u64>) -> bool {
+        std::thread::sleep(Duration::from_secs(4));
+        false
+    }
+}
+
+/// The leader does not answer in time whether it stops. Then the session says what it
+/// found, as it did when it asked nobody. Judged from a process of its own, because
+/// every test of this one shares its stderr.
+#[test]
+fn what_is_missing_is_logged_if_the_leader_does_not_answer() {
+    const CHILD: &str = "VTOP_TEST_SLOW_TO_DECIDE";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "what_is_missing_is_logged_if_the_leader_does_not_answer";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{log}");
+        let said = log.lines().any(|line| {
+            line.contains("This leader is missing acknowledged records. It goes on for now")
+        });
+        assert!(said, "it says nothing of them: {log}");
+        return;
+    }
+    let mut cluster = Cluster::new(false);
+    cluster.term = Some(an_hour());
+    cluster.candidate = true;
+    let base = first_run(&cluster, EPOCH);
+    lost_by_the_leader(&cluster, EPOCH, base, LOST_PRODUCER, 0, "A");
+    it_knows_the_mark(&cluster, EPOCH, base + 1);
+    let slow: Stand = |leader| Arc::new(SlowToDecide(leader));
+    let mut run = cluster.start_behind(EPOCH, &[], Some(slow));
+    let peer = Peer::new(&cluster.followers[AWAY], false);
+    cluster.serve(&mut run, AWAY, Arc::clone(&peer));
+    let again = || peer.compared_from.load(Ordering::SeqCst) >= 2;
+    assert!(await_within(Duration::from_secs(20), again));
 }

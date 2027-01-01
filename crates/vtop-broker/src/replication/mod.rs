@@ -79,6 +79,11 @@ const ONLY_THE_LEASE_HOLDER: &str = "only the lease holder writes to its replica
 /// (`network::handle_response`).
 const ANOTHER_EPOCH: &str = "replica request fencing epoch does not match this follower's lease";
 
+/// How a replica refuses to compare records that it no longer has, at the end of the
+/// text. It crosses the wire as text, too: a leader then asks for later ones
+/// (`network::compare_the_end`).
+const BELOW_ITS_LOG: &str = "because its retention has removed what was before";
+
 /// The answer of a replica whose view of the lease is not active at the epoch
 /// of the write. Older releases say the same.
 const INACTIVE_VIEW: &str = "follower lease is inactive or fenced by a newer metadata grant";
@@ -340,8 +345,15 @@ fn unreadable(base: u64, error: &LogError) -> (ErrorCode, String) {
 }
 
 /// The first offset at which `segment` holds another record than `sent` has
-/// there; `None` when all are the same. What retention has taken here was
-/// acknowledged, and counts as the same.
+/// there; `None` when all are the same.
+///
+/// An error if retention has taken some of them here: nobody can say whether those
+/// are the same. The comparison that every session starts with does not ask for them,
+/// since it begins no lower than this log does
+/// ([`InProcessFollower::session_status`]), and if retention moves the beginning up
+/// meanwhile, the next one begins there. A leader that lacks acknowledged records does
+/// not know where this log begins when it has the end of its own compared. It must not
+/// take records for the same that nobody compared ([`crate::missing_records`]).
 fn first_difference(
     segment: &mut SegmentSet,
     sent: &ReplicaAppendRequest,
@@ -374,8 +386,13 @@ fn first_difference(
         let held = match segment.fetch_through(cursor, usize::MAX, count, committed) {
             Ok(held) => held.records,
             Err(LogError::OffsetBelowRange { earliest, .. }) if earliest > cursor => {
-                cursor = earliest;
-                continue;
+                return Err((
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "the records from offset {cursor} on cannot be compared: this replica's \
+                         log begins at offset {earliest}, {BELOW_ITS_LOG}"
+                    ),
+                ));
             }
             Err(error) => return Err(unreadable(cursor, &error)),
         };
@@ -2055,6 +2072,7 @@ impl InProcessFollower {
     /// this replica made under an attestation naming it. Nothing here can
     /// check that; written earlier, the seed is lineage nobody authorized.
     pub fn adopt_attested_history(&self, epoch: u64) -> crate::BrokerResult<bool> {
+        self.meta_fencing_epoch.give_way.loss_was_accepted(epoch);
         let meta = self.meta_fencing_epoch.lock();
         self.finish_owed_cut(&meta)
             .map_err(|(_, problem)| BrokerError::InvalidConfig(problem))?;
@@ -2066,6 +2084,19 @@ impl InProcessFollower {
             epoch,
             log,
         )
+    }
+
+    /// The acknowledged records this node found itself without when it led, and
+    /// how much longer it leaves the range to a replica that holds them
+    /// ([`crate::missing_records`]). `None` once it has them.
+    pub fn waits_for_missing_records(
+        &self,
+    ) -> Option<(crate::missing_records::MissingRecords, std::time::Duration)> {
+        let give_way = &self.meta_fencing_epoch.give_way;
+        if !give_way.may_wait() {
+            return None;
+        }
+        give_way.waits(self.next_offset())
     }
 
     /// End a leader's history that cannot be read, now that this replica leads
@@ -2534,6 +2565,7 @@ impl InProcessFollower {
         }
         // Before the adoption below, which writes the journal (R8).
         self.check_lease_holder(&meta, epoch, sender, "fence")?;
+        self.refuse_a_caller_without_the_records(sender, leader_epoch_starts, epoch)?;
         self.finish_owed_cut(&meta)?;
         // Records the start durably before the epoch becomes visible, exactly
         // as the append path does. A replica holding records with NO history
@@ -2605,6 +2637,42 @@ impl InProcessFollower {
         };
         drop(meta);
         Ok(outcome)
+    }
+
+    /// While this node leaves the range to a replica with the records it lacks
+    /// itself, it does not vote for one that lacks them too. Its own log is as
+    /// short, so its vote would be a majority for writing over them.
+    fn refuse_a_caller_without_the_records(
+        &self,
+        caller: Option<Uuid>,
+        history: &[crate::fencing_epochs::EpochStart],
+        epoch: u64,
+    ) -> Result<(), (ErrorCode, String)> {
+        let give_way = &self.meta_fencing_epoch.give_way;
+        if !give_way.may_wait() {
+            return Ok(());
+        }
+        // One that does not say where its log ends cannot prove its history, and
+        // is not promoted on any vote.
+        let Some(tail) = caller_tail(history, epoch) else {
+            return Ok(());
+        };
+        let refuses = give_way.refuses_a_vote(self.next_offset(), caller, tail);
+        let Some((missing, left)) = refuses else {
+            return Ok(());
+        };
+        Err((
+            ErrorCode::Fenced,
+            format!(
+                "this replica gives no vote to a log that ends at offset {tail}: replica {} holds \
+                 acknowledged records up to offset {} at least, which this replica lacks as well. \
+                 A replica that holds them has to lead. This one votes as usual again once it has \
+                 them, and in {} seconds at the latest",
+                missing.held_by,
+                missing.acknowledged,
+                left.as_secs()
+            ),
+        ))
     }
 
     /// Discard anything written under a leadership `leader_epoch_starts` does
