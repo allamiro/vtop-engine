@@ -22,7 +22,55 @@ promises, and the rules for changing one, are in the
 [compatibility policy](../reference/compatibility.md); which releases get
 fixes is in [Versioning and support](../SUPPORT.md).
 
+## Upgrading from v0.13.2 to v0.13.3
+
+A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
+migration. The image's `latest` tag moves to 0.13.3. The Helm chart is 0.7.28. No template, value or
+alert rule in it changed.
+
+> **Coming from v0.13.1 or older,** go to v0.13.3 at once. Follow the steps
+> [for v0.13.2](#upgrading-from-v0131-to-v0132), those [for v0.13.1](#upgrading-from-v0130-to-v0131) from v0.13.0,
+> or those [for v0.13.0](#upgrading-from-v012x-to-v0130) from v0.12.x, with v0.13.3 in place of the release they
+> name. Before you restart any data node, do step 1 below and look for `range.segment` (step 1 for v0.13.2).
+
+1. **Is there an idempotent Kafka producer that writes more than 2,147,483,647 records to one partition
+   without a restart,** on a replicated range or on a single node? At 10,000 records a second that takes 2.5
+   days. The Java client is idempotent by default since 3.0, librdkafka only with `enable.idempotence=true`. A
+   partition whose end offset is below that number is not affected.
+     - If there is a producer that may be near the number, restart it first. Up to v0.13.2 the batches behind
+       that number can be called delivered and be missing.
+     - To see whether it has happened, look in the logs of the nodes that led the range for the WARN line
+       `kafka produce refused` with `the set's sequences would pass 2147483647`. The records that this producer
+       sent right after that batch can be missing although they were called delivered: up to four batches, or more if
+       its connection dropped. Compare them with their source and send the missing ones again.
+2. **Replace the binaries or the image of every data node, and restart,** one node at a time. Stop each
+   with SIGTERM. The order does not matter otherwise. The fix is on the side of the node that leads a
+   range, so a range has it once every node that can lead it runs this release.
+3. **Replace the engines** at any time. Those that read files or syslog spools read large files faster. The
+   metadata nodes and `vtopctl` can follow at any time.
+
+### What you can see
+
+- **A producer that reaches the last sequence number** gets one batch back as failed (`INVALID_RECORD`), as before. The
+  batches behind it are now told to retry (`REQUEST_TIMED_OUT`), and the client sends them under a new
+  epoch. A batch that does not get through before the client's `delivery.timeout.ms` comes back to the application as
+  failed, as with any retry. The Java client can also stand still on the partition until then, if it did not hear of the
+  refusal. The node writes a WARN line that says `this producer used up its 2147483648 sequences`. What is left in the
+  Java client is in the [known limitations](../reference/limitations.md#known-limitations).
+- **Engines** read a large file in pieces of up to 256 KiB instead of 8 KiB. What is archived, the positions
+  and the digests are the same. A source reads eight files at once, and the buffers for them take at most
+  4 MiB together.
+
+### Before you go back to v0.13.2
+
+No file has to be changed or looked for. The fault of the producers is then back: restart an idempotent
+producer that may be near 2,147,483,647 records to one partition before you go back, and again before it gets
+there.
+
 ## Upgrading from v0.13.1 to v0.13.2
+
+> Install v0.13.3 or a later v0.13 release, not v0.13.2 ([why](#upgrading-from-v0132-to-v0133)). Do step 1 of that
+> section first. The other steps are the same.
 
 A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
 migration. The image's `latest` tag moves to 0.13.2. The Helm chart is 0.7.27. No template, value or
@@ -80,8 +128,9 @@ range is refused, rebuild it first. Without such a file there is nothing to do.
 
 ## Upgrading from v0.13.0 to v0.13.1
 
-> Install v0.13.2 or a later v0.13 release, not v0.13.1. Before you restart a data node, do
-> [step 1 for v0.13.2](#upgrading-from-v0131-to-v0132). The other steps are the same.
+> Install v0.13.3 or a later v0.13 release, not v0.13.1. Before you restart a data node, do
+> [step 1 for v0.13.3](#upgrading-from-v0132-to-v0133) and [step 1 for v0.13.2](#upgrading-from-v0131-to-v0132).
+> The other steps are the same.
 
 A patch release. There is no config, format, ledger schema, frame, default or feature-level step, and no
 migration. The image's `latest` tag moves to 0.13.1. The Helm chart is 0.7.26. No template, value or
@@ -163,8 +212,9 @@ answer. On a `v1` range that nobody writes to, it can last until the next record
 
 ## Upgrading from v0.12.x to v0.13.0
 
-> Install v0.13.2 or a later v0.13 release, not v0.13.0 ([why](#upgrading-from-v0130-to-v0131)). Before you restart
-> a data node, do [step 1 for v0.13.2](#upgrading-from-v0131-to-v0132). The other steps are the same.
+> Install v0.13.3 or a later v0.13 release, not v0.13.0 ([why](#upgrading-from-v0130-to-v0131)). Before you restart
+> a data node, do [step 1 for v0.13.3](#upgrading-from-v0132-to-v0133) and
+> [step 1 for v0.13.2](#upgrading-from-v0131-to-v0132). The other steps are the same.
 
 Replace the binaries or the image of every archive engine, metadata voter and data node, in any
 order, one node at a time. Nodes of v0.12.17 and v0.13.0 can run side by side. No config key, ledger

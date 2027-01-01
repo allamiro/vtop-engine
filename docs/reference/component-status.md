@@ -105,12 +105,12 @@ Every claim below was read from the repository, the CI workflows or an issue
 on 2026-11-20; the *Open criteria* lines and the manifest rows were re-read
 against the [release gate](release-gate.md) on 2026-12-08, and against the
 code and the issues on 2026-12-09, and the data-safety counts and dates
-against the register for v0.13.2 on 2027-01-01, A3's engine soak against #726 on
+against the register for v0.13.3 on 2027-01-01, A3's engine soak against #726 on
 2026-12-21, what the lines say of B1 and B4 against the release gate on
 2026-12-24, and of A2 on 2026-12-26. "Data-safety bugs" counts the rows of the
-[data-safety register](data-safety-register.md): 24 labelled issues and 33 rows
-found and fixed in pull requests, the most recent found on 2027-01-01 (#1430, in
-broker replication with the Kafka gateway); before it, two found on 2026-12-31
+[data-safety register](data-safety-register.md): 24 labelled issues and 34 rows
+found and fixed in pull requests, the two most recent found on 2027-01-01 (#1430, in
+broker replication with the Kafka gateway, and #1436, in the Kafka gateway); before them, two found on 2026-12-31
 (#1424, in the Kafka source, and #1426, in broker replication); before them, one
 found on 2026-12-30 (#1401, in the metadata Raft); before it, two
 found on 2026-12-29 (#1387, in the syslog
@@ -127,7 +127,7 @@ and #1142, in broker replication and promotion);
 before them, #1030 on 2026-12-08 (in the file
 source) and #937 and #957 on 2026-11-23. Every one is fixed, twenty in part, and the fixes of
 #1228, #1233, #1234, #1320, #1364, #1365 and #1383 are in v0.13.0 and in no v0.12.x release, those of
-#1424 and #1426 in v0.13.1, that of #1430 in v0.13.2: with
+#1424 and #1426 in v0.13.1, that of #1430 in v0.13.2, that of #1436 in v0.13.3: with
 #1426 a replica that filed a record wrongly under an earlier release keeps it so if its own committed
 mark was already above that record ([known limitations](limitations.md)); with
 #1424 an engine that is stopped while a partition waits can still begin at the end of its log
@@ -175,7 +175,7 @@ IDs (A1, B1 and so on) are those of #714.
 
 - **Why:** `preview` today because the commit rule is well covered but not yet shown over time, and shown on AWS S3 only in the compatibility run of v0.11.1 and in [38 short runs of v0.13.0](../benchmarks/cloud-evidence.md); `production` at 1.0 because it is the product.
 - **Tests and CI:** `crates/vtop-core/tests/prop_state_machine.rs`; `tests/integration_replay.rs` and `integration_state_recovery.rs`; `crates/vtop-cli/tests/ledger_power_loss.rs`; the `e2e smoke` job over the full Compose lab; the `engine crash sweep` workflow, which kills the engine with `SIGKILL` at every failpoint against real Kafka, MinIO and SQLite (the commit-boundary points on pull requests, every point nightly); the `mutation testing (commit path)` gate over `state_machine.rs` and `replay.rs`; nightly fuzzing of the decoders; the 72-hour engine soak (`soak.yml`, `docs/SOAK_VALIDATION.md`: Kafka to the engine on a SQLite ledger to MinIO, with scheduled faults), which passed all 21 of its criteria on v0.12.0-rc.3 from 2026-12-11 to 2026-12-14 (#726).
-- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2027-01-01, in the register's last row, in broker replication with the Kafka gateway; the engine's own most recent, PR #1389, was found on 2026-12-29); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
+- **Open criteria:** A1 (quiet period, counted from the register's most recent data-safety bug, found on 2027-01-01, in the register's last two rows, in the Kafka gateway and in broker replication; the engine's own most recent, PR #1389, was found on 2026-12-29); a PostgreSQL ledger that a release to v0.12.6 wrote while the host's clock was set back can still resume too high (`limitations.md`); deterministic object naming is narrowed, not met (the cases that still write a second object are in `limitations.md`).
 - **Data-safety bugs:** eight in the engine: #552, #622, #639 and #782 labelled, #891 and #924 found in pull requests, all fixed; #1134, a clock set back, and #1389, two contents of one file that both fail, found in pull requests, fixed in part. #1134 reaches all three sources, #1389 files and spools.
 - **Docs:** README and `limitations.md` say prototype, list the narrowed naming rule and point to the register. They claim no more than this row.
 
@@ -319,6 +319,7 @@ IDs (A1, B1 and so on) are those of #714.
 - **Why:** `experimental` today, `preview` at 1.0: its advertised APIs are `experimental` in the compatibility inventory, and a client following a failover is measured on one host class only, one GitHub-hosted runner with every process on it (#751).
 - **Tests and CI:** `crates/vtop-kafka` tests; the `kafka_request` fuzz target; live-chaos scenarios 16 to 21 and 24 with `kcat` (librdkafka) as the stock client; scenarios 27 (`kcat`) and 28 (the JVM client of Apache Kafka 4.4.0) kill the range leader under a producer served from candidate nodes, 30 and 31 do it on co-located `vtop-node node` processes, 32 pauses the leader past its lease (it acknowledges nothing and refuses by name), and 33 kills it under a stock consumer group; in 27, 28, 30 and 31 every acknowledged record read back once and in order, and in 33 every record was delivered at least once, from the group's committed offset. With release binaries and the chart's 15 s lease (`kafka-failover-release.yml`, four runs, one GitHub-hosted runner) producers resumed 12.5 s to 15.9 s after the kill and a consumer group read on 13.0 s to 14.4 s after it, from its committed offset; with debug binaries and a 6 s lease, 5.5 s to 6.6 s. The README's comparison against Apache Kafka.
 - **Open criteria:** the failover is measured on one host class (a second, dedicated hardware, is #737's); a group's membership is not carried across a failover (members rejoin and read again what they consumed after their last commit); 12.0x to 13.9x lower throughput than Apache Kafka at saturation on one laptop (#596; the repeat on dedicated hardware is #737), and 59.1x at 100 B on one AWS c6i.4xlarge with a gp3 data volume (v0.11.1, one producer on one partition, group commit off and on alike), where each durable append took about 24 ms against about 6 ms on the laptop; that run was stopped before most of its 1 KiB VTOP cells, so it is partial and not drawn (`docs/benchmarks/aws-v0.11.1.md`); transactions are out of scope (a transactional `InitProducerId` is refused by name); A3, A4. Group commit on the produce path is met: on by default for the data node since PR #1020.
+- **Data-safety bugs:** two: #1430, shared with broker replication, and #1436, both found and fixed in pull requests.
 - **Docs:** README, `when-to-use.md` ("a prototype, measured well below Apache Kafka's throughput") and the benchmark pages.
 
 ### Helm chart
