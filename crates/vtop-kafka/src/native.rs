@@ -157,6 +157,8 @@ pub struct NativeBridge {
 #[derive(Default)]
 struct ProducerGaps {
     at: HashMap<Uuid, u64>,
+    /// Review: what noted each gap last.
+    why: HashMap<Uuid, String>,
     order: std::collections::VecDeque<Uuid>,
 }
 
@@ -958,11 +960,39 @@ impl NativeBridge {
             Err(failure)
                 if a_client_retries(failure.code) && failure.first_missing >= flight.landed =>
             {
+                let said = format!(
+                    "noted {} by set {first_sequence}..{} with {:?}, landed on this line {}, \
+                     next in the log {}",
+                    failure.first_missing,
+                    first_sequence + total,
+                    failure.code,
+                    flight.landed,
+                    self.broker.next_sequence_of(producer_id, 0),
+                );
+                let lowest = gaps
+                    .at
+                    .get(&producer_id)
+                    .is_none_or(|held| failure.first_missing < *held);
+                if lowest {
+                    gaps.why.insert(producer_id, said);
+                }
                 gaps.note(producer_id, failure.first_missing)
             }
             Err(_) => {}
         }
         outcome.map_err(|failure| failure.code)
+    }
+
+    /// Review: what the bridge and the log hold of a producer.
+    pub fn review_state(&self, sequenced: Sequenced) -> String {
+        let id = derived_producer(self.broker.range().range_id, sequenced);
+        let gaps = self.gaps();
+        format!(
+            "gap {:?}, {:?}, next in the log {}",
+            gaps.at.get(&id),
+            gaps.why.get(&id),
+            self.broker.next_sequence_of(id, 0)
+        )
     }
 
     fn gaps(&self) -> std::sync::MutexGuard<'_, ProducerGaps> {

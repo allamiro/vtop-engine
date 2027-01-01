@@ -18,62 +18,25 @@ env:
   DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
 
 jobs:
-  single:
-    name: review ${{ matrix.test.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        test:
-          - { name: "A1 permanent failure", args: "-p vtop-kafka --lib", filter: review_a_retry_that_fails_for_good }
-          - { name: "A2 second failed set", args: "-p vtop-kafka --lib", filter: review_the_second_failed_set }
-          - { name: "B1 late copy", args: "-p vtop-kafka --lib", filter: review_a_late_copy }
-          - { name: "C below the window after a restart", args: "-p vtop-kafka --test shared_producer", filter: review_a_retry_below_the_window }
-          - { name: "C without the new check of the mark", args: "-p vtop-kafka --test shared_producer", filter: review_a_retry_below_the_window, mutate: window }
-          - { name: "D quorum miss in v1", args: "-p vtop-broker --test networked_replication", filter: review_one_producer_behind }
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          # shellcheck disable=SC2086
-          sudo apt-get install -y --no-install-recommends $DEPS
-      - uses: ./.github/actions/build-cache-restore
-        with:
-          name: cargo
-      - if: matrix.test.mutate == 'window'
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("crates/vtop-broker/src/lib.rs"); s = p.read_text()
-          old = "} if durability == WireDurability::Quorum\n"
-          assert s.count(old) == 1
-          p.write_text(s.replace(old, "} if false && durability == WireDurability::Quorum\n"))
-          PY
-      - env:
-          ARGS: ${{ matrix.test.args }}
-          FILTER: ${{ matrix.test.filter }}
-        # shellcheck disable=SC2086
-        run: cargo test $ARGS --locked -- --nocapture "$FILTER"
-
   storm:
-    name: storm from ${{ matrix.run.from }} at ${{ matrix.run.key }} ${{ matrix.run.mutate }}
+    name: ${{ matrix.run.style }} from ${{ matrix.run.from }} step ${{ matrix.run.step }} at ${{ matrix.run.key }} ${{ matrix.run.mutate }}
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
         run:
-          - { from: 0, count: 64, key: 5 }
-          - { from: 1000, count: 64, key: 5 }
-          - { from: 2000, count: 64, key: 5 }
-          - { from: 3000, count: 64, key: 5 }
-          - { from: 4000, count: 32, key: 1 }
-          - { from: 0, count: 16, key: 5, mutate: told }
+          # Seeds 1 + 8i: v1 with dropped connections. 3 + 8i: the same in v2.
+          - { from: 1, step: 8, count: 48, key: 5, style: eager }
+          - { from: 1, step: 8, count: 48, key: 1, style: eager }
+          - { from: 1, step: 8, count: 48, key: 5, style: eager, mutate: covered }
+          - { from: 3, step: 8, count: 48, key: 5, style: eager }
+          - { from: 0, step: 1, count: 96, key: 5, style: librdkafka }
+          - { from: 1000, step: 1, count: 96, key: 5, style: librdkafka }
+          - { from: 0, step: 1, count: 48, key: 1, style: librdkafka }
+          - { from: 0, step: 1, count: 96, key: 5, style: java }
+          - { from: 1000, step: 1, count: 96, key: 5, style: java }
+          - { from: 0, step: 1, count: 48, key: 1, style: java }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -87,15 +50,23 @@ jobs:
       - uses: ./.github/actions/build-cache-restore
         with:
           name: cargo
-      - if: matrix.run.mutate == 'told'
+      - if: matrix.run.mutate == 'covered'
         run: |
-          sed -i 's/^                answer.error = code;$/                let _ = code;/' crates/vtop-kafka/src/gateway/pipeline.rs
-          git diff --stat
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("crates/vtop-kafka/src/native.rs"); s = p.read_text()
+          old = "failure.first_missing >= flight.landed =>"
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, "failure.first_missing >= flight.landed.max(self.broker.next_sequence_of(producer_id, 0)) =>"))
+          PY
       - env:
           REVIEW_FROM: ${{ matrix.run.from }}
           REVIEW_SEEDS: ${{ matrix.run.count }}
           REVIEW_IN_FLIGHT: ${{ matrix.run.key }}
+          REVIEW_STEP: ${{ matrix.run.step }}
+          REVIEW_STYLE: ${{ matrix.run.style }}
         run: |
+          set -o pipefail
           cargo test -p vtop-kafka --test shared_producer --locked --no-run
           timeout 3600 cargo test -p vtop-kafka --test shared_producer --locked -- --nocapture review_storm 2>&1 \
-            | grep -av "WARN\|INFO\|native produce" | cut -c1-6000
+            | grep -av "WARN\|INFO\|native produce" | cut -c1-9000

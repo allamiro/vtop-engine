@@ -1454,9 +1454,12 @@ impl Dice {
 enum Style {
     /// After a failure, one request at a time until the failed ones are done.
     Java,
-    /// Failed ones again in order with others behind them, and a set that lands
+    /// After a failure nothing is sent until every answer is there ("drain
+    /// before retrying"), then all of it again in order. A set that lands
     /// stands for the ones before it that wait to be sent again.
     Librdkafka,
+    /// Like the one above without the drain. No client known does this.
+    Eager,
 }
 
 struct Strict {
@@ -1469,21 +1472,28 @@ struct Strict {
     fresh: VecDeque<i32>,
     again: std::collections::BTreeSet<i32>,
     under_way: VecDeque<(i32, i32)>,
+    draining: bool,
+    bridge: Arc<NativeBridge>,
     correlation: i32,
     out_of_order: Vec<String>,
     history: VecDeque<String>,
+    since: usize,
 }
 
 impl Strict {
     fn note(&mut self, line: String) {
-        self.history.push_back(line);
-        if self.history.len() > 80 {
+        // What led to the last progress, and what came right after it.
+        if self.since < 60 {
+            self.history.push_back(line);
+            self.since += 1;
+        }
+        if self.history.len() > 120 {
             self.history.pop_front();
         }
     }
 
     fn next_to_send(&self) -> Option<i32> {
-        if self.under_way.len() >= 5 {
+        if self.under_way.len() >= 5 || (self.draining && !self.under_way.is_empty()) {
             return None;
         }
         if let Some(again) = self.again.first().copied() {
@@ -1548,15 +1558,21 @@ impl Strict {
                 }
                 assert!(
                     progress.elapsed() < Duration::from_secs(40),
-                    "{:?} producer {} is told to retry for ever: again {:?}, under way {:?}, \
+                    "{:?} producer {} is told to retry for ever: {}; again {:?}, under way {:?}, \
                      history {:#?}",
                     self.style,
                     self.id,
+                    self.bridge.review_state(Sequenced {
+                        producer_id: self.id,
+                        producer_epoch: 0,
+                        first_sequence: 0,
+                    }),
                     self.again,
                     self.under_way,
                     self.history
                 );
                 while let Some(first) = self.next_to_send() {
+                    self.draining = false;
                     if !self.again.remove(&first) {
                         self.fresh.pop_front();
                     }
@@ -1604,7 +1620,8 @@ impl Strict {
                     match code {
                         0 | 46 => {
                             progress = Instant::now();
-                            if self.style == Style::Librdkafka {
+                            self.since = 0;
+                            if self.style != Style::Java {
                                 self.again.retain(|waiting| *waiting > first);
                             }
                         }
@@ -1614,11 +1631,16 @@ impl Strict {
                                  history {:#?}",
                                 self.id, self.again, self.under_way, self.history
                             );
-                            self.out_of_order.push(told);
+                            let lower = |other: &i32| *other < first;
+                            let head = !self.again.iter().any(lower)
+                                && !self.under_way.iter().any(|(_, other)| lower(other));
+                            self.out_of_order.push(format!("head {head}: {told}"));
                             self.again.insert(first);
+                            self.draining = self.style == Style::Librdkafka;
                         }
                         3 | 6 | 7 | 56 => {
                             self.again.insert(first);
+                            self.draining = self.style == Style::Librdkafka;
                             std::thread::sleep(Duration::from_millis(self.dice.roll(4)));
                         }
                         other => panic!("set {first}: code {other}; {:#?}", self.history),
@@ -1633,7 +1655,12 @@ fn storm(seed: u64, max_in_flight: usize) {
     const PRODUCERS: i64 = 3;
     const RECORDS: usize = 300;
     let mut dice = Dice::new(seed);
-    let style = [Style::Java, Style::Librdkafka][(seed % 2) as usize];
+    let style = match std::env::var("REVIEW_STYLE").as_deref() {
+        Ok("java") => Style::Java,
+        Ok("librdkafka") => Style::Librdkafka,
+        Ok("eager") => Style::Eager,
+        _ => [Style::Java, Style::Librdkafka][(seed % 2) as usize],
+    };
     let format = [Format::V1, Format::V2][(seed / 2 % 2) as usize];
     let drops = seed / 4 % 2 == 0;
     let fail = Arc::new(AtomicBool::new(false));
@@ -1690,9 +1717,12 @@ fn storm(seed: u64, max_in_flight: usize) {
                 sets,
                 again: Default::default(),
                 under_way: VecDeque::new(),
+                draining: false,
+                bridge: Arc::clone(&c.bridge),
                 correlation: 0,
                 out_of_order: Vec::new(),
                 history: VecDeque::new(),
+                since: 0,
             };
             std::thread::spawn(move || client.run(drops))
         })
@@ -1720,11 +1750,15 @@ fn storm(seed: u64, max_in_flight: usize) {
     let groups = c.broker.group_commit().unwrap().metrics();
     println!(
         "{what}: in flight {max_in_flight}, {} requests in {} groups, {} overlapped, {} told out \
-         of order",
+         of order, {} of them head of line",
         groups.requests_total(),
         groups.commits_total(),
         groups.overlapped_total(),
-        out_of_order.len()
+        out_of_order.len(),
+        out_of_order
+            .iter()
+            .filter(|told| told.starts_with("head true"))
+            .count()
     );
     if max_in_flight > 1 {
         assert!(out_of_order.is_empty(), "{what}: {}", out_of_order[0]);
@@ -1742,7 +1776,8 @@ fn review_storm() {
     let (from, count) = (number("REVIEW_FROM", 0), number("REVIEW_SEEDS", 8));
     let max_in_flight = number("REVIEW_IN_FLIGHT", 5) as usize;
     let mut bad = Vec::new();
-    for seed in from..from + count {
+    let step = number("REVIEW_STEP", 1);
+    for seed in (0..count).map(|i| from + i * step) {
         let ran = catch_unwind(AssertUnwindSafe(|| storm(seed, max_in_flight)));
         if let Err(problem) = ran {
             let said = problem
