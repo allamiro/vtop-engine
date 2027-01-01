@@ -7068,12 +7068,12 @@ impl FileSource {
 
         file.seek(std::io::SeekFrom::Start(start)).await?;
         // Bound the descriptor itself for the whole call. An outer Take over
-        // BufReader would still allow its default 8 KiB fill to read beyond a
+        // BufReader would still allow a fill of its buffer to read beyond a
         // small max_bytes budget.
         let read_limit = u64::try_from(max_bytes)
             .unwrap_or(u64::MAX)
             .saturating_add(1);
-        let buffer_capacity = max_bytes.saturating_add(1).clamp(1, 8 * 1024);
+        let buffer_capacity = line_buffer(fsize.saturating_sub(start), max_bytes);
         let mut reader = BufReader::with_capacity(buffer_capacity, file.take(read_limit));
 
         let mut records = Vec::new();
@@ -7582,8 +7582,78 @@ type ReadHook = Box<dyn FnOnce() + Send>;
 static READ_HOOKS: std::sync::Mutex<Option<HashMap<String, ReadHook>>> =
     std::sync::Mutex::new(None);
 
+/// The size of the buffer to read lines through, of a file with `above` bytes
+/// from where the read begins. Every fill of it is a task on the blocking pool
+/// with two thread switches, so for a large file it is 256 KiB.
+///
+/// It is no larger than what there is to read, because a pass can open very
+/// many small files, and holds at most one byte more than `max_bytes`. Eight
+/// files are read at once, and tokio has a second buffer of the same size for
+/// each, so all of them together are at most 4 MiB.
+pub(crate) fn line_buffer(above: u64, max_bytes: usize) -> usize {
+    usize::try_from(above)
+        .unwrap_or(usize::MAX)
+        .clamp(8 << 10, 256 << 10)
+        .min(max_bytes.saturating_add(1))
+}
+
+/// Lines of every kind, for reads that end and begin anywhere in the buffer.
+/// Two are longer than it, one of them of NUL bytes, as a hole in the file
+/// reads, and NUL bytes are in shorter ones too.
 #[cfg(test)]
-fn run_read_hook(path: &str) {
+pub(crate) fn lines_across_the_buffer() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for i in 0..6000_usize {
+        let len = match i {
+            1000 | 1001 => (256 << 10) + i,
+            _ if i % 11 == 0 => 0,
+            _ => i * 7919 % 283,
+        };
+        let nul = i == 1001 || i % 13 == 0;
+        bytes.extend((0..len).map(|at| if nul { 0 } else { b' ' + ((at + i) % 90) as u8 }));
+        bytes.extend_from_slice(if i % 5 == 0 { b"\r\n" } else { b"\n" });
+    }
+    bytes.extend_from_slice(b"no newline yet");
+    bytes
+}
+
+/// What a file of 40,000 lines of 16 bytes, [`change_at_the_first_line`], holds
+/// after it was written to.
+#[cfg(test)]
+pub(crate) fn changes_during_a_read() -> [(&'static str, Vec<u8>); 4] {
+    let new = b"the new content\n".repeat(40_000);
+    [
+        ("written over", new.clone()),
+        ("longer", [&new[..], &new[..160], b"half a li"].concat()),
+        ("shorter, in a line", new[..400_005].to_vec()),
+        ("shorter than the buffer", new[..1600].to_vec()),
+    ]
+}
+
+/// Write the lines to `path`, and let the next read of it find `now` there from
+/// its second line on. Returns them, and what that read is to give: of a buffer
+/// of 256 KiB the lines it held, and the whole lines of `now` after them.
+#[cfg(test)]
+pub(crate) fn change_at_the_first_line(path: &Path, now: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let old = b"the old content\n".repeat(40_000);
+    std::fs::write(path, &old).unwrap();
+    let (at, to) = (path.to_owned(), now.to_vec());
+    READ_HOOKS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(
+            path.to_string_lossy().into_owned(),
+            Box::new(move || std::fs::write(at, to).unwrap()),
+        );
+    const HELD: usize = 256 << 10;
+    let after = now.get(HELD..).unwrap_or_default();
+    let whole = after.len() / 16 * 16;
+    (old.clone(), [&old[..HELD], &after[..whole]].concat())
+}
+
+#[cfg(test)]
+pub(crate) fn run_read_hook(path: &str) {
     let hook = READ_HOOKS
         .lock()
         .unwrap()
@@ -19051,6 +19121,99 @@ mod tests {
             .err()
             .unwrap();
         assert!(over.to_string().contains("exceeds max_bytes=5"), "{over}");
+    }
+
+    /// Large where there is much to read, and never more than one byte past the
+    /// budget.
+    #[test]
+    fn the_buffer_for_lines_is_as_large_as_what_there_is_to_read() {
+        const MIB: usize = 1 << 20;
+        assert_eq!(line_buffer(1 << 30, 16 * MIB), 256 << 10);
+        assert_eq!(line_buffer(u64::MAX, usize::MAX), 256 << 10);
+        assert_eq!(line_buffer(100_000, 16 * MIB), 100_000);
+        assert_eq!(line_buffer(0, 16 * MIB), 8 << 10);
+        assert_eq!(line_buffer(1 << 30, 100), 101);
+        assert_eq!(line_buffer(0, 0), 1);
+    }
+
+    /// A file that is written to after its first line was read: what the buffer
+    /// held by then is as it was, and the rest is as the file is now. So this
+    /// tells as well that a fill is 256 KiB, and what becomes of a file that
+    /// changes below it.
+    #[tokio::test]
+    async fn a_file_that_changes_during_a_read_gives_whole_lines_of_what_was_there() {
+        for (change, now) in changes_during_a_read() {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            let (old, expected) = change_at_the_first_line(file.path(), &now);
+            let path = file.path().to_string_lossy().into_owned();
+            let open = tokio::fs::File::open(&path).await.unwrap();
+            let size = old.len() as u64;
+            let read = FileSource::read_opened(
+                open,
+                &path,
+                0,
+                usize::MAX,
+                16 << 20,
+                false,
+                size,
+                None,
+                None,
+            );
+            let read = read.await.unwrap();
+            let lines: Vec<u8> = read.records.join(&b'\n');
+            assert!(lines == expected[..expected.len() - 1], "{change}");
+            assert_eq!(read.end, expected.len() as u64, "{change}");
+            assert!(read.at_end, "{change}");
+        }
+    }
+
+    /// Whatever the budgets of the reads are, and wherever they fall in the
+    /// buffer, the reads together give every line once, and the digest of the
+    /// bytes read.
+    #[tokio::test]
+    async fn reads_of_any_size_give_every_line_and_the_digest_of_its_bytes() {
+        let bytes = lines_across_the_buffer();
+        let complete = bytes.iter().rposition(|&b| b == b'\n').unwrap() + 1;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        for max_bytes in [300 << 10, (256 << 10) + 1002, 777_777, 16 << 20] {
+            let (mut start, mut read) = (0, Vec::new());
+            let mut prefix = Some(PrefixState::Hashed(PrefixChain::new()));
+            while start < complete as u64 {
+                let open = tokio::fs::File::open(file.path()).await.unwrap();
+                let size = bytes.len() as u64;
+                let slice = FileSource::read_opened(
+                    open,
+                    "/any-size",
+                    start,
+                    4000,
+                    max_bytes,
+                    false,
+                    size,
+                    None,
+                    None,
+                );
+                let slice = slice.await.unwrap();
+                let of_read = slice.end - start;
+                assert!(
+                    of_read > 0 && of_read <= max_bytes as u64,
+                    "{of_read} bytes"
+                );
+                for record in &slice.records {
+                    read.extend_from_slice(record);
+                    read.push(b'\n');
+                }
+                prefix = PrefixState::over(prefix, &slice);
+                start = slice.end;
+            }
+            assert!(read == bytes[..complete], "the lines, by {max_bytes}");
+            let Some(PrefixState::Hashed(chain)) = prefix else {
+                panic!("no digest");
+            };
+            let mut whole = PrefixChain::new();
+            whole.update(&bytes[..complete]);
+            assert_eq!(chain.digest(), whole.digest(), "the digest, by {max_bytes}");
+        }
     }
 
     /// A recorded end the file does not reach is not reached; one at a line
