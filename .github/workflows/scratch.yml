@@ -1,0 +1,57 @@
+name: scratch
+on:
+  push:
+    branches: [try/596-fixes-live]
+permissions:
+  contents: read
+jobs:
+  live:
+    name: live chaos, released defaults (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ["17", "18", "23", "25", "27", "28", "39"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+      - name: Install a stock Kafka client
+        run: scripts/live-chaos/install-kafka-client.sh
+      - name: Build harness binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+      - name: Run the scenario
+        env:
+          CHAOS_PROFILE: debug
+          CHAOS_SCENARIOS: ${{ matrix.scenario }}
+          CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: |
+          set -euo pipefail
+          export CHAOS_WORKDIR="$RUNNER_TEMP/chaos"
+          scripts/live-chaos/run-all.sh
+          echo "== results"
+          grep -rh "^PIPELINED_STALL\|^KAFKA_FAILOVER\|^LEADER_RESTART" "$CHAOS_WORKDIR" || true
+          echo "== answers changed from out of order to retry"
+          grep -rh "kafka produce told to retry" "$CHAOS_WORKDIR" | tail -5 || true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs-${{ matrix.scenario }}
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: ignore
+          retention-days: 7
