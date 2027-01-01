@@ -42,6 +42,7 @@
 //! instant a rival could legally acquire. Administrative grants have no
 //! deadline and are exempt: an operator's pin outlives any partition.
 
+use crate::confirmed::{listed, Behind, ConfirmedPositions, BEHIND_REMEDY, BELOW_PUBLISHED_REMEDY};
 use crate::promotion::{
     EmptyReplicas, HeldBy, SetHistory, EMPTY_PAIR_REMEDY, EMPTY_REPLICA_REMEDY,
 };
@@ -351,6 +352,9 @@ pub struct KnownReplicas {
     answers: std::collections::BTreeMap<Uuid, PeekedReplica>,
     /// Whether an answer from a replica that holds nothing is no news.
     empty_is_no_news: bool,
+    /// The replicas that hold less than they once confirmed, and how much that
+    /// was. An answer below it is no news.
+    behind: std::collections::BTreeMap<Uuid, u64>,
 }
 
 impl KnownReplicas {
@@ -369,8 +373,13 @@ impl KnownReplicas {
     /// accounted for.
     pub fn is_news(&self, peek: &ReplicaPeek) -> bool {
         peek.answer.is_some_and(|answer| {
+            let is_behind = self
+                .behind
+                .get(&peek.node_uuid)
+                .is_some_and(|confirmed| answer.next_offset.is_some_and(|end| end < *confirmed));
             answer.provable
                 && !(self.empty_is_no_news && answer.next_offset == Some(0))
+                && !is_behind
                 && self.answers.get(&peek.node_uuid) != Some(&answer)
         })
     }
@@ -389,6 +398,16 @@ impl KnownReplicas {
             empty_is_no_news: true,
             ..self.clone()
         }
+    }
+
+    /// The same for the replicas that were `behind` when they were last asked
+    /// (#727): whether one of them counts depends on the others too.
+    fn past_answers_behind(mut self, behind: &[Behind]) -> Self {
+        self.behind = behind
+            .iter()
+            .map(|replica| (replica.node, replica.confirmed))
+            .collect();
+        self
     }
 }
 
@@ -2357,6 +2376,13 @@ struct Promoter {
     /// The replicas that last answered with an empty log and were left out for
     /// it: see [`EmptyReplicas`].
     without_records: Vec<Uuid>,
+    /// What the transition chain says each replica once held, read with the
+    /// floor.
+    confirmed: Option<ConfirmedPositions>,
+    /// The replicas that last answered with less than that.
+    behind: Vec<Behind>,
+    /// Whether their answers were left out of the count for it.
+    behind_left_out: bool,
     /// Where the range's live promotion attestation is read (#636); `None`
     /// reads as no attestation, so no Unknown answer is ever counted.
     attestations: Option<Arc<dyn AttestationSource>>,
@@ -2494,6 +2520,9 @@ impl Promoter {
                 {
                     return Prospect::Promising;
                 }
+                if self.ends_below_published(&answers).is_some() {
+                    return Prospect::Refusal(vtop_meta::PromotionRefusal::BelowPublished);
+                }
                 Prospect::Refusal(vtop_meta::PromotionRefusal::LineageUnproven)
             }
             // Among them the verdicts that name a better holder: the
@@ -2524,13 +2553,14 @@ impl Promoter {
                     EmptyReplicas::Counted => known.clone(),
                     _ => known.past_empty_answers(),
                 });
+                let known = known.map(|known| known.past_answers_behind(&self.behind));
                 self.within_round(probe.peek(Some(budget), known.as_ref()))
                     .await
                     .unwrap_or_default()
             }
             None => Vec::new(),
         };
-        let answers: Vec<HeldBy> = replicas
+        let mut answers: Vec<HeldBy> = replicas
             .iter()
             .filter_map(|peek| {
                 let answer = peek.answer?;
@@ -2541,7 +2571,28 @@ impl Promoter {
                 })
             })
             .collect();
+        // As the last fence found them, as long as they hold no more. Nothing is
+        // derived here: only a fence says what a replica holds.
+        let still_behind: Vec<Behind> = self
+            .behind
+            .iter()
+            .filter(|replica| {
+                let now = answers.iter().find(|answer| answer.node == replica.node);
+                now.is_some_and(|answer| answer.offset < replica.confirmed)
+            })
+            .copied()
+            .collect();
+        let replication_factor = self
+            .probe
+            .as_ref()
+            .map_or(1, |probe| probe.replication_factor());
+        let behind_left_out =
+            crate::confirmed::left_out(&still_behind, replication_factor, self.node_uuid, &answers);
+        for answer in &mut answers {
+            answer.is_provable &= !behind_left_out.contains(&answer.node);
+        }
         let mut left_out = rule.left_out(self.node_uuid, &answers);
+        left_out.extend(behind_left_out);
         if !own_may_count {
             left_out.extend(
                 answers
@@ -2621,7 +2672,8 @@ impl Promoter {
         let chain = self
             .floor
             .as_ref()
-            .and_then(|source| source.grants(fencing_epoch));
+            .and_then(|source| source.grants(fencing_epoch))
+            .map(|chain| chain.without_the_word_of(&self.behind));
         rivals(
             self.node_uuid,
             fencing_epoch,
@@ -2674,8 +2726,78 @@ impl Promoter {
         }
     }
 
-    /// The replicas' answers with the empty ones left out as `rule` says, and
-    /// what follows from them for the next campaign.
+    /// Where this node's log ends and the boundary metadata published last, if
+    /// that is above it: whoever else answers, and whoever names it, this node
+    /// cannot lead then. Not for an empty log or one without a history, each of
+    /// which has a refusal of its own.
+    fn ends_below_published(
+        &self,
+        answers: &[crate::promotion::ReplicaProbe],
+    ) -> Option<(u64, u64)> {
+        let published = self.published_floor?;
+        let own = answers
+            .iter()
+            .find(|answer| answer.node_id == self.node_uuid && answer.lineage.is_provable())?
+            .local_committed_offset?;
+        (1..published).contains(&own).then_some((own, published))
+    }
+
+    /// Leave out the replicas that hold less than they once confirmed (#727),
+    /// and say so: whatever this election comes to, a disk was lost, or put
+    /// back from an older copy.
+    fn judge_who_is_behind(
+        &mut self,
+        probe: &Arc<dyn QuorumProbe>,
+        answers: &mut [crate::promotion::ReplicaProbe],
+    ) {
+        self.behind = Vec::new();
+        self.behind_left_out = false;
+        let Some((confirmed, epoch)) = self
+            .confirmed
+            .as_ref()
+            .and_then(|confirmed| Some((confirmed, confirmed.as_of()?)))
+        else {
+            return;
+        };
+        let own_history = probe
+            .histories(epoch)
+            .into_iter()
+            .find(|history| history.node_id == self.node_uuid)
+            .map(|history| history.epoch_starts)
+            .unwrap_or_default();
+        self.behind = confirmed.behind(&own_history, &crate::promotion::held_by(answers));
+        let left_out = crate::promotion::set_aside_behind(
+            answers,
+            probe.replication_factor(),
+            self.node_uuid,
+            &self.behind,
+        );
+        self.behind_left_out = !left_out.is_empty();
+        for replica in &self.behind {
+            if warn_due(&format!(
+                "replica-behind-{}-{}",
+                self.range_uuid, replica.node
+            )) {
+                tracing::warn!(
+                    range = %self.range_uuid,
+                    replica = %replica.node,
+                    holds = replica.holds,
+                    confirmed = replica.confirmed,
+                    confirmed_at_epoch = replica.epoch,
+                    counted = !self.behind_left_out,
+                    "a replica holds less than it confirmed when it answered an earlier \
+                     promotion: its disk was replaced and it is still being filled, or the disk \
+                     was put back from an older copy, or a repair of it stopped short. It may have \
+                     lost newer records too, so it counts in no election before it holds as much \
+                     again, unless every replica answers and none has more than the candidate \
+                     (#727). {BEHIND_REMEDY}"
+                );
+            }
+        }
+    }
+
+    /// The replicas' answers with those left out that do not count, the empty
+    /// ones as `rule` says, and what follows from them for the next campaign.
     fn weigh(
         &mut self,
         probe: &Arc<dyn QuorumProbe>,
@@ -2684,6 +2806,7 @@ impl Promoter {
     ) -> Vec<crate::promotion::ReplicaProbe> {
         self.records_known = self.has_records();
         let mut answers = answers.to_vec();
+        self.judge_who_is_behind(probe, &mut answers);
         self.without_records =
             crate::promotion::set_aside_empty(&mut answers, self.node_uuid, &rule);
         self.epoch_to_reach = crate::promotion::epoch_a_majority_would_accept(
@@ -2864,6 +2987,11 @@ impl Promoter {
         self.epoch_to_reach = None;
         self.counted = None;
         self.without_records = Vec::new();
+        self.behind = Vec::new();
+        self.behind_left_out = false;
+        if self.floor.is_some() {
+            self.confirmed = None;
+        }
         // A report sent for THIS epoch whose answer never came may have been
         // recorded. Probing afresh and reporting again would be refused once
         // it was - the outcome is already established - and the lease would
@@ -2981,6 +3109,7 @@ impl Promoter {
                         Ok(floor) => {
                             self.published_floor = floor;
                             self.set_history = source.set_history(fencing_epoch);
+                            self.confirmed = source.confirmed(fencing_epoch);
                             probes = self.weigh(&probe, &answers, self.empty_replicas());
                         }
                         Err(error) => {
@@ -3205,7 +3334,40 @@ impl Promoter {
                         // can prove no answer, or holds nothing beside a
                         // replica holding records, stands aside; any other
                         // keeps the lease and retries.
-                        if self.without_records.is_empty() {
+                        let below_published = self.ends_below_published(&probes);
+                        if let Some((candidate_offset, published_floor)) = below_published {
+                            tracing::warn!(
+                                range = %self.range_uuid,
+                                fencing_epoch,
+                                reason = vtop_meta::PromotionRefusal::BelowPublished.as_str(),
+                                candidate_offset,
+                                published_floor,
+                                behind = %listed(&self.behind),
+                                without_records = ?self.without_records,
+                                answered,
+                                required,
+                                unproven,
+                                "refusing promotion: this node lacks acknowledged records, and too \
+                                 few others could confirm a boundary (#449). \
+                                 {BELOW_PUBLISHED_REMEDY}"
+                            );
+                        } else if self.behind_left_out {
+                            tracing::warn!(
+                                range = %self.range_uuid,
+                                fencing_epoch,
+                                reason = vtop_meta::PromotionRefusal::LineageUnproven.as_str(),
+                                behind = %listed(&self.behind),
+                                without_records = ?self.without_records,
+                                answered,
+                                required,
+                                unproven,
+                                candidate_unproven,
+                                "refusing promotion: the replicas in behind hold less than they \
+                                 once confirmed. They may have lost acknowledged records that \
+                                 this node does not have either, so they are not counted, and \
+                                 too few others answered (#727). {BEHIND_REMEDY}"
+                            );
+                        } else if self.without_records.is_empty() {
                             tracing::warn!(
                                 range = %self.range_uuid,
                                 fencing_epoch,
@@ -3243,11 +3405,16 @@ impl Promoter {
                             );
                         }
                         self.evidence = Some(vtop_meta::PromotionOutcome::Refused {
-                            reason: vtop_meta::PromotionRefusal::LineageUnproven,
+                            reason: if below_published.is_some() {
+                                vtop_meta::PromotionRefusal::BelowPublished
+                            } else {
+                                vtop_meta::PromotionRefusal::LineageUnproven
+                            },
                         });
                         // The operator named another replica's log: let that
-                        // one win the range rather than retry against it.
-                        if candidate_unproven || attested_elsewhere {
+                        // one win the range rather than retry against it. And
+                        // one below the published boundary wins nothing by it.
+                        if candidate_unproven || attested_elsewhere || below_published.is_some() {
                             self.stand_aside = true;
                         } else {
                             self.quorum_miss = true;
@@ -3286,6 +3453,7 @@ impl Promoter {
                             fencing_epoch,
                             reason = vtop_meta::PromotionRefusal::QuorumUnavailable.as_str(),
                             without_records = ?self.without_records,
+                            behind = %listed(&self.behind),
                             answered,
                             required,
                             unproven,
@@ -3669,6 +3837,8 @@ struct FloorScan {
     set: Option<SetHistory>,
     /// Who was granted the epochs in them (#727).
     grants: GrantHistory,
+    /// What each replica held when it answered one of them (#727).
+    confirmed: ConfirmedPositions,
     complete: bool,
     /// The round its last page was read in; a completed scan is reused in
     /// that round and the next, no later.
@@ -3693,6 +3863,13 @@ trait FloorSource: Send + Sync {
     /// last successful `read` for it scanned (#727); `None` when no such read
     /// completed, or this source does not say.
     fn grants(&self, _fencing_epoch: u64) -> Option<GrantHistory> {
+        None
+    }
+
+    /// What each replica once held, from the same chain (#727); `None` when no
+    /// such read completed, when the chain does not end with the grant of
+    /// `fencing_epoch`, or when this source does not say.
+    fn confirmed(&self, _fencing_epoch: u64) -> Option<ConfirmedPositions> {
         None
     }
 
@@ -3733,6 +3910,7 @@ struct EstablishedPromotion {
 /// have missed one.
 struct AdminFloorSource {
     admin: Arc<dyn LeaseMetadata>,
+    node_uuid: Uuid,
     topic_uuid: Uuid,
     range_uuid: Uuid,
     round: RoundClock,
@@ -3772,6 +3950,7 @@ impl FloorSource for AdminFloorSource {
                 newest: None,
                 set: set.map(SetHistory::new),
                 grants: GrantHistory::new(answered),
+                confirmed: ConfirmedPositions::new(self.node_uuid, set),
                 complete: false,
                 completed_in_round: None,
             },
@@ -3813,6 +3992,7 @@ impl FloorSource for AdminFloorSource {
                 scan.floor = None;
                 scan.newest = None;
                 scan.set = set.map(SetHistory::new);
+                scan.confirmed = ConfirmedPositions::new(self.node_uuid, set);
                 scan.complete = true;
                 scan.completed_in_round = Some(self.round.number());
                 break;
@@ -3830,6 +4010,7 @@ impl FloorSource for AdminFloorSource {
                     ));
                 }
                 scan.grants.note(view);
+                scan.confirmed.note(view);
                 if let vtop_meta::TransitionOutcome::Reported {
                     outcome:
                         vtop_meta::PromotionOutcome::Established {
@@ -3885,6 +4066,16 @@ impl FloorSource for AdminFloorSource {
             .as_ref()
             .filter(|scan| scan.complete && scan.for_epoch == fencing_epoch)
             .map(|scan| scan.grants.clone())
+    }
+
+    fn confirmed(&self, fencing_epoch: u64) -> Option<ConfirmedPositions> {
+        self.scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|scan| scan.complete && scan.for_epoch == fencing_epoch)
+            .map(|scan| scan.confirmed.clone())
+            .filter(|confirmed| confirmed.as_of() == Some(fencing_epoch))
     }
 
     fn newest_established(&self, fencing_epoch: u64) -> Option<EstablishedPromotion> {
@@ -4546,6 +4737,7 @@ impl LeaseAgent {
                 published_floor: None,
                 floor: Some(Arc::new(AdminFloorSource {
                     admin: Arc::clone(&admin),
+                    node_uuid,
                     topic_uuid,
                     range_uuid,
                     round: round_clock.clone(),
@@ -4558,6 +4750,9 @@ impl LeaseAgent {
                 set_history: None,
                 records_known: false,
                 without_records: Vec::new(),
+                confirmed: None,
+                behind: Vec::new(),
+                behind_left_out: false,
                 attestations: Some(Arc::new(AdminAttestationSource {
                     admin: Arc::clone(&admin),
                     topic_uuid,
@@ -5583,6 +5778,8 @@ impl LeaseAgent {
                     self.promoter.refused_epoch = None;
                     self.promoter.refused_on_verdict = None;
                     self.promoter.cut_short = None;
+                    self.promoter.behind = Vec::new();
+                    self.promoter.behind_left_out = false;
                 }
             }
             _ => self.rival_term = Some((fencing_epoch, now)),
@@ -5605,6 +5802,7 @@ impl LeaseAgent {
         if let Some(reason) = reason {
             self.promoter.refusals.record(reason);
         }
+        let is_below_published = reason == Some(vtop_meta::PromotionRefusal::BelowPublished);
         // What was seen this round, by asking or by looking.
         let promising = self.campaign_backoff.promising_since.is_some();
         let next_campaign_in_seconds = left.as_secs();
@@ -5637,7 +5835,33 @@ impl LeaseAgent {
                  cost an epoch each time (#727). It campaigns in next_campaign_in_seconds at the \
                  latest. Check the replicas for one that keeps restarting"
             );
+        } else if self.promoter.behind_left_out {
+            let remedy = if is_below_published {
+                BELOW_PUBLISHED_REMEDY
+            } else {
+                BEHIND_REMEDY
+            };
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                reason = reason.map_or("not_known", |reason| reason.as_str()),
+                behind = %listed(&self.promoter.behind),
+                without_records = ?self.promoter.without_records,
+                consecutive_refusals = self.campaign_backoff.refused,
+                next_campaign_in_seconds,
+                "the range has no leader and this replica is not campaigning for it: the \
+                 replicas in behind hold less than they once confirmed, and without them too few \
+                 replicas answer or vote for this one (#727). This replica looks again on every \
+                 poll, campaigns as soon as that changes, and in next_campaign_in_seconds even \
+                 if it does not. {remedy}"
+            );
         } else if !self.promoter.without_records.is_empty() {
+            let remedy = if is_below_published {
+                BELOW_PUBLISHED_REMEDY
+            } else {
+                self.promoter.empty_replica_remedy()
+            };
             tracing::warn!(
                 range = %self.range_uuid,
                 node = %self.node_uuid,
@@ -5650,8 +5874,7 @@ impl LeaseAgent {
                  has acknowledged records, the replicas in without_records hold none, and \
                  without them too few replicas answer or vote for this one (#727). This \
                  replica looks again on every poll, campaigns as soon as that changes, and in \
-                 next_campaign_in_seconds even if it does not. {}",
-                self.promoter.empty_replica_remedy()
+                 next_campaign_in_seconds even if it does not. {remedy}"
             );
         } else {
             tracing::warn!(
@@ -7188,6 +7411,9 @@ mod tests {
             set_history: None,
             records_known: false,
             without_records: Vec::new(),
+            confirmed: None,
+            behind: Vec::new(),
+            behind_left_out: false,
             attestations: None,
             refusals: Arc::new(PromotionRefusals::default()),
             own_history_unproven: false,
@@ -8805,6 +9031,7 @@ mod tests {
         let round = RoundClock::default();
         let source = AdminFloorSource {
             admin: Arc::new(admin),
+            node_uuid: Uuid::from_u128(1),
             topic_uuid: Uuid::from_u128(20),
             range_uuid: Uuid::from_u128(21),
             round: round.clone(),
@@ -9091,6 +9318,7 @@ mod tests {
             let admin = Arc::new(MetadataOf::led_once(level, EPOCHS));
             let source = AdminFloorSource {
                 admin: Arc::clone(&admin) as Arc<dyn LeaseMetadata>,
+                node_uuid: MetadataOf::NODE,
                 topic_uuid: MetadataOf::TOPIC,
                 range_uuid: MetadataOf::RANGE,
                 round: RoundClock::default(),
@@ -13091,6 +13319,7 @@ mod tests {
         );
     }
 
+    mod behind;
     mod leader_waits;
     mod round_epoch;
 
@@ -13150,6 +13379,7 @@ mod tests {
         fn chain_of(metadata: &Arc<MetadataOf>, round: &RoundClock) -> Arc<AdminFloorSource> {
             Arc::new(AdminFloorSource {
                 admin: Arc::clone(metadata) as Arc<dyn LeaseMetadata>,
+                node_uuid: A,
                 topic_uuid: MetadataOf::TOPIC,
                 range_uuid: MetadataOf::RANGE,
                 round: round.clone(),

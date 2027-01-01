@@ -40,7 +40,7 @@ use vtop_broker::replication::network::{CatchUpRead, LeaderLineage};
 use vtop_broker::replication::{HighestEpoch, ReplicaQuorumResult, ReplicaSet};
 use vtop_broker::LocalBroker;
 use vtop_log::{SegmentConfigV2, SegmentDescriptorV2};
-use vtop_meta::{PromotionOutcome, PromotionRefusal};
+use vtop_meta::PromotionRefusal;
 use vtop_protocol::{Durability, FetchRequest, Message, ProduceRequest, Role, WireFrame};
 
 const A: usize = 0;
@@ -138,7 +138,7 @@ struct World {
     cut: Arc<AtomicBool>,
     epoch: u64,
     /// The transition chain, one grant per epoch from 1 on.
-    chain: Vec<vtop_meta::AdminTransitionView>,
+    chain: Vec<AdminTransitionView>,
     published: u64,
     /// Whether a candidate can find a grant from before it died.
     finds_its_grant: bool,
@@ -265,10 +265,10 @@ impl World {
             self.metas[node] = MetaFencingEpoch::new_inactive(0);
             let opened = self.follow(node);
             // It judges a grant of its own before it goes on under it.
-            let own_grant = |grant: &&vtop_meta::AdminTransitionView| {
+            let own_grant = |grant: &&AdminTransitionView| {
                 self.finds_its_grant
                     && grant.holder_to == node_id(node)
-                    && matches!(grant.outcome, vtop_meta::TransitionOutcome::Pending)
+                    && matches!(grant.outcome, TransitionOutcome::Pending)
             };
             let newest = self.chain.last().filter(|grant| !own_grant(grant));
             if let (Ok(follower), Some(grant)) = (&opened, newest) {
@@ -349,17 +349,7 @@ impl World {
     fn next_epoch(&mut self, candidate: usize) -> u64 {
         self.epoch += 1;
         let epoch = self.epoch;
-        self.chain.push(vtop_meta::AdminTransitionView {
-            epoch_from: epoch - 1,
-            epoch_to: epoch,
-            holder_from: None,
-            holder_to: node_id(candidate),
-            grant: vtop_meta::GrantKind::Election,
-            granted_at_ms: 0,
-            granted_apply_index: epoch,
-            outcome: vtop_meta::TransitionOutcome::Pending,
-            mac: None,
-        });
+        self.chain.push(granted(epoch, candidate));
         epoch
     }
 
@@ -387,7 +377,7 @@ impl World {
     /// and nobody can have followed it.
     fn own_grant(&self, candidate: usize, used: u64) -> Option<u64> {
         let grant = self.chain.last().filter(|_| self.finds_its_grant)?;
-        let is_open = matches!(grant.outcome, vtop_meta::TransitionOutcome::Pending);
+        let is_open = matches!(grant.outcome, TransitionOutcome::Pending);
         (is_open && grant.holder_to == node_id(candidate) && grant.epoch_to > used)
             .then_some(grant.epoch_to)
     }
@@ -521,6 +511,14 @@ impl World {
         if !self.still_follows(candidate, &own) {
             return false;
         }
+        // No copy that is put back here holds less than at its last promotion.
+        let behind = judge_who_is_behind(candidate, &lineage, &self.chain, &mut probes);
+        if !behind.is_empty() {
+            self.violations.push(Violation::Liveness(format!(
+                "behind on an intact disk: {}",
+                listed(&behind)
+            )));
+        }
         let promotion = establish(
             &probes,
             REPLICATION_FACTOR,
@@ -533,12 +531,13 @@ impl World {
                 committed_offset, ..
             } => committed_offset,
             refused => {
-                self.report(PromotionOutcome::Refused {
+                let refusal = PromotionOutcome::Refused {
                     reason: match refused {
                         Promotion::LineageUnproven { .. } => PromotionRefusal::LineageUnproven,
                         _ => PromotionRefusal::CandidateBehindVoters,
                     },
-                });
+                };
+                report_to(&mut self.chain, refusal);
                 return false;
             }
         };
@@ -551,14 +550,7 @@ impl World {
         };
         let rivals = rivals(node_id(candidate), epoch, three, Some(&chain), &histories);
         self.published = self.published.max(committed_offset);
-        self.report(PromotionOutcome::Established {
-            boundary_offset: Some(committed_offset),
-            sealed_prefix_end: None,
-            quorum: Vec::new(),
-            votes: 2,
-            required: 2,
-            attestation: None,
-        });
+        report_to(&mut self.chain, established(committed_offset, &probes));
 
         let _ = own.quiesce();
         self.step();
@@ -593,15 +585,6 @@ impl World {
         }
         self.read();
         self.leads() == Some(candidate)
-    }
-
-    fn report(&mut self, outcome: PromotionOutcome) {
-        let grant = self.chain.last_mut().expect("this epoch's grant");
-        grant.outcome = vtop_meta::TransitionOutcome::Reported {
-            outcome,
-            reported_at_ms: 0,
-            reported_apply_index: grant.epoch_to,
-        };
     }
 
     fn lead(&self, node: usize, epoch: u64) -> Option<Leader> {
