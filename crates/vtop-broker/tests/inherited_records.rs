@@ -42,7 +42,7 @@ use vtop_broker::{LocalBroker, MetaFencingEpoch, ProducerEpochJournal};
 use vtop_log::env::Env;
 use vtop_log::{
     KeyRange, RangeLineage, SegmentConfig, SegmentConfigV2, SegmentDescriptor, SegmentDescriptorV2,
-    SegmentSet,
+    SegmentSet, PRODUCER_SEQUENCE_WINDOW,
 };
 use vtop_protocol::{
     CommittedHwmUpdate, Durability, ErrorCode, FetchRequest, Message, ProduceRecord,
@@ -89,6 +89,18 @@ fn produce(
     sequence: u64,
     value: &str,
 ) -> Result<u64, Refusal> {
+    produce_many(broker, epoch, producer, sequence, value, 1)
+}
+
+/// `count` records with the same value, in one request.
+fn produce_many(
+    broker: &LocalBroker,
+    epoch: u64,
+    producer: Uuid,
+    sequence: u64,
+    value: &str,
+    count: usize,
+) -> Result<u64, Refusal> {
     let frame = WireFrame {
         request_id: sequence + 1,
         stream_id: 1,
@@ -99,11 +111,14 @@ fn produce(
             producer_epoch: 1,
             first_sequence: sequence,
             durability: Durability::Quorum,
-            records: vec![ProduceRecord {
-                timestamp_millis: 1_000,
-                key: b"k".to_vec(),
-                value: value.as_bytes().to_vec(),
-            }],
+            records: vec![
+                ProduceRecord {
+                    timestamp_millis: 1_000,
+                    key: b"k".to_vec(),
+                    value: value.as_bytes().to_vec(),
+                };
+                count
+            ],
         }),
     };
     match broker.handle(Role::Producer, frame).message {
@@ -948,6 +963,87 @@ fn a_lease_lost_during_the_round_answers_fenced() {
     *leader.plane.after_round.lock().unwrap() = Some(Box::new(move || lease.clear_lease(3)));
     let (code, message) = leader.produce(1, "r").unwrap_err();
     assert_eq!(code, ErrorCode::Fenced, "{message}");
+}
+
+/// A resend that is older than the log's retry window starts a round for the
+/// whole log (#596), and that round is under the rule as well. A was killed
+/// with the producer's records on its disk alone, and B led and wrote another
+/// record where the first of them is. C now takes all of A's, so a quorum holds
+/// them, and B could still cut them: the resend is not told that it was
+/// delivered, and the mark stays. Nor does it move when the lease ends during
+/// the round. The producer's next record ends the wait.
+///
+/// Red when that round moves the mark without the rule, or without a second
+/// look at the lease.
+fn a_resend_below_the_window_is_under_the_rule(v2: bool) {
+    const A_REQUEST: usize = 4_096;
+    let cluster = Cluster::new(v2);
+    let first = cluster.elect(A, C, 1);
+    cluster.follows(B, 1, A);
+    first.promote(&[]);
+    if v2 {
+        first.publish_the_marker().unwrap();
+    }
+    cluster.down(B);
+    cluster.down(C);
+    let at = first.broker.local_offsets().1;
+    first.produce(0, "r").unwrap_err();
+    let mut next = 1;
+    while next <= PRODUCER_SEQUENCE_WINDOW {
+        produce_many(&first.broker, 1, PRODUCER, next, "r", A_REQUEST).unwrap_err();
+        next += A_REQUEST as u64;
+    }
+    first.stop();
+
+    let second = cluster.elect(B, C, 2);
+    cluster.down(C);
+    second.promote(&[rival(1, A)]);
+    if v2 {
+        second.publish_the_marker().unwrap_err();
+    }
+    produce(&second.broker, 2, OTHER_PRODUCER, 0, "x").unwrap_err();
+    second.stop();
+
+    let leader = cluster.elect(A, C, 3);
+    leader.promote(&[rival(2, B)]);
+    let mark = leader.mark();
+    assert_eq!(mark, at);
+    let end = leader.broker.local_offsets().1;
+    let (code, message) = leader.produce(0, "r").unwrap_err();
+    assert_eq!(code, ErrorCode::Overloaded, "C holds none of it: {message}");
+    let follower = cluster.follower(C);
+    while follower.next_offset() < end {
+        match leader.broker.read_catch_up(follower.next_offset(), 1 << 20) {
+            CatchUpRead::Appends(appends) => follower.apply_append_batch(&appends).unwrap(),
+            other => panic!("A cannot read its own log: {other:?}"),
+        };
+    }
+
+    for _ in 0..2 {
+        assert_waits_for_a_new_record(leader.produce(0, "r"), "epoch 1", "epoch 2");
+        assert_eq!(leader.mark(), mark, "a refused resend moved the mark");
+    }
+    let lease = cluster.nodes[A].meta.clone();
+    *leader.plane.after_round.lock().unwrap() = Some(Box::new(move || lease.suspend(3)));
+    let (code, message) = leader.produce(0, "r").unwrap_err();
+    assert_eq!(code, ErrorCode::Fenced, "{message}");
+    assert_eq!(leader.mark(), mark);
+    cluster.nodes[A].meta.set(3);
+
+    assert_eq!(leader.produce(next, "next"), Ok(end));
+    assert_eq!(leader.mark(), end + 1);
+    let (code, message) = leader.produce(0, "r").unwrap_err();
+    assert_eq!(code, ErrorCode::SequenceConflict, "{message}");
+}
+
+#[test]
+fn v1_a_resend_below_the_window_is_under_the_rule() {
+    a_resend_below_the_window_is_under_the_rule(false);
+}
+
+#[test]
+fn v2_a_resend_below_the_window_is_under_the_rule() {
+    a_resend_below_the_window_is_under_the_rule(true);
 }
 
 /// The report of a wait: at once, then once every two minutes however often it

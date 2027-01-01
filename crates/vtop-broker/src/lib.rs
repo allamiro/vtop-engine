@@ -55,7 +55,7 @@ use crate::lease_term::{LeaseClock, LeaseStanding, LeaseTerm, LeaseTerms};
 use crate::log_health::{LogFailing, LogHealth, LogRead, LogRole};
 use crate::memory_budget::{reject_message, BudgetReservation, ConnectionBudget};
 use crate::produce_phases::ProducePhase;
-use crate::replication::network::PlaintextExposure;
+use crate::replication::network::{CatchUpRead, PlaintextExposure};
 use crate::replication::{ClusterCommittedOffset, ReplicaSet};
 
 pub use crate::group_commit::{FlushReason, GroupCommitMetrics, GroupCommitSample};
@@ -1633,6 +1633,8 @@ pub struct LocalBroker {
     /// Set while the boundary a v1 promotion counted waits for that rule.
     /// Unlike `boundary_pending`, reads below the mark go on.
     inherited_unproven: AtomicBool,
+    /// When the last round of [`Self::commit_the_log`] ended without a quorum.
+    log_missed_its_quorum: Mutex<Option<std::time::Instant>>,
     /// See [`Self::stop_acknowledging`].
     acknowledges_nothing: AtomicBool,
     /// Where the mark is stored when this leader stops (#727).
@@ -1822,6 +1824,7 @@ impl LocalBroker {
             boundary_pending: AtomicBool::new(false),
             inherited: Mutex::new(None),
             inherited_unproven: AtomicBool::new(false),
+            log_missed_its_quorum: Mutex::new(None),
             acknowledges_nothing: AtomicBool::new(false),
             committed_floor: Mutex::new(None),
             replicas,
@@ -3584,7 +3587,17 @@ impl LocalBroker {
                             }
                         })
                         .collect::<Vec<_>>();
-                    break 'prepared Err((problem, readmit));
+                    break 'prepared Err(NotAppended::Split { problem, readmit });
+                }
+                // "Below the retry window" reads as "delivered" to a client:
+                // the log held the records once, and only their content can no
+                // longer be compared. That is this leader's word alone, and it
+                // is not given before a quorum holds them too (#596).
+                Err(problem @ vtop_log::LogError::SequenceBelowWindow { .. })
+                    if durability == WireDurability::Quorum
+                        && !self.a_quorum_holds(&state.segment, &batch[0].request) =>
+                {
+                    break 'prepared Err(NotAppended::BelowTheWindow(problem));
                 }
                 Err(problem) => {
                     let code = match &problem {
@@ -3613,7 +3626,16 @@ impl LocalBroker {
 
         let (tip_before, leader_committed, wire_by_member) = match prepared {
             Ok(prepared) => prepared,
-            Err((problem, readmit)) => {
+            Err(NotAppended::BelowTheWindow(problem)) => {
+                // As for the re-run below: the round for the end of the log
+                // starts once no earlier group is replicating.
+                if let Some(stage) = stage {
+                    stage.drain();
+                }
+                // Alone in its group: a larger one was split above.
+                return vec![self.answer_below_the_window(&batch[0], &problem)];
+            }
+            Err(NotAppended::Split { problem, readmit }) => {
                 // The re-run does not overlap (#752, E3): it starts once no
                 // earlier group is replicating, and this group keeps the
                 // lead until it ends, so nothing starts behind it.
@@ -3794,63 +3816,40 @@ impl LocalBroker {
                         .collect();
                 }
             }
-            // A quorum holds the records, but an older epoch's record on a
-            // quorum can still be cut by a leader that holds another one there
-            // (#727). Until that is ruled out, or a record of this epoch is on
-            // the quorum too, only what the mark covers is acknowledged.
-            if let Err(wait) = self.may_commit(leader_committed) {
-                self.note_refused_resend(wait);
-                let mark = cluster.get();
-                self.produce_phases
-                    .record(ProducePhase::Commit, commit_started.elapsed());
-                return batch
-                    .iter()
-                    .zip(wire_by_member)
-                    .map(|(item, member)| match member {
-                        Err(frame) => frame,
-                        Ok(outcomes) if outcomes.iter().all(|outcome| outcome.offset < mark) => {
-                            WireFrame {
-                                request_id: item.request_id,
-                                stream_id: item.stream_id,
-                                message: Message::ProduceResponse(ProduceResponse {
-                                    outcomes,
-                                    committed_next_offset: mark,
-                                }),
+            match self.commit_through(&meta, leader_committed) {
+                Ok(committed) => committed,
+                // Only what the mark covers is acknowledged.
+                Err(wait) => {
+                    let mark = cluster.get();
+                    self.produce_phases
+                        .record(ProducePhase::Commit, commit_started.elapsed());
+                    return batch
+                        .iter()
+                        .zip(wire_by_member)
+                        .map(|(item, member)| match member {
+                            Err(frame) => frame,
+                            Ok(outcomes)
+                                if outcomes.iter().all(|outcome| outcome.offset < mark) =>
+                            {
+                                WireFrame {
+                                    request_id: item.request_id,
+                                    stream_id: item.stream_id,
+                                    message: Message::ProduceResponse(ProduceResponse {
+                                        outcomes,
+                                        committed_next_offset: mark,
+                                    }),
+                                }
                             }
-                        }
-                        Ok(_) => error(
-                            item.request_id,
-                            item.stream_id,
-                            ErrorCode::Overloaded,
-                            &wait.refusal(),
-                        ),
-                    })
-                    .collect();
+                            Ok(_) => error(
+                                item.request_id,
+                                item.stream_id,
+                                ErrorCode::Overloaded,
+                                &wait.refusal(),
+                            ),
+                        })
+                        .collect();
+                }
             }
-            let committed = cluster.advance_to(leader_committed);
-            self.settle_inherited(&meta);
-            // Second bounded retention pass, with the floor just published
-            // (#408), INSIDE the same lease-validated block that published
-            // it (review, both directions): a fenced broker deletes no
-            // files — the check above vouches for that under this very lock
-            // — and a revocation landing after publication cannot suppress
-            // the only pass that sees the floor it just published, which
-            // on an idle range would leave this node above max_total_bytes
-            // forever (no other holder can reclaim this node's files, and
-            // neither demotion nor quiesce runs retention). The under-lock
-            // pass in the prepared block necessarily ran against the OLD
-            // floor; this one is a no-op whenever nothing became eligible,
-            // so the steady state pays one atomic load and a size sum —
-            // the same cost profile as the first pass, under the same two
-            // locks in the same order.
-            {
-                let mut state = self
-                    .state
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                self.run_retention(&mut state.segment);
-            }
-            committed
         };
         replicas.propagate_committed_hwm(&CommittedHwmUpdate {
             range: hwm_range,
@@ -3874,6 +3873,190 @@ impl LocalBroker {
                 },
             })
             .collect()
+    }
+
+    /// Move the mark to `offset`, which a quorum holds, and return where it is
+    /// then. The caller holds the lease view and has just judged it
+    /// ([`Self::check_range`]).
+    ///
+    /// A quorum holds the records, but an older epoch's record on a quorum can
+    /// still be cut by a leader that holds another one there (#727). Until that
+    /// is ruled out, or a record of this epoch is on the quorum too, the mark
+    /// stays.
+    fn commit_through(
+        &self,
+        meta: &MetaLeaseState,
+        offset: u64,
+    ) -> Result<u64, inherited::InheritedWait> {
+        let cluster = self
+            .cluster_committed
+            .as_ref()
+            .expect("Quorum path checked cluster_committed");
+        if let Err(wait) = self.may_commit(offset) {
+            self.note_refused_resend(wait);
+            return Err(wait);
+        }
+        let committed = cluster.advance_to(offset);
+        self.settle_inherited(meta);
+        // Second bounded retention pass, with the floor just published
+        // (#408), INSIDE the same lease-validated block that published
+        // it (review, both directions): a fenced broker deletes no
+        // files — the caller's check vouches for that under this very lock
+        // — and a revocation landing after publication cannot suppress
+        // the only pass that sees the floor it just published, which
+        // on an idle range would leave this node above max_total_bytes
+        // forever (no other holder can reclaim this node's files, and
+        // neither demotion nor quiesce runs retention). The pass under the
+        // append's lock necessarily ran against the OLD floor; this one is a
+        // no-op whenever nothing became eligible, so the steady state pays
+        // one atomic load and a size sum — the same cost profile as the first
+        // pass, under the same two locks in the same order.
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.run_retention(&mut state.segment);
+        Ok(committed)
+    }
+
+    /// Bring the log to a quorum without a new record, as far as the producer
+    /// of `item` has written it, and the mark there (#596).
+    ///
+    /// The mark can be far behind records that were acknowledged: a leader that
+    /// was killed comes back with the one it last stored. A resend that the
+    /// retry window still knows starts a round by itself. One that is older
+    /// does not, and its producer sends nothing else until it is answered, so
+    /// on a range nobody else writes to the mark would stay where it is.
+    ///
+    /// The round is a resend of the last record: a follower acknowledges it
+    /// only once it holds the log up to there, and one that is behind is caught
+    /// up as after any resend. The lease is judged again after it, and the mark
+    /// moves by the rule of any other round. The caller sees to it that no
+    /// earlier group is still replicating.
+    ///
+    /// A v1 log does not say who wrote its last record. A leader whose producer
+    /// journal does not know it either, as after a repair, cannot send that
+    /// record. It sends the newest one of the producer that asks instead, whose
+    /// name came with the request. The mark then moves to the end of that
+    /// record and no further: what lies behind it no follower was asked about.
+    fn commit_the_log(&self, item: &QueuedProduce) -> Result<(), NotCommitted> {
+        let (Some(cluster), Some(replicas)) = (&self.cluster_committed, &self.replicas) else {
+            return Err(NotCommitted::Waits("there is no quorum to ask".to_owned()));
+        };
+        let fencing_epoch = item.request.fencing_epoch;
+        let end = self.local_offsets().0;
+        if cluster.get() >= end {
+            return Ok(());
+        }
+        // Without a quorum a round lasts until its deadline, and the requests
+        // behind it wait. So one that waited through such a round takes its
+        // outcome, or several of them would hold up the range one after another.
+        let missed = || {
+            self.log_missed_its_quorum
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+        if missed().is_some_and(|at| at >= item.enqueued_at) {
+            return Err(NotCommitted::Waits(
+                "a round that ended while this request waited did not reach a majority".to_owned(),
+            ));
+        }
+        // No record fits in one byte, and the read then returns one alone.
+        let record_at = |offset| match self.read_for_a_follower(offset, 1, true) {
+            CatchUpRead::Appends(record) => Ok(record),
+            CatchUpRead::Unavailable(why) => Err(why),
+            other => Err(format!("it could not be read: {other:?}")),
+        };
+        let (last, end) = match record_at(end - 1) {
+            Ok(last) => (last, end),
+            Err(why) => self
+                .newest_remembered(&item.request)
+                .and_then(|newest| Some((record_at(newest).ok()?, newest + 1)))
+                .ok_or(NotCommitted::Waits(why))?,
+        };
+        let quorum = replicas.replicate_append_batch(&last, end);
+        if !quorum.has_quorum() {
+            *missed() = Some(std::time::Instant::now());
+            return Err(NotCommitted::Waits(format!(
+                "{} follower ack(s), need majority of {}",
+                quorum.follower_acks, quorum.replication_factor
+            )));
+        }
+        let committed = {
+            let meta = self.meta_fencing_epoch.lock();
+            self.check_range(&meta, &self.range, fencing_epoch)
+                .map_err(NotCommitted::Refused)?;
+            self.commit_through(&meta, end)
+                .map_err(|wait| NotCommitted::Waits(wait.refusal()))?
+        };
+        replicas.propagate_committed_hwm(&CommittedHwmUpdate {
+            range: self.range.clone(),
+            fencing_epoch,
+            committed_high_watermark: committed,
+        });
+        Ok(())
+    }
+
+    /// The answer to a resend that is too old for the log's retry window and
+    /// that the mark does not cover: "below the retry window" once a quorum
+    /// holds all of it, and until then one that the client retries.
+    fn answer_below_the_window(
+        &self,
+        item: &QueuedProduce,
+        problem: &vtop_log::LogError,
+    ) -> WireFrame {
+        let (request_id, stream_id) = (item.request_id, item.stream_id);
+        let covered = || {
+            let state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.a_quorum_holds(&state.segment, &item.request)
+        };
+        let why = match self.commit_the_log(item) {
+            Ok(()) if covered() => {
+                let code = ErrorCode::SequenceConflict;
+                return error(request_id, stream_id, code, &problem.to_string());
+            }
+            Ok(()) => "its last record is not in this log".to_owned(),
+            Err(NotCommitted::Refused(refusal)) => {
+                return self.refused(request_id, stream_id, &refusal)
+            }
+            Err(NotCommitted::Waits(why)) => why,
+        };
+        error(
+            request_id,
+            stream_id,
+            ErrorCode::Overloaded,
+            &format!("{problem}; no quorum is known to hold all of it yet: {why}"),
+        )
+    }
+
+    /// Whether the committed mark covers every record of `request`, all of
+    /// which the log holds. To cover those too old for the retry window is not
+    /// enough: a request can reach into the window, and there is one answer for
+    /// all of it.
+    fn a_quorum_holds(&self, log: &SegmentSet, request: &vtop_protocol::ProduceRequest) -> bool {
+        let (stored_id, stored_epoch) =
+            self.stored_producer(request.producer_id, request.producer_epoch);
+        let count = request.records.len() as u64;
+        let end = request.first_sequence.saturating_add(count);
+        self.cluster_committed
+            .as_ref()
+            .is_some_and(|mark| log.first_sequence_from(stored_id, stored_epoch, mark.get()) >= end)
+    }
+
+    /// Where the newest record of the producer of `request` is that the retry
+    /// window remembers.
+    fn newest_remembered(&self, request: &vtop_protocol::ProduceRequest) -> Option<u64> {
+        let (stored_id, stored_epoch) =
+            self.stored_producer(request.producer_id, request.producer_epoch);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (_, newest) = state.segment.remembered_offsets(stored_id, stored_epoch)?;
+        Some(newest)
     }
 
     /// Re-run a group the log refused whole, one member at a time and in
@@ -4007,6 +4190,27 @@ impl LocalBroker {
         }
         frame
     }
+}
+
+/// Why nothing of a group was written.
+enum NotAppended {
+    /// One member's fault: each is run again alone, with the admissions this
+    /// pass gave.
+    Split {
+        problem: vtop_log::LogError,
+        readmit: Vec<Option<u64>>,
+    },
+    /// A resend older than the log's retry window, not all of whose records a
+    /// quorum is known to hold.
+    BelowTheWindow(vtop_log::LogError),
+}
+
+/// Why [`LocalBroker::commit_the_log`] moved no mark.
+enum NotCommitted {
+    /// This node may not answer for the range now.
+    Refused(Refusal),
+    /// A later try can do better.
+    Waits(String),
 }
 
 /// Whether a group holds nothing but resends of records below `mark`. A record
