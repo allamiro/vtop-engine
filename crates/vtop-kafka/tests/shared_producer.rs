@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use uuid::Uuid;
 use vtop_adapters::{DiscoveredSource, KafkaSource, SourceAdapter as _};
+use vtop_broker::group_commit::GroupCommitConfig;
 use vtop_broker::inherited::Rival;
 use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
 use vtop_broker::replication::{
@@ -32,9 +33,11 @@ use vtop_kafka::{
     MemoryOffsetStore, NativeBridge, NativeBridgeConfig, Record, RecordBatch, RemoteBridge,
     RemoteConfig, Sequenced,
 };
+use vtop_log::env::Env;
 use vtop_log::{
-    ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentConfigV2, SegmentDescriptor,
-    SegmentDescriptorV2,
+    sealed_artifact_path, ActiveSegment, KeyRange, RangeLineage, SegmentConfig, SegmentConfigV2,
+    SegmentDescriptor, SegmentDescriptorV2, SegmentReceiver, SegmentSet, TransferArtifact,
+    PRODUCER_SEQUENCE_WINDOW,
 };
 use vtop_protocol::{
     CommittedHwmUpdate, Durability, FetchRequest, Message, RangeIdentity, ReplicaAppendRequest,
@@ -160,6 +163,25 @@ fn segment(dir: &TempDir, id: u128, range: &RangeIdentity, format: Format) -> Ac
 }
 
 fn cluster(format: Format, max_append_records: usize) -> Cluster {
+    cluster_with(format, max_append_records, None)
+}
+
+/// A leader that gathers produce requests into groups, as a data node does, and
+/// has two of them under way.
+fn groups() -> GroupCommitConfig {
+    GroupCommitConfig {
+        max_delay: Duration::ZERO,
+        max_records: 4096,
+        max_bytes: 4 << 20,
+        max_pending_requests: 256,
+    }
+}
+
+fn cluster_with(
+    format: Format,
+    max_append_records: usize,
+    groups: Option<GroupCommitConfig>,
+) -> Cluster {
     let range = RangeIdentity {
         topic: "events.v1".to_owned(),
         topic_epoch: 1,
@@ -199,43 +221,100 @@ fn cluster(format: Format, max_append_records: usize) -> Cluster {
         next: Mutex::default(),
         count: Mutex::default(),
     });
-    let broker = Arc::new(
-        LocalBroker::with_replication(
-            log,
-            epochs,
-            range.clone(),
-            EPOCH,
-            meta.clone(),
-            LEADER,
-            Some(ClusterCommittedOffset::new(0)),
-            Some(Arc::clone(&rounds) as Arc<dyn ReplicaSet>),
-        )
-        .unwrap(),
-    );
-    let bridge = NativeBridge::new(
-        Arc::clone(&broker),
-        NativeBridgeConfig {
-            topic: TOPIC.to_owned(),
-            producer_id: PRODUCER,
-            durability: Durability::Quorum,
-            fetch_max_records: 1024,
-            max_append_records,
-            max_append_bytes: 4 << 20,
-        },
-    )
-    .unwrap();
+    let replicas = Arc::clone(&rounds) as Arc<dyn ReplicaSet>;
+    let (broker, bridge) = leader_over(log, epochs, &range, &meta, replicas, groups);
+    let bridge = NativeBridgeConfig {
+        max_append_records,
+        ..bridge
+    };
     Cluster {
         _dirs: dirs,
         range,
         meta,
+        bridge: Arc::new(NativeBridge::new(Arc::clone(&broker), bridge).unwrap()),
         broker,
         followers,
         rounds,
-        bridge: Arc::new(bridge),
     }
 }
 
+/// A leader over a log, which knows of no committed mark yet, and what its
+/// bridge is built with.
+fn leader_over(
+    log: impl Into<SegmentSet>,
+    epochs: ProducerEpochJournal,
+    range: &RangeIdentity,
+    meta: &MetaFencingEpoch,
+    replicas: Arc<dyn ReplicaSet>,
+    groups: Option<GroupCommitConfig>,
+) -> (Arc<LocalBroker>, NativeBridgeConfig) {
+    let broker = LocalBroker::with_replication(
+        log,
+        epochs,
+        range.clone(),
+        EPOCH,
+        meta.clone(),
+        LEADER,
+        Some(ClusterCommittedOffset::new(0)),
+        Some(replicas),
+    )
+    .unwrap();
+    let broker = match groups {
+        Some(groups) => broker.with_group_commit(groups).unwrap(),
+        None => broker,
+    };
+    let bridge = NativeBridgeConfig {
+        topic: TOPIC.to_owned(),
+        producer_id: PRODUCER,
+        durability: Durability::Quorum,
+        fetch_max_records: 1024,
+        max_append_records: 4096,
+        max_append_bytes: 4 << 20,
+    };
+    (Arc::new(broker), bridge)
+}
+
 impl Cluster {
+    /// The leader is killed and started again, within its lease. Its log is on
+    /// its disk, and the last mark it stored is an old one.
+    fn killed_and_started(self, groups: Option<GroupCommitConfig>) -> Self {
+        self.killed_changed_and_started(|_| (), groups)
+    }
+
+    /// The same, and `change` is done to its directory while it is down.
+    fn killed_changed_and_started(
+        self,
+        change: impl FnOnce(&mut TempDir),
+        groups: Option<GroupCommitConfig>,
+    ) -> Self {
+        let Self {
+            _dirs: mut dirs,
+            range,
+            meta,
+            broker,
+            followers,
+            rounds,
+            bridge,
+        } = self;
+        drop((bridge, broker));
+        change(&mut dirs[0]);
+        let log = SegmentSet::open_in(&Env::real(), dirs[0].path())
+            .unwrap()
+            .expect("the leader's log");
+        let epochs = ProducerEpochJournal::open(dirs[0].path().join("epochs")).unwrap();
+        let replicas = Arc::clone(&rounds) as Arc<dyn ReplicaSet>;
+        let (broker, bridge) = leader_over(log, epochs, &range, &meta, replicas, groups);
+        Self {
+            _dirs: dirs,
+            range,
+            meta,
+            bridge: Arc::new(NativeBridge::new(Arc::clone(&broker), bridge).unwrap()),
+            broker,
+            followers,
+            rounds,
+        }
+    }
+
     fn online(&self, online: bool) {
         for follower in &self.followers {
             follower.set_online(online);
@@ -579,6 +658,183 @@ fn an_idempotent_retry_after_a_lost_quorum_is_not_written_twice() {
     assert_eq!(c.produce_as(&["1", "2"], at(0)), Ok(0));
     assert_eq!(c.produce_as(&["3"], at(2)), Ok(2));
     assert_eq!(c.read(), ["1", "2", "3"]);
+}
+
+/// Producer 7 of a Kafka client, with the next set at `first_sequence`.
+fn producer_7(first_sequence: u64) -> Option<Sequenced> {
+    Some(Sequenced {
+        producer_id: 7,
+        producer_epoch: 0,
+        first_sequence: i32::try_from(first_sequence).unwrap(),
+    })
+}
+
+/// A cluster with more records of producer 7 in the log than its retry window
+/// holds, the first of them alone. Every set was acknowledged. The next one is
+/// at the returned sequence.
+fn a_producer_past_its_window(c: Cluster) -> (Cluster, u64) {
+    const SET: u64 = 4_096;
+    assert_eq!(c.produce_as(&["first"], producer_7(0)), Ok(0));
+    let set = vec!["x"; SET as usize];
+    let mut next = 1;
+    while next <= PRODUCER_SEQUENCE_WINDOW {
+        assert_eq!(c.produce_as(&set, producer_7(next)), Ok(next as i64));
+        next += SET;
+    }
+    (c, next)
+}
+
+/// More sets than the log's retry window holds were acknowledged, one at a
+/// time. The answer to the first was lost, and the leader is killed: it comes
+/// back with an old mark. The client sends the first set again, and nothing
+/// else before it is told that it was delivered. Nobody else writes, so that
+/// answer depends on this set alone.
+///
+/// Red while nothing brings the mark to records that no resend names: the
+/// client is told to retry for ever.
+#[test]
+fn a_retry_below_the_window_ends_after_a_leader_restart() {
+    for (format, groups) in [(Format::V1, None), (Format::V2, Some(groups()))] {
+        let what = format!("{format:?}, groups {}", groups.is_some());
+        let (c, next) = a_producer_past_its_window(cluster_with(format, 4096, groups.clone()));
+        let c = c.killed_and_started(groups);
+        let tries: Vec<_> = (0..20)
+            .map(|_| c.produce_as(&["first"], producer_7(0)))
+            .collect();
+        assert!(
+            tries.contains(&Err(ErrorCode::DuplicateSequenceNumber)),
+            "{what}: a delivered set is never called delivered: {tries:?}"
+        );
+        assert_eq!(c.log_end(), next, "{what}: it was not written again");
+        let after = c.produce_as(&["next"], producer_7(next));
+        assert_eq!(after, Ok(next as i64), "{what}");
+    }
+}
+
+/// The same, and no follower answers when the set is sent again. This leader
+/// cannot know that it was delivered: for all it knows, no quorum has the
+/// record. So the client has to ask again.
+///
+/// Red when the leader's own log is enough for "delivered".
+#[test]
+fn a_retry_below_the_window_is_not_called_delivered_without_a_quorum() {
+    for (format, groups) in [(Format::V1, None), (Format::V2, Some(groups()))] {
+        let what = format!("{format:?}, groups {}", groups.is_some());
+        let (c, next) = a_producer_past_its_window(cluster_with(format, 4096, groups.clone()));
+        let c = c.killed_and_started(groups);
+        c.next_rounds([Round::Lost, Round::Lost]);
+        for _ in 0..2 {
+            let told = c.produce_as(&["first"], producer_7(0));
+            assert_eq!(told, Err(ErrorCode::RequestTimedOut), "{what}");
+            assert_eq!(c.read(), [""; 0], "{what}: no quorum is known to hold any");
+        }
+        let told = c.produce_as(&["first"], producer_7(0));
+        assert_eq!(told, Err(ErrorCode::DuplicateSequenceNumber), "{what}");
+        assert_eq!(c.log_end(), next, "{what}: it was not written again");
+    }
+}
+
+/// The same with a set that begins below the window and ends inside it, and a
+/// stored mark that ends inside the set. What is below the window has a quorum.
+/// The rest of the set has none that the leader knows of, and the client gets
+/// one answer for all of it.
+///
+/// Red when the mark only has to cover what is below the window.
+#[test]
+fn a_retry_that_ends_past_the_mark_is_not_called_delivered_without_a_quorum() {
+    for (format, groups) in [(Format::V1, None), (Format::V2, Some(groups()))] {
+        let what = format!("{format:?}, groups {}", groups.is_some());
+        let (c, next) = a_producer_past_its_window(cluster_with(format, 4096, groups.clone()));
+        // Now the first two records are too old, and the second is the first of
+        // a set.
+        assert_eq!(
+            c.produce_as(&["more"], producer_7(next)),
+            Ok(next as i64),
+            "{what}"
+        );
+        let c = c.killed_and_started(groups);
+        c.broker.cluster_committed().unwrap().advance_to(2);
+        let set = vec!["x"; 4096];
+        c.next_rounds([Round::Lost]);
+        let told = c.produce_as(&set, producer_7(1));
+        assert_eq!(told, Err(ErrorCode::RequestTimedOut), "{what}");
+        let told = c.produce_as(&set, producer_7(1));
+        assert_eq!(told, Err(ErrorCode::DuplicateSequenceNumber), "{what}");
+        assert_eq!(c.log_end(), next + 1, "{what}: it was not written again");
+    }
+}
+
+/// What a repair does to a replica: a new directory gets the sealed segments of
+/// another log and a new tail. The journal of producer names is not copied.
+fn rebuilt_by_a_repair(dir: &mut TempDir) {
+    let env = Env::real();
+    let mut from = SegmentSet::open_in(&env, dir.path()).unwrap().unwrap();
+    from.roll_minting().unwrap();
+    let to = tempfile::tempdir().unwrap();
+    std::fs::write(to.path().join(vtop_log::REPAIR_OWNER_MARKER), "a repair\n").unwrap();
+    let receiver = SegmentReceiver::open(&env, to.path()).unwrap();
+    for segment in from.sealed() {
+        let mut staged = receiver.begin(segment.base_offset()).unwrap();
+        for artifact in [
+            TransferArtifact::Segment,
+            TransferArtifact::Manifest,
+            TransferArtifact::Producers,
+        ] {
+            let path = sealed_artifact_path(segment.path(), artifact).unwrap();
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            staged.append_artifact(artifact, &bytes).unwrap();
+            staged.finish_artifact(artifact).unwrap();
+        }
+        staged.install().unwrap();
+    }
+    drop(SegmentSet::adopt_in(&env, to.path(), Uuid::from_u128(0xEA)).unwrap());
+    *dir = to;
+}
+
+/// The last record of the log is of a client that has gone, and the leader's
+/// journal of producer names is new: it was lost, or the replica was rebuilt. A
+/// v1 log does not name the writer of that record, so the record cannot be sent
+/// to a follower. The retry ends all the same: it names its own producer, and a
+/// quorum that holds that one's newest record holds the older ones. The mark
+/// moves that far and no further.
+///
+/// Red while the round has to begin with the last record of the log: the client
+/// is told to retry for ever.
+#[test]
+fn a_retry_below_the_window_ends_on_a_leader_that_cannot_name_the_last_producer() {
+    for (format, groups) in [(Format::V1, None), (Format::V2, Some(groups()))] {
+        for rebuilt in [false, true] {
+            let what = format!("{format:?}, groups {}, rebuilt {rebuilt}", groups.is_some());
+            let c = cluster_with(format, 4096, groups.clone());
+            let (c, next) = a_producer_past_its_window(c);
+            assert_eq!(c.produce(&["another"]), Ok(next as i64), "{what}");
+            let change = |dir: &mut TempDir| {
+                if rebuilt {
+                    rebuilt_by_a_repair(dir);
+                } else {
+                    std::fs::remove_file(dir.path().join("epochs")).unwrap();
+                }
+            };
+            let c = c.killed_changed_and_started(change, groups.clone());
+            assert_eq!(c.log_end(), next + 1, "{what}");
+            c.next_rounds([Round::Lost]);
+            let told = c.produce_as(&["first"], producer_7(0));
+            assert_eq!(told, Err(ErrorCode::RequestTimedOut), "{what}");
+            let told = c.produce_as(&["first"], producer_7(0));
+            assert_eq!(told, Err(ErrorCode::DuplicateSequenceNumber), "{what}");
+            let mark = c.broker.cluster_committed().unwrap().get();
+            let to = match format {
+                Format::V1 => next,
+                // It names every writer, so the whole log is sent.
+                Format::V2 => next + 1,
+            };
+            assert_eq!(mark, to, "{what}");
+            let after = c.produce_as(&["next"], producer_7(next));
+            assert_eq!(after, Ok(next as i64 + 1), "{what}");
+        }
+    }
 }
 
 /// A leader of a v1 range whose mark waits (#727). "first" is acknowledged. "a" is

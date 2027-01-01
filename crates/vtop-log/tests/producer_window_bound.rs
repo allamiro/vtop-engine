@@ -272,3 +272,38 @@ fn the_epoch_in_use_keeps_a_full_window_after_an_epoch_change() {
     let mut tail = ActiveSegment::recover_in(&env, &second).unwrap();
     check(&mut tail, "after a restart past the roll");
 }
+
+/// How far a producer's records lie below an offset (#596), asked at every kind
+/// of offset there is: below the window, where the log no longer knows, at its
+/// oldest record, inside it between the records of two producers, and at the
+/// end.
+#[test]
+fn the_log_knows_which_sequences_lie_below_an_offset() {
+    const COUNT: u64 = PRODUCER_SEQUENCE_WINDOW + 100;
+    let sim = SimStorage::new();
+    sim.create_dir_all(Path::new(ROOT));
+    let env = sim.env(SEED);
+    let mut set = SegmentSet::create_v2_in(&env, ROOT, descriptor(), config(1 << 20)).unwrap();
+    let id = Uuid::from_u128(1);
+    assert_eq!(set.first_sequence_from(id, 1, 0), 0, "no record");
+    append_session(&mut set, 1, COUNT);
+    append_session(&mut set, 2, 10);
+    // The window counts the newest records of both epochs.
+    let oldest = COUNT + 10 - PRODUCER_SEQUENCE_WINDOW;
+    for (epoch, offset, first) in [
+        (1, 0, 0),
+        (1, oldest - 1, 0),
+        (1, oldest, oldest),
+        (1, oldest + 7, oldest + 7),
+        (1, COUNT - 1, COUNT - 1),
+        (1, COUNT, COUNT),
+        (1, COUNT + 5, COUNT),
+        (2, COUNT, 0),
+        (2, COUNT + 4, 4),
+        (2, COUNT + 10, 10),
+        (3, COUNT, 0),
+    ] {
+        let found = set.first_sequence_from(id, epoch, offset);
+        assert_eq!(found, first, "epoch {epoch}, offset {offset}");
+    }
+}
