@@ -3,6 +3,17 @@ thread_local! {
     static RECORDS_IN_A_SEGMENT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    static FIRST_FILE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("range.active") };
+}
+
+/// The name a node gives to the first segment of a range today.
+const TODAY: &str = "range-00000000000000000000.active";
+
+fn review2_first_file() -> &'static str {
+    FIRST_FILE.with(std::cell::Cell::get)
+}
+
 fn review2_v1_config() -> SegmentConfig {
     let mut config = SegmentConfig::default();
     if let Some(records) = RECORDS_IN_A_SEGMENT.with(std::cell::Cell::get) {
@@ -81,6 +92,7 @@ fn review2_a_retry_inside_the_window_ends_without_the_last_producers_name() {
 #[test]
 fn review2_many_retries_below_the_window_at_once_over_many_segments() {
     RECORDS_IN_A_SEGMENT.with(|records| records.set(Some(4096)));
+    FIRST_FILE.with(|name| name.set(TODAY));
     let bound = || Some(vtop_log::RetentionPolicy { max_total_bytes: 3_000_000 });
     for (format, groups) in [
         (Format::V1, None),
@@ -95,7 +107,8 @@ fn review2_many_retries_below_the_window_at_once_over_many_segments() {
         let earliest = c.broker.earliest_offset();
         let c = c.killed_and_started(groups);
         c.broker.set_retention(bound());
-        println!("{what}: log {earliest}..{next}, mark {:?}", c.broker.retained_bounds());
+        println!("{what}: log {earliest}..{next}, bounds {:?}", c.broker.retained_bounds());
+        assert!(earliest > 0, "{what}: nothing was removed");
         let finished = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..8 {
@@ -123,5 +136,32 @@ fn review2_many_retries_below_the_window_at_once_over_many_segments() {
         println!("{what}: tries before the answer {finished:?}");
         assert!(finished.iter().all(Option::is_some), "{what}: {finished:?}");
         assert_eq!(c.produce_as(&["next"], producer_7(next)).is_ok(), true, "{what}");
+    }
+}
+
+/// Review, outside the commits: a range whose first segment has the name of
+/// old releases opens again after retention removed that segment.
+#[test]
+fn review2_a_range_with_an_old_first_name_opens_after_a_retention() {
+    RECORDS_IN_A_SEGMENT.with(|records| records.set(Some(4096)));
+    for name in [TODAY, "range.active"] {
+        FIRST_FILE.with(|first| first.set(name));
+        let c = cluster(Format::V2, 4096);
+        c.broker
+            .set_retention(Some(vtop_log::RetentionPolicy { max_total_bytes: 3_000_000 }));
+        let (c, _) = a_producer_past_its_window(c);
+        let earliest = c.broker.earliest_offset();
+        let mut files: Vec<_> = std::fs::read_dir(c._dirs[0].path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|file| file.starts_with("range.") || file.contains("-00000000000000000000."))
+            .collect();
+        files.sort();
+        let Cluster { _dirs: dirs, broker, bridge, .. } = c;
+        drop((bridge, broker));
+        let opened = SegmentSet::open_in(&Env::real(), dirs[0].path()).map(|set| set.is_some());
+        println!("{name}: earliest {earliest}, left of the first segment {files:?}, opens: {opened:?}");
+        assert!(earliest > 0);
+        assert!(opened.is_ok(), "{name}: {opened:?}");
     }
 }

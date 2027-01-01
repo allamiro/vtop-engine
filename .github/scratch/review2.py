@@ -23,6 +23,7 @@ def add(path, snippet):
 add("crates/vtop-broker/tests/group_commit.rs", "group_commit_review2.rs")
 add("crates/vtop-kafka/tests/shared_producer.rs", "shared_producer_review2.rs")
 edit("crates/vtop-kafka/tests/shared_producer.rs", [
+    ('dir.path().join("range.active")', "dir.path().join(review2_first_file())"),
     ("            SegmentConfig::default(),\n", "            review2_v1_config(),\n"),
     ("            SegmentConfigV2::default(),\n", "            review2_v2_config(),\n"),
 ])
@@ -49,4 +50,32 @@ if "suggested" in sys.argv[1:]:
          "        stored_id: Uuid,\n        stored_epoch: u64,\n        last: u64,\n    ) -> bool {\n"),
         (".is_some_and(|mark| mark.get() >= needed)",
          ".is_some_and(|mark| log.first_sequence_from(stored_id, stored_epoch, mark.get()) > last)"),
+        ("fn commit_the_log(&self, fencing_epoch: u64)", "fn commit_the_log(&self, fencing_epoch: u64, newest: Option<u64>)"),
+        ("        let last = match self.read_for_a_follower(end - 1, 1, true) {\n"
+         "            CatchUpRead::Appends(last) => last,\n"
+         "            CatchUpRead::Unavailable(why) => return Err(NotCommitted::Waits(why)),\n",
+         "        let (last, end) = match self.read_for_a_follower(end - 1, 1, true) {\n"
+         "            CatchUpRead::Appends(last) => (last, end),\n"
+         "            // A v1 log does not name its last producer. The one that asks is\n"
+         "            // known, and a log up to its newest record is enough for it.\n"
+         "            CatchUpRead::Unavailable(why) => {\n"
+         "                match newest.map(|at| (self.read_for_a_follower(at, 1, true), at + 1)) {\n"
+         "                    Some((CatchUpRead::Appends(last), end)) => (last, end),\n"
+         "                    _ => return Err(NotCommitted::Waits(why)),\n"
+         "                }\n"
+         "            }\n"),
+        ("        let committed = self.commit_the_log(batch[0].request.fencing_epoch);\n",
+         "        let newest = match problem {\n"
+         "            vtop_log::LogError::SequenceBelowWindow {\n"
+         "                producer_id,\n"
+         "                producer_epoch,\n"
+         "                ..\n"
+         "            } => {\n"
+         "                let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());\n"
+         "                let remembered = state.segment.remembered_offsets(*producer_id, *producer_epoch);\n"
+         "                remembered.map(|(_, newest)| newest)\n"
+         "            }\n"
+         "            _ => None,\n"
+         "        };\n"
+         "        let committed = self.commit_the_log(batch[0].request.fencing_epoch, newest);\n"),
     ])

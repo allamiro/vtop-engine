@@ -67,5 +67,10 @@ jobs:
           cargo test -p vtop-kafka --test shared_producer --locked -- --nocapture review2_ 2>&1 | grep -av "^{\|WARN\|INFO" | cut -c1-1200 || one=1
           exit $one
       - name: The other tests with the change
-        if: matrix.run.change != ''
-        run: cargo test -p vtop-broker -p vtop-kafka --locked --no-fail-fast 2>&1 | grep -a "^test result\|FAILED\|panicked\|^error" -A3
+        if: ${{ !cancelled() && matrix.run.change != '' }}
+        run: |
+          set +e
+          cargo test -p vtop-log -p vtop-broker -p vtop-kafka --locked --no-fail-fast > "$RUNNER_TEMP/all.txt" 2>&1
+          code=$?
+          grep -a "^test result\|\.\.\. FAILED\|panicked at\|^error" -A2 "$RUNNER_TEMP/all.txt" | cut -c1-400
+          exit $code
