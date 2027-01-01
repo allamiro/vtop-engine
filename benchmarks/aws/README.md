@@ -56,6 +56,21 @@ teardown wants them named: `--without archive-v01214-correct,archive-v01214-recr
 The times include the plans' cooldowns. The queue needs 20 minutes in reserve to start the last stage. A slow stage can
 still cause the queue to skip a later one.
 
+## November's cells again
+
+The `november-cells-vtop` round (7 hours, 6.48 at worst) runs VTOP alone with the `hosted` plans of the v0.11.1 round of
+November 2026 (#746, #747, #748): files and Kafka under kills, rotation, and the upload over a policed link. The harness
+has changed since, so not every row can be read beside November's:
+
+| rows | beside November's |
+|---|---|
+| files: kills at a seeded time, rotation, stopped while rotating; Kafka: K1 to K3; the policed link | yes, for what was lost, stored twice or left behind |
+| files: K1 and K2 | no: the S3 tap counted VTOP's own bucket request then, so the kills came one request earlier, or not at all. The v0.12.7 round has the same plans with the corrected tap |
+| Kafka: `verify-fault` in `time-kills` | no: a profile that reads no object back is refused there now. `readback` is the cell that tests it, and November did not run it |
+| the seconds to the first object after a restart, in every row | no: measured in another way since |
+
+The January plans are other cells: most have more records per run, and some have other kill points.
+
 ## Seven-day cluster soak
 
 The `soak-7d` round (#727) reserves 176 hours on one host. It cannot be shortened.
