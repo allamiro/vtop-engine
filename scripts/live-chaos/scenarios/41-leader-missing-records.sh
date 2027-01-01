@@ -184,8 +184,9 @@ for n in "$SHORT" "$OTHER"; do
   await_metric_at_least "$(metrics_of "$n")" vtop_broker_local_committed_offset "$ALL" \
     "candidate $n must take the records it lacked from B=$B"
 done
+EPOCH_READ="$(epoch_now)" || fail "the range's epoch could not be read"
 CHAOS_READ_HISTORY="$(history_file read)" await_verified_floor \
-  "$(emit_client_config_at_epoch "$(epoch_now)")" \
+  "$(emit_client_config_at_epoch "$EPOCH_READ")" \
   "$(candidate_native_addr "$B")" "$ALL" "$ALL"
 check_history
 log "all $ALL acknowledged records read back byte-exact from B=$B"

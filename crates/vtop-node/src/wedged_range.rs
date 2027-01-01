@@ -62,6 +62,7 @@ mod full_history;
 mod inherited_records;
 mod lease_deadline;
 mod missing_records;
+mod restored_disk;
 mod used_epochs;
 
 const SEED: u64 = 0x5eed_0727;
@@ -858,22 +859,29 @@ impl Cluster {
     /// too. A head start alone would not do: a node that hears nobody does not
     /// campaign, so until `first` leads the others follow.
     async fn led_first_by(&mut self, first: usize) -> Led {
+        let led = self.led_by(first, 0).await;
+        assert_eq!((led.node, led.fencing_epoch), (first, 1), "precondition");
+        led
+    }
+
+    /// The same for a range that was led at `epoch`, with every replica down.
+    async fn led_by(&mut self, first: usize, epoch: u64) -> Led {
         let others = (0..3).filter(|node| *node != first);
         for node in others.clone() {
             self.start_follower(node, 0);
         }
         self.start(first);
         let led = self
-            .leader_after(0, 2 * self.config.lease_duration)
+            .leader_after(epoch, 2 * self.config.lease_duration)
             .await
-            .expect("a fresh range with every replica up has a leader");
+            .expect("a range with every replica up has a leader");
         for node in others {
             self.kill(node).await;
             self.start(node);
         }
         // They read who leads, and take its records.
         tokio::time::sleep(2 * self.config.poll_interval).await;
-        assert_eq!((led.node, led.fencing_epoch), (first, 1), "precondition");
+        assert_eq!(led.node, first, "precondition");
         led
     }
 

@@ -2866,6 +2866,18 @@ impl LocalBroker {
         }
     }
 
+    /// The acknowledged records this broker found itself without when it led, and how
+    /// much longer its node leaves the range to a replica that holds them
+    /// ([`missing_records`]). It stays the view of the node until a follower takes its
+    /// place, and a slow disk can hold that up for longer than the node stands aside.
+    pub fn waits_for_missing_records(&self) -> Option<(missing_records::MissingRecords, Duration)> {
+        let give_way = &self.meta_fencing_epoch.give_way;
+        if !give_way.may_wait() {
+            return None;
+        }
+        give_way.waits(self.local_offsets().1)
+    }
+
     pub fn local_offsets(&self) -> (u64, u64) {
         let state = self
             .state
