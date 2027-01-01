@@ -604,10 +604,17 @@ refuses by name (scenario 32). One that is only late with a renewal
 [pauses](#when-a-lease-is-not-renewed-in-time) and goes on.
 
 Known limits. An idempotent producer can send 2,147,483,647 records to one
-partition in one session. The next ones are refused with `INVALID_RECORD`, and
-the application gets them back as failed: a Kafka broker would count on from 0,
-the gateway does not. At 10,000 records a second to one partition that is 2.5
-days. Restart such a producer before that, or give it a new session.
+partition in one session: a Kafka broker would count on from 0, the gateway does
+not. The batch that would go past that is refused with `INVALID_RECORD`, and the
+application gets it back as failed. The client then takes a new epoch by itself
+and counts from 0 again. Batches that it had already sent behind the refused one
+are answered `REQUEST_TIMED_OUT`, and as a rule it sends them again under the new
+epoch. A Java client that does not hear of the refusal, because its connection
+drops, can wait until its `delivery.timeout.ms` and give them back as failed.
+**Up to v0.13.2 the gateway called those batches delivered, and their records
+were lost** ([which producers, and what to do](../reference/limitations.md)). At
+10,000 records a second to one partition the limit is reached after 2.5 days.
+Restart such a producer before that, or give it a new session.
 
 A group's membership is held in memory by each gateway, so after
 a failover the members rejoin; committed offsets are on the metadata plane and
