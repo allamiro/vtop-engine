@@ -523,6 +523,25 @@ fn committed_floor(
     })
 }
 
+/// Let `follower` keep its mark in `file`, and write it as soon as it moves, so
+/// that an append does not wait for that sync after its own (#596).
+fn keep_the_floor(
+    follower: &InProcessFollower,
+    file: vtop_broker::committed_floor::CommittedFloorFile,
+    range_id: Uuid,
+) {
+    follower.set_committed_floor(file);
+    if let Err(problem) = follower.write_floor_early() {
+        tracing::warn!(
+            range = %range_id,
+            "this follower could not start the thread that stores its committed mark: \
+             {problem}. Nothing is at risk: each append stores the mark itself, which makes its \
+             acknowledgement one disk sync slower. Look at the limit of threads of this process \
+             and start the node again"
+        );
+    }
+}
+
 /// The broker-side name of the format a set's tail is in.
 fn format_of(set: &SegmentSet) -> vtop_broker::SegmentFormat {
     if set.active().format_version() == vtop_log::FORMAT_VERSION_V2 {
@@ -1631,45 +1650,7 @@ async fn run_follower(
     // same range id the follower was constructed for, not a second reading of
     // the config.
     let watched_range_id = range.range_id;
-    // The truncation guard's durable floor (#240): the highest cluster HWM
-    // this replica observed, clamped to its own durability when it was
-    // observed. Read BEFORE the follower is built so the guard is armed from
-    // the first fence after a restart — the in-memory cell alone re-arms
-    // only after the lease watcher adopts the current epoch and the next HWM
-    // frame lands, which is precisely the window a new leader's
-    // fence-and-reconcile arrives in.
-    let committed_floor = committed_floor(&Env::real(), &config.data_dir)?;
-    let follower = Arc::new(
-        InProcessFollower::new(
-            config.node_uuid,
-            set,
-            epochs,
-            range,
-            config.fencing_epoch,
-            meta,
-            ClusterCommittedOffset::new(committed_floor.floor()),
-        )
-        .map_err(|error| error.to_string())?,
-    );
-    // Epoch history on real disk (#240): which fencing epoch wrote each
-    // stretch of this replica's log. Promotion cannot compare two replicas'
-    // offsets without it — a bare offset says where a replica is, not whose
-    // writes put it there.
-    follower.set_fencing_epoch_journal(
-        vtop_broker::fencing_epochs::FencingEpochJournal::open(
-            config.data_dir.join("fencing-epochs"),
-        )
-        .map_err(|error| error.to_string())?,
-    );
-    follower.set_committed_floor(committed_floor);
-    if let Some(retention) = &config.retention {
-        // Followers reclaim by their own policy exactly as they roll at
-        // their own bound: the leader replicates offsets, not files (#290).
-        follower.set_retention(Some(vtop_log::RetentionPolicy {
-            max_total_bytes: retention.max_total_bytes,
-        }));
-    }
-    shorten_the_producer_journal(&follower, InProcessFollower::shorten_producer_journal);
+    let follower = build_follower(&config, &range, &meta, set, epochs)?;
     observability.register(Box::new(FollowerCollector::new(Arc::clone(&follower))?))?;
     // Writes refused because the sender does not hold the lease (R8).
     observability.register(Box::new(crate::observe::ReplicaWriteRefusalCollector::new(
@@ -4488,7 +4469,8 @@ fn open_to_follow(
     build_follower(config, range, meta, set, epochs)
 }
 
-/// The follower half of a candidate, over an open range.
+/// A follower over an open range: a node that only follows, or the follower
+/// half of a candidate.
 fn build_follower(
     config: &DataNodeConfig,
     range: &RangeIdentity,
@@ -4496,6 +4478,14 @@ fn build_follower(
     set: SegmentSet,
     epochs: ProducerEpochJournal,
 ) -> Result<Arc<InProcessFollower>, String> {
+    // The truncation guard's durable floor (#240): the highest cluster HWM
+    // this replica observed, clamped to its own durability when it was
+    // observed. Read BEFORE the follower is built so the guard is armed from
+    // the first fence after a restart — the in-memory cell alone re-arms
+    // only after the lease watcher adopts the current epoch and the next HWM
+    // frame lands, which is precisely the window a new leader's
+    // fence-and-reconcile arrives in.
+    //
     // Reopened on every role flip, deliberately: the leading phase's
     // broker holds its own committed cell, and stored it here when it
     // was quiesced (#727), so this file is the only continuity the
@@ -4514,14 +4504,20 @@ fn build_follower(
         )
         .map_err(|error| error.to_string())?,
     );
+    // Epoch history on real disk (#240): which fencing epoch wrote each
+    // stretch of this replica's log. Promotion cannot compare two replicas'
+    // offsets without it — a bare offset says where a replica is, not whose
+    // writes put it there.
     follower.set_fencing_epoch_journal(
         vtop_broker::fencing_epochs::FencingEpochJournal::open(
             config.data_dir.join("fencing-epochs"),
         )
         .map_err(|error| error.to_string())?,
     );
-    follower.set_committed_floor(committed_floor);
+    keep_the_floor(&follower, committed_floor, config.range.range_id);
     if let Some(retention) = &config.retention {
+        // Followers reclaim by their own policy exactly as they roll at
+        // their own bound: the leader replicates offsets, not files (#290).
         follower.set_retention(Some(vtop_log::RetentionPolicy {
             max_total_bytes: retention.max_total_bytes,
         }));
@@ -5469,6 +5465,8 @@ mod open_report;
 mod candidate_drain_tests;
 #[cfg(test)]
 mod certificate_tests;
+#[cfg(test)]
+mod early_floor_tests;
 #[cfg(test)]
 mod inherited_report_tests;
 #[cfg(test)]
