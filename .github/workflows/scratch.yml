@@ -26,10 +26,9 @@ jobs:
       fail-fast: false
       matrix:
         run:
-          - { name: v0.13.1, ref: ed19f78791fd747d24c2548be1e912c72061130f, sources: v0.13.1 }
-          - { name: the first two commits, ref: ed19f78791fd747d24c2548be1e912c72061130f }
-          - { name: all four commits, ref: 6b46239c64b28e79aa3ec4b947837d061f0a37f9 }
-          - { name: suggested change, ref: 6b46239c64b28e79aa3ec4b947837d061f0a37f9, change: suggested }
+          - { name: df54f3596, ref: df54f3596331c63f1f0c39a9e823fa630a437a08 }
+          - { name: 68f52a4f8, ref: 68f52a4f8c961b9834fb6e9ed7c2912d377fdd1e }
+          - { name: with the third fix, ref: 6c5a9a41bbe919a640ccb591d1c44b2c5b10d970 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

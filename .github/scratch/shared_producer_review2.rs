@@ -173,3 +173,47 @@ fn review2_a_range_with_an_old_first_name_opens_after_a_retention() {
         assert!(opened.is_ok(), "{name}: {opened:?}");
     }
 }
+
+/// Review: a client with 5, 16 or 17 sets under way, after one late copy. It
+/// sends them in order, and all of them again each time.
+fn review2_sets_under_way(sets: u64) {
+    for format in [Format::V1, Format::V2] {
+        let c = cluster(format, 4096);
+        for (at, value) in ["0", "1", "2"].into_iter().enumerate() {
+            assert_eq!(c.produce_as(&[value], producer_7(at as u64)), Ok(at as i64));
+        }
+        let c = c.killed_and_started(None);
+        c.next_rounds([Round::Lost]);
+        assert_eq!(c.produce_as(&["0"], producer_7(0)), Err(ErrorCode::RequestTimedOut));
+        let mut left: Vec<u64> = (3..3 + sets).collect();
+        let mut turns = 0;
+        while !left.is_empty() && turns < 50 {
+            turns += 1;
+            left.retain(|set| {
+                let told = c.produce_as(&["x"], producer_7(*set));
+                assert!(
+                    told == Ok(*set as i64) || told == Err(ErrorCode::RequestTimedOut),
+                    "{told:?}"
+                );
+                told.is_err()
+            });
+        }
+        println!("{format:?}: {sets} sets under way: {} left after {turns} turns", left.len());
+        assert!(left.is_empty(), "{format:?}: told to retry for ever: {left:?}");
+    }
+}
+
+#[test]
+fn review2_five_sets_under_way_go_on() {
+    review2_sets_under_way(5);
+}
+
+#[test]
+fn review2_sixteen_sets_under_way_go_on() {
+    review2_sets_under_way(16);
+}
+
+#[test]
+fn review2_seventeen_sets_under_way_go_on() {
+    review2_sets_under_way(17);
+}
