@@ -1181,6 +1181,16 @@ fn concurrent_producers_with_overlapped_groups_replicate_in_order() {
 /// own offset and the log never grows.
 #[test]
 fn one_producer_behind_a_quorum_miss_commits_in_order_and_the_retry_dedups() {
+    one_producer_behind_a_quorum_miss(true);
+}
+
+/// REVIEW D. The same in the v1 format, the default of a data node.
+#[test]
+fn review_one_producer_behind_a_quorum_miss_v1() {
+    one_producer_behind_a_quorum_miss(false);
+}
+
+fn one_producer_behind_a_quorum_miss(v2: bool) {
     // The v2 format, as a data node creates: a follower that missed more than
     // the leader still holds in memory is brought up from the log.
     let h = harness_in_format(
@@ -1200,7 +1210,7 @@ fn one_producer_behind_a_quorum_miss_commits_in_order_and_the_retry_dedups() {
         None,
         FollowerAddressing::Resolved,
         None,
-        true,
+        v2,
         None,
     );
     let connected = |h: &NetworkHarness| {

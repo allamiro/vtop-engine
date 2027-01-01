@@ -1946,6 +1946,31 @@ mod tests {
         }
     }
 
+    /// REVIEW B1. Both sets landed and were acknowledged, and nothing of the
+    /// producer is under way. A copy of the first, left behind on a connection
+    /// the client gave up, comes now and meets a late lease. The client never
+    /// sends that set again, so its next one must still be taken.
+    #[test]
+    fn review_a_late_copy_of_a_landed_set_holds_nothing_back() {
+        let (_dir, broker) = broker();
+        let bridge = bridge(Arc::clone(&broker));
+        let set = |first| {
+            bridge
+                .produce(
+                    "events",
+                    &[batch(&[("a", None)])],
+                    Some(of_producer_7(first)),
+                )
+                .map(|appended| appended.base_offset)
+        };
+        assert_eq!((set(0), set(1)), (Ok(0), Ok(1)));
+        lease_asked_for(&broker, 14);
+        assert_eq!(set(0), Err(ErrorCode::NotLeaderOrFollower));
+        lease_asked_for(&broker, 0);
+        let tries: Vec<_> = (0..20).map(|_| set(2)).collect();
+        assert!(tries.contains(&Ok(2)), "never taken: {tries:?}");
+    }
+
     /// #596: the sets of a producer that are under way span no more than the
     /// log's retry window. One that would push the oldest out waits for it, and
     /// one that is alone goes, however large it is.

@@ -968,3 +968,52 @@ fn a_set_is_known_by_its_batch_headers() {
     assert_eq!(declared_set(&[]), None);
     assert_eq!(declared_set(&[0xff; 200]), None);
 }
+
+/// REVIEW A1. A set is refused first with a code that is sent again (here the
+/// node did not lead yet), is sent again, and then fails for good: a record this
+/// gateway never takes. Nobody sends it a third time, so the set behind it is
+/// out of order for good, and has to hear that.
+#[tokio::test]
+async fn review_a_retry_that_fails_for_good_ends_the_excuse() {
+    let bridge = Arc::new(Scripted::default());
+    let served = serve(bridge.clone(), |_| {}).await;
+    let mut socket = served.connect().await;
+    send(&mut socket, [0, 1]).await;
+    bridge.end(0, Err(ErrorCode::NotLeaderOrFollower));
+    assert_eq!(told(&mut socket).await, (0, ELSEWHERE));
+    bridge.end(1, Err(ErrorCode::NotLeaderOrFollower));
+    assert_eq!(told(&mut socket).await, (1, ELSEWHERE));
+    send(&mut socket, [0, 1]).await;
+    bridge.end(0, Err(ErrorCode::InvalidRecord));
+    assert_eq!(
+        told(&mut socket).await,
+        (0, ErrorCode::InvalidRecord.as_i16())
+    );
+    bridge.end(1, Err(ErrorCode::OutOfOrderSequenceNumber));
+    assert_eq!(told(&mut socket).await, (1, OUT_OF_ORDER));
+}
+
+/// REVIEW A2. Sets 0 and 1 both fail. 0 is sent again while the answer to 1 is
+/// still owed, with the new set 2 right behind it, as a client does whose queue
+/// has nothing else to send. 0 lands. 2 is still only behind 1, which the
+/// client was told to send again.
+#[tokio::test]
+async fn review_the_second_failed_set_still_explains_a_later_one() {
+    let bridge = Arc::new(Scripted::default());
+    let served = serve(bridge.clone(), |_| {}).await;
+    let mut socket = served.connect().await;
+    send(&mut socket, [0, 1]).await;
+    bridge.place(0);
+    bridge.place(1);
+    bridge.end(0, Err(ErrorCode::RequestTimedOut));
+    assert_eq!(told(&mut socket).await, (0, TIMED_OUT));
+    send(&mut socket, [0, 2]).await;
+    bridge.place(0);
+    bridge.place(2);
+    bridge.end(1, Err(ErrorCode::RequestTimedOut));
+    assert_eq!(told(&mut socket).await, (1, TIMED_OUT));
+    bridge.end(0, Ok(()));
+    assert_eq!(told(&mut socket).await, (0, OK));
+    bridge.end(2, Err(ErrorCode::OutOfOrderSequenceNumber));
+    assert_eq!(told(&mut socket).await, (2, TIMED_OUT));
+}

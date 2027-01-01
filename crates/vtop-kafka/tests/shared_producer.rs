@@ -1167,3 +1167,591 @@ fn a_stock_idempotent_producer_keeps_its_order_through_lost_rounds() {
         groups.commits_total()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review of #596.
+// ---------------------------------------------------------------------------
+
+/// REVIEW C. One set at a time, each acknowledged by a quorum, and more of them
+/// than the retry window holds. The answer to the first is lost, and the leader
+/// is killed: it comes back with the mark it last stored, which is an old one.
+/// The client sends the first set again. It was delivered, and there is nothing
+/// else the client can send before it is told so.
+#[test]
+fn review_a_retry_below_the_window_ends_after_a_leader_restart() {
+    const SET: usize = 4_000;
+    let c = cluster_with_groups();
+    let who = |first: usize| {
+        Some(Sequenced {
+            producer_id: 7,
+            producer_epoch: 0,
+            first_sequence: i32::try_from(first).unwrap(),
+        })
+    };
+    let many = vec!["x"; SET];
+    assert_eq!(c.produce_as(&["first"], who(0)), Ok(0));
+    for i in 0..17 {
+        let first = 1 + i * SET;
+        assert_eq!(c.produce_as(&many, who(first)), Ok(first as i64));
+    }
+    let Cluster {
+        _dirs: dirs,
+        range,
+        meta,
+        broker,
+        followers: _followers,
+        rounds,
+        bridge,
+    } = c;
+    drop((bridge, broker));
+    let log = vtop_log::SegmentSet::open_in(&vtop_log::env::Env::real(), dirs[0].path())
+        .unwrap()
+        .expect("the leader's log");
+    let epochs = ProducerEpochJournal::open(dirs[0].path().join("epochs")).unwrap();
+    let broker = LocalBroker::with_replication(
+        log,
+        epochs,
+        range,
+        EPOCH,
+        meta,
+        LEADER,
+        Some(ClusterCommittedOffset::new(0)),
+        Some(rounds as Arc<dyn ReplicaSet>),
+    )
+    .unwrap();
+    let bridge = NativeBridge::new(
+        Arc::new(broker),
+        NativeBridgeConfig {
+            topic: TOPIC.to_owned(),
+            producer_id: PRODUCER,
+            durability: Durability::Quorum,
+            fetch_max_records: 1024,
+            max_append_records: 4096,
+            max_append_bytes: 4 << 20,
+        },
+    )
+    .unwrap();
+    let retry = |values: &[&str], first| {
+        bridge
+            .produce(TOPIC, &[batch(values)], who(first))
+            .map(|appended| appended.base_offset)
+    };
+    let tries: Vec<_> = (0..20).map(|_| retry(&["first"], 0)).collect();
+    println!("the first set, sent again: {tries:?}");
+    let last = 1 + 16 * SET;
+    println!("the last set, sent again: {:?}", retry(&many, last));
+    println!("the next set: {:?}", retry(&["next"], last + SET));
+    assert!(
+        tries.contains(&Err(ErrorCode::DuplicateSequenceNumber)),
+        "every retry of a delivered set is told to retry: {tries:?}"
+    );
+}
+
+/// Storage whose next sync fails when asked to.
+struct Flaky {
+    inner: vtop_log::env::RealStorage,
+    fail: Arc<AtomicBool>,
+}
+
+struct FlakyFile {
+    inner: Box<dyn vtop_log::env::StorageFile>,
+    fail: Arc<AtomicBool>,
+}
+
+fn sync_may_pass(fail: &AtomicBool) -> std::io::Result<()> {
+    match fail.swap(false, Ordering::SeqCst) {
+        true => Err(std::io::Error::other("injected fsync failure")),
+        false => Ok(()),
+    }
+}
+
+impl std::io::Read for FlakyFile {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buffer)
+    }
+}
+
+impl std::io::Write for FlakyFile {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buffer)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl std::io::Seek for FlakyFile {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(position)
+    }
+}
+
+impl vtop_log::env::StorageFile for FlakyFile {
+    fn sync_data(&mut self) -> std::io::Result<()> {
+        sync_may_pass(&self.fail)?;
+        self.inner.sync_data()
+    }
+    fn set_len(&mut self, len: u64) -> std::io::Result<()> {
+        self.inner.set_len(len)
+    }
+    fn len(&self) -> std::io::Result<u64> {
+        self.inner.len()
+    }
+}
+
+impl vtop_log::env::Storage for Flaky {
+    fn open(
+        &self,
+        path: &std::path::Path,
+        mode: vtop_log::env::OpenMode,
+    ) -> std::io::Result<Box<dyn vtop_log::env::StorageFile>> {
+        Ok(Box::new(FlakyFile {
+            inner: self.inner.open(path, mode)?,
+            fail: Arc::clone(&self.fail),
+        }))
+    }
+    fn read(&self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+        self.inner.read(path)
+    }
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove_file(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.inner.remove_file(path)
+    }
+    fn exists(&self, path: &std::path::Path) -> std::io::Result<bool> {
+        self.inner.exists(path)
+    }
+    fn read_dir(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<Vec<vtop_log::env::DirEntryInfo>> {
+        self.inner.read_dir(path)
+    }
+    fn sync_dir(&self, path: &std::path::Path) -> std::io::Result<()> {
+        sync_may_pass(&self.fail)?;
+        self.inner.sync_dir(path)
+    }
+}
+
+/// [`cluster_with_groups`] with the leader's log on `storage`.
+fn cluster_on(format: Format, fail: Arc<AtomicBool>) -> Cluster {
+    let c = cluster_with_groups();
+    let Cluster {
+        _dirs: mut dirs,
+        range,
+        meta,
+        broker,
+        followers,
+        rounds,
+        bridge,
+    } = c;
+    drop((bridge, broker));
+    let env = vtop_log::env::Env {
+        storage: Arc::new(Flaky {
+            inner: vtop_log::env::RealStorage,
+            fail,
+        }),
+        ..vtop_log::env::Env::real()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("range.active");
+    let lineage = RangeLineage {
+        range_id: range.range_id,
+        generation: range.range_generation,
+        key_range: KeyRange::full(),
+        parents: Vec::new(),
+    };
+    let log = match format {
+        Format::V1 => ActiveSegment::create_in(
+            &env,
+            path,
+            SegmentDescriptor {
+                segment_id: Uuid::from_u128(0xD7),
+                topic: range.topic.clone(),
+                topic_epoch: range.topic_epoch,
+                lineage,
+                base_offset: 0,
+            },
+            SegmentConfig::default(),
+        ),
+        Format::V2 => ActiveSegment::create_v2_in(
+            &env,
+            path,
+            SegmentDescriptorV2 {
+                segment_id: Uuid::from_u128(0xD7),
+                topic: range.topic.clone(),
+                topic_epoch: range.topic_epoch,
+                lineage,
+                base_offset: 0,
+                segment_generation: 0,
+                creation_node_id: LEADER,
+                creation_fencing_epoch: EPOCH,
+            },
+            SegmentConfigV2::default(),
+        ),
+    }
+    .unwrap();
+    let epochs = ProducerEpochJournal::open(dir.path().join("epochs")).unwrap();
+    dirs.push(dir);
+    let broker = LocalBroker::with_replication(
+        log,
+        epochs,
+        range.clone(),
+        EPOCH,
+        meta.clone(),
+        LEADER,
+        Some(ClusterCommittedOffset::new(0)),
+        Some(Arc::clone(&rounds) as Arc<dyn ReplicaSet>),
+    )
+    .unwrap()
+    .with_group_commit(GroupCommitConfig {
+        max_delay: Duration::ZERO,
+        max_records: 8,
+        max_bytes: 4 << 20,
+        max_pending_requests: 7,
+    })
+    .unwrap();
+    let broker = Arc::new(broker);
+    let bridge = NativeBridge::new(
+        Arc::clone(&broker),
+        NativeBridgeConfig {
+            topic: TOPIC.to_owned(),
+            producer_id: PRODUCER,
+            durability: Durability::Quorum,
+            fetch_max_records: 1024,
+            max_append_records: 4,
+            max_append_bytes: 4 << 20,
+        },
+    )
+    .unwrap();
+    Cluster {
+        _dirs: dirs,
+        range,
+        meta,
+        broker,
+        followers,
+        rounds,
+        bridge: Arc::new(bridge),
+    }
+}
+
+struct Dice(u64);
+
+impl Dice {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn roll(&mut self, sides: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 11) % sides
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Style {
+    /// After a failure, one request at a time until the failed ones are done.
+    Java,
+    /// Failed ones again in order with others behind them, and a set that lands
+    /// stands for the ones before it that wait to be sent again.
+    Librdkafka,
+}
+
+struct Strict {
+    addr: SocketAddr,
+    id: i64,
+    style: Style,
+    dice: Dice,
+    sets: std::collections::BTreeMap<i32, Vec<String>>,
+    /// Next to be sent for the first time.
+    fresh: VecDeque<i32>,
+    again: std::collections::BTreeSet<i32>,
+    under_way: VecDeque<(i32, i32)>,
+    correlation: i32,
+    out_of_order: Vec<String>,
+    history: VecDeque<String>,
+}
+
+impl Strict {
+    fn note(&mut self, line: String) {
+        self.history.push_back(line);
+        if self.history.len() > 80 {
+            self.history.pop_front();
+        }
+    }
+
+    fn next_to_send(&self) -> Option<i32> {
+        if self.under_way.len() >= 5 {
+            return None;
+        }
+        if let Some(again) = self.again.first().copied() {
+            let first_under_way = self.under_way.iter().map(|(_, first)| *first).min();
+            let waits = self.style == Style::Java && first_under_way.is_some_and(|f| f < again);
+            return (!waits).then_some(again);
+        }
+        self.fresh.front().copied()
+    }
+
+    fn request(&mut self, first: i32) -> Vec<u8> {
+        let records: Vec<Record> = self.sets[&first]
+            .iter()
+            .enumerate()
+            .map(|(index, value)| Record {
+                offset: index as i64,
+                timestamp_millis: 1_700_000_000_000,
+                key: None,
+                value: Some(value.as_bytes().to_vec()),
+                headers: Vec::new(),
+            })
+            .collect();
+        let records = RecordBatch::encode(0, self.id, 0, first, &records);
+        let timeout_ms = [30, 200, 5_000, 5_000][self.dice.roll(4) as usize];
+        self.correlation += 1;
+        let mut e = vtop_kafka::Encoder::new();
+        e.i16(0);
+        e.i16(8);
+        e.i32(self.correlation);
+        e.string("strict");
+        e.nullable_string(None);
+        e.i16(-1);
+        e.i32(timeout_ms);
+        e.array_len(1);
+        e.string(TOPIC);
+        e.array_len(1);
+        e.i32(0);
+        e.nullable_bytes(Some(&records));
+        let body = e.into_vec();
+        let mut frame = (body.len() as i32).to_be_bytes().to_vec();
+        frame.extend(body);
+        frame
+    }
+
+    /// Send everything, until every set is acknowledged.
+    fn run(mut self, drops: bool) -> Vec<String> {
+        use std::io::{Read as _, Write as _};
+        let mut progress = Instant::now();
+        'connection: loop {
+            let moved: Vec<i32> = self.under_way.drain(..).map(|(_, first)| first).collect();
+            self.again.extend(moved);
+            self.note("connects".to_owned());
+            let mut socket = std::net::TcpStream::connect(self.addr).unwrap();
+            socket.set_nodelay(true).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_millis(1)))
+                .unwrap();
+            let mut heard: Vec<u8> = Vec::new();
+            loop {
+                if self.fresh.is_empty() && self.again.is_empty() && self.under_way.is_empty() {
+                    return self.out_of_order;
+                }
+                assert!(
+                    progress.elapsed() < Duration::from_secs(40),
+                    "{:?} producer {} is told to retry for ever: again {:?}, under way {:?}, \
+                     history {:#?}",
+                    self.style,
+                    self.id,
+                    self.again,
+                    self.under_way,
+                    self.history
+                );
+                while let Some(first) = self.next_to_send() {
+                    if !self.again.remove(&first) {
+                        self.fresh.pop_front();
+                    }
+                    let frame = self.request(first);
+                    self.note(format!("sends {first} as {}", self.correlation));
+                    self.under_way.push_back((self.correlation, first));
+                    let cut = drops && self.dice.roll(60) == 0;
+                    if cut {
+                        let some = self.dice.roll(frame.len() as u64 + 1) as usize;
+                        let _ = socket.write_all(&frame[..some]);
+                        self.note("drops the connection".to_owned());
+                        continue 'connection;
+                    }
+                    if socket.write_all(&frame).is_err() {
+                        continue 'connection;
+                    }
+                    if self.dice.roll(6) == 0 {
+                        break;
+                    }
+                }
+                let mut buffer = [0_u8; 4096];
+                match socket.read(&mut buffer) {
+                    Ok(0) => continue 'connection,
+                    Ok(read) => heard.extend_from_slice(&buffer[..read]),
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(_) => continue 'connection,
+                }
+                while heard.len() >= 4 {
+                    let len = i32::from_be_bytes(heard[..4].try_into().unwrap()) as usize;
+                    if heard.len() < 4 + len {
+                        break;
+                    }
+                    let frame: Vec<u8> = heard.drain(..4 + len).skip(4).collect();
+                    let correlation = i32::from_be_bytes(frame[..4].try_into().unwrap());
+                    let (expected, first) = self.under_way.pop_front().unwrap();
+                    assert_eq!(correlation, expected, "answers out of order");
+                    // topics, name, partitions, index, error.
+                    let at = 4 + 4 + 2 + TOPIC.len() + 4 + 4;
+                    let code = i16::from_be_bytes(frame[at..at + 2].try_into().unwrap());
+                    self.note(format!("{first} ({correlation}) is answered {code}"));
+                    match code {
+                        0 | 46 => {
+                            progress = Instant::now();
+                            if self.style == Style::Librdkafka {
+                                self.again.retain(|waiting| *waiting > first);
+                            }
+                        }
+                        45 => {
+                            let told = format!(
+                                "set {first} of {} told out of order; again {:?}, under way {:?}, \
+                                 history {:#?}",
+                                self.id, self.again, self.under_way, self.history
+                            );
+                            self.out_of_order.push(told);
+                            self.again.insert(first);
+                        }
+                        3 | 6 | 7 | 56 => {
+                            self.again.insert(first);
+                            std::thread::sleep(Duration::from_millis(self.dice.roll(4)));
+                        }
+                        other => panic!("set {first}: code {other}; {:#?}", self.history),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn storm(seed: u64, max_in_flight: usize) {
+    const PRODUCERS: i64 = 3;
+    const RECORDS: usize = 300;
+    let mut dice = Dice::new(seed);
+    let style = [Style::Java, Style::Librdkafka][(seed % 2) as usize];
+    let format = [Format::V1, Format::V2][(seed / 2 % 2) as usize];
+    let drops = seed / 4 % 2 == 0;
+    let fail = Arc::new(AtomicBool::new(false));
+    let c = cluster_on(format, Arc::clone(&fail));
+    c.rounds.resends.store(true, Ordering::SeqCst);
+    c.next_rounds((0..20_000).map(|_| match dice.roll(12) {
+        0 => Round::Lost,
+        1..=5 => {
+            let pause = Duration::from_millis(dice.roll(6));
+            Round::Then(Box::new(move || std::thread::sleep(pause)))
+        }
+        _ => Round::Reached,
+    }));
+    let (addr, _runtime) = gateway_with(c.bridge.clone(), None, max_in_flight);
+    let done = Arc::new(AtomicBool::new(false));
+    let trouble = {
+        let (meta, done, fail) = (c.meta.clone(), Arc::clone(&done), Arc::clone(&fail));
+        let mut dice = Dice::new(seed + 1_000_003);
+        std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20 + dice.roll(60)));
+                match dice.roll(3) {
+                    0 => fail.store(true, Ordering::SeqCst),
+                    _ => {
+                        asked_for_the_lease(&meta, 14);
+                        std::thread::sleep(Duration::from_millis(1 + dice.roll(15)));
+                        asked_for_the_lease(&meta, 0);
+                    }
+                }
+            }
+            fail.store(false, Ordering::SeqCst);
+        })
+    };
+    let producers: Vec<_> = (0..PRODUCERS)
+        .map(|index| {
+            let mut dice = Dice::new(seed * 31 + index as u64 + 7);
+            let mut sets = std::collections::BTreeMap::new();
+            let mut first = 0;
+            while first < RECORDS {
+                // Up to 6 records, and an append takes 4: some sets are split.
+                let count = (1 + dice.roll(6) as usize).min(RECORDS - first);
+                let values = (first..first + count)
+                    .map(|i| format!("{index}-{i:05}"))
+                    .collect();
+                sets.insert(first as i32, values);
+                first += count;
+            }
+            let client = Strict {
+                addr,
+                id: 100 + index,
+                style,
+                dice,
+                fresh: sets.keys().copied().collect(),
+                sets,
+                again: Default::default(),
+                under_way: VecDeque::new(),
+                correlation: 0,
+                out_of_order: Vec::new(),
+                history: VecDeque::new(),
+            };
+            std::thread::spawn(move || client.run(drops))
+        })
+        .collect();
+    let ended: Vec<_> = producers.into_iter().map(|p| p.join()).collect();
+    done.store(true, Ordering::SeqCst);
+    trouble.join().unwrap();
+    asked_for_the_lease(&c.meta, 0);
+    let what = format!("seed {seed} {style:?} {format:?} drops {drops}");
+    let mut out_of_order = Vec::new();
+    for end in ended {
+        out_of_order.extend(end.unwrap_or_else(|_| panic!("{what}: a producer ended badly")));
+    }
+    let log = c.read();
+    for index in 0..PRODUCERS {
+        let prefix = format!("{index}-");
+        let its: Vec<&String> = log.iter().filter(|v| v.starts_with(&prefix)).collect();
+        let sent: Vec<String> = (0..RECORDS).map(|i| format!("{index}-{i:05}")).collect();
+        assert!(
+            its.iter().copied().eq(sent.iter()),
+            "{what}: producer {index} has {} records in the log: {its:?}",
+            its.len()
+        );
+    }
+    let groups = c.broker.group_commit().unwrap().metrics();
+    println!(
+        "{what}: in flight {max_in_flight}, {} requests in {} groups, {} overlapped, {} told out \
+         of order",
+        groups.requests_total(),
+        groups.commits_total(),
+        groups.overlapped_total(),
+        out_of_order.len()
+    );
+    if max_in_flight > 1 {
+        assert!(out_of_order.is_empty(), "{what}: {}", out_of_order[0]);
+    }
+}
+
+/// REVIEW E. Strict clients of both kinds against lost rounds, late leases,
+/// failed syncs of the leader, short deadlines, a small queue and dropped
+/// connections, all at once.
+#[test]
+fn review_storm() {
+    let number = |name: &str, or: u64| {
+        std::env::var(name).map_or(or, |value| value.parse().expect("a number"))
+    };
+    let (from, count) = (number("REVIEW_FROM", 0), number("REVIEW_SEEDS", 8));
+    let max_in_flight = number("REVIEW_IN_FLIGHT", 5) as usize;
+    let mut bad = Vec::new();
+    for seed in from..from + count {
+        let ran = catch_unwind(AssertUnwindSafe(|| storm(seed, max_in_flight)));
+        if let Err(problem) = ran {
+            let said = problem
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_else(|| "?".to_owned());
+            println!("BAD seed {seed}: {said}");
+            bad.push(seed);
+        }
+    }
+    assert!(bad.is_empty(), "bad seeds: {bad:?}");
+}
