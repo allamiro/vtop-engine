@@ -21,7 +21,21 @@ from kafka_compare import run  # noqa: E402
 
 COLUMNS = ["size", "producers", "variant", "rep", "status", "records_per_sec", "mib_per_sec", "p50_ms", "p99_ms",
            "wall_s", "requests", "groups", "fsync_ms_per_group", "replicate_ms_per_group", "commit_ms_per_group",
-           "overlapped", "note"]
+           "overlapped", "host_busy_pct", "host_iowait_pct", "host_steal_pct", "note"]
+
+
+def cpu_ticks() -> list[int]:
+    """The host's CPU time so far: user, nice, system, idle, iowait, irq, softirq, steal."""
+    with open("/proc/stat") as handle:
+        return [int(field) for field in handle.readline().split()[1:9]]
+
+
+def cpu_share(before: list[int], after: list[int]) -> dict[str, float]:
+    """Where the host's CPU time went. A rate measured on a host with none left is the host's, not the system's."""
+    moved = [b - a for a, b in zip(before, after)]
+    total = max(1, sum(moved))
+    return {"host_busy_pct": round(100 * (total - moved[3] - moved[4]) / total, 1),
+            "host_iowait_pct": round(100 * moved[4] / total, 1), "host_steal_pct": round(100 * moved[7] / total, 1)}
 
 
 def per_group(moved: dict[str, float]) -> dict[str, object]:
@@ -55,7 +69,9 @@ def one(variant: tuple[str, str, str, str], size: int, seconds: float, producers
             raise RuntimeError(f"second warm-up: {note}")
         records = max(20_000, int(warm.records_per_sec * seconds))
         before = run.parse_counters(run.scrape_leader_metrics(system)) if system == "vtop" else {}
+        ticks = cpu_ticks()
         result, note, wall, _ = run.run_producers(ctx, system, records, size, -1, 300)
+        row.update(cpu_share(ticks, cpu_ticks()))
         after = run.parse_counters(run.scrape_leader_metrics(system)) if system == "vtop" else {}
         row["wall_s"] = round(wall, 1)
         if result is None:
@@ -99,12 +115,12 @@ def main() -> int:
                 writer.writerow(row)
                 handle.flush()
     lines = [f"### {args.size} B, {args.producers} producer(s), {args.reps} repetitions", "",
-             "| variant | records/s, median (min to max) | p50 ms | p99 ms | requests per group | fsync, replicate ms |",
-             "|---|---|---|---|---|---|"]
+             "| variant | records/s, median (min to max) | p50 ms | p99 ms | requests per group | fsync, replicate ms | host CPU busy |",
+             "|---|---|---|---|---|---|---|"]
     for name, *_ in variants:
         good = [r for r in rows if r["variant"] == name and r["status"] == "ok"]
         if not good:
-            lines.append(f"| {name} | all failed | | | | |")
+            lines.append(f"| {name} | all failed | | | | | |")
             continue
         def mid(key: str) -> float:
             return statistics.median(float(r[key]) for r in good if r.get(key) not in (None, ""))
@@ -112,7 +128,8 @@ def main() -> int:
         shared = f"{mid('requests') / max(1.0, mid('groups')):.2f}" if good[0].get("groups") else ""
         phases = f"{mid('fsync_ms_per_group')}, {mid('replicate_ms_per_group')}" if shared else ""
         lines.append(f"| {name} ({len(good)}/{args.reps}) | {statistics.median(rates):,.0f} ({min(rates):,.0f} to "
-                     f"{max(rates):,.0f}) | {mid('p50_ms'):.0f} | {mid('p99_ms'):.0f} | {shared} | {phases} |")
+                     f"{max(rates):,.0f}) | {mid('p50_ms'):.0f} | {mid('p99_ms'):.0f} | {shared} | {phases} "
+                     f"| {mid('host_busy_pct'):.0f}% |")
     text = "\n".join(lines) + "\n"
     print(text)
     with open(os.path.join(args.out, "summary.md"), "w") as handle:
