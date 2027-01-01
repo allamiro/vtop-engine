@@ -1,0 +1,356 @@
+# Proof for try/596-both (#596). This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/596-both]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-2-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  checks:
+    name: naming, registry, docs, patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Naming and substantiation
+        run: |
+          bash scripts/check-naming.sh
+          bash scripts/check-egress-claims.sh
+      - name: Format registry, surface removals, threat map, action pins
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+          python scripts/check-format-registry.py --base 9380c39cd
+          python scripts/check-surface-deprecations.py --base 9380c39cd
+          python scripts/check-threat-map.py
+          python scripts/check-action-pins.py
+      - name: The re-introduction patches still apply
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null \
+              || { echo "::error::$patch no longer applies to this tree; refresh it"; exit 1; }
+          done
+      - name: Every piece of handling the red proof removes is there once
+        run: python .github/scratch/red_proof.py --check
+      - name: Docs
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+          python scripts/check-docs-yaml.py
+          python scripts/check-config-reference.py
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  clippy:
+    name: fmt + clippy, and a check on the minimum version (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, 1.94.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As ci.yml does it: main has a lint of its own on the older clippy.
+      - if: matrix.toolchain != 'stable'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-log, vtop-broker, vtop-kafka, vtop-node]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -o pipefail
+          cargo test -p "$PACKAGE" --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test.log"
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log-${{ matrix.package }}
+          path: ${{ runner.temp }}/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Each commit stands by itself. The fourth is this head without the proof, which
+  # the jobs above test.
+  each-commit:
+    name: commit ${{ matrix.commit.number }} by itself
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        commit:
+          - { number: 1, ref: HEAD~4, packages: -p vtop-broker -p vtop-node }
+          - { number: 2, ref: HEAD~3, packages: -p vtop-log -p vtop-broker -p vtop-node }
+          - { number: 3, ref: HEAD~2, packages: -p vtop-broker -p vtop-kafka }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Go to the commit
+        env:
+          REF: ${{ matrix.commit.ref }}
+        run: git checkout --quiet "$REF" && git log -1 --oneline
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - env:
+          PACKAGES: ${{ matrix.commit.packages }}
+        run: |
+          # shellcheck disable=SC2086
+          cargo test $PACKAGES --locked --no-fail-fast
+
+  loom:
+    name: loom model (group commit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: loom
+      - env:
+          RUSTFLAGS: --cfg vtop_loom
+        run: cargo test -p vtop-broker --lib --release --locked loom_model
+
+  # The tests that depend on the order of threads, many times over, four at a
+  # time so that they also meet a busy machine.
+  repeat:
+    name: concurrency tests, 128 times (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: a new epoch, and new numbers
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: a_new_epoch_goes_on sets_behind_one_that sets_numbered_again
+          - part: alone, or refused
+            package: vtop-kafka
+            target: --lib
+            filter: a_request_for_two_partitions an_unacknowledged_set a_set_past_the_highest
+          - part: numbers from 0 again
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: sequence_limit
+          # These open the leader's log again, now with the marker's thread.
+          - part: a leader that was killed
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: five_sets a_late_copy two_late several_retries_below
+          - part: storm, like java
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: producers_like_java
+          - part: storm, like librdkafka
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: producers_like_librdkafka
+          - part: storm, one at a time
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: producers_one_set_at_a_time
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Repeat
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET: ${{ matrix.target }}
+          FILTER: ${{ matrix.filter }}
+        run: python3 -u .github/scratch/repeat.py
+
+  red:
+    name: red without the handling (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Every test fails without its handling
+        run: python3 -u .github/scratch/red_proof.py --shard ${{ matrix.shard }}/6
+
+  # Real nodes. Those with a Kafka listener run with the key at 5 and once at the
+  # default (40 is there for the key and has it set). The others, which cut, repair
+  # or promote a replica or open again over the floor the last run left, have no
+  # such key:
+  #   04, 25  the leader is killed under load        05, 05b  a follower's disk is full, or cannot sync
+  #   09, 14  another replica takes over             12   a replica is replaced and repaired
+  #   13      an orderly stop, the last floor write  23   an acknowledged suffix over a failover
+  #   29      all restart and the leader is ahead    35   a wedged range, and its repair
+  #   38, 39  an inherited record, and a leader that comes back within its lease
+  #   17, 18  Kafka clients against a leader         27, 28   failover of a librdkafka and of a JVM producer
+  live:
+    name: live chaos, key ${{ matrix.key }} (${{ matrix.scenarios }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: "5", scenarios: "17 18 25" }
+          - { key: "5", scenarios: "27 28" }
+          - { key: "5", scenarios: "39 40" }
+          - { key: default, scenarios: "17 18 25" }
+          - { key: default, scenarios: "27 28 39" }
+          - { key: none, scenarios: "04 05 05b 09" }
+          - { key: none, scenarios: "12 13 14 23" }
+          - { key: none, scenarios: "29 35 38" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+      - name: Install a stock Kafka client
+        run: scripts/live-chaos/install-kafka-client.sh
+      - name: Build harness binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+      - name: Set the key in every config the scenarios write
+        if: matrix.key == '5'
+        run: |
+          set -euo pipefail
+          sed -i '/echo "kafka: {/s/ }"$/, max_in_flight_produce: 5 }"/' scripts/live-chaos/scenarios/*.sh
+          # shellcheck disable=SC2016
+          sed -i 's/^  echo "  node_id: $n"$/&\n  echo "  max_in_flight_produce: 5"/' scripts/live-chaos/lib.sh
+          git diff --stat
+          changed=$(grep -l max_in_flight_produce scripts/live-chaos/lib.sh scripts/live-chaos/scenarios/{17,18,25}-*.sh | wc -l)
+          [[ "$changed" -eq 4 ]]
+      - name: Run the scenarios
+        env:
+          KEY: ${{ matrix.key }}
+          CHAOS_PROFILE: debug
+          CHAOS_SCENARIOS: ${{ matrix.scenarios }}
+          CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: |
+          set -euo pipefail
+          export CHAOS_WORKDIR="$RUNNER_TEMP/chaos"
+          scripts/live-chaos/run-all.sh
+          echo "== runs with the key at 5"
+          for run in "$CHAOS_WORKDIR"/*/; do
+            with=$({ grep -rl "max_in_flight_produce: 5" "$run" || true; } | wc -l)
+            echo "$(basename "$run"): $with configs"
+            if [[ "$KEY" == 5 ]]; then [[ "$with" -gt 0 ]]; else [[ "$with" -eq 0 ]]; fi
+          done
+          echo "== results"
+          grep -rh "^PIPELINED_STALL\|^KAFKA_FAILOVER\|^LEADER_RESTART" "$CHAOS_WORKDIR" | sort -u || true
+          echo "== sets held, and answers changed from out of order to retry"
+          { grep -rh "native produce held" "$CHAOS_WORKDIR" || true; } | wc -l
+          { grep -rh "kafka produce told to retry" "$CHAOS_WORKDIR" || true; } | wc -l
+          echo "== floors that could not be stored, and threads that did not start"
+          grep -rhE "committed-floor persist failed|could not start the thread" "$CHAOS_WORKDIR" | sort | uniq -c | head || true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs-${{ matrix.key }}-${{ strategy.job-index }}
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: ignore
+          retention-days: 7
