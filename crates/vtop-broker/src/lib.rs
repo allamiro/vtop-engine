@@ -1073,6 +1073,17 @@ pub struct LeaderBounds {
     pub mark_waits: bool,
 }
 
+/// What a leader's log holds of one producer at one epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProducerProgress {
+    /// The sequence the log takes next: every one below it is in the log.
+    pub next: u64,
+    /// Every sequence below it is as safe as an acknowledgement says: on a
+    /// quorum below the committed mark, or on this leader's disk for a producer
+    /// that asks for no more. Zero where the log cannot tell.
+    pub acknowledged: u64,
+}
+
 /// Why a leader does not serve.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Refusal {
@@ -2769,6 +2780,33 @@ impl LocalBroker {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.segment.next_sequence(stored_id, stored_epoch)
+    }
+
+    /// Where `producer_id` stands at `producer_epoch`: what is in the log, and
+    /// how much of it may be acknowledged at `durability`. Waits for an append,
+    /// which holds the log through its fsync.
+    pub fn producer_progress(
+        &self,
+        producer_id: Uuid,
+        producer_epoch: u64,
+        durability: WireDurability,
+    ) -> ProducerProgress {
+        let (stored_id, stored_epoch) = self.stored_producer(producer_id, producer_epoch);
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let log = &state.segment;
+        let held = log.committed_offset();
+        let safe_below = match (durability, &self.cluster_committed) {
+            (WireDurability::Quorum, Some(mark)) => mark.get().min(held),
+            (WireDurability::Quorum, None) => 0,
+            _ => held,
+        };
+        ProducerProgress {
+            next: log.next_sequence(stored_id, stored_epoch),
+            acknowledged: log.first_sequence_from(stored_id, stored_epoch, safe_below),
+        }
     }
 
     /// The producer and epoch a record of the two is written with.
