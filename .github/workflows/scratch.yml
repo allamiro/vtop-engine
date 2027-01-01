@@ -1,0 +1,322 @@
+# Proof for try/sequence-limit (#596). This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/sequence-limit]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+  MAIN: 7bf1680d8cf51e46fa5682ba12ec6743af061b56
+
+jobs:
+  checks:
+    name: naming, registry, docs, patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Naming and substantiation
+        run: |
+          bash scripts/check-naming.sh
+          bash scripts/check-egress-claims.sh
+      - name: Format registry, surface removals, threat map, action pins
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+          python scripts/check-format-registry.py --base "$MAIN"
+          python scripts/check-surface-deprecations.py --base "$MAIN"
+          python scripts/check-threat-map.py
+          python scripts/check-action-pins.py
+      - name: The re-introduction patches still apply
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null \
+              || { echo "::error::$patch no longer applies to this tree; refresh it"; exit 1; }
+          done
+      - name: Docs
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+          python scripts/check-docs-yaml.py
+          python scripts/check-config-reference.py
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  clippy:
+    name: fmt + clippy, and a check on the minimum version (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, 1.94.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As ci.yml does it: main has a lint of its own on the older clippy.
+      - if: matrix.toolchain != 'stable'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-kafka, vtop-broker, vtop-log, vtop-node]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -o pipefail
+          cargo test -p "$PACKAGE" --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test.log"
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log-${{ matrix.package }}
+          path: ${{ runner.temp }}/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  red:
+    name: red on main and without each piece
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - run: python3 -u .github/scratch/red.py
+
+  repeat:
+    name: the new tests, 128 times
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - env:
+          PACKAGE: vtop-kafka
+          TARGET: --test shared_producer
+          FILTER: "sequence_limit::"
+        run: python3 -u .github/scratch/repeat.py
+
+  # Real clients whose counter is put near the end, against the gateway, the
+  # broker and the log of the tests.
+  clients:
+    name: ${{ matrix.client }}, ${{ matrix.source }}${{ matrix.drop == '1' && ', connection dropped' || '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [librdkafka, java]
+        source: [main, fix, out of order, refused for good]
+        drop: ["0"]
+        include:
+          - { client: librdkafka, source: main, drop: "1" }
+          - { client: librdkafka, source: fix, drop: "1" }
+          - { client: "librdkafka, ten records in a batch", source: main, drop: "0" }
+          - { client: java, source: main, drop: "1" }
+          - { client: java, source: fix, drop: "1" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: librdkafka of Cargo.lock, with its first sequence set
+        if: matrix.client != 'java'
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          from=$(cargo metadata --locked --all-features --format-version 1 \
+            | jq -er '.packages[] | select(.name == "rdkafka-sys") | .manifest_path')
+          cp -r "$(dirname "$from")/librdkafka" "$RUNNER_TEMP/rd"
+          chmod -R u+w "$RUNNER_TEMP/rd"
+          python3 .github/scratch/clients/patch_librdkafka.py "$RUNNER_TEMP/rd"
+          cmake -S "$RUNNER_TEMP/rd" -B "$RUNNER_TEMP/rd/b" -DCMAKE_BUILD_TYPE=Release -DRDKAFKA_BUILD_TESTS=OFF \
+            -DRDKAFKA_BUILD_EXAMPLES=OFF -DWITH_SSL=OFF -DWITH_CURL=OFF -DWITH_SASL=OFF -DWITH_ZSTD=OFF > /dev/null
+          cmake --build "$RUNNER_TEMP/rd/b" --target rdkafka --parallel 4 > /dev/null
+          mkdir -p "$RUNNER_TEMP/inc/librdkafka" && cp "$RUNNER_TEMP/rd/src/rdkafka.h" "$RUNNER_TEMP/inc/librdkafka/"
+          gcc -Wall -I"$RUNNER_TEMP/inc" .github/scratch/clients/near_the_end.c -o "$RUNNER_TEMP/client" \
+            -L"$RUNNER_TEMP/rd/b/src" -lrdkafka -Wl,-rpath,"$RUNNER_TEMP/rd/b/src"
+          echo "CLIENT=$RUNNER_TEMP/client" >> "$GITHUB_ENV"
+      - name: The Java client of the pinned image
+        if: matrix.client == 'java'
+        env:
+          IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: |
+          set -euo pipefail
+          id=$(docker create "$IMAGE")
+          docker cp "$id:/opt/kafka/libs" "$RUNNER_TEMP/libs"
+          docker rm "$id"
+          ls "$RUNNER_TEMP/libs" | grep kafka-clients
+          java -version
+          mkdir "$RUNNER_TEMP/classes"
+          javac -cp "$RUNNER_TEMP/libs/*" -d "$RUNNER_TEMP/classes" .github/scratch/clients/NearTheEnd.java
+          echo "CLIENT=java -cp '$RUNNER_TEMP/classes:$RUNNER_TEMP/libs/*' NearTheEnd" >> "$GITHUB_ENV"
+      - name: Run
+        env:
+          SOURCE: ${{ matrix.source }}
+          DROP: ${{ matrix.drop }}
+          KIND: ${{ matrix.client }}
+        run: |
+          set -euo pipefail
+          cat .github/scratch/client.rs >> crates/vtop-kafka/tests/shared_producer/sequence_limit.rs
+          native=crates/vtop-kafka/src/native.rs
+          answer() {
+            python3 - "$1" <<'PY'
+          import sys
+          path = "crates/vtop-kafka/src/native.rs"
+          text = open(path).read()
+          old = "code: ErrorCode::RequestTimedOut,\n                                first_missing"
+          assert text.count(old) == 1
+          open(path, "w").write(text.replace(old, old.replace("RequestTimedOut", sys.argv[1])))
+          PY
+          }
+          case "$SOURCE" in
+            main) [[ "$KIND" != *ten* ]] || WANT="one failed"; git show "$(git rev-parse "$MAIN"):$native" > "$RUNNER_TEMP/native.rs"; cp "$RUNNER_TEMP/native.rs" "$native"; EXPECT="${WANT:-lost}" ;;
+            fix) EXPECT="one failed" ;;
+            "out of order") answer OutOfOrderSequenceNumber; EXPECT="not lost"; [[ "$KIND" != librdkafka ]] || EXPECT=fatal ;;
+            "refused for good") answer InvalidRecord; EXPECT="not lost" ;;
+          esac
+          if [[ "$DROP" == 1 && "$SOURCE" == fix ]]; then EXPECT="not lost"; fi
+          if [[ "$DROP" == 1 && "$SOURCE" == main ]]; then EXPECT=either; fi
+          [[ "$KIND" != librdkafka ]] || export SEVERAL=1
+          git diff --stat
+          export EXPECT DROP_PY="$PWD/.github/scratch/clients/drop.py" START=$((2147483647 - 25))
+          cargo test -p vtop-kafka --locked --test shared_producer --no-run
+          for turn in 1 2 3 4 5; do
+            echo "== turn $turn"
+            cargo test -p vtop-kafka --locked --test shared_producer -- --exact --nocapture \
+              sequence_limit::a_real_client_near_its_last_sequence 2>&1 | tee -a "$RUNNER_TEMP/out.log"
+          done
+      - name: Results
+        if: always()
+        run: |
+          grep -h "^RESULT\|^fatal\|^DROP" "$RUNNER_TEMP/out.log" | cut -c1-600
+          { echo '```'; grep -h "^RESULT" "$RUNNER_TEMP/out.log" | cut -c1-300; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # The fix on top of the change that lets a connection have several requests in
+  # the broker (feat/596-pipeline, 42a5d6bef), with one and with five at once.
+  pipeline:
+    name: on the several requests at once
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - run: |
+          set -euo pipefail
+          cp .github/scratch/on-pipeline.patch .github/scratch/repeat.py "$RUNNER_TEMP/"
+          git fetch --quiet --depth 1 origin 42a5d6bef68dc39cdc84de9739aab6c657a64e98
+          git checkout --quiet --force 42a5d6bef68dc39cdc84de9739aab6c657a64e98
+          git apply "$RUNNER_TEMP/on-pipeline.patch"
+          git status --short
+      - name: With the fix, 128 times
+        env:
+          PACKAGE: vtop-kafka
+          TARGET: --test shared_producer
+          FILTER: "sequence_limit::"
+        run: |
+          AT_ONCE=1 python3 -u "$RUNNER_TEMP/repeat.py"
+          AT_ONCE=5 python3 -u "$RUNNER_TEMP/repeat.py"
+      - name: All tests of the crate
+        run: AT_ONCE=5 cargo test -p vtop-kafka --locked --no-fail-fast
+      - name: Red without it
+        run: |
+          git checkout --quiet 42a5d6bef68dc39cdc84de9739aab6c657a64e98 -- crates/vtop-kafka/src/native.rs
+          for AT_ONCE in 1 5; do
+            export AT_ONCE
+            if cargo test -p vtop-kafka --locked --test shared_producer -- sequence_limit:: > "$RUNNER_TEMP/red.log" 2>&1; then exit 1; fi
+            grep "^test \|left:\|right:" "$RUNNER_TEMP/red.log"
+            grep -q "0 passed; 4 failed" "$RUNNER_TEMP/red.log"
+          done
