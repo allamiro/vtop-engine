@@ -875,7 +875,9 @@ fn open_range(
 ) -> Result<(SegmentSet, Option<RecoveryReport>), String> {
     let first_segment = FirstSegment::new(segment_id, range, roll, creation);
     let large = open_report::begin(data_dir, range);
-    let (set, created) = open_segments(&Env::real(), data_dir, first_segment, range)?;
+    let (mut set, created) = open_segments(&Env::real(), data_dir, first_segment, range)?;
+    // Clients wait for this log's commits, as the leader's and as a follower's.
+    set.sync_marker_beside_records();
     if let Some(large) = large {
         large.done();
     }
