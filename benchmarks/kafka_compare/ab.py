@@ -55,19 +55,23 @@ def one(variant: tuple[str, str, str, str], size: int, seconds: float, producers
     name, system, profile, image = variant
     row: dict[str, object] = {"size": size, "producers": producers, "variant": name, "rep": rep}
     ctx = {"producers": producers, "env": {"events": []}}
+
+    def sized(rate: float) -> int:
+        return max(2_000 * producers, int(rate * seconds))
+
     try:
         run.cluster_up(system, image, profile=profile)
         run.smoke(system, 10_000, size)
         # The warm-up also says how fast this variant is here, so each timed run lasts about `seconds`.
-        probe, note, wall, _ = run.run_producers(ctx, system, int(20_000_000 / size), size, -1, 180)
+        # Small first: a few MiB wait behind a slow disk for longer than the client's 120 s delivery timeout.
+        probe, note, wall, _ = run.run_producers(ctx, system, 2_000 * producers, size, -1, 180)
         if probe is None:
             raise RuntimeError(f"warm-up: {note}")
         # A second, longer warm-up at that rate: a broker on a JVM that started seconds ago is still compiling.
-        warm, note, wall, _ = run.run_producers(ctx, system, max(20_000, int(probe.records_per_sec * seconds)), size,
-                                                -1, 300)
+        warm, note, wall, _ = run.run_producers(ctx, system, sized(probe.records_per_sec), size, -1, 300)
         if warm is None:
             raise RuntimeError(f"second warm-up: {note}")
-        records = max(20_000, int(warm.records_per_sec * seconds))
+        records = sized(warm.records_per_sec)
         before = run.parse_counters(run.scrape_leader_metrics(system)) if system == "vtop" else {}
         ticks = cpu_ticks()
         result, note, wall, _ = run.run_producers(ctx, system, records, size, -1, 300)
