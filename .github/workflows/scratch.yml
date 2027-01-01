@@ -1,0 +1,380 @@
+# Proof for try/596-pipeline (#596). This file and .github/scratch are not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/596-pipeline]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  checks:
+    name: naming, registry, docs, patches
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Naming and substantiation
+        run: |
+          bash scripts/check-naming.sh
+          bash scripts/check-egress-claims.sh
+      - name: Format registry, surface removals, threat map, action pins
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r scripts/compat/requirements.txt
+          python scripts/check-format-registry.py --base f130e56b2
+          python scripts/check-surface-deprecations.py --base f130e56b2
+          python scripts/check-threat-map.py
+          python scripts/check-action-pins.py
+      - name: The re-introduction patches still apply
+        run: |
+          set -euo pipefail
+          for patch in scripts/live-chaos/history/reintroduce/*.patch; do
+            patch -p1 --batch --forward --dry-run < "$patch" > /dev/null \
+              || { echo "::error::$patch no longer applies to this tree; refresh it"; exit 1; }
+          done
+      - name: Every piece of handling the red proof removes is there once
+        run: python .github/scratch/red_proof.py --check
+      - name: Docs
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes -r docs/requirements.txt
+          python scripts/check-docs-yaml.py
+          python scripts/check-config-reference.py
+          mkdocs build --strict --site-dir "$RUNNER_TEMP/site"
+
+  clippy:
+    name: fmt + clippy, and a check on the minimum version (${{ matrix.toolchain }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: [stable, 1.94.1]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - if: matrix.toolchain == 'stable'
+        run: cargo fmt --all --check
+      - if: matrix.toolchain == 'stable'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # As ci.yml does it: main has a lint of its own on the older clippy.
+      - if: matrix.toolchain != 'stable'
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --workspace --all-targets --locked
+
+  test:
+    name: test ${{ matrix.package }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [vtop-broker, vtop-kafka, vtop-node, vtop-log]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Test
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -o pipefail
+          cargo test -p "$PACKAGE" --locked --no-fail-fast 2>&1 \
+            | python3 scripts/ci-test-log.py --full "$RUNNER_TEMP/test.log"
+      - if: failure() || cancelled()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-log-${{ matrix.package }}
+          path: ${{ runner.temp }}/test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Each commit stands by itself. The fourth is this head without the proof.
+  each-commit:
+    name: commit ${{ matrix.commit.number }} by itself
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        commit:
+          - { number: 1, ref: HEAD~4 }
+          - { number: 2, ref: HEAD~3 }
+          - { number: 3, ref: HEAD~2 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 6
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Go to the commit
+        env:
+          REF: ${{ matrix.commit.ref }}
+        run: git checkout --quiet "$REF" && git log -1 --oneline
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test -p vtop-log -p vtop-broker -p vtop-kafka --locked --no-fail-fast
+
+  # The tests of the first two commits over the sources of the last release.
+  release:
+    name: the key-1 tests on v0.13.1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: The tests of commit 2, the sources of v0.13.1
+        run: |
+          set -euo pipefail
+          cp .github/scratch/on_release.py "$RUNNER_TEMP/"
+          git checkout --quiet HEAD~3
+          git log -1 --oneline
+          # With --no-overlay a file the release does not have goes as well.
+          git checkout --no-overlay v0.13.1 -- crates/vtop-log/src crates/vtop-broker/src crates/vtop-kafka/src
+          git diff --quiet v0.13.1 -- crates/*/src
+          git diff --stat HEAD
+          python3 -u "$RUNNER_TEMP/on_release.py"
+
+  loom:
+    name: loom model (group commit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: loom
+      - env:
+          RUSTFLAGS: --cfg vtop_loom
+        run: cargo test -p vtop-broker --lib --release --locked loom_model
+
+  # The tests that depend on the order of threads, many times over, four at a
+  # time so that they also meet a busy machine.
+  repeat:
+    name: concurrency tests, 128 times (${{ matrix.part }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: group commit
+            package: vtop-broker
+            target: --test group_commit
+            filter: one_producer queued_sets_behind a_group_queued_behind both_in_flight the_hook below_the_window
+          - part: group commit, unit
+            package: vtop-broker
+            target: --lib
+            filter: the_hook a_panic_in_the_hook
+          - part: networked replica plane
+            package: vtop-broker
+            target: --test networked_replication
+            filter: one_producer_behind_a_quorum_miss below_the_window
+          - part: an older epoch's rival
+            package: vtop-broker
+            target: --test inherited_records
+            filter: below_the_window
+          - part: session
+            package: vtop-kafka
+            target: --lib
+            filter: gateway::pipeline native::tests
+          - part: retry window
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: outstanding_records
+          - part: failed sets
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: below_the_window a_late_copy a_retry_that_fails a_set_waits
+          - part: storm, like java
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: producers_like_java
+          - part: storm, like librdkafka
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: producers_like_librdkafka
+          - part: storm, one at a time
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: producers_one_set_at_a_time
+          - part: stock client
+            package: vtop-kafka
+            target: --test shared_producer
+            filter: a_stock_idempotent_producer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Repeat
+        env:
+          PACKAGE: ${{ matrix.package }}
+          TARGET: ${{ matrix.target }}
+          FILTER: ${{ matrix.filter }}
+        run: python3 -u .github/scratch/repeat.py
+
+  red:
+    name: red without the handling (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0/6, 1/6, 2/6, 3/6, 4/6, 5/6]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: Every test fails without its handling
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: python3 -u .github/scratch/red_proof.py --shard "$SHARD"
+
+  # Real nodes and stock clients, with the key at 5. 17 produces without
+  # idempotence and 23 has no Kafka listener: they show that nothing else moved.
+  # 27 and 28 are the failover of a librdkafka and of a JVM producer.
+  live:
+    name: live chaos with the key at 5 (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ["17", "18", "23", "25", "27", "28", "39", "40"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: debug-binaries
+      - name: Enable and verify unprivileged namespaces
+        run: |
+          set -euo pipefail
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || \
+            echo "note: sysctl unavailable on this image; relying on the probe"
+          unshare -rm bash -c 'mount -t tmpfs -o size=1m tmpfs /mnt && echo "mount namespaces OK"'
+      - name: Install a stock Kafka client
+        run: scripts/live-chaos/install-kafka-client.sh
+      - name: Build harness binaries
+        run: |
+          cargo build -p vtop-node --bin vtop-node --locked
+          cargo build -p vtop-cli --no-default-features --bin vtopctl --locked
+      - name: Set the key in every config the scenarios write
+        run: |
+          set -euo pipefail
+          sed -i '/echo "kafka: {/s/ }"$/, max_in_flight_produce: 5 }"/' scripts/live-chaos/scenarios/*.sh
+          # shellcheck disable=SC2016
+          sed -i 's/^  echo "  node_id: $n"$/&\n  echo "  max_in_flight_produce: 5"/' scripts/live-chaos/lib.sh
+          git diff --stat
+          grep -n max_in_flight_produce scripts/live-chaos/lib.sh scripts/live-chaos/scenarios/{17,18,25}-*.sh
+          changed=$(grep -l max_in_flight_produce scripts/live-chaos/lib.sh scripts/live-chaos/scenarios/{17,18,25}-*.sh | wc -l)
+          [[ "$changed" -eq 4 ]]
+      - name: Run the scenario
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          CHAOS_PROFILE: debug
+          CHAOS_SCENARIOS: ${{ matrix.scenario }}
+          CHAOS_KAFKA_IMAGE: apache/kafka@sha256:833b867a9585a141da455dc2b57431c65cbccb27f11c91f694444cca9f777e0f
+        run: |
+          set -euo pipefail
+          export CHAOS_WORKDIR="$RUNNER_TEMP/chaos"
+          scripts/live-chaos/run-all.sh
+          echo "== configs of the run that set the key"
+          configs=$(grep -rl "max_in_flight_produce: 5" "$CHAOS_WORKDIR" || true)
+          echo "${configs:-none}"
+          [[ "$SCENARIO" == 23 || -n "$configs" ]]
+          echo "== results"
+          grep -rh "^PIPELINED_STALL\|^KAFKA_FAILOVER\|^LEADER_RESTART" "$CHAOS_WORKDIR" || true
+          echo "== answers changed from out of order to retry"
+          grep -rh "kafka produce told to retry" "$CHAOS_WORKDIR" | tail -5 || true
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: live-logs-${{ matrix.scenario }}
+          path: |
+            ${{ runner.temp }}/chaos/**/logs/
+            ${{ runner.temp }}/chaos/**/history/
+          if-no-files-found: ignore
+          retention-days: 7
