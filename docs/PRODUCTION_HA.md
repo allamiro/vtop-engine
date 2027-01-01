@@ -1998,7 +1998,7 @@ Short procedures now; expand into a full ops runbook before go-live.
   The same applies when files were deleted and the error is about "quarantined"
   files, or about a segment that begins where the one before it did not end.
   The files it names are what is left of the deleted segments. Do not delete
-  them as well.
+  them as well. If the error names `range.segment`, read the next point first.
 
   A node that also runs the metadata role stops as a whole when its range is
   refused, so its metadata voter is down until the replica is rebuilt. Take no
@@ -2054,6 +2054,53 @@ Short procedures now; expand into a full ops runbook before go-live.
   start. If the repair answers "was repaired already" and the node still refuses
   that directory, or if it answers "no repair copied anything", repair into
   another new, empty one.
+- **A range whose first file is `range.segment` is refused after a restart.** The
+  error names `range.segment` and says that a segment begins at one offset "but
+  the previous one ended at" a lower one, or that the active segment does "but
+  the last sealed one ended at" a lower one. Ranges that v0.1.0 or v0.2.0 created
+  have a first segment with that name. In v0.3.1 to v0.13.1, retention took that
+  segment out of the range and left its files on the disk. Later retentions
+  removed the segments behind it, and the next start finds a gap. No record is
+  missing then. But lost segments look the same on the disk, so the node does not
+  decide it. From v0.13.2 on retention removes these files too, and no new range
+  gets into this state.
+
+  First start the replicas that are not refused. If the range then has a leader
+  that runs, rebuild each refused replica from it as in the point above, one at a
+  time. That is right in both cases, and the copy has the new file names. A leader
+  that runs an older release still reads the range and can serve the repair, so do
+  not restart it before the others are rebuilt.
+
+  If no replica of the range runs, or it has only one, find out first whether
+  records are lost. Move nothing before that.
+
+  1. Did the range have `retention.max_total_bytes` while it ran v0.3.1 to v0.13.1?
+     Go by the configuration of that time, not by today's. If it never had it, treat
+     it as lost records, as in the point above. If you do not know, go on with
+     step 3, and treat it as lost records unless that step finds them.
+  2. Add up the sizes of `range.segment` and of all `range-*.segment`,
+     `range-*.active` and `range-*.producers` files, and compare the sum with the
+     bound of that time. If the sum is not above it, treat it as lost records:
+     retention may have had no reason to remove anything. A sum above it proves
+     nothing by itself.
+  3. Look in the directories of all other replicas for segments that begin inside
+     the gap. If one has them, its records are not lost. Bring that replica back
+     first. Once the range has a leader, check that it holds these records, and
+     rebuild the others from the leader, as in the point above.
+
+  Only if none of these speaks for a loss, and only on a replica that is refused
+  with this error, move `range.segment`, `range.manifest.json`, `range.index`,
+  `range.commit` and `range.chunks`, those that exist, to another directory. Do not
+  delete them, and move nothing else. Then the range opens and begins where the
+  next segment does. On a replica that is not refused, `range.segment` can still
+  hold records that are served: leave it there. If you are not sure, treat it as
+  lost records.
+
+  A cut of a replica's whole log could leave the same files, in v0.2.1 to v0.13.1
+  and without any retention. The error then speaks of quarantined artifact bundles
+  and `ConflictingLogSlot`. Rebuild that replica from the leader. Also rebuild a
+  replica that opens, if you know that its log was once cut to offset 0 and it
+  still has `range.segment`.
 - **A data node refuses to start: "its tail was sealed without a successor".**
   The newest segment's files are gone. A node that stops while it closes one
   segment and opens the next leaves a `range.roll-intent` file and finishes the
