@@ -26,17 +26,11 @@ jobs:
       fail-fast: false
       matrix:
         run:
-          # Seeds 1 + 8i: v1 with dropped connections. 3 + 8i: the same in v2.
-          - { from: 1, step: 8, count: 48, key: 5, style: eager }
-          - { from: 1, step: 8, count: 48, key: 1, style: eager }
-          - { from: 1, step: 8, count: 48, key: 5, style: eager, mutate: covered }
-          - { from: 3, step: 8, count: 48, key: 5, style: eager }
-          - { from: 0, step: 1, count: 96, key: 5, style: librdkafka }
-          - { from: 1000, step: 1, count: 96, key: 5, style: librdkafka }
-          - { from: 0, step: 1, count: 48, key: 1, style: librdkafka }
-          - { from: 0, step: 1, count: 96, key: 5, style: java }
-          - { from: 1000, step: 1, count: 96, key: 5, style: java }
-          - { from: 0, step: 1, count: 48, key: 1, style: java }
+          - { from: 1000, step: 1, count: 96, key: 5, style: librdkafka, mutate: covered }
+          - { from: 1, step: 8, count: 96, key: 5, style: librdkafka }
+          - { from: 1, step: 8, count: 96, key: 1, style: librdkafka }
+          - { from: 1, step: 8, count: 96, key: 5, style: librdkafka, mutate: covered }
+          - { from: 0, step: 1, count: 1, key: 5, style: java, mutate: covered, tests: all }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -68,5 +62,9 @@ jobs:
         run: |
           set -o pipefail
           cargo test -p vtop-kafka --test shared_producer --locked --no-run
+          if [ "${{ matrix.run.tests }}" = all ]; then
+            cargo test -p vtop-kafka --locked --no-fail-fast -- --skip review_ 2>&1 | tail -150
+            exit
+          fi
           timeout 3600 cargo test -p vtop-kafka --test shared_producer --locked -- --nocapture review_storm 2>&1 \
             | grep -av "WARN\|INFO\|native produce" | cut -c1-9000
