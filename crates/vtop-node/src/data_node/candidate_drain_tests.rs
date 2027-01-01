@@ -18,6 +18,7 @@ use vtop_meta::{
 };
 
 mod ended_task_tests;
+mod gives_way_tests;
 mod last_commit_tests;
 
 const TOPIC: Uuid = Uuid::from_u128(0x70);
@@ -296,6 +297,7 @@ struct Running {
     ended: tokio::sync::oneshot::Receiver<(Result<(), String>, Lease)>,
     shutdown: tokio::sync::watch::Sender<bool>,
     _peer: tokio::sync::oneshot::Sender<()>,
+    peer_log: Arc<InProcessFollower>,
     _serving: Aborting,
 }
 
@@ -339,6 +341,7 @@ impl Running {
             )
             .unwrap(),
         );
+        let peer_log = Arc::clone(&follower);
         let peer_tls = tls_files(peer_dir.path(), &certificates, 1);
         let peer_server = ReplicaPeerServer::new(
             tls::replica_material(&peer_tls).unwrap(),
@@ -403,6 +406,7 @@ impl Running {
             ended,
             shutdown,
             _peer: stop_peer,
+            peer_log,
             _serving: serving,
         }
     }

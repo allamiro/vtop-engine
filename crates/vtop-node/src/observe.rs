@@ -2837,7 +2837,8 @@ impl PromotionRefusalCollector {
                 "broker_campaign_withheld",
                 "1 while this range's lease is free and this node is not campaigning for it, \
                  because its last attempt to lead was refused or failed, or too few replicas say \
-                 which epochs were used",
+                 which epochs were used, or it gave the range up when it found that another \
+                 replica holds acknowledged records it lacks",
                 &["topic", "range"],
             )?,
         })

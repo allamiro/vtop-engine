@@ -2826,6 +2826,12 @@ async fn run_candidate(
     // agent out of its pacing sleep or in-flight round, so the hand-back
     // starts now rather than up to a renew interval later.
     let stand_down = Arc::new(crate::lease_agent::StandDownSignal::new());
+    // Another replica can lead in the place of this one, so a leader that lacks
+    // acknowledged records stops, and its lease goes back.
+    meta.another_node_can_lead();
+    let _gives_way = Aborting(tokio::spawn(
+        Arc::clone(&stand_down).raise_when_it_gives_way(meta.clone()),
+    ));
     // Why promotions are refused, by reason (#636).
     let refusals = Arc::new(crate::lease_agent::PromotionRefusals::default());
     observability.register(Box::new(crate::observe::PromotionRefusalCollector::new(
@@ -2867,6 +2873,7 @@ async fn run_candidate(
     observability.gate.add_required_marks(1);
     let agent = agent
         .with_ready_gate(observability.gate.clone())
+        .with_lease_view(meta.clone())
         .with_stand_down(Arc::clone(&stand_down));
     // Same derivation as run_leader's (#408): the agent abandons its round on
     // release, so the budget covers the shutdown path's two bounded RPCs —
@@ -5024,6 +5031,19 @@ impl crate::lease_agent::CandidateLocalView for SwitchingLocalView {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .and_then(|view| view.seen_mark())
+    }
+
+    fn waits_for_missing_records(
+        &self,
+    ) -> Option<(
+        vtop_broker::missing_records::MissingRecords,
+        std::time::Duration,
+    )> {
+        self.delegate
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|view| view.waits_for_missing_records())
     }
 
     fn adopt_attested_history(&self, fencing_epoch: u64) -> Result<bool, String> {
