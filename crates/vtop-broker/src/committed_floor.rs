@@ -61,17 +61,18 @@
 //! beside `fencing-epochs` and `epochs`. Discovery promises to ignore names
 //! it does not recognize (`catalog.rs::classify_artifact`), and this name
 //! shares no suffix with anything the catalog or the transfer sweep acts on.
-//! The floor is persisted at durability barriers that already exist — the
-//! follower's per-append commits, the held-fsync flush, and `quiesce` — and
-//! not from `observe_hwm`, which runs in the per-connection dispatch loop
-//! that also carries append frames and must stay I/O-free in the steady
-//! state. The one bounded exception is ARMING: the first observed HWM is
-//! the difference between no floor at all and an armed guard, so it saves
-//! immediately, once per file lifetime; every later frame only sharpens an
-//! armed guard and waits for the next barrier. The durable floor may
-//! therefore lag the cell by one append batch plus the quiet tail before
-//! shutdown; a lagging floor only weakens the guard toward yesterday's
-//! behaviour, never blocks legitimate work.
+//! The floor is on disk at the durability barriers that already exist — the
+//! follower's per-append commits, the held-fsync flush, and `quiesce`. A node
+//! also writes it from a thread as soon as the mark has moved, so that the
+//! barrier finds it there and an acknowledgement does not wait for one more
+//! sync in a row (#596, `replication/durable_floor.rs`). `observe_hwm` itself
+//! runs in the per-connection dispatch loop that also carries append frames
+//! and must stay I/O-free in the steady state. The one bounded exception is
+//! ARMING: the first observed HWM is the difference between no floor at all
+//! and an armed guard, so it saves immediately, once per file lifetime. After
+//! a crash the floor may therefore lag the last mark by what was under way: a
+//! mark whose write, and the append after it, were not finished. A lagging
+//! floor only weakens the guard, never blocks legitimate work.
 //!
 //! A leader stores its mark when it stops in order (its broker's `quiesce`,
 //! #727), so that the role that opens the directory next starts from it: a

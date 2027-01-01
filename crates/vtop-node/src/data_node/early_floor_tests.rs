@@ -1,0 +1,58 @@
+//! A node's follower stores its mark as soon as it has it (#596). The broker's
+//! tests say what that is worth and that it is safe. This says that a node asks
+//! for it: one that only follows and a candidate build their follower in the
+//! same place.
+
+use super::stream_wait_tests::{candidate_config_with, range, roll, EPOCH, SELF};
+use super::*;
+use vtop_protocol::{CommittedHwmUpdate, ProduceRecord, ReplicaAppendRequest};
+
+#[tokio::test]
+async fn the_follower_of_a_node_stores_a_later_mark_without_another_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = candidate_config_with(dir.path(), "");
+    let meta = MetaFencingEpoch::new(EPOCH);
+    let follower = open_to_follow(&config, &range(), roll(), &meta).expect("the range opens");
+    follower
+        .apply_append(&ReplicaAppendRequest {
+            range: range(),
+            fencing_epoch: EPOCH,
+            leader_node_id: Uuid::from_u128(0xA9),
+            expected_base_offset: 0,
+            producer_id: Uuid::from_u128(0xB0),
+            producer_epoch: 1,
+            first_sequence: 0,
+            records: [1, 2, 3]
+                .map(|n| ProduceRecord {
+                    timestamp_millis: 1_000,
+                    key: b"k".to_vec(),
+                    value: vec![n],
+                })
+                .to_vec(),
+        })
+        .expect("three records");
+    // The first mark is stored at once, with or without the thread.
+    for mark in [1, 3] {
+        follower
+            .observe_hwm(&CommittedHwmUpdate {
+                range: range(),
+                fencing_epoch: EPOCH,
+                committed_high_watermark: mark,
+            })
+            .expect("the mark is taken");
+    }
+    let stored = || {
+        vtop_broker::committed_floor::CommittedFloorFile::open(dir.path().join("committed-floor"))
+            .expect("the floor can be read")
+            .floor()
+    };
+    let began = std::time::Instant::now();
+    while stored() != 3 {
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "node {SELF}: the mark 3 arrived, no append followed, and the floor is still {}",
+            stored()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

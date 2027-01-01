@@ -458,8 +458,11 @@ tail.
 
 A follower additionally keeps a `committed-floor` sidecar: a fixed-size,
 checksummed, monotonic record of the highest cluster-committed high-water mark
-it has observed, written at the per-batch commit barrier and read back at open
-so the refuse-to-truncate-below-acknowledged guard survives restarts. The
+it has observed, read back at open so the refuse-to-truncate-below-acknowledged
+guard survives restarts. A follower answers an append only when the mark it had
+when that append began is in this file. It starts the write as soon as the mark
+arrives, beside the syncs of the append that follows, so the append seldom waits
+for it (#596). The
 asymmetry is deliberate: a floor recovered too low merely weakens the guard to
 its pre-persistence behavior, while too high is prevented by construction —
 only values already clamped to the replica's own durable committed offset are
