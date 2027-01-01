@@ -362,7 +362,11 @@ is known to hold every record of the retry. Until then it is one to retry
 its log again, or the newest record of the producer that asks where a v1 log
 cannot name the writer of its last one. The Kafka gateway passes the first
 answer on as `DUPLICATE_SEQUENCE_NUMBER`, which a client takes for "delivered",
-and the second as `REQUEST_TIMED_OUT`.
+and the second as `REQUEST_TIMED_OUT`. A Kafka client has only 2^31 sequences and
+then counts from 0 again, which the log does not. So a batch that lies more than
+2^30 sequences back is not an old one: the gateway answers `REQUEST_TIMED_OUT` for
+it too, and the client sends it again under the new epoch that it takes at that
+point.
 
 The leader refuses an older epoch before it looks at the window; a follower
 takes the leader's records in log order, older epochs included unless its own
