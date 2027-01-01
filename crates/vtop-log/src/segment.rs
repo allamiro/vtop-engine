@@ -994,6 +994,28 @@ impl ActiveSegment {
         Some((first.offset, last.offset))
     }
 
+    /// The first sequence of `producer_id` at `producer_epoch` that is not
+    /// known to have its record below `offset`, which is the next one if they
+    /// all have. Zero if this segment holds no record of the two, and if only
+    /// records it no longer remembers could answer.
+    pub fn first_sequence_from(&self, producer_id: Uuid, producer_epoch: u64, offset: u64) -> u64 {
+        let Some(state) = self.producer_states.get(&(producer_id, producer_epoch)) else {
+            return 0;
+        };
+        // What is forgotten lies before the oldest remembered record.
+        let forgotten_ends = match state.seen.first_key_value() {
+            Some((_, oldest)) => oldest.offset,
+            None => self.next_offset,
+        };
+        if offset < forgotten_ends {
+            return 0;
+        }
+        let from = state.seen.iter().rev();
+        from.take_while(|(_, record)| record.offset >= offset)
+            .last()
+            .map_or(state.latest_sequence.saturating_add(1), |(first, _)| *first)
+    }
+
     /// Fetch records visible at or below `high_watermark`.
     ///
     /// The effective watermark is clamped to the local durable

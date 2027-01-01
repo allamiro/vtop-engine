@@ -272,7 +272,12 @@ impl LeaderLineage for crate::LocalBroker {
 
 impl crate::LocalBroker {
     /// `to_append`: with the producers' identities, which an append needs.
-    fn read_for_a_follower(&self, from: u64, max_bytes: usize, to_append: bool) -> CatchUpRead {
+    pub(crate) fn read_for_a_follower(
+        &self,
+        from: u64,
+        max_bytes: usize,
+        to_append: bool,
+    ) -> CatchUpRead {
         // Lock order: the lease view, then the state, as on the produce
         // path. Held through the read, so every record goes out under an
         // epoch this broker served it under and no grant can move between
