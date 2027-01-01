@@ -19,12 +19,13 @@ use crate::bridge::{Appended, Bridge, Fetched, LogEnd, Sequenced};
 use crate::messages::ErrorCode;
 use crate::records::{served_timestamp, Record, RecordBatch};
 use crate::turnstile::Turnstile;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use uuid::Uuid;
-use vtop_broker::LocalBroker;
+use vtop_broker::{LocalBroker, ProducerProgress};
 use vtop_protocol::{
     Durability, ErrorCode as NativeCode, FetchRequest, Message, ProduceRecord, ProduceRequest,
     Role, WireFrame,
@@ -134,44 +135,71 @@ pub struct NativeBridge {
     /// entry is removed once no ticket is outstanding, so the map is bounded
     /// by the appends under way and not by the producers ever seen.
     producer_serials: std::sync::Mutex<HashMap<Uuid, Arc<Turnstile>>>,
-    /// Producers whose last set failed part-way; see [`ProducerGaps`].
+    /// Sets that failed and are to come again; see [`ProducerGaps`].
     gaps: std::sync::Mutex<ProducerGaps>,
     request_id: AtomicU64,
 }
 
-/// Producers whose last set failed for a reason a client retries (review):
-/// the first sequence that did NOT land, per derived producer — whether the
-/// failure struck before any chunk landed or after some did. A later set of
-/// that producer arriving before the retry would meet a gap the broker calls
-/// out of order — a code a client reads as fatal unless its own bookkeeping
-/// explains it — so until the retry lands, such a set is told to try again
-/// instead. A permanent refusal (a malformed record, a sequence the client
-/// got wrong) remembers nothing: the client will not retry it, and holding
-/// its later sets would be a hang where a clear refusal is owed. Bounded: a
-/// producer that never retries (a client that gave up and bumped its epoch,
-/// which is a new identity here) is evicted oldest-first past the cap.
+/// The sets of each producer that failed in a way its client retries (review),
+/// from the first sequence that did NOT land — whether the failure struck
+/// before any chunk landed or after some did. A later set of that producer
+/// arriving before the retry would meet a gap the broker calls out of order —
+/// a code a client reads as fatal unless its own bookkeeping explains it — so
+/// until the retry lands, such a set is told to try again instead, and is
+/// remembered as well.
+///
+/// Each set is remembered, not only the lowest (#596): when the lowest lands,
+/// the ones after it are still to come, and a new set can arrive before them.
+///
+/// Three things end it. The set lands, or one behind it does. It fails for
+/// good: the client will not send it again, and holding its later sets would
+/// be a hang where a clear refusal is owed. Or the log has its records and they
+/// are acknowledged already ([`Self::hold`]): then what failed was a late copy,
+/// left behind on a connection the client gave up, and no retry is coming.
+///
+/// Bounded: a producer that never retries (a client that gave up and bumped
+/// its epoch, which is a new identity here) is evicted oldest-first past the
+/// cap.
 #[derive(Default)]
 struct ProducerGaps {
-    at: HashMap<Uuid, u64>,
+    of: HashMap<Uuid, FailedSets>,
     order: std::collections::VecDeque<Uuid>,
+}
+
+/// The sets of one producer that are to come again: where the missing part of
+/// each begins, and where it ends.
+#[derive(Default)]
+struct FailedSets {
+    sets: BTreeMap<u64, u64>,
+    /// Where the sets begin that were held back and may go on when they come
+    /// again: since then no failed one was tried, and none before them was held.
+    /// [`MAX_FAILED_SETS`] at most, see [`ProducerGaps::hold`].
+    held: BTreeSet<u64>,
 }
 
 /// Producers remembered as broken, at most.
 const MAX_REMEMBERED_GAPS: usize = 4096;
 
+/// Failed sets remembered of one producer, at most. A Kafka client has five
+/// under way; of more than this the highest is forgotten. As many held ones are
+/// remembered, and there the lowest is.
+const MAX_FAILED_SETS: usize = 16;
+
 impl ProducerGaps {
-    /// `producer`'s set failed with `first_missing` the first sequence that
+    /// `producer`'s `set` failed with `first_missing` the first sequence that
     /// did not land.
-    fn note(&mut self, producer: Uuid, first_missing: u64) {
+    fn note(&mut self, producer: Uuid, set: Range<u64>, first_missing: u64) {
+        self.forget(producer, set.clone());
+        let failed = self.of.entry(producer).or_default();
+        failed.add(first_missing..set.end);
+        failed.held.clear();
         // A producer failing again is the NEWEST, not the oldest (review): it
         // is still retrying, and the eviction must fall on one that stopped.
-        if self.at.insert(producer, first_missing).is_some() {
-            self.order.retain(|p| *p != producer);
-        }
+        self.order.retain(|p| *p != producer);
         self.order.push_back(producer);
         while self.order.len() > MAX_REMEMBERED_GAPS {
             if let Some(oldest) = self.order.pop_front() {
-                self.at.remove(&oldest);
+                self.of.remove(&oldest);
             }
         }
     }
@@ -179,22 +207,92 @@ impl ProducerGaps {
     /// The sequence a set starting at `first_sequence` would leave unfilled,
     /// if `producer` is broken before it.
     fn blocks(&self, producer: Uuid, first_sequence: u64) -> Option<u64> {
-        self.at
-            .get(&producer)
-            .copied()
-            .filter(|missing| first_sequence > *missing)
+        let missing = *self.of.get(&producer)?.sets.first_key_value()?.0;
+        (first_sequence > missing).then_some(missing)
     }
 
-    /// A set covering `[first_sequence, end)` landed: a gap inside it is
-    /// filled.
-    fn settle(&mut self, producer: Uuid, first_sequence: u64, end: u64) {
-        let filled = self
-            .at
+    /// [`Self::blocks`], now that the log was asked about the producer.
+    /// Whether `set` has to wait for one that failed, and for which sequence.
+    ///
+    /// Failed sets whose records are acknowledged hold nothing back. Nor do
+    /// records that are in the log and not acknowledged, if `set` comes a
+    /// second time and none of the sets before it was tried in between: a
+    /// client that had one of them to send again would have sent it first. So
+    /// this was a late copy too, and only the mark is behind, as after a
+    /// restart of the leader. `set` goes on then, and the quorum that takes it
+    /// takes everything before it. Once is not enough to tell: a set that was
+    /// sent ahead also comes before the retry of the one that failed, and what
+    /// is in the log without a quorum is not to grow with each of them.
+    ///
+    /// Each set is remembered that was held once. Several copies can come late,
+    /// and with one remembered the client's next set would look new each time.
+    /// Of too many the lowest is forgotten: copies lie before the sets that the
+    /// client really sends, which are five at most and so stay. A set that is
+    /// forgotten is held once more.
+    fn hold(&mut self, producer: Uuid, set: Range<u64>, log: ProducerProgress) -> Option<u64> {
+        self.settle(producer, log.acknowledged);
+        let missing = self.blocks(producer, set.start)?;
+        let failed = self.of.get_mut(&producer)?;
+        let again = failed.held.contains(&set.start);
+        if again && set.start <= log.next {
+            return None;
+        }
+        failed.held.retain(|held| *held < set.start);
+        failed.held.insert(set.start);
+        if failed.held.len() > MAX_FAILED_SETS {
+            failed.held.pop_first();
+        }
+        failed.add(set);
+        Some(missing)
+    }
+
+    /// Everything of `producer` below the sequence `end` is acknowledged: the
+    /// log takes its sequences without a hole, and what acknowledges a record
+    /// covers all before it.
+    fn settle(&mut self, producer: Uuid, end: u64) {
+        let Some(failed) = self.of.get_mut(&producer) else {
+            return;
+        };
+        let above = failed.sets.split_off(&end);
+        let cut = failed
+            .sets
+            .values()
+            .copied()
+            .max()
+            .filter(|last| *last > end);
+        failed.sets = above;
+        if let Some(last) = cut {
+            failed.add(end..last);
+        }
+        self.drop_if_whole(producer);
+    }
+
+    /// `producer` will not send `set` again.
+    fn forget(&mut self, producer: Uuid, set: Range<u64>) {
+        if let Some(failed) = self.of.get_mut(&producer) {
+            failed.sets.retain(|first, _| !set.contains(first));
+            self.drop_if_whole(producer);
+        }
+    }
+
+    fn drop_if_whole(&mut self, producer: Uuid) {
+        if self
+            .of
             .get(&producer)
-            .is_some_and(|missing| (first_sequence..end).contains(missing));
-        if filled {
-            self.at.remove(&producer);
+            .is_some_and(|failed| failed.sets.is_empty())
+        {
+            self.of.remove(&producer);
             self.order.retain(|p| *p != producer);
+        }
+    }
+}
+
+impl FailedSets {
+    fn add(&mut self, missing: Range<u64>) {
+        let end = self.sets.entry(missing.start).or_insert(missing.end);
+        *end = missing.end.max(*end);
+        if self.sets.len() > MAX_FAILED_SETS {
+            self.sets.pop_last();
         }
     }
 }
@@ -734,15 +832,11 @@ impl NativeBridge {
         };
         let turn = entry.wait_turn(ticket);
         let total: u64 = appends.iter().map(|chunk| chunk.len() as u64).sum();
-        // A producer whose last set failed part-way (review): a set past the
-        // missing sequence is told to try again rather than handed to the
-        // broker to be called out of order; the retry of the broken set is
-        // not past it, and lands.
-        let blocked = self
-            .gaps
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .blocks(producer_id, first_sequence);
+        let set = first_sequence..first_sequence + total;
+        // A set behind one that failed (review) is told to try again rather
+        // than handed to the broker to be called out of order; the retry of
+        // the broken set is not behind it, and lands.
+        let blocked = self.waits_for(producer_id, set.clone());
         if let Some(missing) = blocked {
             // While the lease is not renewed, no retry can land, and each one
             // of the client brings its later sets along.
@@ -752,8 +846,8 @@ impl NativeBridge {
                     producer_epoch = sequenced.producer_epoch,
                     first_sequence = sequenced.first_sequence,
                     missing,
-                    "native produce held: an earlier set of this producer failed part-way at \
-                     sequence {missing}; sets past it are told to retry until its retry lands"
+                    "native produce held: an earlier set of this producer failed at sequence \
+                     {missing}; sets past it are told to retry until its retry lands"
                 );
             }
             drop(turn);
@@ -762,19 +856,16 @@ impl NativeBridge {
         }
         let outcome = self.append_chunks(appends, producer_id, 0, first_sequence, Some(sequenced));
         {
-            let mut gaps = self
-                .gaps
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut gaps = self.gaps();
             match &outcome {
-                Ok(_) => gaps.settle(producer_id, first_sequence, first_sequence + total),
+                Ok(_) => gaps.settle(producer_id, set.end),
                 // A retryable failure, with or without a landed prefix
                 // (review): the retry is coming, and the sets queued behind
-                // it wait. A permanent one remembers nothing.
+                // it wait. After a permanent one it is not.
                 Err(failure) if a_client_retries(failure.code) => {
-                    gaps.note(producer_id, failure.first_missing)
+                    gaps.note(producer_id, set, failure.first_missing)
                 }
-                Err(_) => {}
+                Err(_) => gaps.forget(producer_id, set),
             }
         }
         drop(turn);
@@ -800,6 +891,58 @@ impl NativeBridge {
         }
         Ok(outcome)
     }
+
+    /// The missing sequence `set` of a producer has to wait for, if one of its
+    /// sets before it failed and is to come again.
+    fn waits_for(&self, producer_id: Uuid, set: Range<u64>) -> Option<u64> {
+        self.gaps().blocks(producer_id, set.start)?;
+        // Without the lock on every producer's gaps: an append holds the log
+        // through its fsync.
+        let log = self
+            .broker
+            .producer_progress(producer_id, 0, self.config.durability);
+        self.gaps().hold(producer_id, set, log)
+    }
+
+    fn gaps(&self) -> std::sync::MutexGuard<'_, ProducerGaps> {
+        self.gaps
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Whether the native log can hold every record of a set.
+///
+/// The native record has no null (review), and a shape the log cannot hold is
+/// refused rather than bent: a null VALUE is a tombstone, and storing it as
+/// empty bytes would read back as a real empty message; a present-but-empty
+/// KEY would read back as null, since an empty native key is how a null key is
+/// kept. A null key and an empty native key are one shape and round-trip as
+/// null; everything else round-trips exactly.
+fn fits_a_native_record(batches: &[RecordBatch]) -> Result<(), ErrorCode> {
+    for (which, batch) in batches.iter().enumerate() {
+        for (index, record) in batch.records.iter().enumerate() {
+            if record.value.is_none() {
+                tracing::warn!(
+                    which,
+                    index,
+                    "native produce refused: a null value (tombstone) has no representation in \
+                     the native log; send an empty value, or none of this record"
+                );
+                return Err(ErrorCode::InvalidRecord);
+            }
+            if matches!(&record.key, Some(key) if key.is_empty()) {
+                tracing::warn!(
+                    which,
+                    index,
+                    "native produce refused: an empty key would read back as null; send a null \
+                     key (no key) instead"
+                );
+                return Err(ErrorCode::InvalidRecord);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Bridge for NativeBridge {
@@ -825,35 +968,18 @@ impl Bridge for NativeBridge {
         if batches.is_empty() || batches.iter().any(|batch| batch.records.is_empty()) {
             return Err(ErrorCode::InvalidRecord);
         }
-        // The native record has no null (review), and a shape the log cannot
-        // hold is refused rather than bent: a null VALUE is a tombstone, and
-        // storing it as empty bytes would read back as a real empty message;
-        // a present-but-empty KEY would read back as null, since an empty
-        // native key is how a null key is kept. A null key and an empty
-        // native key are one shape and round-trip as null; everything else
-        // round-trips exactly.
-        for (which, batch) in batches.iter().enumerate() {
-            for (index, record) in batch.records.iter().enumerate() {
-                if record.value.is_none() {
-                    tracing::warn!(
-                        which,
-                        index,
-                        "native produce refused: a null value (tombstone) has no representation in \
-                         the native log; send an empty value, or none of this record"
-                    );
-                    return Err(ErrorCode::InvalidRecord);
-                }
-                if matches!(&record.key, Some(key) if key.is_empty()) {
-                    tracing::warn!(
-                        which,
-                        index,
-                        "native produce refused: an empty key would read back as null; send a null \
-                         key (no key) instead"
-                    );
-                    return Err(ErrorCode::InvalidRecord);
-                }
+        // A set refused here fails for good, and the client will not send it
+        // again, although it may have been told to, before.
+        let for_good = |code: ErrorCode| {
+            if let Some(sequenced) = sequenced {
+                let first = sequenced.first_sequence as u64;
+                let records: usize = batches.iter().map(|batch| batch.records.len()).sum();
+                let producer = derived_producer(self.broker.range().range_id, sequenced);
+                self.gaps().forget(producer, first..first + records as u64);
             }
-        }
+            code
+        };
+        fits_a_native_record(batches).map_err(for_good)?;
         // The set becomes native appends the replica plane can frame
         // (review): at most `max_append_records` records and
         // `max_append_bytes` bytes each, in the set's order. Within one
@@ -883,7 +1009,7 @@ impl Bridge for NativeBridge {
         // queues behind it rather than meeting a gap.
         let outcome = match sequenced {
             None => self.append_shared(cut)?,
-            Some(sequenced) => self.append_sequenced(cut()?, sequenced)?,
+            Some(sequenced) => self.append_sequenced(cut().map_err(for_good)?, sequenced)?,
         };
         Ok(Appended {
             base_offset: outcome.base_offset.ok_or(ErrorCode::InvalidRecord)?,
@@ -1588,16 +1714,23 @@ mod tests {
         assert_eq!(new_leader.bounds("events").unwrap(), (0, 3));
     }
 
+    /// What the log says of a producer with `next` records in it, of which the
+    /// first `acknowledged` are.
+    fn log_of(next: u64, acknowledged: u64) -> ProducerProgress {
+        ProducerProgress { next, acknowledged }
+    }
+
     /// A producer broken part-way holds its later sets and frees them when
     /// the retry lands (review): a set past the missing sequence is blocked,
     /// the retry of the broken set and anything before the gap is not, a
-    /// landed set covering the gap settles it, and the memory is bounded.
+    /// landed set that ends past the gap settles it, and the memory is
+    /// bounded.
     #[test]
     fn a_producer_broken_part_way_holds_its_later_sets_until_the_retry_lands() {
         let mut gaps = ProducerGaps::default();
         let p = Uuid::from_u128(1);
         assert_eq!(gaps.blocks(p, 100), None, "nothing broken");
-        gaps.note(p, 40);
+        gaps.note(p, 30..50, 40);
         assert_eq!(gaps.blocks(p, 100), Some(40), "past the gap: held");
         assert_eq!(
             gaps.blocks(p, 40),
@@ -1610,18 +1743,18 @@ mod tests {
             None,
             "another producer"
         );
-        gaps.settle(p, 60, 80);
+        gaps.settle(p, 40);
         assert_eq!(
             gaps.blocks(p, 100),
             Some(40),
-            "a set that did not cover the gap settles nothing"
+            "a set that ended before the gap settles nothing"
         );
-        gaps.settle(p, 0, 50);
+        gaps.settle(p, 50);
         assert_eq!(gaps.blocks(p, 100), None, "the gap is filled");
         for i in 0..(MAX_REMEMBERED_GAPS as u128 + 10) {
-            gaps.note(Uuid::from_u128(1000 + i), 1);
+            gaps.note(Uuid::from_u128(1000 + i), 1..2, 1);
         }
-        assert_eq!(gaps.at.len(), MAX_REMEMBERED_GAPS, "bounded");
+        assert_eq!(gaps.of.len(), MAX_REMEMBERED_GAPS, "bounded");
         assert_eq!(
             gaps.blocks(Uuid::from_u128(1000), 5),
             None,
@@ -1635,11 +1768,11 @@ mod tests {
         // A producer still failing is re-noted and becomes the newest: the
         // cap falls on one that stopped, never on it.
         let retrying = Uuid::from_u128(1000 + 11);
-        gaps.note(retrying, 1);
+        gaps.note(retrying, 1..2, 1);
         for i in 0..MAX_REMEMBERED_GAPS as u128 {
-            gaps.note(Uuid::from_u128(50_000 + i), 1);
+            gaps.note(Uuid::from_u128(50_000 + i), 1..2, 1);
             if i % 512 == 0 {
-                gaps.note(retrying, 2);
+                gaps.note(retrying, 1..3, 2);
             }
         }
         assert_eq!(
@@ -1647,13 +1780,134 @@ mod tests {
             Some(2),
             "re-noted through the churn, still remembered"
         );
-        assert_eq!(gaps.at.len(), MAX_REMEMBERED_GAPS);
+        assert_eq!(gaps.of.len(), MAX_REMEMBERED_GAPS);
+        assert_eq!(gaps.order.len(), MAX_REMEMBERED_GAPS);
         // Only a failure the client retries is a gap worth remembering.
         assert!(a_client_retries(ErrorCode::RequestTimedOut));
         assert!(a_client_retries(ErrorCode::NotLeaderOrFollower));
         assert!(!a_client_retries(ErrorCode::InvalidRecord));
         assert!(!a_client_retries(ErrorCode::OutOfOrderSequenceNumber));
         assert!(!a_client_retries(ErrorCode::MessageTooLarge));
+    }
+
+    /// #596: a producer's sets at 40, 50 and 60 fail, in any order. A later one
+    /// waits for the lowest, and once that has landed, for the next.
+    ///
+    /// Red when one of them overwrites the others.
+    #[test]
+    fn every_failed_set_is_remembered_whichever_failed_last() {
+        let p = Uuid::from_u128(1);
+        for order in [[40, 50, 60], [60, 50, 40], [50, 40, 60]] {
+            let mut gaps = ProducerGaps::default();
+            for first in order {
+                gaps.note(p, first..first + 10, first);
+            }
+            assert_eq!(gaps.order.len(), 1, "{order:?}: one producer");
+            for (landed, missing) in [(40, Some(40)), (50, Some(50)), (60, Some(60)), (70, None)] {
+                gaps.settle(p, landed);
+                let blocked = gaps.blocks(p, 70);
+                assert_eq!(blocked, missing, "{order:?}, landed up to {landed}");
+            }
+            assert!(gaps.of.is_empty() && gaps.order.is_empty());
+        }
+    }
+
+    /// #596: the set at 40 missed its quorum, and the one behind it reached
+    /// one, which covers both. Were the gap still held, every later set of a
+    /// producer that had nothing more to repair would be told to retry. One
+    /// that ends inside a set leaves the rest of that set missing.
+    ///
+    /// Red when `settle` looks only inside the set that landed.
+    #[test]
+    fn a_later_success_clears_an_earlier_gap() {
+        let mut gaps = ProducerGaps::default();
+        let p = Uuid::from_u128(1);
+        gaps.note(p, 40..50, 40);
+        gaps.settle(p, 45);
+        assert_eq!(gaps.blocks(p, 50), Some(45), "its last five");
+        // The set at [50, 60).
+        gaps.settle(p, 60);
+        assert_eq!(gaps.blocks(p, 60), None);
+        assert!(gaps.of.is_empty() && gaps.order.is_empty());
+    }
+
+    /// #596: a set held back is remembered with the ones that failed, and the
+    /// client may send more sets than are worth remembering.
+    #[test]
+    fn the_failed_sets_of_one_producer_are_bounded() {
+        let mut gaps = ProducerGaps::default();
+        let p = Uuid::from_u128(1);
+        gaps.note(p, 0..1, 0);
+        for first in 1..1_000 {
+            let held = gaps.hold(p, first..first + 1, log_of(0, 0));
+            assert_eq!(held, Some(0), "{first}");
+        }
+        let sets: Vec<u64> = gaps.of[&p].sets.keys().copied().collect();
+        let lowest: Vec<u64> = (0..MAX_FAILED_SETS as u64).collect();
+        assert_eq!(sets, lowest);
+    }
+
+    /// #596: what the log says of the records a failed set left. Acknowledged,
+    /// they hold nothing back. In the log and without a quorum, they hold a
+    /// later set back once, and again after each try of one before it; not for
+    /// ever, when none of those comes. Not in the log, for ever: the broker
+    /// would call the later set out of order.
+    #[test]
+    fn a_later_set_waits_as_long_as_a_retry_can_come() {
+        let p = Uuid::from_u128(1);
+        let failed = || {
+            let mut gaps = ProducerGaps::default();
+            gaps.note(p, 0..10, 0);
+            gaps
+        };
+        let mut gaps = failed();
+        assert_eq!(gaps.hold(p, 20..30, log_of(20, 10)), None, "acknowledged");
+        assert!(gaps.of.is_empty() && gaps.order.is_empty());
+
+        let mut gaps = failed();
+        let in_the_log = log_of(20, 0);
+        assert_eq!(gaps.hold(p, 20..30, in_the_log), Some(0));
+        assert_eq!(gaps.hold(p, 30..40, in_the_log), Some(0), "one behind it");
+        gaps.note(p, 0..10, 0);
+        assert_eq!(gaps.hold(p, 20..30, in_the_log), Some(0), "one was tried");
+        assert_eq!(gaps.hold(p, 20..30, in_the_log), None, "none was");
+        assert_eq!(gaps.hold(p, 30..40, in_the_log), Some(0), "not in the log");
+
+        let mut gaps = failed();
+        assert_eq!(gaps.hold(p, 20..30, in_the_log), Some(0));
+        assert_eq!(gaps.hold(p, 10..20, in_the_log), Some(0), "one before it");
+        assert_eq!(gaps.hold(p, 20..30, in_the_log), Some(0), "that was tried");
+        assert_eq!(gaps.hold(p, 20..30, in_the_log), None, "none was");
+
+        let mut gaps = failed();
+        for _ in 0..3 {
+            assert_eq!(gaps.hold(p, 20..30, log_of(10, 0)), Some(0));
+            assert_eq!(gaps.hold(p, 10..20, log_of(0, 0)), Some(0));
+        }
+    }
+
+    /// Late copies of many sets are held back, and then the five sets a client
+    /// has under way. What is remembered of them is bounded, and the copies are
+    /// forgotten before the sets that come again.
+    ///
+    /// Red with one held set, and when of too many the highest is forgotten.
+    #[test]
+    fn a_set_goes_on_the_second_time_behind_any_number_of_late_copies() {
+        let p = Uuid::from_u128(1);
+        for copies in [1, 2, 11, 12, 100] {
+            let mut gaps = ProducerGaps::default();
+            gaps.note(p, 0..1, 0);
+            let in_the_log = log_of(1_000, 0);
+            for copy in 1..=copies {
+                assert_eq!(gaps.hold(p, copy..copy + 1, in_the_log), Some(0));
+            }
+            for first in 1_000..1_005 {
+                assert_eq!(gaps.hold(p, first..first + 1, in_the_log), Some(0));
+                assert!(gaps.of[&p].held.len() <= MAX_FAILED_SETS);
+            }
+            let again = gaps.hold(p, 1_000..1_001, in_the_log);
+            assert_eq!(again, None, "{copies} copies");
+        }
     }
 
     #[test]
