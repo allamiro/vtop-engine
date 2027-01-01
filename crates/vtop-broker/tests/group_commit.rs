@@ -870,6 +870,8 @@ struct SyncGate {
     armed: std::sync::atomic::AtomicBool,
     /// Fail the next data or directory sync, once, without holding it.
     fail_next: std::sync::atomic::AtomicBool,
+    /// Fail the sync the gate is holding when it is released.
+    fail_held: std::sync::atomic::AtomicBool,
     entered: Mutex<bool>,
     entered_cv: std::sync::Condvar,
     released: Mutex<bool>,
@@ -889,6 +891,9 @@ impl SyncGate {
         let mut released = self.released.lock().unwrap();
         while !*released {
             released = self.released_cv.wait(released).unwrap();
+        }
+        if self.fail_held.swap(false, Ordering::SeqCst) {
+            return Err(std::io::Error::other("injected fsync failure"));
         }
         Ok(())
     }
@@ -1891,5 +1896,191 @@ fn the_round_of_a_retry_below_the_window_comes_after_the_one_under_way() {
         staged.rounds.calls()[rounds..],
         [(end, end + 1), (end, end + 1)]
     );
+    assert_eq!(staged.cluster_committed.get(), 0);
+}
+
+// ---------------------------------------------------------------------------
+// One producer with several requests in the broker (#596).
+// ---------------------------------------------------------------------------
+
+/// Send one producer's request from its own thread and return once it is
+/// queued, as a gateway session does before it sends the next: the answer
+/// arrives on the returned channel.
+fn send_queued(
+    leader: &Arc<LocalBroker>,
+    frame: WireFrame,
+    what: &str,
+) -> std::sync::mpsc::Receiver<WireFrame> {
+    let (answered, answer) = std::sync::mpsc::channel();
+    let (queued, is_queued) = std::sync::mpsc::channel();
+    let leader = Arc::clone(leader);
+    thread::spawn(move || {
+        let frame = leader.handle_ordered(Role::Producer, frame, || {
+            let _ = queued.send(());
+        });
+        let _ = answered.send(frame);
+    });
+    is_queued
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| {
+            panic!("{what} was not reported queued within 10 s, its answer still owed")
+        });
+    answer
+}
+
+/// #596: one producer's second request is in the broker, and its records are
+/// in the log behind the first's, while the first still waits for its quorum.
+/// Before the hook the caller learned that the first had its place only from
+/// its answer, so the second could not be sent and groups held one request.
+#[test]
+fn one_producer_has_two_requests_in_the_broker_and_they_commit_in_order() {
+    let staged = held_rounds();
+    let first = send_queued(&staged.leader, one_producers(0), "the first request");
+    let second = send_queued(&staged.leader, one_producers(1), "the second request");
+    await_appended(&staged.leader, 2);
+    still_unanswered(&first, "the first request, its round held,");
+    still_unanswered(&second, "the second request, behind the first's round,");
+    assert_eq!(staged.leader.group_commit().unwrap().groups_in_flight(), 2);
+
+    staged.rounds.release(usize::MAX);
+    for (sequence, answer) in [(0, first), (1, second)] {
+        let response = expect_ok(answer_of(&answer, "a request"));
+        assert_eq!(response.outcomes[0].offset, sequence);
+        assert!(!response.outcomes[0].duplicate);
+    }
+    assert_eq!(staged.cluster_committed.get(), 2);
+    assert_eq!(staged.rounds.calls(), [(0u64, 1u64), (1, 2)]);
+}
+
+/// #596: the hook promises a place in the queue, so it stays silent wherever
+/// no place was given: a broker without a group commit, and a request refused
+/// before it is queued. A caller that heard it there would send the next
+/// request ahead of one that has not been appended.
+#[test]
+fn the_hook_is_silent_when_nothing_gave_the_request_a_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let range = range_identity();
+    let alone = LocalBroker::new(
+        open_segment(&dir, 0xD1, &range),
+        ProducerEpochJournal::open(dir.path().join("epochs")).unwrap(),
+        range,
+        FENCING_EPOCH,
+    )
+    .unwrap();
+    let local = |sequence| {
+        let mut frame = one_producers(sequence);
+        if let Message::ProduceRequest(request) = &mut frame.message {
+            request.durability = WireDurability::LocalFsync;
+        }
+        frame
+    };
+    let mut called = false;
+    expect_ok(alone.handle_ordered(Role::Producer, local(0), || called = true));
+    assert!(!called, "a broker without a group commit has no queue");
+
+    let (_dir, _gate, grouped) = gated_leader(one_request_groups());
+    let mut empty = local(0);
+    if let Message::ProduceRequest(request) = &mut empty.message {
+        request.records.clear();
+    }
+    for (role, frame) in [(Role::Producer, empty), (Role::Consumer, local(0))] {
+        let refused = grouped.handle_ordered(role, frame, || called = true);
+        error_code(&refused);
+        assert!(!called, "called for a refused request: {refused:?}");
+    }
+    expect_ok(grouped.handle_ordered(Role::Producer, local(0), || called = true));
+    assert!(called, "a queued request reports its place");
+}
+
+/// #596, a guard: one producer's three requests share a group and the log
+/// rejects the first for its size. The group is re-run request by request,
+/// and the two behind it are refused as a gap: nothing may be appended past a
+/// request that is not in the log.
+#[test]
+fn queued_sets_behind_a_rejected_member_are_refused_as_gaps() {
+    let segment = SegmentConfig {
+        max_record_bytes: 1024,
+        ..SegmentConfig::default()
+    };
+    let staged = staged_leader(sealing_at(3), segment, usize::MAX);
+    let mut oversized = one_producers(0);
+    if let Message::ProduceRequest(request) = &mut oversized.message {
+        request.records[0].value = vec![b'v'; 2048];
+    }
+    let answers = [
+        send_queued(&staged.leader, oversized, "the oversized request"),
+        send_queued(&staged.leader, one_producers(1), "the second request"),
+        send_queued(&staged.leader, one_producers(2), "the third request"),
+    ];
+    let codes = answers
+        .iter()
+        .map(|answer| error_code(&answer_of(answer, "a member")))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        codes[1..],
+        [ErrorCode::SequenceConflict, ErrorCode::SequenceConflict]
+    );
+    assert_ne!(codes[0], ErrorCode::SequenceConflict);
+    let metrics = staged.leader.group_commit().unwrap().metrics();
+    assert_eq!(
+        metrics.split_groups_total(),
+        1,
+        "the three must have shared a group for this test to mean anything"
+    );
+    assert_eq!(staged.leader.local_offsets(), (0, 0));
+    assert_eq!(staged.cluster_committed.get(), 0);
+}
+
+/// #596, a guard: one producer's request is queued behind another of its own
+/// whose fsync then fails. The log cuts the failed write back, so the request
+/// behind it is a gap and appends nothing; sent again in order, both are
+/// fresh appends right after what was there before.
+#[test]
+fn a_group_queued_behind_a_failed_fsync_appends_nothing() {
+    let staged = staged_leader(one_request_groups(), SegmentConfig::default(), usize::MAX);
+    expect_ok(staged.leader.handle(Role::Producer, one_producers(0)));
+    staged.sync.armed.store(true, Ordering::SeqCst);
+    let failing = send_queued(&staged.leader, one_producers(1), "the failing request");
+    staged.sync.await_entered();
+    let behind = send_queued(&staged.leader, one_producers(2), "the request behind it");
+    staged.sync.fail_held.store(true, Ordering::SeqCst);
+    staged.sync.release();
+    assert_eq!(
+        error_code(&answer_of(&failing, "the failing request")),
+        ErrorCode::Storage
+    );
+    assert_eq!(
+        error_code(&answer_of(&behind, "the request behind it")),
+        ErrorCode::SequenceConflict
+    );
+    assert_eq!(staged.leader.local_offsets(), (1, 1));
+    for sequence in [1, 2] {
+        let retried = expect_ok(
+            staged
+                .leader
+                .handle(Role::Producer, one_producers(sequence)),
+        );
+        assert_eq!(
+            (retried.outcomes[0].offset, retried.outcomes[0].duplicate),
+            (sequence, false)
+        );
+    }
+    assert_eq!(staged.cluster_committed.get(), 3);
+}
+
+/// #596, a guard: the lease ends while two requests of one producer are in
+/// flight, both already in the leader's log. Each group checks the lease
+/// again at its own commit, so neither is acknowledged.
+#[test]
+fn both_in_flight_groups_of_one_producer_are_refused_after_the_lease_ends() {
+    let staged = held_rounds();
+    let first = send_queued(&staged.leader, one_producers(0), "the first request");
+    let second = send_queued(&staged.leader, one_producers(1), "the second request");
+    await_appended(&staged.leader, 2);
+    staged.meta.set(FENCING_EPOCH + 1);
+    staged.rounds.release(usize::MAX);
+    for answer in [first, second] {
+        expect_refused_as_fenced(answer_of(&answer, "a request of the old lease"));
+    }
     assert_eq!(staged.cluster_committed.get(), 0);
 }

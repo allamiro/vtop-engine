@@ -40,6 +40,15 @@
 //! another is still replicating keeps the lead until its own turn. A path
 //! that must not overlap (a group re-run request by request) calls
 //! [`GroupStage::drain`] first and runs while no earlier group replicates.
+//!
+//! # Where the order of one producer's requests is fixed (#596)
+//!
+//! Records are appended in the order their requests were queued: a group is
+//! taken from the front of the queue, and groups are appended one at a time.
+//! So a caller that has several requests of one producer does not need to wait
+//! for the first one's answer before it sends the second; it needs to wait
+//! only until the first is queued.
+//! [`GroupCommitCoordinator::enqueue_and_wait_ordered`] says when that is.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -204,7 +213,7 @@ impl GroupCommitMetrics {
 
     /// Groups sealed while an earlier group was replicating, so their local
     /// append and fsync overlapped its replica round (#752, E3). Zero with
-    /// one producer, which never has a second request in the broker.
+    /// one producer whose requests reach the broker one at a time.
     pub fn overlapped_total(&self) -> u64 {
         self.overlapped_total.load(Ordering::Relaxed)
     }
@@ -412,8 +421,36 @@ impl GroupCommitCoordinator {
     /// can run its local stage while this one replicates. A flush that never
     /// calls [`GroupStage::begin_replicate`] keeps the lead to the end, as
     /// one given to [`Self::enqueue_and_wait`] does.
-    pub fn enqueue_and_wait_staged<F>(&self, item: QueuedProduce, mut flush: F) -> WireFrame
+    pub fn enqueue_and_wait_staged<F>(&self, item: QueuedProduce, flush: F) -> WireFrame
     where
+        F: FnMut(&[QueuedProduce], &mut GroupStage<'_>) -> Vec<WireFrame>,
+    {
+        self.enqueue_and_wait_ordered(item, || {}, flush)
+    }
+
+    /// [`Self::enqueue_and_wait_staged`], calling `on_queued` once the
+    /// request has its place in the queue (#596). A request queued after that
+    /// call is appended after this one, whoever flushes either of them, so the
+    /// caller may send the producer's next request from inside it.
+    ///
+    /// It runs on this thread, before the thread flushes anything or waits:
+    /// called after the flush it would say nothing a returned answer does not.
+    /// It runs without the coordinator's lock, so it may take locks of its
+    /// own. It is not called for a request the full queue refuses, because
+    /// that request has no place to keep.
+    ///
+    /// A panic in `on_queued` is raised again once the request is answered
+    /// and not before: this thread may already hold the lead, or be handed it,
+    /// and every other request of the range would wait for a leader that had
+    /// gone.
+    pub fn enqueue_and_wait_ordered<Q, F>(
+        &self,
+        item: QueuedProduce,
+        on_queued: Q,
+        mut flush: F,
+    ) -> WireFrame
+    where
+        Q: FnOnce(),
         F: FnMut(&[QueuedProduce], &mut GroupStage<'_>) -> Vec<WireFrame>,
     {
         let slot = WaitSlot::new();
@@ -442,16 +479,21 @@ impl GroupCommitCoordinator {
             self.cv.notify_all();
             lead
         };
+        let hook = std::panic::catch_unwind(std::panic::AssertUnwindSafe(on_queued));
 
         if become_leader {
             self.lead_one_group(&mut flush);
         }
-        loop {
+        let answer = loop {
             match slot.recv() {
-                Wake::Answer(frame) => return *frame,
+                Wake::Answer(frame) => break *frame,
                 Wake::Lead => self.lead_one_group(&mut flush),
             }
+        };
+        if let Err(panic) = hook {
+            std::panic::resume_unwind(panic);
         }
+        answer
     }
 
     /// Answer a request the full queue cannot take: `Overloaded`
@@ -1154,6 +1196,131 @@ mod tests {
             "request 4 was served: {frame:?}"
         );
         answered
+    }
+
+    /// #596: the hook says the request has its place, so it must run before
+    /// the thread goes on to flush the group itself. Called after the flush it
+    /// would come as late as the answer, and the caller's next request could
+    /// never share the broker with this one.
+    ///
+    /// Red with the call moved below `lead_one_group`: the flush runs first.
+    #[test]
+    fn the_hook_runs_once_the_request_is_queued_and_before_its_flush() {
+        let coord = GroupCommitCoordinator::new(zero_delay()).unwrap();
+        let events = Mutex::new(Vec::new());
+        let frame = coord.enqueue_and_wait_ordered(
+            QueuedProduce::new(1, 1, sample_request(1)),
+            || {
+                // The coordinator's lock is free, or this would deadlock.
+                events
+                    .lock()
+                    .unwrap()
+                    .push(format!("queued {}", coord.queued_requests()));
+            },
+            |batch, _stage| {
+                events.lock().unwrap().push("flushed".to_owned());
+                answer(batch)
+            },
+        );
+        assert_eq!(frame.request_id, 1);
+        assert_eq!(*events.lock().unwrap(), ["queued 1", "flushed"]);
+    }
+
+    /// #596: a request the full queue refuses never had a place, so the hook
+    /// must stay silent: a caller that heard it would send the producer's next
+    /// request believing this one goes before it.
+    #[test]
+    fn the_hook_is_not_called_for_a_request_the_full_queue_refuses() {
+        let coord = Arc::new(
+            GroupCommitCoordinator::new(GroupCommitConfig {
+                max_pending_requests: 1,
+                ..zero_delay()
+            })
+            .unwrap(),
+        );
+        let (flushing, flush_started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let first = {
+            let coord = Arc::clone(&coord);
+            thread::spawn(move || {
+                coord.enqueue_and_wait(QueuedProduce::new(1, 1, sample_request(1)), |batch| {
+                    flushing.send(()).unwrap();
+                    held.recv_timeout(ANSWER_DEADLINE).unwrap();
+                    answer(batch)
+                })
+            })
+        };
+        flush_started.recv_timeout(ANSWER_DEADLINE).unwrap();
+        let second = {
+            let coord = Arc::clone(&coord);
+            thread::spawn(move || {
+                coord.enqueue_and_wait(QueuedProduce::new(2, 1, sample_request(2)), answer)
+            })
+        };
+        let deadline = Instant::now() + ANSWER_DEADLINE;
+        while coord.queued_requests() < 1 {
+            assert!(Instant::now() < deadline, "request 2 was never queued");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let mut called = false;
+        let refused = coord.enqueue_and_wait_ordered(
+            QueuedProduce::new(3, 1, sample_request(3)),
+            || called = true,
+            |_, _| unreachable!("a refused request flushes nothing"),
+        );
+        assert!(
+            matches!(&refused.message, Message::Error(error) if error.code == ErrorCode::Overloaded),
+            "{refused:?}"
+        );
+        assert!(
+            !called,
+            "the hook was called for a request that was never queued"
+        );
+        release.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+
+    /// #596: a hook that panics must not take the lead with it. The request
+    /// leads (the queue was empty), so a panic that left at once would leave
+    /// `flushing` set with nobody flushing, and every later request on the
+    /// range would wait forever. The panic is still raised, after the answer.
+    ///
+    /// Red without the `catch_unwind`: request 2 is unanswered at the
+    /// deadline.
+    #[test]
+    fn a_panic_in_the_hook_still_flushes_the_group_and_passes_the_lead() {
+        let coord = Arc::new(GroupCommitCoordinator::new(zero_delay()).unwrap());
+        let flushed = AtomicU64::new(0);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            coord.enqueue_and_wait_ordered(
+                QueuedProduce::new(1, 1, sample_request(1)),
+                || panic!("the hook under test panicked"),
+                |batch, _stage| {
+                    flushed.fetch_add(1, Ordering::SeqCst);
+                    answer(batch)
+                },
+            )
+        }));
+        assert!(outcome.is_err(), "the panic reaches the caller");
+        assert_eq!(
+            flushed.load(Ordering::SeqCst),
+            1,
+            "the request was queued, so its group is flushed"
+        );
+        let (done, answered) = std::sync::mpsc::channel();
+        {
+            let coord = Arc::clone(&coord);
+            thread::spawn(move || {
+                let frame =
+                    coord.enqueue_and_wait(QueuedProduce::new(2, 1, sample_request(2)), answer);
+                done.send(frame).unwrap();
+            });
+        }
+        let frame = answered
+            .recv_timeout(ANSWER_DEADLINE)
+            .expect("request 2 was unanswered: the lead left with the panic");
+        assert_eq!(frame.request_id, 2);
     }
 
     fn is_retryable_storage_error(frame: &WireFrame, request_id: u64) -> bool {
