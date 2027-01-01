@@ -1166,6 +1166,98 @@ fn concurrent_producers_with_overlapped_groups_replicate_in_order() {
     }
 }
 
+/// One producer's first record, and more behind it than the log's retry window
+/// holds, went into the leader's log while the followers were away (#596). The
+/// log does not know the first one any more, so its resend carries nothing to
+/// the followers. The round it starts is for the end of the log: the followers
+/// fetch what they missed, and only then does the client hear that its record
+/// was delivered.
+///
+/// System model: one leader, two followers over the real replica plane, which
+/// refuse everything for a while and then answer again. Checked by the
+/// committed mark and the followers' logs. In both formats: a v1 log does not
+/// name its producers, and the resent record has to.
+///
+/// Red when such a resend starts no round: nobody else writes here, and it is
+/// told to retry for ever.
+#[test]
+fn a_resend_below_the_window_brings_a_quorum_all_it_missed() {
+    const A_REQUEST: u64 = 4_096;
+    for v2 in [false, true] {
+        let h = harness_in_format(
+            FENCING_EPOCH,
+            FlowControlConfig {
+                reconnect_backoff: Duration::from_millis(20),
+                ack_timeout: Duration::from_millis(500),
+                ..FlowControlConfig::default()
+            },
+            Some(GroupCommitConfig {
+                max_delay: Duration::ZERO,
+                max_records: A_REQUEST as usize,
+                max_bytes: 1 << 20,
+                max_pending_requests: 16,
+            }),
+            None,
+            None,
+            FollowerAddressing::Resolved,
+            None,
+            v2,
+            None,
+        );
+        for follower in &h.followers {
+            follower.set_online(false);
+        }
+        let first = || produce_frame(h.range.clone(), 0, 1, WireDurability::Quorum);
+        let refusal = |frame: WireFrame| match h.leader.handle(Role::Producer, frame).message {
+            Message::Error(refused) => (refused.code, refused.message),
+            other => panic!("answered {other:?}"),
+        };
+        let mut end = 1;
+        assert_eq!(refusal(first()).0, ErrorCode::Overloaded);
+        while end <= vtop_log::PRODUCER_SEQUENCE_WINDOW {
+            let mut frame = produce_frame(h.range.clone(), end, end, WireDurability::Quorum);
+            if let Message::ProduceRequest(request) = &mut frame.message {
+                request.records = vec![request.records[0].clone(); A_REQUEST as usize];
+            }
+            assert_eq!(refusal(frame).0, ErrorCode::Overloaded);
+            end += A_REQUEST;
+        }
+        assert_eq!(h.leader.local_offsets(), (end, end));
+        assert_eq!(h.cluster_committed.get(), 0, "v2 {v2}: no quorum holds any");
+        let (code, message) = refusal(first());
+        assert_eq!(code, ErrorCode::Overloaded, "v2 {v2}: {message}");
+
+        for follower in &h.followers {
+            follower.set_online(true);
+        }
+        let mut last = String::new();
+        assert!(
+            await_within(Duration::from_secs(60), || {
+                let marked_before = h.cluster_committed.get();
+                let (code, message) = refusal(first());
+                last = message;
+                match code {
+                    ErrorCode::SequenceConflict => true,
+                    ErrorCode::Overloaded => {
+                        assert_eq!(marked_before, 0, "v2 {v2}: covered, and refused: {last}");
+                        false
+                    }
+                    other => panic!("v2 {v2}: {other:?}: {last}"),
+                }
+            }),
+            "v2 {v2}: told to retry for ever: {last}"
+        );
+        assert!(last.contains("retry window"), "v2 {v2}: {last}");
+        assert_eq!(h.cluster_committed.get(), end, "v2 {v2}");
+        assert_eq!(h.leader.local_offsets(), (end, end), "v2 {v2}");
+        let held = h
+            .followers
+            .iter()
+            .filter(|follower| follower.local_committed_offset() == end);
+        assert!(held.count() >= 1, "v2 {v2}: no quorum holds it all");
+    }
+}
+
 /// Wait for a follower stream to drop and come back after `force_reconnect`.
 fn wait_reconnect(replica_set: &NetworkedReplicaSet, node_id: Uuid) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
