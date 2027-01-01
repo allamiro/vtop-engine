@@ -2641,7 +2641,36 @@ A patch release on `main`, cut from v0.13.1. It fixes three faults of the cluste
 
 **Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release. Look at the ranges that v0.1.0 or v0.2.0 created first ([before you go back](operate/upgrades.md#before-you-go-back-to-v0131)). The faults are then back.
 
-## After v0.13.2
+## v0.13.3 — batches that were called delivered and were not stored, and large files that are read faster
+
+A patch release on `main`, cut from v0.13.2. It fixes one fault of the Kafka gateway that can lose records (PR #1436), and a file source that had become slower since v0.11.1 (PR #1435). The fault was found in a review of a faster way to take records, which is not in this release. VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0132-to-v0133).
+
+- **Restart an idempotent Kafka producer before it has written 2,147,483,647 records to one partition in one session,** until every data node that can lead the range runs this release. At 10,000 records a second that takes 2.5 days.
+
+**Fixes: batches called delivered that were in no log (PR #1436).**
+
+- **A producer that has used up its sequence numbers loses nothing unseen.** It counts on from 0, and the log does not. The gateway refused the batch that reached the end. In v0.6.0 to v0.13.2 it took the batches that were already on the wire behind it, up to four, or more if the connection dropped at that moment, for old ones and called them delivered. They are now told to come again, and the client sends them under a new epoch. Shown in tests and with the Java client and librdkafka, not seen in a deployment ([Known limitations](reference/limitations.md#known-limitations)).
+
+**Fixes: the speed of the file source (PR #1435).**
+
+- **Files and syslog spools are read through a buffer of up to 256 KiB, not 8 KiB.** With 10,000 lines in a batch, the default limit, archiving a large file was 48 and 62 % faster than in v0.13.1 on two machines with two CPUs for the engine, and faster than in v0.11.1. With batches of 16 MiB it was 12 to 38 % faster with a store 0 to 15 ms away. There is no gain with a store 100 ms away, or with 100 lines in a batch. Only files were measured, on GitHub's runners and not on AWS. The pull request has the tables.
+- **The digest of every byte read stays.** It is how a renamed or copied file is recognised since v0.12.0, and most of the processor time that was added since v0.11.1. On two of six processor types the engine still uses more of it for each byte than v0.11.1 did. On one of these two, with batches of 16 MiB, it is also still 3 % slower than v0.11.1.
+
+**Evidence.** Both changes have tests that fail when a part is taken out. The four tests of the gateway fail on the code of v0.13.2. Nobody wrote 2^31 records: the tests raise the numbers that the log keeps, and the clients began near the end. The pull requests name their runs.
+
+**Not run:** this release on AWS, a cluster of several processes with a producer at the last number, nodes of v0.13.2 and v0.13.3 together, and the speed of syslog spools and of very many small files.
+
+**Known open in v0.13.3.** The list for [v0.13.2](#v0132--a-retry-that-was-called-delivered-too-early-a-producer-that-waited-for-ever-and-ranges-made-by-v010-or-v020) is unchanged, but for the file source. Two things are left in the Java client when a producer reaches the last number. If it does not hear of the refusal, it can stand still on that partition until its `delivery.timeout.ms`. And a batch that was still in doubt at that moment can be stored after the later ones, and twice; that one is from the client's code and was not run. The gateway still does not count on as a Kafka broker does, which needs a feature level.
+
+**Upgrading from v0.13.2.** Replace the binaries or the image, one data node at a time. No config key, format, ledger schema, frame, default or feature level changes, and nothing is a one-way step. The Helm chart is 0.7.28, with no change to its templates, values or alert rules. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0132-to-v0133).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.13.2.
+
+**Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release. The fault is then back: restart a producer that may be near the last number first.
+
+## After v0.13.3
 
 The theme stays **the road to 1.0**: the criteria in #714 that must be met before
 VTOP is called anything but a prototype. Still to come are a 7-day cluster-plane
