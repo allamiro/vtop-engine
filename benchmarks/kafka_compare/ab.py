@@ -24,10 +24,11 @@ COLUMNS = ["size", "producers", "variant", "rep", "status", "records_per_sec", "
            "overlapped", "host_busy_pct", "host_iowait_pct", "host_steal_pct", "note"]
 
 
-def cpu_ticks() -> list[int]:
-    """The host's CPU time so far: user, nice, system, idle, iowait, irq, softirq, steal."""
-    with open("/proc/stat") as handle:
-        return [int(field) for field in handle.readline().split()[1:9]]
+def cpu_ticks(system: str) -> list[int]:
+    """The CPU time so far of the machine the containers run on: user, nice, system, idle, iowait, irq, softirq,
+    steal. Read inside a node, where /proc/stat is that machine's, so it also works where Docker runs in a VM."""
+    stat = run.sh(["docker", "exec", run.SYSTEM_SPEC[system]["leader"], "cat", "/proc/stat"], timeout=60).stdout
+    return [int(field) for field in stat.splitlines()[0].split()[1:9]]
 
 
 def cpu_share(before: list[int], after: list[int]) -> dict[str, float]:
@@ -93,9 +94,9 @@ def one(variant: tuple[str, str, str, str, str | None], size: int, seconds: floa
             raise RuntimeError(f"second warm-up: {note}")
         records = sized(warm.records_per_sec)
         before = run.parse_counters(run.scrape_leader_metrics(system)) if system == "vtop" else {}
-        ticks = cpu_ticks()
+        ticks = cpu_ticks(system)
         result, note, wall, _ = run.run_producers(ctx, system, records, size, -1, 300)
-        row.update(cpu_share(ticks, cpu_ticks()))
+        row.update(cpu_share(ticks, cpu_ticks(system)))
         after = run.parse_counters(run.scrape_leader_metrics(system)) if system == "vtop" else {}
         row["wall_s"] = round(wall, 1)
         if result is None:
