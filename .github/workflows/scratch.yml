@@ -1,0 +1,71 @@
+# Review of try/596-pipeline (#596). Not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/596-review2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  review:
+    name: ${{ matrix.run.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - { name: v0.13.1, ref: ed19f78791fd747d24c2548be1e912c72061130f, sources: v0.13.1 }
+          - { name: the first two commits, ref: ed19f78791fd747d24c2548be1e912c72061130f }
+          - { name: all four commits, ref: 6b46239c64b28e79aa3ec4b947837d061f0a37f9 }
+          - { name: suggested change, ref: 6b46239c64b28e79aa3ec4b947837d061f0a37f9, change: suggested }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - name: The tree to test
+        env:
+          REF: ${{ matrix.run.ref }}
+          SOURCES: ${{ matrix.run.sources }}
+          CHANGE: ${{ matrix.run.change }}
+        run: |
+          set -euo pipefail
+          cp -r .github/scratch "$RUNNER_TEMP/scratch"
+          git checkout --quiet "$REF"
+          if [ -n "$SOURCES" ]; then
+            git checkout --no-overlay "$SOURCES" -- crates/vtop-log/src crates/vtop-broker/src crates/vtop-kafka/src
+          fi
+          python3 "$RUNNER_TEMP/scratch/review2.py" "$CHANGE"
+          git diff --stat HEAD
+      - name: The tests of the review
+        run: |
+          set -o pipefail
+          one=0
+          cargo test -p vtop-broker --test group_commit --locked -- --nocapture review2_ 2>&1 | grep -av "^{\|WARN\|INFO" | cut -c1-1200 || one=1
+          cargo test -p vtop-kafka --test shared_producer --locked -- --nocapture review2_ 2>&1 | grep -av "^{\|WARN\|INFO" | cut -c1-1200 || one=1
+          exit $one
+      - name: The other tests with the change
+        if: matrix.run.change != ''
+        run: cargo test -p vtop-broker -p vtop-kafka --locked --no-fail-fast 2>&1 | grep -a "^test result\|FAILED\|panicked\|^error" -A3
