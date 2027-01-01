@@ -162,6 +162,22 @@ impl Bridge for BridgeSlot {
         }
     }
 
+    /// What `ordered` promises holds for the bridge this call resolved. A set
+    /// sent after it can reach another one, which does not know this set if it
+    /// failed; the gateway answers for that, because it is not swapped.
+    fn produce_ordered(
+        &self,
+        topic: &str,
+        batches: &[RecordBatch],
+        sequenced: Option<Sequenced>,
+        ordered: &mut dyn FnMut(),
+    ) -> Result<Appended, ErrorCode> {
+        match self.current() {
+            Some(bridge) => bridge.produce_ordered(topic, batches, sequenced, ordered),
+            None => Err(self.refusal(topic)),
+        }
+    }
+
     fn fetch(&self, topic: &str, offset: i64, max_bytes: usize) -> Result<Fetched, ErrorCode> {
         match self.current() {
             Some(bridge) => bridge.fetch(topic, offset, max_bytes),

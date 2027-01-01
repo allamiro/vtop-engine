@@ -744,10 +744,17 @@ have been, never past a hole; a lease lost after both local stages fences
 both groups at their commits. A group re-run request by request waits until
 no earlier group is replicating and does not overlap.
 `vtop_broker_group_commit_overlapped_total` counts the groups sealed while the
-previous group replicated. One producer never has two requests in the broker
-(the Kafka gateway answers a Produce request before reading the next from
-that connection), so a single producer forms groups of one; each partition is
-its own range with its own coordinator, and partitions never share a group. `max_delay_ms`
+previous group replicated. At the default of `kafka.max_in_flight_produce: 1`
+the Kafka gateway answers a Produce request before reading the next from
+that connection, so one producer never has two requests in the broker and a
+single producer forms groups of one. Above 1 an idempotent producer's next
+request is handed to the broker as soon as the one before is in the
+coordinator's queue, which fixes its place in the log, and both can share a
+group or overlap ([#596](https://github.com/allamiro/vtop-engine/issues/596)).
+Only a request with sequences goes ahead like that, outside a transaction, for
+one partition that this node leads, and with an answer wanted (`acks` is not 0); any other
+one waits until nothing of its connection is under way, and nothing starts beside it.
+Either way each partition is its own range with its own coordinator, and partitions never share a group. `max_delay_ms`
 defaults to 0 (natural batching): the leader seals what is queued when it
 takes the lead, and requests that arrive during its barrier form the next
 group, so a lone request pays nothing; a non-zero window is latency added to

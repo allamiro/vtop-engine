@@ -344,6 +344,14 @@ that ended on a fault of this node. Only that session is closed, and a WARN
 at powers of two names its peer. It is expected to stay 0: report it if it
 does not.
 
+`vtop_kafka_produce_waited_total` (counter, no labels) counts produce requests
+that had to wait for the one before them on their connection although
+`kafka.max_in_flight_produce` is above 1, because the connections of the node
+together had 128 requests under way beside others. Nothing was refused. Those
+connections go on one request at a time until there is room. If it keeps
+climbing, the node has more busy producers than that, and they are slower than
+the key promises. It stays 0 at the default of 1.
+
 ### Listener connection caps
 
 The metadata node's peer and admin listeners, and a data node's replica

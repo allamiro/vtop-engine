@@ -2142,10 +2142,10 @@ jobs:
       # librdkafka, the library under every non-JVM Kafka client (#225).
       # Scenarios 17 to 21, 24 to 27 and 30 to 33 use it (27 and 30 follow a
       # failover, split and co-located; 32 a paused leader; 33 a consumer
-      # group across a failover, #751), and so does 39 (a leader's restart). Its
-      # librdkafka is the one Cargo.lock pins, not the distribution's; the
-      # script says why.
-      - name: Install a stock Kafka client for scenarios 17 to 21, 24 to 27, 30 to 33 and 39
+      # group across a failover, #751), and so do 39 (a leader's restart) and 40
+      # (several requests of a producer in the broker, #596). Its librdkafka is
+      # the one Cargo.lock pins, not the distribution's; the script says why.
+      - name: Install a stock Kafka client for scenarios 17 to 21, 24 to 27, 30 to 33, 39 and 40
         run: scripts/live-chaos/install-kafka-client.sh
 
       - name: Build harness binaries
@@ -2188,8 +2188,9 @@ jobs:
       # `vtop-node node` processes (each a metadata voter and a candidate), and
       # 32 pauses the leader past its lease, which a stock client waits out
       # on its open socket (60 to 71 s measured); 33 runs a librdkafka and, with the
-      # image, a JVM consumer group through a kill (#751). Without the
-      # variable 28 and 31 SKIP (exit 77) and 33 runs librdkafka only. The
+      # image, a JVM consumer group through a kill (#751). 40 runs a producer of
+      # each kind (#596). Without the variable 28 and 31 SKIP (exit 77), and 33
+      # and 40 run librdkafka only. The
       # same scenarios with release binaries and the chart's 15 s lease are
       # kafka-failover-release.yml, which does not run on every pull request.
       - name: Run the live chaos suite

@@ -93,6 +93,31 @@ pub trait Bridge: Send + Sync + 'static {
         sequenced: Option<Sequenced>,
     ) -> Result<Appended, ErrorCode>;
 
+    /// [`Self::produce`], calling `ordered` as soon as the same producer's
+    /// next set may be handed to this backend without overtaking this one
+    /// (#596). The caller may have several sets of a producer under way then,
+    /// where it otherwise waits for each answer before it sends the next.
+    ///
+    /// `ordered` is called once at most, and not for a set whose place is not
+    /// fixed: one refused before the backend gave it a place, say. The return
+    /// of this call is the signal then, and by that time the backend has
+    /// noted whatever it must remember to judge the sets behind this one.
+    ///
+    /// The default is the order a backend has anyway: the set is done, then
+    /// the next may come. A backend that does not override it is never given
+    /// two sets of one producer at a time.
+    fn produce_ordered(
+        &self,
+        topic: &str,
+        batches: &[RecordBatch],
+        sequenced: Option<Sequenced>,
+        ordered: &mut dyn FnMut(),
+    ) -> Result<Appended, ErrorCode> {
+        let outcome = self.produce(topic, batches, sequenced);
+        ordered();
+        outcome
+    }
+
     /// Batches from `offset` on, up to about `max_bytes` — always at least
     /// the first batch, so a client's buffer never starves on a big one.
     fn fetch(&self, topic: &str, offset: i64, max_bytes: usize) -> Result<Fetched, ErrorCode>;
