@@ -1,0 +1,55 @@
+# Scratch proof of a review, not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/0132-review3]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  review:
+    name: review tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - name: On the commit
+        if: always()
+        run: cargo test -p vtop-log --locked --no-fail-fast --test review3 --test old_first_name -- --nocapture --test-threads=1
+      - name: On v0.13.1
+        if: always()
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/release" v0.13.1
+          cp .github/scratch/review3_release.rs "$RUNNER_TEMP/release/crates/vtop-log/tests/"
+          cd "$RUNNER_TEMP/release"
+          cargo test -p vtop-log --locked --no-fail-fast --test review3_release -- --nocapture --test-threads=1
+      - name: A range that v0.2.0 wrote
+        if: always()
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/v020" v0.2.0
+          cp .github/scratch/write_v020.rs "$RUNNER_TEMP/v020/crates/vtop-log/tests/"
+          export V020_DIR="$RUNNER_TEMP/range"
+          (cd "$RUNNER_TEMP/v020" && cargo test -p vtop-log --locked --test write_v020)
+          ls -l "$V020_DIR"
+          cp -r "$V020_DIR" "$RUNNER_TEMP/range-release"
+          cargo test -p vtop-log --locked --test review3 -- --ignored --nocapture v020_range
+          cp crates/vtop-log/tests/review3.rs "$RUNNER_TEMP/release/crates/vtop-log/tests/"
+          cd "$RUNNER_TEMP/release"
+          V020_RELEASE=1 V020_DIR="$RUNNER_TEMP/range-release" cargo test -p vtop-log --locked --test review3 -- --ignored --nocapture v020_range
