@@ -8,6 +8,8 @@
 //! the leader may not say.
 
 mod common;
+#[path = "shared_producer/sequence_limit.rs"]
+mod sequence_limit;
 
 use rdkafka::consumer::{BaseConsumer, Consumer};
 use rdkafka::{ClientConfig, Message as _};
@@ -182,6 +184,17 @@ fn cluster_with(
     max_append_records: usize,
     groups: Option<GroupCommitConfig>,
 ) -> Cluster {
+    cluster_over(format, max_append_records, groups, |_, _, log| log.into())
+}
+
+/// The same, and `before` makes of the empty log of each replica, in its
+/// directory, the one it starts with.
+fn cluster_over(
+    format: Format,
+    max_append_records: usize,
+    groups: Option<GroupCommitConfig>,
+    before: impl Fn(&TempDir, &RangeIdentity, ActiveSegment) -> SegmentSet,
+) -> Cluster {
     let range = RangeIdentity {
         topic: "events.v1".to_owned(),
         topic_epoch: 1,
@@ -192,10 +205,10 @@ fn cluster_with(
     let mut dirs = Vec::new();
     let mut replica = |id: u128| {
         let dir = tempfile::tempdir().unwrap();
-        let segment = segment(&dir, id, &range, format);
+        let log = before(&dir, &range, segment(&dir, id, &range, format));
         let epochs = ProducerEpochJournal::open(dir.path().join("epochs")).unwrap();
         dirs.push(dir);
-        (segment, epochs)
+        (log, epochs)
     };
     let (log, epochs) = replica(0xD1);
     let followers: Vec<_> = [0xA2, 0xA3]

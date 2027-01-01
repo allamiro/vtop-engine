@@ -516,6 +516,9 @@ fn within_budget(
     kept
 }
 
+/// How many sequences a Kafka client has: 0 to `i32::MAX`, and then 0 again.
+const KAFKA_SEQUENCES: u64 = 1 << 31;
+
 /// The byte budget a fetch widens to after a stretch with nothing visible:
 /// enough to cross a run of markers in a few hops, whatever the client's own
 /// partition budget was.
@@ -541,7 +544,8 @@ fn derived_producer(range_id: Uuid, sequenced: Sequenced) -> Uuid {
 
 /// The broker answers every sequence fault with one code and the log's own
 /// words; a Kafka client needs them apart. Below the retry window is a set
-/// the log persisted and can no longer verify — delivered, to the client.
+/// the log persisted and can no longer verify — delivered, to the client,
+/// unless it counts from 0 again ([`NativeBridge::counts_from_0_again`]).
 /// A reused sequence with other bytes is a client's bug, refused as the
 /// record it is. Everything else — a gap, a first sequence not zero — is
 /// out of order, and fatal for that producer as it should be.
@@ -596,6 +600,29 @@ impl NativeBridge {
         if entry.idle() {
             serials.remove(&derived);
         }
+    }
+
+    /// Whether a set that the log finds below its retry window is a new one all
+    /// the same (#596): its producer used up its sequences and counts from 0
+    /// again. The log's own sequences do not go round, so to the log it is one
+    /// it has had, and "delivered" would lose its records.
+    ///
+    /// The gateway refuses the set that reaches the end of the sequences, and the
+    /// client takes a new epoch for it. Those it had sent behind that one come
+    /// here. They are told `REQUEST_TIMED_OUT`: a client sends such a set again,
+    /// under the new epoch. `OUT_OF_ORDER_SEQUENCE_NUMBER` would end a librdkafka
+    /// producer, because the set's sequence is below the one it expects.
+    ///
+    /// What was sent before is at most the few sets back that a client has under
+    /// way. A set that counts from 0 again is nearly all the sequences back.
+    fn counts_from_0_again(
+        &self,
+        producer_id: Uuid,
+        producer_epoch: u64,
+        first_sequence: u64,
+    ) -> bool {
+        let next = self.broker.next_sequence_of(producer_id, producer_epoch);
+        next.saturating_sub(first_sequence) > KAFKA_SEQUENCES / 2
     }
 
     /// The set's chunks, in order, as native appends under one identity.
@@ -659,6 +686,24 @@ impl NativeBridge {
                         (_, code) => kafka_code(code),
                     };
                     if code == ErrorCode::DuplicateSequenceNumber {
+                        if self.counts_from_0_again(producer_id, producer_epoch, first_sequence) {
+                            tracing::warn!(
+                                producer_id = sequenced.map(|client| client.producer_id),
+                                producer_epoch = sequenced.map(|client| client.producer_epoch),
+                                first_sequence,
+                                "native produce refused: this producer used up its 2147483648 \
+                                 sequences and counts from 0 again, which the log does not take. \
+                                 Nothing was appended and the client was told to retry; it goes \
+                                 on under a new epoch. If this line keeps coming for one \
+                                 producer, restart that client"
+                            );
+                            return Err(ChunkFailure {
+                                code: ErrorCode::RequestTimedOut,
+                                first_missing: first_sequence,
+                                which,
+                                fencing_epoch,
+                            });
+                        }
                         tracing::debug!(
                             which,
                             first_sequence,
