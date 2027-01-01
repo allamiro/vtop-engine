@@ -1,0 +1,73 @@
+# Measurement and checks for try/file-speed (#736). Not for main.
+name: scratch
+
+on:
+  push:
+    branches: [try/file-speed]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: clippy and scripts, toolchain: stable, run: "cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && scripts/check-naming.sh && python3 scripts/check-threat-map.py" }
+          - { name: Rust 1.94.1, toolchain: "1.94.1", run: "cargo check --workspace --all-targets --locked" }
+          - { name: all tests, toolchain: stable, run: "cargo test --workspace --locked --no-fail-fast" }
+          # Each change taken back has to fail a test.
+          - name: the new tests can fail
+            toolchain: stable
+            run: |
+              f=crates/vtop-adapters/src/file_source.rs
+              s=crates/vtop-adapters/src/syslog_spool_source.rs
+              new() { cargo test -p vtop-adapters --lib --locked --no-fail-fast -- the_buffer_for_lines reads_of_any_size changes_during_a_read; }
+              old='max_bytes.saturating_add(1).clamp(1, 8 * 1024);'
+              must_fail() {
+                echo "== $1"
+                git diff --stat --exit-code && exit 1
+                if new; then exit 1; fi
+                git checkout -q -- crates
+              }
+              new
+              sed -i "s/line_buffer(fsize.saturating_sub(start), max_bytes);/$old/" "$f"
+              must_fail "the file source with its old buffer"
+              sed -i "s/line_buffer(fsize.saturating_sub(start), max_bytes);/$old/" "$s"
+              must_fail "the spool source with its old buffer"
+              sed -i 's/[.]min(max_bytes.saturating_add(1))$/.max(1)/' "$f"
+              must_fail "a buffer larger than the budget"
+              sed -i 's/(&mut reader)[.]take(limit)/(\&mut reader).take(limit.min(256 << 10))/' "$f" "$s"
+              must_fail "a read that stops inside a long line"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+          components: rustfmt, clippy
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          # shellcheck disable=SC2086
+          sudo apt-get install -y -qq --no-install-recommends $DEPS
+      - uses: ./.github/actions/build-cache-restore
+        with:
+          name: cargo
+      - run: git checkout -q HEAD~1
+      - run: ${{ matrix.run }}
