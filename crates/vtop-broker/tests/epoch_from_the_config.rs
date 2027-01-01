@@ -136,9 +136,9 @@ fn append(epoch: u64, offset: u64) -> ReplicaAppendRequest {
 /// A replica in either role. Both keep a history, and both have to say which
 /// epoch wrote what.
 enum Node {
-    Follower(InProcessFollower),
+    Follower(Box<InProcessFollower>),
     /// Without followers, so that a write is acknowledged on its own word.
-    Leader(LocalBroker),
+    Leader(Box<LocalBroker>),
 }
 
 impl Node {
@@ -151,13 +151,13 @@ impl Node {
             let node =
                 LocalBroker::with_meta_fencing_epoch(log, epochs, range(), epoch, meta).unwrap();
             node.set_fencing_epoch_journal(history(env));
-            Self::Leader(node)
+            Self::Leader(Box::new(node))
         } else {
             let mark = ClusterCommittedOffset::new(0);
             let node = InProcessFollower::new(NODE, log, epochs, range(), epoch, meta, mark);
             let node = node.unwrap();
             node.set_fencing_epoch_journal(history(env));
-            Self::Follower(node)
+            Self::Follower(Box::new(node))
         }
     }
 
@@ -369,14 +369,14 @@ fn a_raised_epoch_the_disk_refuses_is_filed_later() {
             let op = sim.op_count();
             sim.set_fault(FaultPlan::FailOpsFrom { op, kind });
             node.set_fencing_epoch_journal(journal);
-            Node::Leader(node)
+            Node::Leader(Box::new(node))
         } else {
             let (log, mark) = (log(&env, v2), ClusterCommittedOffset::new(0));
             let node = InProcessFollower::new(NODE, log, epochs, range(), 19, meta, mark).unwrap();
             let op = sim.op_count();
             sim.set_fault(FaultPlan::FailOpsFrom { op, kind });
             node.set_fencing_epoch_journal(journal);
-            Node::Follower(node)
+            Node::Follower(Box::new(node))
         };
         node.write(EPOCH + 1).unwrap_err();
         assert_eq!(node.end(), HELD, "nothing is taken ({context})");
