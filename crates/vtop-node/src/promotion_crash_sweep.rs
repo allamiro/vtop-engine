@@ -145,16 +145,24 @@
 //!
 //! `inherited_record` runs it, with the leader's own broker, since the rule it
 //! tests is the broker's.
+//!
+//! # A fifth shape: a disk put back from an older copy
+//!
+//! Every shape above assumes that a replica comes back with what it had synced.
+//! `restored_disk` takes that away: a node's disk is copied after one step and
+//! put back after a later one.
 
 // A node is an index into the cluster, `NAMES` and the trace arrays at once.
 #![allow(clippy::needless_range_loop)]
 
 mod inherited_record;
+mod restored_disk;
 
+use crate::confirmed::{listed, Behind, ConfirmedPositions};
 use crate::data_node::{open_segments, FirstSegment};
 use crate::promotion::{
-    establish, fenced_lineage, records_are_known, set_aside_empty, EmptyReplicas, Promotion,
-    ReplicaProbe,
+    establish, fenced_lineage, held_by, records_are_known, set_aside_behind, set_aside_empty,
+    EmptyReplicas, Promotion, ReplicaProbe,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -163,13 +171,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 use vtop_broker::committed_floor::CommittedFloorFile;
-use vtop_broker::fencing_epochs::FencingEpochJournal;
+use vtop_broker::fencing_epochs::{EpochStart, FencingEpochJournal};
 use vtop_broker::replication::{ClusterCommittedOffset, InProcessFollower};
 use vtop_broker::{MetaFencingEpoch, ProducerEpochJournal};
 use vtop_log::env::Env;
 use vtop_log::sim::{FaultPlan, SimDiskState, SimStorage, TraceKind};
 use vtop_log::{KeyRange, RangeLineage, SegmentConfig, SegmentDescriptor, SegmentSet};
-use vtop_meta::AnswerLineage;
+use vtop_meta::transport::AdminTransitionView;
+use vtop_meta::{AnswerLineage, PromotionOutcome, QuorumAnswer, TransitionOutcome};
 use vtop_protocol::{CommittedHwmUpdate, ProduceRecord, RangeIdentity, ReplicaAppendRequest};
 
 const SEED: u64 = 0x5eed_0611;
@@ -183,6 +192,8 @@ const REPLICATION_FACTOR: usize = 3;
 const SHARED: u64 = 5;
 /// Records L appends in step 2.
 const DISPUTED: std::ops::Range<u64> = 5..10;
+/// The same in the shapes in which L is promoted twice before.
+const AFTER_TWO_PROMOTIONS: u64 = 3;
 /// Elections a run may take before it counts as a liveness failure.
 const MAX_ELECTIONS: usize = 12;
 
@@ -227,6 +238,11 @@ enum Shape {
     AckedLeaderStaysDown,
     AckedLeaderReturns,
     UnackedOutvoted,
+    /// L is promoted twice and leads each time, so metadata knows what every
+    /// replica held then. It appends what only R receives, and dies. R is up.
+    PromotedTwice,
+    /// The same, and it is R that stays down. L is back before the election.
+    PromotedTwiceFollowerDown,
 }
 
 const SHAPES: [Shape; 3] = [
@@ -269,6 +285,15 @@ enum Fault {
     DirectoryEmptied {
         node: usize,
     },
+    /// The node's disk is copied after the driver's step `copied_after`, and
+    /// that copy is put back after step `restored_after`, when the node stops
+    /// and starts again. It opens normally: the files on a disk agree with each
+    /// other, and nothing on it says that it is an old one.
+    DiskRestored {
+        node: usize,
+        copied_after: u64,
+        restored_after: u64,
+    },
 }
 
 impl fmt::Display for Fault {
@@ -288,6 +313,15 @@ impl fmt::Display for Fault {
             Fault::DirectoryEmptied { node } => {
                 write!(f, "{} starts again on an empty disk", NAMES[*node])
             }
+            Fault::DiskRestored {
+                node,
+                copied_after,
+                restored_after,
+            } => write!(
+                f,
+                "{}'s disk of step {copied_after} put back after step {restored_after}",
+                NAMES[*node]
+            ),
         }
     }
 }
@@ -484,6 +518,12 @@ struct Outcome {
     traces: Vec<Vec<vtop_log::sim::TraceEntry>>,
     first_op: [u64; 3],
     steps: u64,
+    /// Where each durable log ended after each step (clean runs of the shapes
+    /// with two promotions only).
+    ends: Vec<[u64; 3]>,
+    /// The steps done when L died.
+    leader_died_after: u64,
+    copy_put_back: Option<PutBack>,
     /// The first election's result, for the no-fault assertions.
     first_promotion: Option<(usize, Promotion)>,
     final_leader: Option<usize>,
@@ -571,6 +611,25 @@ struct Cluster {
     /// process or leader changed is fenced before it is sent anything.
     sessions: [Option<Session>; 3],
     history: ClientHistory,
+    ends: Vec<[u64; 3]>,
+    leader_died_after: u64,
+    /// The copy [`Fault::DiskRestored`] made.
+    copy: Option<SimDiskState>,
+    /// The process that leads, or led last.
+    leading: Option<Arc<InProcessFollower>>,
+    /// What metadata knows of each epoch since the setup.
+    chain: Vec<AdminTransitionView>,
+    copy_put_back: Option<PutBack>,
+}
+
+/// The disk that [`Fault::DiskRestored`] put back.
+#[derive(Clone, Copy, Debug)]
+struct PutBack {
+    /// Where the log on it ends.
+    end: u64,
+    /// The records the node held, up to the boundary, at the last promotion it
+    /// answered.
+    confirmed: u64,
 }
 
 /// One leader-to-follower session, as `NetworkedReplicaSet` holds it.
@@ -607,6 +666,72 @@ fn durable_records(disk: &SimStorage) -> BTreeMap<u64, String> {
             )
         })
         .collect()
+}
+
+/// Where a log with these records ends.
+fn end_of(records: &BTreeMap<u64, String>) -> u64 {
+    records.keys().next_back().map_or(0, |last| last + 1)
+}
+
+/// The grant of `epoch` to `holder`, as metadata's transition chain keeps it
+/// until the holder has reported on it.
+fn granted(epoch: u64, holder: usize) -> AdminTransitionView {
+    AdminTransitionView {
+        epoch_from: epoch - 1,
+        epoch_to: epoch,
+        holder_from: None,
+        holder_to: node_id(holder),
+        grant: vtop_meta::GrantKind::Election,
+        granted_at_ms: 0,
+        granted_apply_index: epoch,
+        outcome: TransitionOutcome::Pending,
+        mac: None,
+    }
+}
+
+/// What the holder reports to metadata once `probes` have established
+/// `boundary`.
+fn established(boundary: u64, probes: &[ReplicaProbe]) -> PromotionOutcome {
+    let answered = probes.iter().filter_map(|probe| {
+        Some(QuorumAnswer {
+            node_uuid: probe.node_id,
+            offset: probe.local_committed_offset?,
+            lineage: Some(probe.lineage),
+        })
+    });
+    PromotionOutcome::Established {
+        boundary_offset: Some(boundary),
+        sealed_prefix_end: None,
+        quorum: answered.collect(),
+        votes: 2,
+        required: 2,
+        attestation: None,
+    }
+}
+
+/// Write `outcome` into the grant it is about, the newest of `chain`.
+fn report_to(chain: &mut [AdminTransitionView], outcome: PromotionOutcome) {
+    let grant = chain.last_mut().expect("this epoch's grant");
+    grant.outcome = TransitionOutcome::Reported {
+        outcome,
+        reported_at_ms: 0,
+        reported_apply_index: grant.epoch_to,
+    };
+}
+
+/// The replicas that hold less than `chain` says they did, and their answers
+/// made uncounted, as a candidate does it after its fence. `own` is its history.
+fn judge_who_is_behind(
+    candidate: usize,
+    own: &[EpochStart],
+    chain: &[AdminTransitionView],
+    probes: &mut [ReplicaProbe],
+) -> Vec<Behind> {
+    let mut positions = ConfirmedPositions::new(node_id(candidate), None);
+    chain.iter().for_each(|view| positions.note(view));
+    let behind = positions.behind(own, &held_by(probes));
+    set_aside_behind(probes, REPLICATION_FACTOR, node_id(candidate), &behind);
+    behind
 }
 
 /// Open a replica from `env` exactly as `data_node` does after a restart.
@@ -672,6 +797,12 @@ fn setup_disks() -> Vec<SimDiskState> {
         announced_dispute: [false; 3],
         sessions: [None, None, None],
         history: ClientHistory::default(),
+        ends: Vec::new(),
+        leader_died_after: 0,
+        copy: None,
+        leading: None,
+        chain: Vec::new(),
+        copy_put_back: None,
     };
     for node in 0..3 {
         let opened = open_replica(node, &cluster.nodes[node].env, &cluster.nodes[node].meta)
@@ -746,6 +877,19 @@ impl Cluster {
     /// death scheduled after it, and restart any node whose disk crashed.
     fn after_step(&mut self, _node: usize) {
         self.steps += 1;
+        if let Fault::DiskRestored {
+            node,
+            copied_after,
+            restored_after,
+        } = self.fault
+        {
+            if copied_after == self.steps {
+                self.copy = Some(self.nodes[node].disk.snapshot());
+            }
+            if restored_after == self.steps {
+                self.put_the_copy_back(node);
+            }
+        }
         if let Fault::ProcessDeath { node: victim, step } = self.fault {
             if step == self.steps && self.nodes[victim].replica.is_some() {
                 self.note(format!("{} killed (fault)", NAMES[victim]));
@@ -770,6 +914,56 @@ impl Cluster {
                 }
             }
         }
+        let is_copied = matches!(
+            self.shape,
+            Shape::PromotedTwice | Shape::PromotedTwiceFollowerDown
+        );
+        if is_copied && matches!(self.fault, Fault::None) {
+            let end_on = |node: usize| end_of(&durable_records(&self.nodes[node].disk));
+            self.ends.push([end_on(L), end_on(R), end_on(C)]);
+        }
+    }
+
+    /// Stop `node` and start it again on the copy of its disk.
+    fn put_the_copy_back(&mut self, node: usize) {
+        let copy = self.copy.take().expect("the copy is older");
+        self.kill(node);
+        self.nodes[node].disk.restore(&copy);
+        let put_back = PutBack {
+            end: end_of(&durable_records(&self.nodes[node].disk)),
+            confirmed: self.confirmed_by(node),
+        };
+        self.note(format!(
+            "{}'s disk is replaced by an older copy: {put_back:?}",
+            NAMES[node]
+        ));
+        self.copy_put_back = Some(put_back);
+        if !self.nodes[node].held_down {
+            self.restart(node);
+        }
+    }
+
+    fn confirmed_by(&self, node: usize) -> u64 {
+        let answered = self
+            .chain
+            .iter()
+            .rev()
+            .find_map(|view| match &view.outcome {
+                TransitionOutcome::Reported {
+                    outcome:
+                        PromotionOutcome::Established {
+                            boundary_offset: Some(boundary),
+                            quorum,
+                            ..
+                        },
+                    ..
+                } => quorum
+                    .iter()
+                    .find(|answer| answer.node_uuid == node_id(node) && answer.counts())
+                    .map(|answer| answer.offset.min(*boundary)),
+                _ => None,
+            });
+        answered.unwrap_or(0)
     }
 
     /// Process death with power loss: memory and unsynced bytes are gone.
@@ -882,6 +1076,7 @@ impl Cluster {
         let Some(leader_process) = self.up(L) else {
             return;
         };
+        self.leading = Some(Arc::clone(&leader_process));
         for follower in [R, C] {
             self.sessions[follower] = self.up(follower).map(|replica| Session {
                 leader: L,
@@ -923,7 +1118,11 @@ impl Cluster {
             return true;
         }
         self.sessions[follower] = None;
-        let Some(own) = self.up(leader) else {
+        // A leader that restarted is a follower, and opens no session at the
+        // epoch it led under. On an older copy of its disk its history would
+        // make the follower give up records it has just acknowledged.
+        let leading = self.leading.clone();
+        let Some(own) = leading.filter(|own| self.still_the_same(leader, own)) else {
             return false;
         };
         let history = own.epoch_starts();
@@ -1140,8 +1339,27 @@ impl Cluster {
         }
     }
 
-    /// Step 2: L appends 5..10, R first, C partitioned away.
-    fn leader_appends_the_disputed_suffix(&mut self) {
+    /// The prelude of the shapes with two promotions. False if L does not lead
+    /// at the end of it, which only a fault can do.
+    fn lead_twice(&mut self) -> bool {
+        for _ in 0..2 {
+            let epoch = self.granted + 1;
+            let Some(Promotion::Established {
+                committed_offset, ..
+            }) = self.elect(L, epoch)
+            else {
+                return false;
+            };
+            self.published = self.published.max(committed_offset);
+            if !self.lead(L, epoch) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Step 2: L appends `records` at `epoch`, R first, C partitioned away.
+    fn leader_appends_the_disputed_suffix(&mut self, epoch: u64, records: std::ops::Range<u64>) {
         let Some(leader) = self.up(L) else {
             return;
         };
@@ -1149,12 +1367,14 @@ impl Cluster {
             // L's own copies stay in its page cache: they die with it.
             leader.set_hold_fsync(true);
         }
-        for offset in DISPUTED {
+        for offset in records {
             if !self.still_the_same(L, &leader) {
-                self.note("L is gone; nothing more is appended under epoch 18".to_owned());
+                self.note(format!(
+                    "L is gone; nothing more is appended under epoch {epoch}"
+                ));
                 return;
             }
-            let request = self.new_record(format!("e{OLD_EPOCH}-o{offset}"), OLD_EPOCH, L, offset);
+            let request = self.new_record(format!("e{epoch}-o{offset}"), epoch, L, offset);
             if self.replicate(L, &request, &[R]) {
                 self.note(format!("acknowledged {} at {offset}", value_of(&request)));
                 self.history.acknowledged(&value_of(&request), offset);
@@ -1167,6 +1387,7 @@ impl Cluster {
     /// watcher adopts it.
     fn grant(&mut self, candidate: usize, epoch: u64) {
         self.granted = epoch;
+        self.chain.push(granted(epoch, candidate));
         self.note(format!(
             "metadata grants epoch {epoch} to {}",
             NAMES[candidate]
@@ -1187,12 +1408,29 @@ impl Cluster {
     /// and `establish` do.
     fn elect(&mut self, candidate: usize, epoch: u64) -> Option<Promotion> {
         self.grant(candidate, epoch);
-        self.ask(candidate, epoch)
+        let (promotion, probes) = self.ask_and_judge(candidate, epoch)?;
+        if let Promotion::Established {
+            committed_offset, ..
+        } = promotion
+        {
+            report_to(&mut self.chain, established(committed_offset, &probes));
+        }
+        Some(promotion)
     }
 
     /// The election without its grant: what a candidate does again on every
     /// round it holds a refused epoch, and before it takes another (#727).
     fn ask(&mut self, candidate: usize, epoch: u64) -> Option<Promotion> {
+        let (promotion, _) = self.ask_and_judge(candidate, epoch)?;
+        Some(promotion)
+    }
+
+    /// The verdict, and the answers as they were counted.
+    fn ask_and_judge(
+        &mut self,
+        candidate: usize,
+        epoch: u64,
+    ) -> Option<(Promotion, Vec<ReplicaProbe>)> {
         let own = self.up(candidate)?;
         let vote = own.fence_locally(epoch).ok();
         let lineage = own.epoch_starts();
@@ -1285,6 +1523,26 @@ impl Cluster {
         if !self.still_the_same(candidate, &own) {
             return None;
         }
+        let behind = judge_who_is_behind(candidate, &lineage, &self.chain, &mut probes);
+        if !behind.is_empty() {
+            self.note(format!("behind: {}", listed(&behind)));
+        }
+        // Only a disk that was put back may hold less than it did. Any other
+        // replica called behind is a healthy one that a range may need.
+        let put_back = match self.fault {
+            Fault::DiskRestored { node, .. } => Some(node_id(node)),
+            _ => None,
+        };
+        let accused: Vec<Behind> = behind
+            .into_iter()
+            .filter(|replica| Some(replica.node) != put_back)
+            .collect();
+        if !accused.is_empty() {
+            self.violations.push(Violation::Liveness(format!(
+                "behind on an intact disk: {}",
+                listed(&accused)
+            )));
+        }
         // What a candidate knows of acknowledged records (#727): the floor
         // metadata has, and the marks it has seen. No set is recorded here.
         let mark = own.cluster_committed().get();
@@ -1307,7 +1565,7 @@ impl Cluster {
             self.first_promotion = Some((candidate, promotion.clone()));
         }
         self.last_promotion = Some(promotion.clone());
-        Some(promotion)
+        Some((promotion, probes))
     }
 
     /// Bring `follower` up to the leader's log, from where its reconnect
@@ -1324,7 +1582,7 @@ impl Cluster {
         };
         let (_, from) = replica.replication_status();
         let leader_log = durable_records(&self.nodes[leader].disk);
-        let tail = leader_log.keys().next_back().map_or(0, |last| last + 1);
+        let tail = end_of(&leader_log);
         for offset in from..tail {
             let value = leader_log
                 .get(&offset)
@@ -1380,6 +1638,7 @@ impl Cluster {
         let Some(own) = self.up(leader) else {
             return false;
         };
+        self.leading = Some(Arc::clone(&own));
         for attempt in 0..3 {
             if self.produce(leader, epoch, format!("marker-e{epoch}-{attempt}")) {
                 return self.produce(leader, epoch, format!("post-e{epoch}"))
@@ -1443,7 +1702,21 @@ impl Cluster {
 
     fn run(mut self, first_op: [u64; 3]) -> Outcome {
         // Step 2.
-        self.leader_appends_the_disputed_suffix();
+        match self.shape {
+            Shape::PromotedTwice | Shape::PromotedTwiceFollowerDown => {
+                if self.lead_twice() {
+                    let next = self.up(L).expect("L leads").next_offset();
+                    self.leader_appends_the_disputed_suffix(
+                        self.granted,
+                        next..next + AFTER_TWO_PROMOTIONS,
+                    );
+                }
+                // The one that counts is the first without L.
+                self.first_promotion = None;
+            }
+            _ => self.leader_appends_the_disputed_suffix(OLD_EPOCH, DISPUTED),
+        }
+        self.leader_died_after = self.steps;
         // Step 3: L dies before R learns the mark moved past 5.
         if self.nodes[L].replica.is_some() {
             self.note("L dies before R learns the mark".to_owned());
@@ -1451,10 +1724,16 @@ impl Cluster {
             self.nodes[L].disk.reboot();
         }
         self.nodes[L].replica = None;
-        if self.shape == Shape::AckedLeaderStaysDown {
-            self.nodes[L].held_down = true;
-        } else {
-            self.restart(L);
+        match self.shape {
+            Shape::AckedLeaderStaysDown | Shape::PromotedTwice => self.nodes[L].held_down = true,
+            Shape::AckedLeaderReturns | Shape::UnackedOutvoted => self.restart(L),
+            Shape::PromotedTwiceFollowerDown => {
+                self.restart(L);
+                self.note("R goes down".to_owned());
+                self.kill(R);
+                self.nodes[R].disk.reboot();
+                self.nodes[R].held_down = true;
+            }
         }
         match self.fault {
             Fault::SegmentFilesLost { node } => self.lose_files(node, "range-"),
@@ -1578,6 +1857,9 @@ impl Cluster {
             traces: self.nodes.iter().map(|node| node.disk.trace()).collect(),
             first_op,
             steps: self.steps,
+            ends: self.ends,
+            leader_died_after: self.leader_died_after,
+            copy_put_back: self.copy_put_back,
             first_promotion: self.first_promotion,
             final_leader,
             acknowledged: self.acknowledged,
@@ -1685,6 +1967,12 @@ fn open_cluster(shape: Shape, setup: &[SimDiskState]) -> (Cluster, [u64; 3]) {
         announced_dispute: [false; 3],
         sessions: [None, None, None],
         history: ClientHistory::default(),
+        ends: Vec::new(),
+        leader_died_after: 0,
+        copy: None,
+        leading: None,
+        chain: Vec::new(),
+        copy_put_back: None,
     };
     // The shared records' requests, for resending them in a catch-up. Setup
     // acknowledged each of them.
@@ -1996,6 +2284,9 @@ fn the_611_sequence_without_a_fault_loses_no_acknowledged_record() {
                     outcome.report(shape, &Fault::None)
                 );
                 assert_eq!(outcome.final_leader, Some(C));
+            }
+            Shape::PromotedTwice | Shape::PromotedTwiceFollowerDown => {
+                unreachable!("not in SHAPES")
             }
         }
     }
