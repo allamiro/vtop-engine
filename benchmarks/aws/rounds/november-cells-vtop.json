@@ -1,0 +1,102 @@
+{
+  "name": "november-cells-vtop",
+  "issues": [
+    746,
+    747,
+    748
+  ],
+  "about": "VTOP alone on the cells of the v0.11.1 round of November 2026, with that round's plans, and the read-back cell. README.md says which rows can be read beside November's.",
+  "instance_type": "c6i.4xlarge",
+  "root_gib": 30,
+  "data_gib": 200,
+  "swap_gib": 32,
+  "kernel_modules": [
+    "ifb",
+    "sch_netem",
+    "sch_tbf",
+    "sch_ingress",
+    "cls_u32",
+    "act_mirred",
+    "act_police"
+  ],
+  "hours": 7,
+  "min_hours": 7,
+  "extras_usd": 1.0,
+  "gate": {
+    "minutes": 45,
+    "stages": [
+      {
+        "kind": "archive",
+        "plan": "smoke"
+      },
+      {
+        "kind": "spool",
+        "plan": "smoke"
+      }
+    ]
+  },
+  "stages": [
+    {
+      "name": "files-crash",
+      "kind": "spool",
+      "plan": "hosted-crash",
+      "minutes": 50,
+      "sources": [
+        "file"
+      ],
+      "tools": "vtop"
+    },
+    {
+      "name": "files-rotation",
+      "kind": "spool",
+      "plan": "hosted-rotation",
+      "minutes": 75,
+      "sources": [
+        "file"
+      ],
+      "tools": "vtop"
+    },
+    {
+      "name": "store-kills",
+      "kind": "archive",
+      "plan": "hosted-store-kills",
+      "minutes": 40,
+      "sources": [
+        "kafka"
+      ],
+      "tools": "vtop"
+    },
+    {
+      "name": "time-kills",
+      "kind": "archive",
+      "plan": "hosted-time-kills-fault",
+      "minutes": 40,
+      "sources": [
+        "kafka"
+      ],
+      "tools": "vtop"
+    },
+    {
+      "name": "readback",
+      "kind": "archive",
+      "plan": "verify-readback",
+      "minutes": 25,
+      "sources": [
+        "kafka"
+      ],
+      "tools": "vtop",
+      "assert": "archive_compare.assert_readback"
+    },
+    {
+      "name": "link",
+      "kind": "link",
+      "plan": "hosted",
+      "minutes": 45,
+      "sources": [
+        "whole-file"
+      ],
+      "tools": "vtop",
+      "host_class": "hosted"
+    }
+  ]
+}
