@@ -49,6 +49,88 @@ returns first, or the empty replica is kept stopped, nothing is lost: the leader
 holds the records. A replica that is refilling is as risky as an empty one: at
 offset 5, its vote misleads in the same way.
 
+### The leader itself lost records
+
+The leader can be the replica that lacks acknowledged records: its own disk went
+back to an older copy, or it was elected with the vote of a replica whose disk
+did. In releases up to v0.13.3 it goes on. When a follower that holds the records
+connects, the leader logs that it is `missing acknowledged records`, keeps that
+follower out, and with its other follower acknowledges new records at the offsets
+of the lost ones.
+
+In later releases a leader that finds this stops, unless it knows a reason why the
+replica with the records could not lead. That replica can still lead as long as
+nothing was written since the leader lost them:
+
+- It acknowledges nothing more, hands the lease back, and does not ask for it
+  again for 5 minutes, or until it has the records.
+- For as long, it gives no vote to a replica whose log ends before those records.
+  So the next leader is the replica that holds them, or one that has as many.
+- The others then take the records from the new leader. Nobody has to do
+  anything, unless retention on it has removed the next record that one of them
+  needs. No append can catch that one up, so writes stay refused if too few others
+  are left for a majority. `vtop_broker_follower_below_catch_up_horizon` is 1 for it
+  on the new leader. Rebuild it from there (steps below).
+
+Otherwise it goes on, as before, and its log says why.
+
+**What you see.** The log line says what was found, at which epoch the leader
+stopped, and for how long. `vtop_broker_campaign_withheld` is 1 on it while the
+range has no leader.
+
+**What to do.** Nothing, if the range has a leader again. If it has none, the
+replica with the records is down or cannot be reached. Start it within those 5
+minutes, on the disk it had. If you need longer, stop the node that wrote the
+line, and start it again only when the range has a leader. A restart makes a node
+forget the wait, so one that starts earlier can lead or vote without the records.
+Left running, it may lead again after the 5 minutes, and then it goes on, since a
+range must not stay down for ever because of one replica that is gone or wrong. If
+the replica with the records asked for its vote meanwhile and still did not send
+them, the node stops once more when it meets that replica, and not a third time.
+Each node waits for itself: a third one that lacks the records too can lead after
+that, find the same, and wait another 5 minutes.
+
+If you give the records up, name the replica that is to lead with `vtopctl node
+promote-unproven`. It has to be a candidate (`role: candidate`). The nodes read that
+at their next look at metadata. They then vote for the one you named, until another
+replica leads. As long as it keeps the lease it wins with that, it does
+not stop when the replica with the records comes back. It remembers this in memory
+and for that lease only. After a restart, or if it loses the lease, it can stop like
+any other leader, as long as nothing new was written.
+
+**What it does not cover:**
+
+- Anything written before the replica with the records connects. The range then has
+  two versions at those offsets, and that replica cannot lead the others any more.
+  One new record on a `segment_format: v1` range is enough. On a v2 range it is
+  always so after an election, because the new leader writes a marker of its own
+  first. The leader goes on, and you decide which side stays ([the
+  runbook](runbooks.md#vtoprangeshortofreplicas), "When the leader is the one
+  missing records").
+- Records that the returning replica cannot prove. A follower keeps on disk up to
+  where it knows the records to be acknowledged, and can be behind with that until
+  the next write, or until it is stopped with SIGTERM. If it was killed before that,
+  its newest records count as not acknowledged, and the next write of the leader
+  removes them from it without a question. Copy its directory aside before you start
+  it.
+- A leader whose last record is one that retention has removed on the other replica,
+  or whose own retention has removed all it had. Nothing is left by which the two
+  could be compared. The leader goes on, because it cannot tell whether it has other
+  records.
+- A range of more than two replicas whose leader has an empty log. Empty replicas
+  elected it, and they do not count in the election of one that has records, so that
+  one could not lead. The leader goes on.
+- A range with one candidate, whose other replicas only follow (`role: follower`).
+  The replica with the records never asks for the lease, and the leader does not know
+  that. It stops, the range has no leader for 5 minutes, and then the same node leads
+  again without the records and goes on. To keep them, stop the node before the 5
+  minutes are over, and start the replica that holds them as a candidate.
+- A range with fixed roles (`role: leader`), or with a lease that an operator
+  granted without an end. No other replica can take over there, so the leader goes
+  on, and its log line says why.
+- A leader that was named with `vtopctl node promote-unproven`. The loss was
+  accepted there.
+
 ### How sure this is
 
 This was found by reading the code (the promotion vote in
@@ -65,6 +147,10 @@ Of the seven [steps for a lost disk](#when-a-replicas-disk-is-lost-steps), 5 to
 broken epoch history, not a lost disk, and its range was a few thousand records
 of two epochs on one machine. Steps 1 to 4, and the Kubernetes steps, have not been run on a
 cluster.
+
+That a leader which lacks records stops and the replica with the records leads next
+is tested over simulated disks, and on real processes on one machine by [live-chaos
+scenario 41](../LIVE_CHAOS_VALIDATION.md).
 
 ## The same risk in other places
 

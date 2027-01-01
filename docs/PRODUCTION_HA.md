@@ -1935,6 +1935,14 @@ Short procedures now; expand into a full ops runbook before go-live.
   leader can hold records that were never acknowledged, and lack others that
   were. If the last leader's disk is gone, see steps 1 and 2 of
   [the way back from a full epoch history](operate/runbooks.md#vtopjournalnearlyfull).
+  One exception, in releases after v0.13.3: the last leader's log says that it is
+  `missing acknowledged records` and `has stopped serving the range`. Then it is the
+  one that lacks them. Start the replica that the line says holds them, on the disk
+  it had: it can usually lead without this command ([the leader itself lost
+  records](operate/lost-replica-disk.md#the-leader-itself-lost-records)). If its
+  promotion is refused for unproven lineage, that is the one to name. Only a node
+  with `role: candidate` can lead. One with `role: follower` never asks for the lease,
+  so give it the config of a candidate and start it again before you name it.
 
   **What it can lose.** Every record the named replica does not hold. That
   includes records only other replicas hold above its tail, and records
