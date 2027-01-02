@@ -26,7 +26,8 @@ async fn cable(listener: TcpListener, peer: std::net::SocketAddr, cut: Arc<tokio
 }
 
 /// The agent asks through four views whether its node waits for records. One that
-/// does not pass the question on has the node campaign again at once.
+/// does not pass the question on has the node campaign again at once. The broker that
+/// led answers too: it stays installed until the follower is.
 #[test]
 fn the_agent_hears_that_its_node_waits_for_records() {
     let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
@@ -34,7 +35,7 @@ fn the_agent_hears_that_its_node_waits_for_records() {
     let switching = Arc::new(SwitchingLocalView::empty());
     switching.install(Arc::clone(&replica) as Arc<dyn CandidateSurface>);
     let probe = ReplicaPlaneProbe::new(
-        switching,
+        Arc::clone(&switching) as Arc<dyn crate::lease_agent::CandidateLocalView>,
         SELF,
         ReplicaStatusClient::plaintext(),
         Vec::new(),
@@ -62,6 +63,7 @@ fn the_agent_hears_that_its_node_waits_for_records() {
         None,
     )
     .unwrap();
+    let leader = Arc::new(leader);
     let holder = FencedHistory {
         node_id: LIVE_PEER,
         fencing_epoch: EPOCH,
@@ -72,15 +74,19 @@ fn the_agent_hears_that_its_node_waits_for_records() {
         next_offset: 1,
     };
     leader.lacks_acknowledged_records(&holder, 1, Some(0));
-    let (missing, left) = probe.waits_for_missing_records().expect("it waits");
     let expected = MissingRecords {
         held_by: LIVE_PEER,
         epoch: EPOCH,
         log_end: 0,
         acknowledged: 1,
     };
+    let (missing, left) = probe.waits_for_missing_records().expect("it waits");
     assert_eq!(missing, expected);
     assert!(left <= GIVES_WAY_FOR);
+
+    switching.install(leader as Arc<dyn CandidateSurface>);
+    let as_leader = probe.waits_for_missing_records();
+    assert_eq!(as_leader.map(|(missing, _)| missing), Some(expected));
 }
 
 /// With the longest lease there is, 2 minutes, so that a slow machine does not end it.
