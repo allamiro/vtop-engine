@@ -420,7 +420,10 @@ impl Nodes {
             replicas: Arc::clone(&self.cluster.replicas),
             hosts_drop: Arc::clone(&self.cluster.hosts_drop),
             says: Arc::clone(&self.cluster.says),
+            unheard: Arc::clone(&self.cluster.unheard),
+            slow: Arc::clone(&self.cluster.slow),
             questions: AtomicU64::default(),
+            meanwhile: Arc::clone(&self.cluster.meanwhile),
             histories: Mutex::default(),
         });
         let agent = LeaseAgent::over(
@@ -432,7 +435,8 @@ impl Nodes {
             process,
             Some(probe),
         )
-        .expect("a valid lease configuration");
+        .expect("a valid lease configuration")
+        .with_refusal_counters(Arc::clone(&self.cluster.refusals[node]));
         let (release, released) = tokio::sync::watch::channel(false);
         self.releases[node] = Some(release);
         self.cluster.agents[node] = Some(tokio::spawn(agent.run(released)));
@@ -599,8 +603,8 @@ enum BLed {
     /// a process that was slow, not dead.
     Late,
     /// It was promoted before A, and then metadata was restored from a copy that
-    /// lacks its epoch. A is granted that epoch and passes it over, so metadata
-    /// names A for it.
+    /// lacks its epoch. Nobody leads, and an operator names A. It is granted that
+    /// epoch and passes it over, so metadata names A for it.
     AndIsForgotten,
 }
 
@@ -644,6 +648,21 @@ async fn contested(v2: bool, b_led: BLed) -> Contested {
     };
 
     nodes.start(A);
+    if b_led == BLed::AndIsForgotten {
+        // It has asked C and leaves the free lease alone. For longer than it would give way
+        // to another replica, so it waits for an operator.
+        let refusals = Arc::clone(&nodes.cluster.refusals[A]);
+        let until = Instant::now() + 2 * CONFIG.lease_duration;
+        while !refusals.campaign_withheld() {
+            assert!(Instant::now() < until, "A did not ask");
+            tokio::time::sleep(CONFIG.poll_interval / 10).await;
+        }
+        tokio::time::sleep(CONFIG.lease_duration).await;
+        assert!(refusals.campaign_withheld());
+        let granted = nodes.cluster.metadata.range().fencing_epoch;
+        assert_eq!(granted, first.fencing_epoch, "C knows a later one");
+        nodes.cluster.attest(A);
+    }
     let last = Led {
         fencing_epoch: second,
         ..first

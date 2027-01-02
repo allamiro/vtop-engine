@@ -264,6 +264,25 @@ fn kafka_drain_budget(gateway: &vtop_kafka::GatewayConfig) -> Duration {
         + Duration::from_secs(1)
 }
 
+/// What this node holds metadata against, in whatever role, and the gauge that says
+/// that metadata is behind it.
+fn own_epochs(
+    config: &DataNodeConfig,
+    view: Arc<dyn crate::lease_agent::CandidateLocalView>,
+    observability: &NodeObservability,
+    range: &RangeIdentity,
+) -> Result<crate::lease_agent::OwnEpochs, String> {
+    let shown = Arc::new(crate::lease_agent::MetadataBehind::default());
+    let collector = crate::observe::MetadataBehindCollector::new(Arc::clone(&shown), range)?;
+    observability.register(Box::new(collector))?;
+    Ok(crate::lease_agent::OwnEpochs::new(
+        config.node_uuid,
+        view,
+        config.fencing_epoch,
+        shown,
+    ))
+}
+
 /// The agent for the lease of this node's range, in whatever role.
 fn lease_agent(
     config: &DataNodeConfig,
@@ -1695,7 +1714,13 @@ async fn run_follower(
                 Arc::clone(&follower),
             )),
             Some(observability.gate.clone()),
-        )?;
+        )?
+        .with_own_epochs(own_epochs(
+            &config,
+            Arc::clone(&follower) as Arc<dyn crate::lease_agent::CandidateLocalView>,
+            observability,
+            follower.range(),
+        )?);
         watcher_task = Some(Aborting(tokio::spawn(watcher.run(shutdown.clone()))));
     }
 
@@ -2050,6 +2075,12 @@ async fn run_leader(
         // The standalone case has no probe to carry this node's view, and
         // its transition record still wants the sealed prefix (#240 item 5).
         .with_local_view(Arc::clone(&broker) as Arc<dyn crate::lease_agent::CandidateLocalView>)
+        .with_own_epochs(own_epochs(
+            &config,
+            Arc::clone(&broker) as Arc<dyn crate::lease_agent::CandidateLocalView>,
+            observability,
+            broker.range(),
+        )?)
         .with_refusal_counters(refusals)
         .with_led_grant(led_grant);
         agent = Some((
@@ -2840,6 +2871,12 @@ async fn run_candidate(
         Arc::clone(&publisher) as Arc<dyn crate::lease_agent::LeasePublisher>,
         Some(Arc::new(probe) as Arc<dyn crate::lease_agent::QuorumProbe>),
     )?
+    .with_own_epochs(own_epochs(
+        &config,
+        Arc::clone(&view) as Arc<dyn crate::lease_agent::CandidateLocalView>,
+        observability,
+        &range,
+    )?)
     .with_refusal_counters(refusals)
     .with_led_grant(led_grant);
     // Who holds the range, read every poll, for the Kafka gateway to name
@@ -5335,6 +5372,11 @@ struct CandidateLeasePublisher {
     /// verdict is already queued: the supervisor's next iteration builds
     /// for the grant that superseded this one.
     recorded_through: std::sync::atomic::AtomicU64,
+    /// The highest epoch suspended since the last recorded promotion, 0 for none. A
+    /// leader that is still being built is no target yet, so nothing else would tell
+    /// its completion that the agent has stopped serving this epoch meanwhile. Written
+    /// under the lock of `target`, as the two above.
+    suspended_through: std::sync::atomic::AtomicU64,
 }
 
 impl CandidateLeasePublisher {
@@ -5346,6 +5388,7 @@ impl CandidateLeasePublisher {
             verdicts,
             finished_through: std::sync::atomic::AtomicU64::new(0),
             recorded_through: std::sync::atomic::AtomicU64::new(0),
+            suspended_through: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -5361,7 +5404,9 @@ impl CandidateLeasePublisher {
     /// against the demote path. Returns false — publishing NOTHING — if a
     /// demotion at or above this epoch already happened, which is exactly
     /// the lease-moved-during-build case; the caller must stand the node
-    /// back up as a follower.
+    /// back up as a follower. So it does if the epoch was suspended since it was
+    /// recorded: the agent serves it no longer, and may never again. If it does, it
+    /// records the promotion anew, and the next one is complete.
     ///
     /// Observed rival epochs (recorded while following) cannot refuse a
     /// legitimate completion: metadata mints epochs monotonically, so a
@@ -5386,6 +5431,10 @@ impl CandidateLeasePublisher {
                 .recorded_through
                 .load(std::sync::atomic::Ordering::SeqCst)
                 > fencing_epoch
+            || self
+                .suspended_through
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= fencing_epoch
         {
             return false;
         }
@@ -5415,6 +5464,8 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.recorded_through
                 .fetch_max(fencing_epoch, std::sync::atomic::Ordering::SeqCst);
+            self.suspended_through
+                .store(0, std::sync::atomic::Ordering::SeqCst);
         });
         let _ = self.verdicts.send(RoleVerdict::Lead {
             fencing_epoch,
@@ -5466,8 +5517,10 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
         beside_the_runtime(|| {
             let guard = self
                 .target
-                .read()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.suspended_through
+                .fetch_max(fencing_epoch, std::sync::atomic::Ordering::SeqCst);
             if let Some(target) = guard.as_ref() {
                 target.suspend(fencing_epoch);
             }
@@ -5476,10 +5529,10 @@ impl crate::lease_agent::LeasePublisher for CandidateLeasePublisher {
         // ceiling: the epoch is still this node's live grant and the agent
         // will retry. The broker is already refusing (the forward above);
         // rebuilding as a follower here would turn every transient quorum
-        // miss into a full teardown. A suspend that races a completion is
-        // benign in either order: landing after suspends the live broker,
-        // landing before is healed by the agent's next successful renewal
-        // re-promoting the standing leader.
+        // miss into a full teardown. One that races a completion counts in
+        // either order: landing after suspends the live broker, landing before
+        // refuses the completion, until the agent promotes again. It may not:
+        // an agent that found metadata older than the replicas takes no lease.
     }
 }
 

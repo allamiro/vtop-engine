@@ -63,8 +63,11 @@ use vtop_meta::transport::{
 use vtop_meta::{AdminClient, MetadataCommand, MetadataResponse, TransportResult};
 
 mod led_grant;
+mod metadata_behind;
 mod used_epochs;
 pub use led_grant::{boot_id, LedGrant};
+pub(crate) use metadata_behind::while_it_is_behind;
+pub use metadata_behind::{MetadataBehind, OwnEpochs};
 #[cfg(test)]
 pub(crate) use used_epochs::used_epoch;
 use used_epochs::OwnLease;
@@ -314,7 +317,9 @@ pub trait QuorumProbe: Send + Sync {
     /// What this node and the other members say about the epochs they know,
     /// without fencing anyone: this node first, the others as they answer. It
     /// ends when `enough` says so of the answers so far, or when `budget` has
-    /// run out, and one that has not answered by then is left out. No default:
+    /// run out, and one that has not answered by then is left out. Once there are
+    /// enough, the others that were asked have [`HEARD_AS_WELL`] left: one of them
+    /// can know that metadata is older than they are. No default:
     /// without the answers a node could lead under an epoch that was used.
     async fn known_epochs(&self, budget: Option<Duration>, enough: Enough<'_>) -> Vec<EpochAnswer>;
     /// See [`CandidateLocalView::drop_refused_lineage`].
@@ -669,6 +674,12 @@ pub struct ReplicaPlaneProbe {
 /// replica anything.
 const PROBE_RESOLVE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How long the replicas that have not answered yet are still heard once enough
+/// have: see [`QuorumProbe::known_epochs`]. They were all asked at once, so one that
+/// is well answers within this. One whose host drops packets, as that of a leader
+/// that is gone, delays an election by this and no more.
+const HEARD_AS_WELL: Duration = Duration::from_millis(100);
+
 /// One follower, as the leader dials it.
 #[derive(Clone, Debug)]
 pub struct FollowerEndpoint {
@@ -810,10 +821,21 @@ impl QuorumProbe for ReplicaPlaneProbe {
                 }
             })
             .collect();
-        while let Some(answer) = asking.next().await {
-            answers.extend(answer);
-            if enough(&answers) {
+        let mut last_call = None;
+        loop {
+            let next = match last_call {
+                None => asking.next().await,
+                Some(at) => tokio::time::timeout_at(at, asking.next())
+                    .await
+                    .ok()
+                    .flatten(),
+            };
+            let Some(answer) = next else {
                 break;
+            };
+            answers.extend(answer);
+            if last_call.is_none() && enough(&answers) {
+                last_call = Some(tokio::time::Instant::now() + HEARD_AS_WELL);
             }
         }
         answers
@@ -4626,6 +4648,8 @@ pub struct LeaseAgent {
     campaign_backoff: CampaignBackoff,
     /// What the replicas said about the epochs they know.
     used_epochs: used_epochs::UsedEpochs,
+    /// What it knows of metadata that is older than the replicas.
+    behind: metadata_behind::Behind,
     /// See [`LeaseAgent::with_led_grant`].
     led_grant: Option<Arc<LedGrant>>,
     /// The task that writes it.
@@ -4870,6 +4894,7 @@ impl LeaseAgent {
             campaign_hold_off_rounds: 0,
             campaign_backoff: CampaignBackoff::default(),
             used_epochs: Default::default(),
+            behind: Default::default(),
             led_grant: None,
             writes_led_grant: None,
             campaign_withheld: false,
@@ -5212,7 +5237,9 @@ impl LeaseAgent {
                             "lease agent round failed; retrying"
                         );
                     }
-                    self.config.poll_interval
+                    // Metadata that so many nodes ask may be slow to answer. That is no
+                    // reason to ask it more often.
+                    self.behind.wait(self.config.poll_interval)
                 }
             };
             if release_closed {
@@ -5488,7 +5515,8 @@ impl LeaseAgent {
     async fn wait_for_next_round(&mut self, delay: Duration) {
         let due = tokio::time::Instant::now() + delay;
         let holds = matches!(self.state, LeaseState::Held { .. });
-        while !holds && self.failed_reads > 0 {
+        // Nor does a node look that has stopped: it may adopt nothing.
+        while !holds && self.failed_reads > 0 && !self.behind.has_stopped() {
             let poll = self.config.poll_interval;
             let look =
                 tokio::time::Instant::now() + follower_retry(self.failed_reads, poll, random());
@@ -5496,6 +5524,7 @@ impl LeaseAgent {
                 break;
             }
             tokio::time::sleep_until(look).await;
+            let own_number = self.own_number();
             let read = self
                 .admin
                 .look_at_range_lease(self.topic_uuid, self.range_uuid);
@@ -5503,6 +5532,10 @@ impl LeaseAgent {
                 self.failed_reads = self.failed_reads.saturating_add(1);
                 continue;
             };
+            if own_number.is_some_and(|number| number > view.fencing_epoch) {
+                // Metadata may be behind. The next round finds out.
+                break;
+            }
             let decision = decide(&view, self.node_uuid, now_ms());
             if let (Some(lease), LeaseDecision::Wait { fencing_epoch }) = (&view.lease, decision) {
                 // As a round does; the holder first (R8).
@@ -5529,6 +5562,7 @@ impl LeaseAgent {
         self.promoter
             .refusals
             .set_campaign_withheld(self.campaign_withheld);
+        self.show_whether_metadata_is_behind();
         Ok(delay)
     }
 
@@ -5538,6 +5572,8 @@ impl LeaseAgent {
         // or before the one metadata records.
         let round_started_ms = now_ms();
         self.range_missing = false;
+        // Before metadata is asked: see `OwnEpochs::number`.
+        let own_number = self.own_number();
         let read = self
             .bounded(
                 "read range lease",
@@ -5553,6 +5589,15 @@ impl LeaseAgent {
         let lease_ms = lease_ms(self.config.lease_duration);
         let deadline_read = view.lease.as_ref().and_then(|lease| lease.expires_at_ms);
         self.unanswered().read = deadline_read;
+        // First of all: a round does not follow metadata that is older than the
+        // replicas, nor does it take or renew a lease in it.
+        if self.stops_for_older_metadata(&view, own_number).await?
+            || self.still_hears_a_higher_number(&view).await?
+        {
+            self.behind.stops = self.behind.stops.saturating_add(1);
+            return Ok(self.behind.wait(self.config.poll_interval));
+        }
+        self.behind.stops = 0;
         // Who holds it, whoever that is and before anything below makes the
         // epoch one this node's replica serves (R8). This node's own leases
         // too: it follows again after them, at the same epoch.
@@ -10732,8 +10777,8 @@ mod tests {
     /// Through the REAL probe: what a node hears before it asks metadata for
     /// the lease. Replica 2 is served, and names an epoch that is not in its
     /// history. Replica 3's port is closed, and replica 4 accepts and never says
-    /// a word. Those who answer are heard, nobody waits longer than the budget,
-    /// nobody waits at all once there is enough, and nobody is fenced.
+    /// a word. Those who answer are heard, nobody waits longer than the budget, or
+    /// than [`HEARD_AS_WELL`] once there is enough, and nobody is fenced.
     #[tokio::test]
     async fn the_real_probe_hears_which_epochs_the_replicas_know() {
         use vtop_broker::fencing_epochs::EpochStart;
@@ -10773,7 +10818,7 @@ mod tests {
             host: None,
             server_name: "replica".to_owned(),
         };
-        let probe = ReplicaPlaneProbe::new(
+        let mut probe = ReplicaPlaneProbe::new(
             candidate as Arc<dyn CandidateLocalView>,
             Uuid::from_u128(1),
             vtop_broker::replication::ReplicaStatusClient::new(client_material)
@@ -10811,6 +10856,18 @@ mod tests {
         assert!(took < budget / 4, "it waited {took:?} for replica 4");
         let own = probe.known_epochs(Some(budget), &|_| true).await;
         assert_eq!(own, expected[..1], "it needed nobody else");
+
+        // One more that is well is heard too, whichever of them was enough. A busy
+        // machine can be too slow for that, so more than once.
+        probe.followers.push(endpoint(2, served));
+        let mut heard = 0;
+        for _ in 0..50 {
+            heard = probe.known_epochs(Some(budget), &enough).await.len();
+            if heard == 3 {
+                break;
+            }
+        }
+        assert_eq!(heard, 3, "the last one was never heard");
         assert_eq!(follower.held_fencing_epoch(), LINEAGE_OLD_EPOCH);
         silent.abort();
     }

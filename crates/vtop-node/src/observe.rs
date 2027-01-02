@@ -2883,6 +2883,50 @@ impl Collector for PromotionRefusalCollector {
     }
 }
 
+/// Whether this node has stopped acting on metadata, because that is older than the
+/// replicas' epoch histories: it was put back from an older copy. Exported by every node
+/// with a lease, in whatever role, at 0 from the first scrape.
+pub struct MetadataBehindCollector {
+    state: Arc<crate::lease_agent::MetadataBehind>,
+    range_labels: [String; 2],
+    behind: IntGaugeVec,
+}
+
+impl MetadataBehindCollector {
+    pub fn new(
+        state: Arc<crate::lease_agent::MetadataBehind>,
+        range: &vtop_protocol::RangeIdentity,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            state,
+            range_labels: [range.topic.clone(), range.range_id.to_string()],
+            behind: gauge_vec(
+                "broker_metadata_behind",
+                "1 while this node, or a replica it asked, has a higher epoch for this range than \
+                 metadata has, a sign that metadata was restored from an older copy; until an \
+                 operator names it, the node then takes no writes, gives no vote and does not ask \
+                 to lead; back to 0 once metadata has passed every higher epoch the node knows, \
+                 or no replica names one that only another replica has",
+                &["topic", "range"],
+            )?,
+        })
+    }
+}
+
+impl Collector for MetadataBehindCollector {
+    fn desc(&self) -> Vec<&Desc> {
+        self.behind.desc()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let [topic, range] = &self.range_labels;
+        self.behind
+            .with_label_values(&[topic.as_str(), range.as_str()])
+            .set(i64::from(self.state.is_behind()));
+        self.behind.collect()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Kafka gateway
 // ---------------------------------------------------------------------------

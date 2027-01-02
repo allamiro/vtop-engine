@@ -161,6 +161,10 @@ fn every_collector(dir: &std::path::Path) -> Vec<(&'static str, Box<dyn Collecto
             Box::new(PromotionRefusalCollector::new(Arc::default(), &range()).unwrap()),
         ),
         (
+            "MetadataBehindCollector",
+            Box::new(MetadataBehindCollector::new(Arc::default(), &range()).unwrap()),
+        ),
+        (
             "KafkaRefusalCollector",
             Box::new(KafkaRefusalCollector::new(Arc::default()).unwrap()),
         ),

@@ -814,6 +814,21 @@ groups:
           description: "For five minutes the disk under this replica has refused a write to its epoch journal (a full disk, usually). The replica takes no record, gives no vote and cannot lead until the write succeeds, so the range runs a replica short; with two of three replicas waiting it has no leader. Nothing is lost and nothing needs repair: free space on its data directory, then wait. It retries about once a second and rejoins by itself."
           runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopepochhistorywritepending"
 
+      # Metadata that is older than the replicas' epoch histories (#727). Nothing
+      # in metadata shows it, and only the replicas know. The nodes stop, and the
+      # range is without a leader until an operator acts, so a minute is enough to
+      # leave out a single scrape.
+      - alert: VtopMetadataBehind
+        expr: |
+          max by (job, instance, topic, range) (vtop_broker_metadata_behind) == 1
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Node {{ $labels.instance }} found metadata older than the replicas of range {{ $labels.range }} ({{ $labels.topic }})"
+          description: "This node, or a replica it asked, has a higher fencing epoch for the range than metadata has. Until an operator names it, the node does not follow that metadata: it takes no writes of the range, gives no vote and does not ask to lead. If the leader finds it too, the range has no leader. This is a sign that metadata was put back from an older copy, and no proof. The ERROR line in the node's log has both epochs and, in named_by, the replicas with the higher one. Before you restore anything, check that this node asks the right metadata, and that no fencing_epoch in the configuration of those replicas is above metadata's. If metadata is an older copy, stop the data nodes, keep every disk, and put back the metadata that the replicas followed: the nodes go on by themselves then. If that is lost, the runbook has the last resort. It begins with a copy of every data_dir and every metadata directory. Delete nothing. The alert ends when metadata has passed every higher epoch the node knows, or, for one that only another replica has, when no replica names it any more."
+          runbook_url: "https://allamiro.github.io/vtop-engine/operate/runbooks/#vtopmetadatabehind"
+
       # A replica whose storage refuses to write or read its log (#727). A
       # leader in that state answers every request with an error and keeps its
       # lease, so vtop_broker_lease_active stays 1 and no other rule fires. The

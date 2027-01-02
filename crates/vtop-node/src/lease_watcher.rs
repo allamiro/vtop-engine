@@ -42,7 +42,9 @@
 //! a follower that stops accepting appends — never one that accepts the wrong
 //! ones.
 
-use crate::lease_agent::{follower_retry, random, LeaseMetadata, LeasePublisher};
+use crate::lease_agent::{
+    follower_retry, random, while_it_is_behind, LeaseMetadata, LeasePublisher, OwnEpochs,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -153,6 +155,17 @@ impl std::fmt::Display for NotObserved {
     }
 }
 
+/// What metadata says about the range.
+#[derive(Debug)]
+enum Observed {
+    /// The epoch of a lease, and its holder.
+    Lease(u64, Uuid),
+    /// That there is none.
+    NoLease,
+    /// Nothing this follower may act on: metadata is older than its own history.
+    OlderThanThis,
+}
+
 /// Polls the committed range lease and publishes it into a follower.
 pub struct LeaseWatcher {
     admin: Arc<dyn LeaseMetadata>,
@@ -160,6 +173,8 @@ pub struct LeaseWatcher {
     range_uuid: Uuid,
     config: LeaseWatcherConfig,
     publisher: Arc<dyn LeasePublisher>,
+    /// See [`Self::with_own_epochs`].
+    own_epochs: Option<OwnEpochs>,
     /// Marked once the first observation lands.
     ///
     /// A follower that has not yet read metadata does not know which epoch it
@@ -201,8 +216,16 @@ impl LeaseWatcher {
             range_uuid,
             config,
             publisher,
+            own_epochs: None,
             ready,
         })
+    }
+
+    /// Hold metadata against the epochs on this follower's own disk, and publish
+    /// nothing of it while it is behind them.
+    pub fn with_own_epochs(mut self, own: OwnEpochs) -> Self {
+        self.own_epochs = Some(own);
+        self
     }
 
     pub async fn run(self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
@@ -214,6 +237,9 @@ impl LeaseWatcher {
         // Reads in a row that got no answer: see `follower_retry`.
         let mut failed_reads: u32 = 0;
         let mut unknown_leader = crate::unknown_leader::UnknownLeader::default();
+        // Answers in a row that were older than this follower: see
+        // `while_it_is_behind`.
+        let mut stops: u32 = 0;
         // Whether the next read comes after a short wait: see
         // `LeaseMetadata::look_at_range_lease`.
         let mut looks = false;
@@ -255,7 +281,12 @@ impl LeaseWatcher {
                     }
                 }
             };
-            let mut wait = self.config.poll_interval;
+            stops = match &observed {
+                Ok(Observed::OlderThanThis) => stops.saturating_add(1),
+                Ok(_) => 0,
+                Err(_) => stops,
+            };
+            let mut wait = while_it_is_behind(stops, self.config.poll_interval, random());
             failed_reads = match &observed {
                 Err(NotObserved::NoAnswer(_)) => failed_reads.saturating_add(1),
                 Ok(_) | Err(NotObserved::UnknownRange(_)) => 0,
@@ -264,7 +295,7 @@ impl LeaseWatcher {
                 unknown_leader = Default::default();
             }
             match observed {
-                Ok(Some((epoch, holder))) => {
+                Ok(Observed::Lease(epoch, holder)) => {
                     // The holder first (R8): see `observe_holder`.
                     // An append holds the lock both need over its write.
                     beside_the_runtime(|| {
@@ -285,7 +316,20 @@ impl LeaseWatcher {
                         gate.mark_ready();
                     }
                 }
-                Ok(None) => {
+                Ok(Observed::OlderThanThis) => {
+                    // What it served under is from newer metadata than this, and
+                    // that may come back before the leader has noticed anything. So
+                    // it is suspended and not ended.
+                    if let Some(epoch) = published {
+                        beside_the_runtime(|| self.publisher.suspend(epoch));
+                    }
+                    // An answer, as below: this follower knows that it serves
+                    // nobody, and its log and its gauge say why.
+                    if let Some(gate) = ready.take() {
+                        gate.mark_ready();
+                    }
+                }
+                Ok(Observed::NoLease) => {
                     // Metadata says no live lease. Clear the view so this
                     // follower refuses appends from a leader that no longer
                     // holds the range, but keep the held epoch: it is the
@@ -333,7 +377,7 @@ impl LeaseWatcher {
                     }
                     // Also with no grant to suspend: after a restart it refuses
                     // its leader's writes until the first answer.
-                    if failed_reads > 0 {
+                    if failed_reads > 0 && stops == 0 {
                         wait = follower_retry(failed_reads, wait, random());
                     }
                 }
@@ -362,9 +406,9 @@ impl LeaseWatcher {
         }
     }
 
-    /// `Ok(Some((epoch, holder)))` when a live lease exists, `Ok(None)` when
-    /// none does.
-    async fn observe(&self, looks: bool) -> Result<Option<(u64, Uuid)>, NotObserved> {
+    async fn observe(&self, looks: bool) -> Result<Observed, NotObserved> {
+        // Before metadata is asked: see `OwnEpochs::number`.
+        let own_number = self.own_epochs.as_ref().and_then(OwnEpochs::number);
         let read = if looks {
             self.admin
                 .look_at_range_lease(self.topic_uuid, self.range_uuid)
@@ -384,8 +428,24 @@ impl LeaseWatcher {
             // follower whose range uuid is simply wrong.
             return Err(NotObserved::UnknownRange(self.range_uuid));
         }
-        Ok(view
-            .lease
-            .map(|lease| (lease.fencing_epoch, lease.holder_node_uuid)))
+        if let Some(own) = &self.own_epochs {
+            let is_behind = own
+                .finds_metadata_behind(
+                    own_number,
+                    (view.fencing_epoch, view.read_at_applied_index),
+                    &*self.admin,
+                    (self.topic_uuid, self.range_uuid),
+                    self.config.request_timeout,
+                )
+                .await
+                .map_err(NotObserved::NoAnswer)?;
+            own.show(is_behind);
+            if is_behind {
+                return Ok(Observed::OlderThanThis);
+            }
+        }
+        Ok(view.lease.map_or(Observed::NoLease, |lease| {
+            Observed::Lease(lease.fencing_epoch, lease.holder_node_uuid)
+        }))
     }
 }
