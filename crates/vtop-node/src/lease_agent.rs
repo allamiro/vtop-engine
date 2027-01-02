@@ -51,6 +51,7 @@ use std::time::Duration;
 use uuid::Uuid;
 use vtop_broker::inherited::{FencedHistory, Rival};
 use vtop_broker::lease_term::{LeaseExpiry, LeaseTerm, Moment};
+use vtop_broker::missing_records::MissingRecords;
 use vtop_broker::replication::beside_the_runtime;
 use vtop_broker::LocalBroker;
 use vtop_meta::command::CommandEnvelope;
@@ -305,6 +306,10 @@ pub trait QuorumProbe: Send + Sync {
     fn candidate_mark(&self) -> Option<u64> {
         None
     }
+    /// See [`CandidateLocalView::waits_for_missing_records`].
+    fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
+        None
+    }
     /// What this node and the other members say about the epochs they know,
     /// without fencing anyone: this node first, the others as they answer. It
     /// ends when `enough` says so of the answers so far, or when `budget` has
@@ -442,6 +447,13 @@ pub trait CandidateLocalView: Send + Sync {
     fn seen_mark(&self) -> Option<u64> {
         None
     }
+    /// The acknowledged records this node found itself without when it led, and
+    /// how much longer it leaves the range to a replica that holds them
+    /// ([`vtop_broker::missing_records`]). A view that passes calls on to a
+    /// follower has to pass this one on.
+    fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
+        None
+    }
     /// Stop this view's log at `fencing_epoch` and return the vote — the
     /// committed offset AS STOPPED (review, #410, twice). Every REMOTE
     /// vote in the promotion probe is read from a log the fence RPC has
@@ -514,6 +526,10 @@ impl CandidateLocalView for vtop_broker::replication::InProcessFollower {
 
     fn seen_mark(&self) -> Option<u64> {
         Some(self.cluster_committed().get())
+    }
+
+    fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
+        Self::waits_for_missing_records(self)
     }
 
     fn epoch_starts(&self) -> Vec<vtop_broker::fencing_epochs::EpochStart> {
@@ -591,6 +607,10 @@ impl CandidateLocalView for BesideTheRuntime {
 
     fn seen_mark(&self) -> Option<u64> {
         beside_the_runtime(|| self.0.seen_mark())
+    }
+
+    fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
+        beside_the_runtime(|| self.0.waits_for_missing_records())
     }
 
     fn fence_for_probe(&self, fencing_epoch: u64) -> Result<u64, String> {
@@ -713,6 +733,10 @@ impl QuorumProbe for ReplicaPlaneProbe {
 
     fn candidate_mark(&self) -> Option<u64> {
         self.view.seen_mark()
+    }
+
+    fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
+        self.view.waits_for_missing_records()
     }
 
     fn drop_refused_lineage(&self, fencing_epoch: u64) -> Result<bool, String> {
@@ -2397,6 +2421,11 @@ struct Promoter {
     /// operator's, or one from before it started. A refusal at that epoch is not
     /// reported, see [`Self::report_refusal`].
     unasked_epoch: Option<u64>,
+    /// The view the replica of this node votes by, and leads by.
+    lease_view: Option<vtop_broker::MetaFencingEpoch>,
+    /// The epoch this node asked the replicas at while an operator's attestation named
+    /// it, by the last answer about that.
+    named_at: Option<u64>,
 }
 
 /// What [`Promoter::prospect`] can tell before a campaign.
@@ -2578,13 +2607,48 @@ impl Promoter {
     /// be read counts as none for this round only: metadata that cannot
     /// answer the read could not grant the lease either.
     async fn attestation_here(&self) -> Option<Uuid> {
-        let source = self.attestations.clone()?;
-        match self.within_round(source.read()).await {
-            Some(Ok(Some(live))) if live.replica_node_uuid == self.node_uuid => {
-                Some(live.attestation_id)
-            }
-            _ => None,
+        let live = self.read_live_attestation().await.ok()??;
+        (live.replica_node_uuid == self.node_uuid).then_some(live.attestation_id)
+    }
+
+    /// The live attestation, if there is one. An error if metadata did not answer, or
+    /// this node does not read any.
+    async fn read_live_attestation(&self) -> Result<Option<vtop_meta::PromotionAttestation>, ()> {
+        let source = self.attestations.clone().ok_or(())?;
+        let read = self.within_round(source.read()).await;
+        read.ok_or(())?.map_err(drop)
+    }
+
+    fn waits_for_missing_records(&self) -> Option<(MissingRecords, Duration)> {
+        self.probe.as_ref()?.waits_for_missing_records()
+    }
+
+    /// Whether an operator's attestation names this node, for [`Self::expose`]. `None`
+    /// if nobody answered. Within the time that [`Self::ask_replicas`] has, which it is
+    /// asked beside.
+    async fn is_named(&self) -> Option<bool> {
+        self.lease_view.as_ref()?;
+        let read = self.read_live_attestation();
+        let live = match self.round.remaining() {
+            Some(left) => tokio::time::timeout(left / 2, read).await.ok()?,
+            None => read.await,
         }
+        .ok()?;
+        Some(live.is_some_and(|live| live.replica_node_uuid == self.node_uuid))
+    }
+
+    /// Serve at `fencing_epoch`, whose promotion metadata has recorded.
+    fn expose(&mut self, fencing_epoch: u64, committed_offset: Option<u64>, rivals: &[Rival]) {
+        // If an operator named this node, the records it lacks were given up, also
+        // when the others gave it a majority as in any election. So it does not stop
+        // when a replica with them comes back.
+        let named = self.named_at == Some(fencing_epoch);
+        if let Some(view) = self.lease_view.as_ref().filter(|_| named) {
+            view.loss_was_accepted(fencing_epoch);
+        }
+        self.publisher
+            .promote(fencing_epoch, committed_offset, rivals);
+        self.verified_epoch = Some(fencing_epoch);
     }
 
     /// Fence the replicas at `fencing_epoch` and collect their answers. A
@@ -2890,12 +2954,7 @@ impl Promoter {
                         if pending.outcome.attestation().is_some() {
                             self.after_attested_promotion(fencing_epoch);
                         }
-                        self.publisher.promote(
-                            fencing_epoch,
-                            pending.committed_offset,
-                            &pending.rivals,
-                        );
-                        self.verified_epoch = Some(fencing_epoch);
+                        self.expose(fencing_epoch, pending.committed_offset, &pending.rivals);
                         tracing::info!(
                             range = %self.range_uuid,
                             fencing_epoch,
@@ -2958,7 +3017,18 @@ impl Promoter {
             // form would make single-replica deployments unleadable.
             None => None,
             Some(probe) => {
-                let answers = self.ask_replicas(&probe, fencing_epoch).await;
+                // At the same time, so that the promotion does not wait for both.
+                let (answers, is_named) =
+                    tokio::join!(self.ask_replicas(&probe, fencing_epoch), self.is_named());
+                // Also at an epoch that nobody has checked ([`Self::read_attestation`]):
+                // no answer counts for more by this, and the promotion uses the
+                // attestation up, so this node would not find it at the next epoch.
+                match is_named {
+                    Some(true) => self.named_at = Some(fencing_epoch),
+                    // The operator has named another one since, or nobody is named.
+                    Some(false) => self.named_at = None,
+                    None => {}
+                }
                 let mut probes = self.weigh(&probe, &answers, self.empty_replicas());
                 // THE FLOOR AFTER THE FENCE (review of #566; see `floor`):
                 // only once a majority answered the fence, so no earlier
@@ -3472,9 +3542,7 @@ impl Promoter {
         if attested {
             self.after_attested_promotion(fencing_epoch);
         }
-        self.publisher
-            .promote(fencing_epoch, committed_offset, &rivals);
-        self.verified_epoch = Some(fencing_epoch);
+        self.expose(fencing_epoch, committed_offset, &rivals);
         tracing::info!(range = %self.range_uuid, fencing_epoch, "range lease held");
         true
     }
@@ -4258,6 +4326,15 @@ impl StandDownSignal {
         self.wake.notify_one();
     }
 
+    /// [`Self::raise`] whenever a leader over `view` stopped because it lacks
+    /// acknowledged records ([`vtop_broker::missing_records`]). Never returns.
+    pub async fn raise_when_it_gives_way(self: Arc<Self>, view: vtop_broker::MetaFencingEpoch) {
+        loop {
+            view.gave_way().await;
+            self.raise();
+        }
+    }
+
     /// Consume the order. The loop head owns this; a raise is handled once.
     fn take(&self) -> bool {
         self.flag.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -4575,6 +4652,8 @@ impl LeaseAgent {
                 counted: None,
                 unchecked_epoch: None,
                 unasked_epoch: None,
+                lease_view: None,
+                named_at: None,
             },
             state: LeaseState::NotHeld,
             ready: None,
@@ -4642,6 +4721,13 @@ impl LeaseAgent {
     /// was granted (#367). See [`LeaseAgent::stand_down`].
     pub fn with_stand_down(mut self, signal: Arc<StandDownSignal>) -> Self {
         self.stand_down = Some(signal);
+        self
+    }
+
+    /// The view of this node's replica, which hears here that an operator chose a
+    /// leader ([`vtop_broker::MetaFencingEpoch::an_operator_chose`]).
+    pub fn with_lease_view(mut self, view: vtop_broker::MetaFencingEpoch) -> Self {
+        self.promoter.lease_view = Some(view);
         self
     }
 
@@ -4761,8 +4847,9 @@ impl LeaseAgent {
                 tracing::warn!(
                     range = %self.range_uuid,
                     recorded_epoch = held,
-                    "standing down: this node was granted an epoch it could not serve, \
-                     so the lease goes back and this node sits out the next rounds"
+                    "standing down: this node holds an epoch it cannot serve, for the \
+                     reason logged before this, so the lease goes back and this node sits \
+                     out the next rounds"
                 );
                 // Re-checked AFTER the block (review, round six): the
                 // abandon arm above CONSUMES the watch notification, so the
@@ -5275,6 +5362,7 @@ impl LeaseAgent {
                 .publisher
                 .observe_holder(lease.fencing_epoch, lease.holder_node_uuid);
         }
+        self.heed_an_operators_choice(&view).await;
         let decision = decide(&view, self.node_uuid, now_ms());
         if let Some(holder) = &self.holder {
             let seen = observed_holder(&view, now_ms());
@@ -5413,6 +5501,9 @@ impl LeaseAgent {
                         rounds_remaining = self.campaign_hold_off_rounds,
                         "standing aside from the lease race after an eligibility refusal"
                     );
+                    return Ok(self.config.poll_interval);
+                }
+                if self.leaves_the_range_to_a_fuller_replica(view.fencing_epoch) {
                     return Ok(self.config.poll_interval);
                 }
                 // The epoch on the lapsed lease RECORD, not the highest one
@@ -5587,6 +5678,86 @@ impl LeaseAgent {
             }
             _ => self.rival_term = Some((fencing_epoch, now)),
         }
+    }
+
+    /// This node gives no vote to a replica that lacks acknowledged records, while it
+    /// waits for one that holds them. An operator who named a replica, or granted it
+    /// the lease, has decided which records the range goes on with. So that one gets
+    /// the vote, and no other that lacks records.
+    ///
+    /// Until another replica leads: an attestation is for one promotion, also if that
+    /// was another replica's. The one it was for is still fenced as the leader after it
+    /// has used the attestation up.
+    async fn heed_an_operators_choice(&self, view: &vtop_meta::AdminReadRangeLeaseResponse) {
+        let Some(replica) = &self.promoter.lease_view else {
+            return;
+        };
+        if self.promoter.waits_for_missing_records().is_none() {
+            return;
+        }
+        let granted = view
+            .lease
+            .as_ref()
+            .filter(|lease| lease.expires_at_ms.is_none());
+        if let Some(lease) = granted {
+            replica.an_operator_chose(Some(lease.holder_node_uuid));
+            return;
+        }
+        match self.promoter.read_live_attestation().await {
+            Ok(Some(live)) => replica.an_operator_chose(Some(live.replica_node_uuid)),
+            Ok(None) => {
+                let Some(chosen) = replica.operators_choice() else {
+                    return;
+                };
+                // Read after the attestation: the promotion that used it up can be
+                // newer than `view`.
+                let read = self
+                    .admin
+                    .read_range_lease(self.topic_uuid, self.range_uuid);
+                let leads = match self.bounded("read range lease", read).await {
+                    Ok(now) => now.lease.map(|lease| lease.holder_node_uuid),
+                    Err(_) => return,
+                };
+                if leads != Some(chosen) {
+                    replica.an_operator_chose(None);
+                }
+            }
+            // Nobody answered. That does not take a choice back.
+            Err(()) => {}
+        }
+    }
+
+    /// Whether this node gave the range up because it lacks acknowledged records,
+    /// and still waits for a replica that holds them to lead. Not if an operator
+    /// named this one.
+    fn leaves_the_range_to_a_fuller_replica(&mut self, recorded_epoch: u64) -> bool {
+        let Some((missing, left)) = self.promoter.waits_for_missing_records() else {
+            return false;
+        };
+        // As of this round, or of the last one that metadata answered.
+        let view = self.promoter.lease_view.as_ref();
+        if view.and_then(|view| view.operators_choice()) == Some(self.node_uuid) {
+            return false;
+        }
+        self.campaign_withheld = true;
+        if warn_due(&format!("lease-campaign-withheld-{}", self.range_uuid)) {
+            tracing::warn!(
+                range = %self.range_uuid,
+                node = %self.node_uuid,
+                recorded_epoch,
+                held_by = %missing.held_by,
+                acknowledged_through = missing.acknowledged,
+                next_campaign_in_seconds = left.as_secs(),
+                "the range has no leader and this replica is not campaigning for it: when it led, \
+                 it found that held_by holds acknowledged records, up to offset \
+                 acknowledged_through at least, and that its own log ends before them. A replica \
+                 that holds them has to lead. Start held_by, on the disk it had, and check that \
+                 it reaches this node and metadata. After next_campaign_in_seconds this node \
+                 campaigns again, and if it wins, new records take the offsets of the missing \
+                 ones: to prevent that, stop this node until the range has a leader"
+            );
+        }
+        true
     }
 
     /// Leave the lease alone this round: see [`Promoter::prospect`] and
@@ -7199,6 +7370,8 @@ mod tests {
             counted: None,
             unchecked_epoch: None,
             unasked_epoch: None,
+            lease_view: None,
+            named_at: None,
         }
     }
 
@@ -11168,6 +11341,35 @@ mod tests {
             .iter()
             .all(|answer| answer.lineage == Some(vtop_meta::AnswerLineage::Unknown)));
         assert_eq!(candidate.refusals.attested(), 1);
+    }
+
+    /// An operator named this node, and it had no majority. Before it asks again at the
+    /// same epoch, the operator names another one, whose records then count, or the
+    /// attestation is gone. So this node has to stop if it lacks some. A read that
+    /// fails says nothing about the choice, which stands.
+    #[tokio::test]
+    async fn a_node_that_is_named_no_more_leads_as_any_other() {
+        let read = |answer| Some(Arc::new(FixedAttestation(answer)) as Arc<dyn AttestationSource>);
+        let named = || Ok(Some(attestation_naming(1)));
+        for (case, then, expected) in [
+            ("still named", named(), Some(7)),
+            ("another one", Ok(Some(attestation_naming(2))), None),
+            ("nobody", Ok(None), None),
+            ("no answer", Err("unreachable".to_owned()), Some(7)),
+        ] {
+            let alone = fixed(vec![at(1, Some(100)), at(2, None), at(3, None)], 3);
+            let mut candidate = promoter(Arc::new(Recorder::default()), Some(alone));
+            candidate.lease_view = Some(vtop_broker::MetaFencingEpoch::new(7));
+            candidate.attestations = read(named());
+            candidate.unchecked_epoch = Some(7);
+            assert!(!candidate.ensure(7).await, "{case}");
+            assert_eq!(candidate.named_at, Some(7), "{case}");
+            let both = vec![at(1, Some(100)), at(2, Some(100)), at(3, None)];
+            candidate.probe = Some(fixed(both, 3));
+            candidate.attestations = read(then);
+            assert!(candidate.ensure(7).await, "{case}");
+            assert_eq!(candidate.named_at, expected, "{case}");
+        }
     }
 
     /// #656 review: an attested promotion makes the candidate's log the
