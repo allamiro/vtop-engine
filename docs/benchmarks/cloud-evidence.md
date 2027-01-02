@@ -102,7 +102,7 @@ and some are still in v0.12.17. Two examples:
 
 ## What is not measured on AWS
 
-- **v0.12.17, v0.13.2 and v0.13.3.** v0.13.0 ran only with one log file and one engine, and v0.13.1 only with one engine. Neither ran in a cluster.
+- **v0.12.17, v0.13.2, v0.13.3 and v0.13.4.** v0.13.0 ran only with one log file and one engine, and v0.13.1 only with one engine. Neither ran in a cluster.
 - **Amazon S3 with v0.12.0 or later, except for those runs of v0.13.0.** The other rounds since then used MinIO on the same
   host, a local directory or no store.
 - A 7-day cluster soak that passes (#727), and a 72-hour engine soak of a release after v0.12.0-rc.3.

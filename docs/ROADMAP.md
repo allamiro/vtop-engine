@@ -2670,7 +2670,38 @@ A patch release on `main`, cut from v0.13.2. It fixes one fault of the Kafka gat
 
 **Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release. The fault is then back: restart a producer that may be near the last number first.
 
-## After v0.13.3
+## v0.13.4 — a leader that lacks records gives way, and a replica known to have lost some does not count
+
+A patch release, cut from v0.13.3 on a branch of its own, because `main` already carries work for v0.14.0. It fixes three faults of the cluster plane. Two can lose acknowledged records after a disk was replaced or went back to an older copy, and each fix closes **only a part** of that gap (PR #1441 and PR #1443). The third concerns a metadata node that is stopped while it installs a snapshot from the leader (PR #1442). VTOP is still a prototype: the bar for calling it more is #714.
+
+**What an operator must know first.** The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0133-to-v0134).
+
+- **Let every replica catch up before each restart of a data node.** With three replicas, a range that needs a new leader now waits if one replica is down and another is known to have lost some of its records (from metadata feature level 6 on). In rare cases it waits with all replicas up. Up to v0.13.3 it elected a leader that may have lacked some.
+- **Do not start a replica from an older copy of its disk.** That is still not safe. Keep the copy aside, and rebuild the replica from a leader that holds the records, by [the steps](operate/lost-replica-disk.md#when-a-replicas-disk-is-lost-steps).
+
+**Fixes: replaced disks and older copies, in part (#727).**
+
+- **A leader that lacks acknowledged records stops (PR #1441).** A follower that still has them tells the leader so when it connects. The leader used to log it and go on, and then acknowledged new records at the same offsets. Now it gives the range up, and for 5 minutes, or until it has the records, it neither asks for the range nor votes for a replica without them. This helps only while nothing was written since the loss. On a `segment_format: v2` range an election writes a marker at once, so it does not help there after one. Nor does it with fixed roles ([all exceptions](operate/lost-replica-disk.md#the-leader-itself-lost-records)).
+- **A replica that is known to have lost records does not count in an election (PR #1443).** Metadata keeps what each replica answered when a leader was elected. A replica that now holds less than that proves does not count, unless every replica answers, with a history that can be compared with the candidate's, and none has more than the candidate. The other answers still elect a leader if those that prove their history are a majority of the replica set. The rule is kept by a candidate that runs v0.13.4, and it uses only elections that a leader of v0.8.0 or later recorded with metadata feature level 6 or higher.
+- **Still open:** records acknowledged since the last election that the replica answered, which is the likeliest case; records that it held above the boundary of that election; a replica that is being filled and has passed that position; a range that has had only its first leader. Closing these needs a feature level ([all open cases](operate/lost-replica-disk.md#what-is-not-covered-by-it)).
+
+**Fixes: the metadata group (PR #1442).**
+
+- **The term of the last purged entry comes from the snapshot.** A node that was killed while it installed a snapshot could name a wrong one from its second start on. If it then led, a follower could delete an entry that the group had committed, and fetch it again with the leader's snapshot. With five voters and two more stops in that time, the entry could be lost. That is from the code; no lost entry is known ([register](reference/data-safety-register.md)).
+
+**Evidence.** Each part of the three fixes has a test that fails when it is taken out, and the new tests fail on the code of v0.13.3. The first fix also ran on real processes (live chaos scenario 41). The pull requests name their runs.
+
+**Not run:** this release on AWS, nodes of v0.13.3 and v0.13.4 together, and the second fix with a disk that was put back on real processes.
+
+**Known open in v0.13.4.** The list for [v0.13.3](#v0133--batches-that-were-called-delivered-and-were-not-stored-and-large-files-that-are-read-faster) is unchanged, with what is still open above.
+
+**Upgrading from v0.13.3.** Replace the binaries or the image, one node at a time. No config key, format, ledger schema, frame, default or feature level changes, and nothing is a one-way step. The Helm chart is 0.7.29, with no change to its templates, values or alert rules. The steps are in [Upgrades](operate/upgrades.md#upgrading-from-v0133-to-v0134).
+
+**Silently ignored keys.** None. No `config.yaml` or `streams.yaml` key was added since v0.13.3.
+
+**Downgrade.** Only what the [compatibility matrix](reference/compatibility.md#downgrade) records for the previous release. The faults are then back.
+
+## After v0.13.4
 
 The theme stays **the road to 1.0**: the criteria in #714 that must be met before
 VTOP is called anything but a prototype. Still to come are a 7-day cluster-plane
