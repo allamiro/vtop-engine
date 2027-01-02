@@ -2347,8 +2347,10 @@ can lose acknowledged records. If nothing newer is left, and only then:
 
    **Do not count on a refusal if you named the wrong one.** The usual checks still hold:
    the logs of a majority may not end after the named one's, and that one may not end
-   before what metadata has as acknowledged. But they look only at where the logs end, and
-   the older copy has an older number. With this command a replica counts also if its
+   before what metadata has as acknowledged. At metadata feature level 12 it may also not
+   have another record at the recorded mark than the leader that reported it wrote. But the
+   older copy has an older mark, and says nothing of what was acknowledged after it was made.
+   With this command a replica counts also if its
    history does not fit, if it is empty, or if it was put back from a copy.
 9. If it is refused all the same, do not repeat the command and do not name another one
    yet. Find out why: the reason is in the node's log and in
@@ -3069,7 +3071,7 @@ replica answered:
 |---|---|---|
 | `quorum_unavailable` | Too few replicas answered | Bring the missing nodes back, except one whose disk was lost, replaced or restored from a copy: do not start that one, follow [a replica's disk was lost](lost-replica-disk.md) |
 | `lineage_unproven` | Enough answered, but too few of the answers count: the others cannot check the epoch history, or (#727) a replica is empty, or, from v0.13.4, holds less than metadata knows it held. The WARN line says which replica and why, and names the last two in `without_records` and `behind`. For those, bring back a replica that holds the records, the last leader if it still has the disk it had, and run it as a candidate (`role: candidate`), because a fixed follower never asks for the lease; once it leads, it fills them (the steps for [an empty replica](lost-replica-disk.md#a-replica-that-comes-back-empty-from-v0123) and for [one with older records](lost-replica-disk.md#a-replica-that-comes-back-with-older-records-from-v0134)). From v0.14.0 the WARN line can also say that this replica has another epoch for the record at the mark; then bring back the replicas in `not_in_agreement`. Unless one of them waits for its disk, this does not clear by itself | Bring back a replica that has its records and an intact history first, on the disk it had. Once the range has a leader again, repair the broken ones from that leader, with `--seal-tail` ([VtopEpochHistoryBroken](#vtopepochhistorybroken)). Only the leader serves a repair, and it need not be the replica you brought back |
-| `candidate_behind_voters`, `leader_behind`, `below_published` | This replica is missing records that another one, or the metadata, says were committed | Bring back the replica that holds them, on the disk it had; it will lead. If that disk is lost, stop and read [a replica's disk was lost](lost-replica-disk.md). From v0.14.0 `vtopctl meta replica-positions` shows who confirmed what ([what it means](lost-replica-disk.md#what-the-leaders-reported-from-v0140)) |
+| `candidate_behind_voters`, `leader_behind`, `below_published` | This replica is missing records that another one, or the metadata, says were committed | Bring back the replica that holds them, on the disk it had; it will lead. If that disk is lost, stop and read [a replica's disk was lost](lost-replica-disk.md). From v0.14.0 `vtopctl meta replica-positions` shows who confirmed what ([what it means](lost-replica-disk.md#what-the-leaders-reported-from-v0140)). If no disk has the records any more, `vtopctl node accept-lost-records` shows what is lost and, as the last resort, gives it up ([the steps](lost-replica-disk.md#accept-that-acknowledged-records-are-lost-from-v0140)) |
 
 If no replica is left with an intact history, read "Promote a range whose
 lineage cannot be proven" in [`PRODUCTION_HA.md`](../PRODUCTION_HA.md) before

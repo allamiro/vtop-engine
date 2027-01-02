@@ -990,13 +990,22 @@ shows both. An election uses them in three ways:
 There is one case in between. A leader also reports a mark whose last record an earlier
 leader wrote. A replica that got that record from a release before v0.8.0 can have
 another epoch for it. So a node with another epoch there may have the same record, or
-another one. It leads once every replica of the set has answered, with a history that
+another one. A replica with the recorded epoch can lead as soon as a majority has
+answered, and then it settles this. The node with another epoch leads only
+once every replica of the set has answered, with a history that
 agrees with its own and no more records than it has. Until then the refusal is
 `lineage_unproven`, and the log says `its record before offset ... is of epoch ..., and a
 majority confirmed one of epoch ... there`, with the replicas it waits for in
 `not_in_agreement`. Bring those back. **`promote-unproven` ends this wait too, and here it
 can lose acknowledged records**: one of those replicas may hold them, and this node not.
 Use it only if none of them can come back.
+
+**In all these cases no other replica discards a record because of this node.** A node
+that stands for election normally sends its epoch history, and the others discard what it
+shows to be replaced. A disk that went back can show that of an acknowledged record. So a
+node reads what was reported first, and if it is at odds with that in one of these ways, it
+asks for the votes without its history. It sends the history once it is clear that it
+leads: everybody agrees with it, or an operator named it.
 
 A range with one replica compares its own log with the mark before it serves, if it was
 once recorded with more replicas. It has nobody to wait for, so only what is certain
@@ -1008,11 +1017,14 @@ has to [accept the loss](#accept-that-acknowledged-records-are-lost-from-v0140).
 **What it still does not cover:**
 
 - Records acknowledged since the last report. A leader reports with each renewal
-  (every 5 seconds with the default lease), so a replica that lost only those counts.
+  (every 5 seconds with the default lease), so a replica that lost only those counts. It
+  can also lead, and make the others discard them, if its old copy has another record
+  there of a newer epoch.
 - A mark with epoch 0. The leader could not say the epoch, or the range was promoted
   with `promote-unproven` by a replica without a history. Then only the offset is
-  compared, and a node with as many other records as the mark says can lead. The next
-  leader that knows the epoch fills it in.
+  compared, and a node with as many other records as the mark says can lead. Its
+  candidacy then also makes the others discard theirs. The next leader that knows the
+  epoch fills it in.
 - A replica that is being filled again, from its position on and until it has caught up.
 - A leader that does not report: one of an older release, one whose lease was granted
   without an end, and a range with one replica.
@@ -1036,10 +1048,15 @@ leader.
 1. **Bring back every replica whose disk may still hold the records**, on the disk it had,
    as a candidate (`role: candidate`). If one of them holds them, it leads, and nothing is
    lost. Wait some lease lifetimes.
-2. **Look for a backup of a replica's data directory that reaches the mark.** Here, and only
-   here, a restored copy is better than none: nobody else has the records. Start that
-   replica on it as in step 1.
-3. **See what is lost.** This changes nothing:
+2. **Stop the replicas and copy every replica's data directory aside**, also the ones that
+   look useless. Later the other replicas discard what the named one does not have, and a
+   copy is then the only place where a record can still be found. **Delete no
+   file**, neither in the directories nor in the copies. Start the replicas again.
+3. **Look for a backup of a replica's data directory that reaches the mark.** Here, and only
+   here, a restored copy is better than none: nobody else has the records. Restore it into a
+   new, empty directory, never over the one that the replica has. Point that node's
+   `data_dir` at it, and start it as in step 1.
+4. **See what is lost.** This changes nothing:
 
    ```bash
    vtopctl node accept-lost-records --meta-config <meta client yaml> \
@@ -1047,33 +1064,61 @@ leader.
      --replica <node uuid> --replicas node-client.yaml
    ```
 
-   It prints the mark, what each replica once confirmed, what each holds now, and which
-   records `--replica` lacks. Name the replica that lacks the fewest: run it for each one.
-   One that ends below the mark lacks the records from its end on. One that has another
-   record there can lack more than that, from where its history leaves that of the last
-   leader (`vtopctl meta transitions --replicas node-client.yaml` shows the histories).
-4. **Stop the replicas and copy every replica's data directory aside**, also the ones that
-   look useless. After the next step the other replicas discard what the named one does not
-   have, and a copy is then the only place where a record can still be found. **Delete no
-   file**, neither in the directories nor in the copies. Start the replicas again.
-5. **Accept the loss.** Step 3 printed the command, with the mark that it showed:
+   `node-client.yaml` has to list every replica of the range. The command prints the mark,
+   who holds the lease, what each replica once confirmed, what each holds now, and which
+   records `--replica` lacks. It prints no command to go on with if the range has a leader,
+   or if one of the replicas holds the mark: then it says which one, and that one can lead.
+
+   Run it for each replica, and name the one that lacks the fewest:
+
+    - `at least N acknowledged record(s)` are the ones behind the end of its log, up to the
+      mark. Newer ones were not reported.
+    - `Its records from offset N on may be others than the acknowledged ones` counts more
+      than the end of its log. That replica has records of a leader that lost the range
+      before they were acknowledged, and none of the acknowledged ones from there on is
+      certain. So a shorter log without that line can be the better choice. The line is there
+      if the recorded epochs, the promotions in metadata or the history of another replica
+      show it. Without an epoch history nothing can show it.
+    - `Its disk has more` is a replica that keeps records which the last candidate did not
+      have. `vtopctl node status` leaves them out of its offset.
+
+   To look at the histories yourself:
+
+   ```bash
+   vtopctl meta transitions --config <meta client yaml> \
+     --topic-uuid <topic uuid> --range-uuid <range uuid> --replicas node-client.yaml
+   ```
+5. **Accept the loss.** Step 4 printed the command, with the mark that it showed:
 
    ```bash
    vtopctl node accept-lost-records --meta-config <meta client yaml> \
      --topic <topic uuid> --range <range uuid> --replica <node uuid> \
+     --replicas node-client.yaml \
      --accepted-mark <offset>@<epoch> --i-accept-data-loss --operator <you>
    ```
 
-   Metadata refuses it if the mark is another one by now: go back to step 3. It is
-   recorded with your name (`promotion.attest` in the audit log).
+   With `--replicas` the replicas are asked once more, and nothing is sent if one of them
+   holds the mark by now. Metadata refuses the command if more was acknowledged since step 4:
+   go back to it then. The acceptance is
+   recorded with your name (`promotion.attest` in the audit log). Until it is used, step 4
+   shows it.
 6. **Wait for the leader.** The named replica leads at its next attempt, if it is a
-   candidate and reaches a majority of the replicas. `vtopctl meta transitions` shows the
+   candidate and reaches a majority of the replicas. **With three replicas one other has to
+   answer.** If the disks of both others are gone, start one of these two now on a new, empty
+   directory. Its answer counts because you accepted the loss, and the new leader fills it.
+   Do not start it before step 5. `vtopctl meta transitions` shows the
    promotion as `ATTESTED`, with the mark that was given up. What was recorded for the range
    before is gone then, and it begins again from what that replica has.
-7. **Tell those who use the range.** A consumer can have read records that are not there any
+7. **Look at the other replicas.** They follow the new leader, and discard what it does not
+   have. One does not, if it knows that more was acknowledged than the leader has: it refuses
+   to discard that, and takes no new record. `vtopctl node status` shows an offset for it
+   that does not follow the leader's. [Rebuild it from the new
+   leader](#when-a-replicas-disk-is-lost-steps) (`vtopctl node repair` with `--seal-tail`,
+   into a new, empty directory).
+8. **Tell those who use the range.** A consumer can have read records that are not there any
    more, and new records take their offsets. Producers that were told the records are
    stored will not send them again by themselves. `vtopctl segment compare` shows where
-   two copies of step 4 differ.
+   two copies of step 2 differ.
 
 Until the replica named in step 5 leads, a replica that holds the records can still lead.
 Then nothing is lost, and the acceptance is used up without an effect.

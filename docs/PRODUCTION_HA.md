@@ -1965,16 +1965,23 @@ Short procedures now; expand into a full ops runbook before go-live.
   counts it under `attested`), and removes it in the same step, so a second
   promotion needs a new attestation. A newer attestation replaces an unused
   one; a promotion that proves its lineage without one retires it.
-  Everything else is still checked: the named replica must hold the
+  What metadata knows is still checked. The log of the named replica must reach the
   boundary the answers prove and the last one that was published (the newest
   `boundary` in `vtopctl meta transitions`; one that ends below it is refused with
-  `below_published`, and so is, from v0.14.0 at feature level 12, one that lacks
-  records below the mark of `vtopctl meta replica-positions`: if those are lost for good,
-  [accept that](operate/lost-replica-disk.md#accept-that-acknowledged-records-are-lost-from-v0140)),
-  and a majority must be at
+  `below_published`), and a majority must be at
   or below it (otherwise
-  the refusal names the replica that holds more). Other replicas stand aside for the
-  named one.
+  the refusal names the replica that holds more). From v0.14.0 at feature level 12 it is
+  also refused with `below_published` if it ends below the mark of `vtopctl meta
+  replica-positions`, or has another record there than the leader that reported the mark
+  wrote. If those records are lost for good,
+  [accept that](operate/lost-replica-disk.md#accept-that-acknowledged-records-are-lost-from-v0140).
+  **Other losses are not refused.** If the leader that reported the mark had not written
+  that record itself, a named replica with another epoch there leads. If the epoch of the
+  mark is not known, or the replica has no epoch history, only the offsets are compared. In
+  these cases, and for records acknowledged after the last report, the command can lose
+  acknowledged records
+  ([what is compared](operate/lost-replica-disk.md#what-the-leaders-reported-from-v0140)).
+  Other replicas stand aside for the named one.
 
   **Which replica to name.** The one that led last: the holder of the last
   epoch that `vtopctl meta transitions` lists as `established`, if it still has
