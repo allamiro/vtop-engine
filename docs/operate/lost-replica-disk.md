@@ -52,9 +52,11 @@ It takes all of: a replica that lost its disk and is running, the leader down
 before that replica has caught up, and a candidate that was behind. If the leader
 returns first, or the empty replica is kept stopped, nothing is lost: the leader
 holds the records. A replica that is refilling is as risky as an empty one: at
-offset 5, its vote misleads in the same way. From v0.13.4, and with metadata feature
-level 6 or higher, it does not count until it holds again what metadata knows it held,
-which can be less than it did hold
+offset 5, its vote misleads in the same way. A candidate running v0.13.4 or later
+normally excludes that vote until the replica reaches its last confirmed position.
+Only elections recorded by a leader running v0.8.0 or later at metadata feature
+level 6 or higher can establish that position. It can be lower than the offset
+the replica actually reached
 ([details](#a-replica-that-comes-back-with-older-records-from-v0134)).
 
 ### The leader itself lost records
@@ -175,9 +177,9 @@ scenario 41](../LIVE_CHAOS_VALIDATION.md).
   with the steps below (`--from` the new leader, its epoch, `--seal-tail`).
 - **A replica restored from a backup or a volume snapshot** and started under the
   same node identity. It forgets every record acknowledged since the copy was
-  taken, so it is a lost disk too. From v0.13.4 it does not count if it
-  holds less than the boundary of the last election it answered, or than it answered
-  with there, if that was less. If it holds as much as that, nothing can tell. Do not
+  taken, so it is a lost disk too. From v0.13.4 a candidate can exclude it if it
+  falls short of its [confirmed position](#a-replica-that-comes-back-with-older-records-from-v0134).
+  If it still reaches that position, the election cannot detect the loss. Do not
   start a restored directory: discard it and rebuild the replica from the leader (steps
   below).
 - **The oldest segment files of a replica were deleted**, all files of each.
@@ -817,12 +819,15 @@ meanwhile.
 
 ## A replica that comes back with older records, from v0.13.4
 
-Each time a leader is elected, metadata records how many records every replica that
-answered held, and the boundary: the offset up to which the range is settled. It does
-so from feature level 6 on, and not every such record can be used
-([the exceptions](#what-is-not-covered-by-it)). So
-the next candidate knows what such a replica held at least: as many records as it
-answered with, or the boundary, whichever is lower. This is its confirmed position.
+At metadata feature level 6 or higher, a leader running v0.8.0 or later records
+a verdict on the history of each replica that answered the election. A candidate
+running v0.13.4 or later needs these verdicts to use the election record.
+Raising the feature level leaves older, offset-only records unchanged.
+
+The candidate takes the lower of two offsets for each replica that answered,
+the offset it reported and the election boundary (the offset up to which the
+range is settled). This is its confirmed position, subject to
+[these exceptions](#what-is-not-covered-by-it).
 If it answered with less than it had confirmed before, and was counted because every
 replica answered, the earlier position stays, with the epoch it comes from.
 A replica that holds some records, but fewer than that, has lost some since,
@@ -902,8 +907,9 @@ An acknowledged record can still be lost in these cases:
   copy that ends exactly there still counts, unless another replica that answered it
   is up and holds what it confirmed.
 - After the replica set was recorded anew, after a promotion with
-  `promote-unproven`, and after one that was recorded below metadata feature level
-  6, until the replica answers a next election.
+  `promote-unproven`, or after an election recorded without verdicts (metadata
+  feature level below 6 or a leader older than v0.8.0). The replica must answer
+  another election that records the verdicts before it has a confirmed position again.
 - An election in which the candidate still runs v0.13.3 or older.
 - A metadata tier that was restored from an older copy. It may have forgotten the
   last elections too.
