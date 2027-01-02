@@ -1,0 +1,64 @@
+name: scratch
+on:
+  push:
+    branches: [try/mark-race]
+permissions:
+  contents: read
+concurrency:
+  group: scratch-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DEPS: cmake clang libssl-dev libsasl2-dev libcurl4-openssl-dev zlib1g-dev pkg-config
+  T: the_directories_show_which_records_only_one_side_has
+jobs:
+  late:
+    name: first mark late (${{ matrix.test }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [old, new]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $DEPS
+          python3 .github/scratch/late_mark.py
+          if [ "${{ matrix.test }}" = old ]; then
+            git checkout 7f1bb188731916e27254c1b3548c1326223ca359 -- crates/vtop-broker/tests/started_twice.rs
+          fi
+          cargo test -p vtop-broker --test started_twice --locked --no-run
+      - name: Run it
+        run: |
+          set +e
+          cargo test -p vtop-broker --test started_twice --locked "$T" > out.txt 2>&1
+          code=$?
+          grep -E 'left|right|panicked|test result' out.txt
+          if [ "${{ matrix.test }}" = old ]; then
+            [ $code -ne 0 ] && grep -q 'left: Stored(5)' out.txt
+          else
+            [ $code -eq 0 ] && grep -q '1 passed' out.txt
+          fi
+  rounds:
+    name: many rounds, fmt, clippy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends $DEPS
+          cargo fmt --all --check
+          cargo clippy -p vtop-broker --all-targets --locked -- -D warnings
+          cargo test -p vtop-broker --test started_twice --locked --no-run
+      - name: The test 200 times, four at a time, and the whole file 5 times
+        run: |
+          set -euo pipefail
+          bin=$(cargo test -p vtop-broker --test started_twice --locked --no-run 2>&1 | sed -n 's/.*(\(target[^)]*\)).*/\1/p')
+          cd crates/vtop-broker
+          seq 200 | xargs -P 4 -I{} sh -c "../../$bin --exact $T > /tmp/r{}.txt 2>&1 || { tail -30 /tmp/r{}.txt; exit 255; }"
+          echo "passed: $(grep -l '1 passed' /tmp/r*.txt | wc -l)"
+          for i in 1 2 3 4 5; do ../../$bin 2>/dev/null | grep 'test result'; done
