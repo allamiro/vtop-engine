@@ -20,10 +20,12 @@ impl Cluster {
     /// What `leader` says with a renewal: up to [`RECORDS`] everything is held by it
     /// and by `followers`, and its history gives the last record `epoch`.
     fn report(&self, leader: Led, epoch: u64, followers: &[usize]) {
-        let mark = ConfirmedOffset {
-            offset: RECORDS,
-            epoch,
-        };
+        self.report_up_to(RECORDS, leader, epoch, followers);
+    }
+
+    /// The same up to `offset`.
+    fn report_up_to(&self, offset: u64, leader: Led, epoch: u64, followers: &[usize]) {
+        let mark = ConfirmedOffset { offset, epoch };
         let lease_duration_ms = self.config.lease_duration.as_millis() as u64;
         let (_, answer) = self
             .metadata
@@ -337,4 +339,146 @@ async fn quiet_range(writer_reported: bool) {
         tokio::time::sleep(2 * CONFIG.poll_interval).await;
         led = next;
     }
+}
+
+/// What a replica has: where its log ends, and the epoch of the first record that is
+/// not on every one.
+fn holds(cluster: &Cluster, node: usize) -> (u64, Option<u64>) {
+    let replica = cluster.replica(node);
+    let history = replica.epoch_starts();
+    let owner = history.iter().rev().find(|it| it.start_offset <= SHARED);
+    (replica.next_offset(), owner.map(|owner| owner.epoch))
+}
+
+/// C holds a record that nobody else ever had, of a newer epoch than the acknowledged
+/// ones at that place. Its disk was copied then, and went back to it after it had
+/// confirmed the acknowledged ones. So its history says that the others have to give
+/// theirs up, while metadata says that it lacks them.
+///
+/// `lost`: how many records only A has now. Returns what A was promoted at last. All
+/// three are down.
+async fn went_back_to_a_newer_record(cluster: &mut Cluster, lost: u64) -> Led {
+    let lease = CONFIG.lease_duration;
+    let mark = SHARED + lost;
+    let first = cluster.led_first_by(A).await;
+    for node in [A, B, C] {
+        cluster.send(first, node, 0..SHARED);
+    }
+    cluster.send(first, A, SHARED..mark);
+    cluster.kill(A).await;
+
+    // B only follows, and never receives more than what all have.
+    cluster.kill(B).await;
+    cluster.start_follower(B, 0);
+    let second = cluster
+        .leader_after(first.fencing_epoch, 4 * lease)
+        .await
+        .expect("B and C are a majority");
+    assert_eq!(second.node, C, "precondition");
+    cluster.send(second, C, SHARED..SHARED + 1);
+    let older_copy = cluster.disks[C].snapshot();
+    cluster.kill(C).await;
+
+    // A leads without having heard of that record, and sends its own in its place.
+    cluster.start(A);
+    let third = cluster
+        .leader_after(second.fencing_epoch, 4 * lease)
+        .await
+        .expect("A and B are a majority");
+    assert_eq!(third.node, A, "precondition");
+    cluster.start_follower(C, 0);
+    tokio::time::sleep(2 * CONFIG.poll_interval).await;
+    cluster
+        .replica(C)
+        .fence_sent_by(
+            Some(node_id(A)),
+            third.fencing_epoch,
+            &cluster.replica(A).epoch_starts(),
+        )
+        .expect("C follows A");
+    cluster.send(third, C, SHARED..mark);
+
+    // Now C has answered that it holds nothing of its own epoch, so what A has there
+    // can be acknowledged, and is.
+    cluster.kill(A).await;
+    cluster.start(A);
+    let fourth = cluster
+        .leader_after(third.fencing_epoch, 4 * lease)
+        .await
+        .expect("all three are up");
+    assert_eq!(fourth.node, A, "precondition");
+    for node in [A, C] {
+        let held = (mark, Some(first.fencing_epoch));
+        assert_eq!(holds(cluster, node), held, "precondition: node {node}");
+    }
+    cluster.report_up_to(mark, fourth, first.fencing_epoch, &[C]);
+
+    for node in [A, B, C] {
+        cluster.kill(node).await;
+    }
+    cluster.disks[C] = SimStorage::new();
+    cluster.disks[C].restore(&older_copy);
+    fourth
+}
+
+/// C stands for election alone, with A and, from the beginning or later, B. It does
+/// not lead, and A still holds the acknowledged records. So A leads once it stands too.
+async fn a_candidate_that_went_back_cuts_nobody(lost: u64, b_is_late: bool) {
+    let _clock = virtual_clock::follow();
+    let lease = CONFIG.lease_duration;
+    let mut cluster = Cluster::new();
+    let led = went_back_to_a_newer_record(&mut cluster, lost).await;
+    let acknowledged = (SHARED + lost, Some(1));
+
+    cluster.start_follower(A, 0);
+    if !b_is_late {
+        cluster.start_follower(B, 0);
+    }
+    cluster.start(C);
+    assert_eq!(holds(&cluster, C), (SHARED + 1, Some(2)), "precondition");
+    if b_is_late {
+        tokio::time::sleep(20 * lease).await;
+        assert!(cluster.refused() > 0, "precondition: C stood for election");
+        assert_eq!(holds(&cluster, A), acknowledged, "B is down");
+        cluster.start_follower(B, 0);
+    }
+    tokio::time::sleep(20 * lease).await;
+    assert!(cluster.refused() > 0, "precondition: C stood for election");
+    assert_eq!(holds(&cluster, A), acknowledged);
+    assert_eq!(
+        cluster.led.lock().unwrap().last(),
+        Some(&led),
+        "a replica without the acknowledged records leads"
+    );
+
+    for node in [A, B] {
+        cluster.kill(node).await;
+        cluster.start(node);
+    }
+    let back = cluster
+        .leader_after(cluster.metadata.range().fencing_epoch, 8 * lease)
+        .await
+        .expect("A holds every acknowledged record, and B votes for it");
+    assert_eq!(back.node, A);
+    assert_eq!(holds(&cluster, A), acknowledged);
+}
+
+/// Both others answer C. Its fence is sent before it knows that it lacks something.
+#[tokio::test(start_paused = true)]
+async fn a_restored_candidate_does_not_cut_the_last_copy_of_a_record() {
+    a_candidate_that_went_back_cuts_nobody(1, false).await;
+}
+
+/// Only A answers at first, and C is refused. That alone must leave A as it is, or C
+/// finds a replica that agrees when B is back.
+#[tokio::test(start_paused = true)]
+async fn a_restored_candidate_that_is_refused_has_cut_nothing() {
+    a_candidate_that_went_back_cuts_nobody(1, true).await;
+}
+
+/// C ends below the mark, so it is refused in any case. If A were cut all the same,
+/// nobody would reach the mark any more.
+#[tokio::test(start_paused = true)]
+async fn a_candidate_below_the_mark_leaves_the_replicas_that_reach_it() {
+    a_candidate_that_went_back_cuts_nobody(2, false).await;
 }

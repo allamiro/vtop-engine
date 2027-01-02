@@ -101,6 +101,43 @@ fn what_is_lost_is_shown_before_it_can_be_accepted() {
     }
 }
 
+/// A log can have parted from the acknowledged one before it ends. Node 1 led epoch 2
+/// up to 480 and got nothing above 300 to anybody. Epoch 3 began there, and its records
+/// were acknowledged up to 500. Node 2 followed it, up to 400. So node 1 has the longer
+/// log and lacks more: what ends it is not all that it lacks, and the operator has to
+/// see that before choosing it.
+#[test]
+fn a_log_that_parted_from_the_acknowledged_one_lacks_more_than_its_end_says() {
+    let parted = Ok((480, vec![start(1, 0), start(2, 100), start(3, 480)]));
+    let followed = Ok((400, vec![start(1, 0), start(2, 100), start(3, 300)]));
+    let shown = shown(3, vec![(ME, parted), (OTHER, followed)]);
+    let text = shown.lines("THE COMMAND").join("\n");
+    for part in [
+        "at least 20 acknowledged record(s)",
+        "from offset 300 on may be others",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+}
+
+/// Nobody gives records up that a replica still has. The one that holds the mark is
+/// named, whichever one the operator chose, and there is no command to copy.
+#[test]
+fn no_loss_is_offered_while_a_replica_holds_the_mark() {
+    let whole = || Ok((500, vec![start(1, 0), start(3, 300)]));
+    let short = || Ok((420, vec![start(1, 0), start(3, 300)]));
+    for (mine, theirs, holder) in [(short(), whole(), OTHER), (whole(), short(), ME)] {
+        let shown = shown(3, vec![(ME, mine), (OTHER, theirs)]);
+        let text = shown.lines("THE COMMAND").join("\n");
+        assert!(!text.contains("THE COMMAND"), "{text}");
+        let named = format!("{holder} holds the mark");
+        assert!(text.contains(&named), "{named:?} is not in: {text}");
+        assert!(text.contains("nothing was recorded"), "{text}");
+        let json = shown.json();
+        assert!(json["accepted_mark_to_pass"].is_null(), "{json}");
+    }
+}
+
 /// The boundary of a promotion can be above the mark, and binds as well. Without a
 /// mark there is still the boundary, and below the level there is nothing to accept.
 #[test]
