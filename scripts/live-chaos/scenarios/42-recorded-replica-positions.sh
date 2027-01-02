@@ -166,6 +166,15 @@ raise_to() {
   log "feature level $1"
 }
 
+# said_since <epoch> <pattern> <log...>: one of the logs has <pattern> in a line about a
+# newer epoch. A log goes on after a restart, so it has the lines of earlier steps too.
+said_since() {
+  local after="$1" pattern="$2"
+  shift 2
+  sed -n "/$pattern/s/.*fencing_epoch=\([0-9]*\).*/\1/p" "$@" \
+    | awk -v after="$after" '$1 > after { found = 1 } END { exit !found }'
+}
+
 # nobody_leads <epoch> <pattern> <candidate...>: one of the candidates says <pattern>,
 # and none of them leads at a newer epoch until NOBODY_SECONDS after that. If one does,
 # LED is "<candidate> <epoch>".
@@ -173,7 +182,7 @@ nobody_leads() {
   local after="$1" pattern="$2" n logs=() deadline=$((SECONDS + LEAD_SECONDS))
   shift 2
   for n in "$@"; do logs+=("$(log_of "$n")"); done
-  until grep -q "$pattern" "${logs[@]}"; do
+  until said_since "$after" "$pattern" "${logs[@]}"; do
     LED="$(next_leader "$after" 0 "$@")" && return 1
     [[ $SECONDS -lt $deadline ]] \
       || fail "none of candidates $* says [$pattern] within ${LEAD_SECONDS}s: $(tail -qn 2 "${logs[@]}")"
@@ -292,7 +301,7 @@ for n in "${LEFT[@]}"; do
   start "$n"
 done
 log "the disk of candidate $GONE is gone, and $NAMED and $OTHER are back at $ALL of $LOST records"
-nobody_leads "$EPOCH_3" "refusing promotion" "$NAMED" "$OTHER" \
+nobody_leads "$EPOCH_3" "refusing promotion: " "$NAMED" "$OTHER" \
   || fail "LOST: candidate ${LED% *} leads at epoch ${LED#* } with $ALL of $LOST acknowledged records, \
 and nobody was asked"
 log "nobody leads without the last $LAST records"

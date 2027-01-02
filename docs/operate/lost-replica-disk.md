@@ -1011,11 +1011,12 @@ that stands for election normally sends its epoch history, and the others discar
 shows to be replaced. A disk that went back can show that of an acknowledged record. So a
 node first reads what was reported, and the last boundary that a promotion published. If it
 is at odds with the report in one of these ways, or ends below that boundary, it asks for
-the votes without its history. It sends the history only after the answers let it lead, and
-only to the replicas that gave them: everybody agrees with it, or the answers are enough
-under the word of an operator who named it. So naming a replica that ends below the mark, or
-has another record there, with `promote-unproven` costs nothing: it is refused, and the
-others keep what they have.
+the votes without its history. So it does too if none of the last 4,096 epochs of the range
+says which boundary that is, and there were older ones. It sends the history only after the
+answers let it lead, and only to the replicas that answered: everybody agrees with it, or
+the answers are enough under the word of an operator who named it. So naming a replica that
+ends below the mark, or has another record there, with `promote-unproven` costs nothing: it
+is refused, and the others keep what they have.
 
 A range with one replica compares its own log with the mark before it serves, if it was
 once recorded with more replicas. It has nobody to wait for, so only what is certain
@@ -1069,10 +1070,17 @@ leader.
    look useless. Later the other replicas discard what the named one does not have, and a
    copy is then the only place where a record can still be found. **Delete no
    file**, neither in the directories nor in the copies. Start the replicas again.
-3. **Look for a backup of a replica's data directory that reaches the mark.** Here, and only
+3. **Look for a backup of a replica's data directory that reaches the mark.** The mark is
+   what `vtopctl meta replica-positions` shows for the range. Here, and only
    here, a restored copy is better than none: nobody else has the records. Restore it into a
    new, empty directory, never over the one that the replica has. Point that node's
-   `data_dir` at it, and start it as in step 1.
+   `data_dir` at it, and start it as in step 1. The Helm chart fixes `data_dir`: there you
+   hold the pod, put aside what is on the volume, and move the copy into its root, as in
+   [the Kubernetes steps](#on-kubernetes-the-helm-chart).
+
+   A backup that ends below the mark can still be worth it, if it ends above every replica
+   that is left. It does not lead by itself, but fewer records are lost if you name that
+   replica in step 4.
 4. **See what is lost.** This changes nothing:
 
    ```bash
@@ -1083,9 +1091,10 @@ leader.
 
    `node-client.yaml` has to list every replica of the range. The command prints the mark,
    who holds the lease, what each replica once confirmed, what each holds now, and which
-   records `--replica` lacks. It prints no command to go on with without `--replicas`, or if
-   the range has a leader: then it says until when the lease runs. If that leader is gone, run
-   it again after that. Its lease can also have no end. Then
+   records `--replica` lacks. It prints no command to go on with without `--replicas`, or
+   while the replica that you name does not answer: start that one, or run this where it can
+   be reached. Nor if the range has a leader: then it says until when the lease runs. If that
+   leader is gone, run it again after that. Its lease can also have no end. Then
    [release it first](troubleshooting.md#a-range-without-a-leader-after-its-node-restarted).
 
    **If one of the replicas holds the mark, no loss has to be accepted.** The command says
@@ -1097,8 +1106,14 @@ leader.
    `vtopctl node promote-unproven`
    ([the procedure](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). If no
    other replica can answer, then start one on a new, empty directory. If the
-   replica has an epoch history, no record up to the mark is lost by that. Without one only
-   the offset was compared. Newer records were not reported, and can be lost.
+   replica has an epoch history, no record up to the mark is lost by that. Only the offset
+   was compared if it has none, if the mark is of epoch 0, or if a promotion published more
+   than the mark: the command says so then. Newer records were not reported, and can be lost.
+
+   **If that replica can never lead**, because it is not in the recorded replica set or its
+   disk is failing, put it back in the set, or copy its log to a good disk if it can be read.
+   Only if you give it up, stop it and run this again. As long as it answers, no other
+   replica leads by an accepted loss.
 
    Otherwise run it for each replica, and name the one that lacks the fewest:
 
@@ -1112,14 +1127,23 @@ leader.
       show it. Without an epoch history nothing can show it.
     - `It reaches the mark` is a replica that may have the acknowledged records, or others in
       their place. `promote-unproven` is enough for it, and accepts no loss up to the mark.
-    - `it may hold the records` is a replica that confirmed some once, and was not asked or
-      did not answer. Look for its disk before you go on.
-    - `While it answers` is a replica whose log ends above that of the one you named. Name
-      that one if it lacks less. If not, stop it, and start it on a new, empty directory after
-      step 5. Running, it can keep the one you named from leading, because a majority has to
-      end no higher than the new leader.
+    - `it may hold the records` is a replica that had a part in the range once, and was not
+      asked or did not answer. Look for its disk before you go on.
+    - `While it answers, no loss ... is used` is a replica that reaches the mark, by where its
+      log ends on the disk, and does not show that it has other records there. It may have the
+      acknowledged ones. So the one that you name does not lead while this one answers, and
+      nobody discards anything. Let this one lead. Stop it only if it never can, or if you
+      know that its records are others.
+    - `While it answers, ... leads only if` is a replica whose log ends above that of the one
+      you named, and below the mark. Name that one if it lacks less. If not, stop it, and
+      start it on a new, empty directory after step 5. Running, it can keep the one you named
+      from leading, because a majority has to end no higher than the new leader.
     - `Its disk has more` is a replica that keeps records which the last candidate did not
       have. `vtopctl node status` leaves them out of its offset.
+    - `no promotion has used it yet` is a statement that somebody made before: a loss that was
+      accepted, or a replica that was named with `promote-unproven`. A new one takes its
+      place. The printed command names it with `--replaces`, so that nobody's word is
+      replaced without notice.
 
    To look at the histories yourself:
 
@@ -1137,27 +1161,53 @@ leader.
    ```
 
    The replicas are asked once more, and nothing is sent if one of them holds the mark by
-   now, or if somebody leads. If the last lease has run out by the clock of your machine, the
-   command looks for 6 seconds whether it is renewed. That is enough for the default
+   now, if somebody leads, or if there is a statement that is not the one in `--replaces`.
+
+   **The clock of your machine counts.** Whether the last lease has run out is judged by it.
+   If it is ahead, a leader that is there can look gone, so the command looks for 6 seconds
+   whether the lease is renewed. That is enough for the default
    `renew_interval_ms` of 5 seconds. If yours is longer, compare the clock with those of the
-   data nodes first. Metadata refuses the command while the range is led, and if more was
+   data nodes first. If it is behind, a lease that has run out can look live. Metadata
+   refuses the command if your clock is more than 6 seconds ahead of or behind that of its
+   leader. Set it right then, and run the command again.
+
+   Metadata also refuses it while the range is led, and if more was
    acknowledged since step 4: go back to it then. The acceptance is recorded with your name
-   (`promotion.attest` in the audit log). Until it is used, step 4 shows it.
+   (`promotion.attest` in the audit log). Until it is used, step 4 shows it. A command that
+   got no answer is repeated with the `--request-id` that it printed. Metadata answers an id
+   that it knows as it did the first time, so a new attempt after a refusal goes without it.
 
    **To take it back** before it is used, run `vtopctl node promote-unproven` for the replica
    that has the records, if one turned up. The newer statement replaces the older one.
 6. **Wait for the leader.** The named replica leads at its next attempt, if it is a
    candidate and a majority of the replicas, itself included, answers and ends no higher than
    it. **With three replicas one other has to answer, with five two others.** If too few are
-   left, start as many as are missing now, each on a new, empty directory. Their answers count
+   left, start as many as are missing now, each on a new, empty directory. **Run step 4 again
+   first**: a replica can have come back since. If one holds the mark, take back the
+   acceptance as above and let that one lead. The answers of the empty ones count
    because you accepted the loss, and the new leader fills them. If retention has removed the
    start of its log, it cannot: rebuild them as in step 7. No write is acknowledged until a
-   majority has caught up. Do not start them before step 5. `vtopctl meta transitions` shows the
-   promotion as `ATTESTED`, with the mark that was given up. What was recorded for the range
-   before is gone then, and it begins again from what that replica has.
+   majority has caught up. Do not start them before step 5. The Helm chart fixes `data_dir`, so
+   there you make the root of the volume empty instead: hold the pod, and put aside what is on
+   the volume, as in steps 1 to 3 of
+   [the Kubernetes steps](#on-kubernetes-the-helm-chart). Do not delete the claim.
+
+   If the named replica does not lead although enough others answer, read its log. `refusing
+   promotion: an operator accepted for this node that acknowledged records are lost, and the
+   replicas in holders answer and may have them` means that the acceptance was not used, for
+   the sake of the replicas in `holders`. Nobody discarded a record. Go back to step 4 for
+   them.
+
+   `vtopctl meta transitions` shows the promotion as `ATTESTED`, with the mark that was given
+   up. What was recorded for the range before is gone then, and it begins again from what that
+   replica has.
 7. **Look at the other replicas.** They follow the new leader, and discard what it does not
-   have. One does not, if it knows that more was acknowledged than the leader has: it refuses
-   to discard that, and takes no new record. `vtopctl node status` shows an offset for it
+   have. So **do not start a disk with the records that turns up only now**: as soon as it
+   follows, they are gone from it too. Keep it, or a copy of it. `vtopctl segment compare`
+   shows what it has that the range lacks, and a producer can send that again.
+
+   A replica that knows that more was acknowledged than the leader has does not discard it. It
+   takes no new record either, and `vtopctl node status` shows an offset for it
    that does not follow the leader's. [Rebuild it from the new
    leader](#when-a-replicas-disk-is-lost-steps) (`vtopctl node repair` with `--seal-tail`,
    into a new, empty directory).
@@ -1178,7 +1228,7 @@ boundary that `vtopctl meta transitions` lists.
 
 - Do not start a replica on an empty directory, a new disk, or a restored copy. The one
   exception are the steps to [accept a loss](#accept-that-acknowledged-records-are-lost-from-v0140),
-  which say when: a copy that reaches the mark in step 3, and empty directories in steps 4
+  which say when: a restored copy in step 3, and empty directories in steps 4
   and 6.
 - Do not delete files from a data directory to free space or to get past an
   error. A missing segment is a lost record, not clutter.

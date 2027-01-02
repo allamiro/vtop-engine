@@ -407,6 +407,16 @@ A range whose confirmed records are on no replica any more stays without a
 leader at level 12 until an operator gives them up with `vtopctl node
 accept-lost-records`. The raise cannot be taken back.
 
+The raise waits for the data nodes too, and not for every one:
+
+- It is refused while a data node that holds a lease, is in a recorded replica
+  set, or ever said what it runs is of an older release or has not said what it
+  runs. The refusal names these nodes.
+- **It does not wait for a node that is marked dead, nor for one that is
+  registered and none of the three.** Nor does metadata stop an older data node
+  that is started after the raise. Upgrade those before they serve a range with
+  more than one replica. What one does at level 12 is at the end of this section.
+
 What a leader does at level 12:
 
 - It reports only under a grant whose promotion is recorded, and only what its
@@ -450,12 +460,14 @@ holder's log ends. Such a holder compares its log itself before it serves.
 
 What a candidate does at level 12, once its grant is in metadata:
 
-- Before it fences anybody, it reads the positions, and the newest page of the transition
-  chain for the last published boundary. It does both once for each epoch, with
+- Before it fences anybody, it reads the positions, and the transition chain from its end
+  back to the last published boundary: one page of 256 epochs, and up to 16 of them if the
+  newest ones published none. It does both once for each epoch, with
   linearizable reads. Without an answer it does not lead in that round.
 - If its log ends below that boundary or below the mark, or has another epoch at a recorded
   position than the recorded one, it fences the others without its epoch history. Nobody
-  discards a record then. Otherwise the fence carries the history, as below level 12.
+  discards a record then. So it does too if the 16 pages show no boundary and there are
+  older epochs. Otherwise the fence carries the history.
 - After the fence, the mark is a lower bound of its own log, like the last published
   boundary, which it reads once more then.
 - It compares the epoch at the mark, and at every position whose reporter had
@@ -465,6 +477,14 @@ What a candidate does at level 12, once its grant is in metadata:
 - If the fence carried no history and the answers let it lead all the same, also under an
   attestation, it fences those that answered a second time, now with the history. It leads
   if their answers still let it.
+- Under an attestation of command 43 it does not do that, and does not lead, while another
+  replica answers that may have the records which were given up: its log on the disk
+  reaches the mark and the last published boundary, and its history does not show another
+  record there. The attestation stays unused.
+
+A candidate of v0.14.0 reads both below level 12 as well. There are no positions there, so
+what is left is the comparison with the last published boundary: a node that ends below it
+fences without its history at every level.
 
 These are rules of the candidate. One of an older release knows none of them.
 Metadata refuses its promotion if it ends below the mark, and nothing finds
@@ -507,17 +527,21 @@ With older software:
   `accept-lost-records` command. Its other commands work as before.
 - `vtopctl meta replica-positions` against metadata nodes that are all older
   says so and fails. It does not report a range without positions.
-- A data node before v0.14.0 that leads a range renews with command 29. That
-  stays valid at level 12. What is recorded stays true, as a lower bound, and
-  falls behind.
-- A `vtopctl` and a data node before v0.14.0 cannot read a page of transitions
-  that holds promotion outcome 5. The level cannot be raised before every data
-  node runs v0.14.0, so this is about a node that was put back to an older
-  release. It cannot lead such a range.
-- If metadata refuses the promotion of such a data node because its log ends
-  below the mark, the node cannot decode the reason. It takes the report for one
-  that was not answered, tries again and does not serve. Metadata gives this
-  refusal only once a mark is recorded.
+- **A data node before v0.14.0 that leads** renews with command 29. That stays
+  valid at level 12. It reports nothing: what is recorded stays true, as a
+  lower bound, and falls behind.
+- **One that stands for election** knows none of the rules above. Its first
+  fence carries its history, so the others can discard acknowledged records if
+  its disk went back. Metadata refuses its promotion if its log ends below the
+  mark. It cannot decode that reason: it takes the report for one that was not
+  answered, tries again and does not serve. Nothing finds another record at the
+  mark. Metadata gives this refusal only once a mark is recorded. It cannot
+  read an attestation of command 43 either, nor a page of transitions that holds
+  promotion outcome 5, and then it does not lead.
+- **One that follows** answers the fences, takes the records and discards by a
+  history as before. What it confirms is reported by a leader of v0.14.0.
+- A `vtopctl` before v0.14.0 cannot read a page of transitions that holds
+  promotion outcome 5.
 
 ## Deprecation
 
