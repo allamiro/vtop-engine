@@ -1089,9 +1089,11 @@ leader.
    [release it first](troubleshooting.md#a-range-without-a-leader-after-its-node-restarted).
 
    **If one of the replicas holds the mark, no loss has to be accepted.** The command says
-   which one, and prints nothing to go on with. Run that one as a candidate. It does not
-   lead by itself if the others have new disks, hold less than they confirmed, or have no
-   epoch history. So if it does not lead within some lease lifetimes, name it with
+   which one, and prints nothing to go on with. Run that one as a candidate. It leads
+   by itself once every replica answers with a history that can be compared, and none holds
+   more. With one of them down it does not, if the others have new disks, hold less than they
+   confirmed, or have no epoch history. So if it does not lead within some lease lifetimes,
+   name it with
    `vtopctl node promote-unproven`
    ([the procedure](../PRODUCTION_HA.md#18-operator-runbook--rollback-procedures)). If no
    other replica can answer, then start one on a new, empty directory. If the

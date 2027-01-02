@@ -1403,13 +1403,27 @@ const REFUSED_HOLD_LEASES: u32 = 3;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Outlook {
     replicas: Vec<ReplicaPeek>,
-    /// Whether the replicas that answered with a lineage this node can prove,
-    /// itself among them, are a majority it may count.
+    /// Whether the replicas that would vote for this node, itself among them, are a
+    /// majority: those that hold no more than it does, with a lineage it can prove, or
+    /// with any if an operator named it.
     majority: bool,
     /// Whether this node counts the set metadata recorded for the range (#553).
     counts_recorded_set: bool,
     /// The live attestation, when it names this node (#636).
     attestation: Option<Uuid>,
+}
+
+/// The answers that say where a log ends.
+fn held_by(replicas: &[ReplicaPeek]) -> Vec<HeldBy> {
+    let held = replicas.iter().filter_map(|peek| {
+        let answer = peek.answer?;
+        Some(HeldBy {
+            node: peek.node_uuid,
+            offset: answer.next_offset?,
+            is_provable: answer.provable,
+        })
+    });
+    held.collect()
 }
 
 /// The [`Outlook`] a wait already takes into account.
@@ -2725,6 +2739,11 @@ impl Promoter {
         // to have records.
         let rule = self.empty_replicas_foreseen();
         let own_may_count = rule == EmptyReplicas::Counted;
+        let live = self.read_live_attestation().await.ok().flatten();
+        let live = live.filter(|live| live.replica_node_uuid == self.node_uuid);
+        let has_accepted_loss = live
+            .as_ref()
+            .is_some_and(|live| live.accepted_mark.is_some() && self.covers_the_mark(live));
         let mut replicas = match &self.probe {
             Some(probe) => {
                 let budget = self
@@ -2736,23 +2755,26 @@ impl Promoter {
                     _ => known.past_empty_answers(),
                 });
                 let known = known.map(|known| known.past_answers_behind(&self.behind));
-                self.within_round(probe.peek(Some(budget), known.as_ref()))
-                    .await
-                    .unwrap_or_default()
+                let look = probe.peek(Some(budget), known.as_ref());
+                let seen = self.within_round(look).await.unwrap_or_default();
+                // This node's own answer comes first, and ends the look if it is not
+                // the known one. If an operator accepted that it lacks records, the
+                // others decide.
+                let size = probe.replication_factor();
+                let is_own_alone = seen.len() == 1 && size > 1;
+                if is_own_alone
+                    && has_accepted_loss
+                    && !self.own_log_may_lead(&held_by(&seen), size)
+                {
+                    let look = probe.peek(Some(budget), None);
+                    self.within_round(look).await.unwrap_or_default()
+                } else {
+                    seen
+                }
             }
             None => Vec::new(),
         };
-        let mut answers: Vec<HeldBy> = replicas
-            .iter()
-            .filter_map(|peek| {
-                let answer = peek.answer?;
-                Some(HeldBy {
-                    node: peek.node_uuid,
-                    offset: answer.next_offset?,
-                    is_provable: answer.provable,
-                })
-            })
-            .collect();
+        let mut answers = held_by(&replicas);
         let replication_factor = self
             .probe
             .as_ref()
@@ -2795,19 +2817,36 @@ impl Promoter {
             }
         }
         let counts_recorded_set = self.replica_set_mismatch().is_none();
-        let provable = |peek: &ReplicaPeek| peek.answer.is_some_and(|answer| answer.provable);
+        let own = replicas
+            .iter()
+            .find(|peek| peek.node_uuid == self.node_uuid);
+        let own_end = own.and_then(|own| own.answer?.next_offset);
+        // An operator's word makes up for what the others cannot prove, as in the
+        // verification, and for what this log lacks only if that was accepted.
+        let reaches_the_mark = own_end.is_none_or(|end| Some(end) >= self.recorded.mark());
+        let is_named =
+            has_accepted_loss || (live.is_some() && own_log_may_lead && reaches_the_mark);
+        // A replica that holds more gives no vote, whoever was named. Were it counted,
+        // this node would campaign again and again for nothing, and then wait long when
+        // one comes back that does vote for it.
+        let votes = |peek: &ReplicaPeek| {
+            peek.answer.is_some_and(|answer| {
+                let holds_more = own_end
+                    .zip(answer.next_offset)
+                    .is_some_and(|(own, end)| end > own);
+                (answer.provable || is_named) && !holds_more
+            })
+        };
         let majority = self.probe.as_ref().is_some_and(|probe| {
-            replicas.iter().filter(|peek| provable(peek)).count()
+            replicas.iter().filter(|peek| votes(peek)).count()
                 >= crate::promotion::majority(probe.replication_factor())
-                && replicas
-                    .iter()
-                    .any(|peek| peek.node_uuid == self.node_uuid && provable(peek))
+                && own.is_some_and(votes)
         });
         Outlook {
             replicas,
             majority: majority && counts_recorded_set,
             counts_recorded_set,
-            attestation: self.attestation_here().await,
+            attestation: live.map(|live| live.attestation_id),
         }
     }
 

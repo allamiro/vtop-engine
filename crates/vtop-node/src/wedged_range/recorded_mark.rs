@@ -597,9 +597,17 @@ async fn an_operator_who_names_the_wrong_replica_costs_no_record() {
 
 /// The same with a loss that the operator accepts for C. That word is about the disks
 /// that do not answer. Here A answers and holds more than C, so C does not lead and A
-/// keeps what it has. C leads without A, with any other replica.
+/// keeps what it has. C leads without A, with any other replica, also with one on a new
+/// disk, and soon: what A answered in the meantime does not make it wait longer.
 #[tokio::test(start_paused = true)]
 async fn an_accepted_loss_takes_nothing_from_a_replica_that_holds_more() {
+    for is_replaced in [false, true] {
+        an_accepted_loss_beside_a_longer_replica(is_replaced).await;
+    }
+}
+
+/// `is_replaced`: B, which votes for C at last, comes back on a new disk.
+async fn an_accepted_loss_beside_a_longer_replica(is_replaced: bool) {
     let _clock = virtual_clock::follow();
     let lease = CONFIG.lease_duration;
     let mut cluster = Cluster::new();
@@ -617,6 +625,9 @@ async fn an_accepted_loss_takes_nothing_from_a_replica_that_holds_more() {
     assert_eq!(holds(&cluster, A), (SHARED + 2, Some(1)));
 
     cluster.kill(A).await;
+    if is_replaced {
+        cluster.kill_and_replace_the_disk(B).await;
+    }
     cluster.start_follower(B, 0);
     let next = cluster
         .leader_after(led.fencing_epoch, 20 * lease)
@@ -665,9 +676,9 @@ async fn an_accepted_loss_needs_a_second_replica_and_an_empty_one_will_do() {
 }
 
 /// C holds every acknowledged record. B's disk was put back from a copy made before the
-/// last ones, and A's disk is new. C waits, because neither of their answers counts. No
-/// loss has to be accepted for it: an operator who attests its log is enough, and so it
-/// is when only one of the others can answer.
+/// last ones, and A's disk is new. If only one of them answers, C waits, because that
+/// answer does not count. No loss has to be accepted for it: an operator who attests its
+/// log is enough. If both answer, nobody has a record that C lacks, and it leads by itself.
 #[tokio::test(start_paused = true)]
 async fn a_holder_beside_disks_that_went_back_leads_under_a_plain_attestation() {
     for answering in [&[A, B][..], &[A], &[B]] {
@@ -690,13 +701,14 @@ async fn a_holder_beside_disks_that_went_back_leads_under_a_plain_attestation() 
         for node in answering {
             cluster.start(*node);
         }
-        cluster.waits_for_long(led, C).await;
-
-        cluster.attest(C);
+        if answering.len() == 1 {
+            cluster.waits_for_long(led, C).await;
+            cluster.attest(C);
+        }
         let next = cluster
             .leader_after(led.fencing_epoch, 8 * lease)
             .await
-            .expect("C has the records and the operator's word");
+            .expect("C has every record, and the operator's word or every answer");
         assert_eq!(next.node, C, "{answering:?}");
         assert_eq!(next.committed_offset, Some(RECORDS));
         assert_eq!(cluster.replica(C).next_offset(), RECORDS);
