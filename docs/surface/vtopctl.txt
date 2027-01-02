@@ -279,6 +279,17 @@ vtopctl meta transitions --topic-uuid value=<TOPIC_UUID> required
 vtopctl migrate
 vtopctl migrate --config value=<CONFIG> required
 vtopctl node
+vtopctl node accept-lost-records
+vtopctl node accept-lost-records --accepted-mark value=<ACCEPTED_MARK>
+vtopctl node accept-lost-records --i-accept-data-loss flag
+vtopctl node accept-lost-records --meta-config value=<META_CONFIG> required
+vtopctl node accept-lost-records --operator value=<OPERATOR>
+vtopctl node accept-lost-records --range value=<RANGE> required
+vtopctl node accept-lost-records --replica value=<REPLICA> required
+vtopctl node accept-lost-records --replicas value=<REPLICAS>
+vtopctl node accept-lost-records --request-id value=<REQUEST_ID>
+vtopctl node accept-lost-records --timeout-seconds value=<TIMEOUT_SECONDS> default=5
+vtopctl node accept-lost-records --topic value=<TOPIC> required
 vtopctl node promote-unproven
 vtopctl node promote-unproven --i-accept-data-loss flag
 vtopctl node promote-unproven --meta-config value=<META_CONFIG> required

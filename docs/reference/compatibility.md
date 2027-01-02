@@ -403,9 +403,9 @@ From v0.14.0 a leader with followers reports the positions with its lease
 renewals, from five minutes after the raise at the latest, and every candidate
 compares its own log and the answers of the others with them before it leads
 ([what that covers, and what not](../operate/lost-replica-disk.md#what-the-leaders-reported-from-v0140)).
-No command of `vtopctl` accepts lost records in the new form yet, so a range
-whose confirmed records are on no replica any more stays without a leader at
-level 12. The raise cannot be taken back.
+A range whose confirmed records are on no replica any more stays without a
+leader at level 12 until an operator gives them up with `vtopctl node
+accept-lost-records`. The raise cannot be taken back.
 
 What a leader does at level 12:
 
@@ -435,7 +435,7 @@ What the level allows:
 | Kind | What it does |
 |---|---|
 | Command 42, `RenewRangeLeaseWithPositions` | Renews a range lease as command 29 does, and carries where the holder's own log ends, the mark, and what each follower confirmed. Only the holder's data node may send it under an enforcing `admin_authorization`. It is refused before the holder's promotion is established, and when the holder's own log ends below the recorded mark, because then the holder has lost records that were confirmed. A refused renewal changes nothing |
-| Command 43, `AcceptLostRecords` | An attestation as command 39 records it, by which an operator also accepts that records below the recorded mark are lost. It names that mark, its offset and the epoch of its last record, and is refused if the recorded one is another. The next established promotion of the named replica removes the range's positions, whether its report names the attestation or not. Cluster-scoped, and audited as `promotion.attest` |
+| Command 43, `AcceptLostRecords` | An attestation as command 39 records it, by which an operator also accepts that records below the recorded mark are lost. It names that mark, its offset and the epoch of its last record, and is refused if the recorded one is another. The next established promotion of the named replica removes the range's positions, whether its report names the attestation or not. `vtopctl node accept-lost-records` sends it. Cluster-scoped, and audited as `promotion.attest` |
 | Value tag 27, key category 24 | The range's positions in the state and in a snapshot. They appear with the first renewal that reports a mark above 0 |
 | Value tag 28 | The attestation of command 43 |
 | Promotion outcome 5, in a transition record | An established promotion for which a loss was accepted, with the attestation and the accepted mark. Metadata writes it itself when the report does not name the attestation. It stays in the range's history, and `vtopctl meta transitions` shows it |
@@ -495,8 +495,8 @@ With older software:
 - A metadata node before v0.14.0 refuses a directory raised to 12, as it does
   for every level above its own. It is never sent a command 42 or 43 before
   that, because the leader refuses them below level 12.
-- A `vtopctl` before v0.14.0 has no `replica-positions` command. Its other
-  commands work as before.
+- A `vtopctl` before v0.14.0 has no `replica-positions` and no
+  `accept-lost-records` command. Its other commands work as before.
 - `vtopctl meta replica-positions` against metadata nodes that are all older
   says so and fails. It does not report a range without positions.
 - A data node before v0.14.0 that leads a range renews with command 29. That

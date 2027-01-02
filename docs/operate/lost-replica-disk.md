@@ -992,8 +992,7 @@ once recorded with more replicas. It has nobody to wait for, so only what is cer
 holds it back: a log that ends below the mark, or another record there.
 
 **If the records are lost for good**, no replica can lead any more, by design. An operator
-has to say that the loss is accepted. Metadata has a command for it at level 12
-(`AcceptLostRecords`), and `vtopctl` does not send it yet.
+has to [accept the loss](#accept-that-acknowledged-records-are-lost-from-v0140).
 
 **What it still does not cover:**
 
@@ -1016,6 +1015,61 @@ boundaries.
 
 This too was tested with the real election and replication code over simulated disks, and
 not by putting back a disk on real processes.
+
+### Accept that acknowledged records are lost, from v0.14.0
+
+This is the last resort, for a range that has no leader because every disk that had some
+acknowledged records is gone. Do these in order, and stop as soon as the range has a
+leader.
+
+1. **Bring back every replica whose disk may still hold the records**, on the disk it had,
+   as a candidate (`role: candidate`). If one of them holds them, it leads, and nothing is
+   lost. Wait some lease lifetimes.
+2. **Look for a backup of a replica's data directory that reaches the mark.** Here, and only
+   here, a restored copy is better than none: nobody else has the records. Start that
+   replica on it as in step 1.
+3. **See what is lost.** This changes nothing:
+
+   ```bash
+   vtopctl node accept-lost-records --meta-config <meta client yaml> \
+     --topic <topic uuid> --range <range uuid> \
+     --replica <node uuid> --replicas node-client.yaml
+   ```
+
+   It prints the mark, what each replica once confirmed, what each holds now, and which
+   records `--replica` lacks. Name the replica that lacks the fewest: run it for each one.
+   One that ends below the mark lacks the records from its end on. One that has another
+   record there can lack more than that, from where its history leaves that of the last
+   leader (`vtopctl meta transitions --replicas node-client.yaml` shows the histories).
+4. **Stop the replicas and copy every replica's data directory aside**, also the ones that
+   look useless. After the next step the other replicas discard what the named one does not
+   have, and a copy is then the only place where a record can still be found. **Delete no
+   file**, neither in the directories nor in the copies. Start the replicas again.
+5. **Accept the loss.** Step 3 printed the command, with the mark that it showed:
+
+   ```bash
+   vtopctl node accept-lost-records --meta-config <meta client yaml> \
+     --topic <topic uuid> --range <range uuid> --replica <node uuid> \
+     --accepted-mark <offset>@<epoch> --i-accept-data-loss --operator <you>
+   ```
+
+   Metadata refuses it if the mark is another one by now: go back to step 3. It is
+   recorded with your name (`promotion.attest` in the audit log).
+6. **Wait for the leader.** The named replica leads at its next attempt, if it is a
+   candidate and reaches a majority of the replicas. `vtopctl meta transitions` shows the
+   promotion as `ATTESTED`, with the mark that was given up. What was recorded for the range
+   before is gone then, and it begins again from what that replica has.
+7. **Tell those who use the range.** A consumer can have read records that are not there any
+   more, and new records take their offsets. Producers that were told the records are
+   stored will not send them again by themselves. `vtopctl segment compare` shows where
+   two copies of step 4 differ.
+
+Until the replica named in step 5 leads, a replica that holds the records can still lead.
+Then nothing is lost, and the acceptance is used up without an effect.
+
+The command needs metadata feature level 12. Below it, no mark is recorded, and
+`promote-unproven` is the way out. It does not help a replica that ends below the last
+boundary that `vtopctl meta transitions` lists.
 
 ## What not to do
 

@@ -1952,7 +1952,9 @@ Short procedures now; expand into a full ops runbook before go-live.
   boundary the answers prove and the last one that was published (the newest
   `boundary` in `vtopctl meta transitions`; one that ends below it is refused with
   `below_published`, and so is, from v0.14.0 at feature level 12, one that lacks
-  records below the mark of `vtopctl meta replica-positions`), and a majority must be at
+  records below the mark of `vtopctl meta replica-positions`: if those are lost for good,
+  [accept that](operate/lost-replica-disk.md#accept-that-acknowledged-records-are-lost-from-v0140)),
+  and a majority must be at
   or below it (otherwise
   the refusal names the replica that holds more). Other replicas stand aside for the
   named one.

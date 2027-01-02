@@ -1,6 +1,6 @@
-//! `vtopctl meta replica-positions` through the real binary, against a metadata
-//! node in this process that is taken from the level of a new cluster to the
-//! one that has positions.
+//! `vtopctl meta replica-positions` and `vtopctl node accept-lost-records` through
+//! the real binary, against a metadata node in this process that is taken from the
+//! level of a new cluster to the one that has positions.
 
 #[path = "../../../tests/tested_binary.rs"]
 mod tested_binary;
@@ -102,6 +102,50 @@ impl Node {
             !matches!(answer, MetadataResponse::Rejected(_)),
             "{answer:?}"
         );
+    }
+
+    /// Two nodes are registered, and one leads the range at epoch 1.
+    async fn is_led(&self) {
+        for (node_uuid, addr) in [(LEADER, "n1:9300"), (FOLLOWER, "n2:9300")] {
+            self.accepted(MetadataCommand::RegisterNode {
+                env: env(),
+                node_uuid,
+                addr: addr.to_owned(),
+                expected_generation: None,
+            })
+            .await;
+        }
+        self.accepted(MetadataCommand::AcquireRangeLease {
+            env: env(),
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            holder_node_uuid: LEADER,
+            expected_range_generation: 0,
+            lease_duration_ms: 60_000,
+        })
+        .await;
+        self.accepted(MetadataCommand::ReportPromotionOutcome {
+            env: env(),
+            topic_uuid: TOPIC,
+            range_uuid: RANGE,
+            holder_node_uuid: LEADER,
+            fencing_epoch: 1,
+            outcome: PromotionOutcome::Established {
+                boundary_offset: None,
+                sealed_prefix_end: None,
+                quorum: [LEADER, FOLLOWER]
+                    .map(|node_uuid| QuorumAnswer {
+                        node_uuid,
+                        offset: 0,
+                        lineage: Some(AnswerLineage::Agreed),
+                    })
+                    .to_vec(),
+                votes: 2,
+                required: 2,
+                attestation: None,
+            },
+        })
+        .await;
     }
 
     async fn asked(&self, range: Uuid, json: bool) -> Output {
@@ -217,46 +261,7 @@ async fn positions_are_shown_from_level_12_on_as_a_leader_reported_them() {
     let text = stdout(&node.asked(RANGE, false).await);
     assert!(text.contains("no leader has reported any"), "{text}");
 
-    for (node_uuid, addr) in [(LEADER, "n1:9300"), (FOLLOWER, "n2:9300")] {
-        node.accepted(MetadataCommand::RegisterNode {
-            env: env(),
-            node_uuid,
-            addr: addr.to_owned(),
-            expected_generation: None,
-        })
-        .await;
-    }
-    node.accepted(MetadataCommand::AcquireRangeLease {
-        env: env(),
-        topic_uuid: TOPIC,
-        range_uuid: RANGE,
-        holder_node_uuid: LEADER,
-        expected_range_generation: 0,
-        lease_duration_ms: 60_000,
-    })
-    .await;
-    node.accepted(MetadataCommand::ReportPromotionOutcome {
-        env: env(),
-        topic_uuid: TOPIC,
-        range_uuid: RANGE,
-        holder_node_uuid: LEADER,
-        fencing_epoch: 1,
-        outcome: PromotionOutcome::Established {
-            boundary_offset: None,
-            sealed_prefix_end: None,
-            quorum: [LEADER, FOLLOWER]
-                .map(|node_uuid| QuorumAnswer {
-                    node_uuid,
-                    offset: 0,
-                    lineage: Some(AnswerLineage::Agreed),
-                })
-                .to_vec(),
-            votes: 2,
-            required: 2,
-            attestation: None,
-        },
-    })
-    .await;
+    node.is_led().await;
     node.accepted(renewal(500, 520)).await;
 
     let out = node.asked(RANGE, true).await;
@@ -301,6 +306,134 @@ async fn positions_are_shown_from_level_12_on_as_a_leader_reported_them() {
     assert_eq!(unknown.status.code(), Some(1));
     let said = String::from_utf8_lossy(&unknown.stderr).into_owned();
     assert!(said.contains("not found"), "{said}");
+}
+
+/// A loss is shown first, with the command that accepts exactly that, and nothing is
+/// recorded meanwhile. A mark that is not the recorded one is refused by metadata. The
+/// acceptance then names the replica, the mark and the operator, in metadata and in
+/// the audit record, and so does the record of a run that was refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loss_is_accepted_for_the_mark_that_was_shown_and_audited() {
+    let node = start().await;
+    node.accepted(MetadataCommand::CreateTopic {
+        env: env(),
+        name: "events.v1".to_owned(),
+        topic_uuid: TOPIC,
+        root_range_uuid: RANGE,
+    })
+    .await;
+    let audit_log = node.dir.path().join("audit.log");
+    let (topic, range) = (TOPIC.to_string(), RANGE.to_string());
+    let follower = FOLLOWER.to_string();
+    let run = |more: &[&str]| {
+        let mut args = vec!["node", "accept-lost-records"];
+        args.extend(["--meta-config", node.config.to_str().unwrap()]);
+        args.extend(["--topic", &topic, "--range", &range]);
+        args.extend(["--replica", &follower]);
+        args.extend(more);
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let audit_log = audit_log.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            vtopctl(&args, &audit_log).await
+        }
+    };
+    let live = || async {
+        let read = AdminHandler::read_promotion_attestation(
+            node.node.consensus.as_ref(),
+            vtop_meta::transport::AdminReadPromotionAttestationRequest {
+                topic_uuid: TOPIC,
+                range_uuid: RANGE,
+            },
+        );
+        read.await.unwrap().attestation
+    };
+    let refused = |out: Output| {
+        assert_eq!(out.status.code(), Some(1));
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    // Below the level: it says so, and metadata refuses what is sent anyway.
+    let text = stdout(&run(&[]).await);
+    assert!(text.contains("below metadata feature level 12"), "{text}");
+    let accept = ["--i-accept-data-loss", "--operator", "oncall"];
+    let with = |mark: &'static str| [&accept[..], &["--accepted-mark", mark]].concat();
+    let said = refused(run(&with("0@0")).await);
+    assert!(
+        said.contains("no loss can be accepted below metadata feature level 12"),
+        "{said}"
+    );
+
+    node.accepted(MetadataCommand::SetFeatureLevel {
+        env: env(),
+        feature_level: REPLICA_POSITIONS_FEATURE_LEVEL,
+    })
+    .await;
+    node.is_led().await;
+    node.accepted(renewal(500, 520)).await;
+    let text = stdout(&run(&[]).await);
+    for part in [
+        "mark offset 500 epoch 1",
+        &format!("{FOLLOWER} offset 480 epoch 1"),
+        "--accepted-mark 500@1 --i-accept-data-loss",
+        "nothing was recorded",
+    ] {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+    let said = refused(run(&accept).await);
+    assert!(said.contains("--accepted-mark"), "{said}");
+    let said = refused(run(&["--accepted-mark", "500@1"]).await);
+    assert!(said.contains("--i-accept-data-loss"), "{said}");
+    let wrong = run(&with("480@1")).await;
+    let printed = String::from_utf8_lossy(&wrong.stdout).into_owned();
+    refused(wrong);
+    assert!(
+        printed.contains("the range's recorded mark is 500 of epoch 1"),
+        "{printed}"
+    );
+    assert_eq!(live().await, None);
+
+    stdout(&run(&with("500@1")).await);
+    let live = live().await.expect("the acceptance is recorded");
+    assert_eq!(live.replica_node_uuid, FOLLOWER);
+    assert_eq!(live.operator, "oncall");
+    assert_eq!(
+        live.accepted_mark,
+        Some(ConfirmedOffset {
+            offset: 500,
+            epoch: 1,
+        })
+    );
+
+    let log = std::fs::read_to_string(&audit_log).unwrap();
+    let records: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let of = |outcome: &str| {
+        let of = records.iter().filter(|it| it["outcome"] == outcome);
+        of.collect::<Vec<_>>()
+    };
+    assert!(records
+        .iter()
+        .all(|it| it["action"] == "promotion.attest"
+            && it["params"]["replica_node_uuid"] == follower));
+    let accepted = of("success");
+    assert_eq!(accepted.len(), 1, "{log}");
+    let params = &accepted[0]["params"];
+    assert_eq!(params["command"], "AcceptLostRecords");
+    assert_eq!(params["operator"], "oncall");
+    assert_eq!(params["accepted_mark"], "500");
+    assert_eq!(params["accepted_mark_epoch"], "1");
+    // The run without the mark and the one without the word, both before sending.
+    let unsent = of("refused");
+    assert_eq!(unsent.len(), 2, "{log}");
+    assert_eq!(unsent[1]["params"]["accepted_mark"], "500", "{log}");
+    assert_eq!(
+        of("failure").len(),
+        2,
+        "the level and the wrong mark: {log}"
+    );
 }
 
 /// A metadata node of an older release knows no such read. That is not shown as

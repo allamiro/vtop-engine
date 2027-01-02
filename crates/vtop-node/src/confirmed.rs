@@ -93,8 +93,9 @@ pub(crate) const BEHIND_REMEDY: &str =
 pub(crate) const BELOW_PUBLISHED_REMEDY: &str =
     "This node ends below records that metadata knows to be acknowledged, so it cannot lead, also \
      not under `vtopctl node promote-unproven`. Bring back a replica that holds the records, the \
-     last leader if you can. Once one leads, it fills this node \
-     (docs/operate/lost-replica-disk.md)";
+     last leader if you can. Once one leads, it fills this node. If no disk has them any more, \
+     `vtopctl node accept-lost-records` shows what is lost and, at metadata feature level 12, \
+     lets an operator give it up (docs/operate/lost-replica-disk.md)";
 
 /// A replica that holds less than it is known to have held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

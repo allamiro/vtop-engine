@@ -1579,23 +1579,10 @@ async fn run_inner(command: MetaCommand, json: bool) -> Result<(), String> {
                 )
                 .await
                 {
-                    Ok(Some((earlier, _))) => Some(
-                        earlier
-                            .iter()
-                            .filter(|view| view.epoch_to < from_epoch)
-                            .filter_map(|view| match &view.outcome {
-                                TransitionOutcome::Reported {
-                                    outcome:
-                                        PromotionOutcome::Established {
-                                            boundary_offset: Some(boundary),
-                                            ..
-                                        },
-                                    ..
-                                } => Some(*boundary),
-                                _ => None,
-                            })
-                            .max(),
-                    ),
+                    Ok(Some((mut earlier, _))) => {
+                        earlier.retain(|view| view.epoch_to < from_epoch);
+                        Some(published_through(&earlier).map(|(_, boundary)| boundary))
+                    }
                     Ok(None) => Some(None),
                     Err(error) => {
                         eprintln!("warning: the chain before epoch {from_epoch} could not be read for the published-watermark floor: {error}");
@@ -2480,7 +2467,7 @@ fn cluster_versions_unreadable(error: &vtop_meta::TransportError) -> String {
 
 /// Why a range's replica positions could not be read. A node that has no such
 /// read has no positions either, and it must not be shown as a range without any.
-fn replica_positions_unreadable(error: &vtop_meta::TransportError) -> String {
+pub(crate) fn replica_positions_unreadable(error: &vtop_meta::TransportError) -> String {
     if vtop_meta::transport::predates_replica_positions_read(error) {
         format!(
             "every metadata node is of a release that has no replica positions: upgrade them to \
@@ -2500,7 +2487,7 @@ fn recorded_offset_json(recorded: &vtop_meta::RecordedOffset) -> serde_json::Val
     })
 }
 
-fn replica_positions_json(
+pub(crate) fn replica_positions_json(
     topic_uuid: Uuid,
     range_uuid: Uuid,
     view: &AdminReadRangeReplicaPositionsResponse,
@@ -2524,7 +2511,7 @@ fn replica_positions_json(
     })
 }
 
-fn replica_positions_lines(
+pub(crate) fn replica_positions_lines(
     range_uuid: Uuid,
     view: &AdminReadRangeReplicaPositionsResponse,
 ) -> Vec<String> {
@@ -3746,6 +3733,39 @@ impl EpochCrossCheck {
     }
 }
 
+/// The highest boundary that the promotions of `chain` published, and its epoch:
+/// what a later promotion is held to (#449). Where an operator accepted that records
+/// are lost, the range began again, and what was published before binds nobody (from
+/// v0.14.0).
+pub(crate) fn published_through(chain: &[AdminTransitionView]) -> Option<(u64, u64)> {
+    let mut published: Option<(u64, u64)> = None;
+    for view in chain {
+        let TransitionOutcome::Reported { outcome, .. } = &view.outcome else {
+            continue;
+        };
+        let PromotionOutcome::Established {
+            boundary_offset,
+            attestation,
+            ..
+        } = outcome
+        else {
+            continue;
+        };
+        if attestation
+            .as_ref()
+            .is_some_and(|used| used.accepted_mark.is_some())
+        {
+            published = None;
+        }
+        if let Some(boundary) = *boundary_offset {
+            if published.is_none_or(|(_, highest)| boundary > highest) {
+                published = Some((view.epoch_to, boundary));
+            }
+        }
+    }
+    published
+}
+
 /// How many epochs a record that covers more than one covers (#727); `None`
 /// for a record of one epoch. From feature level 11 metadata folds a run of a
 /// range's old epochs into one record, if none has a recorded promotion.
@@ -4672,6 +4692,10 @@ mod tests {
         let audit = audited(&views);
         assert!(audit.verdict().is_ok(), "{audit:?}");
         assert_eq!((audit.attested, audit.boundary_regressions), (1, 0));
+        // What an audit that begins later, and the next promotion, are held to.
+        for (read, published) in [(1, (1, 500)), (2, (2, 399)), (3, (3, 450))] {
+            assert_eq!(published_through(&views[..read]), Some(published));
+        }
         let line = transition_line(&views[1], &audit.records[1]);
         for said in [
             "ATTESTED",

@@ -2051,8 +2051,8 @@ pub enum MetadataCommand {
     },
     /// An attestation as [`MetadataCommand::AttestUnprovenPromotion`] records
     /// it, by an operator who also accepts that records a majority confirmed
-    /// are lost. From [`REPLICA_POSITIONS_FEATURE_LEVEL`]; no release sends one
-    /// yet.
+    /// are lost. From [`REPLICA_POSITIONS_FEATURE_LEVEL`]; `vtopctl node
+    /// accept-lost-records` sends it.
     ///
     /// A promotion is refused while its holder's log ends below the range's
     /// recorded mark, also under a plain attestation. While this form is the

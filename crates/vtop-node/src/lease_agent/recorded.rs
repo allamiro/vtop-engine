@@ -52,7 +52,8 @@ pub(super) enum Objection {
 /// What an operator can do about [`Objection::Lacks`].
 pub(super) const LACKS_REMEDY: &str =
     "Bring back a replica that holds the records, the last leader if you can. Once one leads, it \
-     fills this node (docs/operate/lost-replica-disk.md)";
+     fills this node. If no disk has them any more, `vtopctl node accept-lost-records` shows what \
+     is lost and lets an operator give it up (docs/operate/lost-replica-disk.md)";
 
 /// And about [`Objection::MayLack`].
 pub(super) const MAY_LACK_REMEDY: &str =
